@@ -555,7 +555,8 @@ impl OpenCell {
         path: impl AsRef<Path>,
         bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
     ) -> Result<(), Error> {
-        host_cell::delete_on(host, path.as_ref(), bucket, crate::bucket::host_token).await
+        host_cell::delete_on(host, path.as_ref(), bucket, || crate::bucket::host_token_on(host))
+            .await
     }
 
     /// cladefs: deletes the cell directory at `path` on `host`, returning [`host_cell::DeleteOutcome`]
@@ -570,7 +571,10 @@ impl OpenCell {
             Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
             None => host_cell::DeleteTarget::LocalOnly,
         };
-        host_cell::delete_on_target(host, path.as_ref(), target, crate::bucket::host_token).await
+        host_cell::delete_on_target(host, path.as_ref(), target, || {
+            crate::bucket::host_token_on(host)
+        })
+        .await
     }
 
     /// cladefs: deletes the cell directory at `path`, which nothing has open.

@@ -24,17 +24,6 @@ use std::time::Duration;
 /// Default polling interval for the global `events` object (20 seconds).
 pub(crate) const DEFAULT_POLL: Duration = Duration::from_secs(20);
 
-/// Polling interval, overridden by `CLADEFSD_EVENTS_POLL_MS` when set (for tests / simulation).
-fn poll_interval() -> Duration {
-    if let Ok(raw) = node_local::env::var("CLADEFSD_EVENTS_POLL_MS")
-        && let Ok(ms) = raw.parse::<u64>()
-        && ms > 0
-    {
-        return Duration::from_millis(ms);
-    }
-    DEFAULT_POLL
-}
-
 /// Per-cell head GET timeout during post-gap reconciliation so an unavailable member bucket
 /// cannot stall root `events` polling for healthy buckets (hotbed review 140 finding 519).
 #[cfg(not(test))]
@@ -53,14 +42,24 @@ const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum concurrent head GETs during post-gap reconciliation.
 const RECONCILE_CONCURRENCY: usize = 16;
 
+/// Starts the process default daemon's background `events` poller with `poll_interval` (or
+/// [`DEFAULT_POLL`] when `None`).
+#[cfg(not(madsim))]
+pub fn start_with(poll_interval: Option<Duration>) -> anyhow::Result<()> {
+    start_on(Daemon::process(), poll_interval)
+}
+
 /// Starts the process default daemon's background `events` poller.
 #[cfg(not(madsim))]
 pub fn start() -> anyhow::Result<()> {
-    start_on(Daemon::process())
+    start_on(Daemon::process(), None)
 }
 
 /// Starts the daemon's background `events` poller as a supervised service.
-pub(super) fn start_on(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
+pub(super) fn start_on(
+    daemon: &Arc<Daemon>,
+    poll_interval: Option<Duration>,
+) -> anyhow::Result<()> {
     let bucket = match crate::storage::daemon_bucket_on(daemon) {
         Ok(bucket) => bucket,
         Err(err) => {
@@ -68,7 +67,7 @@ pub(super) fn start_on(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    let interval = poll_interval();
+    let interval = poll_interval.unwrap_or(DEFAULT_POLL);
     let polled = Arc::clone(daemon);
     crate::run::service(daemon, "cladefsd events", move || async move {
         run(polled, bucket, interval).await;

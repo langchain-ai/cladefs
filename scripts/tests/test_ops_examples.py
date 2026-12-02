@@ -96,7 +96,8 @@ class Examples(unittest.TestCase):
 
     def test_the_units_stop_outlasts_its_drain(self):
         unit = (EXAMPLES / "cladefsd.service").read_text()
-        drain = int(re.search(r"^Environment=CLADEFSD_DRAIN=(\d+)$", unit, re.MULTILINE).group(1))
+        example = (ROOT / "docs" / "cladefs.example.toml").read_text()
+        drain = int(re.search(r"^drain_secs\s*=\s*(\d+)$", example, re.MULTILINE).group(1))
         stop = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.MULTILINE).group(1))
         self.assertGreater(stop, drain)
 

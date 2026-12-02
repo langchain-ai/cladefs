@@ -52,51 +52,61 @@ pub const INTERVAL: Duration = Duration::from_millis(100);
 /// `CLADEFSD_HEADROOM` bytes, or a sixteenth of the memory the daemon may have, `limit`
 /// ([`limit`]), 1 GiB at least and half of `limit` at most: room for VMs' memory to grow into
 /// between looks, and for the host's own (board 8357).
-pub fn headroom_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
-    match set {
-        Some(bytes) if !bytes.is_empty() => {
-            bytes.parse().map_err(|_| format!("CLADEFSD_HEADROOM is bytes, not {bytes:?}"))
+/// Typed memory governor configuration from TOML `[memory]` (board 15645).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryGovernorConfig {
+    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at `limit / 2`).
+    pub headroom: Option<u64>,
+    /// Minimum working-set floor kept before declaring the host full (`None` = `limit / 8`).
+    pub floor: Option<u64>,
+    /// Whether VM cgroups are delegated to `cladefsd`'s user instead of holding `CAP_DAC_OVERRIDE`.
+    pub vm_cgroup_delegated: bool,
+}
+
+impl MemoryGovernorConfig {
+    /// Builds a [`MemoryGovernorConfig`] from the TOML `[memory]` section.
+    pub fn from_toml(cfg: &cladefs_config::MemoryConfig) -> Self {
+        Self {
+            headroom: cfg.headroom.map(cladefs_config::ByteSize::bytes),
+            floor: cfg.floor.map(cladefs_config::ByteSize::bytes),
+            vm_cgroup_delegated: cfg.vm_cgroup_delegated.unwrap_or(false),
         }
-        _ => Ok((limit / 16).max(1 << 30).min(limit / 2)),
     }
 }
 
-/// What the governor leaves free of the memory available to the daemon, reading
-/// `CLADEFSD_HEADROOM` ([`headroom_of`]).
-pub fn headroom(limit: u64) -> Result<u64, String> {
-    match node_local::env::var("CLADEFSD_HEADROOM") {
-        Ok(bytes) => headroom_of(limit, Some(&bytes)),
-        // Unset or non-UTF8: use the default headroom for `limit`.
-        Err(_) => headroom_of(limit, None),
+/// Computes the headroom left free of the memory available to the daemon for `limit`.
+pub fn headroom_for(limit: u64, set: Option<u64>) -> u64 {
+    set.unwrap_or_else(|| (limit / 16).max(1 << 30).min(limit / 2))
+}
+
+/// Computes the memory governor's minimum working-set floor for `limit`, rounded down to whole
+/// slabs (at least one slab).
+pub fn floor_for(limit: u64, set: Option<u64>) -> u64 {
+    let bytes = set.unwrap_or(limit / 8);
+    (bytes / SLAB * SLAB).max(SLAB)
+}
+
+pub fn headroom_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
+    match set {
+        Some(bytes) if !bytes.is_empty() => bytes
+            .parse()
+            .map(|b| headroom_for(limit, Some(b)))
+            .map_err(|_| format!("memory.headroom is bytes, not {bytes:?}")),
+        _ => Ok(headroom_for(limit, None)),
     }
 }
 
 /// cladefs: the least the governor leaves the daemon's memory, however little the host has left:
-/// `CLADEFSD_MEMORY_FLOOR` bytes, or an eighth of the memory the daemon may have, `limit`
-/// ([`limit`]), in whole slabs (one slab at least): a viable shared DAX cache working-set floor
-/// for every VM on the host (e.g. ~3.5 GiB on a 28 GiB host, 8 GiB on a 64 GiB host; previously
-/// `limit / 64` = 443 MiB on 28 GiB, which caused a DAX refault death spiral when sibling VMs
-/// grew anonymous RAM). Of the cgroup's limit, not the host's, where that is less: a floor past
-/// what the cgroup holds would have its OOM killer end what relief would have shrunk (board 5662,
-/// board 8357).
+/// `[memory].floor` bytes, or an eighth of the memory the daemon may have, `limit`
+/// ([`limit`]), in whole slabs (one slab at least).
 pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
     let bytes = match set {
         Some(bytes) if !bytes.is_empty() => {
-            bytes.parse().map_err(|_| format!("CLADEFSD_MEMORY_FLOOR is bytes, not {bytes:?}"))?
+            Some(bytes.parse().map_err(|_| format!("memory.floor is bytes, not {bytes:?}"))?)
         }
-        _ => limit / 8,
+        _ => None,
     };
-    Ok((bytes / SLAB * SLAB).max(SLAB))
-}
-
-/// cladefs: the least the governor leaves the daemon's memory, reading `CLADEFSD_MEMORY_FLOOR`
-/// ([`floor_of`]).
-pub fn floor(limit: u64) -> Result<u64, String> {
-    match node_local::env::var("CLADEFSD_MEMORY_FLOOR") {
-        Ok(bytes) => floor_of(limit, Some(&bytes)),
-        // Unset or non-UTF8: use the default floor for `limit`.
-        Err(_) => floor_of(limit, None),
-    }
+    Ok(floor_for(limit, bytes))
 }
 
 /// cladefs: the memory the daemon may have: the host's, `total`, or, if less, the least limit of
@@ -737,10 +747,10 @@ pub fn shares(target: u64, tenants: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// configuration.
 /// cladefs: a supervised service on the daemon's runtime ([`super::run::service`]), as its shrinks
 /// wait for the pages they evict holding no thread (board 2946).
-pub(super) fn start_on(daemon: &Arc<Daemon>) -> Result<(), String> {
+pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Result<(), String> {
     let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
     let limit = limit(host.total);
-    let (headroom, floor) = (headroom(limit)?, floor(limit)?);
+    let (headroom, floor) = (headroom_for(limit, cfg.headroom), floor_for(limit, cfg.floor));
     // cladefs: its host's support checked by the doctor before the daemon started (board 14217).
     daemon.governor.floor.store(floor, Ordering::Relaxed);
     // Unify periodic memory governance with reactive slab relief onto one OS eviction thread
@@ -778,7 +788,10 @@ pub(super) fn start_on(daemon: &Arc<Daemon>) -> Result<(), String> {
 /// plus either `CAP_DAC_OVERRIDE` or explicit `CLADEFSD_VM_CGROUP_DELEGATED=1` when VM cgroups are
 /// delegated to the daemon's user. Each check's name, and what it found, or what is wrong.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)> {
+pub fn governed_checks(
+    floor: u64,
+    vm_cgroup_delegated: bool,
+) -> Vec<(&'static str, Result<String, String>)> {
     let cachestat = cladefs_core::slabs::require_cachestat()
         .map(|()| "cachestat(2) works".to_owned())
         .map_err(|err| format!("{err} (Linux 6.5 or later)"));
@@ -801,10 +814,8 @@ pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)
                  `cladefsd --setup-host` to provision zram or configure swap"
             )),
         });
-    let delegated = node_local::env::var("CLADEFSD_VM_CGROUP_DELEGATED")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let reclaim = match delegated {
-        true => Ok("VM cgroups delegated (CLADEFSD_VM_CGROUP_DELEGATED)".to_owned()),
+    let reclaim = match vm_cgroup_delegated {
+        true => Ok("VM cgroups delegated ([memory].vm_cgroup_delegated)".to_owned()),
         false => std::fs::read_to_string("/proc/self/status")
             .map_err(|err| format!("reading /proc/self/status: {err}"))
             .and_then(|status| match has_cap_dac_override(&status) {
@@ -812,7 +823,7 @@ pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)
                 false => Err("missing CAP_DAC_OVERRIDE for proactive VM memory.reclaim (set \
                      AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE, or \
                      delegate VM cgroups to the daemon user and set \
-                     CLADEFSD_VM_CGROUP_DELEGATED=1)"
+                     [memory].vm_cgroup_delegated = true)"
                     .to_owned()),
             }),
     };
@@ -859,8 +870,9 @@ fn cgroup2_writable() -> Result<String, String> {
 
 /// Governed mode's prerequisites, as [`governed_checks`] finds them: the first failing.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn require_host_support(floor: u64) -> Result<(), String> {
-    match governed_checks(floor).into_iter().find(|(_, found)| found.is_err()) {
+pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(), String> {
+    match governed_checks(floor, vm_cgroup_delegated).into_iter().find(|(_, found)| found.is_err())
+    {
         Some((check, Err(err))) => Err(format!("memory governor: {check}: {err}")),
         _ => Ok(()),
     }
@@ -910,7 +922,7 @@ pub fn setup_host() -> Result<(), String> {
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
         .ok_or_else(|| "setup-host: /proc/meminfo missing MemTotal/MemAvailable".to_owned())?;
-    let required = floor(limit(total))?;
+    let required = floor_for(limit(total), None);
     let swap_total = swap_total_of(&meminfo);
     if swap_total >= required {
         log::info!(
@@ -982,7 +994,7 @@ pub fn setup_host() -> Result<(), String> {
 /// Starts the process's default daemon's memory governor.
 #[cfg(not(madsim))]
 pub fn start() -> Result<(), String> {
-    start_on(Daemon::process())
+    start_on(Daemon::process(), MemoryGovernorConfig::default())
 }
 
 /// Part refaults/sec at or above which the governor considers the extent cache actively thrashing

@@ -1663,32 +1663,10 @@ fn roots(daemon: &Daemon) -> Option<Arc<[PathBuf]>> {
     resolve_roots_on(daemon).unwrap_or_else(|_| Some(Arc::from([])))
 }
 
-/// cladefs: the directories `CLADEFSD_ROOTS` names, each without symbolic links, if it names any;
-/// or why one is no directory, `daemon`'s boot's refusal to start, as a root mistyped, dropped,
-/// refused every VM's path while the daemon served (board 8595). Resolved once, the first time it
-/// is asked: at the boot, before the daemon serves.
+/// cladefs: returns the daemon's configured cell roots (populated from `[[disks]]` via
+/// `DiskPool` at boot, or `Daemon::configure_disks` in tests).
 pub(super) fn resolve_roots_on(daemon: &Daemon) -> Result<Option<Arc<[PathBuf]>>, String> {
-    let resolved = daemon.roots.get_or_init(|| {
-        let Some(roots) =
-            node_local::env::var_os("CLADEFSD_ROOTS").filter(|roots| !roots.is_empty())
-        else {
-            return Ok(None);
-        };
-        let root = |root: PathBuf| {
-            let resolved = host_fs::canonicalize(&root)
-                .and_then(|resolved| Ok((host_fs::metadata(&resolved)?.is_dir(), resolved)));
-            match resolved {
-                Ok((true, resolved)) => Ok(resolved),
-                Ok((false, _)) => {
-                    Err(format!("CLADEFSD_ROOTS: {} is no directory", root.display()))
-                }
-                Err(err) => Err(format!("CLADEFSD_ROOTS: {}: {err}", root.display())),
-            }
-        };
-        let roots: Result<Vec<PathBuf>, String> = std::env::split_paths(&roots).map(root).collect();
-        roots.map(|roots| Some(Arc::from(roots))).inspect_err(|err| log::error!("cladefsd: {err}"))
-    });
-    resolved.clone()
+    daemon.roots.get().cloned().unwrap_or(Ok(None))
 }
 
 /// Whether `path` names a cell in `dir`, a canonical directory, whichever way it names it:

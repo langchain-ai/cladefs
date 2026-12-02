@@ -257,8 +257,7 @@ fn keeps_object_storage_and_daemon_stats() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("stats.txt");
-    // SAFETY: as in host.
-    unsafe { std::env::set_var("CLADEFSD_STATS", &file) };
+    crate::Daemon::process().set_stats_file(file.clone());
     let path = dir.path().join("store");
     let (client, served) = connect(&path, 1 << 20);
     let cell = client.cell();
@@ -2254,9 +2253,13 @@ fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let parts = dir.path().join("parts");
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", &parts) };
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(
+            std::slice::from_ref(&parts),
+            crate::storage::DEFAULT_PART_CACHE_BYTES,
+        )
+        .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -2333,8 +2336,7 @@ fn daemons_with_roots_serve_no_cells_outside_them() {
     let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
     std::fs::create_dir(&ours).unwrap();
     std::fs::create_dir(&theirs).unwrap();
-    // SAFETY: as in host.
-    unsafe { std::env::set_var("CLADEFSD_ROOTS", &ours) };
+    crate::Daemon::process().set_roots(std::slice::from_ref(&ours)).unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -3848,10 +3850,7 @@ fn vm_processes_are_handed_their_memory_read_only() {
 fn a_vms_reads_are_traced() {
     host();
     let traces = tempfile::tempdir().unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_READ_TRACES", traces.path()) };
-    crate::reads::configure().unwrap();
+    crate::reads::configure(Some(traces.path())).unwrap();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
     let (client, served) = connect(&dir.path().join("store"), 1 << 24);
@@ -3958,9 +3957,11 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
     use bucket_cell::evidence::UNIT;
     host();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", dir.path().join("parts")) };
+    let parts = dir.path().join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES)
+        .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -4129,10 +4130,14 @@ fn forks_go_through_versions_on_the_part_caches_filesystem() {
     let elsewhere = tempfile::tempdir_in("/dev/shm").unwrap();
     let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
     assert_ne!(device(dir.path()), device(elsewhere.path()), "two filesystems");
+    let parts = dir.path().join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES)
+        .unwrap();
     // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
     // environment yet.
     unsafe {
-        std::env::set_var("CLADEFSD_PART_CACHE", dir.path().join("parts"));
         std::env::set_var("TMPDIR", elsewhere.path());
     }
     let socket = dir.path().join("cladefsd.sock");
@@ -7773,9 +7778,12 @@ fn imports_read_what_they_made_from_the_hosts_cache() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     std::fs::create_dir(&cache).unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", &cache) };
+    crate::Daemon::process()
+        .configure_part_cache(
+            std::slice::from_ref(&cache),
+            crate::storage::DEFAULT_PART_CACHE_BYTES,
+        )
+        .unwrap();
     let bucket = crate::cells::daemon_bucket().unwrap();
     // Files of a few parts each, so that what the check reads is in segments the bucket
     // acknowledged before it, as the import's close waits for its uploads.
@@ -8458,10 +8466,11 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    // SAFETY: as `host`'s: no other thread of this test's process reads the environment yet.
-    unsafe { std::env::set_var("CLADEFSD_EPHEMERAL_CELLS", &root) };
+    crate::Daemon::process().configure_disks(std::slice::from_ref(&root)).unwrap();
+    let cells_root =
+        crate::Daemon::process().disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
     let ephemeral = cladefs_core::ephemeral_host::open(&root.join("ephemeral")).unwrap();
-    let path = root.join("cell");
+    let path = cells_root.join("cell");
     let staged = |migration| cladefs_core::ephemeral_host::staging(&path, migration);
     let (parent, child) =
         (cladefs_core::CellId { tenant: 1, id: 2 }, cladefs_core::CellId { tenant: 1, id: 7 });

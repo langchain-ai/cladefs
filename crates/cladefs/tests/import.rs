@@ -107,7 +107,7 @@ fn sample_layers() -> Vec<Vec<u8>> {
 /// what it printed, and what it said on stderr.
 fn cladefsctl(control: &Path, args: &[&str]) -> (bool, String, String) {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cladefsctl"));
-    command.args(args).env("CLADEFSD_GRPC", control).env_remove("CLADEFS_CONFIG");
+    command.arg("--socket").arg(control).args(args).env_remove("CLADEFS_CONFIG");
     let output = command.output().expect("running cladefsctl failed");
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     (output.status.success(), said(&output.stdout), said(&output.stderr))

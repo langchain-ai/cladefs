@@ -159,6 +159,10 @@ fn own(root: &std::path::Path) -> Result<host_fs::Flock, String> {
 /// The daemon's managed pool of local disks and cell-ID-to-path index.
 pub(crate) struct DiskPool {
     disks: Vec<Arc<ManagedDisk>>,
+    /// Ordered `<disk>/part-cache` directories for every configured disk, including disks that
+    /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
+    /// shard slot and probes them back online when the disk returns (board 15027).
+    part_cache_dirs: Vec<PathBuf>,
     /// Cached mapping from `CellId` to its canonical on-disk cell directory across the pool.
     index: Mutex<HashMap<CellId, PathBuf>>,
     /// Caller-named cells currently being created/taken across the pool.
@@ -177,47 +181,80 @@ impl DiskPool {
         if entries.is_empty() {
             return Err("DiskPool requires at least one configured disk".to_owned());
         }
+        let multi = entries.len() > 1;
+        let is_eio = |err: &std::io::Error| err.raw_os_error() == Some(libc::EIO);
         let mut dev_counts: HashMap<u64, usize> = HashMap::new();
         let mut roots: HashMap<PathBuf, String> = HashMap::new();
         let mut raw_disks = Vec::with_capacity(entries.len());
+        let mut part_cache_dirs = Vec::with_capacity(entries.len());
+        let mut last_eio: Option<String> = None;
         for (i, entry) in entries.iter().enumerate() {
             let id = entry.effective_id(i);
-            host_fs::create_dir_all(&entry.path)
-                .map_err(|err| format!("disk {id} ({}): {err}", entry.path.display()))?;
-            let root = host_fs::canonicalize(&entry.path)
-                .map_err(|err| format!("disk {id} ({}): {err}", entry.path.display()))?;
-            // cladefs: one directory named twice, as by a symlink, is refused as such, not taken
-            // for another daemon's, its first entry's lock refusing its second (review 170).
-            if let Some(other) = roots.insert(root.clone(), id.clone()) {
-                return Err(format!(
-                    "disk {id} ({}): the directory of disk {other}",
-                    root.display()
-                ));
-            }
-            let owned =
-                own(&root).map_err(|err| format!("disk {id} ({}): {err}", root.display()))?;
-            let cells_dir = root.join(CELLS_SUBDIR);
-            let part_cache_dir = root.join(PART_CACHE_SUBDIR);
-            host_fs::create_dir_all(&cells_dir)
-                .map_err(|err| format!("disk {id} ({}): {err}", cells_dir.display()))?;
-            if enable_part_cache {
-                host_fs::create_dir_all(&part_cache_dir)
-                    .map_err(|err| format!("disk {id} ({}): {err}", part_cache_dir.display()))?;
-            }
-            let host_disk = HostDisk::of_on(host, &cells_dir)
-                .map_err(|err| format!("disk {id} ({}): {err}", cells_dir.display()))?;
-            if let Some(dev) = host_disk.dev() {
-                let count = dev_counts.entry(dev).or_insert(0);
-                *count += 1;
-                if *count > 1 {
-                    log::warn!(
-                        "cladefsd: disk {id} ({}) shares filesystem dev {dev:#x} with another disk",
-                        root.display()
-                    );
+            let open_one = || -> Result<
+                (String, PathBuf, PathBuf, Arc<HostDisk>, DiskPolicy, host_fs::Flock, PathBuf),
+                (bool, String),
+            > {
+                host_fs::create_dir_all(&entry.path).map_err(|err| {
+                    (is_eio(&err), format!("disk {id} ({}): {err}", entry.path.display()))
+                })?;
+                let root = host_fs::canonicalize(&entry.path).map_err(|err| {
+                    (is_eio(&err), format!("disk {id} ({}): {err}", entry.path.display()))
+                })?;
+                // cladefs: one directory named twice, as by a symlink, is refused as such, not
+                // taken for another daemon's, its first entry's lock refusing its second
+                // (review 170).
+                if let Some(other) = roots.get(&root) {
+                    return Err((
+                        false,
+                        format!("disk {id} ({}): the directory of disk {other}", root.display()),
+                    ));
                 }
+                let owned = own(&root).map_err(|err| {
+                    let eio = err.contains("Input/output error") || err.contains("os error 5");
+                    (eio, format!("disk {id} ({}): {err}", root.display()))
+                })?;
+                let cells_dir = root.join(CELLS_SUBDIR);
+                let part_cache_dir = root.join(PART_CACHE_SUBDIR);
+                host_fs::create_dir_all(&cells_dir).map_err(|err| {
+                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                })?;
+                if enable_part_cache {
+                    host_fs::create_dir_all(&part_cache_dir).map_err(|err| {
+                        (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
+                    })?;
+                }
+                let host_disk = HostDisk::of_on(host, &cells_dir).map_err(|err| {
+                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                })?;
+                let policy = entry.to_policy(i, defaults);
+                Ok((id.clone(), cells_dir, part_cache_dir, host_disk, policy, owned, root))
+            };
+            match open_one() {
+                Ok((id, cells_dir, part_cache_dir, host_disk, policy, owned, root)) => {
+                    roots.insert(root.clone(), id.clone());
+                    if let Some(dev) = host_disk.dev() {
+                        let count = dev_counts.entry(dev).or_insert(0);
+                        *count += 1;
+                        if *count > 1 {
+                            log::warn!(
+                                "cladefsd: disk {id} ({}) shares filesystem dev {dev:#x} with another disk",
+                                root.display()
+                            );
+                        }
+                    }
+                    part_cache_dirs.push(part_cache_dir.clone());
+                    raw_disks.push((id, cells_dir, part_cache_dir, host_disk, policy, owned));
+                }
+                Err((true, msg)) if multi => {
+                    log::warn!("cladefsd: skipping failed disk at boot (degraded JBOD): {msg}");
+                    part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
+                    last_eio = Some(msg);
+                }
+                Err((_, msg)) => return Err(msg),
             }
-            let policy = entry.to_policy(i, defaults);
-            raw_disks.push((id, cells_dir, part_cache_dir, host_disk, policy, owned));
+        }
+        if raw_disks.is_empty() {
+            return Err(last_eio.unwrap_or_else(|| "no healthy managed disks available".to_owned()));
         }
         let mut disks = Vec::with_capacity(raw_disks.len());
         let mut shared_devs: HashSet<u64> = HashSet::new();
@@ -239,8 +276,12 @@ impl DiskPool {
                 owned,
             }));
         }
-        let pool =
-            Self { disks, index: Mutex::new(HashMap::new()), inflight: Mutex::new(HashSet::new()) };
+        let pool = Self {
+            disks,
+            part_cache_dirs,
+            index: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashSet::new()),
+        };
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
         }
@@ -324,9 +365,9 @@ impl DiskPool {
         self.disks.iter().map(|d| d.cells_dir.clone()).collect()
     }
 
-    /// All `<disk>/part-cache` directories.
+    /// All `<disk>/part-cache` directories (including offline disks during degraded boot).
     pub(crate) fn part_cache_dirs(&self) -> Vec<PathBuf> {
-        self.disks.iter().map(|d| d.part_cache_dir.clone()).collect()
+        self.part_cache_dirs.clone()
     }
 
     /// Picks the best managed disk for placing a new cell:

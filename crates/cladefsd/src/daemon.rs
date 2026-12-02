@@ -25,7 +25,9 @@ use crate::{
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::RoutedBucket;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(not(madsim))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 use tokio::sync::{Semaphore, watch};
@@ -72,6 +74,8 @@ pub struct Daemon {
     /// Per-cell uploader interval overrides configured via `CreateCellRequest` (hotbed question
     /// 534), keyed by canonical cell directory path and cleared when the cell is deleted/dropped.
     pub(super) upload_intervals: Mutex<std::collections::HashMap<PathBuf, std::time::Duration>>,
+    /// Default upload interval for new cells (`[bucket].upload_interval_secs`).
+    pub(super) default_upload_interval: OnceLock<std::time::Duration>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's appendable zonal fast WAL bucket and large-extent threshold
@@ -99,8 +103,10 @@ pub struct Daemon {
     pub(super) wedged: AtomicU64,
     /// Thread pool serving blocking VM requests.
     pool: OnceLock<pool::Pool>,
-    /// Read trace output directory (`CLADEFSD_READ_TRACES`).
+    /// Read trace output directory (`[telemetry].read_traces_dir`).
     pub(super) read_traces: OnceLock<Option<PathBuf>>,
+    /// Periodic stats output file (`[telemetry].stats_file`).
+    pub(super) stats_file: OnceLock<Option<PathBuf>>,
     /// Per-tenant memory limits, weights, held parts, and in-flight budgets.
     pub(super) memory: memory::State,
     /// Memory governor state (`full`, `pressured`, `fulls`, `floor`).
@@ -110,7 +116,9 @@ pub struct Daemon {
     /// Managed JBOD disk pool (`[[disks]]`), cell-ID index, and per-disk governance (hotbed
     /// question 547).
     pub(super) disk_pool: OnceLock<Arc<crate::disks::DiskPool>>,
-    /// Mutual TLS credentials for peer gRPC (`CLADEFSD_PEER_TLS`).
+    /// Mutual TLS credentials directory for peer gRPC (`[peers].tls_dir`).
+    pub(super) peer_tls_dir: OnceLock<Option<PathBuf>>,
+    /// Mutual TLS credentials for peer gRPC (`[peers].tls_dir`).
     pub(super) peer_credentials: Mutex<Option<peers::Credentials>>,
     /// Shared HTTP/2 peer gRPC channel pool across GetPart and migration (board
     /// 11713, board 11659).
@@ -122,6 +130,8 @@ pub struct Daemon {
     pub(super) peers_generation: Mutex<Option<(u32, u64)>>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
+    /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
+    pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
@@ -181,6 +191,7 @@ impl Daemon {
             runtime: OnceLock::new(),
             table: cells::Table::new(),
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
+            default_upload_interval: OnceLock::new(),
             bucket: OnceLock::new(),
             fast_wal: Mutex::new(None),
             part_cache: Mutex::new(None),
@@ -195,14 +206,17 @@ impl Daemon {
             wedged: AtomicU64::new(0),
             pool: OnceLock::new(),
             read_traces: OnceLock::new(),
+            stats_file: OnceLock::new(),
             memory: memory::State::new(),
             governor: governor::State::default(),
             disk: disk::State::new(),
             disk_pool: OnceLock::new(),
+            peer_tls_dir: OnceLock::new(),
             peer_credentials: Mutex::new(None),
             peer_channels: OnceLock::new(),
             peers_generation: Mutex::new(None),
             peers_served: peers::PartsServed::default(),
+            migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -366,26 +380,46 @@ impl Daemon {
         Ok(())
     }
 
-    /// Boots this daemon serving VM processes at `socket`, with `memory` bytes fixed or governed.
-    pub async fn boot(self: &Arc<Self>, socket: &Path, memory: Option<u64>) -> anyhow::Result<()> {
-        crate::boot::boot_daemon(self, socket, memory).await
+    /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests).
+    pub fn configure_part_cache(&self, dirs: &[PathBuf], capacity: u64) -> Result<(), String> {
+        crate::storage::open_part_cache_with(self, dirs, capacity).map(drop)
     }
 
-    /// Boots this daemon from a validated TOML [`crate::config::Config`] (hotbed question 547).
+    /// Configures the periodic stats file path for white-box unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_stats_file(&self, path: PathBuf) {
+        let _ = self.stats_file.set(Some(path));
+    }
+
+    /// Configures allowed cell root directories for white-box unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let mut resolved = Vec::with_capacity(roots.len());
+        for root in roots {
+            resolved.push(
+                host_fs::canonicalize(root)
+                    .map_err(|err| format!("resolving root {}: {err}", root.display()))?,
+            );
+        }
+        let _ = self.roots.set(Ok(Some(resolved.into())));
+        Ok(())
+    }
+
+    /// Boots this daemon from a validated TOML [`cladefs_config::Config`] (hotbed question 547).
     pub async fn boot_with_config(
         self: &Arc<Self>,
-        config: cladefs_core::config::Config,
+        config: cladefs_config::Config,
     ) -> anyhow::Result<()> {
         crate::boot::boot_with_config(self, config).await
     }
 
-    /// cladefs: boots this daemon from a validated [`cladefs_core::config::Config`], embedded in
+    /// cladefs: boots this daemon from a validated [`cladefs_config::Config`], embedded in
     /// this process (libcladefs, board 13471): as [`Daemon::boot_with_config`], but serving VM
     /// processes at `daemon.vm_socket` only if it names one; the process connects its own devices
     /// ([`Daemon::connect_in_process`]) and hands it others ([`Daemon::serve_vm_process`]).
     pub async fn boot_embedded(
         self: &Arc<Self>,
-        config: cladefs_core::config::Config,
+        config: cladefs_config::Config,
     ) -> anyhow::Result<()> {
         crate::boot::boot_embedded(self, config).await
     }
@@ -500,8 +534,16 @@ impl Daemon {
         crate::storage::use_bucket_on(self, bucket);
     }
 
+    /// Opens and append-probes `daemon`'s fast WAL bucket from a TOML `[fast_wal]` section.
+    pub async fn open_fast_wal(
+        &self,
+        cfg: &cladefs_config::FastWalSectionConfig,
+    ) -> Result<(), String> {
+        crate::storage::open_fast_wal(self, cfg).await.map(|_| ())
+    }
+
     /// cladefs: the fast WAL bucket its fast WAL cells append to, given rather than opened from
-    /// `CLADEFSD_FAST_WAL_BUCKET` (doc-29), with its large-write threshold: a simulation's, which
+    /// TOML `[fast_wal]` (doc-29), with its large-write threshold: a simulation's, which
     /// its hosts share (board 14495). Set before it boots.
     pub fn use_fast_wal(&self, config: local_cell::fast_wal::FastWalConfig, large_extent: u64) {
         let mut slot = self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -590,13 +590,49 @@ fi
 # daemon of its own forks a version the run's daemon made reads it there (bench-fork's cold and
 # predicted forks).
 export CLADEFS_E2E_BUCKET="${CLADEFSD_BUCKET:-file://$bucket_data}"
+cladefsd_toml="$sockets/cladefsd.toml"
+part_cache_enabled=true
+if [[ ${CLADEFSD_PART_CACHE+set} == set && -z ${CLADEFSD_PART_CACHE} ]]; then
+    part_cache_enabled=false
+fi
+{
+    printf '[daemon]\n'
+    printf 'vm_socket = "%s"\n' "$socket"
+    printf 'control_socket = "%s"\n' "$control"
+    printf 'token = %s\n' "${CLADEFSD_TOKEN:-1}"
+    [[ -z ${CLADEFSD_PAGER_THREADS:-} ]] || printf 'pager_threads = %s\n' "$CLADEFSD_PAGER_THREADS"
+    printf '\n[bucket]\n'
+    printf 'url = "%s"\n' "$CLADEFS_E2E_BUCKET"
+    [[ -z ${CLADEFS_ZSTD_LEVEL:-} ]] || printf 'zstd_level = %s\n' "$CLADEFS_ZSTD_LEVEL"
+    [[ -z ${CLADEFSD_BUCKET_THREADS:-} ]] || printf 'threads = %s\n' "$CLADEFSD_BUCKET_THREADS"
+    [[ -z ${CLADEFSD_UPLOAD_MEMORY:-} ]] || printf 'upload_memory = "%s"\n' "$CLADEFSD_UPLOAD_MEMORY"
+    if [[ -n ${CLADEFS_KMS:-} || -n ${CLADEFSD_KMS_LOCAL:-} ]]; then
+        printf '\n[kms]\n'
+        [[ -z ${CLADEFS_KMS:-} ]] || printf 'url = "%s"\n' "$CLADEFS_KMS"
+        if [[ ${CLADEFSD_KMS_LOCAL:-} == 1 ]]; then printf 'allow_local = true\n'; fi
+    fi
+    printf '\n[memory]\n'
+    [[ -z $cladefsd_memory ]] || printf 'bytes = "%s"\n' "$cladefsd_memory"
+    [[ -z ${CLADEFSD_HEADROOM:-} ]] || printf 'headroom = "%s"\n' "$CLADEFSD_HEADROOM"
+    [[ -z ${CLADEFSD_FLOOR:-} ]] || printf 'floor = "%s"\n' "$CLADEFSD_FLOOR"
+    if [[ ${CLADEFSD_VM_CGROUP_DELEGATED:-} == 1 ]]; then
+        printf 'vm_cgroup_delegated = true\n'
+    fi
+    printf '\n[disk]\n'
+    printf 'part_cache = %s\n' "$part_cache_enabled"
+    [[ -z ${CLADEFSD_PART_CACHE_BYTES:-} ]] || printf 'cache_cap = "%s"\n' "$CLADEFSD_PART_CACHE_BYTES"
+    [[ -z ${CLADEFSD_DISK_HEADROOM:-} ]] || printf 'headroom = "%s"\n' "$CLADEFSD_DISK_HEADROOM"
+    [[ -z ${CLADEFSD_DISK_BYTES:-} ]] || printf 'cap = "%s"\n' "$CLADEFSD_DISK_BYTES"
+    printf '\n[[disks]]\n'
+    printf 'id = "disk0"\n'
+    printf 'path = "%s"\n' "$disk_dir"
+    printf '\n[telemetry]\n'
+    printf 'stats_file = "%s"\n' "$results/$daemon_file-stats.txt"
+    [[ -z ${CLADEFSD_METRICS:-} ]] || printf 'metrics = "%s"\n' "$CLADEFSD_METRICS"
+    [[ -z ${CLADEFSD_READ_TRACES:-} ]] || printf 'read_traces_dir = "%s"\n' "$CLADEFSD_READ_TRACES"
+} > "$cladefsd_toml"
 ${cladefsd_run[@]+"${cladefsd_run[@]}"} \
-env CLADEFSD_BUCKET="$CLADEFS_E2E_BUCKET" \
-    CLADEFSD_ROOTS="$disk_dir" \
-    CLADEFSD_PART_CACHE="${CLADEFSD_PART_CACHE-$cache_dir}" \
-    CLADEFSD_TOKEN="${CLADEFSD_TOKEN:-1}" \
-    CLADEFSD_STATS="$results/$daemon_file-stats.txt" CLADEFSD_GRPC="$control" \
-    FAILPOINTS="${CLADEFS_FAILPOINTS:-}" ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" "$socket" ${cladefsd_memory:+"$cladefsd_memory"} \
+env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
     > "$results/$daemon_file.log" 2>&1 &
 daemon=$!
 trap 'cladefsd_peak; kill "$daemon" 2> /dev/null; cladefsd_stop; rm -r "$sockets"; [[ -z $bucket_dir ]] || rm -r "$bucket_dir"; [[ -z $cache_dir ]] || rm -r "$cache_dir"; rm -r "$disk_dir"' EXIT

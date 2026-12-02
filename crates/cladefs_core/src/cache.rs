@@ -301,10 +301,8 @@ pub struct ExtentCache {
     /// Physical memory slabs this cache allocates parts in.
     slabs: Arc<slabs::HostSlabs>,
     /// Worker thread count chosen for this host's `cladefs pager` runtime at construction time
-    /// (board 15560, review 372 finding 2231). Stored per-host rather than in a process-wide
-    /// `OnceLock` so multi-node `madsim` hosts with distinct `node_local::env` overrides stay
-    /// isolated.
-    pager_threads: usize,
+    /// Worker thread count for this host's `cladefs pager` runtime (board 15560, board 15645).
+    pager_threads: AtomicUsize,
     /// Dedicated pager runtime (`"cladefs pager"`, `pager_threads` workers), kept separate from
     /// `cladefsd::Daemon`'s consolidated runtime for DAX page-in latency isolation (board 10774):
     /// page-ins execute synchronous disk reads, zstd decompression, and `slab.write` directly on
@@ -371,7 +369,7 @@ impl ExtentCache {
         buffers::note_pager_threads(pager_threads);
         Arc::new(Self {
             slabs,
-            pager_threads,
+            pager_threads: AtomicUsize::new(pager_threads),
             pager: OnceLock::new(),
             extents: SharedLock::new("extent cache", Mutex::default()),
             eviction: SharedLock::new("extent cache eviction", Mutex::default()),
@@ -430,16 +428,25 @@ impl ExtentCache {
         windows.iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// Configures the worker thread count for this host's `cladefs pager` runtime (from TOML
+    /// `[daemon].pager_threads`, clamped to `1..=64`). Must be called before the pager runtime
+    /// starts.
+    pub fn set_pager_threads(&self, threads: usize) {
+        let clamped = threads.clamp(1, 64);
+        self.pager_threads.store(clamped, Ordering::Relaxed);
+        buffers::note_pager_threads(clamped);
+    }
+
     /// Worker thread count chosen for this host's `cladefs pager` runtime (board 15560).
     pub fn pager_threads(&self) -> usize {
-        self.pager_threads
+        self.pager_threads.load(Ordering::Relaxed)
     }
 
     #[cfg(not(feature = "shuttle"))]
     fn pager(&self) -> &tokio::runtime::Runtime {
         self.pager.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(self.pager_threads)
+                .worker_threads(self.pager_threads())
                 .thread_name("cladefs pager")
                 // cladefs: for page-ins waiting for memory (`CachedExtent::read_pages`, board 5662).
                 .enable_all()
@@ -738,15 +745,12 @@ pub fn pager_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
     (cpus / 2).clamp(PAGER_THREADS, PAGER_THREADS_MAX)
 }
 
-/// Worker thread count chosen for the `cladefs pager` Tokio runtime for the current host
-/// environment (board 15560, review 372 finding 2231). Not cached in a process-wide `OnceLock` so
-/// per-node `node_local::env` overrides stay isolated across simulated hosts; each [`ExtentCache`]
-/// caches its own count at construction time.
+/// Default worker thread count chosen for the `cladefs pager` Tokio runtime on this host
+/// (board 15560, board 15645). Override via TOML `[daemon].pager_threads` (`ExtentCache::set_pager_threads`).
 pub fn pager_threads() -> usize {
     let cpus =
         std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
-    let override_val = node_local::env::var("CLADEFSD_PAGER_THREADS").ok();
-    pager_threads_for(cpus, override_val.as_deref())
+    pager_threads_for(cpus, None)
 }
 
 /// cladefs: how long a page-in that found no page, the host's memory full, waits before it tries

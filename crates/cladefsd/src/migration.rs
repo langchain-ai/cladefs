@@ -95,7 +95,7 @@ const RENEW: Duration = Duration::from_secs(1);
 
 /// How long a target keeps a migration it hears nothing of, unless `CLADEFSD_MIGRATION_IDLE` says
 /// otherwise (board 5734): a source down this long finds its hand-over refused, and serves again.
-const IDLE: Duration = Duration::from_secs(300);
+pub(super) const IDLE: Duration = Duration::from_secs(300);
 
 /// How long a target's call to the bucket, serving a migration's request, waits at most: past it,
 /// the request fails, what it noted undone (board 5732).
@@ -600,17 +600,10 @@ fn client(
     })
 }
 
-/// How long this host, a target, keeps a migration it hears nothing of: `CLADEFSD_MIGRATION_IDLE`
+/// How long this host, a target, keeps a migration it hears nothing of: `[peers].migration_idle_secs`
 /// seconds, five minutes by default (board 5734).
-pub(super) fn idle() -> Result<Duration, String> {
-    let Some(set) = node_local::env::var_os("CLADEFSD_MIGRATION_IDLE") else { return Ok(IDLE) };
-    // Not UTF-8, or not a number: refused below.
-    match set.to_str().and_then(|seconds| seconds.parse::<u64>().ok()) {
-        Some(0) | None => {
-            Err(format!("CLADEFSD_MIGRATION_IDLE must be a positive number of seconds: {set:?}"))
-        }
-        Some(seconds) => Ok(Duration::from_secs(seconds)),
-    }
+pub(super) fn idle_on(daemon: &Daemon) -> Duration {
+    daemon.migration_idle.get().copied().unwrap_or(IDLE)
 }
 
 /// Refusal status when a control migration RPC is called on a bucket-backed cell.
@@ -2206,34 +2199,15 @@ pub(super) mod target {
         done.unwrap_or_else(|err| Err(status("serving it", err)))
     }
 
-    /// The directories ephemeral cells migrated to this host may go in
-    /// (`CLADEFSD_EPHEMERAL_CELLS`, colon-separated for JBOD), as their paths resolve, each a new
-    /// name in one of them (board 8447): the only places a peer's prepare makes anything. `Err`
-    /// saying why if it names none, or any is no directory: a host of no such directory takes no
-    /// migrations, and its daemon refuses to start naming one not there.
-    pub(crate) fn cells_roots() -> Result<Vec<PathBuf>, String> {
-        let set = node_local::env::var_os("CLADEFSD_EPHEMERAL_CELLS");
-        let Some(set) = set.filter(|set| !set.is_empty()) else {
-            return Err("CLADEFSD_EPHEMERAL_CELLS names no directory for migrated cells".into());
-        };
-        let mut roots = Vec::new();
-        for entry in std::env::split_paths(&set) {
-            if entry.as_os_str().is_empty() {
-                continue;
-            }
-            let root = host_fs::canonicalize(&entry)
-                .map_err(|err| format!("CLADEFSD_EPHEMERAL_CELLS {entry:?}: {err}"))?;
-            let dir = host_fs::is_dir(&root)
-                .map_err(|err| format!("CLADEFSD_EPHEMERAL_CELLS {entry:?}: {err}"))?;
-            if !dir {
-                return Err(format!("CLADEFSD_EPHEMERAL_CELLS {entry:?} is no directory"));
-            }
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
+    /// The directories ephemeral cells migrated to this host may go in: the managed disk pool's
+    /// cell roots (`[[disks]]`).
+    fn cells_roots(daemon: &Daemon) -> Result<Vec<PathBuf>, String> {
+        let pool = daemon
+            .disk_pool()
+            .ok_or_else(|| "no managed disks configured for migrated cells".to_owned())?;
+        let roots = pool.cell_roots();
         if roots.is_empty() {
-            return Err("CLADEFSD_EPHEMERAL_CELLS names no directory for migrated cells".into());
+            return Err("no managed disks configured for migrated cells".into());
         }
         Ok(roots)
     }
@@ -2309,7 +2283,9 @@ pub(super) mod target {
             }
             crate::peers::check_migration_formats(migration, versions)?;
             // Never echoed: the host's bucket's URL is no peer's to learn (board 8437).
-            if cladefs_core::host_cell::host_bucket_url().as_deref() != Some(bucket.as_str()) {
+            if cladefs_core::host_cell::host_bucket_url_on(&daemon.host).as_deref()
+                != Some(bucket.as_str())
+            {
                 return Err(Status::failed_precondition(format!(
                     "migration {migration:x}: its bucket is not this host's"
                 )));
@@ -2356,7 +2332,7 @@ pub(super) mod target {
                     crate::disks::DiskPool::cell_path(&disk, child)
                 }
             } else {
-                let roots = cells_roots().map_err(Status::failed_precondition)?;
+                let roots = cells_roots(daemon).map_err(Status::failed_precondition)?;
                 cell_path_in_roots(&roots, &to).ok_or_else(|| {
                     let shown =
                         roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(":");
@@ -3647,13 +3623,17 @@ pub(super) mod target {
             unsafe {
                 std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
                 std::env::set_var("CLADEFSD_TOKEN", "1");
-                std::env::set_var("CLADEFSD_EPHEMERAL_CELLS", &root);
             }
+            daemon.configure_disks(std::slice::from_ref(&root)).unwrap();
             let _ = cladefs_core::bucket::set_kms_on(
                 &daemon.host,
                 Arc::new(extent_keys::testing::KnownKms),
             );
-            (ephemeral_host::open_on(&daemon.host, &root.join("ephemeral")).unwrap(), root)
+            let cells_root = daemon.disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
+            (
+                ephemeral_host::open_on(&daemon.host, &cells_root.join("ephemeral")).unwrap(),
+                cells_root,
+            )
         }
 
         /// A prepare of migration `migration` of cell 1/7, of 1/2's segment 3, to `to`, as a

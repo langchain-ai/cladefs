@@ -510,29 +510,176 @@ fn spawn(
 
     let bin = std::env::var_os("CLADEFSD_BIN").context("CLADEFSD_BIN")?;
     let log = fs::File::create(test_setup.tmp_dir.join(format!("{name}.log")))?;
-    // A host keeps cells in a bucket, `env`'s or this process's, or a file bucket of its own in
-    // the test's directory, as of placement 1, unless one is named. Not one in its memory: the
-    // cases open the cells it made in processes of their own, after it, which keep a cell's
-    // cell in the bucket its description names, and opening one whose cell the bucket lacks,
-    // its commits acknowledged, is refused (TASK-165.9), as scripts/test-e2e.sh's daemon's.
-    let named = |var: &str| {
-        env.iter().any(|(given, value)| *given == var && !value.is_empty())
-            || std::env::var_os(var).is_some_and(|value| !value.is_empty())
-    };
-    let mut command = std::process::Command::new(bin);
-    command.arg(socket).env("CLADEFSD_GRPC", socket.with_extension("control"));
-    let fixed_by_run = || {
-        (env.iter().find(|(var, _)| *var == "CLADEFSD_MEMORY"))
+    let lookup = |var: &str| -> Option<std::ffi::OsString> {
+        env.iter()
+            .rev()
+            .find(|(given, _)| *given == var)
             .map(|(_, value)| value.to_os_string())
-            .or_else(|| std::env::var_os("CLADEFSD_MEMORY"))
-            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os(var))
     };
+    let lookup_nonempty = |var: &str| lookup(var).filter(|v| !v.is_empty());
+    let lookup_str =
+        |var: &str| -> Option<String> { lookup_nonempty(var).and_then(|v| v.into_string().ok()) };
+
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(socket.to_path_buf());
+    cfg.daemon.control_socket = Some(socket.with_extension("control"));
+
+    let bucket_url = lookup_str("CLADEFSD_BUCKET").unwrap_or_else(|| {
+        let bucket = test_setup.tmp_dir.join(format!("{name}.bucket"));
+        format!("file://{}/", bucket.display())
+    });
+    cfg.bucket.url = Some(bucket_url);
+    cfg.daemon.token = Some(
+        lookup_str("CLADEFSD_TOKEN")
+            .map(|s| s.parse::<u64>().with_context(|| format!("CLADEFSD_TOKEN={s:?}")))
+            .transpose()?
+            .unwrap_or(1),
+    );
+
+    let roots: Vec<PathBuf> = match lookup_nonempty("CLADEFSD_ROOTS") {
+        Some(raw) => std::env::split_paths(&raw).collect(),
+        None => {
+            let disk_root = disk_root_for(&test_setup.tmp_dir, name);
+            fs::create_dir_all(&disk_root)?;
+            vec![disk_root]
+        }
+    };
+    cfg.disks = roots
+        .into_iter()
+        .map(|path| cladefs::config::DiskEntryConfig {
+            id: None,
+            path,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs::config::PlacementSpec::ReadWrite,
+        })
+        .collect();
+
+    // Part cache: enabled by default unless explicitly cleared (`CLADEFSD_PART_CACHE=""`).
+    let given_pc =
+        env.iter().find(|(var, _)| *var == "CLADEFSD_PART_CACHE").map(|(_, value)| *value);
+    let ours_pc = std::env::var_os("CLADEFSD_PART_CACHE");
+    let explicit_empty_pc = given_pc.is_some_and(|v| v.is_empty())
+        || (given_pc.is_none() && ours_pc.as_deref().is_some_and(|v| v.is_empty()));
+    cfg.disk.part_cache = !explicit_empty_pc;
+    if let Some(raw) = lookup_str("CLADEFSD_PART_CACHE_BYTES") {
+        cfg.disk.cache_cap = Some(
+            cladefs::config::ByteSize::parse(&raw)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_PART_CACHE_BYTES={raw:?}: {e}"))?,
+        );
+    }
+    if let Some(raw) = lookup_str("CLADEFSD_DISK_HEADROOM") {
+        cfg.disk.headroom = Some(
+            cladefs::config::HeadroomSpec::parse(&raw)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_DISK_HEADROOM={raw:?}: {e}"))?,
+        );
+    }
+    if let Some(raw) = lookup_str("CLADEFSD_DISK_BYTES") {
+        cfg.disk.cap = Some(
+            cladefs::config::ByteSize::parse(&raw)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_DISK_BYTES={raw:?}: {e}"))?,
+        );
+    }
+    if let Some(ephemeral) = lookup_nonempty("CLADEFSD_EPHEMERAL") {
+        cfg.disk.ephemeral_journal = Some(PathBuf::from(ephemeral));
+    }
+
+    let given_stats = env.iter().any(|(var, _)| *var == "CLADEFSD_STATS");
+    if let Some(stats) = stats_file(given_stats, &test_setup.tmp_dir, name) {
+        cfg.telemetry.stats_file = Some(stats);
+    } else if let Some(stats) = lookup_nonempty("CLADEFSD_STATS") {
+        cfg.telemetry.stats_file = Some(PathBuf::from(stats));
+    }
+    if let Some(metrics) = lookup_str("CLADEFSD_METRICS") {
+        cfg.telemetry.metrics = Some(metrics);
+    }
+    if let Some(traces_dir) = lookup_nonempty("CLADEFSD_READ_TRACES") {
+        cfg.telemetry.read_traces_dir = Some(PathBuf::from(traces_dir));
+    }
+    if let Some(upload_interval) = lookup_str("CLADEFSD_UPLOAD_INTERVAL") {
+        cfg.bucket.upload_interval_secs = Some(upload_interval.parse()?);
+    }
+    if let Some(upload_mem) = lookup_str("CLADEFSD_UPLOAD_MEMORY") {
+        cfg.bucket.upload_memory = Some(
+            cladefs::config::ByteSize::parse(&upload_mem)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_UPLOAD_MEMORY={upload_mem:?}: {e}"))?,
+        );
+    }
+    if let Some(addr) = lookup_str("CLADEFSD_PEER_ADDRESS") {
+        cfg.peers.address = Some(addr);
+    }
+    if let Some(peers) = lookup_str("CLADEFSD_PEERS") {
+        cfg.peers.peers =
+            peers.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    }
+    if let Some(tls) = lookup_nonempty("CLADEFSD_PEER_TLS") {
+        cfg.peers.tls_dir = Some(PathBuf::from(tls));
+    }
+    if let Some(fw) = lookup_str("CLADEFSD_FAST_WAL_BUCKET") {
+        cfg.fast_wal.bucket = Some(fw);
+    }
+    if let Some(fw_allowed) = lookup_str("CLADEFSD_FAST_WAL_ALLOWED_BUCKETS") {
+        cfg.fast_wal.allowed_buckets = fw_allowed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(fw_large) = lookup_str("CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES") {
+        cfg.fast_wal.large_extent_bytes = Some(
+            cladefs::config::ByteSize::parse(&fw_large)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES: {e}"))?,
+        );
+    }
+    if let Some(zstd) = lookup_str("CLADEFS_ZSTD_LEVEL") {
+        cfg.bucket.zstd_level = Some(zstd.parse()?);
+    }
+    if let Some(threads) = lookup_str("CLADEFSD_PAGER_THREADS") {
+        cfg.daemon.pager_threads = Some(threads.parse()?);
+    }
+    if let Some(threads) = lookup_str("CLADEFSD_BUCKET_THREADS") {
+        cfg.bucket.threads = Some(threads.parse()?);
+    }
+    if let Some(kms) = lookup_str("CLADEFS_KMS") {
+        cfg.kms.url = Some(kms);
+    }
+    if let Some(local) = lookup_str("CLADEFSD_KMS_LOCAL") {
+        cfg.kms.allow_local = Some(local == "1");
+    }
+    if let Some(delegated) = lookup_str("CLADEFSD_VM_CGROUP_DELEGATED") {
+        cfg.memory.vm_cgroup_delegated = Some(delegated == "1" || delegated == "true");
+    }
+    if let Some(headroom) = lookup_str("CLADEFSD_HEADROOM") {
+        cfg.memory.headroom = Some(
+            cladefs::config::ByteSize::parse(&headroom)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_HEADROOM={headroom:?}: {e}"))?,
+        );
+    }
+    if let Some(floor) =
+        lookup_str("CLADEFSD_FLOOR").or_else(|| lookup_str("CLADEFSD_MEMORY_FLOOR"))
+    {
+        cfg.memory.floor = Some(
+            cladefs::config::ByteSize::parse(&floor)
+                .map_err(|e| anyhow::anyhow!("CLADEFSD_FLOOR={floor:?}: {e}"))?,
+        );
+    }
+
+    let mut command = std::process::Command::new(bin);
+    let fixed_by_run = || lookup_nonempty("CLADEFSD_MEMORY");
     match (memory, fixed_by_run()) {
         (Memory::Fixed(bytes), _) => {
-            command.arg(bytes.to_string());
+            cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
-        (Memory::Production | Memory::Host(_), Some(bytes)) => {
-            command.arg(bytes);
+        (Memory::Production | Memory::Host(_), Some(raw)) => {
+            let s = raw.to_string_lossy();
+            cfg.memory.bytes = Some(
+                cladefs::config::ByteSize::parse(&s)
+                    .map_err(|e| anyhow::anyhow!("CLADEFSD_MEMORY={s:?}: {e}"))?,
+            );
         }
         (Memory::Production, None) => {}
         #[cfg(target_os = "linux")]
@@ -541,31 +688,14 @@ fn spawn(
         }
         #[cfg(not(target_os = "linux"))]
         (Memory::Host(bytes), None) => {
-            command.arg(bytes.to_string());
+            cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
     }
-    if !named("CLADEFSD_BUCKET") {
-        let bucket = test_setup.tmp_dir.join(format!("{name}.bucket"));
-        command.env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()));
-    }
-    if !named("CLADEFSD_TOKEN") {
-        command.env("CLADEFSD_TOKEN", "1");
-    }
-    let given = env.iter().find(|(var, _)| *var == "CLADEFSD_PART_CACHE").map(|(_, value)| *value);
-    let ours = std::env::var_os("CLADEFSD_PART_CACHE");
-    if let Some(cache) = part_cache(given, ours.as_deref(), &test_setup.tmp_dir, name) {
-        fs::create_dir_all(&cache)?;
-        command.env("CLADEFSD_PART_CACHE", cache);
-    }
-    let given = env.iter().any(|(var, _)| *var == "CLADEFSD_STATS");
-    if let Some(stats) = stats_file(given, &test_setup.tmp_dir, name) {
-        command.env("CLADEFSD_STATS", stats);
-    }
-    if !env.iter().any(|(var, _)| *var == "CLADEFSD_ROOTS") {
-        let disk_root = disk_root_for(&test_setup.tmp_dir, name);
-        fs::create_dir_all(&disk_root)?;
-        command.env("CLADEFSD_ROOTS", &disk_root);
-    }
+    let config_path = test_setup.tmp_dir.join(format!("{name}.toml"));
+    fs::write(&config_path, cfg.to_toml_string().map_err(anyhow::Error::msg)?)?;
+    command.args(["--config", config_path.to_str().context("config path utf-8")?]);
+    // Forward remaining test/secret env vars (e.g. CLADEFS_BUCKET_LATENCY_MS, CLADEFS_MASTER_KEY,
+    // AWS_*, FAILPOINTS).
     let mut daemon = command.envs(env.iter().copied()).stderr(log).spawn()?;
     let pid = daemon.id();
     let stop_on_err = |daemon: &mut std::process::Child| {
@@ -597,6 +727,7 @@ fn spawn(
 /// `CLADEFSD_PART_CACHE` is said, `given` the daemon or `ours` this process, which it then takes as
 /// it is, empty for none. Without one, a fork paged in what it inherited from the bucket a ranged
 /// GET at a time: forked-dax 0.304 in the perf gate, 0.849 with it (TASK-164.12, GCE r790, r792).
+#[cfg(test)]
 fn part_cache(
     given: Option<&std::ffi::OsStr>,
     ours: Option<&std::ffi::OsStr>,

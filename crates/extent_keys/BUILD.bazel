@@ -16,6 +16,7 @@ filegroup(
 
 _COMMON_DEPS = [
     "//crates/base32_id",
+    "//crates/cladefs_config",
     "//crates/formats",
     "//crates/fprint",
     "//crates/node_local",

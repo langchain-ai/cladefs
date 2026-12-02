@@ -63,6 +63,22 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Builds logging settings directly from TOML `[telemetry]` (`log_format`, `log_level`).
+    pub fn from_telemetry(telemetry: &cladefs_config::TelemetryConfig) -> Result<Self, String> {
+        let mut settings = Self::default();
+        match telemetry.log_format.as_deref() {
+            None | Some("" | "text") => {}
+            Some("json") => settings.format = Format::Json,
+            Some(other) => {
+                return Err(format!("telemetry.log_format is text or json, not {other:?}"));
+            }
+        }
+        if let Some(levels) = &telemetry.log_level {
+            settings.set_levels(levels)?;
+        }
+        Ok(settings)
+    }
+
     /// What this process's environment says.
     pub fn from_env() -> Result<Self, String> {
         // Unset, or not UTF-8, which no value it takes is: none.
@@ -125,6 +141,13 @@ impl Settings {
     fn max_level(&self) -> log::LevelFilter {
         self.targets.iter().map(|&(_, level)| level).fold(self.level, std::cmp::max)
     }
+}
+
+/// Logs to standard error from now on, using TOML `[telemetry]` settings, unless the process has
+/// a log already.
+pub fn to_stderr_with(telemetry: &cladefs_config::TelemetryConfig) -> anyhow::Result<()> {
+    install(Settings::from_telemetry(telemetry).map_err(anyhow::Error::msg)?)?;
+    Ok(())
 }
 
 /// Logs to standard error from now on, as the environment says ([`Settings::from_env`]), unless the

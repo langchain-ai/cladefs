@@ -724,10 +724,13 @@ fn stop_on_signals() -> Result<Arc<Stop>, String> {
 /// buckets, the root's and every copy (board 8483, `bucket_cell::bucket_kms::rotate_recorded`),
 /// saying what it did on standard error; failing, once it went over every tenant, if it left any
 /// under none of them, or a copy of the registry unwritten.
-async fn rotate_master_key(bucket: &RoutedBucket) -> Result<(), String> {
+async fn rotate_master_key(
+    bucket: &RoutedBucket,
+    vars: &extent_keys::kms::vars::Vars,
+) -> Result<(), String> {
     use bucket_cell::bucket_kms::{Recorded, Rotated};
     use extent_keys::kms::master::{MASTER_KEY_FILE_VAR, MASTER_KEY_VAR, MasterKeys};
-    let keys = MasterKeys::from_env()?.ok_or_else(|| {
+    let keys = MasterKeys::from_vars(vars)?.ok_or_else(|| {
         format!(
             "--rotate-master-key: neither {MASTER_KEY_VAR} nor {MASTER_KEY_FILE_VAR} gives a \
              master key: the newest first, then those to rotate from"
@@ -1264,136 +1267,10 @@ compile_error!(
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[derive(Default, serde::Deserialize)]
-struct TomlFile {
-    #[serde(default)]
-    bucket: TomlBucket,
-    #[serde(default)]
-    buckets: BTreeMap<u16, BTreeMap<String, String>>,
-    #[serde(default)]
-    kms: TomlKms,
-    #[serde(default)]
-    gc: TomlGc,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct TomlBucket {
-    #[serde(default)]
-    url: Option<String>,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct TomlKms {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    master_key: Option<String>,
-    #[serde(default)]
-    master_key_file: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TomlByteSize(u64);
-
-impl TomlByteSize {
-    fn parse_str(raw: &str) -> Result<Self, String> {
-        let s = raw.trim();
-        if s.is_empty() {
-            return Err("empty byte size".to_owned());
-        }
-        let split =
-            s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '_').unwrap_or(s.len());
-        let (num_str, unit_raw) = s.split_at(split);
-        let num_clean: String = num_str.chars().filter(|&c| c != '_').collect();
-        let unit = unit_raw.trim().to_ascii_lowercase();
-        let multiplier: u64 = match unit.as_str() {
-            "" | "b" => 1,
-            "k" | "kb" => 1_000,
-            "ki" | "kib" => 1 << 10,
-            "m" | "mb" => 1_000_000,
-            "mi" | "mib" => 1 << 20,
-            "g" | "gb" => 1_000_000_000,
-            "gi" | "gib" => 1 << 30,
-            "t" | "tb" => 1_000_000_000_000,
-            "ti" | "tib" => 1 << 40,
-            _ => return Err(format!("unknown byte size unit {unit_raw:?} in {raw:?}")),
-        };
-        if num_clean.contains('.') {
-            let val: f64 =
-                num_clean.parse().map_err(|err| format!("invalid byte size {raw:?}: {err}"))?;
-            if !val.is_finite() || val < 0.0 {
-                return Err(format!("invalid byte size {raw:?}"));
-            }
-            let bytes = val * (multiplier as f64);
-            if !bytes.is_finite() || bytes > (u64::MAX as f64) {
-                return Err(format!("byte size overflows u64: {raw:?}"));
-            }
-            Ok(Self(bytes.round() as u64))
-        } else {
-            let val: u64 =
-                num_clean.parse().map_err(|err| format!("invalid byte size {raw:?}: {err}"))?;
-            val.checked_mul(multiplier)
-                .map(Self)
-                .ok_or_else(|| format!("byte size overflows u64: {raw:?}"))
-        }
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for TomlByteSize {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = TomlByteSize;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a non-negative byte integer or size string like \"1GiB\"")
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(TomlByteSize(v))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                u64::try_from(v)
-                    .map(TomlByteSize)
-                    .map_err(|_| E::custom(format!("negative byte size {v}")))
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                TomlByteSize::parse_str(v).map_err(E::custom)
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-#[derive(Default, serde::Deserialize)]
-struct TomlGc {
-    #[serde(default)]
-    bucket: Option<String>,
-    #[serde(default)]
-    every_secs: Option<u64>,
-    #[serde(default)]
-    at_once: Option<usize>,
-    #[serde(default)]
-    lease_secs: Option<u64>,
-    #[serde(default)]
-    metrics_file: Option<PathBuf>,
-    #[serde(default)]
-    report_file: Option<PathBuf>,
-    #[serde(default)]
-    max_delete_objects: Option<u64>,
-    #[serde(default)]
-    max_delete_bytes: Option<TomlByteSize>,
-    #[serde(default)]
-    max_requests_per_second: Option<f64>,
-    #[serde(default)]
-    max_refused_passes: Option<usize>,
-}
-
-/// Loads `--config PATH` / `-c PATH` / `CLADEFS_CONFIG` if specified, applies KMS/bucket
-/// overrides before threads start, and returns the remaining CLI args with TOML defaults filled in.
-fn load_toml_args(raw: Vec<String>) -> Result<Vec<String>, String> {
+/// Loads `--config PATH` / `-c PATH` / `CLADEFS_CONFIG` if specified using the shared
+/// [`cladefs_config::Config`] schema, and returns `(remaining_cli_args, config)` without mutating
+/// the process environment.
+fn load_toml_args(raw: Vec<String>) -> Result<(Vec<String>, cladefs_config::Config), String> {
     let mut rest = Vec::with_capacity(raw.len());
     let mut config_path: Option<PathBuf> = None;
     let mut it = raw.into_iter();
@@ -1410,36 +1287,18 @@ fn load_toml_args(raw: Vec<String>) -> Result<Vec<String>, String> {
         }
     }
     if config_path.is_none() {
-        config_path =
-            std::env::var_os("CLADEFS_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from);
+        config_path = std::env::var_os(cladefs_config::CONFIG_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
     }
     let Some(path) = config_path else {
-        return Ok(rest);
+        return Ok((rest, cladefs_config::Config::default()));
     };
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| format!("reading config {}: {err}", path.display()))?;
-    let cfg: TomlFile =
-        toml::from_str(&text).map_err(|err| format!("parsing config {}: {err}", path.display()))?;
-    // SAFETY: called at process startup in `main` before any threads or Tokio runtime are spawned.
-    let set = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
-    if let Some(url) = &cfg.kms.url {
-        set("CLADEFS_KMS", url);
-    }
-    if let Some(key) = &cfg.kms.master_key {
-        set("CLADEFS_MASTER_KEY", key);
-    }
-    if let Some(file) = &cfg.kms.master_key_file {
-        set("CLADEFS_MASTER_KEY_FILE", &file.to_string_lossy());
-    }
-    for (num, vars) in &cfg.buckets {
-        for (k, v) in vars {
-            set(&format!("CLADEFSD_BUCKET_{num}_{}", k.to_ascii_uppercase()), v);
-        }
-    }
+    let cfg = cladefs_config::Config::from_toml_file(&path)?;
     let has_url = rest.first().is_some_and(|a| !a.starts_with("--"));
     let mut effective = Vec::new();
     if !has_url {
-        let url = cfg.gc.bucket.or(cfg.bucket.url).ok_or_else(|| {
+        let url = cfg.gc.bucket.clone().or_else(|| cfg.bucket.url.clone()).ok_or_else(|| {
             format!("config {} sets neither gc.bucket nor bucket.url", path.display())
         })?;
         effective.push(url);
@@ -1495,7 +1354,7 @@ fn load_toml_args(raw: Vec<String>) -> Result<Vec<String>, String> {
             && !has_flag("--max-delete-bytes")
         {
             effective.push("--max-delete-bytes".into());
-            effective.push(max_bytes.0.to_string());
+            effective.push(max_bytes.bytes().to_string());
         }
         if let Some(rps) = cfg.gc.max_requests_per_second
             && !has_flag("--max-requests-per-second")
@@ -1511,11 +1370,11 @@ fn load_toml_args(raw: Vec<String>) -> Result<Vec<String>, String> {
         }
     }
     effective.extend(rest);
-    Ok(effective)
+    Ok((effective, cfg))
 }
 
 fn main() -> Result<(), String> {
-    let args = load_toml_args(std::env::args().skip(1).collect())?;
+    let (args, cfg) = load_toml_args(std::env::args().skip(1).collect())?;
     let Args { url, command } = parse(args.into_iter())?;
     // cladefs: before any thread starts, which would take them else (board 8513). Nothing asks
     // the others' stops: SIGTERM and SIGINT end them as ever, as they hold no lease.
@@ -1528,8 +1387,9 @@ fn main() -> Result<(), String> {
     // cladefs: its passes' requests of other buckets' cells go there (TASK-633.7): a child's pass
     // retires its reference, under its parent's cell, in its parent's bucket, and a parent's pass
     // reads its children's heads in theirs. One filtered snapshot shared across the run (board
-    // 9684).
-    let resolve = Arc::new(bucket_cell::object_bucket::Registered::from_env());
+    // 9684), combining TOML `[buckets.<N>]` overrides with ambient cloud credentials.
+    let resolve = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(&cfg));
+    let kms_vars = extent_keys::kms::vars::Vars::from_config_and_env(&cfg)?;
     let bucket = Arc::new(resolve.open_url(&url)?.routed(resolve.clone()));
     // Of a thread a core: a sweep's passes run on them at once (TASK-395.15).
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1587,7 +1447,7 @@ fn main() -> Result<(), String> {
             }
             Command::DeleteCell { cell, .. } => delete_cell(&*own, cell).await,
             Command::DeleteTenant { tenant } => delete_tenant(&bucket, own_num, tenant).await,
-            Command::RotateMasterKey => rotate_master_key(&bucket).await,
+            Command::RotateMasterKey => rotate_master_key(&bucket, &kms_vars).await,
             Command::Usage { tenant } => {
                 say_usage(&*own, own_num, tenant, &mut std::io::stdout().lock()).await
             }
@@ -2029,7 +1889,7 @@ max_refused_passes = 3
         .unwrap();
         let cfg_arg = cfg_path.to_str().unwrap().to_owned();
 
-        let normal_args = load_toml_args(vec!["--config".into(), cfg_arg.clone()]).unwrap();
+        let (normal_args, _cfg) = load_toml_args(vec!["--config".into(), cfg_arg.clone()]).unwrap();
         let normal_cmd = parse(normal_args.into_iter()).unwrap().command;
         match normal_cmd {
             Command::Collect { every, mode, run, .. } => {
@@ -2042,7 +1902,7 @@ max_refused_passes = 3
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let dry_args =
+        let (dry_args, _cfg) =
             load_toml_args(vec!["--config".into(), cfg_arg, "--dry-run".into()]).unwrap();
         let dry_cmd = parse(dry_args.into_iter()).unwrap().command;
         match dry_cmd {

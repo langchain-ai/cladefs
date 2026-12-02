@@ -33,6 +33,7 @@ pub struct Host {
     pub(crate) footprints: crate::footprint::State,
     pub(crate) uploaders: tokio::sync::watch::Sender<usize>,
     pub(crate) bucket_runtime: crate::upload::BucketRuntime,
+    pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
     pub(crate) left_unmade: Mutex<HashSet<PathBuf>>,
@@ -57,6 +58,7 @@ impl Host {
             footprints: crate::footprint::State::new(),
             uploaders: tokio::sync::watch::channel(0).0,
             bucket_runtime: crate::upload::BucketRuntime::new(),
+            bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
             hot_budget: crate::hot_budget::HotBudget::new(),
             left_unmade: Mutex::new(HashSet::new()),
@@ -77,6 +79,12 @@ impl Host {
     /// The underlying `bucket_cell::Host`.
     pub fn bucket(&self) -> &Arc<bucket_cell::Host> {
         &self.bucket
+    }
+
+    /// Configures the worker thread count for this host's `cladefs bucket` runtime (from TOML
+    /// `[bucket].threads`, clamped to `1..=64`). Must be called before the bucket runtime starts.
+    pub fn set_bucket_threads(&self, threads: usize) {
+        self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// This host's shared cell page cache, created on first use.

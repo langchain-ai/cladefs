@@ -14,75 +14,12 @@
 //! cell directory in memory has a disk of its own, of a capacity a test gives it, which refuses
 //! what would pass it with `ENOSPC`, as a full filesystem does ([`HostDisk::in_memory`]).
 
+pub use cladefs_config::{DiskHeadroom, DiskPlacement, DiskPolicy};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
-
-/// What the disk governor leaves free of a filesystem (bytes or percentage of the disk).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiskHeadroom {
-    /// Fixed number of bytes left free.
-    Bytes(u64),
-    /// Percentage (`0..100`) of the filesystem (or cap) left free.
-    Percent(u64),
-}
-
-impl DiskHeadroom {
-    /// Computes the headroom in bytes for a capacity of `size` bytes, falling back to the
-    /// default when `set` is `None`: on Linux, a host's own disk, 5% of `size`, at least 4 GiB
-    /// (the user, 2026-11-18); on macOS, a developer's working disk, whose APFS volumes share one
-    /// container's space and often most of it, 8 GiB (the user, 2026-11-27: 5% of a 1.8 TiB disk
-    /// was 93 GiB, more than it had free, and the daemon refused every cell); half of `size` at
-    /// most.
-    pub fn resolve(size: u64, set: Option<Self>) -> u64 {
-        match set {
-            Some(Self::Bytes(bytes)) => bytes,
-            Some(Self::Percent(percent)) => ((u128::from(size) * u128::from(percent)) / 100) as u64,
-            None if cfg!(target_os = "macos") => (8u64 << 30).min(size / 2),
-            None => (size / 20).max(4 << 30).min(size / 2),
-        }
-    }
-}
-
-/// Administrative placement/write policy for a managed host disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DiskPlacement {
-    /// Normal operation: accepts new cells, writes, and part-cache fills.
-    #[default]
-    ReadWrite = 0,
-    /// Draining: no new cells are placed on this disk, while existing cells keep running.
-    Drain = 1,
-    /// Read-only: refuses new cells, cell writes, and part-cache fills; reads still serve.
-    ReadOnly = 2,
-}
-
-impl DiskPlacement {
-    /// Encodes as numeric gauge value (`0=read_write, 1=drain, 2=read_only`).
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Decodes from its numeric representation, defaulting to `ReadWrite`.
-    pub const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Drain,
-            2 => Self::ReadOnly,
-            _ => Self::ReadWrite,
-        }
-    }
-
-    /// Human-readable name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadWrite => "read_write",
-            Self::Drain => "drain",
-            Self::ReadOnly => "read_only",
-        }
-    }
-}
 
 /// Runtime health state of a host disk, driven by `fstatvfs` sampling and part-cache I/O probes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,23 +61,6 @@ impl DiskHealthState {
             Self::Returning => "returning",
         }
     }
-}
-
-/// Per-disk governance policy configured from TOML or updated live at runtime.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DiskPolicy {
-    /// Optional human-readable disk identifier (e.g. `"nvme0"`).
-    pub id: Option<String>,
-    /// Hard ceiling in bytes on `cells + reserve + pledged + cache` for this disk (`None` = uncapped).
-    pub cap: Option<u64>,
-    /// Per-disk headroom override (`None` = inherit global default).
-    pub headroom: Option<DiskHeadroom>,
-    /// Hard ceiling in bytes on the part-cache shard on this disk (`None` = uncapped).
-    pub cache_cap: Option<u64>,
-    /// Explicit per-disk dirty-page hard ceiling in `local_cell::pages` (`None` = auto-divided).
-    pub dirty_budget: Option<u64>,
-    /// Placement / write mode for this disk.
-    pub placement: DiskPlacement,
 }
 
 /// Consecutive `fstatvfs` sample failures required before transitioning a disk from `Suspect` to

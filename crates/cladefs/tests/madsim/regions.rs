@@ -405,20 +405,14 @@ impl Regions {
                 let region = region_of(host);
                 let kms = &kmses[usize::from(region) - 1];
                 let root = Path::new(ROOTS).join(format!("host{host}"));
-                let mut vars = vec![
-                    ("CLADEFS_KMS", own_kms[usize::from(region) - 1].clone()),
-                    ("CLADEFSD_PEER_ADDRESS", peer(host).to_string()),
-                    ("CLADEFSD_PEERS", peers.join(",")),
-                    (
-                        "CLADEFSD_PEER_TLS",
-                        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls").to_owned(),
-                    ),
-                    ("CLADEFSD_PART_CACHE", root.join("cache").display().to_string()),
-                ];
-                if kms.local[usize::from((host - 1) % HOSTS_EACH)] {
-                    vars.push(("CLADEFSD_KMS_LOCAL", "1".to_owned()));
-                }
-                let home = Home::At { url: url_of(region), vars };
+                let home = Home::At {
+                    url: url_of(region),
+                    kms_url: Some(own_kms[usize::from(region) - 1].clone()),
+                    allow_local: kms.local[usize::from((host - 1) % HOSTS_EACH)],
+                    peer_address: Some(peer(host).to_string()),
+                    peers: peers.clone(),
+                    part_cache: true,
+                };
                 handle
                     .create_node()
                     .name(format!("host{host}"))

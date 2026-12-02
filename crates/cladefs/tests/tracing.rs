@@ -145,20 +145,44 @@ fn unanswering() -> String {
 /// of its spans, OpenTelemetry's variables naming `endpoint` the collector, every trace kept;
 /// cladefs: its environment `env` besides.
 fn daemon(socket: &Path, traces: Option<&str>, endpoint: &str, env: &[(&str, &str)]) -> KillOnDrop {
+    let dir = socket.parent().unwrap();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(socket.to_path_buf());
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: dir.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    if let Some(traces) = traces {
+        cfg.telemetry.otlp = match traces {
+            "otlp" => true,
+            "off" => false,
+            other => panic!("unexpected traces mode {other:?}"),
+        };
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+    for (name, value) in env {
+        match *name {
+            "CLADEFSD_DRAIN" => cfg.daemon.drain_secs = Some(value.parse().unwrap()),
+            "CLADEFSD_GRPC" => cfg.daemon.control_socket = Some(std::path::PathBuf::from(value)),
+            other => {
+                command.env(other, value);
+            }
+        }
+    }
+    let config_path = dir.join("cladefs.toml");
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
     command
-        .arg(socket)
-        .env("CLADEFSD_ROOTS", socket.parent().unwrap())
-        .env("CLADEFSD_BUCKET", "memory:///cells")
-        .env("CLADEFSD_TOKEN", "1")
+        .args(["--config", config_path.to_str().unwrap()])
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
         .env("OTEL_TRACES_SAMPLER", "always_on")
-        .env_remove("OTEL_SERVICE_NAME")
-        .envs(env.iter().copied());
-    match traces {
-        Some(traces) => command.env("CLADEFSD_TRACES", traces),
-        None => command.env_remove("CLADEFSD_TRACES"),
-    };
+        .env_remove("OTEL_SERVICE_NAME");
     let daemon = KillOnDrop(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     while std::os::unix::net::UnixStream::connect(socket).is_err() {

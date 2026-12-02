@@ -339,27 +339,8 @@ pub struct DiskConfig {
 
 impl DiskConfig {
     /// Builds a [`DiskConfig`] from the TOML `[disk]` section.
-    pub fn from_toml(cfg: &cladefs_core::config::DiskDefaultsConfig) -> Self {
+    pub fn from_toml(cfg: &cladefs_config::DiskDefaultsConfig) -> Self {
         Self { headroom: cfg.headroom.map(|h| h.0), fixed: cfg.cap.map(|c| c.bytes()) }
-    }
-
-    /// As the environment says it: refused, naming the variable, if it says what isn't one.
-    pub fn from_env() -> Result<Self, String> {
-        // Unset, or not UTF-8, which no value it takes is: none.
-        let var = |name| node_local::env::var(name).ok();
-        let headroom = crate::governor::disk_headroom_of(var("CLADEFSD_DISK_HEADROOM").as_deref())?;
-        let fixed = match var("CLADEFSD_DISK_BYTES").filter(|value| !value.is_empty()) {
-            None => None,
-            Some(bytes) => match bytes.parse() {
-                Ok(0) | Err(_) => {
-                    return Err(format!(
-                        "CLADEFSD_DISK_BYTES must be a positive number of bytes: {bytes:?}"
-                    ));
-                }
-                Ok(bytes) => Some(bytes),
-            },
-        };
-        Ok(Self { headroom, fixed })
     }
 }
 
@@ -788,10 +769,11 @@ mod tests {
     #[test]
     fn the_governor_sizes_the_cache_to_what_cells_leave_and_urges_under_pressure() {
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
-        // the environment yet.
-        unsafe { std::env::set_var("CLADEFSD_PART_CACHE", dir.path().join("cache")) };
-        std::fs::create_dir(dir.path().join("cache")).unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir(&cache_dir).unwrap();
+        Daemon::process()
+            .configure_part_cache(&[cache_dir], crate::storage::DEFAULT_PART_CACHE_BYTES)
+            .unwrap();
         let cache = crate::storage::part_cache(Daemon::process()).unwrap().unwrap();
         let disk = cache.disk().clone();
         let cell_dir = dir.path().join("store");

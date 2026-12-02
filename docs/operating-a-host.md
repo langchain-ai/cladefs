@@ -5,11 +5,25 @@ bucket and the placement it must be given, encryption, and what a VM process's e
 The VM manager's side, the control API call by call, is `integrator-guide.md`; upgrades are
 `upgrading-a-host.md`; how the daemon works is `architecture.md`.
 
-## Configuration (TOML)
+## Configuration (three-tier model)
 
-`cladefsd`, `cladefs-gc`, and `cladefsctl` read a single TOML configuration file
-via `--config PATH` / `-c PATH` or `CLADEFS_CONFIG=PATH`. See
-[`docs/cladefs.example.toml`](cladefs.example.toml) for every section and option.
+Configuration is strictly separated into three tiers:
+
+1. **Bucket (at format/add time):** cluster-wide invariants whose accidental mismatch across nodes
+   could corrupt data or render keys unreadable live in the bucket itself (`identity`, the
+   `buckets` registry including each bucket's pinned `kms` or `master_key_id`, and the `formats`
+   storage-version ratchet). `cladefsctl format-bucket` / `add-bucket` record them, and `cladefsd`
+   enforces the home bucket's pinned KMS and format gates at boot.
+2. **TOML (`cladefs.toml`):** all host-local daemon, CLI, and GC settings live in a single TOML
+   file passed via `--config PATH` / `-c PATH` or `CLADEFS_CONFIG=PATH` (strictly validated with
+   `deny_unknown_fields`). See [`docs/cladefs.example.toml`](cladefs.example.toml) for every
+   section and option.
+3. **Environment variables:** strictly reserved for external ecosystem standards (`AWS_*`,
+   `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`, HTTP proxies), secret/credential injection
+   (`CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE`, `CLADEFS_KMS_OPENBAO_TOKEN`,
+   `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`,
+   `CLADEFSD_BUCKET_<N>_*`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/chaos hooks
+   (`FAILPOINTS`, `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`).
 
 ```sh
 cladefsd --config /etc/cladefs/cladefs.toml
@@ -23,30 +37,27 @@ In a TOML config, `[[disks]]` declares the host's managed disk pool:
 [[disks]]
 id = "nvme0"
 path = "/mnt/nvme0/cladefs"
-cap_bytes = "1TiB"           # optional hard byte cap on this disk
+cap = "1TiB"                 # optional hard byte cap on this disk
 headroom = "5%"              # bytes or percentage kept free (overrides [disk].headroom)
-cache_cap_bytes = "512GiB"   # optional cap on this disk's part-cache shard
-dirty_budget_bytes = "256MiB"# optional per-disk cell page-cache dirty budget
+cache_cap = "512GiB"         # optional cap on this disk's part-cache shard
+dirty_budget = "256MiB"      # optional per-disk cell page-cache dirty budget
 placement = "read_write"     # read_write | drain | read_only
 ```
 
 `cladefsd` owns the on-disk layout under each disk root (`<path>/cells/<TENANT>/<CELL>`,
-`<path>/part-cache/`, `<path>/replicas/`) and chooses which disk holds each new cell based on
+`<path>/part-cache/`) and chooses which disk holds each new cell based on
 placement mode, health state, and remaining spare capacity. Callers never pass host filesystem paths
 to control RPCs (`CreateCell`, `ForkCell`, `ImportImage`, `Grant`, `MigrateEphemeralCell`, etc.) — every cell
 is addressed by `(tenant, cell)` alone.
-
-Legacy `CLADEFSD_*` environment variables remain supported for compatibility and override TOML
-settings only when no `--config` file is passed.
 
 ## The daemon's memory
 
 DAX moves the guests' file pages out of their RAM into
 the daemon's (TASK-50.3). Its physical memory is a page cache, governed
 (TASK-358): as much of the host's memory as is free, less a headroom
-(`CLADEFSD_HEADROOM` bytes, by default a sixteenth of the host's or cgroup's
+(`[memory].headroom_bytes`, by default a sixteenth of the host's or cgroup's
 limit, 1 GiB at least and half the limit at most), never below a shared working-set
-floor (`CLADEFSD_MEMORY_FLOOR` bytes, by default an eighth of the limit: e.g.
+floor (`[memory].floor_bytes`, by default an eighth of the limit: e.g.
 ~3.5 GiB on a 28 GiB host, 8 GiB on a 64 GiB host). On a soft `MemAvailable` dip
 without kernel memory pressure, the governor sheds derived caches, spare slabs,
 and idle (unmapped) extents and stops growing without evicting actively mapped
@@ -59,7 +70,7 @@ connected VMs' anonymous RAM under one MGLRU + swap aging clock:
 - **Fail-hard startup prerequisites:** governed `cladefsd` refuses to start unless
   Linux 6.5+ `cachestat(2)` works, MGLRU is enabled (`/sys/kernel/mm/lru_gen/enabled != 0`),
   `SwapTotal >= floor`, `/sys/fs/cgroup` is writable, and the daemon holds `CAP_DAC_OVERRIDE`
-  (or `CLADEFSD_VM_CGROUP_DELEGATED=1` / `[memory].vm_cgroup_delegated = true` when VM cgroups
+  (or `[memory].vm_cgroup_delegated = true` when VM cgroups
   are delegated to `cladefsd`'s user). Run `cladefsd --setup-host` as root (`ExecStartPre=+`)
   to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.
 - **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent
@@ -91,20 +102,20 @@ and writes pages before mapping them to a VM. So the daemon's cgroup is charged
 for every VM's cached file pages, and the VMs' cgroups are not: give the
 daemon a cgroup of its own whose `memory.max` holds `MEMORY_BYTES` and its heap
 (the open cells' metadata, the connections' buffers, the uploads in flight), and limit tenants through the control API, as cgroups cannot see them apart.
-A bucket behind costs the heap no more than its upload memory, `CLADEFSD_UPLOAD_MEMORY`
+A bucket behind costs the heap no more than its upload memory, `[memory].upload_memory_bytes`
 (512 MiB by default): what waits is on the host's disk (backlog doc-7, Uploads, Memory); on the test host
 a docker build's backlog held the daemon's anonymous memory to 718 MB, against 5.9 GB before (TASK-317). A
 memory.max under that is met by the cgroup's OOM killer, not by eviction:
-lower `MEMORY_BYTES` or the total limit instead.
+lower `[memory].bytes` or the total limit instead.
 
 ## The host's disk
 
 Governed as the memory is (backlog doc-22): every filesystem the daemon keeps
 cell directories or its part cache on is the daemon's but for a headroom
-(`CLADEFSD_DISK_HEADROOM`, bytes or `N%`; by default a twentieth of the
+(`[disk].headroom` or per-disk `[[disks]].headroom`, bytes or `N%`; by default a twentieth of the
 filesystem, 4 GiB at least, half of it at most; on macOS 8 GiB, a developer's
-working disk), and, if `CLADEFSD_DISK_BYTES`
-is set, no more than that on all of them together. A disk governor looks at
+working disk), and, if `[disk].cap` (or `[[disks]].cap`)
+is set, no more than that. A disk governor looks at
 each filesystem every 100 ms (`fstatvfs`), and at once when a write is refused:
 what the daemon may keep there, its allowance, is what it holds and what is
 free, less the headroom and what it holds not yet on the disk. A machine given
@@ -117,10 +128,10 @@ what the part cache keeps. Nothing walks a directory to count it but once, as a
 tenant is granted, and as a cell is opened by this process after another had it
 (TASK-539.5). `GetTenantDisk` and `/metrics` read those counts.
 
-The cells come first. The part cache (`CLADEFSD_PART_CACHE`, one or more colon-separated
-directories or glob patterns such as `/mnt/nvme*/cladefsd/part-cache` across JBOD disks), copies
+The cells come first. The part cache (`[disk].part_cache = true`, keeping one `<disk>/part-cache`
+shard on every `[[disks]]` entry), copies
 of the bucket's objects that any tenant's cells read, which is no tenant's, keeps what the cells
-leave of each disk's allowance, `CLADEFSD_PART_CACHE_BYTES` at most across all shards if set, and
+leave of each disk's allowance, `[disk].cache_cap` (or `[[disks]].cache_cap`) at most if set, and
 gives it back at once as they need it, least recently read first. Put one part-cache shard on
 every JBOD disk that holds cell directories so acknowledged WAL segments adopt in place via
 zero-copy `rename(2)` without `EXDEV`; objects fetched from the bucket distribute across healthy
@@ -138,31 +149,28 @@ full disk; the daemon and every cell go on.
 Declare each independent NVMe filesystem as a `[[disks]]` entry in the TOML config (no RAID0
 required). Each disk gets:
 
-- **Automatic placement & layout:** `<path>/cells/<TENANT>/<CELL>`, `<path>/part-cache/`, and
-  `<path>/replicas/` (unless overridden in `[cache]` / `[peers]`).
-- **Per-disk hard caps & headroom:** `cap_bytes` caps total cladefs footprint + part cache on that
-  disk; `headroom` overrides the global `[disk].headroom` per disk; when `[disk].max_bytes`
-  (`CLADEFSD_DISK_BYTES`) is set without per-disk caps, the global cap is apportioned across disks
-  proportionally to each disk's effective capacity (`apportion_cap`).
-- **Per-disk part-cache cap & weighting:** `cache_cap_bytes` caps the part-cache shard on that disk;
-  shards are weighted by effective capacity (`min(fs_size, cap_bytes)`), and `drain` / `read_only`
-  disks stop accepting new part-cache fills while continuing to serve hits.
-- **Per-disk dirty-page budget & flusher:** `dirty_budget_bytes` caps dirty `PageCache` pages on
+- **Automatic placement & layout:** `<path>/cells/<TENANT>/<CELL>` and `<path>/part-cache/`.
+- **Per-disk hard caps & headroom:** `cap` caps total cladefs footprint + part cache on that
+  disk; `headroom` overrides the global `[disk].headroom` per disk; when `[disk].cap` is set
+  without per-disk caps, the global cap is apportioned across disks proportionally to each disk's
+  effective capacity (`apportion_cap`).
+- **Per-disk part-cache cap & weighting:** `cache_cap` caps the part-cache shard on that disk;
+  shards are weighted by effective capacity (`min(fs_size, cap)`), and `read_only` disks stop
+  accepting new part-cache fills while continuing to serve hits.
+- **Per-disk dirty-page budget & flusher:** `dirty_budget` caps dirty `PageCache` pages on
   that disk's dedicated `DiskFlusher` thread.
 - **Placement modes & runtime health:** `placement` is `read_write` (new cells + writes + fills),
-  `drain` (no new cells or fills; existing cells still writable), or `read_only` (writes refused
-  with `ENOSPC`; reads continue). Runtime I/O health (`online` / `suspect` / `offline` / `returning`)
-  tracks consecutive I/O failures and isolates failing drives automatically.
+  `drain` (no new cells; existing cells and part-cache fills continue), or `read_only` (writes and
+  fills refused with `ENOSPC`; reads continue). Runtime I/O health (`online` / `suspect` /
+  `offline` / `returning`) tracks consecutive I/O failures and isolates failing drives automatically.
 - **Runtime control & metrics:** inspect disks with `cladefsctl disks` (`ListDisks`) and adjust
   caps, headroom, dirty budget, or placement at runtime with `cladefsctl set-disk ID ...`
   (`SetDiskGovernance`). `/metrics` exposes `cladefsd_host_disk_cap_bytes`,
   `cladefsd_host_disk_cache_cap_bytes`, `cladefsd_host_disk_state`, and
   `cladefsd_host_disk_placement` alongside the existing per-disk footprint/allowance gauges.
 
-Without a TOML config, legacy `CLADEFSD_ROOTS` / `CLADEFSD_PART_CACHE` / `CLADEFSD_REPLICAS` /
-`CLADEFSD_EPHEMERAL_CELLS` / `CLADEFSD_MOUNT_STORES` accept colon-separated directories across
-independent filesystems. `CLADEFSD_EPHEMERAL` stays a single small metadata journal directory (tens
-of KiB).
+`[disk].ephemeral_journal` is a single small metadata journal directory (tens of KiB) when ephemeral
+cells are enabled on the host.
 
 Each write is admitted by its cell before it takes any of the disk: what it
 writes, and what the cell's own work may still add for it, its commit copying
@@ -209,8 +217,8 @@ A cell's durable copy is in a bucket, and hosts hold
 copies of it, whose placements fence each other with their tokens: a placement
 cut off neither takes a cell back nor deletes it from under a later one
 (TASK-39.7, TASK-45). The daemon runs as a host of that system, with the bucket
-(`CLADEFSD_BUCKET`) and its placement's token from the control plane
-(`CLADEFSD_TOKEN`, not 0), and refuses to start without them: there is no
+(`[bucket].url` in `cladefs.toml`) and its placement's token from the control plane
+(`[daemon].token`, `--token`, or `CLADEFSD_TOKEN`, not 0), and refuses to start without them: there is no
 single-node mode. Tests and development use an in-memory bucket
 (`memory:///NAME`), or one in a directory of the host's (`file:///DIR`), which
 outlives the daemon and is shared with cladefsctl and cladefs-gc. What a bucket has
@@ -222,7 +230,7 @@ else opening them (board 14305).
 
 `StatCell`'s `placement_token` is the fencing token of this host's placement of a
 cell, whether a VM process has it open or not (board 13879): the token
-`PlaceCell` or `CreateCell` placed it at, or, never placed, `CLADEFSD_TOKEN`. A
+`PlaceCell` or `CreateCell` placed it at, or, never placed, the daemon's configured placement token. A
 host's copy is the cell's latest placement while no other host holds one of a
 greater token. `taken_token` says the same, but only while the cell uploads.
 
@@ -230,14 +238,14 @@ greater token. `taken_token` says the same, but only while the cell uploads.
 
 When compute hosts have access to an appendable zonal object store (Amazon S3
 Express One Zone today; GCS Rapid Storage via gRPC `BidiWriteObject` is planned
-and currently rejected at boot), set `CLADEFSD_FAST_WAL_BUCKET` to its URL
-(`s3://...`, doc-29). The daemon probes offset-checked append semantics at boot
-and refuses to start if the bucket does not honor them. Optional
-`CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES` overrides the 256 KiB large-write
+and currently rejected at boot), configure `[fast_wal].bucket` to its URL
+(`s3://...`, doc-29) in `cladefs.toml`. The daemon probes offset-checked append
+semantics at boot and refuses to start if the bucket does not honor them.
+Optional `[fast_wal].large_extent_bytes` overrides the 256 KiB large-write
 direct-to-cold-bucket threshold. For cross-AZ takeover recovery, set
-`CLADEFSD_FAST_WAL_ALLOWED_BUCKETS` to a comma-separated allowlist of trusted
-fast WAL bucket URLs; takeover refuses any bucket URL in a cell head outside
-`CLADEFSD_FAST_WAL_BUCKET` and that allowlist. Fast WAL cells
+`[fast_wal].allowed_buckets` to a list of trusted fast WAL bucket URLs; takeover
+refuses any bucket URL in a cell head outside `[fast_wal].bucket` and that
+allowlist. Fast WAL cells
 (`CreateCellRequest.fast_wal = true`, `FsyncLevel.FSYNC_LEVEL_FAST_WAL`) perform
 zero local disk `fsync`s and keep compute nodes 100% stateless cache-only; losing
 any node at any time loses zero acknowledged commits, and takeover from another
@@ -288,22 +296,24 @@ which finishes it. A bucket that refuses a request for good, credentials it does
 too long, fails it at once (`EACCES`, `EIO`), naming the key, rather than retrying it.
 
 The cells of another bucket are under that bucket's KMS (TASK-633.6): the one its record names
-(`--kms`), else the one its variables name (`CLADEFSD_BUCKET_<N>_CLADEFS_KMS`, or `CLADEFS_KMS`),
+(`--kms`), else the one its overrides name (`[buckets.<N>].CLADEFS_KMS` or `[kms].url`),
 else, given a master key (`CLADEFSD_BUCKET_<N>_CLADEFS_MASTER_KEY`, or `CLADEFS_MASTER_KEY`), the
 bucket KMS over that bucket, its tenants' KEKs kept in it. A bucket given any of `CLADEFS_KMS`,
 `CLADEFS_MASTER_KEY` or `CLADEFS_MASTER_KEY_FILE` as its own takes none of the host's three. A
 master key's ID recorded with
 `--master-key-id` must be among those given, or the bucket's cells are refused (`EACCES`). A KMS
 URL recorded in the registry is untrusted (`Origin::Recorded`): it may name no host files
-(`keys=FILE`, `ca=FILE`), `local://` only if `CLADEFSD_KMS_LOCAL=1`, OpenBao or Azure Key Vault
-hosts only those in `CLADEFSD_KMS_HOSTS` or the host's own `CLADEFS_KMS` (OpenBao over cleartext
+(`keys=FILE`, `ca=FILE`), `local://` only if `[kms].allow_local = true`, OpenBao or Azure Key Vault
+hosts only those in `[kms].allowed_hosts` or the host's own `[kms].url` (OpenBao over cleartext
 only on loopback), GCP Cloud KMS projects (both key ring and full-resource key template) only those
-in `CLADEFSD_KMS_GCP_PROJECTS` or the host's own `CLADEFS_KMS`, and AWS KMS key template ARNs only
-accounts in `CLADEFSD_KMS_AWS_ACCOUNTS` or the host's own `CLADEFS_KMS` (non-ARN key IDs and
+in `[kms].allowed_gcp_projects` or the host's own `[kms].url`, and AWS KMS key template ARNs only
+accounts in `[kms].allowed_aws_accounts` or the host's own `[kms].url` (non-ARN key IDs and
 aliases resolve in the host's own account; `endpoint=` only AWS KMS over HTTPS, loopback, or
-`CLADEFSD_KMS_HOSTS`). A KMS
-refusing a tenant refuses it in the buckets under that KMS alone. The host's own bucket's cells are
-under the KMS its own environment names, as below.
+`[kms].allowed_hosts`). A KMS
+refusing a tenant refuses it in the buckets under that KMS alone. For the host's own home bucket,
+`cladefsctl format-bucket` / `add-bucket` pin its `kms` or `master_key_id` in the registry, and
+`cladefsd` enforces that pin at boot — refusing to start if `[kms].url` or the supplied master key
+contradicts the bucket's recorded KMS.
 
 ## Encryption and shredding
 
@@ -432,16 +442,16 @@ against the service itself (tests run against a fake of the vault).
 
 ## Observing the daemon
 
-`CLADEFSD_METRICS=HOST:PORT` serves `/metrics` (Prometheus) and, unless told otherwise, the
+`[telemetry].metrics = "HOST:PORT"` serves `/metrics` (Prometheus) and, unless told otherwise, the
 z-pages under `/z/`: CPU profiles (`/z/pprof/profile?seconds=N`,
 `/z/pprof/flamegraph?seconds=N`) and what the daemon logs (`/z/log`). Whoever reaches the z-pages
 may profile the daemon's CPU and change its log; whoever scrapes need not (board 8559):
 
-| `CLADEFSD_ZPAGES` | `/metrics` | `/z/` |
+| `[telemetry].zpages` | `/metrics` | `/z/` |
 |---|---|---|
-| unset | on `CLADEFSD_METRICS` | on `CLADEFSD_METRICS` too |
-| `off` | on `CLADEFSD_METRICS` | nowhere |
-| `HOST:PORT` | on `CLADEFSD_METRICS`, alone | there, alone |
+| unset | on `[telemetry].metrics` | on `[telemetry].metrics` too |
+| `"off"` | on `[telemetry].metrics` | nowhere |
+| `"HOST:PORT"` | on `[telemetry].metrics`, alone | there, alone |
 
 Bind either to localhost or to a network only operators reach. A profile whose client hangs up
 ends then; one profile at a time (`409` while one is taken).
@@ -486,13 +496,13 @@ curl -X POST http://ZPAGES/z/log    # back to CLADEFS_LOG_LEVEL's
 ```
 
 SIGQUIT logs every thread's stack, a record a thread, through eu-stack, killed past 30 s. SIGTERM,
-SIGINT and SIGHUP each drain the daemon (`CLADEFSD_DRAIN`) and end it: Ctrl-C in its terminal, or
+SIGINT and SIGHUP each drain the daemon (`[daemon].drain_secs`) and end it: Ctrl-C in its terminal, or
 its terminal or ssh session closing, no longer kills it with every cell crashed (board 8567). A
 second signal while it drains changes nothing; SIGKILL ends it at once.
 
 ## cladefsctl: the control API from a shell
 
-`cladefsctl`, with `CLADEFSD_GRPC` naming the daemon's control socket, calls its control API
+`cladefsctl`, with `--socket PATH` or `--config PATH` (or `CLADEFS_CONFIG`) naming `[daemon].control_socket`, calls its control API
 (`integrator-guide.md` has it call by call; `cladefsctl`'s header, `crates/cladefs/src/bin/cladefsctl.rs`,
 every command). Besides the cells' commands (`create`, `take`, `fork`, `stat`, ...), these are
 for operators and scripts, through the daemon alone, each the call of the same name (as its usage
@@ -519,8 +529,8 @@ it (board 8585). TENANT is in base 32; `--tenant` names one, its absence every t
 | `disk-weight TENANT WEIGHT` | `SetDiskWeight` | Weighs a tenant's disk against the others' |
 | `tenant-disk [--tenant TENANT] [--json]` | `GetTenantDisk` | Prints `bytes`, `limit_bytes` (null without one) and `reserved_bytes` |
 
-**Bounding a call.** Any command may be preceded by `--timeout SECONDS`, or run with
-`CLADEFSCTL_TIMEOUT=SECONDS`, which bounds connecting to the daemon and its call as one deadline:
+**Bounding a call.** Any command may be preceded by `--timeout SECONDS`, or configured with
+`[ctl].timeout_secs = SECONDS` in `cladefs.toml`, which bounds connecting to the daemon and its call as one deadline:
 past it the command fails with `ETIMEDOUT`, and the daemon goes on with the call, which it may
 still complete, as it completes every call whether or not its caller waits. No command has one
 unless given: `sync`, `import` and `fork` take minutes, others as long as their cells or VMs take.
@@ -567,21 +577,19 @@ A **requirement** the daemon refuses to start without, every one said at once:
   that connected, opened after the fact, may be another process's by then, which it would kill.
   `architecture.md` lists the rest of what it needs of the kernel.
 - **Pages of 4 KiB to 1 MiB**, which its 1 MiB slabs are made of.
-- **In governed mode** (no memory size given): `cachestat(2)`, MGLRU enabled, swap at least the
+- **In governed mode** (`[memory].bytes` unset): `cachestat(2)`, MGLRU enabled, swap at least the
   governor's floor, cgroup v2 at a writable `/sys/fs/cgroup`, and `CAP_DAC_OVERRIDE` or VM cgroups
-  delegated (`CLADEFSD_VM_CGROUP_DELEGATED=1`). `cladefsd --setup-host` provisions the first three.
+  delegated (`[memory].vm_cgroup_delegated = true`). `cladefsd --setup-host` provisions the first three.
 
 What the daemon's configuration names it refuses as it starts too, as only failing once it served
 before (board 8595):
 
-- **A disk at least**, `[[disks]]` or `CLADEFSD_ROOTS`: a host's one daemon owns the directories
-  its cells are kept in, each locked as it starts, refusing a second daemon, and one named twice
-  (board 14305).
-- **Every `CLADEFSD_ROOTS` directory there**, and a directory: one missing is refused as it
-  starts, rather than every cell under it later.
-- **A part cache it can open**: every `CLADEFSD_PART_CACHE` shard there, not locked by another
-  daemon, and on a filesystem that bypasses the page cache (`O_DIRECT`), whether or not the daemon
-  has peers.
+- **A disk at least**, in `[[disks]]`: a host's one daemon owns the directories its cells are kept
+  in, each locked as it starts, refusing a second daemon, and one named twice (board 14305).
+- **Valid `[[disks]]` paths**: a path pointing to a non-directory is refused at boot, rather than
+  failing every cell under it later.
+- **A part cache it can open** (when `[disk].part_cache = true`): `<disk>/part-cache` on a
+  filesystem that bypasses the page cache (`O_DIRECT`), whether or not the daemon has peers.
 
 ## Access to userfaultfd
 
@@ -680,16 +688,16 @@ What it sets, and why:
   segments', its sealed and open extents' raw files, its open and full segments', its flushes',
   its sockets and its VM process's pidfd; board 9975, board 12555, board 12887), 3,709
   connections at 1,048,576, 195 at the floor; under 55,296 its doctor warns (board 14217).
-- `TimeoutStopSec=90` above `CLADEFSD_DRAIN=60`: SIGTERM drains (`docs/upgrading-a-host.md`), and
+- `TimeoutStopSec=90` above `[daemon].drain_secs = 60`: SIGTERM drains (`docs/upgrading-a-host.md`), and
   systemd's SIGKILL at the stop timeout would cut a longer drain short, its cells not uploaded.
 - `MemoryLow` set to at least the daemon's shared DAX cache floor (by default `1/8` of the host's
-  or cgroup's memory limit, or `CLADEFSD_MEMORY_FLOOR`) so the kernel protects `cladefsd`'s
+  or cgroup's memory limit, or `[memory].floor_bytes`) so the kernel protects `cladefsd`'s
   extent cache against global reclaim when sibling VM cgroups allocate anonymous memory (because
   Linux cgroup v2 caps effective `memory.low` by every ancestor's `memory.low`, also set
   `MemoryLow` on `system.slice` or place `cladefsd.service` in a dedicated top-level
-  `Slice=cladefs.slice` with `MemoryLow` set); and `MEMORY_BYTES` fixed (64 GiB in the example)
+  `Slice=cladefs.slice` with `MemoryLow` set); and `[memory].bytes` fixed (64 GiB in the example)
   with `MemoryMax` above it by the daemon's own heap (`cladefsd_process_anon_budget_bytes`), or
-  governed without `MEMORY_BYTES` (the governor sizes both headroom and floor to `memory.max` when
+  governed without `[memory].bytes` (the governor sizes both headroom and floor to `memory.max` when
   set).
 - `OOMScoreAdjust=-900`: the kernel's OOM killer takes VMs before the daemon, whose death takes
   them all.
@@ -698,20 +706,21 @@ What it sets, and why:
   then its mode and link), the daemon serves only a VM process it may kill (`CAP_KILL`), and the
   memory governor writes proactive `memory.reclaim` to low-PSI connected VM cgroups discovered from
   their `SO_PEERPIDFD` (`CAP_DAC_OVERRIDE` with `/sys/fs/cgroup` writable; hosts that delegate VM
-  cgroups to `User=cladefsd` may drop `CAP_DAC_OVERRIDE` and set `CLADEFSD_VM_CGROUP_DELEGATED=1`
+  cgroups to `User=cladefsd` may drop `CAP_DAC_OVERRIDE` and set `[memory].vm_cgroup_delegated = true`
   instead). Governed mode requires Linux 6.5+ `cachestat(2)`, MGLRU enabled, `SwapTotal >= floor`,
   and writable `/sys/fs/cgroup`, failing hard at startup if any prerequisite is absent;
   `ExecStartPre=+/usr/local/bin/cladefsd --setup-host` provisions MGLRU, `min_ttl_ms=1000`, and
   zstd zram swap automatically before dropping privileges. Enable Firecracker virtio-balloon
   `free_page_reporting` so guests return freed memory to the host.
 - The `kvm` group, for `/dev/userfaultfd` by the udev rule above; the master key as a systemd
-  credential (`LoadCredential`, `CLADEFS_MASTER_KEY_FILE=%d/master-key`), the bucket and token in
-  an environment file only root reads.
+  credential (`LoadCredential`, `CLADEFS_MASTER_KEY_FILE=%d/master-key`), cloud credentials and
+  optional `CLADEFSD_TOKEN` in an environment file only root reads, and host configuration in
+  `/etc/cladefs/cladefs.toml`.
 - systemd's sandboxing (`NoNewPrivileges`, `ProtectSystem=strict` with its state and runtime
   directories writable, `ProtectHome`, `PrivateTmp`, `RestrictAddressFamilies`, ...), and no
   system call filter or AppArmor profile: one missing a call the daemon makes on a rare path kills
   it, and every VM with it (hotbed question 510). A host whose daemon mounts FUSE
-  (`CLADEFSD_MOUNT`) as a user other than root drops `NoNewPrivileges`, which takes away
+  (`[mount].path`) as a user other than root drops `NoNewPrivileges`, which takes away
   fusermount3's setuid.
 
 ## Alerts

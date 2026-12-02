@@ -28,15 +28,27 @@ use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
 use storage_device::ExtentId;
 
+/// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
+/// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
+pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
+    if let Some(token) = host.configured_token() {
+        return Ok(token);
+    }
+    host_token()
+}
+
 /// The fencing token of this host's placement, `CLADEFSD_TOKEN`, which the system's control
 /// plane gives it, and which the copies of open cells here that were never placed ([`place`]) take
 /// their cells with, as open cells restored or taken here are. Not 0, which would fence nothing:
 /// a host without one keeps no cell (TASK-45).
 pub fn host_token() -> Result<u64, Failure> {
+    #[cfg(not(madsim))]
+    if let Some(token) = crate::Host::process().configured_token() {
+        return Ok(token);
+    }
     let missing = || {
         Failure::msg(
-            "CLADEFSD_TOKEN names no placement token: this host's placement's, from the \
-             system's control plane, which fences earlier placements",
+            "no placement token: set daemon.token in TOML, --token, or CLADEFSD_TOKEN (non-zero)",
         )
     };
     match node_local::env::var("CLADEFSD_TOKEN") {
@@ -50,22 +62,32 @@ pub fn host_token() -> Result<u64, Failure> {
 }
 
 /// This host, as one of cladefs's multi-node system, the only kind there is (TASK-45): the bucket
-/// its cells are kept in, and its placement's fencing token, as the environment names
-/// them. Tests and development use an in-memory bucket (`memory:///NAME`).
+/// its cells are kept in, and its placement's fencing token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
-    /// The bucket's URL, `CLADEFSD_BUCKET`.
+    /// The bucket's URL (`[bucket].url`).
     pub bucket: String,
-    /// The placement's fencing token, `CLADEFSD_TOKEN` ([`host_token`]).
+    /// The placement's fencing token (`[daemon].token` / `--token` / `CLADEFSD_TOKEN`).
     pub token: u64,
 }
 
 impl Host {
+    /// The host configured on `host`, or why it names none.
+    pub fn from_host(host: &crate::Host) -> Result<Self, String> {
+        let bucket = crate::host_cell::host_bucket_url_on(host).ok_or_else(|| {
+            "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
+             one (tests and development: memory:///NAME)"
+                .to_owned()
+        })?;
+        let token = host_token_on(host).map_err(|err| err.to_string())?;
+        Ok(Self { bucket, token })
+    }
+
     /// The host the environment names, or why it names none.
     pub fn from_env() -> Result<Self, String> {
         let bucket = crate::host_cell::host_bucket_url().ok_or_else(|| {
-            "CLADEFSD_BUCKET names no bucket: a host of cladefs's multi-node system keeps its \
-             cells in one (tests and development: memory:///NAME)"
+            "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
+             one (tests and development: memory:///NAME)"
                 .to_owned()
         })?;
         let token = host_token().map_err(|err| err.to_string())?;
@@ -95,6 +117,11 @@ fn on_buckets<T>(
 /// registry recording it, with `details`. Its identity either way.
 #[cfg(not(madsim))]
 pub fn format_bucket(url: &str, details: Details) -> Result<Identity, crate::Error> {
+    if details.kms.is_some() && details.master_key_id.is_some() {
+        let refused =
+            anyhow::anyhow!("format-bucket: --kms and --master-key-id are mutually exclusive");
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
     let details = located(url, details)?;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(bucket_cell::identity::format(&*bucket, &details))
@@ -110,6 +137,11 @@ pub fn format_bucket(url: &str, details: Details) -> Result<Identity, crate::Err
 /// first, added under the next, which an addition again finishes.
 #[cfg(not(madsim))]
 pub fn add_bucket(root_url: &str, url: &str, details: Details) -> Result<Identity, crate::Error> {
+    if details.kms.is_some() && details.master_key_id.is_some() {
+        let refused =
+            anyhow::anyhow!("add-bucket: --kms and --master-key-id are mutually exclusive");
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
     let (root_details, details) = (located(root_url, Details::default())?, located(url, details)?);
     // A memory bucket is its process's alone: no other host, nor a later process, reaches it at
     // its URL, as the registry records it (TASK-633.3).
@@ -418,6 +450,18 @@ pub fn kms() -> Result<Arc<keys::CachingKms>, Failure> {
     kms_on(crate::Host::process())
 }
 
+/// cladefs: initializes and verifies `host`'s KMS against the home bucket's registry entry
+/// (`home_entry`, if formatted and present in the registry; board 15645). Must be called at
+/// daemon boot before any cell opens; fails hard if the host's configured KMS contradicts what
+/// the home bucket pinned at format/add time.
+pub fn initialize_kms_on(
+    host: &crate::Host,
+    home_entry: Option<&bucket_cell::identity::Entry>,
+) -> Result<(), String> {
+    let result = host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, home_entry));
+    result.as_ref().map(drop).map_err(|why| format!("the host's KMS: {why}"))
+}
+
 /// cladefs: whether `host` has a KMS ([`kms_on`]).
 pub fn require_kms_on(host: &crate::Host) -> Result<(), String> {
     host_keys_on(host).as_ref().map(drop).map_err(|why| format!("the host's KMS: {why}"))
@@ -447,61 +491,70 @@ pub fn bucket_kms() -> Option<Arc<BucketKms<ObjectBucket>>> {
 
 /// cladefs: `host`'s KMS ([`kms_on`]), chosen once: or why it has none.
 fn host_keys_on(host: &crate::Host) -> &Result<HostKeys, String> {
-    host.bucket_state().kms.get_or_init(|| {
-        // cladefs: the environment read once, the variables KMSes read alone, which the host's
-        // KMSes keep (board 8593).
-        let vars = match extent_keys::kms::Vars::from_env() {
-            Ok(vars) => vars.shared(),
-            Err(why) => {
-                log::error!("cladefs: the host's KMS: {why}");
-                return Err(why);
-            }
-        };
-        let own = || host_bucket_on(host).map(|bucket| bucket.own().clone());
-        match bucket_cell::bucket_kms::from_vars(&vars, own) {
-            Ok(chosen) => {
-                let bucket = chosen.bucket().cloned();
-                // cladefs: each other bucket's cells under that bucket's KMS (TASK-633.6), given the
-                // host's bucket to reach them by; the host's alone without one. One named that
-                // can't be had refuses the KMS: the host's alone, other buckets' cells would be
-                // wrapped under it rather than their own bucket's (board 6908).
-                let home = match crate::host_cell::host_bucket_url() {
-                    None => None,
-                    Some(_) => Some(host_bucket_on(host)?),
-                };
-                let (kmses, by_bucket): (Arc<dyn keys::Kmses>, _) = match home {
-                    Some(home) => {
-                        let by_bucket = Arc::new(ByBucket::new(home, chosen, vars));
-                        (by_bucket.clone(), Some(by_bucket))
-                    }
-                    None => (one(chosen.shared()), None),
-                };
-                Ok(HostKeys { kmses, bucket, by_bucket })
-            }
-            // cladefs: this crate's own unit tests, given no KMS, encrypt under the tests' KMS, each
-            // tenant's KEK made on its first use, which the tests' readers share
-            // (`bucket_cell::keys::testing`, TASK-411.28).
-            #[cfg(test)]
-            Err(why) if why == bucket_cell::bucket_kms::no_kms() => Ok(HostKeys {
-                kmses: one(bucket_cell::keys::testing::kms()),
-                bucket: None,
-                by_bucket: None,
-            }),
-            // cladefs: its integration tests, and the processes they start, given no KMS, encrypt under
-            // the tests' KMS, every tenant's KEK one known key (`testing::encrypted`, TASK-411.28).
-            #[cfg(all(feature = "tests-kms", not(test)))]
-            Err(why) if why == bucket_cell::bucket_kms::no_kms() => Ok(testing::host_keys()),
-            Err(why) => {
-                log::error!("cladefs: the host's KMS: {why}");
-                Err(why)
-            }
-        }
-    })
+    host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, None))
 }
 
-/// cladefs: `host`'s bucket, which the bucket KMS keeps tenants' KEKs in (`CLADEFSD_BUCKET`).
+fn build_host_keys_on(
+    host: &crate::Host,
+    home_entry: Option<&bucket_cell::identity::Entry>,
+) -> Result<HostKeys, String> {
+    // cladefs: KMS variables from TOML (`Host::configure`) layered over external/secret env vars
+    // (board 8593, board 15645).
+    let vars = match host.kms_vars() {
+        Ok(vars) => vars,
+        Err(why) => {
+            log::error!("cladefs: the host's KMS: {why}");
+            return Err(why);
+        }
+    };
+    let own = || host_bucket_on(host).map(|bucket| bucket.own().clone());
+    let pinned =
+        home_entry.is_some_and(|e| e.details.kms.is_some() || e.details.master_key_id.is_some());
+    match bucket_cell::bucket_kms::for_home_bucket(home_entry, &vars, own) {
+        Ok(chosen) => {
+            let bucket = chosen.bucket().cloned();
+            // cladefs: each other bucket's cells under that bucket's KMS (TASK-633.6), given the
+            // host's bucket to reach them by; the host's alone without one. One named that
+            // can't be had refuses the KMS: the host's alone, other buckets' cells would be
+            // wrapped under it rather than their own bucket's (board 6908).
+            let home = match crate::host_cell::host_bucket_url_on(host) {
+                None => None,
+                Some(_) => Some(host_bucket_on(host)?),
+            };
+            let (kmses, by_bucket): (Arc<dyn keys::Kmses>, _) = match home {
+                Some(home) => {
+                    let by_bucket = Arc::new(ByBucket::new(home, chosen, vars));
+                    (by_bucket.clone(), Some(by_bucket))
+                }
+                None => (one(chosen.shared()), None),
+            };
+            Ok(HostKeys { kmses, bucket, by_bucket })
+        }
+        // cladefs: this crate's own unit tests, given no KMS and an unpinned bucket, encrypt under
+        // the tests' KMS, each tenant's KEK made on its first use, which the tests' readers share
+        // (`bucket_cell::keys::testing`, TASK-411.28).
+        #[cfg(test)]
+        Err(why) if !pinned && why == bucket_cell::bucket_kms::no_kms() => Ok(HostKeys {
+            kmses: one(bucket_cell::keys::testing::kms()),
+            bucket: None,
+            by_bucket: None,
+        }),
+        // cladefs: its integration tests, and the processes they start, given no KMS and an
+        // unpinned bucket, encrypt under the tests' KMS, every tenant's KEK one known key
+        // (`testing::encrypted`, TASK-411.28).
+        #[cfg(all(feature = "tests-kms", not(test)))]
+        Err(why) if !pinned && why == bucket_cell::bucket_kms::no_kms() => Ok(testing::host_keys()),
+        Err(why) => {
+            let _ = pinned;
+            log::error!("cladefs: the host's KMS: {why}");
+            Err(why)
+        }
+    }
+}
+
+/// cladefs: `host`'s bucket, which the bucket KMS keeps tenants' KEKs in (`[bucket].url`).
 fn host_bucket_on(host: &crate::Host) -> Result<Arc<RoutedBucket>, String> {
-    let url = crate::host_cell::host_bucket_url().ok_or("CLADEFSD_BUCKET names none")?;
+    let url = crate::host_cell::host_bucket_url_on(host).ok_or("bucket.url names none")?;
     crate::host_cell::bucket_on(host, &url).map_err(|err| format!("{url}: {err:#}"))
 }
 

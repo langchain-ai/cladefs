@@ -25,7 +25,7 @@ pub mod cell_dir;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod cell_table;
 pub mod collect;
-pub mod config;
+pub use cladefs_config as config;
 pub mod dax;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod ephemeral_host;

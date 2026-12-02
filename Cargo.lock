@@ -884,6 +884,7 @@ dependencies = [
  "base32_id",
  "bincode",
  "bytes",
+ "cladefs_config",
  "extent_frame",
  "extent_keys",
  "fail",
@@ -915,7 +916,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "thiserror",
- "toml",
  "url",
 ]
 
@@ -1020,6 +1020,7 @@ dependencies = [
  "block_device",
  "bucket_cell",
  "cladefs",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
  "cladefs_wire",
@@ -1053,7 +1054,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio-stream",
- "toml",
  "tonic-health",
  "url",
 ]
@@ -1079,6 +1079,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_config"
+version = "0.1.0"
+dependencies = [
+ "host_fs",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "cladefs_core"
 version = "0.1.0"
 dependencies = [
@@ -1086,6 +1095,7 @@ dependencies = [
  "async-trait",
  "base32_id",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "event-listener",
  "extent_frame",
@@ -1113,7 +1123,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "thiserror",
- "toml",
  "url",
  "zerocopy",
 ]
@@ -1200,6 +1209,7 @@ dependencies = [
  "base32_id",
  "block_device",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
  "cladefs_proto",
@@ -1240,7 +1250,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "tokio-stream",
- "toml",
  "tonic-health",
  "tower",
  "url",
@@ -1706,6 +1715,7 @@ dependencies = [
  "base32_id",
  "base64 0.22.1",
  "bytes",
+ "cladefs_config",
  "crc-fast",
  "formats",
  "fprint",
@@ -2629,6 +2639,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_wire",
  "cladefsd",

@@ -19,6 +19,7 @@ async-trait.workspace = true
 base32_id.workspace = true
 block_device.workspace = true
 bucket_cell.workspace = true
+cladefs_config.workspace = true
 cladefs_core.workspace = true
 cladefs_fs.workspace = true
 cladefs_proto.workspace = true
@@ -48,7 +49,6 @@ serde_json = "1.0.154"
 storage_device.workspace = true
 tokio.workspace = true
 tokio-stream = { version = "0.1.19", features = ["net"] }
-toml.workspace = true
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }
 tonic-health = "0.14.6"
 tower = "0.5.3"

@@ -77,6 +77,25 @@ impl Vars {
         Ok(Self { vars, process: true, own: Vec::new() })
     }
 
+    /// Combines the process's external/secret environment variables with structured TOML
+    /// overrides from [`cladefs_config::Config`] (`[kms]` and `[buckets.<N>]`), without mutating
+    /// the process environment.
+    ///
+    /// TOML values override any ambient variable of the same name (last-entry-wins in
+    /// [`Vars::get`]); omitted TOML fields inherit from the ambient environment (for example
+    /// `CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE` via systemd `LoadCredential`,
+    /// `CLADEFS_KMS_OPENBAO_TOKEN`, `AWS_*`, `GOOGLE_*`, `AZURE_*`, and
+    /// `CLADEFSD_BUCKET_<N>_<CRED>`).
+    pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Result<Self, String> {
+        let mut out = Self::from_env()?;
+        for (name, value) in cfg.kms_and_bucket_vars() {
+            if kept(&name) {
+                out.vars.push((name, Zeroizing::new(value)));
+            }
+        }
+        Ok(out)
+    }
+
     /// `vars`, none of the process's: tests'.
     pub fn new(vars: impl IntoIterator<Item = (String, String)>) -> Self {
         let vars = vars.into_iter().map(|(name, value)| (name, Zeroizing::new(value))).collect();

@@ -655,11 +655,12 @@ struct UnverifiedCheckpoint {
 /// Reads and validates a cell directory's description and unauthenticated `local-checkpoint`
 /// before unwrapping keys through the host KMS.
 fn read_unverified_checkpoint(
-    local: &local_cell::Host,
+    host_ctx: &crate::Host,
     dir: &Path,
     expected: ExpectedEphemeral<'_>,
 ) -> Result<Result<UnverifiedCheckpoint, String>, Error> {
     use std::io::Read as _;
+    let local = host_ctx.local();
     if local_cell::unmade_host_on(local, dir)? {
         return Ok(Err(format!("{} is no cell made whole", dir.display())));
     }
@@ -716,7 +717,7 @@ fn read_unverified_checkpoint(
         }
         ExpectedEphemeral::Standalone { .. } => match bucket {
             Some(url) => url,
-            None => crate::host_cell::bucket_for(dir)?,
+            None => crate::host_cell::bucket_for_on(host_ctx, dir)?,
         },
     };
     let checkpoint_path = dir.join(local_cell::LOCAL_CHECKPOINT);
@@ -1289,10 +1290,9 @@ async fn verify_ephemeral_dir_on(
     expected: ExpectedEphemeral<'_>,
 ) -> Result<Option<String>, Error> {
     let child = expected.child();
-    let local = host_ctx.local().clone();
     let dir_buf = dir.to_path_buf();
     let unverified = match local_cell::upload::blocking(|| {
-        read_unverified_checkpoint(&local, &dir_buf, expected)
+        read_unverified_checkpoint(host_ctx, &dir_buf, expected)
     })? {
         Ok(unverified) => unverified,
         Err(reason) => return Ok(Some(reason)),

@@ -659,11 +659,10 @@ fn standalone_shred_halts_open_cells_on_uncalled_daemon_via_events() {
     unsafe {
         std::env::remove_var("CLADEFS_KMS");
         std::env::set_var("CLADEFS_MASTER_KEY", &master);
-        std::env::set_var("CLADEFSD_EVENTS_POLL_MS", "50");
     }
     let dir = tempfile::tempdir().unwrap();
     let mut daemon = Daemon::new(dir.path());
-    cladefs::cladefsd::events::start().unwrap();
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
     let bucket_url = std::env::var("CLADEFSD_BUCKET").unwrap();
     let of = |tenant| CellId { tenant, id: 0 };
     let victim = daemon.create(of(11), None).unwrap();
@@ -721,10 +720,9 @@ fn trimmed_cell_shred_event_reconciles_open_cell_via_head_get() {
         std::env::set_var("CLADEFS_MASTER_KEY", &master);
         std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        std::env::set_var("CLADEFSD_EVENTS_POLL_MS", "50");
     }
     let mut daemon = Daemon::new(dir.path());
-    cladefs::cladefsd::events::start().unwrap();
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
     let of = |tenant| CellId { tenant, id: 0 };
     let victim_cell = daemon.create(of(13), None).unwrap();
     let survivor_cell = daemon.create(of(13), None).unwrap();
@@ -1340,10 +1338,17 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", "memory:///fast-wal-ctl");
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        std::env::set_var("CLADEFSD_FAST_WAL_BUCKET", &fast_wal_url);
     }
     let dir2 = tempfile::tempdir().unwrap();
     let mut daemon2 = Daemon::new(dir2.path());
+    daemon2
+        .runtime
+        .block_on(daemon2.inner.open_fast_wal(&cladefs::config::FastWalSectionConfig {
+            bucket: Some(fast_wal_url.clone()),
+            large_extent_bytes: None,
+            allowed_buckets: Vec::new(),
+        }))
+        .unwrap();
     let create = |daemon: &mut Daemon, request: CreateCellRequest| {
         daemon.runtime.block_on(daemon.client.create_cell(request)).map(|made| made.into_inner())
     };
@@ -1683,15 +1688,15 @@ fn fork_cell_persistent_and_deprecated_ephemeral() {
             let _ = self.0.wait();
         }
     }
+    let mut cfg =
+        common::test_daemon_config(&vms, &disk, &format!("file://{}/", bucket.display()), 1);
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.disk.part_cache = true;
+    cfg.disk.ephemeral_journal = Some(ephemeral);
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let _process = KillOnDrop(
         std::process::Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-            .arg(&vms)
-            .env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()))
-            .env("CLADEFSD_TOKEN", "1")
-            .env("CLADEFSD_ROOTS", &disk)
-            .env("CLADEFSD_PART_CACHE", dir.path().join("cache"))
-            .env("CLADEFSD_GRPC", &control)
-            .env("CLADEFSD_EPHEMERAL", &ephemeral)
+            .args(["--config", config_path.to_str().unwrap()])
             .spawn()
             .unwrap(),
     );

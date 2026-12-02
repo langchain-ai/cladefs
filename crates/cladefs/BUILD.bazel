@@ -62,6 +62,7 @@ cargo_build_script(
 _BASE_INTERNAL_DEPS = [
     ":cladefs_build_script",
     "//crates/base32_id",
+    "//crates/cladefs_config",
     "//crates/formats",
 ]
 

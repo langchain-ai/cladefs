@@ -45,6 +45,7 @@ _LIB_SRCS = glob(["src/**/*.rs"])
 _BASE_DEPS = [
     ":cladefs_core_build_script",
     "//crates/base32_id",
+    "//crates/cladefs_config",
     "//crates/formats",
     "//crates/host_fs",
     "//crates/node_local",

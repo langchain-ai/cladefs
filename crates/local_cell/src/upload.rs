@@ -251,11 +251,19 @@ pub fn bucket_runtime_threads_for(cpus: usize, env_override: Option<&str>) -> us
     if cpus <= 8 { cpus.clamp(2, 8) } else { (8 + (cpus - 8) / 2).clamp(2, 32) }
 }
 
+/// Worker thread count chosen for the `cladefs bucket` Tokio runtime on `host` (board 15560).
+pub fn bucket_runtime_threads_on(host: &crate::Host) -> usize {
+    let configured = host.bucket_threads.load(std::sync::atomic::Ordering::Relaxed);
+    if configured > 0 {
+        return configured.clamp(1, 64);
+    }
+    bucket_runtime_threads()
+}
+
 /// Worker thread count chosen for the `cladefs bucket` Tokio runtime on this host (board 15560).
 pub fn bucket_runtime_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-    let override_val = node_local::env::var("CLADEFSD_BUCKET_THREADS").ok();
-    bucket_runtime_threads_for(cpus, override_val.as_deref())
+    bucket_runtime_threads_for(cpus, None)
 }
 
 /// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review, board 15560): every cell's
@@ -265,7 +273,7 @@ pub fn bucket_runtime_threads() -> usize {
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     host.bucket_runtime.0.get_or_make(|| {
         failing!("upload::bucket_runtime");
-        let threads = bucket_runtime_threads();
+        let threads = bucket_runtime_threads_on(host);
         let mut building = tokio::runtime::Builder::new_multi_thread();
         building.worker_threads(threads).thread_name("cladefs bucket");
         // TASK-685.1: madsim's runtime starts no threads of its own.
@@ -2720,9 +2728,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let old_active_pre = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
         if want_fast_wal_pre || old_active_pre.is_some() {
             let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                Failure::msg(
-                    "cell requires fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                )
+                Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
             })?;
             if let Some(active) = old_active_pre
                 && cfg.bucket_url != active.bucket
@@ -2777,10 +2783,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Some(Arc::new(move |url: &str| match &cfg {
                 Some(cfg) if cfg.bucket_url == url => Ok(()),
                 Some(cfg) => cfg.opener.is_allowed(url),
-                None => Err(
-                    "cell has an active fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured"
-                        .into(),
-                ),
+                None => {
+                    Err("cell has an active fast WAL, but [fast_wal].bucket is not configured"
+                        .into())
+                }
             }))
         };
         let taking = head::Taking {
@@ -2825,9 +2831,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let target_fast_wal = match want_fast_wal {
             Some(fsync) => {
                 let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                    Failure::msg(
-                        "cell requires fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                    )
+                    Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
                 })?;
                 Some(bucket_cell::layout::FastWal {
                     fsync,
@@ -2841,9 +2845,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         if let Some(active) = old_active.as_ref() {
             let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                Failure::msg(
-                    "cell has an active fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                )
+                Failure::msg("cell has an active fast WAL, but [fast_wal].bucket is not configured")
             })?;
             let old_bucket = if cfg.bucket_url == active.bucket {
                 cfg.bucket.clone()

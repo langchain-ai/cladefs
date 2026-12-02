@@ -13,9 +13,8 @@
 //! share zero mutable host state and dropping a node's `Arc<Daemon>` releases its arenas and state
 //! deterministically.
 
-#[cfg(not(madsim))]
-use std::sync::OnceLock;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Per-host context for one `cladefs` host / extent daemon.
 pub struct Host {
@@ -30,6 +29,11 @@ pub struct Host {
     slabs: Arc<crate::slabs::HostSlabs>,
     cache: Arc<crate::cache::ExtentCache>,
     pub collectors: crate::collect::Registry,
+    /// Placement fencing token configured from TOML (`daemon.token`), CLI (`--token`), or
+    /// `CLADEFSD_TOKEN` (0 = unset).
+    token: AtomicU64,
+    /// Filtered KMS environment + TOML `[kms]`/`[buckets.<N>]` overrides (board 15645).
+    kms_vars: OnceLock<Arc<extent_keys::kms::Vars>>,
 }
 
 impl Host {
@@ -56,7 +60,62 @@ impl Host {
             slabs,
             cache,
             collectors: crate::collect::Registry::new(),
+            token: AtomicU64::new(0),
+            kms_vars: OnceLock::new(),
         })
+    }
+
+    /// Applies structured TOML configuration to this host context (home bucket URL, placement
+    /// token, KMS & per-bucket `[buckets.<N>]` overrides, zstd compression level, bucket and pager
+    /// worker thread counts) without mutating the process environment (board 15645).
+    pub fn configure(&self, cfg: &cladefs_config::Config) -> Result<(), String> {
+        if let Some(url) = &cfg.bucket.url {
+            self.host_cells.set_home_bucket(url.clone());
+        }
+        if let Some(token) = cfg.daemon.token {
+            self.token.store(token, Ordering::Relaxed);
+        }
+        if let Some(level) = cfg.bucket.zstd_level {
+            extent_frame::set_zstd_level(level);
+        }
+        if let Some(threads) = cfg.bucket.threads {
+            self.local.set_bucket_threads(threads);
+        }
+        if let Some(threads) = cfg.daemon.pager_threads {
+            self.cache.set_pager_threads(threads);
+        }
+        let registered = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(cfg));
+        self.host_cells.set_registered(registered);
+        let vars = extent_keys::kms::Vars::from_config_and_env(cfg)?.shared();
+        let _ = self.kms_vars.set(vars);
+        Ok(())
+    }
+
+    /// Configures this host's placement fencing token (non-zero).
+    pub fn set_token(&self, token: u64) {
+        self.token.store(token, Ordering::Relaxed);
+    }
+
+    /// Placement fencing token configured on this host, if any (non-zero).
+    pub fn configured_token(&self) -> Option<u64> {
+        let token = self.token.load(Ordering::Relaxed);
+        (token != 0).then_some(token)
+    }
+
+    /// Home bucket URL configured on this host, if any.
+    pub fn home_bucket_url(&self) -> Option<String> {
+        self.host_cells.home_bucket()
+    }
+
+    /// KMS variables snapshot for this host: configured via [`Self::configure`], else read from
+    /// the ambient environment once.
+    pub fn kms_vars(&self) -> Result<Arc<extent_keys::kms::Vars>, String> {
+        if let Some(vars) = self.kms_vars.get() {
+            return Ok(Arc::clone(vars));
+        }
+        let vars = extent_keys::kms::Vars::from_env()?.shared();
+        let _ = self.kms_vars.set(Arc::clone(&vars));
+        Ok(self.kms_vars.get().cloned().unwrap_or(vars))
     }
 
     pub fn weak(&self) -> Weak<Self> {

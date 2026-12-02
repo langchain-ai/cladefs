@@ -184,27 +184,25 @@ const MAGIC_OF: [u8; 7] = *b"cladefs";
 /// named one, which names a frame of 3 or later as of 3, newer than its own.
 const MAGIC: [u8; 8] = *b"cladefs3";
 
-/// The zstd level parts are compressed at, unless `CLADEFS_ZSTD_LEVEL` says another, to measure it
-/// against (TASK-29.4): the fastest, as sealing and closing segments wait for it. At 0, parts are
-/// stored raw, as before compression.
+/// The zstd level parts are compressed at, unless configured via [`set_zstd_level`]
+/// (from TOML `[bucket].zstd_level`, TASK-29.4): the fastest, as sealing and closing segments
+/// wait for it. At 0, parts are stored raw, as before compression.
 #[cfg(feature = "crypto")]
 const LEVEL: i32 = 1;
 
-/// The zstd level parts are compressed at: `CLADEFS_ZSTD_LEVEL`'s, or [`LEVEL`].
+#[cfg(feature = "crypto")]
+static ZSTD_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(LEVEL);
+
+/// Configures the zstd compression level for newly framed segments (0 = raw/uncompressed).
+#[cfg(feature = "crypto")]
+pub fn set_zstd_level(level: i32) {
+    ZSTD_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The zstd level parts are compressed at ([`set_zstd_level`], or [`LEVEL`]).
 #[cfg(feature = "crypto")]
 fn level() -> i32 {
-    // The process's environment, read once: the same for every simulated host. cladefs: an
-    // embedder's over it (board 13471), given before its daemon boots.
-    static CHOSEN: std::sync::LazyLock<i32> = std::sync::LazyLock::new(|| {
-        match node_local::env::process_var_os("CLADEFS_ZSTD_LEVEL").map(|v| v.into_string()) {
-            Some(Ok(level)) => {
-                level.parse().unwrap_or_else(|_| panic!("CLADEFS_ZSTD_LEVEL is {level:?}"))
-            }
-            // Unset, or not UTF-8, which no level is: the default.
-            _ => LEVEL,
-        }
-    });
-    *CHOSEN
+    ZSTD_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Pure-Rust Castagnoli (iSCSI) CRC32C lookup table, used in keyless wasm32 builds without

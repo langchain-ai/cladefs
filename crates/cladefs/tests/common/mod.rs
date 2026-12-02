@@ -24,6 +24,44 @@ pub fn cell_of(client: &cladefs::CellClient) -> cladefs::CellId {
     cladefs::CellId { tenant: client.tenant(), id: client.cell() }
 }
 
+/// Builds a minimal single-disk `cladefs::config::Config` for tests spawning `cladefsd --config`.
+pub fn test_daemon_config(
+    vm_socket: &std::path::Path,
+    disk_root: &std::path::Path,
+    bucket_url: &str,
+    token: u64,
+) -> cladefs::config::Config {
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(vm_socket.to_path_buf());
+    cfg.daemon.token = Some(token);
+    cfg.bucket.url = Some(bucket_url.to_owned());
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: disk_root.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    cfg
+}
+
+/// Returns the test mutual-TLS credentials directory for peer tests (`CLADEFSD_PEER_TLS` from
+/// `.cargo/config.toml` / Bazel env, or `CARGO_MANIFEST_DIR/tests/peer-tls`).
+pub fn peer_tls_dir() -> std::path::PathBuf {
+    std::env::var_os("CLADEFSD_PEER_TLS")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer-tls"))
+}
+
+/// Writes `cfg` as TOML to `path` and returns `path`.
+pub fn write_config(path: &std::path::Path, cfg: &cladefs::config::Config) -> std::path::PathBuf {
+    std::fs::write(path, cfg.to_toml_string().unwrap()).unwrap();
+    path.to_path_buf()
+}
+
 /// Makes this process a host of the multi-node system, as an extent daemon's must be: its cells'
 /// cells in a bucket in its memory, as of placement 1, unless the test named others.
 pub fn host() {

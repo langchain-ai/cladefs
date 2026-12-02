@@ -34,11 +34,10 @@ impl Drop for KillOnDrop {
 fn daemon(dir: &Path) -> (KillOnDrop, PathBuf) {
     let socket = dir.join("cladefsd.sock");
     let bucket = format!("file://{}/", dir.canonicalize().unwrap().join("bucket").display());
+    let cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
+    let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let daemon = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(&socket)
-        .env("CLADEFSD_ROOTS", dir)
-        .env("CLADEFSD_BUCKET", bucket)
-        .env("CLADEFSD_TOKEN", "1")
+        .args(["--config", config_path.to_str().unwrap()])
         .spawn()
         .unwrap();
     let daemon = KillOnDrop(daemon);

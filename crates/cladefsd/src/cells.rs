@@ -18,7 +18,7 @@
 //! opens a cell others have open (`EBUSY`).
 
 use crate::Daemon;
-use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval};
+use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval_on};
 use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::{self, CellTable};
 use cladefs_core::open_cell::{Opening, release};
@@ -895,8 +895,8 @@ async fn attached<T>(
 
 /// How `daemon`'s cells' uploaders keep them in their buckets.
 fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
-    let token = daemon_token()?;
-    let (cache, interval) = (part_cache(daemon)?, upload_interval());
+    let token = daemon_token_on(daemon)?;
+    let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
     let (fast_wal_config, fast_wal_large_extent) = match crate::storage::fast_wal_config(daemon)? {
         Some((config, large_extent)) => (Some(config), large_extent),
@@ -1321,7 +1321,7 @@ async fn opened_version(
         if let Some(root) = made.parent() {
             host_fs::create_dir_all(root).map_err(|_| Errno::EIO)?;
         }
-        let url = cladefs_core::host_cell::bucket_for(&made).map_err(|_| Errno::EIO)?;
+        let url = cladefs_core::host_cell::bucket_for_on(host, &made).map_err(|_| Errno::EIO)?;
         let description =
             local_cell::Description { block_size: OpenCell::BLOCK_SIZE, capacity, cell };
         // What is public of the cell the version was made of, if made here, is inherited before
@@ -2333,7 +2333,12 @@ impl Charged {
 }
 
 /// What `open_cell`, the cell at `path`, is, and holds; `open` if a connection has it open.
-fn state_of(open_cell: &OpenCell, path: &Path, open: bool) -> Result<CellState, Errno> {
+fn state_of(
+    daemon: &Daemon,
+    open_cell: &OpenCell,
+    path: &Path,
+    open: bool,
+) -> Result<CellState, Errno> {
     let ephemeral = open_cell.is_ephemeral();
     Ok(CellState {
         cell: open_cell.cell(),
@@ -2344,7 +2349,7 @@ fn state_of(open_cell: &OpenCell, path: &Path, open: bool) -> Result<CellState, 
         committed: open_cell.committed()?,
         upload: open_cell.upload_status()?,
         ephemeral,
-        placement: (!ephemeral).then(|| placement_token(path)).transpose()?,
+        placement: (!ephemeral).then(|| placement_token_on(daemon, path)).transpose()?,
         disk: Charged::of(open_cell),
     })
 }
@@ -2353,18 +2358,17 @@ fn state_of(open_cell: &OpenCell, path: &Path, open: bool) -> Result<CellState, 
 /// connection has it open or not (board 13879): the one it was placed at, as its description
 /// says ([`place`]); or, never placed, the daemon's own, which its uploader takes it with
 /// ([`keeping`]).
-fn placement_token(path: &Path) -> Result<u64, Errno> {
+fn placement_token_on(daemon: &Daemon, path: &Path) -> Result<u64, Errno> {
     let placed = local_cell::upload::blocking(|| local_cell::host_token(path)).map_err(|err| {
         log::warn!("cladefsd: reading the placement of {}: {err:#}", path.display());
         Errno::EIO
     })?;
-    placed.map_or_else(daemon_token, Ok)
+    placed.map_or_else(|| daemon_token_on(daemon), Ok)
 }
 
-/// The fencing token of this host's placement (`CLADEFSD_TOKEN`): `EINVAL` if it names none,
-/// logged.
-fn daemon_token() -> Result<u64, Errno> {
-    cladefs_core::bucket::host_token().map_err(|err| {
+/// The fencing token of `daemon`'s placement: `EINVAL` if it names none, logged.
+fn daemon_token_on(daemon: &Daemon) -> Result<u64, Errno> {
+    cladefs_core::bucket::host_token_on(&daemon.host).map_err(|err| {
         log::error!("cladefsd: {err}");
         Errno::EINVAL
     })
@@ -2396,7 +2400,7 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
         // Even after an error, release every cell through inspect.
         inspect(daemon, cell, |cell| {
             if let Ok(cells) = &mut listed {
-                match state_of(cell, &path, true) {
+                match state_of(daemon, cell, &path, true) {
                     Ok(state) => cells.push((path, state)),
                     Err(err) => listed = Err(err),
                 }
@@ -2409,7 +2413,7 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
 /// What the cell at `path` on `daemon` is, and holds.
 pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellState, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
-        return inspect(daemon, open_cell, |cell| state_of(cell, &path, true));
+        return inspect(daemon, open_cell, |cell| state_of(daemon, cell, &path, true));
     }
     let held = hold(daemon, &path).await?;
     // Reuse a lingering `OpenCell` whose connection just released it instead of double-opening
@@ -2417,14 +2421,14 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     // `OpenCell` synchronously (board 15620, board 2730, board 2922).
     if let Some(open_cell) = held.instance() {
         let here = Here::of(daemon, open_cell, Some(held));
-        let state = state_of(&here.held().open_cell, &path, false);
+        let state = state_of(daemon, &here.held().open_cell, &path, false);
         return finish_here(here, state).await;
     }
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
     let here = Here::open(daemon, &path, held).await?;
-    let state = state_of(&here.held().open_cell, &path, false);
+    let state = state_of(daemon, &here.held().open_cell, &path, false);
     finish_here(here, state).await
 }
 

@@ -864,7 +864,7 @@ fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
     let gated = daemon.host.bucket_host().ratchet().storage();
     let needed = bucket_cell::layout::STORAGE_DISK_KIND;
     if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url()
+        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
             .filter(|u| !u.contains('@') && !u.contains('?'))
             .unwrap_or_else(|| "URL".to_owned());
         let message = format!(
@@ -973,7 +973,7 @@ impl Cladefsd for Control {
                 return Err(saying(
                     Errno::ENOTSUP,
                     "a fast WAL cell needs the daemon's appendable zonal bucket \
-                     (CLADEFSD_FAST_WAL_BUCKET)"
+                     ([fast_wal].bucket)"
                         .to_owned(),
                 ));
             }

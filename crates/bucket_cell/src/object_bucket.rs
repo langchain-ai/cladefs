@@ -1058,6 +1058,20 @@ impl Registered {
         Self { vars: env_bucket_options().into() }
     }
 
+    /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`,
+    /// `CLADEFSD_BUCKET_<N>_*`) with structured per-bucket `[buckets.<N>]` overrides from
+    /// [`cladefs_config::Config`], without mutating the process environment.
+    pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Self {
+        let mut vars = env_bucket_options();
+        for (name, value) in cfg.kms_and_bucket_vars() {
+            let value = Zeroizing::new(value);
+            if is_bucket_option(unnumbered(&name)) {
+                vars.push((name, OptionValue::Valid(value)));
+            }
+        }
+        Self { vars: vars.into() }
+    }
+
     #[cfg(test)]
     fn from_os_vars(
         vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,

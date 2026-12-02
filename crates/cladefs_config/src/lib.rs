@@ -2,14 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Project-wide TOML configuration for `cladefsd`, `cladefsctl`, and `cladefs-gc`.
+//! Project-wide TOML configuration for `cladefsd`, `cladefsctl`, `cladefs-gc`, and `libcladefs`.
 //!
 //! A single `cladefs.toml` (or per-service TOML file) configures the daemon, its managed JBOD
-//! `[[disks]]` with per-disk caps and governance, bucket/KMS settings, peers, FUSE mount,
-//! telemetry, CLI client defaults, and garbage collection. Unknown fields are rejected at load
-//! time (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
+//! `[[disks]]` with per-disk caps and governance, bucket/Fast WAL/KMS settings, peers, telemetry,
+//! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
+//! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
+//!
+//! Bucket-level invariants (bucket identity/number, multi-bucket registry including KMS URI or
+//! `master_key_id`, and `formats` storage-version upgrade ratchets) live in the bucket at format
+//! time. Environment variables are reserved for external ecosystem conventions (`AWS_*`,
+//! `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`,
+//! `CLADEFS_KMS_*_TOKEN*`, `CLADEFSD_BUCKET_<N>_<CRED>`), bootstrap (`CLADEFS_CONFIG`,
+//! `CLADEFSD_TOKEN`), and test/fault-injection hooks.
 
-use bucket_cell::host_disk::{DiskHeadroom, DiskPlacement, DiskPolicy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,11 +23,92 @@ use std::path::{Path, PathBuf};
 /// Default environment variable pointing to a TOML configuration file when `--config` is omitted.
 pub const CONFIG_ENV: &str = "CLADEFS_CONFIG";
 
+/// What the disk governor leaves free of a filesystem (bytes or percentage of the disk).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskHeadroom {
+    /// Fixed number of bytes left free.
+    Bytes(u64),
+    /// Percentage (`0..100`) of the filesystem (or cap) left free.
+    Percent(u64),
+}
+
+impl DiskHeadroom {
+    /// Computes the headroom in bytes for a capacity of `size` bytes, falling back to the
+    /// default when `set` is `None`: on Linux, a host's own disk, 5% of `size`, at least 4 GiB
+    /// (the user, 2026-11-18); on macOS, a developer's working disk, whose APFS volumes share one
+    /// container's space and often most of it, 8 GiB (the user, 2026-11-27: 5% of a 1.8 TiB disk
+    /// was 93 GiB, more than it had free, and the daemon refused every cell); half of `size` at
+    /// most.
+    pub fn resolve(size: u64, set: Option<Self>) -> u64 {
+        match set {
+            Some(Self::Bytes(bytes)) => bytes,
+            Some(Self::Percent(percent)) => ((u128::from(size) * u128::from(percent)) / 100) as u64,
+            None if cfg!(target_os = "macos") => (8u64 << 30).min(size / 2),
+            None => (size / 20).max(4 << 30).min(size / 2),
+        }
+    }
+}
+
+/// Administrative placement/write policy for a managed host disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DiskPlacement {
+    /// Normal operation: accepts new cells, writes, and part-cache fills.
+    #[default]
+    ReadWrite = 0,
+    /// Draining: no new cells are placed on this disk, while existing cells keep running.
+    Drain = 1,
+    /// Read-only: refuses new cells, cell writes, and part-cache fills; reads still serve.
+    ReadOnly = 2,
+}
+
+impl DiskPlacement {
+    /// Encodes as numeric gauge value (`0=read_write, 1=drain, 2=read_only`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes from its numeric representation, defaulting to `ReadWrite`.
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Drain,
+            2 => Self::ReadOnly,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    /// Human-readable name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read_write",
+            Self::Drain => "drain",
+            Self::ReadOnly => "read_only",
+        }
+    }
+}
+
+/// Per-disk governance policy configured from TOML or updated live at runtime.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskPolicy {
+    /// Optional human-readable disk identifier (e.g. `"nvme0"`).
+    pub id: Option<String>,
+    /// Hard ceiling in bytes on `cells + reserve + pledged + cache` for this disk (`None` = uncapped).
+    pub cap: Option<u64>,
+    /// Per-disk headroom override (`None` = inherit global default).
+    pub headroom: Option<DiskHeadroom>,
+    /// Hard ceiling in bytes on the part-cache shard on this disk (`None` = uncapped).
+    pub cache_cap: Option<u64>,
+    /// Explicit per-disk dirty-page hard ceiling in `local_cell::pages` (`None` = auto-divided).
+    pub dirty_budget: Option<u64>,
+    /// Placement / write mode for this disk.
+    pub placement: DiskPlacement,
+}
+
 /// Top-level project configuration loaded from TOML.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Daemon sockets, placement token, and drain policy (`cladefsd`).
+    /// Daemon sockets, placement token, drain policy, and runtime tuning (`cladefsd`).
     #[serde(default)]
     pub daemon: DaemonConfig,
     /// Home object-storage bucket and upload settings.
@@ -30,7 +117,11 @@ pub struct Config {
     /// Optional per-bucket overrides keyed by bucket number (`[buckets.2]`, etc.).
     #[serde(default)]
     pub buckets: BTreeMap<u16, BucketOverrideConfig>,
-    /// Key management configuration (external KMS URL or bucket KMS master key).
+    /// Optional appendable zonal Fast WAL object store settings (doc-29).
+    #[serde(default)]
+    pub fast_wal: FastWalSectionConfig,
+    /// Key management configuration (external KMS URL, key-file paths, and registry trust
+    /// allowlists).
     #[serde(default)]
     pub kms: KmsConfig,
     /// Daemon memory cache and memory governor settings.
@@ -42,7 +133,7 @@ pub struct Config {
     /// Managed local disks (JBOD pool), each with independent caps and governance.
     #[serde(default)]
     pub disks: Vec<DiskEntryConfig>,
-    /// Peer-to-peer part sharing, replication, and live migration settings.
+    /// Peer-to-peer part sharing and live ephemeral migration settings.
     #[serde(default)]
     pub peers: PeersConfig,
     /// Metrics, z-pages, tracing, stats file, and logging settings.
@@ -56,21 +147,22 @@ pub struct Config {
     pub gc: GcConfig,
 }
 
-/// `[daemon]` section: sockets, placement token, and drain behaviour.
+/// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// Default VM socket path (`cladefsd` own socket, mode 0600).
     #[serde(default)]
     pub vm_socket: Option<PathBuf>,
-    /// Control gRPC Unix socket path (mode 0600).
+    /// Control gRPC Unix socket path (mode 0600; under madsim, a `HOST:PORT` socket address).
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     /// Directory where granted tenant VM sockets are created (defaults to `tenants` beside
     /// `control_socket`).
     #[serde(default)]
     pub tenants_dir: Option<PathBuf>,
-    /// Placement fencing token from the control plane (must be non-zero for `cladefsd`).
+    /// Placement fencing token from the control plane (must be non-zero for `cladefsd`; may also
+    /// be supplied via `--token` or `CLADEFSD_TOKEN`).
     #[serde(default)]
     pub token: Option<u64>,
     /// Maximum seconds to wait for clean drain on SIGTERM/SIGINT/SIGHUP (default 60).
@@ -79,6 +171,9 @@ pub struct DaemonConfig {
     /// Polling interval in milliseconds for global control-plane bucket events.
     #[serde(default)]
     pub events_poll_ms: Option<u64>,
+    /// Optional override for the dedicated extent-pager worker thread count.
+    #[serde(default)]
+    pub pager_threads: Option<usize>,
 }
 
 /// `[bucket]` section: home bucket URL and uploader tuning.
@@ -91,37 +186,69 @@ pub struct BucketConfig {
     /// Maximum bytes of in-flight upload buffers across all open cells (default 512 MiB).
     #[serde(default)]
     pub upload_memory: Option<ByteSize>,
-    /// Optional zstd compression level for framed segments.
+    /// Optional default upload interval in seconds for durable commits.
+    #[serde(default)]
+    pub upload_interval_secs: Option<u64>,
+    /// Optional zstd compression level for framed segments (default 1; 0 disables compression).
     #[serde(default)]
     pub zstd_level: Option<i32>,
+    /// Optional override for the shared bucket-I/O worker thread count.
+    #[serde(default)]
+    pub threads: Option<usize>,
 }
 
-/// `[buckets.<N>]` per-bucket credential and KMS overrides (replaces `CLADEFSD_BUCKET_<N>_*`).
+/// `[buckets.<N>]` per-bucket non-secret option and KMS overrides (e.g. `AWS_REGION`,
+/// `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`). Secret credentials may still be injected via
+/// `CLADEFSD_BUCKET_<N>_<CRED>` environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketOverrideConfig {
-    /// Additional key-value environment overrides applied for bucket `N` (e.g. `AWS_REGION`,
-    /// `GOOGLE_SERVICE_ACCOUNT`, `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`).
+    /// Key-value overrides applied for bucket `N`.
     #[serde(default, flatten)]
     pub env: BTreeMap<String, String>,
 }
 
-/// `[kms]` section: encryption key management.
+/// `[fast_wal]` section: appendable zonal object storage for host-loss-proof commits (doc-29).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastWalSectionConfig {
+    /// This host's zonal appendable bucket URL (`s3://...`).
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// Additional trusted zonal fast-WAL bucket URLs allowed during cross-AZ takeover.
+    #[serde(default)]
+    pub allowed_buckets: Vec<String>,
+    /// Threshold above which large writes stream directly to the cold bucket (default 256 KiB).
+    #[serde(default)]
+    pub large_extent_bytes: Option<ByteSize>,
+}
+
+/// `[kms]` section: encryption key management and trust allowlists for bucket-recorded KMS URLs.
+///
+/// Raw inline master keys are intentionally excluded from TOML: supply `master_key_file` (or the
+/// `CLADEFS_MASTER_KEY` / `CLADEFS_MASTER_KEY_FILE` environment variables, e.g. via systemd
+/// `LoadCredential`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmsConfig {
     /// External KMS URL (`aws-kms://...`, `gcp-kms://...`, `openbao://...`, `local:///...`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Inline master key(s) for bucket KMS (prefer `master_key_file` in production).
-    #[serde(default)]
-    pub master_key: Option<String>,
-    /// File holding bucket KMS master key(s).
+    /// File holding bucket KMS master key(s) (mode 0400).
     #[serde(default)]
     pub master_key_file: Option<PathBuf>,
-    /// Allowed KMS hostnames (`CLADEFSD_KMS_HOSTS`).
+    /// File holding an OpenBao Transit token (re-read automatically on renewal).
+    #[serde(default)]
+    pub openbao_token_file: Option<PathBuf>,
+    /// Allowed KMS hostnames for bucket-recorded OpenBao / Azure Key Vault / custom AWS endpoints.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
-    /// Allow `local://` KMS URLs (for development/tests; `CLADEFSD_KMS_LOCAL`).
+    /// Allowed GCP Cloud KMS project IDs for bucket-recorded `gcp-kms://` URLs.
+    #[serde(default)]
+    pub allowed_gcp_projects: Vec<String>,
+    /// Allowed 12-digit AWS account IDs for bucket-recorded `aws-kms://` key template ARNs.
+    #[serde(default)]
+    pub allowed_aws_accounts: Vec<String>,
+    /// Allow `local://` KMS URLs recorded in bucket registries (for development/tests).
     #[serde(default)]
     pub allow_local: Option<bool>,
 }
@@ -141,7 +268,7 @@ pub struct MemoryConfig {
     #[serde(default)]
     pub floor: Option<ByteSize>,
     /// Allow proactive VM `memory.reclaim` without `CAP_DAC_OVERRIDE` when VM cgroups are
-    /// delegated to `cladefsd`'s user (`CLADEFSD_VM_CGROUP_DELEGATED`).
+    /// delegated to `cladefsd`'s user.
     #[serde(default)]
     pub vm_cgroup_delegated: Option<bool>,
 }
@@ -249,7 +376,7 @@ pub struct TelemetryConfig {
     /// Optional directory for per-VM boot read traces.
     #[serde(default)]
     pub read_traces_dir: Option<PathBuf>,
-    /// Export spans over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+    /// Export spans over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT` and standard `OTEL_*` env vars).
     #[serde(default)]
     pub otlp: bool,
     /// Log level filter (e.g. `"info"`, `"info,bucket_cell::object_bucket=debug"`).
@@ -273,7 +400,7 @@ pub struct CtlConfig {
 }
 
 /// `[gc]` section: `cladefs-gc` garbage collector configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GcConfig {
     /// Bucket URL to collect (falls back to `[bucket].url`).
@@ -291,6 +418,9 @@ pub struct GcConfig {
     /// Prometheus textfile metrics output path.
     #[serde(default)]
     pub metrics_file: Option<PathBuf>,
+    /// JSON sweep report output path.
+    #[serde(default)]
+    pub report_file: Option<PathBuf>,
     /// Maximum objects deleted per sweep.
     #[serde(default)]
     pub max_delete_objects: Option<u64>,
@@ -299,10 +429,10 @@ pub struct GcConfig {
     pub max_delete_bytes: Option<ByteSize>,
     /// Maximum bucket requests per second.
     #[serde(default)]
-    pub max_requests_per_second: Option<u64>,
+    pub max_requests_per_second: Option<f64>,
     /// Maximum consecutive refused passes before aborting sweep.
     #[serde(default)]
-    pub max_refused_passes: Option<u64>,
+    pub max_refused_passes: Option<usize>,
 }
 
 /// Byte count deserialized from either an integer (`1073741824`) or a suffixed string
@@ -501,6 +631,11 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Serializes this [`Config`] to a TOML string.
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|err| format!("serializing TOML config: {err}"))
+    }
+
     /// Reads, parses, and validates a [`Config`] from `path`.
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
         let bytes = host_fs::read(path)
@@ -511,10 +646,37 @@ impl Config {
     }
 
     /// Validates cross-field invariants (distinct disk IDs and paths, positive caps, non-zero
-    /// placement token when specified, valid log format, etc.).
+    /// placement token when specified, valid log format, valid fast WAL and GC settings, etc.).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(0) = self.daemon.token {
             return Err("daemon.token must be non-zero".to_owned());
+        }
+        if let Some(0) = self.daemon.events_poll_ms {
+            return Err("daemon.events_poll_ms must be positive".to_owned());
+        }
+        if let Some(0) = self.daemon.pager_threads {
+            return Err("daemon.pager_threads must be positive".to_owned());
+        }
+        if let Some(0) = self.bucket.threads {
+            return Err("bucket.threads must be positive".to_owned());
+        }
+        let has_fast_wal = self.fast_wal.bucket.as_deref().is_some_and(|s| !s.is_empty());
+        if !has_fast_wal {
+            if !self.fast_wal.allowed_buckets.is_empty() {
+                return Err(
+                    "fast_wal.allowed_buckets is set, but fast_wal.bucket is unset".to_owned()
+                );
+            }
+            if self.fast_wal.large_extent_bytes.is_some() {
+                return Err(
+                    "fast_wal.large_extent_bytes is set, but fast_wal.bucket is unset".to_owned()
+                );
+            }
+        }
+        if let Some(bytes) = self.fast_wal.large_extent_bytes
+            && bytes.bytes() == 0
+        {
+            return Err("fast_wal.large_extent_bytes must be positive".to_owned());
         }
         if let Some(cap) = self.disk.cap
             && cap.bytes() == 0
@@ -566,10 +728,20 @@ impl Config {
         if !self.peers.peers.is_empty() && self.peers.address.is_none() {
             return Err("peers.peers is set, but peers.address is unset".to_owned());
         }
+        if let Some(0) = self.peers.migration_idle_secs {
+            return Err("peers.migration_idle_secs must be positive".to_owned());
+        }
         if let Some(fmt) = &self.telemetry.log_format
             && !matches!(fmt.as_str(), "text" | "json")
         {
             return Err(format!("telemetry.log_format must be \"text\" or \"json\", got {fmt:?}"));
+        }
+        if let Some(rps) = self.gc.max_requests_per_second
+            && (!rps.is_finite() || rps <= 0.0)
+        {
+            return Err(format!(
+                "gc.max_requests_per_second must be finite and positive, got {rps:?}"
+            ));
         }
         Ok(())
     }
@@ -595,25 +767,13 @@ impl Config {
         self.ctl.control_socket.as_deref().or(self.daemon.control_socket.as_deref())
     }
 
-    /// cladefs: the environment-backed process settings this configuration gives (bucket URL,
-    /// token, KMS, per-bucket overrides, logging, compression, telemetry), by variable: what
-    /// [`Config::apply_process_env`] exports, and what a process embedding the daemon reads over
-    /// its own environment instead (`node_local::env::set_embedded_vars`, board 13471).
-    pub fn process_env(&self) -> Vec<(String, String)> {
-        let mut vars: Vec<(String, String)> = Vec::new();
+    /// Returns the structured KMS and per-bucket `[buckets.<N>]` overrides from this TOML file as
+    /// `(NAME, VALUE)` pairs for layering over ambient cloud/secret environment variables inside
+    /// `extent_keys::kms::Vars` and `bucket_cell::object_bucket::Registered` — never mutating the
+    /// process environment.
+    pub fn kms_and_bucket_vars(&self) -> Vec<(String, String)> {
+        let mut vars = Vec::new();
         let mut set = |k: &str, v: &str| vars.push((k.to_owned(), v.to_owned()));
-        if let Some(url) = &self.bucket.url {
-            set("CLADEFSD_BUCKET", url);
-        }
-        if let Some(token) = self.daemon.token {
-            set("CLADEFSD_TOKEN", &token.to_string());
-        }
-        if let Some(bytes) = self.bucket.upload_memory {
-            set("CLADEFSD_UPLOAD_MEMORY", &bytes.bytes().to_string());
-        }
-        if let Some(level) = self.bucket.zstd_level {
-            set("CLADEFS_ZSTD_LEVEL", &level.to_string());
-        }
         for (num, ov) in &self.buckets {
             for (k, v) in &ov.env {
                 let key = format!("CLADEFSD_BUCKET_{num}_{}", k.to_ascii_uppercase());
@@ -623,80 +783,25 @@ impl Config {
         if let Some(url) = &self.kms.url {
             set("CLADEFS_KMS", url);
         }
-        if let Some(key) = &self.kms.master_key {
-            set("CLADEFS_MASTER_KEY", key);
-        }
         if let Some(file) = &self.kms.master_key_file {
             set("CLADEFS_MASTER_KEY_FILE", &file.to_string_lossy());
+        }
+        if let Some(file) = &self.kms.openbao_token_file {
+            set("CLADEFS_KMS_OPENBAO_TOKEN_FILE", &file.to_string_lossy());
         }
         if !self.kms.allowed_hosts.is_empty() {
             set("CLADEFSD_KMS_HOSTS", &self.kms.allowed_hosts.join(","));
         }
+        if !self.kms.allowed_gcp_projects.is_empty() {
+            set("CLADEFSD_KMS_GCP_PROJECTS", &self.kms.allowed_gcp_projects.join(","));
+        }
+        if !self.kms.allowed_aws_accounts.is_empty() {
+            set("CLADEFSD_KMS_AWS_ACCOUNTS", &self.kms.allowed_aws_accounts.join(","));
+        }
         if let Some(allow_local) = self.kms.allow_local {
-            set("CLADEFSD_KMS_LOCAL", if allow_local { "1" } else { "0" });
-        }
-        if let Some(drain) = self.daemon.drain_secs {
-            set("CLADEFSD_DRAIN", &drain.to_string());
-        }
-        if let Some(poll_ms) = self.daemon.events_poll_ms {
-            set("CLADEFSD_EVENTS_POLL_MS", &poll_ms.to_string());
-        }
-        if let Some(headroom) = self.memory.headroom {
-            set("CLADEFSD_HEADROOM", &headroom.bytes().to_string());
-        }
-        if let Some(floor) = self.memory.floor {
-            set("CLADEFSD_MEMORY_FLOOR", &floor.bytes().to_string());
-        }
-        if let Some(delegated) = self.memory.vm_cgroup_delegated {
-            set("CLADEFSD_VM_CGROUP_DELEGATED", if delegated { "1" } else { "0" });
-        }
-        if let Some(idle) = self.peers.migration_idle_secs {
-            set("CLADEFSD_MIGRATION_IDLE", &idle.to_string());
-        }
-        if let Some(tls) = &self.peers.tls_dir {
-            set("CLADEFSD_PEER_TLS", &tls.to_string_lossy());
-        }
-        if let Some(metrics) = &self.telemetry.metrics {
-            set("CLADEFSD_METRICS", metrics);
-        }
-        if let Some(zpages) = &self.telemetry.zpages {
-            set("CLADEFSD_ZPAGES", zpages);
-        }
-        if let Some(stats) = &self.telemetry.stats_file {
-            set("CLADEFSD_STATS", &stats.to_string_lossy());
-        }
-        if let Some(traces) = &self.telemetry.read_traces_dir {
-            set("CLADEFSD_READ_TRACES", &traces.to_string_lossy());
-        }
-        if self.telemetry.otlp {
-            set("CLADEFSD_TRACES", "otlp");
-        }
-        if let Some(level) = &self.telemetry.log_level {
-            set("CLADEFS_LOG_LEVEL", level);
-        }
-        if let Some(format) = &self.telemetry.log_format {
-            set("CLADEFS_LOG_FORMAT", format);
-        }
-        if let Some(ctl) = self.control_socket() {
-            set("CLADEFSD_GRPC", &ctl.to_string_lossy());
-        }
-        if let Some(timeout) = self.ctl.timeout_secs {
-            set("CLADEFSCTL_TIMEOUT", &timeout.to_string());
+            set("CLADEFSD_KMS_LOCAL", if allow_local { "1" } else { "" });
         }
         vars
-    }
-
-    /// Exports environment-backed process settings (bucket URL, token, KMS, per-bucket overrides,
-    /// logging, compression, telemetry) before threads start in CLI binaries (`cladefsd`,
-    /// `cladefs-gc`, `cladefsctl`).
-    ///
-    /// # Safety
-    /// Must only be called during single-threaded process startup before spawning worker threads.
-    pub unsafe fn apply_process_env(&self) {
-        for (name, value) in self.process_env() {
-            // SAFETY: caller guarantees single-threaded process startup before spawning threads.
-            unsafe { std::env::set_var(name, value) };
-        }
     }
 }
 
@@ -705,23 +810,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_full_toml_with_per_disk_caps_and_governance() {
+    fn parses_full_toml_with_per_disk_caps_fast_wal_and_kms_allowlists() {
         let raw = r#"
 [daemon]
 vm_socket = "/run/cladefsd/vm.sock"
 control_socket = "/run/cladefsd/control.sock"
 token = 42
 drain_secs = 90
+events_poll_ms = 5000
+pager_threads = 4
 
 [bucket]
 url = "s3://prod-cladefs/v1"
 upload_memory = "512MiB"
+zstd_level = 3
+threads = 8
 
 [buckets.2]
 aws_region = "eu-west-1"
 
+[fast_wal]
+bucket = "s3://prod-fast-az1--use1-az1--x-s3/wal"
+allowed_buckets = ["s3://prod-fast-az2--use1-az2--x-s3/wal"]
+large_extent_bytes = "512KiB"
+
 [kms]
 url = "aws-kms://us-east-1"
+openbao_token_file = "/run/credentials/openbao-token"
+allowed_hosts = ["vault.internal:8200"]
+allowed_gcp_projects = ["my-gcp-project"]
+allowed_aws_accounts = ["123456789012"]
+allow_local = false
 
 [memory]
 headroom = "2GiB"
@@ -753,17 +872,36 @@ placement = "drain"
 address = "10.0.0.1:9185"
 peers = ["10.0.0.2:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
+migration_idle_secs = 120
 
 [telemetry]
 metrics = "127.0.0.1:9184"
 zpages = "off"
 log_level = "info"
 log_format = "json"
+
+[gc]
+report_file = "/var/lib/cladefs/gc-report.json"
+max_requests_per_second = 250.5
+max_refused_passes = 3
 "#;
         let cfg = Config::from_toml_str(raw).unwrap();
         cfg.validate_for_daemon().unwrap();
         assert_eq!(cfg.daemon.token, Some(42));
+        assert_eq!(cfg.daemon.pager_threads, Some(4));
+        assert_eq!(cfg.bucket.threads, Some(8));
         assert_eq!(cfg.bucket.upload_memory, Some(ByteSize(512 << 20)));
+        assert_eq!(cfg.fast_wal.bucket.as_deref(), Some("s3://prod-fast-az1--use1-az1--x-s3/wal"));
+        assert_eq!(cfg.fast_wal.allowed_buckets, vec!["s3://prod-fast-az2--use1-az2--x-s3/wal"]);
+        assert_eq!(cfg.fast_wal.large_extent_bytes, Some(ByteSize(512 << 10)));
+        assert_eq!(cfg.kms.allowed_gcp_projects, vec!["my-gcp-project"]);
+        assert_eq!(cfg.kms.allowed_aws_accounts, vec!["123456789012"]);
+        assert_eq!(
+            cfg.kms.openbao_token_file.as_deref(),
+            Some(Path::new("/run/credentials/openbao-token"))
+        );
+        assert_eq!(cfg.gc.max_requests_per_second, Some(250.5));
+        assert_eq!(cfg.gc.max_refused_passes, Some(3));
         assert_eq!(cfg.disk.cap, Some(ByteSize(2 << 40)));
         assert_eq!(cfg.disk.headroom, Some(HeadroomSpec(DiskHeadroom::Percent(5))));
         assert_eq!(cfg.disks.len(), 2);
@@ -781,9 +919,16 @@ log_format = "json"
     }
 
     #[test]
-    fn rejects_unknown_fields_and_invalid_disk_configs() {
+    fn rejects_unknown_fields_inline_master_key_and_invalid_configs() {
         assert!(Config::from_toml_str("bogus_key = 1\n").is_err());
+        assert!(Config::from_toml_str("[kms]\nmaster_key = \"aa\"\n").is_err());
         assert!(Config::from_toml_str("[daemon]\ntoken = 0\n").is_err());
+        assert!(Config::from_toml_str("[fast_wal]\nallowed_buckets = [\"s3://b\"]\n").is_err());
+        assert!(Config::from_toml_str("[fast_wal]\nlarge_extent_bytes = \"64KiB\"\n").is_err());
+        assert!(
+            Config::from_toml_str("[fast_wal]\nbucket = \"s3://b\"\nlarge_extent_bytes = 0\n")
+                .is_err()
+        );
         assert!(
             Config::from_toml_str(
                 "[[disks]]\nid = \"a\"\npath = \"/d1\"\n[[disks]]\nid = \"a\"\npath = \"/d2\"\n"
@@ -792,6 +937,7 @@ log_format = "json"
         );
         assert!(Config::from_toml_str("[[disks]]\npath = \"/d1\"\ncap = 0\n").is_err());
         assert!(Config::from_toml_str("[disk]\nheadroom = \"100%\"\n").is_err());
+        assert!(Config::from_toml_str("[gc]\nmax_requests_per_second = 0.0\n").is_err());
     }
 
     #[test]
@@ -799,27 +945,26 @@ log_format = "json"
         let omitted = Config::from_toml_str(
             r#"
 [daemon]
-vm_socket = "/run/cladefsd.sock"
+vm_socket = "/run/cladefsd/vm.sock"
+token = 1
+
 [bucket]
-url = "memory:///omitted"
+url = "file:///tmp/bucket"
+
 [[disks]]
-path = "/var/lib/cladefs/d0"
+path = "/mnt/nvme0/cladefsd"
 "#,
         )
         .unwrap();
-        let empty = Config::from_toml_str(
+        assert!(omitted.disk.part_cache);
+
+        let disabled = Config::from_toml_str(
             r#"
-[daemon]
-vm_socket = "/run/cladefsd.sock"
-[bucket]
-url = "memory:///empty"
 [disk]
-[[disks]]
-path = "/var/lib/cladefs/d0"
+part_cache = false
 "#,
         )
         .unwrap();
-        assert!(omitted.disk.part_cache, "omitting [disk] must default part_cache to true");
-        assert_eq!(omitted.disk, empty.disk);
+        assert!(!disabled.disk.part_cache);
     }
 }

@@ -37,13 +37,26 @@ impl Daemon {
         std::fs::create_dir_all(&disk).unwrap();
         let vms = dir.path().join("vms.sock");
         let control = dir.path().join("control.sock");
+        let mut cfg = cladefs::config::Config::default();
+        cfg.daemon.vm_socket = Some(vms.clone());
+        cfg.daemon.control_socket = Some(control.clone());
+        cfg.daemon.token = Some(token);
+        cfg.bucket.url = Some(url.to_owned());
+        cfg.disk.headroom =
+            Some(cladefs::config::HeadroomSpec(cladefs::config::DiskHeadroom::Bytes(0)));
+        cfg.disks.push(cladefs::config::DiskEntryConfig {
+            id: Some("disk0".to_owned()),
+            path: disk,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs::config::PlacementSpec::ReadWrite,
+        });
+        let config_path = dir.path().join("cladefs.toml");
+        std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-            .arg(&vms)
-            .env("CLADEFSD_GRPC", &control)
-            .env("CLADEFSD_ROOTS", &disk)
-            .env("CLADEFSD_BUCKET", url)
-            .env("CLADEFSD_TOKEN", token.to_string())
-            .env("CLADEFSD_DISK_HEADROOM", "0")
+            .args(["--config", config_path.to_str().unwrap()])
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -56,10 +69,9 @@ impl Daemon {
 
     fn run(&self, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+            .arg("--socket")
+            .arg(&self.control)
             .args(args)
-            .env("CLADEFSD_GRPC", &self.control)
-            .env_remove("CLADEFSD_BUCKET")
-            .env_remove("CLADEFSD_TOKEN")
             .env_remove("CLADEFS_CONFIG")
             .output()
             .unwrap()

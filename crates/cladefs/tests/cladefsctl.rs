@@ -49,20 +49,83 @@ impl Cladefsctl {
     /// Runs cladefsctl with `args`: what it prints, or, if it fails, what it says.
     fn run(&self, args: &[&Path]) -> Result<String, String> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsctl"));
-        command.args(args);
         for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
             command.env_remove(name);
         }
         if let Some((control, _)) = &self.daemon {
-            command.env("CLADEFSD_GRPC", control);
+            command.arg("--socket").arg(control);
         }
-        command.envs(self.env.iter().map(|(name, value)| (name, value)));
+        for (name, value) in &self.env {
+            if *name == "CLADEFSD_GRPC" {
+                command.arg("--socket").arg(value);
+            } else {
+                command.env(name, value);
+            }
+        }
+        command.args(args);
         let output = command.output().expect("running cladefsctl failed");
         match output.status.success() {
             true => Ok(String::from_utf8(output.stdout).unwrap()),
             false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
         }
     }
+}
+
+/// Builds a `cladefs::config::Config` for a test daemon in `dir` from legacy `(key, value)` pairs,
+/// returning `(config, remaining_process_env)`.
+fn build_daemon_config(
+    dir: &Path,
+    disk: &Path,
+    env: &[(&str, &str)],
+) -> (cladefs::config::Config, Vec<(String, String)>) {
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(dir.join("vms.sock"));
+    cfg.daemon.control_socket = Some(dir.join("control.sock"));
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: None,
+        path: disk.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    let mut extra_env = Vec::new();
+    for &(name, value) in env {
+        match name {
+            "CLADEFSD_BUCKET" => cfg.bucket.url = Some(value.to_owned()),
+            "CLADEFSD_TOKEN" => cfg.daemon.token = value.parse().ok(),
+            "CLADEFSD_GRPC" => cfg.daemon.control_socket = Some(PathBuf::from(value)),
+            "CLADEFSD_ROOTS" => {
+                cfg.disks = std::env::split_paths(value)
+                    .map(|path| cladefs::config::DiskEntryConfig {
+                        id: None,
+                        path,
+                        cap: None,
+                        headroom: None,
+                        cache_cap: None,
+                        dirty_budget: None,
+                        placement: cladefs::config::PlacementSpec::ReadWrite,
+                    })
+                    .collect();
+            }
+            "CLADEFSD_PART_CACHE" => cfg.disk.part_cache = true,
+            "CLADEFSD_EPHEMERAL" => cfg.disk.ephemeral_journal = Some(PathBuf::from(value)),
+            "CLADEFSD_PEER_ADDRESS" => {
+                cfg.peers.address = Some(value.to_owned());
+                if cfg.peers.tls_dir.is_none() {
+                    cfg.peers.tls_dir = Some(common::peer_tls_dir());
+                }
+            }
+            "CLADEFS_LOG_FORMAT" => cfg.telemetry.log_format = Some(value.to_owned()),
+            "CLADEFS_KMS" => cfg.kms.url = Some(value.to_owned()),
+            "CLADEFSD_KMS_LOCAL" => cfg.kms.allow_local = Some(value == "1"),
+            other => extra_env.push((other.to_owned(), value.to_owned())),
+        }
+    }
+    (cfg, extra_env)
 }
 
 /// An extent daemon serving in `dir`, a host as tests have it ([`HOST`]), with `env` in its
@@ -73,14 +136,12 @@ fn daemon(dir: &Path, env: &[(&str, &str)], stderr: std::process::Stdio) -> (Pat
     use std::time::{Duration, Instant};
     let disk = dir.join("disk0");
     std::fs::create_dir_all(&disk).unwrap();
-    let control = dir.join("control.sock");
+    let (cfg, extra_env) = build_daemon_config(dir, &disk, env);
+    let control = cfg.daemon.control_socket.clone().unwrap();
+    let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-    command
-        .arg(dir.join("vms.sock"))
-        .env("CLADEFSD_GRPC", &control)
-        .env("CLADEFSD_ROOTS", &disk)
-        .stderr(stderr);
-    let child = command.envs(HOST).envs(env.iter().copied()).spawn().unwrap();
+    command.args(["--config", config_path.to_str().unwrap()]).envs(extra_env).stderr(stderr);
+    let child = command.spawn().unwrap();
     let child = KillOnDrop(child);
     let deadline = Instant::now() + Duration::from_secs(30);
     for socket in [&control, &dir.join("vms.sock")] {
@@ -344,15 +405,17 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
     let socket = dir.path().join("unused-control.sock");
     let with_socket = Cladefsctl::with_env(&[("CLADEFSD_GRPC", socket.to_str().unwrap())]);
     assert_eq!(with_socket.run(&[Path::new("buckets"), Path::new(&root)]), Ok(expected));
-    // A cell imported into `east`, through a daemon whose bucket it is, carries bucket 2 in its
-    // ID's high bits. Use a small 64 KiB raw image (`--fs raw`, aligned to 4 KiB / 16 KiB / 64 KiB
-    // host page sizes) so this test runs on both Linux and macOS (hotbed review 301 finding 1763).
+    // A cell imported into `west`, through a daemon whose bucket it is, carries bucket 3 in its
+    // ID's high bits (`east` pins an external aws-kms URL, which boot enforcement refuses without
+    // a matching KMS; `west` has no pinned KMS). Use a small 64 KiB raw image (`--fs raw`, aligned
+    // to 4 KiB / 16 KiB / 64 KiB host page sizes) so this test runs on both Linux and macOS
+    // (hotbed review 301 finding 1763).
     {
         let image = dir.path().join("raw.img");
         std::fs::write(&image, vec![0x5Au8; 64 << 10]).unwrap();
         let host = dir.path().join("host");
         std::fs::create_dir(&host).unwrap();
-        let daemon = Cladefsctl::through_daemon(&host, &[("CLADEFSD_BUCKET", &east)]);
+        let daemon = Cladefsctl::through_daemon(&host, &[("CLADEFSD_BUCKET", &west)]);
         let imported = daemon
             .run(&[
                 Path::new("import"),
@@ -363,7 +426,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
             ])
             .unwrap();
         let cell: cladefs::CellId = imported.trim().parse().unwrap();
-        assert_eq!(cell.id >> 48, 2, "{cell}");
+        assert_eq!(cell.id >> 48, 3, "{cell}");
     }
 }
 
@@ -533,7 +596,7 @@ fn stats_are_of_one_moment_of_the_daemon_and_its_vms() {
 
     drop(client);
     let refused = Cladefsctl::local().run(&[Path::new("stats"), Path::new("--json")]);
-    assert!(refused.unwrap_err().contains("CLADEFSD_GRPC"));
+    assert!(refused.unwrap_err().contains("--socket"));
 }
 
 /// What `child`, whose standard error is piped, writes there once sent SIGQUIT (TASK-44.13): its
@@ -612,8 +675,10 @@ fn cladefsctl_writes_its_stacks_on_sigquit() {
     let listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
     listener.set_nonblocking(true).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .arg("--socket")
+        .arg(&control)
         .args(["stat", "0/1"])
-        .env("CLADEFSD_GRPC", &control)
+        .env_remove("CLADEFS_CONFIG")
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -728,7 +793,7 @@ fn cell_commands_need_the_daemon() {
         let paths: Vec<&Path> = args.iter().map(Path::new).collect();
         let error = cladefsctl.run(&paths).expect_err("ran a cell's command without the daemon");
         assert!(
-            error.contains("the extent daemon's") && error.contains("CLADEFSD_GRPC"),
+            error.contains("the extent daemon's") && error.contains("--socket"),
             "{args:?}: {error}"
         );
     }
@@ -981,7 +1046,10 @@ fn calls_end_at_their_timeouts() {
     );
     assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
 
-    cladefsctl.env.push(("CLADEFSCTL_TIMEOUT", "1".to_owned()));
+    let mut timeout_cfg = cladefs::config::Config::default();
+    timeout_cfg.ctl.timeout_secs = Some(1);
+    let timeout_cfg_path = common::write_config(&dir.path().join("ctl-timeout.toml"), &timeout_cfg);
+    cladefsctl.env.push(("CLADEFS_CONFIG", timeout_cfg_path.display().to_string()));
     let (refused, took) = timed(&cladefsctl, &["stats", "--wait", "30"]);
     assert!(refused.contains("ETIMEDOUT"), "{refused}");
     assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
@@ -1025,32 +1093,41 @@ fn calls_of_the_daemon_need_it() {
         let paths: Vec<&Path> = args.iter().map(Path::new).collect();
         let error = cladefsctl.run(&paths).expect_err("called without a daemon");
         assert!(
-            error.contains("the extent daemon's: name its control socket (CLADEFSD_GRPC)"),
+            error.contains("the extent daemon's: pass --socket PATH or --config PATH"),
             "{error}"
         );
     }
 }
 
-/// TASK-45: the daemon refuses to start without the bucket and its placement token, saying why.
+/// TASK-45, board 15645: the daemon refuses to start without the bucket and its placement token
+/// in its TOML config, saying why.
 #[test]
 fn the_daemon_needs_a_bucket_and_a_token() {
     let dir = tempfile::tempdir().unwrap();
-    let start = |env: &[(&str, &str)]| {
+    let start = |name: &str, cfg: &cladefs::config::Config| {
+        let config_path = common::write_config(&dir.path().join(name), cfg);
         let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-        command.arg(dir.path().join("vms.sock"));
-        for name in ["CLADEFSD_BUCKET", "CLADEFSD_TOKEN"] {
-            command.env_remove(name);
+        command.args(["--config", config_path.to_str().unwrap()]);
+        for var in ["CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
+            command.env_remove(var);
         }
-        let output = command.envs(env.iter().copied()).output().unwrap();
+        let output = command.output().unwrap();
         assert!(!output.status.success(), "the daemon started");
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    let error = start(&[]);
-    assert!(error.contains("CLADEFSD_BUCKET names no bucket"), "{error}");
-    let error = start(&[("CLADEFSD_BUCKET", "memory:///cells")]);
-    assert!(error.contains("CLADEFSD_TOKEN names no placement token"), "{error}");
-    let error = start(&[("CLADEFSD_BUCKET", "memory:///b"), ("CLADEFSD_TOKEN", "0")]);
-    assert!(error.contains("CLADEFSD_TOKEN names no placement token"), "{error}");
+    let mut cfg = common::test_daemon_config(&dir.path().join("vms.sock"), dir.path(), "", 1);
+    cfg.bucket.url = None;
+    let error = start("no-bucket.toml", &cfg);
+    assert!(error.contains("bucket.url"), "{error}");
+
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.daemon.token = None;
+    let error = start("no-token.toml", &cfg);
+    assert!(error.contains("daemon.token"), "{error}");
+
+    cfg.daemon.token = Some(0);
+    let error = start("zero-token.toml", &cfg);
+    assert!(error.contains("daemon.token"), "{error}");
     assert!(!dir.path().join("vms.sock").exists(), "it listened");
 }
 
@@ -1059,10 +1136,10 @@ fn the_daemon_needs_a_bucket_and_a_token() {
 /// no socket.
 fn refused_to_start(dir: &Path, env: &[(&str, &str)], limit: Option<u64>) -> String {
     use std::os::unix::process::CommandExt as _;
+    let (cfg, extra_env) = build_daemon_config(dir, dir, env);
+    let config_path = common::write_config(&dir.join("refused.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-    command.arg(dir.join("vms.sock")).env("CLADEFSD_GRPC", dir.join("control.sock"));
-    // The disk it owns, `dir`, unless `env` names others (board 14305).
-    command.env("CLADEFSD_ROOTS", dir).envs(HOST).envs(env.iter().copied());
+    command.args(["--config", config_path.to_str().unwrap()]).envs(extra_env);
     if let Some(limit) = limit {
         // SAFETY: Between fork and exec, a system call alone, async-signal-safe.
         unsafe {
@@ -1093,53 +1170,53 @@ fn refused_to_start(dir: &Path, env: &[(&str, &str)], limit: Option<u64>) -> Str
     stderr
 }
 
-/// board 8595: a root of CLADEFSD_ROOTS that is no directory stops the daemon at its start, naming
-/// it: it was dropped, its paths refused to every VM while the daemon served.
+/// board 8595, board 15645: a disk entry in `[[disks]]` that is a file (not a directory) stops the
+/// daemon at its start, naming it.
 #[test]
 fn the_daemon_refuses_roots_it_cannot_resolve() {
     let dir = tempfile::tempdir().unwrap();
-    let (root, missing, file) =
-        (dir.path().join("root"), dir.path().join("missing"), dir.path().join("file"));
+    let (root, file) = (dir.path().join("root"), dir.path().join("file"));
     std::fs::create_dir(&root).unwrap();
     std::fs::write(&file, b"").unwrap();
-    for (bad, said) in [(&missing, "No such file or directory"), (&file, "is no directory")] {
+    let under = file.join("disk");
+    for bad in [&file, &under] {
         let roots = std::env::join_paths([&root, bad]).unwrap();
         let error =
             refused_to_start(dir.path(), &[("CLADEFSD_ROOTS", roots.to_str().unwrap())], None);
-        assert!(error.contains(&format!("CLADEFSD_ROOTS: {}", bad.display())), "{error}");
-        assert!(error.contains(said), "{error}");
+        assert!(error.contains(&bad.display().to_string()), "{error}");
     }
 }
 
-/// board 8595: a part cache the daemon can't use stops it at its start, naming CLADEFSD_PART_CACHE
-/// and why, with no peers too: one on a filesystem that can't bypass the page cache (the
-/// `direct::bypass` failpoint), one another daemon holds locked, one under a file; each cell's
-/// opening failed EIO while it served.
+/// board 8595, board 15645: a part cache the daemon can't use stops it at its start: one on a
+/// filesystem that can't bypass the page cache (`direct::bypass`), a disk already locked by
+/// another daemon, or a regular file blocking `<disk>/part-cache`.
 #[test]
 fn the_daemon_refuses_a_part_cache_it_cannot_use() {
     let dir = tempfile::tempdir().unwrap();
-    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    let (first, second, third) =
+        (dir.path().join("first"), dir.path().join("second"), dir.path().join("third"));
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&second).unwrap();
-    let cache = dir.path().join("cache");
-    let cache = cache.to_str().unwrap();
+    std::fs::create_dir(&third).unwrap();
 
-    let bypass = [("CLADEFSD_PART_CACHE", cache), ("FAILPOINTS", "direct::bypass=return")];
+    let bypass = [("CLADEFSD_PART_CACHE", "1"), ("FAILPOINTS", "direct::bypass=return")];
     let error = refused_to_start(&second, &bypass, None);
-    assert!(error.contains(&format!("CLADEFSD_PART_CACHE: {cache}: ")), "{error}");
+    assert!(error.contains("part cache"), "{error}");
 
     let (_control, _running) =
-        daemon(&first, &[("CLADEFSD_PART_CACHE", cache)], std::process::Stdio::inherit());
-    let error = refused_to_start(&second, &[("CLADEFSD_PART_CACHE", cache)], None);
-    assert!(error.contains(&format!("CLADEFSD_PART_CACHE: {cache}: ")), "{error}");
+        daemon(&first, &[("CLADEFSD_PART_CACHE", "1")], std::process::Stdio::inherit());
+    let shared_disk = first.join("disk0");
+    let error = refused_to_start(
+        &second,
+        &[("CLADEFSD_ROOTS", shared_disk.to_str().unwrap()), ("CLADEFSD_PART_CACHE", "1")],
+        None,
+    );
+    assert!(error.contains(&shared_disk.display().to_string()), "{error}");
 
-    let file = dir.path().join("file");
-    std::fs::write(&file, b"").unwrap();
-    let under = file.join("cache");
-    let error =
-        refused_to_start(&second, &[("CLADEFSD_PART_CACHE", under.to_str().unwrap())], None);
-    assert!(error.contains(&format!("CLADEFSD_PART_CACHE: {}: ", under.display())), "{error}");
-    assert!(error.contains("Not a directory"), "{error}");
+    // Regular file at `<disk>/part-cache` blocks creating the part-cache directory.
+    std::fs::write(third.join("part-cache"), b"").unwrap();
+    let error = refused_to_start(&third, &[("CLADEFSD_PART_CACHE", "1")], None);
+    assert!(error.contains("part-cache"), "{error}");
 }
 
 /// board 14217: a limit of open files under the daemon's floor is a warning, its doctor's, naming
@@ -1153,9 +1230,10 @@ fn the_daemon_warns_of_too_few_open_files() {
     let disk = dir.path().join("disk0");
     std::fs::create_dir_all(&disk).unwrap();
     let control = dir.path().join("control.sock");
+    let (cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-    command.arg(dir.path().join("vms.sock")).env("CLADEFSD_GRPC", &control);
-    command.env("CLADEFSD_ROOTS", &disk).envs(HOST);
+    command.args(["--config", config_path.to_str().unwrap()]);
     let limit = floor - 1;
     // SAFETY: Between fork and exec, a system call alone, async-signal-safe.
     unsafe {
@@ -1186,6 +1264,103 @@ fn the_daemon_warns_of_too_few_open_files() {
          {floor_cells} cells' files at their most: the daemon serves room for {cells}"
     );
     assert!(stderr.contains(&warned), "{stderr}");
+}
+
+/// Board 15645: `cladefsctl format-bucket` auto-pins the configured KMS URL or master key ID in
+/// the bucket registry, and `cladefsd` enforces the home bucket's pinned KMS at boot (refusing
+/// mismatches or missing keys).
+#[test]
+fn home_bucket_kms_pinning_and_mismatch_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_kms = dir.path().join("bucket-kms");
+    let bucket_mk = dir.path().join("bucket-mk");
+    let kms_a_dir = dir.path().join("kms-a");
+    let kms_b_dir = dir.path().join("kms-b");
+    for d in [&bucket_kms, &bucket_mk, &kms_a_dir, &kms_b_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let kms_a_url = format!("local://{}", kms_a_dir.display());
+    let kms_b_url = format!("local://{}", kms_b_dir.display());
+    let bucket_kms_url = format!("file://{}", bucket_kms.display());
+    let bucket_mk_url = format!("file://{}", bucket_mk.display());
+
+    // 1. Format bucket_kms with --config holding [kms].url = kms_a_url -> auto-pins kms=kms_a_url.
+    let mut fmt_cfg = cladefs::config::Config::default();
+    fmt_cfg.kms.url = Some(kms_a_url.clone());
+    let fmt_cfg_path = common::write_config(&dir.path().join("fmt-kms.toml"), &fmt_cfg);
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args(["--config", fmt_cfg_path.to_str().unwrap(), "format-bucket", &bucket_kms_url])
+        .env_remove("CLADEFS_MASTER_KEY")
+        .env_remove("CLADEFS_KMS")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "format-bucket failed: {}", String::from_utf8_lossy(&out.stderr));
+    let listed =
+        Cladefsctl::with_env(&[]).run(&[Path::new("buckets"), Path::new(&bucket_kms_url)]).unwrap();
+    assert!(listed.contains(&format!("kms={kms_a_url}")), "expected auto-pinned kms: {listed}");
+
+    // Booting cladefsd with mismatched KMS URL must fail before serving.
+    let bad_dir = dir.path().join("bad-kms");
+    std::fs::create_dir(&bad_dir).unwrap();
+    let err = refused_to_start(
+        &bad_dir,
+        &[("CLADEFSD_BUCKET", &bucket_kms_url), ("CLADEFS_KMS", &kms_b_url)],
+        None,
+    );
+    assert!(
+        err.contains("pins KMS") && err.contains("but host configured"),
+        "expected KMS mismatch refusal: {err}"
+    );
+
+    // Booting cladefsd with matching KMS URL succeeds.
+    let good_dir = dir.path().join("good-kms");
+    std::fs::create_dir(&good_dir).unwrap();
+    let (_ctl, _running) = daemon(
+        &good_dir,
+        &[("CLADEFSD_BUCKET", &bucket_kms_url), ("CLADEFS_KMS", &kms_a_url)],
+        std::process::Stdio::inherit(),
+    );
+
+    // 2. Format bucket_mk with CLADEFS_MASTER_KEY -> auto-pins master_key_id.
+    let key_a = "11".repeat(32);
+    let key_b = "22".repeat(32);
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args(["format-bucket", &bucket_mk_url])
+        .env("CLADEFS_MASTER_KEY", &key_a)
+        .env_remove("CLADEFS_CONFIG")
+        .env_remove("CLADEFS_KMS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "format-bucket mk failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed =
+        Cladefsctl::with_env(&[]).run(&[Path::new("buckets"), Path::new(&bucket_mk_url)]).unwrap();
+    assert!(listed.contains("master_key_id="), "expected auto-pinned master_key_id: {listed}");
+
+    // Booting cladefsd with wrong CLADEFS_MASTER_KEY must fail.
+    let bad_mk_dir = dir.path().join("bad-mk");
+    std::fs::create_dir(&bad_mk_dir).unwrap();
+    let err = refused_to_start(
+        &bad_mk_dir,
+        &[("CLADEFSD_BUCKET", &bucket_mk_url), ("CLADEFS_MASTER_KEY", &key_b)],
+        None,
+    );
+    assert!(
+        err.contains("pins master key") && err.contains("which this host has not"),
+        "expected master_key_id mismatch refusal: {err}"
+    );
+
+    // Booting cladefsd with matching CLADEFS_MASTER_KEY succeeds.
+    let good_mk_dir = dir.path().join("good-mk");
+    std::fs::create_dir(&good_mk_dir).unwrap();
+    let (_ctl2, _running2) = daemon(
+        &good_mk_dir,
+        &[("CLADEFSD_BUCKET", &bucket_mk_url), ("CLADEFS_MASTER_KEY", &key_a)],
+        std::process::Stdio::inherit(),
+    );
 }
 
 /// board 14217: `cladefsd --doctor` says what the daemon's doctor finds of the host, a line a

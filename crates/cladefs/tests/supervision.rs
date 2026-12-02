@@ -57,14 +57,44 @@ fn panicking(dir: &Path, service: &Service) -> (ExitStatus, String) {
     std::fs::create_dir(&bucket).unwrap();
     std::fs::create_dir(&disk).unwrap();
     let log = dir.join("log");
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(socket.clone());
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some(format!("file://{}", bucket.display()));
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: disk,
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    for (name, value) in &service.env {
+        match *name {
+            "CLADEFSD_METRICS" => cfg.telemetry.metrics = Some(value.clone()),
+            "CLADEFSD_PEER_ADDRESS" => {
+                cfg.peers.address = Some(value.clone());
+                cfg.peers.tls_dir = Some(
+                    std::env::var_os("CLADEFSD_PEER_TLS")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer-tls")
+                        }),
+                );
+            }
+            "CLADEFSD_PART_CACHE" => cfg.disk.part_cache = true,
+            "CLADEFSD_GRPC" => cfg.daemon.control_socket = Some(std::path::PathBuf::from(value)),
+            other => panic!("unexpected test env {other}"),
+        }
+    }
+    let config_path = dir.join("cladefs.toml");
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command
-        .arg(&socket)
-        .env("CLADEFSD_BUCKET", format!("file://{}", bucket.display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_ROOTS", &disk)
+        .args(["--config", config_path.to_str().unwrap()])
         .env("FAILPOINTS", &service.failpoint)
-        .envs(service.env.iter().map(|(name, value)| (name, value)))
         .stderr(std::fs::File::create(&log).unwrap());
     // Its abort is what is looked for, no crash to keep: no core dump, which a host's
     // systemd-coredump takes seconds to write (board 2944).

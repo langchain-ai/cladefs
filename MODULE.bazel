@@ -123,6 +123,7 @@ _MEMBER_MANIFESTS = [
     "//crates/block_device:Cargo.toml",
     "//crates/bucket_cell:Cargo.toml",
     "//crates/cladefs:Cargo.toml",
+    "//crates/cladefs_config:Cargo.toml",
     "//crates/cladefs_core:Cargo.toml",
     "//crates/cladefs_fs:Cargo.toml",
     "//crates/cladefs_proto:Cargo.toml",

@@ -22,10 +22,14 @@
 use std::fmt;
 
 /// What the boot needs of the host, beside what every daemon does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Needs {
     /// Whether its memory is governed, no size given: the governor's prerequisites required.
     pub governed: bool,
+    /// Optional explicit `[memory].floor` in bytes (default: `limit / 8`).
+    pub floor: Option<u64>,
+    /// Whether VM cgroups are delegated to `cladefsd`'s user (`[memory].vm_cgroup_delegated`).
+    pub vm_cgroup_delegated: bool,
 }
 
 /// How much a check failing matters.
@@ -64,9 +68,11 @@ pub fn examine(needs: Needs) -> Report {
     // always require them.
     #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
     if needs.governed {
-        match governed_floor() {
+        match governed_floor(needs.floor) {
             Ok(floor) => {
-                for (name, found) in crate::governor::governed_checks(floor) {
+                for (name, found) in
+                    crate::governor::governed_checks(floor, needs.vm_cgroup_delegated)
+                {
                     check(name, Severity::Required, found);
                 }
             }
@@ -197,12 +203,12 @@ fn max_map_count() -> Result<String, String> {
     }
 }
 
-/// The memory governor's floor on this host (`governor::floor`).
+/// The memory governor's floor on this host (`governor::floor_for`).
 #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
-fn governed_floor() -> Result<u64, String> {
+fn governed_floor(configured: Option<u64>) -> Result<u64, String> {
     let host =
         crate::governor::host_memory().map_err(|err| format!("reading /proc/meminfo: {err}"))?;
-    crate::governor::floor(crate::governor::limit(host.total))
+    Ok(crate::governor::floor_for(crate::governor::limit(host.total), configured))
 }
 
 /// Whether the kernel says how long memory pressure stalled tasks (PSI, `CONFIG_PSI`), which the

@@ -27,11 +27,10 @@ fn daemon(dir: &Path, name: &str) -> (PathBuf, KillOnDrop) {
     let socket = dir.join(format!("{name}.sock"));
     let owned = dir.join(name);
     std::fs::create_dir(&owned).unwrap();
+    let cfg = common::test_daemon_config(&socket, &owned, "memory:///cells", 1);
+    let config_path = common::write_config(&dir.join(format!("{name}.toml")), &cfg);
     let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(&socket)
-        .env("CLADEFSD_ROOTS", &owned)
-        .env("CLADEFSD_BUCKET", "memory:///cells")
-        .env("CLADEFSD_TOKEN", "1")
+        .args(["--config", config_path.to_str().unwrap()])
         .spawn()
         .unwrap();
     let child = KillOnDrop(child);

@@ -229,7 +229,7 @@ pub(super) async fn start_on(
     for peer in std::iter::once(address).chain(peers.iter().map(String::as_str)) {
         check_address(peer)?;
     }
-    let url = cladefs_core::bucket::Host::from_env()?.bucket;
+    let url = cladefs_core::bucket::Host::from_host(&daemon.host)?.bucket;
     let failed = |what: &str| format!("serving peers: {what}");
     // cladefs: the peers' credentials, which every connection's both sides authenticate with: none
     // given, or none that parse, the daemon refuses to start (board 8437).
@@ -238,8 +238,8 @@ pub(super) async fn start_on(
         crate::storage::daemon_bucket_on(daemon).map_err(|err| failed(&format!("{err:?}")))?;
     let cache = crate::storage::part_cache(daemon).map_err(|err| failed(&format!("{err:?}")))?;
     let cache = cache.ok_or_else(|| {
-        "CLADEFSD_PEER_ADDRESS is set, but CLADEFSD_PART_CACHE names no directory for the \
-         part cache, which keeps what the daemon serves its peers"
+        "peers.address is set, but [disk].part_cache is disabled, which keeps what the daemon \
+         serves its peers"
             .to_owned()
     })?;
     // cladefs: its region, which peers of another never serve, nor it them (TASK-633.4).
@@ -270,7 +270,7 @@ pub(super) async fn start_on(
     // cladefs: the migrations to it their sources abandoned, given up (board 5734, board 11369):
     // always spawned whenever peers are served, for both ephemeral and bucket-backed migrations.
     // Supervised: its panic aborts the daemon, which would keep them for ever (board 9414).
-    let idle = crate::migration::idle().map_err(|err| failed(&err))?;
+    let idle = crate::migration::idle_on(daemon);
     let reaping = crate::migration::target::reap(Arc::clone(daemon), idle);
     drop(runtime.spawn(crate::run::supervising(REAPING, reaping)));
     Ok(())
@@ -574,20 +574,39 @@ impl Credentials {
     }
 }
 
-/// cladefs: `daemon`'s peer credentials, from the directory `CLADEFSD_PEER_TLS` names, read the
+/// cladefs: `daemon`'s peer credentials, from the directory `[peers].tls_dir` names, read the
 /// first time they are asked for: why not, if it names none, or what it holds is no credentials.
 pub(crate) fn credentials_on(daemon: &Daemon) -> Result<Credentials, String> {
     let mut read = daemon.peer_credentials.lock().unwrap();
     if let Some(credentials) = &*read {
         return Ok(credentials.clone());
     }
-    let dir = node_local::env::var_os("CLADEFSD_PEER_TLS").filter(|dir| !dir.is_empty());
+    #[cfg(test)]
+    let test_fallback: Option<std::path::PathBuf> = if daemon.peer_tls_dir.get().is_none() {
+        std::env::var_os("CLADEFSD_PEER_TLS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                Some(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../cladefs/tests/peer-tls"),
+                )
+            })
+    } else {
+        None
+    };
+    let dir = daemon
+        .peer_tls_dir
+        .get()
+        .and_then(Option::as_ref)
+        .filter(|dir| !dir.as_os_str().is_empty());
+    #[cfg(test)]
+    let dir = dir.or(test_fallback.as_ref());
     let dir = dir.ok_or_else(|| {
-        "CLADEFSD_PEER_TLS names no directory of the hosts' peer credentials (ca.crt, peer.crt, \
+        "peers.tls_dir names no directory of the hosts' peer credentials (ca.crt, peer.crt, \
          peer.key): peers authenticate each other by mutual TLS, never in the clear (board 8437)"
             .to_owned()
     })?;
-    let dir = std::path::Path::new(&dir);
     let credentials = Credentials::from_dir(dir)
         .map_err(|err| format!("the peer credentials in {}: {err}", dir.display()))?;
     *read = Some(credentials.clone());

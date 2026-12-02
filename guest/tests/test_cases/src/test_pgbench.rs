@@ -913,10 +913,12 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                         _ => {}
                     }
                 }
-                let cache = dir.join("cladefsd-cold-cache");
-                std::fs::create_dir_all(&cache)?;
-                let mut env = env.clone();
-                env.push(("CLADEFSD_PART_CACHE", cache.as_os_str()));
+                // Clear `<disk_root>/part-cache` so the restarted cold daemon starts with an empty
+                // part cache while keeping `<disk_root>/cells` (containing the base cell).
+                let cold_cache = crate::common::disk_root_for(dir, "cladefsd").join("part-cache");
+                if cold_cache.exists() {
+                    std::fs::remove_dir_all(&cold_cache)?;
+                }
                 daemon = ManagedDaemon::new(
                     test_setup,
                     crate::common::spawn_daemon(

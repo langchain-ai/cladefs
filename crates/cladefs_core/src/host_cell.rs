@@ -148,6 +148,8 @@ pub struct State {
     /// The buckets this host keeps cells in, by their URLs: one each, which every cell naming it
     /// shares, along with per-URL format-gate load/poll tracking (board 15226, review 288).
     buckets: Mutex<BucketsState>,
+    /// Home bucket URL configured on this host (from TOML `[bucket].url`, board 15645).
+    home_bucket: Mutex<Option<String>>,
     /// Shared filtered bucket-option snapshot reused by every bucket opened on this host
     /// (board 9684).
     registered: std::sync::OnceLock<Arc<bucket_cell::object_bucket::Registered>>,
@@ -165,11 +167,24 @@ impl State {
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
         Self {
             buckets: Mutex::new(BucketsState::default()),
+            home_bucket: Mutex::new(None),
             registered: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
             ratchet,
             mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
         }
+    }
+
+    pub(crate) fn set_home_bucket(&self, url: String) {
+        *self.home_bucket.lock().unwrap() = Some(url);
+    }
+
+    pub(crate) fn home_bucket(&self) -> Option<String> {
+        self.home_bucket.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_registered(&self, registered: Arc<bucket_cell::object_bucket::Registered>) {
+        let _ = self.registered.set(registered);
     }
 
     fn registered(&self) -> Arc<bucket_cell::object_bucket::Registered> {
@@ -257,7 +272,7 @@ async fn bucket_loaded_in(
             None => None,
         }
     };
-    let is_home = host_bucket_url().as_deref() == Some(url);
+    let is_home = state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url);
     if let Some(existing) = existing {
         let probe = formats::Ratchet::current();
         bucket_cell::gates::load_once_or_empty(&*existing.own(), &probe).await.map_err(|err| {
@@ -383,7 +398,7 @@ fn bucket_opened_in(
         }
         let resolve = state.registered();
         let mut bucket = open(&resolve, url).map_err(anyhow::Error::msg)?;
-        if host_bucket_url().as_deref() == Some(url) {
+        if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
             bucket = bucket.with_ratchet(state.ratchet.clone());
         }
         let routed =
@@ -417,7 +432,7 @@ const FOREIGN_GATES_POLL_BATCH: usize = 16;
 /// ratchets take effect without daemon restarts or stalling root `events` (review 288 #1653,
 /// review 290 #1663, review 291 #1681).
 pub async fn poll_cached_gates_on(host: &crate::Host) {
-    let home = host_bucket_url();
+    let home = host_bucket_url_on(host);
     let targets: Vec<(String, Arc<RoutedBucket>, bucket_cell::gates::Poller)> = {
         let mut guard = host.host_cells().buckets.lock().unwrap();
         let urls: Vec<String> =
@@ -561,7 +576,7 @@ pub fn use_bucket_on(host: &crate::Host, url: &str, bucket: Arc<RoutedBucket>) {
     let mut guard = host.host_cells().buckets.lock().unwrap();
     let had = guard.buckets.entry(url.to_owned()).or_insert_with(|| bucket.clone());
     assert!(Arc::ptr_eq(had, &bucket), "this host has another bucket at {url}");
-    if host_bucket_url().as_deref() != Some(url) {
+    if host_bucket_url_on(host).as_deref() != Some(url) {
         guard.gates_loaded.insert(url.to_owned());
     }
 }
@@ -574,11 +589,25 @@ pub fn use_bucket(url: &str, bucket: Arc<RoutedBucket>) {
     use_bucket_on(crate::Host::process(), url, bucket);
 }
 
+/// cladefs: the URL of `host`'s home bucket: what [`crate::Host::configure`] set (from TOML
+/// `[bucket].url`), else what a unit test set ([`use_host_bucket`]), else `CLADEFSD_BUCKET`
+/// (legacy/tests).
+pub fn host_bucket_url_on(host: &crate::Host) -> Option<String> {
+    if let Some(url) = host.home_bucket_url() {
+        return Some(url);
+    }
+    host_bucket_url()
+}
+
 /// cladefs: the URL of this host's bucket, if it is a host of cladefs's system: what a test made
 /// it ([`use_host_bucket`]), or `CLADEFSD_BUCKET`.
 pub fn host_bucket_url() -> Option<String> {
     #[cfg(test)]
     if let Some(url) = HOST_BUCKET.lock().unwrap().clone() {
+        return Some(url);
+    }
+    #[cfg(not(madsim))]
+    if let Some(url) = crate::Host::process().home_bucket_url() {
         return Some(url);
     }
     // Unset, or not UTF-8, which no URL is: none.
@@ -595,6 +624,12 @@ static HOST_BUCKET: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(test)]
 pub fn use_host_bucket(url: String) {
     *HOST_BUCKET.lock().unwrap() = Some(url);
+}
+
+/// The URL of the bucket a cell made at `path` on `host` keeps its cells in: `host`'s home
+/// bucket if configured, else a file bucket of the cell's own.
+pub fn bucket_for_on(host: &crate::Host, path: &Path) -> anyhow::Result<String> {
+    bucket_named(host_bucket_url_on(host), path)
 }
 
 /// The URL of the bucket a cell made at `path`, a directory, keeps its cells in: this host's,
@@ -642,11 +677,22 @@ pub fn keeps_own_bucket(local: &LocalCell<HostDir>) -> bool {
     url.starts_with("file:") && url.trim_end_matches('/').ends_with(OWN_BUCKET)
 }
 
+pub fn token_on(host: &crate::Host) -> Result<u64, Failure> {
+    if let Some(token) = host.configured_token() {
+        return Ok(token);
+    }
+    token()
+}
+
 /// The fencing token copies of cells never placed take their cells with where this process
 /// opens them as no host's daemon does, as [`crate::Storage`] does: this host's placement's, if it
 /// is a host of cladefs's system (`CLADEFSD_TOKEN`, [`crate::bucket::host_token`]); else the
 /// first placement's. So the daemon and the cladefs CLI on one host take each other's cells.
 pub fn token() -> Result<u64, Failure> {
+    #[cfg(not(madsim))]
+    if let Some(token) = crate::Host::process().configured_token() {
+        return Ok(token);
+    }
     match node_local::env::var_os("CLADEFSD_TOKEN").filter(|token| !token.is_empty()) {
         Some(_) => crate::bucket::host_token(),
         None => Ok(FIRST_PLACEMENT),
@@ -656,7 +702,7 @@ pub fn token() -> Result<u64, Failure> {
 /// How a cell `host` opens where no host's daemon serves it keeps its cell in its bucket.
 pub fn keeping_on(host: &crate::Host) -> Result<upload::Options, Failure> {
     let fetching = Some(crate::bucket::fetching_on(host));
-    Ok(upload::Options { token: token()?, fetching, ..Default::default() })
+    Ok(upload::Options { token: token_on(host)?, fetching, ..Default::default() })
 }
 
 /// How a cell this process opens where no host's daemon serves it keeps its cell in its bucket:
@@ -830,7 +876,8 @@ pub async fn create_unmade_with_kind_on(
                 }
             }
         }
-        let url = bucket.map_or_else(|| bucket_for(path), |bucket| Ok(bucket.to_owned()))?;
+        let url =
+            bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_loaded_on(host, &url).await?;
         let check_disk_gate = |kind: cell::Kind| -> Result<(), Failure> {
             if kind == cell::Kind::Disk {
@@ -1384,7 +1431,7 @@ pub async fn create_ephemeral_unmade_on(
     kind: cell::Kind,
     keeping: &upload::Options,
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<RoutedBucket>, bucket_cell::keys::RingHold), Failure> {
-    let url = bucket_for(path)?;
+    let url = bucket_for_on(host, path)?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     if kind == cell::Kind::Disk {
