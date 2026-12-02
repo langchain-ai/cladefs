@@ -284,10 +284,23 @@ impl Timed {
         let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
         let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
     }
+
+    /// Renders an unlabelled histogram (`{le="..."}`, `_sum`, `_count`).
+    fn render_unlabelled(&self, out: &mut String, name: &str, (within, count): &(Vec<u64>, u64)) {
+        let mut cumulative = 0;
+        for (bound, bucket) in self.bounds.iter().zip(within) {
+            cumulative += bucket;
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+        let sum = self.nanos() as f64 / 1e9;
+        let _ = writeln!(out, "{name}_sum {sum}");
+        let _ = writeln!(out, "{name}_count {count}");
+    }
 }
 
-/// Cumulative `F_DISK` commit and `BlockDevice::flush` counters updated live across all disks
-/// (board 15485).
+/// Cumulative `F_DISK` commit, `BlockDevice::flush`, UFFD cold-fault concurrency (board 15558),
+/// and sequential `BlockDevice` lookahead (board 15559) metrics.
 #[derive(Default)]
 struct DiskMetrics {
     commits: AtomicU64,
@@ -307,6 +320,9 @@ struct DiskMetrics {
     write_commit_ns: AtomicU64,
     free_ns: AtomicU64,
     apply_ns: AtomicU64,
+    uffd_faults_in_flight: AtomicU64,
+    lookahead_extents: AtomicU64,
+    lookahead_suppressed: AtomicU64,
 }
 
 static DISK: DiskMetrics = DiskMetrics {
@@ -327,7 +343,12 @@ static DISK: DiskMetrics = DiskMetrics {
     write_commit_ns: AtomicU64::new(0),
     free_ns: AtomicU64::new(0),
     apply_ns: AtomicU64::new(0),
+    uffd_faults_in_flight: AtomicU64::new(0),
+    lookahead_extents: AtomicU64::new(0),
+    lookahead_suppressed: AtomicU64::new(0),
 };
+
+static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
 /// Prometheus metrics (board 15485).
@@ -387,6 +408,40 @@ pub(crate) fn record_disk_flush_phases(
     DISK.write_ns.fetch_add(write_ns, Ordering::Relaxed);
     DISK.flush_ns.fetch_add(flush_ns, Ordering::Relaxed);
     record_disk_flush(delta);
+}
+
+/// Increments the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn inc_uffd_faults_in_flight() {
+    DISK.uffd_faults_in_flight.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Decrements the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn dec_uffd_faults_in_flight(count: u64) {
+    let _ = DISK
+        .uffd_faults_in_flight
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(count)));
+}
+
+/// Records the end-to-end wait/service time of a resolved cold UFFD fault (board 15558).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_uffd_fault_queue(took: Duration, failed: bool) {
+    UFFD_FAULT_QUEUE.record(took, failed);
+}
+
+/// Records one extent warmed into `ExtentCache` by sequential `BlockDevice` node lookahead
+/// (board 15559).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_lookahead_extent() {
+    DISK.lookahead_extents.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one sequential `BlockDevice` node lookahead suppressed by memory governor pressure
+/// (board 15559).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_lookahead_suppressed() {
+    DISK.lookahead_suppressed.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Each kind's requests, in [`KINDS`]' order.
@@ -1423,7 +1478,7 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
 /// Appends live `F_DISK` commit and `BlockDevice::flush` phase counters to `out` (board 15485).
 fn render_disk(out: &mut String) {
     use std::sync::atomic::Ordering::Relaxed;
-    let counters: [(&str, &str, u64); 7] = [
+    let counters: [(&str, &str, u64); 9] = [
         (
             "cladefsd_disk_commits_total",
             "F_DISK commit operations completed.",
@@ -1459,10 +1514,35 @@ fn render_disk(out: &mut String) {
             "Live chunks rewritten from sparse extents during F_DISK BlockDevice flushes.",
             DISK.sparse_chunks.load(Relaxed),
         ),
+        (
+            "cladefsd_disk_lookahead_extents_total",
+            "Extents warmed into ExtentCache by host-side sequential BlockDevice node lookahead.",
+            DISK.lookahead_extents.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_lookahead_suppressed_total",
+            "Sequential BlockDevice node lookahead triggers suppressed by memory governor pressure.",
+            DISK.lookahead_suppressed.load(Relaxed),
+        ),
     ];
     for (name, help, value) in counters {
         single(out, name, "counter", help, value);
     }
+    single(
+        out,
+        "cladefsd_uffd_faults_in_flight",
+        "gauge",
+        "Cold userfaultfd faults currently paging in asynchronously across all VMs.",
+        DISK.uffd_faults_in_flight.load(Relaxed),
+    );
+    let name = "cladefsd_uffd_fault_queue_seconds";
+    family(
+        out,
+        name,
+        "histogram",
+        "Time spent waiting for asynchronous cold userfaultfd page-ins to complete, in seconds.",
+    );
+    UFFD_FAULT_QUEUE.render_unlabelled(out, name, &UFFD_FAULT_QUEUE.counts());
     let name = "cladefsd_disk_commit_phase_seconds_total";
     family(out, name, "counter", "Cumulative time spent in each F_DISK commit phase, in seconds.");
     for (phase, ns) in [
@@ -1778,6 +1858,11 @@ mod tests {
         record_disk_commit(16_384, 1_000, 2_000, 3_000, 4_000);
         record_disk_wp_fault();
         record_disk_reclaim(2, 8_192, 5_000);
+        inc_uffd_faults_in_flight();
+        dec_uffd_faults_in_flight(1);
+        record_uffd_fault_queue(Duration::from_millis(12), false);
+        record_disk_lookahead_extent();
+        record_disk_lookahead_suppressed();
         record_disk_flush(block_device::FlushStats {
             flushes: 1,
             sparse_chunks: 3,
@@ -1798,6 +1883,10 @@ mod tests {
             "cladefsd_disk_reclaimed_bytes_total ",
             "cladefsd_disk_flushes_total ",
             "cladefsd_disk_sparse_chunks_total ",
+            "cladefsd_disk_lookahead_extents_total ",
+            "cladefsd_disk_lookahead_suppressed_total ",
+            "cladefsd_uffd_faults_in_flight ",
+            "cladefsd_uffd_fault_queue_seconds_count ",
             "cladefsd_disk_commit_phase_seconds_total{phase=\"flush\"} ",
             "cladefsd_disk_flush_phase_seconds_total{phase=\"plan_sparse\"} ",
             "cladefsd_disk_flush_phase_seconds_total{phase=\"write_commit\"} ",

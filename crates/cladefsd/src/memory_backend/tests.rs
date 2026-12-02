@@ -4693,3 +4693,262 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
         );
     }
 }
+
+/// board 15558:
+/// 1. Concurrent cold UFFD faults on distinct `BlockDevice` nodes overlap their `bring_in` futures
+///    in parallel instead of serializing behind a single thread.
+/// 2. Hot faults (an unmapped node whose backing part is already in `ExtentCache`, and an
+///    `Entry::Zeros` node) complete immediately while multiple cold faults remain blocked in-flight.
+/// 3. Barrier operations (`discard`, `commit_dirty`, `detach_disk`) drain in-flight cold faults
+///    before mutating mappings or `BlockDevice`, and `cladefsd_uffd_faults_in_flight` returns to 0.
+#[test]
+fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barriers() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x31, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("concurrent-cold-faults-disk");
+
+    // Probe BlockDevice logical node size (~680 KiB) and size disk to 6 nodes.
+    let probe_path = versions.dir.path().join("probe-node-size");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let disk_size = 6 * nb;
+    // Write a single contiguous run spanning node 0 and node 1 (so faulting node 0 brings the
+    // shared part into `ExtentCache`, leaving node 1 unmapped yet hot in `ExtentCache`), and
+    // separate distinct extents in nodes 2, 3, 4 (leaving node 5 all zeros).
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        let mut span01 = vec![0xA0u8; (nb + ps) as usize];
+        span01[nb as usize..].fill(0xA1);
+        blocks.write(0, &span01).unwrap();
+        blocks.flush().unwrap();
+        blocks.write(2 * nb, &vec![0xA2u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        blocks.write(3 * nb, &vec![0xA3u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        blocks.write(4 * nb, &vec![0xA4u8; ps as usize]).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "concurrent-faults-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    let parse_metric = |body: &str, name: &str| -> u64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("metric {name:?} missing in:\n{body}"))
+    };
+    let queue_before = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_uffd_fault_queue_seconds_count ",
+    );
+
+    // Warm node 0 first so the shared extent part covering node 1 is already present in
+    // `ExtentCache`, while node 1 itself remains unmapped (`Entry::Lazy`).
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xA0u8; ps as usize]);
+
+    // Gate BOTH cold node 2 and cold node 3 on deterministic test hooks.
+    let node2_addr = vmm.window_addr(0, 2 * nb) as u64;
+    let node3_addr = vmm.window_addr(0, 3 * nb) as u64;
+    let (started2_rx, release2_tx, _clear2) =
+        super::handler::test_hooks::on_cold_fault_bring_in(node2_addr);
+    let (started3_rx, release3_tx, _clear3) =
+        super::handler::test_hooks::on_cold_fault_bring_in(node3_addr);
+
+    let vmm2 = std::sync::Arc::clone(&vmm);
+    let reader2 = std::thread::spawn(move || vmm2.read_window(0, 2 * nb, 2 * nb + ps));
+    let vmm3 = std::sync::Arc::clone(&vmm);
+    let reader3 = std::thread::spawn(move || vmm3.read_window(0, 3 * nb, 3 * nb + ps));
+
+    // AC #2: BOTH cold faults must enter their async `bring_in` tasks concurrently BEFORE either
+    // gate is released (impossible under the old single-threaded `block_on` loop).
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started2_rx).await })
+        .expect("node 2 cold fault did not start in parallel")
+        .unwrap();
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started3_rx).await })
+        .expect("node 3 cold fault did not start in parallel")
+        .unwrap();
+
+    let mid_metrics = crate::metrics::render_on(daemon);
+    assert!(
+        parse_metric(&mid_metrics, "cladefsd_uffd_faults_in_flight ") >= 2,
+        "expected >= 2 in-flight cold faults while nodes 2 & 3 are gated:\n{mid_metrics}"
+    );
+
+    // AC #1: Hot faults (unmapped node 1 whose part is already in ExtentCache, and Entry::Zeros
+    // node 5) must resolve immediately while nodes 2 and 3 remain blocked in-flight.
+    assert_eq!(vmm.read_window(0, nb, nb + ps), vec![0xA1u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 5 * nb, 5 * nb + ps), vec![0x00u8; ps as usize]);
+
+    // AC #3: A barrier (`discard` on node 4) launched while nodes 2 & 3 are in-flight must fence
+    // until both cold faults complete cleanly.
+    let rt_barrier = runtime.clone();
+    let win_barrier = window.clone();
+    let cell_barrier = disk_cell.clone();
+    let barrier_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier_flag = std::sync::Arc::clone(&barrier_done);
+    let barrier_thread = std::thread::spawn(move || {
+        let res = rt_barrier.block_on(win_barrier.discard("root", cell_barrier, 4 * nb, ps));
+        barrier_flag.store(true, std::sync::atomic::Ordering::Release);
+        res
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !barrier_done.load(std::sync::atomic::Ordering::Acquire),
+        "discard barrier must wait for in-flight cold faults to drain"
+    );
+
+    // Release both cold faults: readers 2 & 3 and the fenced discard barrier all complete cleanly.
+    release2_tx.send(()).unwrap();
+    release3_tx.send(()).unwrap();
+    assert_eq!(reader2.join().unwrap(), vec![0xA2u8; ps as usize]);
+    assert_eq!(reader3.join().unwrap(), vec![0xA3u8; ps as usize]);
+    assert_eq!(barrier_thread.join().unwrap(), Ok(()));
+    assert_eq!(vmm.read_window(0, 4 * nb, 4 * nb + ps), vec![0x00u8; ps as usize]);
+
+    let after_metrics = crate::metrics::render_on(daemon);
+    assert_eq!(
+        parse_metric(&after_metrics, "cladefsd_uffd_faults_in_flight "),
+        0,
+        "in-flight cold fault gauge must return to 0 after drain"
+    );
+    assert!(
+        parse_metric(&after_metrics, "cladefsd_uffd_fault_queue_seconds_count ")
+            >= queue_before + 2,
+        "expected >= 2 resolved cold faults recorded in queue histogram"
+    );
+
+    assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell)), Ok(()));
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+}
+
+/// board 15559: Host-side sequential `BlockDevice` node lookahead warms subsequent logical nodes
+/// into `ExtentCache` across 2 MiB extent boundaries without blocking `Vm::run`, and is
+/// immediately suppressed whenever the memory governor reports pressure.
+#[test]
+fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x41, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("sequential-lookahead-disk");
+    let probe_path = versions.dir.path().join("probe-lookahead-node");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    // 10 logical nodes (~6.8 MiB) written as distinct 1-node chunks so sequential reads cross
+    // multiple extent boundaries (> 2 MiB max_extent_blocks).
+    let disk_size = 10 * nb;
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        for n in 0..10u64 {
+            blocks.write(n * nb, &vec![(0x50 + n) as u8; ps as usize]).unwrap();
+            blocks.flush().unwrap();
+        }
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "lookahead-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    let parse_metric = |body: &str, name: &str| -> u64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("metric {name:?} missing in:\n{body}"))
+    };
+    let warmed_before =
+        parse_metric(&crate::metrics::render_on(daemon), "cladefsd_disk_lookahead_extents_total ");
+
+    // Fault nodes 0, 1, 2 sequentially -> lookahead warms nodes 2, 3, 4 across extent boundaries.
+    for n in 0..3u64 {
+        assert_eq!(vmm.read_window(0, n * nb, n * nb + ps), vec![(0x50 + n) as u8; ps as usize]);
+    }
+    // Wait briefly for the non-blocking background lookahead task to record warmed extents.
+    let mut warmed_after = warmed_before;
+    for _ in 0..40 {
+        warmed_after = parse_metric(
+            &crate::metrics::render_on(daemon),
+            "cladefsd_disk_lookahead_extents_total ",
+        );
+        if warmed_after > warmed_before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        warmed_after > warmed_before,
+        "expected sequential disk node faults to warm lookahead extents into ExtentCache \
+         (before={warmed_before}, after={warmed_after})"
+    );
+
+    // AC #2: Under memory governor pressure, sequential lookahead is suppressed immediately.
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, true);
+    let suppressed_before = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_disk_lookahead_suppressed_total ",
+    );
+    // Non-sequential jump to node 6 resets lookahead, then sequential fault on node 7 triggers
+    // lookahead check which must be suppressed by governor pressure.
+    assert_eq!(vmm.read_window(0, 6 * nb, 6 * nb + ps), vec![0x56u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 7 * nb, 7 * nb + ps), vec![0x57u8; ps as usize]);
+    let suppressed_after = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_disk_lookahead_suppressed_total ",
+    );
+    assert!(
+        suppressed_after > suppressed_before,
+        "expected lookahead suppression counter to increment under governor pressure \
+         (before={suppressed_before}, after={suppressed_after})"
+    );
+    drop(_reset);
+
+    assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell)), Ok(()));
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+}

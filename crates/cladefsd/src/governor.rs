@@ -173,6 +173,24 @@ pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
 }
 
+/// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
+/// board 15559) is permitted on `daemon`: immediately suppressed whenever the memory governor
+/// reports full, pressured, or refault-thrashing.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
+    let g = &daemon.governor;
+    !g.full.load(Ordering::Relaxed)
+        && !g.pressured.load(Ordering::Relaxed)
+        && !g.thrashing.load(Ordering::Relaxed)
+}
+
+/// Test-only helper to toggle memory pressure on `daemon.governor` for lookahead suppression tests
+/// (board 15559).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_pressured_for_test(daemon: &Daemon, pressured: bool) {
+    daemon.governor.pressured.store(pressured, Ordering::Relaxed);
+}
+
 /// cladefs: whether the process's default daemon's host is full.
 #[cfg(not(madsim))]
 pub fn full() -> bool {
