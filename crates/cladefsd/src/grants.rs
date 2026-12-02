@@ -75,6 +75,9 @@ impl Grants {
         }
         canon.sort();
         canon.dedup();
+        let Some(accepting_work) = self.daemon.accepting_work.begin(&self.daemon) else {
+            return Err(Errno::ECONNABORTED);
+        };
         let mut granted = self.granted.lock().unwrap();
         if let Some(grant) = granted.get(&id) {
             if grant.tenant.dirs() != Some(canon.as_slice()) {
@@ -86,9 +89,6 @@ impl Grants {
         let tenant = match crate::memory::alive_on(&self.daemon, id, &canon) {
             Some(tenant) => tenant,
             None => Tenant::new_many_on(&self.daemon, id, &canon).map_err(errno)?,
-        };
-        let Some(accepting_work) = self.daemon.accepting_work.begin(&self.daemon) else {
-            return Err(Errno::ECONNABORTED);
         };
         let stop = StopAccepting::new().map_err(errno)?;
         let socket = self.sockets.join(socket_name(id));
@@ -276,10 +276,15 @@ mod tests {
             std::os::unix::net::UnixStream::connect(&sock).is_err(),
             "granted socket remained connectable after drain"
         );
-        // Requesting a new VM socket or new tenant grant on a drained daemon must return Err.
+        // Requesting a new VM socket, a repeat grant for an existing tenant, or a new tenant grant
+        // on a drained daemon must fail (review 362 #2132, review 363 #2138).
         assert!(
             daemon.serve_vm_socket(&dir.path().join("late.sock")).is_err(),
             "serve_vm_socket on a drained daemon must return Err"
+        );
+        assert_eq!(
+            grants.grant_many(9, std::slice::from_ref(&tenant_dir), (None, None)),
+            Err(Errno::ECONNABORTED)
         );
         assert_eq!(grants.grant_many(10, &[tenant_dir], (None, None)), Err(Errno::ECONNABORTED));
         drop(grants);

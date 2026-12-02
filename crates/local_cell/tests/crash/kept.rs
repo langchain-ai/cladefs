@@ -403,28 +403,34 @@ async fn crashed(
         async move {
             uploaded.await?;
             let prev = *seen_checkpoint.lock().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut latest = prev;
-            while std::time::Instant::now() < deadline {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let latest = loop {
+                // `InMemory` bucket head reads never fail; panic directly instead of returning
+                // `Err` through `workload_uploading` which treats wait errors as injected local
+                // disk failures (review 363 #2141-#2142).
                 let head = bucket_cell::head::get(&*bucket, CELL)
                     .await
-                    .map_err(|err| anyhow::anyhow!("reading cell head for checkpoint: {err}"))?;
+                    .unwrap_or_else(|err| panic!("round {round}: reading cell head: {err}"));
                 let current = head.as_ref().and_then(|h| h.checkpoint);
                 if current.is_some() && current != prev {
-                    latest = current;
-                    break;
+                    break current;
                 }
                 let since = prev.map_or(0, |(seg, _)| seg + 1);
                 if head.as_ref().is_none_or(|h| h.end.saturating_sub(since) < CHECKPOINT_EVERY) {
-                    break;
+                    panic!(
+                        "round {round}: burst uploaded fewer than {CHECKPOINT_EVERY} segments \
+                         since {prev:?} (head={head:?})"
+                    );
                 }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "round {round}: expected checkpoint did not land (prev={prev:?}, head={head:?})"
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            if latest != prev {
-                *seen_checkpoint.lock().unwrap() = latest;
-                if prev.is_some() {
-                    waiter.wait_pass().await;
-                }
+            };
+            *seen_checkpoint.lock().unwrap() = latest;
+            if prev.is_some() {
+                waiter.wait_pass().await;
             }
             Ok(())
         }

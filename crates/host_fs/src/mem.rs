@@ -34,8 +34,10 @@ use std::time::SystemTime;
 const HOLE: u64 = 4096;
 
 /// Upper bound on an in-memory file's logical length so sparse extensions cannot exhaust host RAM
-/// while materializing zero-filled gaps in [`FileData::data`] (review 362 #2134).
-pub const MAX_FILE_LEN: u64 = 64 << 20;
+/// while materializing zero-filled gaps in [`FileData::data`], while staying well above default
+/// max extents (64 MiB + framing trailer) and default segment limits (96 MiB) (review 362 #2134,
+/// review 363 #2140).
+pub const MAX_FILE_LEN: u64 = 256 << 20;
 
 /// The inode of the root.
 const ROOT: u64 = 1;

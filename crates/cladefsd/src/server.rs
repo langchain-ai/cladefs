@@ -64,6 +64,9 @@ pub(super) fn serve_on(daemon: &Arc<Daemon>, listener: UnixListener) {
     let Some(accepting) = daemon.accepting_work.begin(daemon) else {
         return;
     };
+    // Move `listener` into a local declared after `accepting` so every early return closes the
+    // socket before dropping `accepting` and waking `drain_daemon` (review 363 #2137).
+    let listener = listener;
     let stop = match StopAccepting::once_made_on(daemon) {
         Ok(Some(stop)) => stop,
         Ok(None) => return,
@@ -124,6 +127,8 @@ pub fn serve_tenant(listener: UnixListener, tenant: Arc<Tenant>) {
     let Some(accepting) = daemon.accepting_work.begin(&daemon) else {
         return;
     };
+    // Close `listener` before dropping `accepting` on every early return (review 363 #2137).
+    let listener = listener;
     match StopAccepting::once_made_on(&daemon) {
         Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting),
         Ok(None) => {}

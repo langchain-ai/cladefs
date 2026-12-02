@@ -454,6 +454,8 @@ impl Daemon {
         let Some(accepting) = self.accepting_work.begin(self) else {
             return;
         };
+        // Close `listener` before dropping `accepting` on every early return (review 363 #2137).
+        let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => server::serve_tenant_guarded(self, listener, tenant, stop, accepting),
             Ok(None) => {}

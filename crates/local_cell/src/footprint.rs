@@ -1429,12 +1429,15 @@ mod tests {
                 }
             }
             3 => {
-                // Allow linking `open-segments/*` into `segments/*` (in-place framing's
-                // `link_fresh_framing`; review 362 #2136), plus same-category links; keep
-                // arbitrary sparse files out of `open-segments/` and `segments/`.
-                let allowed = (segment_dir_path(&from) == segment_dir_path(&to)
-                    || (open_segment_path(&from) && segment_dir_path(&to)))
-                    && (!open_segment_path(&to) || open_segment_path(&from));
+                // Allow linking `open-segments/*` into `open-segments/*` or `segments/*` (in-place
+                // framing's `link_fresh_framing`; review 362 #2136), `segments/*` within
+                // `segments/*`, and non-segment paths among themselves so no raw segment can get a
+                // sparse-writable alias outside `open-segments/` (review 363 #2143).
+                let allowed = match (open_segment_path(&from), segment_dir_path(&from)) {
+                    (true, _) => open_segment_path(&to) || segment_dir_path(&to),
+                    (false, true) => segment_dir_path(&to),
+                    (false, false) => !open_segment_path(&to) && !segment_dir_path(&to),
+                };
                 if !allowed {
                     ("skip cross-segment link", Ok(()))
                 } else {
@@ -1442,9 +1445,11 @@ mod tests {
                 }
             }
             4 => {
-                let allowed = (segment_dir_path(&from) == segment_dir_path(&to)
-                    || (open_segment_path(&from) && segment_dir_path(&to)))
-                    && (!open_segment_path(&to) || open_segment_path(&from));
+                let allowed = match (open_segment_path(&from), segment_dir_path(&from)) {
+                    (true, _) => open_segment_path(&to) || segment_dir_path(&to),
+                    (false, true) => segment_dir_path(&to),
+                    (false, false) => !open_segment_path(&to) && !segment_dir_path(&to),
+                };
                 if !allowed {
                     ("skip cross-segment rename", Ok(()))
                 } else {

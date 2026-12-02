@@ -647,6 +647,21 @@ mod tests {
         assert_eq!(dir.crash(0).disk().sample().unwrap().size, 4 * G);
     }
 
+    /// Review 363 #2139: empty writes past EOF through the public `MemDir` view must leave file
+    /// size, allocated bytes, and footprint unchanged for both cached data and uncached metadata.
+    #[test]
+    fn empty_writes_past_eof_do_not_grow_memdir_size_or_footprint() {
+        const G: u64 = host_disk::GRANULE;
+        let dir = MemDir::new();
+        for (name, data) in [("data_file", true), ("meta_file", false)] {
+            let file = dir.create(name, data).unwrap();
+            file.write_at(&[], 2 * G).unwrap();
+            assert_eq!(file.size().unwrap(), 0, "{name}: empty write must not grow size");
+            assert_eq!(file.allocated().unwrap(), 0, "{name}: empty write must not allocate");
+            assert_eq!(dir.footprint().bytes(), 0, "{name}: empty write must not grow footprint");
+        }
+    }
+
     /// TASK-539.3: a file replaced is there whole, its old one or its new, after any crash, and
     /// the new one durably once it returns; one stopped part way, as a crash stops it, leaves
     /// either. A rename still refuses to go over a file there.

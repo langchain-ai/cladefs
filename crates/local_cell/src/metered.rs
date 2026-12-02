@@ -186,12 +186,14 @@ impl<F: File> File for MeteredFile<F> {
     /// write does, which its size says.
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let written = self.file.write_at(buf, offset);
-        match &written {
-            Ok(()) => self.len.grow(&self.footprint, offset + buf.len() as u64),
-            // Failed: its length what the file holds now; the error is the caller's.
-            Err(_) => {
-                if let Ok(size) = self.file.size() {
-                    self.len.grow(&self.footprint, size);
+        if !buf.is_empty() {
+            match &written {
+                Ok(()) => self.len.grow(&self.footprint, offset + buf.len() as u64),
+                // Failed: its length what the file holds now; the error is the caller's.
+                Err(_) => {
+                    if let Ok(size) = self.file.size() {
+                        self.len.grow(&self.footprint, size);
+                    }
                 }
             }
         }

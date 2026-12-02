@@ -1724,6 +1724,9 @@ impl<F: File> File for Cached<F> {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let shared = &*self.shared;
+        if buf.is_empty() {
+            return shared.failing().map_or(Ok(()), Err);
+        }
         shared.cache.throttle_for(shared.flusher.as_deref(), || shared.failing())?;
         // Fast path for bounded page-aligned whole-page writes (<= CHUNK): reserve `held`/`peak`
         // before allocating and populating frames in one slab-lock batch outside `shared.pages` so
