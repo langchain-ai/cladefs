@@ -776,8 +776,15 @@ struct Writing {
 /// reads it, so a replay larger than the guest's buffers waited for a
 /// reader that waited for the replay (found under board 13131's reset storms,
 /// made frequent by board 13177's faster reconnects).
+enum ReplayState {
+    Running,
+    Done(io::Result<()>),
+    Taken,
+}
+
 struct Replay {
-    done: Mutex<bool>,
+    link: Arc<dyn Link>,
+    state: Mutex<ReplayState>,
     finished: Condvar,
 }
 
@@ -788,39 +795,78 @@ impl Replay {
         if frames.is_empty() {
             return None;
         }
-        let replay = Arc::new(Self { done: Mutex::new(false), finished: Condvar::new() });
+        let replay = Arc::new(Self {
+            link,
+            state: Mutex::new(ReplayState::Running),
+            finished: Condvar::new(),
+        });
         let frames = Arc::new(frames);
         let spawned = {
-            let (replay, link, frames) = (replay.clone(), link.clone(), frames.clone());
+            let (replay, frames) = (replay.clone(), frames.clone());
             std::thread::Builder::new()
                 .name("libmachine-replay".into())
                 .stack_size(64 << 10)
-                .spawn(move || replay.send(&*link, &frames))
+                .spawn(move || replay.send(&frames))
         };
         if spawned.is_err() {
-            replay.send(&*link, &frames);
+            replay.send(&frames);
         }
         Some(replay)
     }
 
-    fn send(&self, link: &dyn Link, frames: &[Frame]) {
+    fn send(&self, frames: &[Frame]) {
+        let mut result = Ok(());
         for frame in frames {
             // A reset ends it: whoever meets the reset next takes the
             // command up again, and sends again what the agent has not
             // taken.
-            if write_frame(Io(link), frame).is_err() {
+            if let Err(e) = write_frame(Io(&*self.link), frame) {
+                result = Err(e);
                 break;
             }
         }
-        *lock(&self.done) = true;
+        *lock(&self.state) = ReplayState::Done(result);
         self.finished.notify_all();
     }
 
     /// Waits until it is sent (or ended by a reset).
     fn wait(&self) {
-        let mut done = lock(&self.done);
-        while !*done {
-            done = self.finished.wait(done).unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
+        while matches!(*state, ReplayState::Running) {
+            state = self.finished.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until it finishes or `deadline` passes, setting a write timeout
+    /// on the replay's link so a stalled write unblocks rather than deadlocking
+    /// `Process::drop`.
+    fn finish_within(&self, deadline: Instant) -> io::Result<()> {
+        let running = matches!(*lock(&self.state), ReplayState::Running);
+        if running {
+            let remaining =
+                deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            let _ = self.link.set_timeout(Some(remaining));
+        }
+        let mut state = lock(&self.state);
+        loop {
+            match std::mem::replace(&mut *state, ReplayState::Taken) {
+                ReplayState::Running => {
+                    *state = ReplayState::Running;
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    };
+                    if remaining.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    let (guard, _) = self
+                        .finished
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+                ReplayState::Done(res) => return res,
+                ReplayState::Taken => return Ok(()),
+            }
         }
     }
 }
@@ -831,6 +877,16 @@ impl Writing {
     fn after_replay(&mut self) {
         if let Some(replay) = self.replaying.take() {
             replay.wait();
+        }
+    }
+
+    /// Bounded variant used by [`Process::release`] so dropping a process
+    /// never blocks indefinitely on a stalled replay write.
+    fn finish_replay_within(&mut self, deadline: Instant) -> io::Result<()> {
+        if let Some(replay) = self.replaying.take() {
+            replay.finish_within(deadline)
+        } else {
+            Ok(())
         }
     }
 
@@ -971,6 +1027,16 @@ impl Process {
     /// connection that takes up the command where this side is, and sends
     /// again what the agent had not taken. Holds the writing lock.
     fn reconnect(&self, w: &mut Writing, generation: u64, cause: io::Error) -> Result<()> {
+        self.reconnect_inner(w, generation, cause, true)
+    }
+
+    fn reconnect_inner(
+        &self,
+        w: &mut Writing,
+        generation: u64,
+        cause: io::Error,
+        send_replay: bool,
+    ) -> Result<()> {
         let (stdout, stderr) = {
             let mut c = lock(&self.current);
             if let Some(failed) = &c.failed {
@@ -994,25 +1060,31 @@ impl Process {
         };
         self.relinked.notify_all();
         let what = &self.what;
-        let attached =
-            self.agent.retrying(what, self.agent.reconnect_budget(), || {
-                let s = self.agent.open(what)?;
-                if s.instance != self.instance {
-                    return Err(Failure::Fatal(Error::ConnectionReset(format!(
-                        "{what}: the agent restarted, and with it the command's result is lost"
-                    ))));
+        let attached = self.agent.retrying(what, self.agent.reconnect_budget(), || {
+            let s = self.agent.open(what)?;
+            if s.instance != self.instance {
+                return Err(Failure::Fatal(Error::ConnectionReset(format!(
+                    "{what}: the agent restarted, and with it the command's result is lost"
+                ))));
+            }
+            s.send(what, &Frame::Attach { id: self.id, stdout, stderr })?;
+            let replay = match s.recv(what)? {
+                Frame::Attached { stdin, signals } => {
+                    if send_replay {
+                        w.replay(stdin, signals).ok_or_else(|| {
+                            Failure::Fatal(Error::ConnectionReset(format!(
+                                "{what}: the agent took {stdin} bytes of stdin and {signals} \
+                                 signals; this side wrote {} and sent {}, keeping the last {} \
+                                 bytes",
+                                w.stdin_written,
+                                w.signals.len(),
+                                w.stdin.len()
+                            )))
+                        })?
+                    } else {
+                        Vec::new()
+                    }
                 }
-                s.send(what, &Frame::Attach { id: self.id, stdout, stderr })?;
-                let replay = match s.recv(what)? {
-                Frame::Attached { stdin, signals } => w.replay(stdin, signals).ok_or_else(|| {
-                    Failure::Fatal(Error::ConnectionReset(format!(
-                        "{what}: the agent took {stdin} bytes of stdin and {signals} signals; \
-                         this side wrote {} and sent {}, keeping the last {} bytes",
-                        w.stdin_written,
-                        w.signals.len(),
-                        w.stdin.len()
-                    )))
-                })?,
                 Frame::Error { errno, message } if errno == ESRCH || errno == ENOBUFS => {
                     return Err(Failure::Fatal(Error::ConnectionReset(format!(
                         "{what}: {message}"
@@ -1021,8 +1093,8 @@ impl Process {
                 Frame::Error { errno, message } => return Err(guest_error(what, errno, message)),
                 other => return Err(unexpected(what, &other)),
             };
-                Ok((s.link, replay))
-            });
+            Ok((s.link, replay))
+        });
         let mut c = lock(&self.current);
         match attached {
             Ok((link, replay)) => {
@@ -1221,20 +1293,31 @@ impl Process {
     /// if its connection was reset; a finished one the agent forgets in time
     /// anyway.
     fn release(&self) -> Result<()> {
+        const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
         let mut w = lock(&self.writing);
-        w.after_replay();
+        let replay_result = w.finish_replay_within(deadline);
         let finished = lock(&self.current).exit.is_some();
         let Some((link, generation)) = self.link()? else {
             return Ok(());
         };
-        // A short wait for room: the agent reads its connection all along.
-        let _ = link.set_timeout(Some(Duration::from_secs(1)));
-        match write_frame(Io(&*link), &Frame::Release) {
+        let send_release = match replay_result {
+            Ok(()) => {
+                // A short wait for room: the agent reads its connection all along.
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                let _ = link.set_timeout(Some(remaining));
+                write_frame(Io(&*link), &Frame::Release)
+            }
+            Err(e) => Err(e),
+        };
+        match send_release {
             Ok(()) => Ok(()),
             Err(e) if is_reset(&e) && !finished => {
-                self.reconnect(&mut w, generation, e)?;
+                self.reconnect_inner(&mut w, generation, e, false)?;
                 if let Some((link, _)) = self.link()? {
-                    let _ = link.set_timeout(Some(Duration::from_secs(1)));
+                    let _ = link.set_timeout(Some(RELEASE_TIMEOUT));
                     write_frame(Io(&*link), &Frame::Release).map_err(|e| self.lost(e))?;
                 }
                 Ok(())
@@ -2103,7 +2186,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15122: Process::drop deadlocks waiting for stalled Replay before setting release timeout"]
     fn dropping_process_during_stalled_replay_does_not_deadlock() {
         let conn0 = FakeLink {
             bytes: says(&[Frame::Started { pid: 7 }]),
