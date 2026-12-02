@@ -197,6 +197,65 @@ pub struct BucketConfig {
     pub threads: Option<usize>,
 }
 
+/// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.
+/// Kept in lockstep with `bucket_cell::object_bucket` (`object_store`) and `extent_keys::kms::vars`
+/// (cross-checked by unit test in `bucket_cell`; review 427 #2667).
+pub const ALLOWED_BUCKET_OVERRIDE_KEYS: &[&str] = &[
+    // KMS per-bucket non-secret overrides
+    "CLADEFS_KMS",
+    "CLADEFS_MASTER_KEY_FILE",
+    "CLADEFS_KMS_OPENBAO_TOKEN_FILE",
+    // S3 non-secret routing / credential-source options
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_ALLOW_HTTP",
+    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
+    "AWS_CHECKSUM_ALGORITHM",
+    "AWS_CONDITIONAL_PUT",
+    "AWS_COPY_IF_NOT_EXISTS",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_METADATA_ENDPOINT",
+    "AWS_SKIP_SIGNATURE",
+    "AWS_UNSIGNED_PAYLOAD",
+    "AWS_S3_EXPRESS",
+    "AWS_REQUEST_PAYER",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    // GCS non-secret routing / credential-source options
+    "GOOGLE_SERVICE_ACCOUNT",
+    "GOOGLE_SERVICE_ACCOUNT_PATH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_SKIP_SIGNATURE",
+    // Azure non-secret routing / credential-source options
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "AZURE_STORAGE_ENDPOINT",
+    "AZURE_STORAGE_USE_EMULATOR",
+    "AZURE_AUTHORITY_HOST",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_STORAGE_TENANT_ID",
+    "AZURE_STORAGE_CLIENT_ID",
+    "AZURE_STORAGE_AUTHORITY_HOST",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_USE_AZURE_CLI",
+    "AZURE_MSI_ENDPOINT",
+    "AZURE_MSI_RESOURCE_ID",
+    "AZURE_OBJECT_ID",
+    "AZURE_SKIP_SIGNATURE",
+];
+
 /// `[buckets.<N>]` per-bucket non-secret option and KMS overrides (e.g. `AWS_REGION`,
 /// `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`). Secret credentials may still be injected via
 /// `CLADEFSD_BUCKET_<N>_<CRED>` environment variables.
@@ -743,6 +802,62 @@ impl Config {
                 "gc.max_requests_per_second must be finite and positive, got {rps:?}"
             ));
         }
+        self.validate_bucket_overrides()?;
+        Ok(())
+    }
+
+    /// Validates `[buckets.<N>]` overrides so raw secrets cannot be placed in TOML and
+    /// misspelled/unrecognized keys fail hard instead of being silently ignored (review 424 #2645).
+    fn validate_bucket_overrides(&self) -> Result<(), String> {
+        const DISALLOWED_SECRETS: &[&str] = &[
+            "CLADEFS_MASTER_KEY",
+            "CLADEFS_KMS_OPENBAO_TOKEN",
+            "CLADEFS_KMS_GCP_TOKEN",
+            "CLADEFS_KMS_AZURE_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_TOKEN",
+            "SECRET_ACCESS_KEY",
+            "SESSION_TOKEN",
+            "TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "GOOGLE_SERVICE_ACCOUNT_KEY",
+            "SERVICE_ACCOUNT_KEY",
+            "GOOGLE_BEARER_TOKEN",
+            "AZURE_STORAGE_ACCOUNT_KEY",
+            "AZURE_STORAGE_ACCESS_KEY",
+            "AZURE_STORAGE_MASTER_KEY",
+            "ACCOUNT_KEY",
+            "ACCESS_KEY",
+            "MASTER_KEY",
+            "AZURE_STORAGE_SAS_KEY",
+            "AZURE_STORAGE_SAS_TOKEN",
+            "SAS_KEY",
+            "SAS_TOKEN",
+            "AZURE_STORAGE_TOKEN",
+            "AZURE_STORAGE_BEARER_TOKEN",
+            "BEARER_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "AZURE_STORAGE_CLIENT_SECRET",
+            "AZURE_STORAGE_CONNECTION_STRING",
+            "CONNECTION_STRING",
+        ];
+        for (&num, ov) in &self.buckets {
+            for key in ov.env.keys() {
+                let upper = key.to_ascii_uppercase();
+                if DISALLOWED_SECRETS.contains(&upper.as_str()) {
+                    return Err(format!(
+                        "[buckets.{num}].{key}: raw secrets are forbidden in TOML; inject via \
+                         CLADEFSD_BUCKET_{num}_{upper} environment variable or a *_FILE path"
+                    ));
+                }
+                if !ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&upper.as_str()) {
+                    return Err(format!(
+                        "[buckets.{num}].{key}: unknown or unsupported per-bucket TOML override"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -966,5 +1081,50 @@ part_cache = false
         )
         .unwrap();
         assert!(!disabled.disk.part_cache);
+    }
+
+    #[test]
+    fn bucket_overrides_reject_raw_secrets_and_unknown_keys() {
+        // Non-secret routing/KMS keys are accepted.
+        let ok = Config::from_toml_str(
+            r#"
+[buckets.2]
+AWS_REGION = "eu-west-1"
+AWS_ENDPOINT_URL_STS = "https://sts.eu-west-1.amazonaws.com"
+GOOGLE_CLOUD_QUOTA_PROJECT = "my-quota-proj"
+AZURE_AUTHORITY_HOST = "https://login.microsoftonline.com/"
+CLADEFS_KMS = "aws-kms://eu-west-1?key=alias/cladefs-tenant-{tenant}"
+"#,
+        )
+        .unwrap();
+        assert_eq!(ok.buckets[&2].env["AWS_REGION"], "eu-west-1");
+        assert!(
+            Config::from_toml_str("[buckets.2]\nAWS_S3_ADDRESSING_STYLE = \"path\"\n").is_err()
+        );
+
+        // Raw secrets are refused with guidance pointing to CLADEFSD_BUCKET_<N>_*.
+        for secret in [
+            "CLADEFS_MASTER_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "CLADEFS_KMS_OPENBAO_TOKEN",
+        ] {
+            let err = Config::from_toml_str(&format!("[buckets.2]\n{secret} = \"secret\"\n"))
+                .unwrap_err();
+            assert!(
+                err.contains(&format!("CLADEFSD_BUCKET_2_{secret}")),
+                "expected env-var guidance for {secret}: {err}"
+            );
+        }
+
+        // Unknown / misspelled keys are refused rather than silently dropped.
+        let typo = Config::from_toml_str(
+            r#"
+[buckets.2]
+AWS_REGINO = "eu-west-1"
+"#,
+        )
+        .unwrap_err();
+        assert!(typo.contains("AWS_REGINO") && typo.contains("unknown"), "{typo}");
     }
 }

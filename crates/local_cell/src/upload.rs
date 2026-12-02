@@ -1202,6 +1202,10 @@ struct AtVersion {
     /// during a transient KMS refusal can refresh it from the head once the KMS recovers (review
     /// 272 #1522).
     sealing: std::sync::Mutex<Arc<Ring>>,
+    /// Whether `layout::checkpoint(origin.parent, origin.at, origin.epoch)` is confirmed present
+    /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
+    /// fork; board 15702).
+    checkpointed: std::sync::atomic::AtomicBool,
 }
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
@@ -1480,19 +1484,26 @@ impl<D: Dir> Uploader<D> {
         let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
         let sealing = at.sealing.lock().unwrap().clone();
         let keys = keys::Parents::Held(&sealing);
-        let forking = lifecycle::fork_version_keyed(
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_version_keyed_with(
             &*self.bucket,
             child.cell,
             at.version,
             at.origin,
             (child.owner, Some(&mut inheriting)),
             keys,
+            hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
             Ok(()) => {}
         }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         inheriting.made();
         mirror_wanted(&self.shared.spawn, &self.bucket, child.cell, at.origin);
         Ok(())
@@ -1553,18 +1564,25 @@ impl<D: Dir> Uploader<D> {
         // 14744).
         let given = inheriting.spend()?;
         let sealing = at.sealing.lock().unwrap().clone();
-        let forking = lifecycle::fork_ephemeral(
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_ephemeral_with(
             &*self.bucket,
             child.cell,
             at.version,
             at.origin,
             (incarnation, keys::Parents::Held(&sealing)),
+            hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
             Ok(()) => {}
         }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let (deks, inherited) = given.deks.unwrap_or_default();
         let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
         // Its head, below, holds the KEK given.
@@ -3013,15 +3031,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
         let cell_keys = CellKeys::of(cell, &head, self.keys.kms.clone());
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
-        let recovering = bucket_cell::recovery::recover_version(&**bucket, cell, version.at, &keys);
-        let recovered = recovering.await?;
+        let recovering = bucket_cell::recovery::recover_version_with_head(
+            &**bucket,
+            cell,
+            Some(&head),
+            version.at,
+            &keys,
+        );
+        let (recovered, exact_checkpoint) = recovering.await?;
         // cladefs: its cell's open segment, which nothing writes, encrypted as every cell's is
         // (TASK-411.28); its forks' checkpoints sealed under its cell's.
         let sealing = keys.clone();
         let keys = keys.for_version(cell);
         let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
-        let at_version =
-            AtVersion { origin, version: id, sealing: std::sync::Mutex::new(sealing), state };
+        let at_version = AtVersion {
+            origin,
+            version: id,
+            sealing: std::sync::Mutex::new(sealing),
+            state,
+            checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+        };
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }

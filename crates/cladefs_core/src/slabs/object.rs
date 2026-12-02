@@ -29,6 +29,11 @@ pub struct SlabResidency {
 /// An arena's memory object (see the module docs). It only grows.
 pub(super) struct Object {
     fd: std::sync::Arc<OwnedFd>,
+    /// On macOS, an `O_RDONLY` descriptor opened from the temporary path before it is unlinked so
+    /// VM processes receive read-only arena descriptors that refuse `PROT_WRITE MAP_SHARED`
+    /// mappings (board 13541).
+    #[cfg(target_os = "macos")]
+    read_only: std::sync::Arc<OwnedFd>,
 }
 
 impl Object {
@@ -38,12 +43,39 @@ impl Object {
         fail::fail_point!("slabs::memory_object", |_| Err(io::Error::from_raw_os_error(
             libc::EMFILE
         )));
-        Ok(Self { fd: std::sync::Arc::new(create()?) })
+        #[cfg(target_os = "linux")]
+        return Ok(Self { fd: std::sync::Arc::new(create()?) });
+        #[cfg(target_os = "macos")]
+        {
+            let (fd, read_only) = create()?;
+            Ok(Self { fd: std::sync::Arc::new(fd), read_only: std::sync::Arc::new(read_only) })
+        }
     }
 
     /// Its descriptor, for mapping its pages elsewhere.
     pub(super) fn fd(&self) -> &std::sync::Arc<OwnedFd> {
         &self.fd
+    }
+
+    /// A read-only descriptor of this object, suitable for handing to untrusted VM processes:
+    /// refuses `PROT_WRITE MAP_SHARED` mappings and writes on both Linux and macOS (board 13541).
+    pub(super) fn read_only_fd(&self) -> io::Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        {
+            let path =
+                std::ffi::CString::new(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).unwrap();
+            // SAFETY: Opens this process's own memfd path with `O_RDONLY | O_CLOEXEC`.
+            let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Fresh descriptor just opened above and owned here.
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.read_only.try_clone()
+        }
     }
 
     /// Sizes it to `size` bytes at least. It only grows, sealed against shrinking on Linux
@@ -328,7 +360,7 @@ fn create() -> io::Result<OwnedFd> {
 /// `shm_open`'s objects serve neither. Its pages are the host's page cache: development only, where
 /// no governed budget is measured (doc-26).
 #[cfg(target_os = "macos")]
-fn create() -> io::Result<OwnedFd> {
+fn create() -> io::Result<(OwnedFd, OwnedFd)> {
     // An arena's memory, unlinked as made, no file of the host's disk the daemon keeps, as a memfd
     // is: outside the simulation, here and below.
     use std::os::unix::fs::OpenOptionsExt;
@@ -338,10 +370,15 @@ fn create() -> io::Result<OwnedFd> {
     let name =
         format!("cladefs-arena-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let path = std::env::temp_dir().join(name);
-    // Made and unlinked outside the simulation, as above.
+    // Made and unlinked outside the simulation, as above. Open a read-only descriptor before
+    // unlinking so VM processes never receive a writable arena fd (board 13541).
     let file = (std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600))
         .open(&path)?;
-    // Unlinked outside the simulation, as above.
-    std::fs::remove_file(&path)?;
-    Ok(OwnedFd::from(file))
+    // Opened read-only outside the simulation, as above.
+    let read_only = std::fs::OpenOptions::new().read(true).open(&path);
+    // Unlinked outside the simulation, as above (always unlink even if opening read-only failed).
+    let removed = std::fs::remove_file(&path);
+    let read_only = read_only?;
+    removed?;
+    Ok((OwnedFd::from(file), OwnedFd::from(read_only)))
 }

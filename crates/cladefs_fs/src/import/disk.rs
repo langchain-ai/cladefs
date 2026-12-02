@@ -1932,7 +1932,7 @@ impl DiskImporter {
 
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn materialize_xfs_proto(&mut self, image_path: &Path) -> anyhow::Result<()> {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
         bucket_cell::buggify::probe("import_xfs_proto");
@@ -2113,18 +2113,7 @@ impl DiskImporter {
                 .with_context(|| format!("writing {}", cmds_path.display()))?;
             let cmds_file = File::open(&cmds_path)
                 .with_context(|| format!("opening {}", cmds_path.display()))?;
-            let output = Command::new(&xfs_db)
-                .arg("-x")
-                .arg(image_path)
-                .stdin(Stdio::from(cmds_file))
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .with_context(|| format!("running {}", xfs_db.display()))?;
-            let err_text = String::from_utf8_lossy(&output.stderr);
-            if !output.status.success() || !err_text.trim().is_empty() {
-                bail!("xfs_db failed ({}): {}", output.status, err_text.trim());
-            }
+            run_xfs_db_script(&xfs_db, image_path, cmds_file, &[])?;
         }
         Ok(())
     }
@@ -2980,6 +2969,52 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
 /// Returns the `-m` option argument for `mkfs.xfs`: `"reflink=0,metadir=0"` when `mkfs.xfs`
 /// supports `metadir=0` (preventing newer xfsprogs from enabling the experimental metadata
 /// directory tree feature), otherwise `"reflink=0"`.
+/// Filters non-fatal `libedit`/`libtinfo` termcap fallback notices from `xfs_db` stderr while
+/// preserving every genuine `xfs_db` error line (board 15658).
+#[cfg(any(all(target_os = "linux", not(madsim)), test))]
+fn unexpected_xfs_db_stderr(err_text: &str) -> Vec<&str> {
+    err_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && *line != "Cannot read termcap database;"
+                && *line != "using dumb terminal settings."
+        })
+        .collect()
+}
+
+/// Runs `xfs_db -x <image_path>` reading batched commands from `cmds_file`, using `TERM=dumb` and
+/// ignoring only `libedit`'s benign missing-termcap notice on exit 0 (board 15658).
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn run_xfs_db_script(
+    xfs_db: &Path,
+    image_path: &Path,
+    cmds_file: File,
+    extra_env: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(xfs_db);
+    cmd.arg("-x")
+        .arg(image_path)
+        .env("TERM", "dumb")
+        .stdin(Stdio::from(cmds_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().with_context(|| format!("running {}", xfs_db.display()))?;
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    let unexpected = unexpected_xfs_db_stderr(&err_text);
+    if !output.status.success() || !unexpected.is_empty() {
+        let detail =
+            if unexpected.is_empty() { err_text.trim().to_owned() } else { unexpected.join("; ") };
+        bail!("xfs_db failed ({}): {}", output.status, detail);
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> &'static str {
     use std::sync::{Mutex, OnceLock};
@@ -4288,6 +4323,63 @@ mod tests {
             incompat & XFS_SB_FEAT_INCOMPAT_METADIR,
             0,
             "XFS image enabled experimental metadir feature (features_incompat = 0x{incompat:x})"
+        );
+    }
+
+    #[test]
+    fn xfs_db_stderr_filter_tolerates_missing_termcap_and_rejects_errors() {
+        assert!(
+            unexpected_xfs_db_stderr(
+                "Cannot read termcap database;\nusing dumb terminal settings.\n"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            unexpected_xfs_db_stderr(
+                "Cannot read termcap database;\nusing dumb terminal settings.\n\
+                 entry not found\n"
+            ),
+            vec!["entry not found"]
+        );
+        assert_eq!(
+            unexpected_xfs_db_stderr("command foo not found\n"),
+            vec!["command foo not found"]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_proto_import_tolerates_missing_termcap_and_rejects_real_errors() {
+        let xfs_db = find_tool("xfs_db").expect("xfs_db must be installed on Linux");
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("root");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::write(host_root.join("hello"), b"world\n").unwrap();
+        let mut imp = DiskImporter::new(300 << 20, DiskFs::Xfs).unwrap();
+        imp.apply_host_dir(&host_root).unwrap();
+        let img_path = dir.path().join("out.xfs");
+        imp.materialize_xfs_proto(&img_path).unwrap();
+
+        let no_termcap = [
+            ("TERMINFO", "/nonexistent-terminfo-15658"),
+            ("TERMINFO_DIRS", "/nonexistent-terminfo-15658"),
+            ("TERMCAP", "/nonexistent-termcap-15658"),
+        ];
+        // Valid `xfs_db` command script succeeds even when termcap/terminfo is absent.
+        let ok_cmds = dir.path().join("ok.cmds");
+        std::fs::write(&ok_cmds, b"path /hello\nwrite core.mtime.sec 0\n").unwrap();
+        run_xfs_db_script(&xfs_db, &img_path, File::open(&ok_cmds).unwrap(), &no_termcap)
+            .expect("valid xfs_db script must succeed without termcap/terminfo");
+
+        // Genuine `xfs_db` command error still fails hard even without termcap/terminfo.
+        let bad_cmds = dir.path().join("bad.cmds");
+        std::fs::write(&bad_cmds, b"path /definitely-does-not-exist-15658\n").unwrap();
+        let err =
+            run_xfs_db_script(&xfs_db, &img_path, File::open(&bad_cmds).unwrap(), &no_termcap)
+                .expect_err("genuine xfs_db command error must fail hard");
+        assert!(
+            err.to_string().contains("xfs_db failed"),
+            "unexpected error for bad xfs_db command: {err:#}"
         );
     }
 }

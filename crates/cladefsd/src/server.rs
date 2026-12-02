@@ -443,17 +443,12 @@ struct Memory {
 }
 
 impl Memory {
-    /// An arena of its own, and the default one, each read-only.
+    /// An arena of its own, and the default one, each read-only (board 13541).
     fn new(daemon: &Daemon) -> std::io::Result<Self> {
-        use std::os::fd::AsFd;
-        let public =
-            reopen_read_only(cladefs_core::pages::physical_memory_on(&daemon.host)?.as_fd())?;
+        let public = cladefs_core::pages::physical_memory_read_only_on(&daemon.host)?;
         let arena = cladefs_core::pages::Arena::new_on(&daemon.host)?;
-        let memory = reopen_read_only(
-            cladefs_core::pages::arena_memory_on(&daemon.host, arena.id())
-                .expect("a new arena")
-                .as_fd(),
-        )?;
+        let memory = cladefs_core::pages::arena_memory_read_only_on(&daemon.host, arena.id())
+            .expect("a new arena")?;
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
         let in_flight = Arc::new(crate::memory::in_flight_of_a_tenant(daemon));
@@ -803,30 +798,6 @@ impl Tenant {
     }
 }
 
-/// `fd`, reopened read-only: a shared memory object no mapping of which can write it.
-#[cfg(target_os = "linux")]
-fn reopen_read_only(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::AsRawFd;
-    let path = std::ffi::CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
-    // SAFETY: Opens a path, taking the new descriptor.
-    let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: Just opened, and owned here.
-    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) })
-}
-
-/// cladefs: `fd` again, on macOS: an arena's object there is a file unlinked as it is made
-/// (`slabs`), and so can't be opened anew, read-only or not. Writable, then: a simulated guest is
-/// in the simulation's process, and maps nothing it is handed; but a VM process connecting on
-/// macOS could write the pages it is handed (board 13541), which none maps until its window does
-/// (board 13069).
-#[cfg(not(target_os = "linux"))]
-fn reopen_read_only(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
-    fd.try_clone_to_owned()
-}
-
 /// Serves the VM process at the other end of `stream`, of `tenant`, until it closes the
 /// connection, or exits: then its cell and window go. Returns then: for tests, which serve
 /// connections one by one.
@@ -991,6 +962,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         stream_disk: AtomicBool::new(false),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         stream_disk_size: AtomicU64::new(0),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        notified_disk_size: AtomicU64::new(0),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
@@ -1769,6 +1742,12 @@ pub(super) struct Connection {
     /// grow before telling the guest.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_disk_size: AtomicU64,
+    /// Last logical disk byte size queued to the guest via `tell_capacity` (or at attach; grow
+    /// notices are unacknowledged one-way notifications on the wire), tracked separately from
+    /// `stream_disk_size` so retries after a transient commit/flush/send error never skip queuing
+    /// the guest notification (hotbed review 428 #2674, review 429 #2697).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    notified_disk_size: AtomicU64,
     /// Serializes online DAX disk resizes on this connection.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     disk_resizing: tokio::sync::Mutex<()>,

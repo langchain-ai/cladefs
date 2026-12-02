@@ -1708,34 +1708,94 @@ async fn let_go(
         // The cell, or its removal stopped part way: gone. Another cell put there since, its own.
         // Its description there but unread fails it, asked again: taken for another's, the cell
         // handed over would stay here, its entry forgotten (board 6908).
-        let its = match local_cell::host_cell(&path) {
-            Ok(cell) => cell == child,
-            // Its removal stopped part way: its own still.
-            Err(_)
-                if local_cell::deleting_host(&path)
-                    .map_err(|err| crate::cells::stat_failed(&path, err))? =>
-            {
-                true
-            }
-            Err(err)
-                if err
+        let not_found = |err: &anyhow::Error| {
+            err.chain().any(|cause| {
+                cause
                     .downcast_ref::<std::io::Error>()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                false
-            }
-            Err(err) => {
-                log::warn!("cladefsd: {}, handed over: {err:#}", path.display());
-                return Err(Errno::EIO);
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            })
+        };
+        let sync_parent = || -> Result<(), Errno> {
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => std::path::Path::new("."),
+            };
+            match host_fs::sync_dir(parent) {
+                Ok(()) => Ok(()),
+                Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(io) => {
+                    log::warn!("cladefsd: syncing parent of {}, handed over: {io}", path.display());
+                    Err(Errno::EIO)
+                }
             }
         };
-        if !its {
-            return Ok(());
+        for attempt in 0..2 {
+            enum Action {
+                Leave,
+                GoneSyncParent,
+                RemoveCell,
+                TryRemoveEmptyDir,
+            }
+            let action = match local_cell::host_cell(&path) {
+                Ok(cell) if cell == child => Action::RemoveCell,
+                Ok(_) => Action::Leave,
+                // Its removal stopped part way: its own still.
+                Err(_)
+                    if local_cell::deleting_host(&path)
+                        .map_err(|err| crate::cells::stat_failed(&path, err))? =>
+                {
+                    Action::RemoveCell
+                }
+                // `remove_cell` unlinks `store.deleted` immediately before `remove_dir(cell_dir)`;
+                // if a disk fault failed `remove_dir`, an empty directory remains with neither
+                // `store` nor `store.deleted` (board 14556). If `path` is already gone (e.g., a
+                // retry after `rmdir` succeeded but parent sync failed; hotbed review 429 #2696),
+                // sync the parent directory before retiring the journal entry. Otherwise hand
+                // `path` directly to `remove_empty_cell_dir_on` (exclusive `TombstonedDir` lock +
+                // parent-locked inode check + empty-only `rmdir`) with no racy pre-check
+                // `read_dir` (hotbed review 428 #2677, review 429 #2694/#2695).
+                Err(err) if not_found(&err) => {
+                    match host_fs::exists(&path)
+                        .map_err(|io| crate::cells::stat_failed(&path, io))?
+                    {
+                        false => Action::GoneSyncParent,
+                        true if attempt == 0 => Action::TryRemoveEmptyDir,
+                        true => Action::Leave,
+                    }
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: {}, handed over: {err:#}", path.display());
+                    return Err(Errno::EIO);
+                }
+            };
+            match action {
+                Action::Leave => return Ok(()),
+                Action::GoneSyncParent => return sync_parent(),
+                Action::RemoveCell => {
+                    return local_cell::remove_cell_dir_on(&local, &path).map_err(|err| {
+                        log::warn!("cladefsd: removing {}, handed over: {err:#}", path.display());
+                        Errno::EIO
+                    });
+                }
+                Action::TryRemoveEmptyDir => {
+                    match local_cell::remove_empty_cell_dir_on(&local, &path).map_err(|err| {
+                        log::warn!(
+                            "cladefsd: removing empty {}, handed over: {err:#}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    })? {
+                        local_cell::EmptyDirRemoval::Removed => return Ok(()),
+                        local_cell::EmptyDirRemoval::Gone => return sync_parent(),
+                        // Positively identified live `store` or non-empty directory: re-evaluate
+                        // once so we remove if it is `child`'s own cell/tombstone or leave a
+                        // replacement untouched (hotbed review 432 #2703).
+                        local_cell::EmptyDirRemoval::NotEmpty => {}
+                    }
+                }
+            }
         }
-        local_cell::remove_cell_dir_on(&local, &path).map_err(|err| {
-            log::warn!("cladefsd: removing {}, handed over: {err:#}", path.display());
-            Errno::EIO
-        })
+        Ok(())
     })
     .await?;
     if let Some(pool) = daemon.disk_pool() {

@@ -58,7 +58,7 @@ Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 # size instead of the memory governor, set `[memory].bytes = "64GiB"` in cladefs.toml (with
 # `MemoryMax=72G` for the daemon's heap `cladefsd_process_anon_budget_bytes`) and drop
 # ExecStartPre/CAP_DAC_OVERRIDE.
-ExecStartPre=+/usr/local/bin/cladefsd --setup-host
+ExecStartPre=+/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml --setup-host
 ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
 MemoryLow=8G
 MemoryMax=72G

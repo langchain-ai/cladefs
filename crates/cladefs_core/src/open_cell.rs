@@ -1088,6 +1088,18 @@ impl OpenCell {
         })
     }
 
+    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth so
+    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
+    /// old quota while the next root-bearing commit atomically persists both the new root and the
+    /// new capacity together (board 15661, hotbed review 428 #2675/#2676).
+    pub fn stage_capacity_growth(
+        &self,
+        capacity: u64,
+    ) -> Result<Option<local_cell::CapacityGrowth<HostDir>>> {
+        let admitted = self.admit(Changing::Capacity)?;
+        admitted.local().stage_capacity_growth(capacity).map_err(errno)
+    }
+
     /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
     /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
     /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it).
@@ -1236,7 +1248,7 @@ impl OpenCell {
             return Err(Errno::EINVAL);
         }
         if barriers.before {
-            self.commit_request(None, CommitRequest::Barrier).await?;
+            self.commit_request(None, None, CommitRequest::Barrier).await?;
         }
         self.write(extent, offset, buffers).await?;
         match barriers.after {
@@ -1311,6 +1323,16 @@ impl OpenCell {
     /// commits ordered so far local.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_with(root, Commit::Ordered).await
+    }
+
+    /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
+    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
+    pub async fn commit_ordered_with_capacity(
+        &self,
+        root: Option<&[u8]>,
+        capacity: u64,
+    ) -> Result<()> {
+        self.commit_request(root, Some(capacity), CommitRequest::Commit(Commit::Ordered)).await
     }
 
     /// cladefs: closes the open segment at a commit, as a commit waiting for its upload does, and
@@ -1436,18 +1458,26 @@ impl OpenCell {
     /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then, local or
     /// uploaded, `store.flush`, and `commit.upload_wait` as it waits for object storage.
     async fn commit_with(&self, root: Option<&[u8]>, commit: Commit) -> Result<()> {
-        self.commit_request(root, CommitRequest::Commit(commit)).await
+        self.commit_request(root, None, CommitRequest::Commit(commit)).await
     }
 
     /// Commits for `request`, tracing and counting the commit (board 7409).
-    async fn commit_request(&self, root: Option<&[u8]>, request: CommitRequest) -> Result<()> {
+    async fn commit_request(
+        &self,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        request: CommitRequest,
+    ) -> Result<()> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         span.set(trace::LEVEL, request.level());
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
+            if capacity.is_some() {
+                let _ = self.admit(Changing::Capacity)?;
+            }
             let started = std::time::Instant::now();
-            let committed = self.commit_and_wait(&admitted, root, request).await;
+            let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
             stats::count_since(Counter::Commits, Counter::CommitNs, started);
             committed
         })
@@ -1460,6 +1490,7 @@ impl OpenCell {
         &self,
         admitted: &Admitted<'_>,
         root: Option<&[u8]>,
+        capacity: Option<u64>,
         request: CommitRequest,
     ) -> Result<()> {
         /// What a commit waits for: a level of [`Commit`]'s, or fast WAL (doc-29).
@@ -1468,7 +1499,12 @@ impl OpenCell {
             FastWal,
         }
         let committing = std::time::Instant::now();
-        admitted.local().commit_ordered(root).await.map_err(errno)?;
+        match capacity {
+            Some(cap) => {
+                admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
+            }
+            None => admitted.local().commit_ordered(root).await.map_err(errno)?,
+        }
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
         // cladefs: in a fast-WAL cell (doc-29), the guest's fsync waits for its configured

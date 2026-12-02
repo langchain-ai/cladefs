@@ -55,9 +55,9 @@ is addressed by `(tenant, cell)` alone.
 DAX moves the guests' file pages out of their RAM into
 the daemon's (TASK-50.3). Its physical memory is a page cache, governed
 (TASK-358): as much of the host's memory as is free, less a headroom
-(`[memory].headroom_bytes`, by default a sixteenth of the host's or cgroup's
+(`[memory].headroom`, by default a sixteenth of the host's or cgroup's
 limit, 1 GiB at least and half the limit at most), never below a shared working-set
-floor (`[memory].floor_bytes`, by default an eighth of the limit: e.g.
+floor (`[memory].floor`, by default an eighth of the limit: e.g.
 ~3.5 GiB on a 28 GiB host, 8 GiB on a 64 GiB host). On a soft `MemAvailable` dip
 without kernel memory pressure, the governor sheds derived caches, spare slabs,
 and idle (unmapped) extents and stops growing without evicting actively mapped
@@ -71,8 +71,11 @@ connected VMs' anonymous RAM under one MGLRU + swap aging clock:
   Linux 6.5+ `cachestat(2)` works, MGLRU is enabled (`/sys/kernel/mm/lru_gen/enabled != 0`),
   `SwapTotal >= floor`, `/sys/fs/cgroup` is writable, and the daemon holds `CAP_DAC_OVERRIDE`
   (or `[memory].vm_cgroup_delegated = true` when VM cgroups
-  are delegated to `cladefsd`'s user). Run `cladefsd --setup-host` as root (`ExecStartPre=+`)
-  to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.
+  are delegated to `cladefsd`'s user). Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host`
+  as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd
+  zram swap sized to `MemTotal` (at least `[memory].floor`) automatically. Run
+  `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` to verify a live VM's cgroup v2 isolation,
+  PSI, `memory.swap.max` headroom, and `memory.reclaim` permissions.
 - **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent
   locks and harvests individual parts MGLRU has completely paged out to swap on two consecutive
   scans (never during thrashing).
@@ -85,12 +88,12 @@ connected VMs' anonymous RAM under one MGLRU + swap aging clock:
   `MemoryLow=` set to at least the floor on both the slice and the service (Linux cgroup v2 caps
   effective `memory.low` by every ancestor).
 
-`MEMORY_BYTES`, its second argument (or `[memory].bytes` in TOML), fixes it at that instead,
+`[memory].bytes` in TOML fixes it at that instead,
 ungoverned, as a test's daemon may have it. Arenas take memory in 1 MiB part slabs (doc-26) as
 they need them. The control API limits, at runtime, the memory
 of each tenant and of every tenant together (`SetMemoryLimit`): past a
 tenant's limit, the daemon evicts the clean pages of its extents read longest
-ago; past the total, or out of `MEMORY_BYTES`, any tenant's. With none left to
+ago; past the total, or out of `[memory].bytes`, any tenant's. With none left to
 evict, what would take more fails with `ENOMEM`, which the guest sees as an I/O
 error, and the daemon goes on. `ShrinkMemory` evicts toward a target at once,
 as the host's memory runs low. `/metrics` shows the memory held, every
@@ -100,9 +103,9 @@ first touches each page, and uncharged when the chunk goes back (a hole
 punched): that is the daemon, which faults each chunk in as an arena takes it
 and writes pages before mapping them to a VM. So the daemon's cgroup is charged
 for every VM's cached file pages, and the VMs' cgroups are not: give the
-daemon a cgroup of its own whose `memory.max` holds `MEMORY_BYTES` and its heap
+daemon a cgroup of its own whose `memory.max` holds `[memory].bytes` and its heap
 (the open cells' metadata, the connections' buffers, the uploads in flight), and limit tenants through the control API, as cgroups cannot see them apart.
-A bucket behind costs the heap no more than its upload memory, `[memory].upload_memory_bytes`
+A bucket behind costs the heap no more than its upload memory, `[bucket].upload_memory`
 (512 MiB by default): what waits is on the host's disk (backlog doc-7, Uploads, Memory); on the test host
 a docker build's backlog held the daemon's anonymous memory to 718 MB, against 5.9 GB before (TASK-317). A
 memory.max under that is met by the cgroup's OOM killer, not by eviction:
@@ -321,16 +324,17 @@ Design doc-16 is the design. Every cell is encrypted, always:
 the bucket, the cell directories and the part cache hold its data encrypted,
 under its cell's KEK, which its tenant's KEK wraps. Every process that opens
 cells (cladefsd) refuses to start
-unless `CLADEFS_KMS` names the host's KMS or `CLADEFS_MASTER_KEY` gives a master key
+unless `[kms].url` in `cladefs.toml` names the host's KMS or `CLADEFS_MASTER_KEY` /
+`CLADEFS_MASTER_KEY_FILE` (or `[kms].master_key_file`) gives a master key
 for the bucket KMS (below); a tenant the KMS has no KEK of gets no cell,
-refused as destroyed (`EACCES`). The KMS `CLADEFS_KMS` names is `local:///DIR`, a
+refused as destroyed (`EACCES`). The KMS `[kms].url` names is `local:///DIR`, a
 fake for tests and development, AWS KMS or Google Cloud KMS (below), or
 OpenBao's Transit engine:
 `openbao://HOST[:PORT]/MOUNT?key=cladefs-tenant-{tenant}` (`openbaos://` over TLS,
 `&ca=FILE` for a private CA; `&namespace=NS`; `&keys=FILE` naming tenants' own
 keys), each tenant's KEK the Transit key the template names, `{tenant}` its ID
 in base 32. Its token is `CLADEFS_KMS_OPENBAO_TOKEN`'s, or in the file
-`CLADEFS_KMS_OPENBAO_TOKEN_FILE` names (read again when refused, as OpenBao Agent
+`CLADEFS_KMS_OPENBAO_TOKEN_FILE` (or `[kms].openbao_token_file`) names (read again when refused, as OpenBao Agent
 renews it), its policy `update` on `MOUNT/encrypt/*` and `MOUNT/decrypt/*` and
 `read` on `MOUNT/keys/*`, and not `create`, which would make a key for every
 tenant (doc-16, Real KMSes: OpenBao). To shred a **tenant**, destroy its KEK in
@@ -350,9 +354,9 @@ nothing. A host told either halts the cells of the tenant or cell it has open
 (`EACCES`) and drops their keys and cached pages; a halted cell's own keys stay
 in memory until its VM process closes it.
 
-**The bucket KMS** (doc-16, The bucket KMS), the default. With no `CLADEFS_KMS`, a
+**The bucket KMS** (doc-16, The bucket KMS), the default. With `[kms].url` unset, a
 host given a master key, `CLADEFS_MASTER_KEY` (64 hex digits: `openssl rand -hex
-32`) or `CLADEFS_MASTER_KEY_FILE` (a file of 32 raw bytes, or of the same text),
+32`) or `CLADEFS_MASTER_KEY_FILE` / `[kms].master_key_file` (a file of 32 raw bytes, or of the same text),
 keeps each tenant's KEK in its bucket, at `tenants/<tenant>/kek`, wrapped by the
 master key and made on the tenant's first use: every tenant's cells are encrypted,
 with no setup per tenant. Every process that opens cells (cladefsd, cladefsctl,
@@ -376,7 +380,7 @@ the rule above. It is not BYOK: a tenant holding its own key uses a real KMS.
 
 **Reloading the KMS** (doc-16, What reloads). `cladefsctl kms reload` (`ReloadKms`),
 against every host's daemon, reads its `&keys=FILE` overrides and its
-`CLADEFS_MASTER_KEY_FILE` again, no restart: a tenant onboarded with its own key,
+`CLADEFS_MASTER_KEY_FILE` / `[kms].master_key_file` again, no restart: a tenant onboarded with its own key,
 or a master key added for a rotation (or dropped after it), takes effect at once.
 It applies all or nothing: a line that is no override fails it naming the line
 (`EINVAL`); renaming the key of a tenant with cells, or dropping a master key a
@@ -384,8 +388,8 @@ KEK object or the registry still holds, fails it (`EBUSY`). The KMS's URL, its
 credentials, `CLADEFS_MASTER_KEY` itself and which KMS each bucket is under change
 only by a restart.
 
-**AWS KMS** (doc-16, Real KMSes: AWS KMS). `CLADEFS_KMS=aws-kms://REGION?key=TEMPLATE`,
-say `aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}`: each tenant's KEK is a
+**AWS KMS** (doc-16, Real KMSes: AWS KMS). Set `[kms].url = "aws-kms://REGION?key=TEMPLATE"` in
+`cladefs.toml`, say `aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}`: each tenant's KEK is a
 symmetric KMS key, named by the template with `{tenant}` in base 32 (a key
 ID, key ARN, alias name or alias ARN), and `&keys=FILE` names a file of
 overrides, lines `TENANT NAME` (the tenant in base 32), for tenants that bring their own key, in
@@ -407,7 +411,7 @@ of cladefs: what its older versions wrapped still unwraps. The tests run against
 local-kms, an emulator (`scripts/test-local-kms.sh`, Go to install it).
 
 **Google Cloud KMS** (backlog doc-16, Real KMSes). With
-`CLADEFS_KMS=gcp-kms://projects/P/locations/L/keyRings/R?key=cladefs-tenant-{tenant}`,
+`[kms].url = "gcp-kms://projects/P/locations/L/keyRings/R?key=cladefs-tenant-{tenant}"` in `cladefs.toml`,
 each tenant's KEK is the key `cladefs-tenant-<tenant in base 32>` in that key ring
 (symmetric, purpose `ENCRYPT_DECRYPT`), a wrap its `:encrypt`, bound to the
 tenant as associated data. A tenant bringing its own key, in a project of its
@@ -422,7 +426,7 @@ A tenant that rotates its key keeps its old versions enabled: cells made
 before stay wrapped under them (TASK-411.21).
 
 **Azure Key Vault** (TASK-633.6). With
-`CLADEFS_KMS=azure-kv://myvault.vault.azure.net?key=cladefs-tenant-{tenant}`,
+`[kms].url = "azure-kv://myvault.vault.azure.net?key=cladefs-tenant-{tenant}"` in `cladefs.toml`,
 each tenant's KEK is the key `cladefs-tenant-<tenant in base 32>` in that vault
 (RSA, wrapped with `RSA-OAEP-256`; `&alg=A256KW` for a Managed HSM's AES keys), a
 wrap its `wrapkey` of the tenant's ID and the key, so that no other tenant's
@@ -547,7 +551,7 @@ the least; `ListCells` (`cells`), to `StatCell` each cell; `ListVersions`, to dr
 ## The daemon's doctor: what it checks of the host as it starts
 
 The daemon checks the host's limits and kernel features as it starts, every one in one place
-(`cladefsd::doctor`, board 14217), logging what each found. `cladefsd --doctor [MEMORY_BYTES]`
+(`cladefsd::doctor`, board 14217), logging what each found. `cladefsd --doctor [--config PATH | MEMORY_BYTES]`
 prints the same without starting the daemon (a memory size given, as one given to a daemon, leaves
 the memory governor's prerequisites out), and fails if the daemon would refuse to start:
 
@@ -691,7 +695,7 @@ What it sets, and why:
 - `TimeoutStopSec=90` above `[daemon].drain_secs = 60`: SIGTERM drains (`docs/upgrading-a-host.md`), and
   systemd's SIGKILL at the stop timeout would cut a longer drain short, its cells not uploaded.
 - `MemoryLow` set to at least the daemon's shared DAX cache floor (by default `1/8` of the host's
-  or cgroup's memory limit, or `[memory].floor_bytes`) so the kernel protects `cladefsd`'s
+  or cgroup's memory limit, or `[memory].floor`) so the kernel protects `cladefsd`'s
   extent cache against global reclaim when sibling VM cgroups allocate anonymous memory (because
   Linux cgroup v2 caps effective `memory.low` by every ancestor's `memory.low`, also set
   `MemoryLow` on `system.slice` or place `cladefsd.service` in a dedicated top-level
@@ -709,8 +713,8 @@ What it sets, and why:
   cgroups to `User=cladefsd` may drop `CAP_DAC_OVERRIDE` and set `[memory].vm_cgroup_delegated = true`
   instead). Governed mode requires Linux 6.5+ `cachestat(2)`, MGLRU enabled, `SwapTotal >= floor`,
   and writable `/sys/fs/cgroup`, failing hard at startup if any prerequisite is absent;
-  `ExecStartPre=+/usr/local/bin/cladefsd --setup-host` provisions MGLRU, `min_ttl_ms=1000`, and
-  zstd zram swap automatically before dropping privileges. Enable Firecracker virtio-balloon
+  `ExecStartPre=+/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml --setup-host` provisions
+  MGLRU, `min_ttl_ms=1000`, and zstd zram swap automatically before dropping privileges. Enable Firecracker virtio-balloon
   `free_page_reporting` so guests return freed memory to the host.
 - The `kvm` group, for `/dev/userfaultfd` by the udev rule above; the master key as a systemd
   credential (`LoadCredential`, `CLADEFS_MASTER_KEY_FILE=%d/master-key`), cloud credentials and

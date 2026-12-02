@@ -1955,7 +1955,7 @@ impl Cladefsd for Control {
         use bucket_cell::host_disk::{DiskHealthState, DiskPlacement};
         let pool = Arc::clone(self.disk_pool()?);
         let disks = cells::blocking(move || {
-            let mut out = Vec::with_capacity(pool.disks().len());
+            let mut out = Vec::with_capacity(pool.disks().len() + pool.degraded().len());
             for disk in pool.disks() {
                 let hd = &disk.host_disk;
                 let device = hd.dev().map_or_else(String::new, |dev| {
@@ -1997,6 +1997,31 @@ impl Cladefsd for Control {
                     spare_bytes: disk.spare(),
                     under_pressure: hd.under_pressure(),
                     dirty_budget_bytes: disk.dirty_budget().unwrap_or(0),
+                });
+            }
+            for degraded in pool.degraded() {
+                let placement = match degraded.policy.placement {
+                    DiskPlacement::ReadWrite => DiskPlacementMode::DiskPlacementReadWrite,
+                    DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
+                    DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
+                } as i32;
+                out.push(DiskInfo {
+                    id: degraded.id.clone(),
+                    device: String::new(),
+                    state: DiskHealthMode::DiskHealthOffline as i32,
+                    placement,
+                    size_bytes: 0,
+                    free_bytes: 0,
+                    cap_bytes: degraded.policy.cap.unwrap_or(0),
+                    headroom_bytes: 0,
+                    allowance_bytes: 0,
+                    cells_bytes: 0,
+                    reserved_bytes: 0,
+                    cache_bytes: 0,
+                    cache_cap_bytes: degraded.policy.cache_cap.unwrap_or(0),
+                    spare_bytes: 0,
+                    under_pressure: false,
+                    dirty_budget_bytes: degraded.policy.dirty_budget.unwrap_or(0),
                 });
             }
             Ok(out)

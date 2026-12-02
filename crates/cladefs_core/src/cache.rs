@@ -1895,8 +1895,10 @@ struct Parts {
     cold_strikes: Vec<u8>,
     /// The windows that map it, each once, by its identity ([`window_identity`]).
     windows: HashMap<usize, Weak<Window>>,
-    /// The part after the last a page-in asked for: where a reader reading on asks next.
-    next: usize,
+    /// The part after the last a page-in asked for: where a reader reading on asks next. Starts
+    /// `None` so a first scattered touch on part 0 does not unconditionally trigger `PARTS_AHEAD`
+    /// before sequential continuation is observed (board 15703).
+    next: Option<usize>,
     /// cladefs: set by [`CachedExtent::revoke`] when `cache::forget` drops this extent: any
     /// in-flight `Filling` page-in discards its slab instead of publishing it, and every waiter
     /// fails with `EACCES` (TASK-630, board 2658, board 5544, board 2704).
@@ -1996,12 +1998,12 @@ impl CachedExtent {
         let pages = len.div_ceil(page_size());
         let count = pages.checked_sub(1).map_or(0, |last| part_index(last, phase) + 1);
         let slots = std::iter::repeat_with(|| PartSlot::Absent).take(count).collect();
-        // A reader from its start reads on.
+        // Require sequential continuation before intra-extent `PARTS_AHEAD` fires (board 15703).
         let parts = Parts {
             slots,
             cold_strikes: vec![0u8; count],
             windows: HashMap::new(),
-            next: 0,
+            next: None,
             revoked: false,
             placements: vec![0; count],
             pins: vec![0; count],
@@ -3357,49 +3359,33 @@ impl CachedExtent {
         drop(freed);
     }
 
-    /// Marks the part of `page`, and those after it a reader reading on asks for next, filling,
-    /// as far as they aren't in memory or being read in, and returns them, to read in; under its
-    /// lock.
-    fn parts_to_read(&self, table: &mut Parts, page: u64) -> Vec<usize> {
+    /// Marks the part of `page`, and those after it a reader reading on asks for next (when
+    /// `allow_ahead` is true and sequential continuation is observed), filling, as far as they
+    /// aren't in memory or being read in, and returns them, to read in; under its lock.
+    fn parts_to_read(&self, table: &mut Parts, page: u64, allow_ahead: bool) -> Vec<usize> {
         let count = table.slots.len();
         let part = self.part_of(page);
-        let ahead = match part == table.next {
+        let ahead = match allow_ahead && table.next == Some(part) {
             true => PARTS_AHEAD as usize,
             false => 0,
         };
         let parts = part..(part + 1 + ahead).min(count);
-        table.next = parts.end;
+        table.next = Some(parts.end);
         Self::mark_filling(table, parts)
     }
-}
 
-impl Source for CachedExtent {
-    fn is_revoked(&self) -> bool {
-        self.parts.with(Mutex::lock).revoked
+    /// Pages in only the part containing `page` without triggering intra-extent `PARTS_AHEAD`,
+    /// used by non-sequential (scattered) disk faults so multi-part nodes do not amplify reads
+    /// into untouched parts of a 2 MiB extent (board 15703).
+    pub fn bring_in_exact(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+        self.bring_in_inner(page, false)
     }
 
-    fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
-    }
-
-    fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
-        let (ps, table) = (page_size(), self.parts.with(Mutex::lock));
-        if table.revoked {
-            return;
-        }
-        for part in self.parts_of(pages.clone()) {
-            let PartSlot::Present(slab) = &table.slots[part] else { continue };
-            let part_pages = self.part_pages(part);
-            let (start, end) = (part_pages.start.max(pages.start), part_pages.end.min(pages.end));
-            let at = PhysLocation {
-                arena: slab.arena(),
-                offset: slab.location().offset + (start - part_pages.start) * ps,
-            };
-            found(Present { page: start, count: end - start, at, slab: Some(slab) });
-        }
-    }
-
-    fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+    fn bring_in_inner(
+        self: Arc<Self>,
+        page: u64,
+        allow_ahead: bool,
+    ) -> BoxFuture<'static, Result<bool>> {
         Box::pin(async move {
             self.used();
             let mut waited = false;
@@ -3427,11 +3413,11 @@ impl Source for CachedExtent {
                                     cache.refaults.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            reading = self.parts_to_read(&mut table, page);
+                            reading = self.parts_to_read(&mut table, page, allow_ahead);
                             None
                         }
                         Some(PartSlot::Absent | PartSlot::Failed(_)) => {
-                            reading = self.parts_to_read(&mut table, page);
+                            reading = self.parts_to_read(&mut table, page, allow_ahead);
                             None
                         }
                     };
@@ -3467,6 +3453,37 @@ impl Source for CachedExtent {
                 waited = true;
             }
         })
+    }
+}
+
+impl Source for CachedExtent {
+    fn is_revoked(&self) -> bool {
+        self.parts.with(Mutex::lock).revoked
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
+        let (ps, table) = (page_size(), self.parts.with(Mutex::lock));
+        if table.revoked {
+            return;
+        }
+        for part in self.parts_of(pages.clone()) {
+            let PartSlot::Present(slab) = &table.slots[part] else { continue };
+            let part_pages = self.part_pages(part);
+            let (start, end) = (part_pages.start.max(pages.start), part_pages.end.min(pages.end));
+            let at = PhysLocation {
+                arena: slab.arena(),
+                offset: slab.location().offset + (start - part_pages.start) * ps,
+            };
+            found(Present { page: start, count: end - start, at, slab: Some(slab) });
+        }
+    }
+
+    fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+        self.bring_in_inner(page, true)
     }
 
     /// The rest of its part, which a page-in reads whole.
@@ -4005,6 +4022,71 @@ mod placement {
             assert_eq!(ok_ext.read_ahead(0, ps).await, 0);
             // Storage failure: read_ahead must return 0 (never count Failed parts as warmed).
             assert_eq!(fail_ext.read_ahead(0, ps).await, 0);
+        });
+    }
+
+    /// Board 15703: first touch of part 0 on a fresh multi-part extent reads only part 0 instead
+    /// of unconditionally firing `PARTS_AHEAD`; sequential continuation into part 1 ramps to
+    /// `PARTS_AHEAD`, whereas `bring_in_exact` never triggers intra-extent `PARTS_AHEAD`.
+    #[test]
+    fn parts_ahead_waits_for_sequential_and_bring_in_exact_suppresses_it() {
+        struct Counting(Arc<AtomicUsize>);
+        impl Contents for Counting {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    buf.fill(0x33);
+                    Ok(())
+                })
+            }
+        }
+
+        let ps = page_size();
+        let part_pages = extent_frame::PART / ps;
+        let len = 4 * extent_frame::PART;
+        let arena = slabs::create_arena().unwrap();
+        let reads_seq = Arc::new(AtomicUsize::new(0));
+        let seq_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9002, sequence: 1 },
+            Box::new(Counting(Arc::clone(&reads_seq))),
+            len,
+        ));
+        let reads_exact = Arc::new(AtomicUsize::new(0));
+        let exact_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9002, sequence: 2 },
+            Box::new(Counting(Arc::clone(&reads_exact))),
+            len,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // First touch of part 0: only part 0 is read (no premature PARTS_AHEAD).
+            assert_eq!(seq_ext.clone().bring_in(0).await, Ok(true));
+            tokio::task::yield_now().await;
+            assert_eq!(reads_seq.load(Ordering::Relaxed), 1);
+            assert!(present_at(&seq_ext, part_pages).is_none());
+
+            // Sequential continuation into part 1: reads part 1 + PARTS_AHEAD (parts 2 and 3).
+            assert_eq!(seq_ext.clone().bring_in(part_pages).await, Ok(true));
+            for _ in 0..50 {
+                if reads_seq.load(Ordering::Relaxed) >= 4 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert_eq!(reads_seq.load(Ordering::Relaxed), 4);
+
+            // `bring_in_exact` on parts 0 and 1 never triggers PARTS_AHEAD into parts 2 or 3.
+            assert_eq!(exact_ext.clone().bring_in_exact(0).await, Ok(true));
+            assert_eq!(exact_ext.clone().bring_in_exact(part_pages).await, Ok(true));
+            tokio::task::yield_now().await;
+            assert_eq!(reads_exact.load(Ordering::Relaxed), 2);
+            assert!(present_at(&exact_ext, 2 * part_pages).is_none());
         });
     }
 }

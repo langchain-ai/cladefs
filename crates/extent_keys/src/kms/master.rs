@@ -43,6 +43,12 @@ impl MasterKeyId {
         let hash = context.finish();
         Self(hash.as_ref()[..MASTER_ID_LEN].try_into().expect("SHA-256 is 32 bytes"))
     }
+
+    /// Whether `id` is a canonical 16-character lowercase hexadecimal master key ID (the exact
+    /// format produced by `Display`, never a 64-hex raw master key; review 430 #2684).
+    pub fn is_valid(id: &str) -> bool {
+        id.len() == MASTER_ID_LEN * 2 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
 }
 
 impl std::fmt::Display for MasterKeyId {

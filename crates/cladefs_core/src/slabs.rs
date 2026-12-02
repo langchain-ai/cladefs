@@ -1815,8 +1815,19 @@ impl HostSlabs {
         Some(self.node().arena(arena)?.object.fd().clone())
     }
 
+    /// A read-only descriptor of `arena`'s memory object, for untrusted VM processes (board 13541).
+    pub fn arena_read_only_fd(&self, arena: ArenaId) -> Option<std::io::Result<OwnedFd>> {
+        Some(self.node().arena(arena)?.object.read_only_fd())
+    }
+
     pub fn default_fd(&self) -> std::io::Result<Arc<OwnedFd>> {
         Ok(self.node().default_arena()?.object.fd().clone())
+    }
+
+    /// A read-only descriptor of the default arena's memory object, for untrusted VM processes
+    /// (board 13541).
+    pub fn default_read_only_fd(&self) -> std::io::Result<OwnedFd> {
+        self.node().default_arena()?.object.read_only_fd()
     }
 
     pub fn set_arena_cap(&self, arena: ArenaId, bytes: Option<u64>) {

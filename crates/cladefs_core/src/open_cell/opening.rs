@@ -208,6 +208,19 @@ impl Opening {
         cell: CellId,
         token: Option<u64>,
     ) -> Result<OpenCell, Error> {
+        self.take_with_head(path, capacity, cell, token, None).await
+    }
+
+    /// Like [`Opening::take`], forwarding an already-fetched [`bucket_cell::head::Read`] when
+    /// opening an existing cell directory (board 15702).
+    pub async fn take_with_head(
+        self,
+        path: impl AsRef<Path>,
+        capacity: u64,
+        cell: CellId,
+        token: Option<u64>,
+        initial_head: Option<bucket_cell::head::Read>,
+    ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
@@ -235,7 +248,8 @@ impl Opening {
             if let Some(token) = token {
                 local_cell::upload::blocking(|| OpenCell::place_on(&self.host, path, token))?;
             }
-            host_cell::take_on(&self.host, path, self.keeping.clone()).await?
+            host_cell::take_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
+                .await?
         };
         OpenCell::new(path, opened, self).await
     }
@@ -472,6 +486,17 @@ impl OpenCell {
         opening: Opening,
     ) -> Result<Self, Error> {
         opening.take(path, capacity, cell, token).await
+    }
+
+    /// Like [`OpenCell::take_with`], forwarding an already-fetched [`bucket_cell::head::Read`]
+    /// (board 15702).
+    pub async fn take_with_head(
+        path: impl AsRef<Path>,
+        (capacity, cell, token): (u64, CellId, Option<u64>),
+        opening: Opening,
+        initial_head: Option<bucket_cell::head::Read>,
+    ) -> Result<Self, Error> {
+        opening.take_with_head(path, capacity, cell, token, initial_head).await
     }
 
     /// cladefs: makes a new cell directory at `path` on `host`, placed at `token` if given, closes

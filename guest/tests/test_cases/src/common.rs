@@ -510,13 +510,14 @@ fn spawn(
 
     let bin = std::env::var_os("CLADEFSD_BIN").context("CLADEFSD_BIN")?;
     let log = fs::File::create(test_setup.tmp_dir.join(format!("{name}.log")))?;
-    let lookup = |var: &str| -> Option<std::ffi::OsString> {
-        env.iter()
-            .rev()
-            .find(|(given, _)| *given == var)
-            .map(|(_, value)| value.to_os_string())
-            .or_else(|| std::env::var_os(var))
+    let given = |var: &str| -> Option<std::ffi::OsString> {
+        env.iter().rev().find(|(k, _)| *k == var).map(|(_, value)| value.to_os_string())
     };
+    let given_nonempty = |var: &str| given(var).filter(|v| !v.is_empty());
+    let given_str =
+        |var: &str| -> Option<String> { given_nonempty(var).and_then(|v| v.into_string().ok()) };
+    let lookup =
+        |var: &str| -> Option<std::ffi::OsString> { given(var).or_else(|| std::env::var_os(var)) };
     let lookup_nonempty = |var: &str| lookup(var).filter(|v| !v.is_empty());
     let lookup_str =
         |var: &str| -> Option<String> { lookup_nonempty(var).and_then(|v| v.into_string().ok()) };
@@ -537,7 +538,9 @@ fn spawn(
             .unwrap_or(1),
     );
 
-    let roots: Vec<PathBuf> = match lookup_nonempty("CLADEFSD_ROOTS") {
+    // Managed disk roots are exclusively locked per daemon (`disk.lock`), so never inherit the
+    // run's shared daemon's `CLADEFSD_ROOTS` from the ambient environment (review #424, #2642).
+    let roots: Vec<PathBuf> = match given_nonempty("CLADEFSD_ROOTS") {
         Some(raw) => std::env::split_paths(&raw).collect(),
         None => {
             let disk_root = disk_root_for(&test_setup.tmp_dir, name);
@@ -546,7 +549,8 @@ fn spawn(
         }
     };
     cfg.disks = roots
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|path| cladefs::config::DiskEntryConfig {
             id: None,
             path,
@@ -559,10 +563,22 @@ fn spawn(
         .collect();
 
     // Part cache: enabled by default unless explicitly cleared (`CLADEFSD_PART_CACHE=""`).
-    let given_pc =
-        env.iter().find(|(var, _)| *var == "CLADEFSD_PART_CACHE").map(|(_, value)| *value);
+    // Part-cache shards always live under `<disk_root>/part-cache`; refuse a custom non-empty
+    // per-daemon path rather than silently discarding it (review #424, #2643).
+    let given_pc = given("CLADEFSD_PART_CACHE");
+    if let Some(ref pc) = given_pc
+        && !pc.is_empty()
+    {
+        let expected = (roots.len() == 1).then(|| roots[0].join("part-cache"));
+        if expected.as_deref() != Some(Path::new(pc)) {
+            anyhow::bail!(
+                "CLADEFSD_PART_CACHE={pc:?} cannot point outside <disk_root>/part-cache; \
+                 share the disk root via CLADEFSD_ROOTS instead"
+            );
+        }
+    }
     let ours_pc = std::env::var_os("CLADEFSD_PART_CACHE");
-    let explicit_empty_pc = given_pc.is_some_and(|v| v.is_empty())
+    let explicit_empty_pc = given_pc.as_deref().is_some_and(|v| v.is_empty())
         || (given_pc.is_none() && ours_pc.as_deref().is_some_and(|v| v.is_empty()));
     cfg.disk.part_cache = !explicit_empty_pc;
     if let Some(raw) = lookup_str("CLADEFSD_PART_CACHE_BYTES") {
@@ -590,10 +606,11 @@ fn spawn(
     let given_stats = env.iter().any(|(var, _)| *var == "CLADEFSD_STATS");
     if let Some(stats) = stats_file(given_stats, &test_setup.tmp_dir, name) {
         cfg.telemetry.stats_file = Some(stats);
-    } else if let Some(stats) = lookup_nonempty("CLADEFSD_STATS") {
+    } else if let Some(stats) = given_nonempty("CLADEFSD_STATS") {
         cfg.telemetry.stats_file = Some(PathBuf::from(stats));
     }
-    if let Some(metrics) = lookup_str("CLADEFSD_METRICS") {
+    // Metrics listener addresses are per-daemon; never inherit the shared daemon's port.
+    if let Some(metrics) = given_str("CLADEFSD_METRICS") {
         cfg.telemetry.metrics = Some(metrics);
     }
     if let Some(traces_dir) = lookup_nonempty("CLADEFSD_READ_TRACES") {

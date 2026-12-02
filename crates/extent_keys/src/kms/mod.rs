@@ -207,6 +207,77 @@ pub fn from_url_with_files(
     }
 }
 
+/// Decoded query key for a single raw `key=value` segment of a URL query string.
+fn decoded_query_key(pair: &str) -> Option<std::borrow::Cow<'_, str>> {
+    url::form_urlencoded::parse(pair.as_bytes()).next().map(|(k, _)| k)
+}
+
+/// Returns whether `url` carries host-local file query options (`ca=` or `keys=`) that
+/// [`Origin::Recorded`] rejects when read from a shared bucket registry (review 424 #2639,
+/// review 427 #2660/#2661). `local://` treats everything after `local://` as a literal
+/// filesystem path and has no query options.
+pub fn has_host_local_options(url: &str) -> bool {
+    if url.starts_with("local://") {
+        return false;
+    }
+    let Some((_, query)) = url.split_once('?') else { return false };
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .any(|pair| matches!(decoded_query_key(pair).as_deref(), Some("ca" | "keys")))
+}
+
+/// Strips host-local file query options (`ca=` and `keys=`) from a non-`local://` KMS URL so the
+/// remaining portable URL can be pinned in a shared bucket registry and matched against each
+/// host's local `[kms].url` (which may supply its own host-local `ca=`/`keys=` paths; review 424
+/// #2639, review 427 #2660/#2661). Uses the same percent-decoding as the KMS URL parsers while
+/// preserving non-local query pairs (such as `{tenant}` templates) verbatim.
+pub fn portable_url(url: &str) -> String {
+    if url.starts_with("local://") {
+        return url.to_owned();
+    }
+    let Some((base, query)) = url.split_once('?') else { return url.to_owned() };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| !matches!(decoded_query_key(pair).as_deref(), Some("ca" | "keys")))
+        .collect();
+    if kept.is_empty() { base.to_owned() } else { format!("{base}?{}", kept.join("&")) }
+}
+
+/// Validates that `url` is a syntactically valid, portable KMS pin suitable for recording in a
+/// bucket registry — rejecting host-local file options (`ca=`/`keys=`, including percent-encoded
+/// spellings) and backend syntax errors (such as missing `?key=` templates) without contacting
+/// the remote KMS (review 427 #2661/#2662).
+pub fn validate_pin_url(url: &str) -> Result<(), String> {
+    if has_host_local_options(url) {
+        return Err(format!(
+            "KMS URL {url:?} contains host-local file options (ca=/keys=), which cannot be \
+             recorded in the shared bucket registry; omit them from --kms and configure them per \
+             host in [kms].url"
+        ));
+    }
+    match url.split_once("://").map(|(scheme, _)| scheme) {
+        Some("local") => {
+            let dir = url.strip_prefix("local://").expect("a local:// URL");
+            if !dir.starts_with('/') {
+                return Err(format!(
+                    "{url:?} names no KMS: local:///DIR names an absolute directory"
+                ));
+            }
+            Ok(())
+        }
+        Some("openbao" | "openbaos") => openbao::check_url(url, Origin::Host),
+        Some("aws-kms") => aws::check_url(url, Origin::Host),
+        Some("gcp-kms") => gcp::check_url(url, Origin::Host),
+        Some("azure-kv") => azure::check_url(url, Origin::Host),
+        _ => Err(format!(
+            "{url:?} names no KMS: local:///DIR, openbao://, openbaos://, aws-kms://, gcp-kms:// \
+             or azure-kv:// (doc-16)"
+        )),
+    }
+}
+
 /// Checks whether a registry entry may reuse an already-open KMS of the same URL and credentials.
 /// The same URL parsers enforce the recorded origin on both a new instance and a reused one.
 pub fn check_recorded_url(url: &str, trust: &Trust) -> Result<(), String> {
@@ -271,4 +342,43 @@ pub enum Error {
     /// The KMS failed. What was asked may or may not have taken effect.
     #[error("tenant {tenant}: the KMS failed: {source}")]
     Io { tenant: u64, source: io::Error },
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::{has_host_local_options, portable_url, validate_pin_url};
+
+    #[test]
+    fn portable_url_strips_host_local_options_and_detects_them() {
+        assert!(!has_host_local_options("aws-kms://us-east-1?key=alias/t-{tenant}"));
+        assert!(!has_host_local_options("openbao://vault:8200/transit?mount=cladefs"));
+        assert!(has_host_local_options("openbaos://vault:8200/transit?ca=/etc/cladefs/ca.pem"));
+        assert!(has_host_local_options("aws-kms://us-east-1?keys=/etc/cladefs/keys.toml"));
+        // Percent-encoded option names are decoded before checking (review 427 #2661).
+        assert!(has_host_local_options("openbaos://vault:8200/transit?%63a=/etc/cladefs/ca.pem"));
+        assert!(has_host_local_options("aws-kms://us-east-1?%6beys=/etc/cladefs/keys.toml"));
+        // `local://` treats everything after `local://` as a literal filesystem path (#2660).
+        assert!(!has_host_local_options("local:///tmp/kms?keys=/etc/k"));
+        assert_eq!(portable_url("local:///tmp/kms?keys=/etc/k"), "local:///tmp/kms?keys=/etc/k");
+        assert_eq!(
+            portable_url("openbaos://vault:8200/transit?%63a=/etc/cladefs/ca.pem"),
+            "openbaos://vault:8200/transit"
+        );
+        assert_eq!(
+            portable_url(
+                "openbaos://vault:8200/transit?namespace=ns&ca=/etc/ca.pem&%6beys=/etc/k.toml&key=t-{tenant}"
+            ),
+            "openbaos://vault:8200/transit?namespace=ns&key=t-{tenant}"
+        );
+        // Syntax validation rejects unusable pins without remote access (#2662).
+        assert!(validate_pin_url("aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}").is_ok());
+        assert!(validate_pin_url("aws-kms://us-east-1").is_err());
+        assert!(validate_pin_url("local:///var/lib/cladefs/kms").is_ok());
+        assert!(validate_pin_url("local://relative/path").is_err());
+        assert!(
+            validate_pin_url("openbaos://vault:8200/transit?key=t-{tenant}&%63a=/etc/ca.pem")
+                .is_err()
+        );
+        assert!(validate_pin_url("unknown://foo").is_err());
+    }
 }

@@ -190,20 +190,21 @@ RUN apk add --no-cache xfsprogs util-linux
             test_setup: &TestSetup,
             name: &str,
             bucket_url: &str,
-            part_cache: &Path,
+            disk_root: &Path,
             latency_ms: &str,
         ) -> anyhow::Result<Self> {
             let sockets = tempfile::Builder::new().prefix("cladefs-cf").tempdir()?;
             let socket = sockets.path().join("cladefsd.sock");
             let metrics = crate::measure::metrics_address()?;
             let metrics_str = metrics.to_string();
-            let roots = test_setup.tmp_dir.join(format!("{name}-disk0"));
-            std::fs::create_dir_all(&roots)?;
-            std::fs::create_dir_all(part_cache)?;
+            std::fs::create_dir_all(disk_root)?;
+            let part_cache = disk_root.join("part-cache");
             let env = [
                 ("CLADEFSD_BUCKET", OsStr::new(bucket_url)),
+                ("CLADEFSD_ROOTS", disk_root.as_os_str()),
+                // Explicitly enable `<disk_root>/part-cache` so warm-cache phases cannot be
+                // silently disabled by an ambient `CLADEFSD_PART_CACHE=""` (review 427 #2668).
                 ("CLADEFSD_PART_CACHE", part_cache.as_os_str()),
-                ("CLADEFSD_ROOTS", roots.as_os_str()),
                 ("CLADEFS_BUCKET_LATENCY_MS", OsStr::new(latency_ms)),
                 ("CLADEFSD_METRICS", OsStr::new(&metrics_str)),
             ];
@@ -219,6 +220,14 @@ RUN apk add --no-cache xfsprogs util-linux
             anyhow::ensure!(status.success(), "daemon exited {status}");
             Ok(())
         }
+    }
+
+    fn clear_disk_cells(disk_root: &Path) -> anyhow::Result<()> {
+        let cells = disk_root.join("cells");
+        if cells.exists() {
+            std::fs::remove_dir_all(&cells)?;
+        }
+        Ok(())
     }
 
     fn scrape_metrics(addr: SocketAddr) -> anyhow::Result<BTreeMap<String, f64>> {
@@ -538,9 +547,9 @@ RUN apk add --no-cache xfsprogs util-linux
             let bucket_url = format!("file://{}/", bucket_dir.display());
 
             // --- Step 0: Seed multi-segment XFS -o dax base with 0 ms bucket latency ---
-            let seed_cache = dir.join("part-cache-seed");
+            let seed_disk = dir.join("disk-seed");
             let seed_daemon =
-                RunningDaemon::spawn(&test_setup, "seed-daemon", &bucket_url, &seed_cache, "0")?;
+                RunningDaemon::spawn(&test_setup, "seed-daemon", &bucket_url, &seed_disk, "0")?;
             let base = create_disk_cell(&seed_daemon.socket, CAPACITY)?;
             let seed_elapsed = boot_vm(
                 &test_setup,
@@ -581,13 +590,13 @@ RUN apk add --no-cache xfsprogs util-linux
                 "expected >= 8 uploaded bucket segments for multi-segment cold benchmark, got {base_segments}"
             );
 
-            // --- Phase 1: Cold 1-thread sequential scan (populates shared PartCache for Phase 4) ---
-            let seq_part_cache = dir.join("part-cache-cold-seq");
+            // --- Phase 1: Cold 1-thread sequential scan (populates `<seq_disk>/part-cache` for Phase 4) ---
+            let seq_disk = dir.join("disk-cold-seq");
             let d1 = RunningDaemon::spawn(
                 &test_setup,
                 "cold-seq-daemon",
                 &bucket_url,
-                &seq_part_cache,
+                &seq_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
@@ -605,12 +614,12 @@ RUN apk add --no-cache xfsprogs util-linux
             d1.stop()?;
 
             // --- Phase 2: Fresh cold daemon, 1-thread scattered reads ---
-            let scat1_cache = dir.join("part-cache-cold-scat-1t");
+            let scat1_disk = dir.join("disk-cold-scat-1t");
             let d2 = RunningDaemon::spawn(
                 &test_setup,
                 "cold-scat-1t-daemon",
                 &bucket_url,
-                &scat1_cache,
+                &scat1_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
@@ -628,12 +637,12 @@ RUN apk add --no-cache xfsprogs util-linux
             d2.stop()?;
 
             // --- Phase 3: Fresh cold daemon, 4-thread (4-vCPU) scattered reads ---
-            let scat4_cache = dir.join("part-cache-cold-scat-4t");
+            let scat4_disk = dir.join("disk-cold-scat-4t");
             let d3 = RunningDaemon::spawn(
                 &test_setup,
                 "cold-scat-4t-daemon",
                 &bucket_url,
-                &scat4_cache,
+                &scat4_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
@@ -651,12 +660,12 @@ RUN apk add --no-cache xfsprogs util-linux
             d3.stop()?;
 
             // --- Phase 3b: Fresh cold daemon, 4-thread scattered with ForkCell(warm=true) (board 15656) ---
-            let warmed_scat4_cache = dir.join("part-cache-cold-warmed-scat-4t");
+            let warmed_scat4_disk = dir.join("disk-cold-warmed-scat-4t");
             let d3b = RunningDaemon::spawn(
                 &test_setup,
                 "cold-warmed-scat-4t-daemon",
                 &bucket_url,
-                &warmed_scat4_cache,
+                &warmed_scat4_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
@@ -674,11 +683,13 @@ RUN apk add --no-cache xfsprogs util-linux
             d3b.stop()?;
 
             // --- Phase 4a: Warm NVMe PartCache (from Phase 1), cold ExtentCache RAM, scattered 4t ---
+            // Keep `<seq_disk>/part-cache` populated by Phase 1 while clearing Phase 1's local cells.
+            clear_disk_cells(&seq_disk)?;
             let d4a = RunningDaemon::spawn(
                 &test_setup,
                 "partcache-scat-4t-daemon",
                 &bucket_url,
-                &seq_part_cache,
+                &seq_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
@@ -696,11 +707,12 @@ RUN apk add --no-cache xfsprogs util-linux
             d4a.stop()?;
 
             // --- Phase 4b: Warm NVMe PartCache, cold ExtentCache RAM, sequential 1t ---
+            clear_disk_cells(&seq_disk)?;
             let d4b = RunningDaemon::spawn(
                 &test_setup,
                 "partcache-seq-1t-daemon",
                 &bucket_url,
-                &seq_part_cache,
+                &seq_disk,
                 &latency_ms,
             )?;
             run_phase_on_daemon(
