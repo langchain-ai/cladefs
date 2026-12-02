@@ -87,9 +87,11 @@ impl Vm {
             }),
         };
         let (vm, restored) = Self::spawn(&ctx.helper, start, ctx.vsock_socket, console).await?;
-        let spec = restored.ok_or_else(|| {
-            Status::internal("helper restored a machine without reporting its spec")
-        })?;
+        let Some(spec) = restored else {
+            vm.stop();
+            let _ = vm.wait().await;
+            return Err(Status::internal("helper restored a machine without reporting its spec"));
+        };
         Ok((vm, spec))
     }
 
