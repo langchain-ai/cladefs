@@ -327,9 +327,12 @@ impl LogRecord {
     /// Makes `raw`, its segment's raw data, hold the runs it names, as its commit wrote them:
     /// those it holds, written into it; whether it does, those it checks, or those synced.
     /// Rejects any run whose end exceeds [`crate::MAX_RAW_SEGMENT_BYTES`] before resizing `raw`
-    /// (board 15098).
+    /// (board 15098). For `Runs::Synced`, validates every run against `disk_len` (the raw file's
+    /// original on-disk length before any earlier `Runs::Held` zero-fill resize) and returns a
+    /// hard error on short data so recovery never drops later WAL segments (review 390 #2367,
+    /// #2368).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn restore(&self, raw: &mut Vec<u8>) -> bool {
+    fn restore(&self, raw: &mut Vec<u8>, disk_len: usize) -> Result<bool, Error> {
         let Some(runs) = self
             .contents
             .runs()
@@ -342,29 +345,38 @@ impl LogRecord {
             })
             .collect::<Option<Vec<_>>>()
         else {
-            return false;
+            if matches!(self.runs, Runs::Synced) {
+                anyhow::bail!("synced WAL record names a run past raw file length {disk_len}");
+            }
+            return Ok(false);
         };
         match &self.runs {
-            Runs::Synced => runs.iter().all(|run| run.end <= raw.len()),
-            Runs::Checked(crcs) => {
-                crcs.len() == runs.len()
-                    && runs.into_iter().zip(crcs).all(|(run, &crc)| {
-                        raw.get(run).is_some_and(|run| extent_frame::crc(run) == crc)
-                    })
+            Runs::Synced => {
+                for run in &runs {
+                    ensure!(
+                        run.end <= disk_len,
+                        "synced WAL run {run:?} extends past on-disk raw file length {disk_len}"
+                    );
+                }
+                Ok(true)
             }
+            Runs::Checked(crcs) => Ok(crcs.len() == runs.len()
+                && runs.into_iter().zip(crcs).all(|(run, &crc)| {
+                    raw.get(run).is_some_and(|run| extent_frame::crc(run) == crc)
+                })),
             Runs::Held(Bytes(bytes)) => {
                 let mut at = 0usize;
                 for run in runs {
-                    let Some(next_at) = at.checked_add(run.len()) else { return false };
-                    let Some(held) = bytes.get(at..next_at) else { return false };
+                    let Some(next_at) = at.checked_add(run.len()) else { return Ok(false) };
+                    let Some(held) = bytes.get(at..next_at) else { return Ok(false) };
                     if raw.len() < run.end {
                         raw.resize(run.end, 0);
                     }
-                    let Some(dst) = raw.get_mut(run) else { return false };
+                    let Some(dst) = raw.get_mut(run) else { return Ok(false) };
                     dst.copy_from_slice(held);
                     at = next_at;
                 }
-                at == bytes.len()
+                Ok(at == bytes.len())
             }
         }
     }
@@ -1309,7 +1321,14 @@ fn log_records<D: Dir>(
     let records = LogRecord::decode(&bytes, segment, encryption.as_deref())?;
     let raw = dir.open(&open_segment_path(segment), true)?;
     let mut data = read_file(&raw, crate::MAX_RAW_SEGMENT_BYTES)?;
-    let whole = records.iter().take_while(|record| record.restore(&mut data)).count();
+    let disk_len = data.len();
+    let mut whole = 0usize;
+    for record in &records {
+        if !record.restore(&mut data, disk_len).with_context(|| format!("{segment:?}'s log"))? {
+            break;
+        }
+        whole += 1;
+    }
     let refused = whole < records.len();
     let records = records.into_iter().take(whole).map(|record| record.contents).collect();
     Ok(Logged { records, data, refused, encryption })
@@ -2552,7 +2571,10 @@ mod tests {
         };
         assert!(fold(CELL.id, &[cont_a, cont_b]).is_err());
 
-        // #2345: `Runs::Synced` whose run extends past `raw.len()` is refused by `restore`.
+        // #2345 / review 390 #2367, #2368: `Runs::Synced` whose run extends past `disk_len`
+        // returns a hard error (never `Ok(false)`), even after an earlier `Runs::Held` resized
+        // the in-memory raw buffer with zero-fill, and `wal::recover` fails hard without deleting
+        // a surviving later segment.
         let synced = LogRecord {
             contents: Contents {
                 commits: vec![tag(1, 1)],
@@ -2562,9 +2584,72 @@ mod tests {
             runs: Runs::Synced,
         };
         let mut short_raw = vec![0u8; 4096];
-        assert!(!synced.restore(&mut short_raw));
+        assert!(synced.restore(&mut short_raw, 4096).is_err());
         let mut full_raw = vec![0u8; 8192];
-        assert!(synced.restore(&mut full_raw));
+        assert!(synced.restore(&mut full_raw, 8192).unwrap());
+
+        // #2368: earlier `Runs::Held` grows `data` to 8192 bytes (zero-filling 0..4096), but a
+        // later `Runs::Synced` at 0..4096 still fails against `disk_len == 0`.
+        let held_high = LogRecord {
+            contents: Contents {
+                commits: vec![tag(1, 1)],
+                extents: vec![(ExtentId::new(CELL.id, 1), 4096, 4096)],
+                ..Contents::default()
+            },
+            runs: Runs::Held(Bytes(vec![0xaa; 4096])),
+        };
+        let synced_gap = LogRecord {
+            contents: Contents {
+                commits: vec![tag(1, 2)],
+                extents: vec![(ExtentId::new(CELL.id, 2), 0, 4096)],
+                ..Contents::default()
+            },
+            runs: Runs::Synced,
+        };
+        let mut empty_raw = Vec::new();
+        assert!(held_high.restore(&mut empty_raw, 0).unwrap());
+        assert_eq!(empty_raw.len(), 8192);
+        assert!(
+            synced_gap.restore(&mut empty_raw, 0).is_err(),
+            "synced run in zero-filled gap past on-disk EOF must fail"
+        );
+
+        // #2367: `wal::recover` with a short raw file for a complete `Runs::Synced` record in
+        // segment 0 and a surviving segment 1 fails hard without deleting segment 0 or segment 1.
+        let dir = MemDir::new();
+        create_cell_dirs(&dir, CELL.id).unwrap();
+        let seg0 = segment(0);
+        let seg1 = segment(1);
+        let raw0 = dir.create(&open_segment_path(seg0), true).unwrap();
+        raw0.write_at(&vec![0u8; 4096], 0).unwrap();
+        let log0 = dir.create(&log_path(seg0), false).unwrap();
+        let enc = encryption();
+        let salt0 = new_salt(0, seg0);
+        log0.write_at(&log_header(salt0, seg0, &enc), 0).unwrap();
+        let mut seg_log0 = SegmentLog::new(Arc::new(log0), salt0, enc.clone());
+        seg_log0.append(&[synced]).unwrap();
+        let footer1 = Footer {
+            cell: CELL,
+            segment: 1,
+            epoch: 1,
+            contents: Contents { commits: vec![tag(1, 2)], ..Contents::default() },
+        };
+        let framed1 = bucket_cell::layout::Segment { data: Vec::new(), footer: footer1 }
+            .encode(bucket_cell::testing::encrypting(CELL));
+        let seg1_file = dir.create(&segment_path(seg1), true).unwrap();
+        seg1_file.write_at(&framed1, 0).unwrap();
+        assert!(
+            recover(&dir, CELL, None).is_err(),
+            "recover must fail hard when a synced WAL run extends past the raw file"
+        );
+        assert!(
+            dir.open(&segment_path(seg1), true).is_ok(),
+            "later WAL segment must not be deleted on synced-data corruption"
+        );
+        assert!(
+            dir.open(&log_path(seg0), false).is_ok(),
+            "corrupted segment log must be preserved on disk"
+        );
 
         // #2346: `closed_again` after segment `u64::MAX - 1` returns Err instead of panicking.
         let prev =

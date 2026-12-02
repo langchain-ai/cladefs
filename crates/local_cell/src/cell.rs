@@ -6615,4 +6615,86 @@ mod tests {
         assert_eq!(got, vec![0xBBu8; 4096]);
         cell.close().await.unwrap();
     }
+
+    /// Review 388 #2347, review 390 #2370: `Recovering::open` rejects both per-segment queued byte
+    /// overflow (`segments.len(seg) + own > u64::MAX`) and aggregate WAL queue byte overflow across
+    /// individually representable segments, even when `Contents::validate()` and `Holding::try_of()`
+    /// both succeed.
+    #[test]
+    fn recovering_open_rejects_per_segment_and_aggregate_wal_queue_byte_overflow() {
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let encrypting = bucket_cell::testing::encrypting(cell_id);
+
+        // 1. Per-segment charge overflow: frame `data_len` (4096 unreferenced bytes) + `own`
+        //    (`u64::MAX`) overflows `u64`, while `Contents::validate()` sees `u64::MAX` and
+        //    `Holding::try_of()` sees 0 live extents (extent 1 is freed in the same footer).
+        {
+            let dir = crate::MemDir::new();
+            let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+            drop(cell);
+            let seg0 = SegmentId { cell: cell_id.id, number: 0 };
+            let footer = bucket_cell::layout::Footer {
+                cell: cell_id,
+                segment: 0,
+                epoch: 1,
+                contents: bucket_cell::layout::Contents {
+                    commits: vec![bucket_cell::layout::tag(1, 1)],
+                    own: vec![(1, u64::MAX)],
+                    frees: vec![ExtentId::new(cell_id.id, 1)],
+                    ..bucket_cell::layout::Contents::default()
+                },
+            };
+            let framed =
+                bucket_cell::layout::Segment { data: vec![0u8; 4096], footer }.encode(encrypting);
+            let file = dir.create(&segment_path(seg0), true).unwrap();
+            file.write_at(&framed, 0).unwrap();
+
+            let err = LocalCell::open(dir, Options::default())
+                .err()
+                .expect("per-segment queued bytes overflow must fail Recovering::open");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("queued bytes overflow"),
+                "expected per-segment queued bytes overflow error, got: {msg}"
+            );
+        }
+
+        // 2. Aggregate queue byte overflow: two segments whose own charges individually fit
+        //    (`u64::MAX / 2 + 1` each, freed in-place so `Holding::try_of()` sees 0 live extents)
+        //    overflow `queued_total` across the WAL queue.
+        {
+            let dir = crate::MemDir::new();
+            let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+            drop(cell);
+            let half_plus = (u64::MAX / 2) + 1;
+            for (seg_num, seq, commit_epoch) in [(0u64, 1u64, 1u64), (1u64, 2u64, 2u64)] {
+                let seg = SegmentId { cell: cell_id.id, number: seg_num };
+                let footer = bucket_cell::layout::Footer {
+                    cell: cell_id,
+                    segment: seg_num,
+                    epoch: 1,
+                    contents: bucket_cell::layout::Contents {
+                        commits: vec![bucket_cell::layout::tag(1, commit_epoch)],
+                        own: vec![(seq, half_plus)],
+                        frees: vec![ExtentId::new(cell_id.id, seq)],
+                        ..bucket_cell::layout::Contents::default()
+                    },
+                };
+                let framed =
+                    bucket_cell::layout::Segment { data: Vec::new(), footer }.encode(encrypting);
+                let file = dir.create(&segment_path(seg), true).unwrap();
+                file.write_at(&framed, 0).unwrap();
+            }
+
+            let err = LocalCell::open(dir, Options::default())
+                .err()
+                .expect("aggregate WAL queue bytes overflow must fail Recovering::open");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("queued bytes total overflow"),
+                "expected aggregate queued bytes total overflow error, got: {msg}"
+            );
+        }
+    }
 }

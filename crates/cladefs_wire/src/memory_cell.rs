@@ -406,13 +406,14 @@ impl MemoryCell {
             opened.push(file);
         }
         let page = self.page_size();
-        // Collect page-aligned allocated spans from each diff file and resolve overlaps so later
-        // diff files win and each modified page is written at most once.
-        let mut file_ranges = Vec::with_capacity(opened.len());
-        for file in &opened {
-            file_ranges.push(host_fs::data_ranges(file, self.size).map_err(Error::new)?);
-        }
-        let spans = overlay_diff_file_ranges(file_ranges, self.size, page);
+        // Collect page-aligned allocated spans from each diff file lazily and resolve overlaps so
+        // later diff files win and each modified page is written at most once (writes begin only
+        // after every diff file's ranges are read).
+        let spans = overlay_diff_file_ranges(
+            opened.iter().map(|file| host_fs::data_ranges(file, self.size).map_err(Error::new)),
+            self.size,
+            page,
+        )?;
         if spans.is_empty() {
             return Ok(());
         }
@@ -862,26 +863,27 @@ impl Drop for Mapper {
     }
 }
 
-/// Aligns and overlays each diff file's data ranges in order, merging one complete file per linear
-/// two-pointer pass (board 14715, review 388 #2350).
-fn overlay_diff_file_ranges<I>(
-    files: impl IntoIterator<Item = I>,
+/// Aligns and overlays each diff file's data ranges lazily as they are produced, merging one
+/// complete file per linear two-pointer pass so peak memory stays proportional to one file's
+/// ranges plus the resolved overlay (board 14715, review 388 #2350, review 390 #2369).
+fn overlay_diff_file_ranges<I, E>(
+    files: impl IntoIterator<Item = Result<I, E>>,
     size: u64,
     page: u64,
-) -> Vec<(usize, std::ops::Range<u64>)>
+) -> Result<Vec<(usize, std::ops::Range<u64>)>, E>
 where
     I: IntoIterator<Item = std::ops::Range<u64>>,
 {
     let mut spans: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
     for (idx, ranges) in files.into_iter().enumerate() {
-        let aligned = ranges.into_iter().filter_map(|range| {
+        let aligned = ranges?.into_iter().filter_map(|range| {
             let start = (range.start / page) * page;
             let end = range.end.checked_next_multiple_of(page).unwrap_or(size).min(size);
             (start < end).then_some(start..end)
         });
         spans = overlay_diff_spans(spans, idx, aligned);
     }
-    spans
+    Ok(spans)
 }
 
 /// Normalizes `ranges` into strictly sorted, disjoint, non-empty, maximally coalesced intervals.
@@ -1090,11 +1092,15 @@ mod tests {
         const RUNS: u64 = 100_000;
         const PAGE: u64 = 4096;
         let size = RUNS * 8192 + PAGE;
-        let layer0: Vec<_> = (0..RUNS).map(|run| run * 8192..run * 8192 + PAGE).collect();
-        let layer1: Vec<_> =
-            (0..RUNS).map(|run| run * 8192 + PAGE..run * 8192 + PAGE + 1).collect();
+        let layer0 = (0..RUNS).map(|run| run * 8192..run * 8192 + PAGE);
+        let layer1 = (0..RUNS).map(|run| run * 8192 + PAGE..run * 8192 + PAGE + 1);
         let started = std::time::Instant::now();
-        let spans = super::overlay_diff_file_ranges([layer0, layer1], size, PAGE);
+        let spans = super::overlay_diff_file_ranges(
+            [Ok::<_, ()>(layer0.collect::<Vec<_>>()), Ok(layer1.collect::<Vec<_>>())],
+            size,
+            PAGE,
+        )
+        .unwrap();
         let took = started.elapsed();
         assert_eq!(spans.len() as u64, RUNS * 2);
         assert!(took < std::time::Duration::from_secs(1), "{RUNS} runs overlaid in {took:?}");
