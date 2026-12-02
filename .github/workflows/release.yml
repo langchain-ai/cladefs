@@ -69,12 +69,13 @@ jobs:
             target
           key: release-bin-${{ matrix.musl }}-${{ hashFiles('Cargo.lock', 'vendor/firecracker.lock') }}
           restore-keys: release-bin-${{ matrix.musl }}-
-      - name: Build static musl cladefsd and firecracker
+      - name: Build static musl cladefsd, machined, and firecracker
         run: |
           set -euo pipefail
           mkdir -p release-out
           scripts/build-musl.sh --target "${{ matrix.musl }}" --out release-out/musl
           cp release-out/musl/cladefsd "release-out/cladefsd-linux-${{ matrix.goarch }}"
+          cp release-out/musl/machined "release-out/machined-linux-${{ matrix.goarch }}"
 
           musl="${{ matrix.musl }}"
           musl_cflags="CFLAGS_${musl//-/_}=-idirafter /usr/include -idirafter /usr/include/$(uname -m)-linux-gnu"
@@ -91,6 +92,7 @@ jobs:
           name: release-binaries-${{ matrix.goarch }}
           path: |
             release-out/cladefsd-linux-${{ matrix.goarch }}
+            release-out/machined-linux-${{ matrix.goarch }}
             release-out/firecracker-linux-${{ matrix.goarch }}
 
   guest-kernel:
@@ -246,6 +248,8 @@ jobs:
           assets=(
             cladefsd-linux-amd64
             cladefsd-linux-arm64
+            machined-linux-amd64
+            machined-linux-arm64
             firecracker-linux-amd64
             firecracker-linux-arm64
             cladefs-gc-collector.tar.gz
