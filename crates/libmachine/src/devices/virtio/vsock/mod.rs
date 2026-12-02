@@ -175,6 +175,7 @@ fn fill_rx(
     queue: &mut DeviceQueue,
     mem: &GuestMemoryMmap,
 ) {
+    let max_held = usize::from(queue.size());
     while state.has_packet() {
         if let Some(buffer) = held.front() {
             // Held buffers always have room for a header.
@@ -186,6 +187,11 @@ fn fill_rx(
                 }
                 continue;
             }
+        }
+        // A valid driver has at most `queue.size()` descriptors in flight on the ring at once;
+        // stop holding more once a full ring's worth are already held (board 14779).
+        if held.len() >= max_held {
+            return;
         }
         // Out of buffers, the driver was asked to notify on its next one.
         let Some(chain) = queue.pop(mem) else {
@@ -205,7 +211,12 @@ fn fill_rx(
                     return;
                 }
             }
-            None => held.push_back(buffer),
+            None => {
+                if held.iter().any(|b| b.head == buffer.head) {
+                    return;
+                }
+                held.push_back(buffer);
+            }
         }
     }
 }
@@ -347,9 +358,7 @@ impl VirtioDevice for VsockDevice {
             return Err(other_version(VIRTIO_ID_VSOCK, state.version, STATE_VERSION));
         }
         let mut d = Decoder::new(&state.data);
-        let n = d.count(2)?;
-        let held =
-            (0..n).map(|_| WritableBuffer::restore(&mut d)).collect::<Result<VecDeque<_>>>()?;
+        let held = WritableBuffer::restore_held(&mut d, QUEUE_SIZES[RX])?;
         let next_port = d.u32()?;
         d.end()?;
         let mut s = self.shared.lock();

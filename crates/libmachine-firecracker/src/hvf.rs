@@ -958,7 +958,7 @@ mod tests {
         buf
     }
 
-    /// Writes a minimal valid v4 `lmsnap` file with two extent-store devices and `caller_data`.
+    /// Writes a minimal valid v6 `lmsnap` file with two extent-store devices and `caller_data`.
     fn write_two_device_snapshot(path: &Path, old_socket: &str) {
         let mut state = Vec::new();
         put_snap_bytes(&mut state, b"test-cpu"); // cpu_fingerprint
@@ -966,6 +966,7 @@ mod tests {
         put_u64(&mut state, 16 << 20); // mem_size
         put_u32(&mut state, 0); // layout.regions: []
         state.push(0); // balloon: false
+        state.push(0); // network: false (added in v6; board 15595)
         put_u32(&mut state, 0); // disks: []
         put_u32(&mut state, 2); // extent_stores: 2 devices
         put_snap_bytes(&mut state, &encode_extent_state_v3("dev0", "root", "cell:1:1", old_socket));

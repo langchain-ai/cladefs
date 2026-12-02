@@ -236,7 +236,7 @@ impl WritableBuffer {
     pub(crate) fn new(chain: DescriptorChain<&GuestMemoryMmap>) -> Self {
         let head = chain.head_index();
         let segments: Vec<_> = chain.writable().map(|d| (d.addr(), d.len() as usize)).collect();
-        let room = segments.iter().map(|s| s.1).sum();
+        let room = segments.iter().fold(0usize, |acc, &(_, len)| acc.saturating_add(len));
         Self { head, segments, room }
     }
 
@@ -253,11 +253,69 @@ impl WritableBuffer {
     pub(crate) fn restore(d: &mut Decoder<'_>) -> Result<Self> {
         let head = d.u16()?;
         let n = d.count(16)?;
-        let segments: Vec<(GuestAddress, usize)> = (0..n)
-            .map(|_| Ok((GuestAddress(d.u64()?), d.u64()? as usize)))
-            .collect::<Result<_>>()?;
-        let room = segments.iter().map(|s| s.1).sum();
-        Ok(Self { head, segments, room })
+        if n > usize::from(u16::MAX) {
+            return Err(Error::Snapshot(format!(
+                "the snapshot's held virtqueue buffer has {n} segments, past the {} a chain holds",
+                u16::MAX
+            )));
+        }
+        let mut segments = Vec::with_capacity(n);
+        let mut room = 0u32;
+        for _ in 0..n {
+            let addr = d.u64()?;
+            let len_u64 = d.u64()?;
+            let len = u32::try_from(len_u64).map_err(|_| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment length {len_u64} exceeds u32::MAX"
+                ))
+            })?;
+            addr.checked_add(u64::from(len)).ok_or_else(|| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment {addr:#x}+{len:#x} overflows u64"
+                ))
+            })?;
+            room = room.checked_add(len).ok_or_else(|| {
+                Error::Snapshot(
+                    "the snapshot's held virtqueue buffer total length exceeds u32::MAX".into(),
+                )
+            })?;
+            segments.push((GuestAddress(addr), len as usize));
+        }
+        Ok(Self { head, segments, room: room as usize })
+    }
+
+    /// Restores a device's held RX buffers, bounding their count, descriptor head indices, and
+    /// head uniqueness to `max_queue_size` (board 14779, board 14780).
+    pub(crate) fn restore_held(
+        d: &mut Decoder<'_>,
+        max_queue_size: u16,
+    ) -> Result<std::collections::VecDeque<Self>> {
+        let n = d.count(6)?;
+        if n > usize::from(max_queue_size) {
+            return Err(Error::Snapshot(format!(
+                "the snapshot holds {n} virtqueue buffers; the queue holds at most {max_queue_size}"
+            )));
+        }
+        let mut held = std::collections::VecDeque::with_capacity(n);
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        for _ in 0..n {
+            let buf = Self::restore(d)?;
+            if buf.head >= max_queue_size {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer head {} is out of range for queue size \
+                     {max_queue_size}",
+                    buf.head
+                )));
+            }
+            if !seen.insert(buf.head) {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot holds duplicate virtqueue buffer head {}",
+                    buf.head
+                )));
+            }
+            held.push_back(buf);
+        }
+        Ok(held)
     }
 
     /// Writes as much of `parts`, in order, as fits, consuming what it

@@ -311,10 +311,7 @@ impl VirtioDevice for NetDevice {
             return Err(other_version(VIRTIO_ID_NET, state.version, STATE_VERSION));
         }
         let mut d = Decoder::new(&state.data);
-        let n = d.count(2)?;
-        let held = (0..n)
-            .map(|_| WritableBuffer::restore(&mut d))
-            .collect::<Result<std::collections::VecDeque<_>>>()?;
+        let held = WritableBuffer::restore_held(&mut d, QUEUE_SIZES[RX])?;
         d.end()?;
         self.held = held;
         Ok(())

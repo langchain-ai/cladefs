@@ -45,6 +45,7 @@ const DEFLATE: usize = 1;
 const REPORTING: usize = 2;
 /// The balloon's pages, whatever the guest's: 4 KiB (VIRTIO_BALLOON_PFN_SHIFT).
 const PFN_SHIFT: u32 = 12;
+const BALLOON_PAGE: u64 = 1 << PFN_SHIFT;
 /// Its configuration: num_pages, actual, free_page_hint_cmd_id, poison_val.
 const CONFIG_SIZE: usize = 16;
 /// The version of the state it saves: the target and what the driver holds.
@@ -140,20 +141,11 @@ impl Held {
     }
 }
 
-/// The page numbers in the readable buffers of `chain`.
-fn page_numbers(
-    chain: &virtio_queue::DescriptorChain<&GuestMemoryMmap>,
-    mem: &GuestMemoryMmap,
-) -> Vec<u32> {
-    let mut numbers = Vec::new();
-    for desc in chain.clone().readable() {
-        let mut bytes = vec![0u8; (desc.len() as usize) & !3];
-        if mem.read_slice(&mut bytes, desc.addr()).is_ok() {
-            let words = bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w));
-            numbers.extend(words);
-        }
-    }
-    numbers
+/// Whether the 4 KiB balloon page at `page` lies entirely within a region of `mem` (board 14777).
+fn is_guest_balloon_page(mem: &GuestMemoryMmap, page: u64) -> bool {
+    let Some(end) = page.checked_add(BALLOON_PAGE) else { return false };
+    let Some(region) = mem.find_region(GuestAddress(page)) else { return false };
+    region.start_addr().0.checked_add(region.len()).is_some_and(|r_end| end <= r_end)
 }
 
 /// The balloon device.
@@ -262,15 +254,32 @@ impl VirtioDevice for Device {
         while let Some(chain) = queue.pop(mem) {
             let head = chain.head_index();
             match index {
-                // Each buffer an array of little-endian u32 page numbers: held, and each host page
-                // all of whose balloon pages are held given back.
+                // Each buffer an array of little-endian u32 page numbers, streamed in bounded
+                // chunks (board 14778): only pages within guest memory are held (board 14777), and
+                // each host page all of whose balloon pages are held is given back.
                 INFLATE | DEFLATE => {
-                    for pfn in page_numbers(&chain, mem) {
-                        let page = u64::from(pfn) << PFN_SHIFT;
-                        if index == DEFLATE {
-                            self.held.release(page);
-                        } else if let Some(host_page) = self.held.hold(page) {
-                            self.give_back(mem, host_page, self.held.host_page);
+                    let mut pfn_buf = [0u8; PFN_CHUNK_BYTES];
+                    for desc in chain.readable() {
+                        let total = u64::from(desc.len()) & !3;
+                        let mut off = 0u64;
+                        while off < total {
+                            let take = ((total - off) as usize).min(pfn_buf.len()) & !3;
+                            let Some(at) = desc.addr().0.checked_add(off) else { break };
+                            if mem.read_slice(&mut pfn_buf[..take], GuestAddress(at)).is_err() {
+                                break;
+                            }
+                            for word in pfn_buf[..take].as_chunks::<4>().0 {
+                                let pfn = u32::from_le_bytes(*word);
+                                let page = u64::from(pfn) << PFN_SHIFT;
+                                if index == DEFLATE {
+                                    self.held.release(page);
+                                } else if is_guest_balloon_page(mem, page)
+                                    && let Some(host_page) = self.held.hold(page)
+                                {
+                                    self.give_back(mem, host_page, self.held.host_page);
+                                }
+                            }
+                            off += take as u64;
                         }
                     }
                 }
@@ -345,7 +354,8 @@ impl VirtioDevice for Device {
                                 let guest_page = u64::from(pfn) << PFN_SHIFT;
                                 if index == DEFLATE {
                                     self.held.release(guest_page);
-                                } else if let Some(hp) = self.held.hold(guest_page)
+                                } else if mem.contains_guest_range(guest_page, BALLOON_PAGE)
+                                    && let Some(hp) = self.held.hold(guest_page)
                                     && let Some(hp_end) = hp.checked_add(self.held.host_page)
                                 {
                                     let mut cur = hp;

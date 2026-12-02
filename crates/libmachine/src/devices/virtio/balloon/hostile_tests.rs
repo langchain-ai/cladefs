@@ -27,7 +27,6 @@ fn peak_resident() -> u64 {
 /// 16 KiB): the device holds none of them. Holding them, its map grows by an entry per page
 /// number, up to the 2^32 a guest can name, whatever its RAM.
 #[test]
-#[ignore = "board 14777: balloon holds inflated pfns outside guest memory, unbounded"]
 fn inflated_pages_outside_guest_memory_are_not_held() {
     let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
@@ -43,7 +42,6 @@ fn inflated_pages_outside_guest_memory_are_not_held() {
 /// MiB. Gathering every page number of the chain first, it holds 4 bytes of host memory for every
 /// 4 the chain names, up to 4 GiB a chain (112 MiB here, from a guest of 8 MiB).
 #[test]
-#[ignore = "board 14778: balloon gathers a whole inflate chain's pfns in memory"]
 fn an_inflate_chain_is_not_gathered_whole() {
     const DESC_F_NEXT: u16 = 1;
     const DATA: u64 = 1 << 20;
@@ -93,4 +91,20 @@ fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
     device.process_queue(REPORTING, &mut d.queues, &d.mem);
     assert_eq!(d.used(REPORTING).len(), 1);
     assert_eq!(balloon.discarded(), 0);
+}
+
+/// `process_queue_with_mem` (used by the live PCI device thread) also refuses inflated PFNs outside
+/// guest RAM, including `u32::MAX` and addresses adjacent to the RAM boundary (board 14777).
+#[test]
+fn process_queue_with_mem_refuses_out_of_range_pfns() {
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
+    let mut d = Driver::new(3, false);
+    // Driver::new has 8 MiB at 0..0x80_0000 (PFNs 0..2048).
+    let bad_pfns: Vec<u8> =
+        [2048u32, 2049, 1 << 20, u32::MAX].iter().flat_map(|p| p.to_le_bytes()).collect();
+    d.post(INFLATE, &[(bad_pfns, false)]);
+    let guest_mem = crate::backend::GuestMem::Fixed(d.mem.clone());
+    device.process_queue_with_mem(INFLATE, &mut d.queues, &guest_mem);
+    assert_eq!(d.used(INFLATE).len(), 1);
+    assert!(device.held.pages.is_empty(), "out-of-range PFNs must not be held");
 }

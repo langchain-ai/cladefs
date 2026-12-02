@@ -160,6 +160,25 @@ impl GuestMem {
         }
     }
 
+    /// Whether `addr..addr+len` lies entirely within this machine's guest RAM address space
+    /// (board 14777: bounds balloon `Held` entries to real guest memory without holding `GuestRam`'s
+    /// lock on dynamic RAM).
+    pub(crate) fn contains_guest_range(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        match self {
+            Self::Fixed(m) => {
+                use vm_memory::GuestMemoryRegion as _;
+                let Some(region) = m.find_region(GuestAddress(addr)) else { return false };
+                region.start_addr().0.checked_add(region.len()).is_some_and(|r_end| end <= r_end)
+            }
+            Self::Dynamic(ram) => {
+                let start = crate::arch::aarch64::layout::RAM_ADDR;
+                addr >= start
+                    && start.checked_add(ram.size() as u64).is_some_and(|r_end| end <= r_end)
+            }
+        }
+    }
+
     /// Collects up to `limit` whole-host-page mapped subranges of `addr..end` using range-local
     /// lookup and returns the guest address to resume from (`end` when complete; review 367 #2170,
     /// review 370 #2197).

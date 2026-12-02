@@ -19,7 +19,6 @@ use crate::devices::virtio::test_driver::Driver;
 /// grow by a ring's worth each time the guest notifies, without end (each up to 64 Ki segments
 /// through an indirect table).
 #[test]
-#[ignore = "board 14779: vsock holds rx buffers past its queue size, unbounded"]
 fn held_rx_buffers_stay_within_the_queue() {
     let (mut dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
     dev.activate(0);
@@ -147,4 +146,34 @@ fn driver_reset_with_unaccepted_backlog_does_not_leak_conns_or_wedge_vsock() {
         res.is_ok(),
         "host vsock connect permanently wedged after {rounds} guest resets with unaccepted backlog: {res:?}"
     );
+}
+
+/// Restoring a vsock snapshot that claims more held RX buffers than `QUEUE_SIZES[RX]`, or
+/// duplicate/out-of-range descriptor heads, is refused as a damaged snapshot (board 14779).
+#[test]
+fn restore_refuses_excess_or_duplicate_held_rx_buffers() {
+    let (mut dev, _vsock) = VsockDevice::new(GUEST_CID).unwrap();
+
+    // More held buffers than QUEUE_SIZES[RX].
+    let mut e = Encoder::default();
+    let count = usize::from(QUEUE_SIZES[RX]) + 1;
+    e.count(count);
+    for i in 0..count {
+        e.u16((i % usize::from(QUEUE_SIZES[RX])) as u16);
+        e.count(0);
+    }
+    e.u32(1024);
+    let over = DeviceState { version: STATE_VERSION, data: e.finish() };
+    assert!(matches!(dev.restore(&over), Err(Error::Snapshot(_))));
+
+    // Duplicate descriptor head.
+    let mut e = Encoder::default();
+    e.count(2);
+    for _ in 0..2 {
+        e.u16(3);
+        e.count(0);
+    }
+    e.u32(1024);
+    let dup = DeviceState { version: STATE_VERSION, data: e.finish() };
+    assert!(matches!(dev.restore(&dup), Err(Error::Snapshot(_))));
 }
