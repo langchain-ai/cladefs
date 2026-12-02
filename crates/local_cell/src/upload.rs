@@ -137,9 +137,21 @@ pub const UPLOAD_BYTES: u64 = 512 << 20;
 /// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
 /// happens.
 macro_rules! failing {
-    ($name:literal) => {
-        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))))
+    // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
+    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
+    ("upload::bucket_runtime") => {
+        fail::fail_point!(
+            "upload::bucket_runtime",
+            |_| Err(Failure::msg("failpoint upload::bucket_runtime"))
+        )
     };
+    ($name:literal) => {{
+        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
+        #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+        if bucket_cell::buggify::fires_named($name, 0.10) {
+            return Err(Failure::msg(concat!("buggify failpoint ", $name)));
+        }
+    }};
 }
 
 /// What a host gives its cells' uploaders: the runtime they run on, sized by the host, not by
@@ -2666,6 +2678,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Failure::Bucket(bucket_cell::Error::Lost(_) | bucket_cell::Error::Corrupt(_)) = &err
         {
             bucket_cell::buggify::violated(|| format!("uploading cell {}: {err}", writer.cell()));
+        } else if matches!(&err, Failure::Bucket(bucket_cell::Error::Fenced)) {
+            bucket_cell::buggify::probe("upload_fail_fenced");
+        } else {
+            bucket_cell::buggify::probe("upload_fail_other");
         }
         progress.failed = Some(err);
         self.changed.notify(usize::MAX);

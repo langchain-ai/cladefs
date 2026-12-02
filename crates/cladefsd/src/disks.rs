@@ -376,6 +376,9 @@ impl DiskPool {
     /// 3. Among candidates, picks the disk with the most `spare` bytes (ties broken by config order).
     /// Returns `ENOSPC` if no disk is eligible or every eligible disk has zero spare space.
     pub(crate) fn pick_disk(&self) -> Result<Arc<ManagedDisk>, Errno> {
+        if bucket_cell::buggify_fault!("disks::pick_disk_enospc", 0.05) {
+            return Err(Errno::ENOSPC);
+        }
         let mut best_healthy: Option<(u64, &Arc<ManagedDisk>)> = None;
         let mut best_pressured: Option<(u64, &Arc<ManagedDisk>)> = None;
         for disk in &self.disks {
@@ -462,6 +465,9 @@ impl DiskPool {
             );
             CommitStagedError::NotPublished(Errno::EIO)
         })?;
+        if bucket_cell::buggify_fault!("disks::commit_staged_sync", 0.10) {
+            return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
+        }
         if let Err(err) = host_fs::sync_dir(&tenant_dir) {
             log::warn!("cladefsd: syncing tenant dir {}: {err}", tenant_dir.display());
             return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
@@ -490,6 +496,7 @@ impl DiskPool {
             if crate::cells::exists(&cached)? {
                 return Ok(Some(cached));
             }
+            bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
             self.index.lock().unwrap().remove(&cell);
         }
         for disk in &self.disks {
@@ -537,6 +544,7 @@ impl DiskPool {
         update: GovernanceUpdate,
     ) -> Result<(), Errno> {
         let disk = self.by_id(disk_id).ok_or(Errno::ENOENT)?;
+        bucket_cell::buggify::probe("disk_pool_governance_update");
         if let Some(Some(0)) = update.cap {
             return Err(Errno::EINVAL);
         }

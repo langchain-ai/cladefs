@@ -1259,6 +1259,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                 large_uploads.push((key, std::mem::take(&mut large.framed_bytes)));
             }
         }
+        if !large_uploads.is_empty() {
+            bucket_cell::buggify::probe("fast_wal_large_extent");
+        }
         if rules().wal_after_large {
             put_large(&self.cold_writer, std::mem::take(&mut large_uploads)).await?;
         }
@@ -1351,6 +1354,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             false => true,
         };
         if rolled {
+            bucket_cell::buggify::probe("fast_wal_rolled");
             self.open = None;
             self.rolled.push_back((seg_num, max_epoch));
         }
@@ -1404,6 +1408,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         loop {
             match self.fast_bucket.append(&key, offset, payload.clone()).await {
                 Ok(new_len) => {
+                    bucket_cell::buggify::probe("fast_wal_append_ok");
                     open.offset = new_len;
                     open.appends = open.appends.saturating_add(1);
                     if is_roll {
@@ -1424,6 +1429,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                     };
                 }
                 Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
+                    bucket_cell::buggify::probe("fast_wal_precondition");
                     // Either:
                     // (a) a taker fenced this segment (tombstone or `Fence`),
                     // (b) a previous retry of THIS exact record already landed and lost its reply,

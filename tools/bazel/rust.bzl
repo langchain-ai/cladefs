@@ -32,18 +32,49 @@ def with_madsim_tokio(base_aliases = None):
         merged.update(base_aliases)
     return merged
 
+_REWIND_COV_LIB_FLAGS = select({
+    "//tools/bazel:rewind_cov_enabled": [
+        "--cfg=rewind_cov",
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+    ],
+    "//conditions:default": [],
+})
+
+_REWIND_COV_BIN_FLAGS = select({
+    "//tools/bazel:rewind_cov_enabled": [
+        "--cfg=rewind_cov",
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+        "-Clink-arg=-Wl,-T,$(location //tools/rewind:rewind-cov.ld)",
+    ],
+    "//conditions:default": [],
+})
+
+_REWIND_COV_BIN_DATA = select({
+    "//tools/bazel:rewind_cov_enabled": ["//tools/rewind:rewind-cov.ld"],
+    "//conditions:default": [],
+})
+
 def cladefs_rust_library(
         name,
         edition = "2024",
         rustc_env = None,
+        rustc_flags = None,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _REWIND_COV_LIB_FLAGS) if rustc_flags != None else _REWIND_COV_LIB_FLAGS
     rust_library(
         name = name,
         edition = edition,
         rustc_env = merged_rustc_env,
+        rustc_flags = merged_rustc_flags,
         **kwargs
     )
 
@@ -61,14 +92,20 @@ def cladefs_rust_binary(
         name,
         edition = "2024",
         rustc_env = None,
+        rustc_flags = None,
+        compile_data = None,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
+    merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
     rust_binary(
         name = name,
         edition = edition,
         rustc_env = merged_rustc_env,
+        rustc_flags = merged_rustc_flags,
+        compile_data = merged_compile_data,
         **kwargs
     )
 

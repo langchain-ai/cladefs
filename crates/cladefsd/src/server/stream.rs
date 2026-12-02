@@ -451,6 +451,7 @@ impl Owed {
                         return replies.credit.give(bytes);
                     }
                     Ok(wrote) => {
+                        bucket_cell::buggify::probe("stream_partial_write");
                         writing.partial = Some(Reply { skip: wrote, ..reply });
                         drop(writing);
                         // Its writer gone, the stream ended: the partial reply is no one's.
@@ -519,6 +520,7 @@ impl Credit {
     ) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         while held.0 >= STREAM_REQUESTS || (held.0 > 0 && held.1 + bytes > STREAM_BYTES) {
+            bucket_cell::buggify::probe("stream_credit_wait");
             if !self.connection.is_current(generation) {
                 return false;
             }
@@ -1015,9 +1017,11 @@ impl Connection {
                 return None;
             };
             for older in open.iter() {
+                bucket_cell::buggify::probe("stream_supersede");
                 let _ = older.shutdown(std::net::Shutdown::Both);
             }
             open.push(reading.stream.clone());
+            bucket_cell::buggify::probe("stream_auth_ok");
             generation
         };
         let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
@@ -1091,6 +1095,7 @@ impl Connection {
             if !(size_of::<RequestHeader>()..=MAX_READABLE).contains(&readable)
                 || !(size_of::<Response>()..=MAX_WRITABLE).contains(&writable)
             {
+                bucket_cell::buggify::probe("stream_bounds_err");
                 log::warn!(
                     "cladefsd: a guest's request of {readable} bytes to read and {writable} to \
                      write, out of the protocol's bounds: its stream closed"

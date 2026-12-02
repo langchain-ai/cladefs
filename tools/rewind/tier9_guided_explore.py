@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+"""Tier 9: Coverage-guided RewindVM exploration of unmodified cladefs!
+
+Uses RewindVM's `Cluster.explore(mode="guided")` with:
+  - Zero-exit LLVM SanCov 8-bit edge counters across all cladefs crates (`--config=rewind-sancov`)
+  - `/dev/rewind-cov` BUGGIFY wired directly into cladefs's `bucket_cell::buggify!()` sites
+  - Named probes & continuous `probe_max` counters across cladefsd + local_cell + bucket_cell + oracle
+  - Autonomous nemesis (network partitions, heals, pauses, hard node crashes + cold restarts)
+  - Real ext4 + crash-consistent `virtio-blk` DiskFaults (torn writes + partial flushes on crash)
+  - Automatic failure recording + lineage minimization (`record_failure=True, minimize=True`)
+
+Run via:
+  uv run --directory /Users/ramon/.t3/worktrees/rewindvm/t3-20624bcf-e9d25a5933b75efa/sdk/python \
+      python -u /Users/ramon/.t3/worktrees/fxdax/t3-65688b3d-ebc9ed993e825934/tools/rewind/tier9_guided_explore.py \
+      --suite mixed --time-budget-s 90 --branches 500
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+from rewind import Cluster, DiskFaults
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REWIND_REPO = Path("/Users/ramon/.t3/worktrees/rewindvm/t3-20624bcf-e9d25a5933b75efa")
+REWIND_BIN_RELEASE = REWIND_REPO / "target" / "release" / "rewind"
+REWIND_BIN_DEBUG = REWIND_REPO / "target" / "debug" / "rewind"
+KERNEL = REWIND_REPO / "target" / "hvf-test-artifacts" / "Image"
+INITRD = REWIND_REPO / "target" / "hvf-test-artifacts" / "initrd"
+ROOTFS_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rootfs-sancov.erofs"
+CLADEFSD_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefsd-sancov"
+DRIVER_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rewind-driver-sancov"
+
+
+def select_rewind_bin(override: str | None) -> Path:
+    if override:
+        return Path(override)
+    if REWIND_BIN_RELEASE.exists():
+        return REWIND_BIN_RELEASE
+    return REWIND_BIN_DEBUG
+
+GUEST_DIR = REPO_ROOT / "tools" / "rewind" / "guest"
+PEER_TLS_DIR = REPO_ROOT / "crates" / "cladefs" / "tests" / "peer-tls"
+
+# peer-tls cert is valid Nov 23 2026 .. Oct 30 2126.
+EPOCH_NOV_2026 = 1795651200
+
+# High-contention suites that automatically default --fast-driver, --fast-s3, and --audit ON
+# unless explicitly overridden on the CLI (board 15734).
+FAST_DEFAULT_SUITES = frozenset({
+    "concurrent_control",
+    "same_path_crash",
+    "discard_resize",
+    "uffd_commit_vq",
+    "full_chaos",
+})
+
+
+def peer_tls_files() -> dict[str, str]:
+    return {
+        "/tmp/peer-tls/ca.crt": (PEER_TLS_DIR / "ca.crt").read_text(),
+        "/tmp/peer-tls/peer.crt": (PEER_TLS_DIR / "peer.crt").read_text(),
+        "/tmp/peer-tls/peer.key": (PEER_TLS_DIR / "peer.key").read_text(),
+    }
+
+
+def guest_script(name: str) -> str:
+    return (GUEST_DIR / name).read_text()
+
+
+async def run_explore(args: argparse.Namespace) -> int:
+    rewind_bin = select_rewind_bin(args.rewind_bin)
+    os.environ["REWIND_BIN"] = str(rewind_bin)
+    os.environ["REWIND_KERNEL"] = str(KERNEL)
+    os.environ["REWIND_INITRD"] = str(INITRD)
+
+    for p in (rewind_bin, KERNEL, INITRD, ROOTFS_SANCOV):
+        if not p.exists():
+            raise FileNotFoundError(f"missing required artifact: {p}")
+
+    protect = ["driver", "bucket"] if args.protect_bucket else ["driver"]
+    nemesis = {
+        "tick_ms": args.tick_ms,
+        "partition_prob_ppm": args.partition_ppm,
+        "heal_prob_ppm": args.heal_ppm,
+        "pause_prob_ppm": args.pause_ppm,
+        "crash_prob_ppm": args.crash_ppm,
+        "restart_prob_ppm": args.restart_ppm,
+        "max_crashed": 1,
+        "protect_nodes": protect,
+    }
+
+    disk_faults = (
+        DiskFaults(
+            torn_write_on_crash_ppm=args.torn_ppm,
+            partial_flush_on_crash_ppm=args.partial_flush_ppm,
+            io_error_ppm=args.io_error_ppm,
+        )
+        if args.disk_faults
+        else None
+    )
+
+    sites_from = None
+
+    tls_files = peer_tls_files()
+    ca_pem = tls_files["/tmp/peer-tls/ca.crt"]
+    bucket_script = (
+        guest_script("fastwal_bucket.sh") if args.fast_wal else guest_script("bucket.sh")
+    )
+    host_script = guest_script("host_explore.sh")
+    driver_script = guest_script("driver_explore.sh")
+
+    is_fast_suite = args.suite in FAST_DEFAULT_SUITES
+    fast_s3 = is_fast_suite if args.fast_s3 is None else args.fast_s3
+    fast_s3_faults = fast_s3 and not args.no_s3_faults
+    fast_driver = is_fast_suite if args.fast_driver is None else args.fast_driver
+    run_audit = is_fast_suite if args.audit is None else args.audit
+    budget_ms = args.budget_ms if args.budget_ms is not None else (4000 if fast_driver else 3000)
+
+    cluster_name = f"cladefs-explore-{args.suite}"
+    print(
+        f"=== Starting Tier 9 {args.mode} exploration: {cluster_name} "
+        f"(bin={rewind_bin.parent.name}/{rewind_bin.name}, ops={args.ops}, warm_ms={args.warm_ms}, "
+        f"max_virtual_ms={args.max_virtual_ms}, branches={args.branches}, budget={args.time_budget_s}s, "
+        f"jobs={args.jobs}, nemesis={not args.no_nemesis}, buggify={not args.no_buggify}, "
+        f"disk_faults={args.disk_faults}, fast_s3={fast_s3}, s3_faults={fast_s3_faults}, "
+        f"fast_driver={fast_driver}, workers={args.workers}, budget_ms={budget_ms}, "
+        f"audit={run_audit}) ==="
+    )
+
+    async with Cluster(
+        cluster_name,
+        latency_us=500,
+        jitter_us=300,
+        mem_mib=256,
+        stop_when="driver",
+        max_virtual_ms=args.max_virtual_ms,
+        epoch=EPOCH_NOV_2026,
+        nemesis=nemesis,
+    ) as c:
+        bucket_env: dict[str, str] = {}
+        if fast_s3:
+            bucket_env["FAST_S3"] = "1"
+            bucket_env["FAST_S3_FAULTS"] = "1" if fast_s3_faults else "0"
+        if args.multi_bucket:
+            bucket_env["EXTRA_BUCKETS"] = "cladefs-extra"
+        if args.bucket_agent:
+            bucket_env["BUCKET_AGENT"] = "1"
+        if args.two_bucket_nodes:
+            bucket_env["REMOTE_BUCKET_SPEC"] = "cladefs-b@10.0.0.4:9000"
+            bucket_env["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
+            bucket_env["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
+            bucket_b_env = {
+                "BUCKET_IP": "10.0.0.4",
+                "BUCKET_NAME": "cladefs-b",
+                "BUCKET_ROLE": "secondary",
+            }
+            if fast_s3:
+                bucket_b_env["FAST_S3"] = "1"
+                bucket_b_env["FAST_S3_FAULTS"] = "1" if fast_s3_faults else "0"
+            c.add_node(
+                "bucket-b",
+                ["/bin/sh", "/tmp/bucket.sh"],
+                ip="10.0.0.4",
+                role="service",
+                root=str(ROOTFS_SANCOV),
+                mem_mib=192 if fast_s3 else 384,
+                disk_mib=384,
+                disk_mount="/data",
+                files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
+                env=bucket_b_env,
+            )
+        c.add_node(
+            "bucket",
+            ["/bin/sh", "/tmp/bucket.sh"],
+            ip="10.0.0.1",
+            role="service",
+            root=str(ROOTFS_SANCOV),
+            mem_mib=192 if fast_s3 else 512,
+            disk_mib=512,
+            disk_mount="/data",
+            files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
+            env=bucket_env,
+        )
+        for idx, (name, ip, token) in enumerate(
+            [("host-a", "10.0.0.2", "1"), ("host-b", "10.0.0.3", "1")]
+        ):
+            files = dict(tls_files)
+            files["/tmp/host_explore.sh"] = host_script
+            files["/tmp/ca.pem"] = ca_pem
+            env_map = {
+                "NODE_NAME": name,
+                "CLADEFSD_TOKEN": token,
+                "CLADEFSD_PEER_ADDRESS": f"{ip}:7000",
+                "CLADEFSD_PEERS": "10.0.0.2:7000,10.0.0.3:7000",
+                "CLADEFSD_PEER_TLS": "/tmp/peer-tls",
+            }
+            if args.nofile:
+                env_map["CLADEFSD_NOFILE"] = str(args.nofile)
+            if args.fast_wal:
+                env_map["CLADEFSD_FAST_WAL_BUCKET"] = "s3://cladefs/fastwal"
+                env_map["CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES"] = "16384"
+            if args.toml_jbod:
+                env_map["CLADEFSD_USE_TOML"] = "1"
+            if args.two_bucket_nodes:
+                env_map["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
+                env_map["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
+                if idx == 1:
+                    env_map["CLADEFSD_BUCKET"] = "s3://cladefs-b"
+                    env_map["AWS_ENDPOINT"] = "http://10.0.0.4:9000"
+                    env_map["CLADEFSD_INIT_ENDPOINT"] = "10.0.0.4:9000"
+                    env_map["CLADEFSD_INIT_BUCKET"] = "cladefs-b"
+            elif args.multi_bucket and idx == 1:
+                env_map["CLADEFSD_BUCKET"] = "s3://cladefs-extra"
+            if args.kms_file:
+                env_map["CLADEFS_MASTER_KEY_FILE"] = "/data/master.keys"
+                env_map["CLADEFS_MASTER_KEY_INIT"] = (
+                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                )
+            if args.jbod:
+                env_map["CLADEFSD_ROOTS"] = "/data/d1:/data/d2"
+            c.add_node(
+                name,
+                ["/bin/sh", "/tmp/host_explore.sh"],
+                ip=ip,
+                role="service",
+                root=str(ROOTFS_SANCOV),
+                mem_mib=args.host_mem_mib,
+                disk_mib=args.host_disk_mib,
+                disk_mount="/data",
+                files=files,
+                env=env_map,
+            )
+        driver_env = {
+            "CHAOS_OPS": str(args.ops),
+            "CHAOS_SUITE": args.suite,
+        }
+        if fast_driver:
+            driver_env["FAST_DRIVER"] = "1"
+            driver_env["CHAOS_WORKERS"] = str(args.workers)
+            driver_env["CHAOS_BUDGET_MS"] = str(budget_ms)
+        elif args.budget_ms is not None:
+            driver_env["CHAOS_BUDGET_MS"] = str(budget_ms)
+        if run_audit:
+            driver_env["RUN_AUDIT"] = "1"
+            driver_env["CHAOS_AUDIT_DRAIN_MS"] = str(args.audit_drain_ms)
+        c.add_node(
+            "driver",
+            ["/bin/sh", "/tmp/driver_explore.sh"],
+            ip="10.0.0.10",
+            role="driver",
+            root=str(ROOTFS_SANCOV),
+            mem_mib=192 if (fast_driver or run_audit) else 128,
+            files={"/tmp/driver_explore.sh": driver_script},
+            env=driver_env,
+        )
+
+        report = await c.explore(
+            mode=args.mode,
+            branches=args.branches,
+            time_budget_ms=args.time_budget_s * 1000 if args.time_budget_s else None,
+            sample_ms=args.sample_ms,
+            warm_ms=args.warm_ms,
+            seed=args.seed,
+            jobs=args.jobs,
+            nemesis=not args.no_nemesis,
+            buggify=not args.no_buggify,
+            disk_faults=disk_faults,
+            all=args.run_all,
+            record_failure=True,
+            minimize=args.minimize,
+            wall_timeout_ms=args.wall_timeout_s * 1000 if args.wall_timeout_s else None,
+            sites_from=sites_from or None,
+            edge_buckets="presence",
+            sancov_nodes=["host-a", "host-b"],
+        )
+
+    out_path = REPO_ROOT / "target" / "rewind-artifacts" / f"explore-{args.suite}-report.json"
+    out_path.write_text(json.dumps(report, indent=2))
+    print(f"\n=== Report saved to {out_path} ===")
+
+    sancov = report.get("sancov", {})
+    outcomes = report.get("outcomes", [])
+    real_failures = [
+        o for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
+    ]
+    timeout_failures = [
+        o for o in outcomes if not o.get("passed", True) and o.get("stop") == "max_virtual_time"
+    ]
+    max_depth = max((o.get("depth", 0) for o in outcomes), default=0)
+    summary = {
+        "name": report.get("name"),
+        "mode": report.get("mode"),
+        "workers": report.get("workers"),
+        "warm_ms": report.get("warm_ms"),
+        "boot_ms": report.get("boot_ms"),
+        "total_branches": report.get("total_branches"),
+        "passed": report.get("passed"),
+        "failed": report.get("failed"),
+        "real_failures_count": len(real_failures),
+        "timeout_failures_count": len(timeout_failures),
+        "max_depth": max_depth,
+        "elapsed_ms": report.get("elapsed_ms"),
+        "branches_per_sec": round(report.get("branches_per_sec", 0.0), 2),
+        "avg_rewind_ms": round(report.get("avg_rewind_ms", 0.0), 2),
+        "features": report.get("features"),
+        "points": report.get("points"),
+        "corpus_size": report.get("corpus_size"),
+        "cross_node_pairs": report.get("cross_node_pairs"),
+        "switch_features": report.get("switch_features"),
+        "sancov": sancov,
+        "probes_reached": len(report.get("probes", [])),
+        "probes": report.get("probes", []),
+        "max_probes": report.get("max_probes", {}),
+        "recorded_run_id": report.get("recorded_run_id"),
+        "real_failures": real_failures[:10],
+        "first_failure": report.get("first_failure"),
+    }
+    print(json.dumps(summary, indent=2))
+    return 1 if real_failures else 0
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--suite",
+        choices=[
+            "mixed",
+            "ephemeral",
+            "memory",
+            "fencing",
+            "deep",
+            "multibucket",
+            "stream_block",
+            "import_fuzz",
+            "storage_chaos",
+            "uffd_memory",
+            "fdisk_window",
+            "hostile_fuzz",
+            "security_drain",
+            "crash_emfile",
+            "fdisk_race",
+            "tamper_fuzz",
+            "two_bucket_outage",
+            "fast_wal",
+            "toml_jbod",
+            "warm_hydrator",
+            "kms_rotate",
+            "lifecycle_acl",
+            "concurrent_control",
+            "same_path_crash",
+            "discard_resize",
+            "uffd_commit_vq",
+            "full_chaos",
+        ],
+        default="mixed",
+    )
+    p.add_argument(
+        "--fast-s3",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use fast in-process Rust S3 server (FAST_S3=1, 192 MiB bucket RAM)",
+    )
+    p.add_argument(
+        "--no-s3-faults",
+        action="store_true",
+        help="Disable S3 fault injection when --fast-s3 is active (FAST_S3_FAULTS=0)",
+    )
+    p.add_argument(
+        "--fast-driver",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use fast in-process cladefs-chaos-client driver (FAST_DRIVER=1)",
+    )
+    p.add_argument(
+        "--audit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run cladefs-cluster-audit invariant verification after workload completes",
+    )
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--budget-ms", type=int, default=None)
+    p.add_argument("--audit-drain-ms", type=int, default=3000)
+    p.add_argument("--rewind-bin", default=None)
+    p.add_argument("--host-mem-mib", type=int, default=384)
+    p.add_argument("--host-disk-mib", type=int, default=256)
+    p.add_argument("--nofile", type=int, default=0)
+    p.add_argument("--bucket-agent", action="store_true")
+    p.add_argument("--two-bucket-nodes", action="store_true")
+    p.add_argument("--fast-wal", action="store_true")
+    p.add_argument("--toml-jbod", action="store_true")
+    p.add_argument("--mode", choices=["guided", "flat"], default="guided")
+    p.add_argument("--ops", type=int, default=36)
+    p.add_argument("--branches", type=int, default=500)
+    p.add_argument("--time-budget-s", type=int, default=90)
+    p.add_argument("--warm-ms", type=int, default=2500)
+    p.add_argument("--max-virtual-ms", type=int, default=20_000)
+    p.add_argument("--sample-ms", type=int, default=50)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--tick-ms", type=int, default=120)
+    p.add_argument("--partition-ppm", type=int, default=45_000)
+    p.add_argument("--heal-ppm", type=int, default=350_000)
+    p.add_argument("--pause-ppm", type=int, default=30_000)
+    p.add_argument("--crash-ppm", type=int, default=30_000)
+    p.add_argument("--restart-ppm", type=int, default=450_000)
+    p.add_argument("--torn-ppm", type=int, default=400_000)
+    p.add_argument("--partial-flush-ppm", type=int, default=400_000)
+    p.add_argument("--io-error-ppm", type=int, default=0)
+    p.add_argument("--no-nemesis", action="store_true")
+    p.add_argument("--no-buggify", action="store_true")
+    p.add_argument("--no-disk-faults", dest="disk_faults", action="store_false", default=True)
+    p.add_argument("--no-protect-bucket", dest="protect_bucket", action="store_false", default=True)
+    p.add_argument("--jbod", action="store_true")
+    p.add_argument("--multi-bucket", action="store_true")
+    p.add_argument("--kms-file", action="store_true")
+    p.add_argument("--no-minimize", dest="minimize", action="store_false", default=True)
+    p.add_argument("--wall-timeout-s", type=int, default=35)
+    p.add_argument("--run-all", action="store_true")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    rc = asyncio.run(run_explore(args))
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

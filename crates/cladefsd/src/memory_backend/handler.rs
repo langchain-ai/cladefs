@@ -2387,6 +2387,7 @@ impl Vm {
         device: &str,
         cell: &Arc<OpenCell>,
     ) -> Result<Result<u64, Errno>, String> {
+        bucket_cell::buggify::probe("fdisk_attach");
         if matches!(self.filling, Filling::Eager) {
             return Ok(Err(Errno::ENOTSUP));
         }
@@ -2531,6 +2532,7 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        bucket_cell::buggify::probe("fdisk_resize");
         #[cfg(target_os = "linux")]
         {
             self.pause_commit_queue(index)?;
@@ -2572,6 +2574,7 @@ impl Vm {
             return Ok(Ok(()));
         }
         let disk = self.regions[index].disk_mut().expect("disk verified above");
+        bucket_cell::buggify::maybe_yield_sync("mem::resize_disk_flush");
         // Never flush `disk.blocks` while uncommitted discards are staged in it: flushing would
         // durably commit those discards ahead of uncommitted guest writes (board 15269). When
         // discards are pending, grow `disk.blocks` in memory only so the next `commit_disk`
@@ -2672,6 +2675,8 @@ impl Vm {
         if self.regions[index].disk().is_none() {
             return Ok(Err(Errno::EINVAL));
         }
+        bucket_cell::buggify::probe(if sync { "fdisk_commit_sync" } else { "fdisk_commit_async" });
+        bucket_cell::buggify::probe("fdisk_commit");
         if !self.drain_inflight_faults()? {
             return Ok(Err(Errno::EIO));
         }
@@ -3178,6 +3183,7 @@ impl Vm {
         }
         // Fence: drain any queued async `Ordered` commits for this disk before reading
         // `blocks.read(...)` to decide which private pages are clean and safe to reclaim.
+        bucket_cell::buggify::maybe_yield_sync("mem::reclaim_disk_private");
         self.drain_disk(index)?;
         let target = budget_pages - budget_pages / 4;
         let Some(disk) = self.regions[index].disk() else {
@@ -3362,6 +3368,7 @@ impl Vm {
         at: u64,
         len: u64,
     ) -> Result<Result<(), Errno>, String> {
+        bucket_cell::buggify::probe("fdisk_discard");
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
@@ -3408,10 +3415,12 @@ impl Vm {
         else {
             return Ok(Err(Errno::EINVAL));
         };
+        bucket_cell::buggify::maybe_yield_sync("mem::discard_disk");
         if let Err(err) = disk.blocks.discard(at, len) {
             log::error!("cladefsd: discarding {len} bytes of a disk at {at:#x}: {err:#}");
             return Ok(Err(Errno::EIO));
         }
+        bucket_cell::buggify::probe("fdisk_discard");
         let node_bytes = node_bytes(&disk.blocks);
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
@@ -3666,6 +3675,7 @@ impl Vm {
         device: &str,
         cell: &Arc<OpenCell>,
     ) -> Result<Result<(), Errno>, String> {
+        bucket_cell::buggify::probe("fdisk_detach");
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
             Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
@@ -4021,6 +4031,7 @@ impl Vm {
     /// old worker can write response/used bytes into guest memory after queue retirement.
     #[cfg(target_os = "linux")]
     fn quiesce_commit_queue_publish(&mut self, handle: &CommitQueueHandle) {
+        bucket_cell::buggify::maybe_yield_sync("mem::quiesce_commit_queue_publish");
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match handle.publish_gate.try_lock() {
@@ -4756,6 +4767,7 @@ impl Vm {
     /// over the closed cell directory (ephemeral -> bucket-backed), then reattaches the reopened
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
     fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
+        bucket_cell::buggify::probe("mem_handle_swap");
         #[cfg(target_os = "linux")]
         if !self.drain_inflight_faults()? {
             // VM disconnected during drain: drop `req` so `pause_for_swap` sees backend exit
@@ -4983,6 +4995,7 @@ impl Vm {
         admitted_at: Instant,
         lookahead_observed: bool,
     ) -> Result<FaultOutcome, String> {
+        bucket_cell::buggify::maybe_yield_sync("mem::uffd_fault");
         let ps = page_size();
         let address = fault.address & !(ps - 1);
         let index = (self.regions.iter())
@@ -7198,6 +7211,7 @@ impl Vm {
         let index = pending.index;
         let admitted_at = pending.admitted_at;
         let wake = pending.wake.clone();
+        bucket_cell::buggify::maybe_yield_sync("mem::cold_fault_hydration");
         match self.finish_cold_fault_inner(pending, done.result) {
             Ok(ColdFinishOutcome::Done) => {
                 let (start, len) = (wake.start, wake.end - wake.start);
@@ -7476,6 +7490,7 @@ impl Vm {
     /// disconnected (`self.gone` / `self.cold_cancelled`), aborting any remaining cold tasks.
     #[cfg(target_os = "linux")]
     fn drain_inflight_faults(&mut self) -> Result<bool, String> {
+        bucket_cell::buggify::maybe_yield_sync("mem::drain_inflight_faults");
         if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
             self.abort_remaining_cold_faults();
             return Ok(false);

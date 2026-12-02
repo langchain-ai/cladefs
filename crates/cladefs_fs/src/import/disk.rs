@@ -1163,6 +1163,7 @@ impl DiskImporter {
         use std::process::{Command, Stdio};
 
         let mke2fs = find_tool("mke2fs")?;
+        bucket_cell::buggify::probe("import_ext4_start");
         let entries = self.walk_preorder();
         // Pre-validate xattr names and debugfs paths before spawning subprocesses.
         let mut debugfs_cmds: Vec<String> = Vec::new();
@@ -1300,6 +1301,7 @@ impl DiskImporter {
         stream_res.context("streaming tar to mke2fs")?;
 
         if !debugfs_cmds.is_empty() {
+            bucket_cell::buggify::probe("import_ext4_debugfs");
             let debugfs = find_tool("debugfs")?;
             let cmd_path = self.scratch.path().join("debugfs.cmd");
             let mut cmd_file = File::options()
@@ -1933,6 +1935,7 @@ impl DiskImporter {
         use std::process::{Command, Stdio};
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
+        bucket_cell::buggify::probe("import_xfs_proto");
         let xfs_db = find_tool("xfs_db")?;
         let entries = self.walk_preorder();
 

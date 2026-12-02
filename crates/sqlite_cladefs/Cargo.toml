@@ -32,5 +32,6 @@ bucket_cell.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bucket_cell.workspace = true
 cladefs = { path = "../cladefs" }
 libc.workspace = true

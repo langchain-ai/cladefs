@@ -284,7 +284,10 @@ pub async fn swap(
     write(bucket, cell, &held.read(), next).await.map_err(|unwritten| match unwritten {
         // cladefs: refused by the bucket, not fenced (board 5861).
         Unwritten::Refused(refused) => refused.into(),
-        Unwritten::Changed => Error::Fenced,
+        Unwritten::Changed => {
+            crate::buggify::probe("bucket_head_fenced");
+            Error::Fenced
+        }
         Unwritten::FormatGated(err) => err,
     })
 }

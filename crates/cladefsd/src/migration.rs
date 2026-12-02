@@ -970,6 +970,9 @@ async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Res
                 Vec::new()
             },
         };
+        if bucket_cell::buggify_fault!("migration::stream_piece_err", 0.08) {
+            return Err(Status::unavailable("buggify: stream piece failed"));
+        }
         within(PIECE_BOUND, client.migrate_file(request)).await?;
         count(&COUNTS.sent_bytes, sent);
     }
@@ -1641,6 +1644,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     }
     let sync_path = path.clone();
     crate::cells::blocking(move || sync_marker(&sync_path)).await.map_err(control_errno)?;
+    bucket_cell::buggify::maybe_yield("migration::abort_cleanup").await;
     // Unheard, the target may yet accept: the cell given up still, asked again.
     if let Err(err) = outgoing.abort().await {
         log::warn!("cladefsd: aborting migration {:x}: {err}", outgoing.migration);
@@ -2370,6 +2374,9 @@ pub(super) mod target {
             .await
             .map_err(|err| status("its bucket", err))?;
         let _taking = taking(&daemon, child).await;
+        if bucket_cell::buggify_fault!("migration::target_prepare_err", 0.10) {
+            return Err(Status::unavailable("buggify: target prepare unavailable"));
+        }
         // Its source has its answer: asked again, late.
         if local_cell::upload::blocking(|| host.accepted(migration))
             .map_err(|err| status("reading its acceptance", err))?
@@ -2991,6 +2998,9 @@ pub(super) mod target {
             fail::fail_point!("migration::noting_taken", |_| {
                 Err(status("noting the cell", "failpoint migration::noting_taken"))
             });
+            if bucket_cell::buggify_fault!("migration::noting_taken_err", 0.10) {
+                return Err(status("noting the cell", "buggify: migration::noting_taken"));
+            }
             host.note(&taken).map_err(|err| status("noting the cell", err))?;
             daemon_for_accept.migrations.note_verified_accepted(migration, taken.child);
             Ok(())

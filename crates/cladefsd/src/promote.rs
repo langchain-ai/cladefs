@@ -732,6 +732,9 @@ async fn upload_continued_batch(
     };
     let segment =
         writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
+    if bucket_cell::buggify_fault!("promote::precopy_upload_err", 0.10) {
+        return Err("buggify: precopy upload failed".to_owned());
+    }
     writer
         .upload_pregranted(segment, slot)
         .await
@@ -1227,6 +1230,13 @@ async fn finish_cutover(
                 .map_err(control_errno)?;
                 crossed_barrier = true;
 
+                if bucket_cell::buggify_fault!("promote::after_marker_err", 0.10) {
+                    return Err(saying(
+                        Errno::EIO,
+                        "buggify: failed after writing PROMOTING_MARKER".to_owned(),
+                    ));
+                }
+
                 // Atomically write the initial bucket checkpoint (preserving `spent`) and swap
                 // `Head`, clearing `Head::promoting = None` and publishing `token`.
                 match writer.acknowledge_with_checkpoint(&spent, token).await {
@@ -1264,6 +1274,13 @@ async fn finish_cutover(
         // not exempt a promoted cell from missing-head fencing (review 290 #1664, review 291
         // #1680).
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+
+        if bucket_cell::buggify_fault!("promote::before_clear_marker_err", 0.10) {
+            return Err(saying(
+                Errno::EIO,
+                "buggify: failed before clearing PROMOTING_MARKER".to_owned(),
+            ));
+        }
 
         // Crash-safe local cell directory conversion from ephemeral to bucket-backed.
         let flip_path = path.to_owned();
@@ -1305,6 +1322,7 @@ async fn recover_already_uploaded(
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
 ) -> Result<(Option<u64>, Option<u64>, u64, Progress), Status> {
+    bucket_cell::buggify::probe("promote_recover_already_uploaded");
     // Durable bucket ownership is confirmed for this committed head; clear stale ephemeral
     // provenance before fallible key-unwrap / recovery steps (review 293 finding 1710).
     cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);

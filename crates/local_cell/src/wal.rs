@@ -924,6 +924,7 @@ pub(crate) fn recover<D: Dir>(
     cell: CellId,
     ephemeral: Option<Option<u64>>,
 ) -> Result<Recovered, Error> {
+    bucket_cell::buggify::probe("wal_recover");
     let (start_file, start) = StartFile::read(dir)?;
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
         Ok(list_numbers(dir, &cell_dir(kind, cell.id))?.into_iter().collect())
@@ -932,6 +933,7 @@ pub(crate) fn recover<D: Dir>(
     // closed again from their raw files and logs, which stay until they are (TASK-310).
     for name in dir.list(&cell_dir(SEGMENTS, cell.id))? {
         if name.starts_with(FRAMING) {
+            bucket_cell::buggify::probe("wal_recover_unframed");
             remove(dir, &format!("{}/{name}", cell_dir(SEGMENTS, cell.id)))?;
         }
     }

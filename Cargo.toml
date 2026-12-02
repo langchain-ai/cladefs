@@ -19,6 +19,7 @@ commit = "90e54e090540aaac37a81494884f4b8a68bc269c"
 # simulation's build sets (RUSTFLAGS="--cfg madsim", doc-24).
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(madsim)',
+    'cfg(rewind_cov)',
     'cfg(fuzz)',
     'cfg(fuzzing)',
 ] }

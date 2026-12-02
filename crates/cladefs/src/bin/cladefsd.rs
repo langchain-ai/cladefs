@@ -202,6 +202,7 @@ fn main() -> anyhow::Result<()> {
     // cladefs: the failpoints FAILPOINTS sets, in a daemon built with them (TASK-44.10).
     let _failpoints = fail::FailScenario::setup();
     cladefs::faults::from_seed().map_err(anyhow::Error::msg)?;
+    cladefs::cladefsd::rewind_faults::install();
     // cladefs: before any thread is started, which SIGQUIT would end otherwise (TASK-44.13).
     #[cfg(target_os = "linux")]
     cladefs::stacks::on_sigquit().context("handling SIGQUIT")?;

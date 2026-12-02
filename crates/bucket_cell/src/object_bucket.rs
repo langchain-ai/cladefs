@@ -2089,6 +2089,11 @@ impl ObjectBucket {
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`].
+/// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
+/// still creates write races without triggering 45-second wall-clock timeouts.
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// cladefs: BUGGIFY's (board 14565, doc-24): waits up to [`ZOMBIE_HOLD`] of the clock's time, as

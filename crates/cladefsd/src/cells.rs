@@ -933,6 +933,9 @@ pub(super) async fn remove_unmade_bucket_cell(
                 },
             };
             if let Some(bucket) = bucket {
+                if bucket_cell::buggify_fault!("cells::remove_unmade_retire", 0.10) {
+                    return Err(Errno::EIO);
+                }
                 let token = match placed_token {
                     Some(token) => token,
                     None => cladefs_core::bucket::host_token().map_err(|err| {
@@ -1130,6 +1133,7 @@ pub(super) async fn open_cell_at(
                 .map_err(|err| cladefs_core::Error::new(err).context("a stat of the cell"))?,
             None => true,
         };
+        bucket_cell::buggify::maybe_yield("cells::open_cell_at").await;
         match new {
             Some(New { capacity, kind, tenant, ephemeral: true, .. }) if !there => {
                 OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening).await
@@ -1412,6 +1416,7 @@ async fn take_cell(
             local_cell::host_cell(path).map_err(|_| Errno::ENOENT)
         })?,
     };
+    bucket_cell::buggify::maybe_yield("cells::take_cell").await;
     attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
         OpenCell::take_with(path, (capacity, cell, None), opening).await
@@ -1667,10 +1672,15 @@ async fn opened_version(
             (&url, kind),
             description,
             version,
-            || match cladefs_core::host_cell::version_made_of_on(host, cell, version) {
-                Some(of) => cladefs_core::cell_dir::inherit_public_on(host.local(), &of, &made)
-                    .map_err(cladefs_core::Error::new),
-                None => Ok(()),
+            || {
+                if bucket_cell::buggify_fault!("cells::opened_version_before_made", 0.10) {
+                    return Err(cladefs_core::Error::new(Errno::EIO));
+                }
+                match cladefs_core::host_cell::version_made_of_on(host, cell, version) {
+                    Some(of) => cladefs_core::cell_dir::inherit_public_on(host.local(), &of, &made)
+                        .map_err(cladefs_core::Error::new),
+                    None => Ok(()),
+                }
             },
         );
         match created {
@@ -1775,6 +1785,7 @@ pub(super) async fn warm_version(
 ) -> Result<bool, Errno> {
     let (_dir, kept, _opened) =
         kept_version(daemon, (cell, version), OpenCell::BLOCK_SIZE as u64, tenant).await?;
+    bucket_cell::buggify::maybe_yield("cells::warm_version").await;
     Ok(kept.open_cell.warm_base())
 }
 
@@ -2137,6 +2148,9 @@ async fn fork_held(
     let forked = async {
         cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
         fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO));
+        if bucket_cell::buggify_fault!("cells::fork_uploaded_err", 0.10) {
+            return Err(Errno::EIO);
+        }
         let forked = match live {
             true => held.open_cell.fork_quiescent(&to, tenant).await,
             false => held.open_cell.fork(&to, tenant).await,
@@ -2472,6 +2486,7 @@ async fn delete_alone(
         Ok(false) => {}
         Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
     }
+    bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
     // `LocalRemovedMissingMetadata` or when parent-directory sync failed after `rmdir`), NEVER
@@ -2685,6 +2700,9 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
             return Err(Errno::EBUSY);
         }
         check_ephemeral_owned(&host, &path, true)?;
+        if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
+            return Err(Errno::EIO);
+        }
         OpenCell::place_on(&host, &path, token)
             .map_err(|err| errno_of(format_args!("placing {}", path.display()), err))
     })

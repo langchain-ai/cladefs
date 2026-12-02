@@ -831,6 +831,7 @@ impl HostHydrator {
         if !fetcher.keeps_parts() || local.keys().is_revoked() {
             return false;
         }
+        bucket_cell::buggify::probe("hydrator_warm_scheduled");
         let now = Instant::now();
         let spawn_worker = {
             let mut state = self.state.lock().unwrap();

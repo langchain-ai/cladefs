@@ -112,6 +112,7 @@ pub(super) async fn serve_control_with(
     + 'static,
     tenants: PathBuf,
 ) -> std::io::Result<()> {
+    crate::rewind_faults::install();
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());
     let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
@@ -941,6 +942,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<CreateCellRequest>,
     ) -> Result<Response<CreateCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::create_cell").await;
         let CreateCellRequest {
             capacity,
             token,
@@ -1165,6 +1167,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ForkCellRequest>,
     ) -> Result<Response<ForkCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::fork_cell").await;
         #[allow(deprecated)]
         let ForkCellRequest {
             version,
@@ -1243,6 +1246,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<WarmVersionRequest>,
     ) -> Result<Response<WarmVersionResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::warm_version").await;
         let WarmVersionRequest { tenant: of_tenant, cell, version, target_tenant } =
             request.into_inner();
         let of = cell_id(of_tenant, cell)?;
@@ -1260,6 +1264,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<MigrateEphemeralCellRequest>,
     ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::migrate").await;
         let MigrateEphemeralCellRequest { peer, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let migration = crate::migration::migrate_on(&self.daemon, cell_dir, peer).await?;
@@ -1326,6 +1331,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<PromoteEphemeralCellRequest>,
     ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::promote").await;
         let PromoteEphemeralCellRequest { tenant, cell, token } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let promoted = crate::promote::promote_on(&self.daemon, cell_dir, token).await?;
@@ -1478,6 +1484,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ResizeCellRequest>,
     ) -> Result<Response<ResizeCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::resize_cell").await;
         let ResizeCellRequest { capacity, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         reply(cells::resize(&self.daemon, cell_dir, capacity).await.map(|()| ResizeCellResponse {}))
@@ -1487,6 +1494,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<PlaceCellRequest>,
     ) -> Result<Response<PlaceCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::place_cell").await;
         let PlaceCellRequest { token, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         reply(cells::place(&self.daemon, cell_dir, token).await.map(|()| PlaceCellResponse {}))
@@ -1760,6 +1768,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ShrinkMemoryRequest>,
     ) -> Result<Response<ShrinkMemoryResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::shrink_memory").await;
         let ShrinkMemoryRequest { tenant, target_bytes } = request.into_inner();
         // cladefs: on the call's task: its evictions' passes are synchronous, and it waits for the
         // pages they evict holding no thread (board 2946).

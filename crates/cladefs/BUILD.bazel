@@ -189,6 +189,41 @@ cladefs_rust_binary(
     deps = _PROD_BIN_DEPS,
 )
 
+cladefs_rust_binary(
+    name = "cladefs-memory-driver",
+    srcs = ["src/bin/cladefs-memory-driver.rs"],
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = _PROD_BIN_DEPS,
+)
+
+cladefs_rust_binary(
+    name = "cladefs-chaos-client",
+    srcs = ["src/bin/cladefs-chaos-client.rs"],
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = _PROD_BIN_DEPS,
+)
+
+cladefs_rust_binary(
+    name = "cladefs-cluster-audit",
+    srcs = ["src/bin/cladefs-cluster-audit.rs"],
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = _PROD_BIN_DEPS,
+)
+
+cladefs_rust_binary(
+    name = "cladefs-rewind-s3",
+    srcs = ["src/bin/cladefs-rewind-s3.rs"],
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    deps = _PROD_BIN_DEPS,
+)
+
 _TEST_BIN_DEPS = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + all_crate_deps(normal = True)
 
 cladefs_rust_binary(

@@ -137,6 +137,7 @@ pub mod process;
 pub mod promote;
 mod quota;
 mod reads;
+pub mod rewind_faults;
 mod run;
 pub mod server;
 mod stats;
@@ -178,6 +179,7 @@ pub(crate) struct Serving(Arc<Daemon>);
 
 impl Serving {
     pub(crate) fn begin(daemon: &Arc<Daemon>) -> Self {
+        crate::rewind_faults::install();
         daemon.serving.send_replace(true);
         Self(Arc::clone(daemon))
     }
