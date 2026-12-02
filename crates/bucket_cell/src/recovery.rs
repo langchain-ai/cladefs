@@ -145,8 +145,21 @@ pub type Extents = imbl::OrdMap<ExtentId, Location>;
 
 /// Where a cell's extents are, as a replay of its segments places them ([`State::apply`]).
 pub trait Places {
+    /// Whether [`State::apply`] and [`State::apply_contents`] populate `lengths` and `spent`.
+    /// Keys-only collector replay ([`KeyReplay`]) never reads either and skips them to keep
+    /// replay memory bounded (board 14553).
+    const TRACK_METADATA: bool = true;
+
     /// Seals `extent` where `seal` says, in the segment applied.
     fn seal(&mut self, extent: ExtentId, seal: Seal);
+
+    /// Seals all `extents` stored inside the segment object `key` (board 14553). Override when
+    /// `key` can be interned once per segment instead of cloned per extent.
+    fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
+        for &(extent, offset, len) in extents {
+            self.seal(extent, Seal::Run(Location { key: key.to_owned(), offset, len }));
+        }
+    }
 
     /// Frees `extent`.
     fn free(&mut self, extent: ExtentId);
@@ -249,7 +262,9 @@ impl<P: Places> State<P> {
     pub fn apply(&mut self, footer: &Footer, len: u64) {
         self.through = Some(footer.segment);
         self.apply_contents(footer.segment, footer.epoch, &footer.contents);
-        self.lengths.insert(layout::segment(self.cell, footer.segment, footer.epoch), len);
+        if P::TRACK_METADATA {
+            self.lengths.insert(layout::segment(self.cell, footer.segment, footer.epoch), len);
+        }
     }
 
     /// Applies `contents`, those of the cell's segment `segment`, of the writer of epoch `epoch`:
@@ -274,15 +289,13 @@ impl<P: Places> State<P> {
             // replay of its own segments, closed again, may (wal::recover).
             Some(_) | None => {}
         }
-        for &(extent, offset, len) in &contents.extents {
-            self.extents.seal(extent, Seal::Run(Location { key: key.clone(), offset, len }));
-        }
+        self.extents.seal_segment(&key, &contents.extents);
         for (extent, location) in contents.own_at(self.cell, epoch, segment) {
             self.extents.seal(extent, Seal::Own(location));
         }
         for &extent in &contents.frees {
             self.extents.free(extent);
-            if extent.cell == self.cell.id {
+            if P::TRACK_METADATA && extent.cell == self.cell.id {
                 self.spent.insert(extent.sequence);
             }
         }
@@ -1736,27 +1749,91 @@ impl RecoveredKeys {
 }
 
 /// What keys-only recovery keeps of the segments it applies after its base checkpoint, the
-/// [`Places`] of its [`State`]: the key of each extent they seal, until one frees it; and, if
-/// `track_shadowed`, every extent they seal or free, whose place in the base checkpoint is then no
-/// longer the cell's.
+/// [`Places`] of its [`State`]: an interned `u32` key ID for each extent they seal, until one
+/// frees it (avoiding a heap-allocated `String` per extent in memory-constrained collectors such
+/// as Cloudflare Workers isolates, board 14553); and, if `track_shadowed`, every extent they seal
+/// or free, whose place in the base checkpoint is then no longer the cell's.
 struct KeyReplay {
-    own: FxHashMap<ExtentId, String>,
+    keys: Vec<Arc<str>>,
+    key_ids: FxHashMap<Arc<str>, u32>,
+    own: FxHashMap<ExtentId, u32>,
     shadowed: FxHashSet<ExtentId>,
     track_shadowed: bool,
 }
 
 impl KeyReplay {
     fn new(track_shadowed: bool) -> Self {
-        Self { own: FxHashMap::default(), shadowed: FxHashSet::default(), track_shadowed }
+        Self {
+            keys: Vec::new(),
+            key_ids: FxHashMap::default(),
+            own: FxHashMap::default(),
+            shadowed: FxHashSet::default(),
+            track_shadowed,
+        }
+    }
+
+    /// Interns `key` into a compact `u32` ID. Fast-paths the most recently interned key so
+    /// repeated extents from the same segment avoid hashing and allocation.
+    fn intern(&mut self, key: &str) -> u32 {
+        if let Some(last) = self.keys.last()
+            && last.as_ref() == key
+        {
+            return (self.keys.len() - 1) as u32;
+        }
+        if let Some(&id) = self.key_ids.get(key) {
+            return id;
+        }
+        let id =
+            u32::try_from(self.keys.len()).expect("more than u32::MAX distinct keys in replay");
+        let interned: Arc<str> = Arc::from(key);
+        self.keys.push(Arc::clone(&interned));
+        self.key_ids.insert(interned, id);
+        id
+    }
+
+    /// Adds the distinct object keys of currently live extents in `own` to `named`, deduplicating
+    /// by interned ID first so `named` is probed at most once per distinct live key instead of
+    /// once per extent (board 14553, hotbed review 184).
+    fn extend_named(&self, named: &mut FxHashSet<String>) {
+        if self.own.is_empty() {
+            return;
+        }
+        let mut seen = vec![false; self.keys.len()];
+        for &id in self.own.values() {
+            let idx = id as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                let key = self.keys[idx].as_ref();
+                if !named.contains(key) {
+                    named.insert(key.to_owned());
+                }
+            }
+        }
     }
 }
 
 impl Places for KeyReplay {
+    const TRACK_METADATA: bool = false;
+
     fn seal(&mut self, extent: ExtentId, (Seal::Run(location) | Seal::Own(location)): Seal) {
         if self.track_shadowed {
             self.shadowed.insert(extent);
         }
-        self.own.insert(extent, location.key);
+        let id = self.intern(&location.key);
+        self.own.insert(extent, id);
+    }
+
+    fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
+        if extents.is_empty() {
+            return;
+        }
+        let id = self.intern(key);
+        for &(extent, _, _) in extents {
+            if self.track_shadowed {
+                self.shadowed.insert(extent);
+            }
+            self.own.insert(extent, id);
+        }
     }
 
     fn free(&mut self, extent: ExtentId) {
@@ -1764,16 +1841,6 @@ impl Places for KeyReplay {
             self.shadowed.insert(extent);
         }
         self.own.remove(&extent);
-    }
-}
-
-/// Adds `keys` to `named`, cloning only those it holds not yet: a pass's versions name mostly the
-/// same objects.
-fn name_all<'a>(named: &mut FxHashSet<String>, keys: impl IntoIterator<Item = &'a String>) {
-    for key in keys {
-        if !named.contains(key) {
-            named.insert(key.clone());
-        }
     }
 }
 
@@ -2010,13 +2077,9 @@ async fn attempt_keys<B: Bucket>(
         }
     }
 
-    let KeyReplay { own, shadowed, .. } = replay_state.extents;
-    // One at a time: collecting, or extending an empty set, reserves room for every extent, where
-    // the set holds their objects' keys, far fewer (hotbed review 184).
     let mut named: FxHashSet<String> = FxHashSet::default();
-    for key in own.into_values() {
-        named.insert(key);
-    }
+    replay_state.extents.extend_named(&mut named);
+    let KeyReplay { shadowed, .. } = replay_state.extents;
     if let Some((cp_key, cp_tail, cp_footer)) = base {
         let Some(kept) =
             checkpoint_live_keys(bucket, &cp_key, &cp_tail, &cp_footer, &shadowed).await?
@@ -2212,14 +2275,14 @@ async fn walk_keys<B: Bucket>(
         replay_state.apply(&footer, len);
         touched.insert(key);
         if ats_iter.next_if_eq(&footer.segment).is_some() {
-            name_all(named, replay_state.extents.own.values());
+            replay_state.extents.extend_named(named);
             // Any free/overwrite strictly after `first` cannot hide an extent still live at `first`.
             replay_state.extents.track_shadowed = false;
         }
     }
     drop(footers);
     if ats_iter.peek().is_some() {
-        name_all(named, replay_state.extents.own.values());
+        replay_state.extents.extend_named(named);
     }
     if let Some((cp_key, cp_tail, cp_footer)) = base {
         let shadowed = &replay_state.extents.shadowed;
@@ -3358,5 +3421,79 @@ mod tests {
                 0
             );
         });
+    }
+
+    /// Board 14553: `KeyReplay` interns segment keys once per segment (`u32` IDs instead of a
+    /// heap-allocated `String` per extent), skips `State::lengths`/`State::spent`, and preserves
+    /// exact live keys across seals, overwrites, frees, own objects, and continued commits.
+    #[test]
+    fn key_replay_interns_segment_keys_and_skips_unused_metadata() {
+        let cell = test_cell(42);
+        let mut state = State::of(cell, KeyReplay::new(true));
+
+        // Segment 0 seals 2,000 extents in one segment object.
+        let seg0_extents: Vec<(ExtentId, u64, u64)> = (0..2_000u64)
+            .map(|seq| (ExtentId { cell: cell.id, sequence: seq }, seq * 4096, 4096))
+            .collect();
+        let footer0 = layout::Footer {
+            cell,
+            segment: 0,
+            epoch: 1,
+            contents: layout::Contents {
+                extents: seg0_extents,
+                next_sequence: 2_000,
+                commits: vec![1],
+                ..layout::Contents::default()
+            },
+        };
+        state.apply(&footer0, 8 * 1024 * 1024);
+
+        assert_eq!(state.extents.keys.len(), 1, "all 2,000 extents share 1 interned segment key");
+        assert_eq!(state.extents.own.len(), 2_000);
+        assert!(state.lengths.is_empty(), "KeyReplay skips unused State::lengths");
+        assert_eq!(state.spent, Spent::default(), "KeyReplay skips unused State::spent");
+
+        // Segment 1 frees all extents from segment 0 and seals 500 new extents + 1 own object.
+        let frees: Vec<ExtentId> =
+            (0..2_000u64).map(|seq| ExtentId { cell: cell.id, sequence: seq }).collect();
+        let seg1_extents: Vec<(ExtentId, u64, u64)> = (2_000..2_500u64)
+            .map(|seq| (ExtentId { cell: cell.id, sequence: seq }, (seq - 2_000) * 4096, 4096))
+            .collect();
+        let footer1 = layout::Footer {
+            cell,
+            segment: 1,
+            epoch: 1,
+            contents: layout::Contents {
+                extents: seg1_extents,
+                own: vec![(9_999, 4096)],
+                frees,
+                next_sequence: 10_000,
+                commits: vec![2],
+                ..layout::Contents::default()
+            },
+        };
+        state.apply(&footer1, 2 * 1024 * 1024);
+
+        assert_eq!(
+            state.extents.keys.len(),
+            3,
+            "3 distinct keys total: seg0, seg1, and 1 own object"
+        );
+        assert_eq!(state.extents.own.len(), 501);
+        assert!(state.lengths.is_empty());
+        assert_eq!(state.spent, Spent::default());
+
+        let mut named = FxHashSet::default();
+        state.extents.extend_named(&mut named);
+        let expected_seg1 = layout::segment(cell, 1, 1);
+        let expected_own = extent_frame::segment::extent_key(
+            cell,
+            1,
+            1,
+            ExtentId { cell: cell.id, sequence: 9_999 },
+        );
+        assert_eq!(named.len(), 2, "seg0 was completely freed; only seg1 and own object remain");
+        assert!(named.contains(&expected_seg1));
+        assert!(named.contains(&expected_own));
     }
 }
