@@ -3171,7 +3171,20 @@ impl<D: Dir> LocalCell<D> {
     /// durable in order: doc-4's `COMMIT` without `COMMIT_UPLOADED`.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<(), Error> {
         let committing = self.acquire_committing().await?;
-        self.commit_locked(&committing, root).await
+        self.commit_locked(&committing, root, None).await
+    }
+
+    /// Like [`LocalCell::commit_ordered`], atomically setting the cell's durable capacity to
+    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689). Only
+    /// commits calling this method alter capacity; unrelated root commits never consume a staged
+    /// headroom guard.
+    pub async fn commit_ordered_with_capacity(
+        &self,
+        root: Option<&[u8]>,
+        capacity: u64,
+    ) -> Result<(), Error> {
+        let committing = self.acquire_committing().await?;
+        self.commit_locked(&committing, root, Some(capacity)).await
     }
 
     /// Flushes any requeued WAL backlog, acquires `committing`, re-verifies that no intervening
@@ -3219,11 +3232,17 @@ impl<D: Dir> LocalCell<D> {
         &self,
         committing: &AsyncMutexGuard<'_, ()>,
         root: Option<&[u8]>,
+        capacity: Option<u64>,
     ) -> Result<(), Error> {
         let mut state = self.between_writes(committing).await?;
+        if let Some(target) = capacity {
+            let block_size = self.block_size as u64;
+            ensure!(target >= block_size, "a capacity of {target} is less than a block");
+            state.space.check_capacity(target)?;
+        }
         // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
         // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
-        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root));
+        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root, capacity));
         if let Err(error) = &committed
             && !is_transient_io(error)
         {
@@ -3442,14 +3461,19 @@ impl<D: Dir> LocalCell<D> {
         self.committed(state, epoch, records, Some(prepared))
     }
 
-    fn commit_in(&self, state: &mut State<D::File>, root: Option<&[u8]>) -> Result<(), Error> {
+    fn commit_in(
+        &self,
+        state: &mut State<D::File>,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<(), Error> {
         let epoch = state.epoch + 1;
         let seal = trace::Span::start("commit.seal");
         seal.run(|| self.seal_open(state, &seal))?;
         drop(seal);
         let write = trace::Span::start("commit.write");
         write.set_count(trace::COMMIT, epoch);
-        write.run(|| self.write_commit(state, epoch, root))
+        write.run(|| self.write_commit(state, epoch, root, capacity))
     }
 
     /// Writes commit `epoch`, which sets `root`, if any, its open extents sealed: lets go of the
@@ -3459,9 +3483,9 @@ impl<D: Dir> LocalCell<D> {
         state: &mut State<D::File>,
         epoch: u64,
         root: Option<&[u8]>,
+        explicit_capacity: Option<u64>,
     ) -> Result<(), Error> {
-        let staged_capacity = root.and_then(|_| state.space.staged_capacity());
-        if let Some(target) = staged_capacity {
+        if let Some(target) = explicit_capacity {
             state.space.check_capacity(target)?;
         }
         // cladefs: the frees it makes are its, by its number, from now on: kept as freed by a
@@ -3472,7 +3496,7 @@ impl<D: Dir> LocalCell<D> {
         }
         state.trim_kept(epoch);
         let (changes, mut capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
-        if let Some(target) = staged_capacity {
+        if let Some(target) = explicit_capacity {
             capacity = Some(target);
         }
         self.count_open(state);
@@ -3484,7 +3508,7 @@ impl<D: Dir> LocalCell<D> {
         if let Some(root) = root {
             state.root = root.to_vec();
         }
-        if let Some(target) = staged_capacity {
+        if let Some(target) = explicit_capacity {
             state.space.set_capacity(target);
             if let Some(granted) = state.granted.as_mut() {
                 granted.ceiling = granted.ceiling.min(target);
@@ -7124,12 +7148,21 @@ mod tests {
         let err = cell.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap_err();
         assert!(err.downcast_ref::<NoSpace>().is_some(), "headroom must revert on drop");
 
-        // Now stage growth, write a new extent past `initial_cap`, and commit with a new root:
-        // both the root and the new capacity must become durable atomically in that commit.
+        // Now stage growth, write a new extent past `initial_cap`, and verify an unrelated
+        // `commit(Some(..))` does NOT publish `grown_cap` (hotbed review 429 #2689), while
+        // `commit_ordered_with_capacity` + `flush` atomically persists both `root-v2` and
+        // `grown_cap`.
         let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
         cell.write(ext2, 0, &vec![0x33u8; 4096]).await.unwrap();
         assert_eq!(cell.info().unwrap().capacity, initial_cap);
-        cell.commit(Some(b"root-v2")).await.unwrap();
+        cell.commit(Some(b"root-v1-unrelated")).await.unwrap();
+        assert_eq!(
+            cell.info().unwrap().capacity,
+            initial_cap,
+            "unrelated root commit must not promote staged capacity"
+        );
+        cell.commit_ordered_with_capacity(Some(b"root-v2"), grown_cap).await.unwrap();
+        cell.flush().await.unwrap();
         drop(growth);
         assert_eq!(cell.info().unwrap().capacity, grown_cap);
         assert_eq!(cell.root().unwrap(), b"root-v2");

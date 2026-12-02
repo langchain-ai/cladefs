@@ -2076,8 +2076,21 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     fn flush_dax_disk(disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
+        Self::flush_dax_disk_with_capacity(disk, open_cell, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_dax_disk_with_capacity(
+        disk: &mut DaxDisk,
+        open_cell: &OpenCell,
+        capacity: Option<u64>,
+    ) -> Result<(), Errno> {
         let freed_before = open_cell.window_freed_seq();
-        if let Err(err) = disk.blocks.flush() {
+        let flushed = match capacity {
+            Some(cap) => disk.blocks.flush_with_capacity(cap),
+            None => disk.blocks.flush(),
+        };
+        if let Err(err) = flushed {
             log::error!("cladefsd: flushing DAX disk: {err:#}");
             disk.failed = true;
             return Err(Errno::EIO);
@@ -2139,7 +2152,7 @@ impl Connection {
                     disk.failed = true;
                     return Err(Errno::EIO);
                 }
-                Self::flush_dax_disk(disk, open_cell)?;
+                Self::flush_dax_disk_with_capacity(disk, open_cell, Some(capacity))?;
                 Ok(())
             }
             .await;

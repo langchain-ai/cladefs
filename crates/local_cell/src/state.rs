@@ -929,11 +929,6 @@ impl Space {
         Ok(Some(id))
     }
 
-    /// The pending atomic capacity target staged by `stage_capacity_growth`, if any.
-    pub fn staged_capacity(&self) -> Option<u64> {
-        self.staged_capacity.map(|(_, cap)| cap)
-    }
-
     /// Clears the staged capacity growth if `id` is `None` or matches the currently staged guard.
     pub fn clear_staged_capacity(&mut self, id: Option<u64>) {
         if id.is_none() || self.staged_capacity.is_some_and(|(cur, _)| Some(cur) == id) {

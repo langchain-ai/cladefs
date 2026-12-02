@@ -2597,9 +2597,11 @@ impl Vm {
         };
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         // `disk.blocks` contains only committed state (`pending_discards` are applied only during
-        // `commit_disk`), so flushing `resize` persists `new_size` durably without committing
-        // uncommitted discards ahead of uncommitted guest writes (board 15269, board 15661).
-        let resized = disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush());
+        // `commit_disk`), so flushing `resize` persists `new_size` and the new cell capacity
+        // atomically without committing uncommitted discards ahead of uncommitted guest writes
+        // (board 15269, board 15661, hotbed review 429 #2689).
+        let resized =
+            disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush_with_capacity(new_size));
         drop(growth);
         if let Err(err) = resized {
             log::error!("cladefsd: resizing a disk to {new_size} bytes: {err:#}");
@@ -8535,25 +8537,40 @@ fn fence_eager_pinned_until_exit(
             let deadline = tokio::time::Instant::now() + EAGER_EXIT_GRACE;
             let mut killed = false;
             let mut logged_err = false;
+            let mut logged_kill_warn = false;
+            let mut logged_kill_err = false;
             const RETRY_INTERVAL: Duration = Duration::from_millis(100);
             loop {
                 if peer.has_exited() {
                     return;
                 }
                 if !killed && tokio::time::Instant::now() >= deadline {
-                    killed = true;
-                    log::warn!(
-                        "cladefsd: disconnected eager VM {} did not exit within \
-                         {EAGER_EXIT_GRACE:?}; sending SIGKILL to reclaim pinned arena pages",
-                        peer.pid()
-                    );
-                    if let Err(err) = peer.kill()
-                        && err.raw_os_error() != Some(libc::ESRCH)
-                    {
-                        log::error!(
-                            "cladefsd: killing disconnected eager VM {}: {err}",
+                    if !logged_kill_warn {
+                        log::warn!(
+                            "cladefsd: disconnected eager VM {} did not exit within \
+                             {EAGER_EXIT_GRACE:?}; sending SIGKILL to reclaim pinned arena pages",
                             peer.pid()
                         );
+                        logged_kill_warn = true;
+                    }
+                    match peer.kill() {
+                        Ok(()) => {
+                            killed = true;
+                        }
+                        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                            return;
+                        }
+                        Err(err) => {
+                            if !logged_kill_err {
+                                log::error!(
+                                    "cladefsd: killing disconnected eager VM {}: {err}; \
+                                     retrying until exit",
+                                    peer.pid()
+                                );
+                                logged_kill_err = true;
+                            }
+                            tokio::time::sleep(RETRY_INTERVAL).await;
+                        }
                     }
                     continue;
                 }

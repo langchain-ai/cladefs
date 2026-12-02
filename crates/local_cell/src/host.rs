@@ -681,42 +681,46 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     removed
 }
 
+/// Internal sentinel returned inside [`crate::footprint::removing_on`] when
+/// [`remove_empty_cell_dir_on`] declines to unlink `cell_dir` (non-empty, replaced, or already
+/// gone) so `removing_on` does NOT discharge a live replacement directory's footprint (hotbed
+/// review 429 #2694).
+#[derive(Debug)]
+struct EmptyDirNotRemoved;
+
+impl std::fmt::Display for EmptyDirNotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("empty directory was not removed")
+    }
+}
+
+impl std::error::Error for EmptyDirNotRemoved {}
+
 /// Atomically removes an empty leftover cell directory at `cell_dir` (e.g., when a prior
 /// [`remove_cell_dir_on`] unlinked `store.deleted` and then failed `rmdir`; board 14556) and syncs
-/// its parent directory, without ever touching files if another creator populated `cell_dir`
-/// concurrently (hotbed review 428 #2677). Returns `Ok(true)` if the empty directory was removed,
-/// or `Ok(false)` if it was already gone (`NotFound`) or is now non-empty (`DirectoryNotEmpty` /
-/// `ENOTEMPTY` / `EEXIST`).
-pub fn remove_empty_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<bool, Error> {
-    let removed = crate::footprint::removing_on(host, cell_dir, || -> Result<bool, Error> {
-        match removals::remove_dir(cell_dir) {
-            Ok(()) => {}
-            Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound
-                    || err.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                    || matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) =>
-            {
-                return Ok(false);
-            }
-            Err(err) => {
-                return Err(Error::from(err)
-                    .context(format!("removing empty cell directory {}", cell_dir.display())));
-            }
+/// its parent directory, without ever touching files or a freshly created replacement directory
+/// (hotbed review 428 #2677, review 429 #2694/#2695).
+///
+/// Acquires [`TombstonedDir::lock_on`] (exclusive `flock`, in-process `Host::dirs` claim, inode
+/// identity capture, and no live `store`), verifies emptiness on the locked directory, and
+/// revalidates `(dev, ino)` under the parent directory's exclusive `flock` atomically with
+/// `unlinkat(AT_REMOVEDIR)`. Never discharges `host.footprints` unless the directory was actually
+/// unlinked. Returns `Ok(true)` if the empty directory was removed, or `Ok(false)` if it was
+/// already gone, claimed/replaced, or non-empty.
+pub fn remove_empty_cell_dir_on(host: &Arc<Host>, cell_dir: &Path) -> Result<bool, Error> {
+    let locked = match TombstonedDir::lock_on(host, cell_dir) {
+        Ok(Some(locked)) => locked,
+        Ok(None) => return Ok(false),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            return Ok(false);
         }
-        fail::fail_point!("local_cell::sync_parent_after_rmdir", |_| Err(Error::new(
-            RemovedAfterSyncError(std::io::Error::other(
-                "failpoint local_cell::sync_parent_after_rmdir"
-            ))
-        )));
-        removals::sync_dir(parent(cell_dir))
-            .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
-        Ok(true)
-    });
-    if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        crate::deferral::forget_on(host, cell_dir);
-        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
-    }
-    removed
+        Err(err) => return Err(err),
+    };
+    locked.remove_if_empty(host)
 }
 
 /// [`remove_cell_dir_on`] on the process's default host outside `madsim`.
@@ -1186,6 +1190,120 @@ impl TombstonedDir {
                 _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
             }
             remove_cell_dir_on(host, &self.path)
+        }
+    }
+
+    /// Removes this exclusively locked directory ONLY if it is completely empty and still matches
+    /// its captured `(dev, ino)` under the parent directory lock, preserving parent sync and never
+    /// discharging footprint accounting on refusal (hotbed review 429 #2694/#2695).
+    fn remove_if_empty(self, host: &Host) -> Result<bool, Error> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use std::os::fd::AsRawFd as _;
+
+            let fd = self.fd.as_raw_fd();
+            if !read_dir_batch(fd, None)?.is_empty() {
+                return Ok(false);
+            }
+            let mut local_removed = false;
+            let removed =
+                crate::footprint::removing_on(host, &self.path, || -> Result<(), Error> {
+                    let unlinked = with_parent_dir_lock(&self.path, |parent_fd, name| {
+                        match fstatat_dev_ino(parent_fd, name)? {
+                            Some(found) if found == self.id => {}
+                            Some(_) | None => return Ok(false),
+                        }
+                        match unlinkat_rmdir(parent_fd, name) {
+                            Ok(true) => Ok(true),
+                            Ok(false) => Ok(false),
+                            Err(err)
+                                if err.raw_os_error() == Some(libc::ENOTEMPTY)
+                                    || err.raw_os_error() == Some(libc::EEXIST) =>
+                            {
+                                Ok(false)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    })?;
+                    if !unlinked {
+                        return Err(Error::new(EmptyDirNotRemoved));
+                    }
+                    local_removed = true;
+                    if let Err(err) = sync_parent_after_rmdir(parent(&self.path)) {
+                        return Err(Error::new(RemovedAfterSyncError(err)));
+                    }
+                    Ok(())
+                });
+            if local_removed {
+                crate::deferral::forget_on(host, &self.path);
+                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+            }
+            match removed {
+                Ok(()) => Ok(true),
+                Err(err) if err.downcast_ref::<EmptyDirNotRemoved>().is_some() => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            use host_fs::MetadataExt as _;
+
+            match host_fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+            match host_fs::read_dir(&self.path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err.into()),
+                Ok(mut entries) => {
+                    if entries.next().transpose()?.is_some() {
+                        return Ok(false);
+                    }
+                }
+            }
+            let mut local_removed = false;
+            let removed =
+                crate::footprint::removing_on(host, &self.path, || -> Result<(), Error> {
+                    match removals::remove_dir(&self.path) {
+                        Ok(()) => {}
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::NotFound
+                                || err.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                                || matches!(
+                                    err.raw_os_error(),
+                                    Some(libc::ENOTEMPTY | libc::EEXIST)
+                                ) =>
+                        {
+                            return Err(Error::new(EmptyDirNotRemoved));
+                        }
+                        Err(err) => {
+                            return Err(Error::from(err).context(format!(
+                                "removing empty cell directory {}",
+                                self.path.display()
+                            )));
+                        }
+                    }
+                    local_removed = true;
+                    fail::fail_point!("local_cell::sync_parent_after_rmdir", |_| Err(Error::new(
+                        RemovedAfterSyncError(std::io::Error::other(
+                            "failpoint local_cell::sync_parent_after_rmdir"
+                        ))
+                    )));
+                    removals::sync_dir(parent(&self.path))
+                        .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+                    Ok(())
+                });
+            if local_removed {
+                crate::deferral::forget_on(host, &self.path);
+                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+            }
+            match removed {
+                Ok(()) => Ok(true),
+                Err(err) if err.downcast_ref::<EmptyDirNotRemoved>().is_some() => Ok(false),
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -2246,8 +2364,9 @@ mod tests {
         );
     }
 
-    /// Hotbed review 428 #2677: `remove_empty_cell_dir_on` removes an empty leftover directory,
-    /// preserves parent sync, and refuses to delete a directory that gained replacement files.
+    /// Hotbed review 428 #2677, review 429 #2694/#2695: `remove_empty_cell_dir_on` removes an empty
+    /// leftover directory, preserves parent sync, and refuses to delete a directory that gained
+    /// replacement files without discharging its footprint accounting.
     #[test]
     fn remove_empty_cell_dir_refuses_non_empty_and_removes_empty() {
         let host = Host::new();
@@ -2259,9 +2378,19 @@ mod tests {
         host_fs::write(&marker, b"replacement").unwrap();
         assert!(
             !remove_empty_cell_dir_on(&host, &populated).unwrap(),
-            "non-empty directory must not be removed"
+            "non-empty directory with live store must not be removed"
         );
         assert!(marker.is_file(), "replacement file must remain untouched");
+
+        let populated_other = temp.path().join("replaced-other");
+        create_cell_dir(&populated_other).unwrap();
+        let other_file = populated_other.join("extra");
+        host_fs::write(&other_file, b"payload").unwrap();
+        assert!(
+            !remove_empty_cell_dir_on(&host, &populated_other).unwrap(),
+            "non-empty directory without store must not be removed"
+        );
+        assert!(other_file.is_file(), "extra file must remain untouched");
 
         let empty = temp.path().join("empty-remnant");
         create_cell_dir(&empty).unwrap();

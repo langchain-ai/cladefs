@@ -1742,9 +1742,10 @@ pub(super) struct Connection {
     /// grow before telling the guest.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_disk_size: AtomicU64,
-    /// Last logical disk byte size acknowledged to the guest via `tell_capacity` (or at attach),
-    /// tracked separately from `stream_disk_size` so retries after a transient commit/flush/notify
-    /// error never skip notifying the guest (hotbed review 428 #2674).
+    /// Last logical disk byte size queued to the guest via `tell_capacity` (or at attach; grow
+    /// notices are unacknowledged one-way notifications on the wire), tracked separately from
+    /// `stream_disk_size` so retries after a transient commit/flush/send error never skip queuing
+    /// the guest notification (hotbed review 428 #2674, review 429 #2697).
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     notified_disk_size: AtomicU64,
     /// Serializes online DAX disk resizes on this connection.

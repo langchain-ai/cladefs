@@ -1523,6 +1523,16 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
+        self.flush_inner(None)
+    }
+
+    /// Like [`BlockDevice::flush`], atomically committing a new cell `capacity` alongside the new
+    /// block-device root in the same extent-store commit (board 15661, hotbed review 429 #2689).
+    pub fn flush_with_capacity(&self, capacity: u64) -> Result<(), Error> {
+        self.flush_inner(Some(capacity))
+    }
+
+    fn flush_inner(&self, capacity: Option<u64>) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
@@ -1558,7 +1568,9 @@ impl BlockDevice {
         if let Some(staged) = &staged {
             plan.dead.extend(staged.dead.iter().copied());
         }
-        if let Err(err) = self.commit_root(inner, &plan).context("flushing the block device") {
+        if let Err(err) =
+            self.commit_root(inner, &plan, capacity).context("flushing the block device")
+        {
             inner.staged = staged;
             return Err(err);
         }
@@ -1623,7 +1635,12 @@ impl BlockDevice {
     /// carrying the root; and the plan's dead among the dying, freed once a batch of them waits
     /// ([`DYING_KEPT`]), their root durable. A failure before the root changes nothing, but that
     /// what it wrote is freed; one committing it fails the block device.
-    fn commit_root(&self, inner: &mut Inner, plan: &Plan) -> Result<(), Error> {
+    fn commit_root(
+        &self,
+        inner: &mut Inner,
+        plan: &Plan,
+        capacity: Option<u64>,
+    ) -> Result<(), Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
         let (carried, in_flight_freeing) = {
@@ -1682,7 +1699,7 @@ impl BlockDevice {
                     .await;
                 listed.context("writing the dying extents' list").map_err(Failure::Writing)?;
             }
-            plan.write(device, Some(&encoded)).await
+            plan.write_with_capacity(device, Some(&encoded), capacity).await
         });
         inner.flush_stats.write_commit_ns += t_write.elapsed().as_nanos() as u64;
         match written {

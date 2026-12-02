@@ -142,10 +142,13 @@ mod linux {
         }
 
         /// Waits asynchronously until the peer process has exited (its `pidfd` becomes readable),
-        /// guaranteeing its address space and any `MAP_PRIVATE` arena mappings are torn down
-        /// (board 15421).
+        /// verifying actual exit state after each wakeup so spurious reactor readiness can never
+        /// release arena reservations early (board 15421, hotbed review 429 #2692).
         pub async fn exited(&self) -> std::io::Result<()> {
             use std::os::fd::AsFd as _;
+            if self.has_exited() {
+                return Ok(());
+            }
             // SAFETY: `self.pidfd` is owned by `self` and stays open until `AsyncFd` drops and
             // deregisters it from the reactor.
             let exited = unsafe {
@@ -153,8 +156,14 @@ mod linux {
                     self.pidfd.as_fd(),
                     tokio::io::Interest::READABLE,
                 )
-            };
-            exited?.readable().await.map(drop)
+            }?;
+            loop {
+                let mut guard = exited.readable().await?;
+                if self.has_exited() {
+                    return Ok(());
+                }
+                guard.clear_ready();
+            }
         }
 
         fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
@@ -262,6 +271,7 @@ mod macos {
     use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` (`sys/un.h`).
     const SOL_LOCAL: libc::c_int = 0;
@@ -279,7 +289,7 @@ mod macos {
         )]
         pidversion: libc::c_int,
         exits: Option<Arc<OwnedFd>>,
-        already_exited: bool,
+        exited: Arc<AtomicBool>,
     }
 
     fn watch_exit(pid: libc::pid_t) -> std::io::Result<Option<OwnedFd>> {
@@ -321,18 +331,27 @@ mod macos {
             let pid = token[5] as libc::pid_t;
             let pidversion = token[7] as libc::c_int;
             if pid as u32 == std::process::id() {
-                return Ok(Self { pid, pidversion, exits: None, already_exited: false });
+                return Ok(Self {
+                    pid,
+                    pidversion,
+                    exits: None,
+                    exited: Arc::new(AtomicBool::new(false)),
+                });
             }
             match watch_exit(pid)? {
-                Some(kq) => {
-                    Ok(Self { pid, pidversion, exits: Some(Arc::new(kq)), already_exited: false })
-                }
-                None => Ok(Self { pid, pidversion, exits: None, already_exited: true }),
+                Some(kq) => Ok(Self {
+                    pid,
+                    pidversion,
+                    exits: Some(Arc::new(kq)),
+                    exited: Arc::new(AtomicBool::new(false)),
+                }),
+                None => Ok(Self {
+                    pid,
+                    pidversion,
+                    exits: None,
+                    exited: Arc::new(AtomicBool::new(true)),
+                }),
             }
-        }
-
-        pub fn try_clone(&self) -> std::io::Result<Self> {
-            Ok(self.clone())
         }
 
         pub fn pid(&self) -> libc::pid_t {
@@ -343,20 +362,33 @@ mod macos {
             self.pid as u32 == std::process::id()
         }
 
+        /// Non-blocking check verifying an actual `EVFILT_PROC | NOTE_EXIT` event from our
+        /// kqueue (caching confirmation once consumed because the watch is `EV_ONESHOT`; hotbed
+        /// review 429 #2692).
         pub fn has_exited(&self) -> bool {
-            if self.already_exited {
+            if self.exited.load(Ordering::Acquire) {
                 return true;
             }
             let Some(exits) = &self.exits else {
                 return false;
             };
-            let mut pfd = libc::pollfd { fd: exits.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: Single valid `pollfd` over our owned kqueue descriptor.
-            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-            ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `libc::kevent` is plain old data.
+            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+            // SAFETY: Non-blocking poll of one event from our owned kqueue descriptor.
+            let ret =
+                unsafe { libc::kevent(exits.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &zero) };
+            if ret > 0 && ev.filter == libc::EVFILT_PROC && (ev.fflags & libc::NOTE_EXIT) != 0 {
+                self.exited.store(true, Ordering::Release);
+                return true;
+            }
+            false
         }
 
         pub async fn exited(&self) -> std::io::Result<()> {
+            if self.has_exited() {
+                return Ok(());
+            }
             let Some(exits) = &self.exits else {
                 return Ok(());
             };
@@ -366,8 +398,14 @@ mod macos {
                     exits.as_fd(),
                     tokio::io::Interest::READABLE,
                 )
-            };
-            waited?.readable().await.map(drop)
+            }?;
+            loop {
+                let mut guard = waited.readable().await?;
+                if self.has_exited() {
+                    return Ok(());
+                }
+                guard.clear_ready();
+            }
         }
 
         /// What names it among all processes ever: none on macOS, which serves no windows (board

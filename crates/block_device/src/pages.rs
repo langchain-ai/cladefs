@@ -2507,6 +2507,17 @@ impl Plan {
     /// committing `root`, if given, as the device's root, its barrier sealing them: one request,
     /// not two. With no extents to write, the root is committed alone.
     pub async fn write(&self, device: &dyn Device, root: Option<&[u8]>) -> Result<(), Failure> {
+        self.write_with_capacity(device, root, None).await
+    }
+
+    /// Like [`Plan::write`], also atomically committing `capacity` (when `Some`) alongside `root`
+    /// in the same extent-store commit (board 15661, hotbed review 429 #2689).
+    pub async fn write_with_capacity(
+        &self,
+        device: &dyn Device,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<(), Failure> {
         let block_size = device.block_size() as usize;
         // Each extent's blocks, from the plan's data, and then their owners, in pieces: gathered
         // directly by `write_slices_with_opts` without an extra transfer-buffer copy (board 15417).
@@ -2547,7 +2558,7 @@ impl Plan {
             let options = WriteOptions {
                 flags: commits.map_or(WriteFlags::empty(), |_| WriteFlags::POST_BARRIER),
                 root: commits,
-                ..Default::default()
+                capacity: commits.and(capacity),
             };
             let written =
                 device.write_slices_with_opts(extent, offset, &slices[..n], options).await;
@@ -2557,7 +2568,12 @@ impl Plan {
             })?;
         }
         match (root, last) {
-            (Some(root), None) => device.commit_root(root).await.map_err(Failure::Committing),
+            (Some(root), None) => match capacity {
+                Some(cap) => {
+                    device.commit_root_with_capacity(root, cap).await.map_err(Failure::Committing)
+                }
+                None => device.commit_root(root).await.map_err(Failure::Committing),
+            },
             _ => Ok(()),
         }
     }

@@ -1011,25 +1011,27 @@ pub(super) async fn set_open_capacity(
                 })
             })
             .await?;
-            // Stage purely in-memory quota headroom up to `capacity` so flushing a full disk across
-            // a block-tree height boundary cannot hit `ENOSPC` under the old quota, while the
-            // `BlockDevice` root commit atomically persists both the new disk size and new cell
-            // capacity together (board 15661, hotbed review 428 #2676).
+            // Stage purely in-memory quota headroom up to `capacity` and move the guard into the
+            // blocking worker so caller cancellation cannot drop it before `blocks.flush_with_capacity`
+            // finishes, while the `BlockDevice` root commit atomically persists both the new disk
+            // size and new cell capacity together (board 15661, hotbed review 428 #2676, review
+            // 429 #2689/#2690).
             let growth = open_cell.stage_capacity_growth(capacity)?;
             let cell = Arc::clone(open_cell);
-            let resized = blocking(move || {
-                blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
-                    log::error!(
-                        "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
-                         {err:#}",
-                        cell.cell()
-                    );
-                    Errno::EIO
-                })
+            blocking(move || {
+                let _growth = growth;
+                blocks.resize(capacity).and_then(|()| blocks.flush_with_capacity(capacity)).map_err(
+                    |err| {
+                        log::error!(
+                            "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
+                             {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    },
+                )
             })
-            .await;
-            drop(growth);
-            resized?;
+            .await?;
             if open_cell.info()?.capacity != capacity {
                 open_cell.set_capacity(capacity).await?;
             } else {
