@@ -883,12 +883,15 @@ impl ExtentCache {
         len: u64,
     ) -> Result<Arc<CachedExtent>> {
         let (found, moved) = self.cache_now(local, cached_in, fetcher, extent, len);
-        if let Some(from) = moved {
-            // What of it the tenant's arena holds, moved before the caller maps it, so that its MAP
-            // maps those pages: moved as asked for, each was a fault of the guest's, and the first
-            // sandbox's cold read of the Linux tree took 13.7 s, paging nothing in, 4,422 faults,
-            // against the next sandbox's 5.7 s and none (GCE r991).
-            for page in from.present_parts() {
+        if !moved.is_empty() {
+            // What of it any promoted tenant arena holds, moved before the caller maps it, so that
+            // its MAP maps those pages: moved as asked for, each was a fault of the guest's, and
+            // the first sandbox's cold read of the Linux tree took 13.7 s, paging nothing in,
+            // 4,422 faults, against the next sandbox's 5.7 s and none (GCE r991). Deduplicate
+            // across all promoted tenant copies (board 14750).
+            let pages: std::collections::BTreeSet<u64> =
+                moved.iter().flat_map(|from| from.present_parts()).collect();
+            for page in pages {
                 if let Err(errno) = found.clone().bring_in(page).await {
                     log::warn!("cladefs: moving {:?}'s page {page}: {errno:?}", found.extent);
                 }
@@ -905,7 +908,7 @@ impl ExtentCache {
         fetcher: Option<Arc<crate::bucket::HostFetcher>>,
         extent: ExtentId,
         len: u64,
-    ) -> (Arc<CachedExtent>, Option<Arc<CachedExtent>>) {
+    ) -> (Arc<CachedExtent>, Vec<Arc<CachedExtent>>) {
         self.cache_now_inner(local, cached_in, fetcher, extent, len, true)
             .expect("cache_now_inner with allow_promote=true never returns None")
     }
@@ -921,14 +924,15 @@ impl ExtentCache {
         extent: ExtentId,
         len: u64,
         allow_promote: bool,
-    ) -> Option<(Arc<CachedExtent>, Option<Arc<CachedExtent>>)> {
+    ) -> Option<(Arc<CachedExtent>, Vec<Arc<CachedExtent>>)> {
         let mut extents = self.extents.with(Mutex::lock);
         let key = held_key(&extents, cached_in.arena(), extent);
-        let mut moved = None;
+        let mut moved = Vec::new();
         if !extents.contains_key(&key) {
-            let mut promoted_other = None;
+            let mut promoted_others = Vec::new();
             if let CachedIn::Public(reach) = &cached_in {
-                // A tenant's copy, which moves here (TASK-234): of this extent alone.
+                // Every tenant arena's copy of this extent moves here (TASK-234, board 14750): of
+                // this extent alone, never leaving an orphan tenant copy beside the default arena's.
                 assert_eq!(reach.extent(), extent, "a tenant's copy moved for another extent");
                 let arenas = self.arenas.with(Mutex::lock);
                 if !allow_promote {
@@ -936,7 +940,11 @@ impl ExtentCache {
                         return None;
                     }
                 } else {
-                    promoted_other = arenas.iter().find_map(|of| extents.remove(&(*of, extent)));
+                    for of in arenas.iter() {
+                        if let Some(other) = extents.remove(&(*of, extent)) {
+                            promoted_others.push(other);
+                        }
+                    }
                 }
             } else if key.0 != ArenaId::DEFAULT {
                 self.arenas.with(Mutex::lock).insert(key.0);
@@ -944,11 +952,16 @@ impl ExtentCache {
             let holders = Arc::new(Holders::default());
             let stored = StoredExtent::new(holders.clone(), local, extent);
             let mut contents: Box<dyn Contents> = Box::new(stored);
-            if let Some(other) = promoted_other {
-                holders.adopt(&other.holders);
-                moved = Some(other.extent.clone());
-                let revoke_from = Arc::downgrade(&other.extent);
-                let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
+            if !promoted_others.is_empty() {
+                let mut from_vec = Vec::with_capacity(promoted_others.len());
+                let mut revoke_from = Vec::with_capacity(promoted_others.len());
+                for other in promoted_others {
+                    holders.adopt(&other.holders);
+                    moved.push(other.extent.clone());
+                    revoke_from.push(Arc::downgrade(&other.extent));
+                    from_vec.push(other.extent);
+                }
+                let from = SharedLock::new("promoted extent", Mutex::new(from_vec));
                 contents = Box::new(Promoted { from, revoke_from, stored: contents });
             }
             let new = Arc::new(CachedExtent::new_on(self, key.0, extent, contents, len));
@@ -977,9 +990,10 @@ impl ExtentCache {
             }
             drop(gone);
         }
-        if let Some(from) = &moved {
-            // The tenant's windows map it from here from now on, and nothing of the copy: a fault on
-            // it would read it in again. Past the cache's lock, which no window's is taken under.
+        for from in &moved {
+            // Every promoted tenant's windows map it from here from now on, and nothing of the
+            // old copy: a fault on it would read it in again. Past the cache's lock, which no
+            // window's is taken under (board 14750).
             let (from_source, to_source): (Arc<dyn Source>, Arc<dyn Source>) =
                 (from.clone(), found.clone());
             for window in from.windows() {
@@ -1639,15 +1653,15 @@ pub async fn fetched(
     }
 }
 
-/// An extent's contents read into the default arena from a tenant's copy of it (TASK-234): its
-/// parts in memory copied, slab to slab, and the rest read from the cells; either way, the copy's
-/// parts go, and the copy once none is left.
+/// An extent's contents read into the default arena from promoted tenant copies of it (TASK-234,
+/// board 14750): its parts in memory copied, slab to slab, and the rest read from the cells;
+/// either way, every promoted copy's parts go, and each copy once none is left.
 struct Promoted {
-    from: SharedLock<Mutex<Option<Arc<CachedExtent>>>>,
-    /// Weak revocation link retained even after `Promoted::fill` clears `from` once its resident
-    /// parts migrate, so any external placement still holding `from` remains revocable and
-    /// prevents trimming (review 296 finding 1726).
-    revoke_from: Weak<CachedExtent>,
+    from: SharedLock<Mutex<Vec<Arc<CachedExtent>>>>,
+    /// Weak revocation links retained even after `Promoted::fill` drops a `from` copy once its
+    /// resident parts migrate, so any external placement still holding any promoted tenant copy
+    /// remains revocable and prevents trimming (review 296 finding 1726, board 14750).
+    revoke_from: Vec<Weak<CachedExtent>>,
     stored: Box<dyn Contents>,
 }
 
@@ -1660,8 +1674,9 @@ impl Contents for Promoted {
         self.stored.read(offset, buf)
     }
 
-    /// The copy's part, if it holds it: copied from its slab, in the kernel, no bounce through the
-    /// daemon's memory where the copy's parts are laid out as these are (doc-26); else read in.
+    /// A promoted copy's part, if any holds it: copied from its slab, in the kernel, no bounce
+    /// through the daemon's memory where the copy's parts are laid out as these are (doc-26);
+    /// else read in. Evicts the part from every promoted copy once filled.
     fn fill<'a>(
         &'a self,
         offset: u64,
@@ -1670,20 +1685,23 @@ impl Contents for Promoted {
     ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
         let ps = page_size();
         let pages = offset / ps..(offset + slab.len()).div_ceil(ps);
-        let from = self.from.with(Mutex::lock).clone();
+        let froms = self.from.with(Mutex::lock).clone();
         Box::pin(async move {
-            let copied = match &from {
-                Some(from) => from.copy_into(offset, len, slab)?,
-                None => false,
-            };
+            let mut copied = false;
+            for from in &froms {
+                if from.copy_into(offset, len, slab)? {
+                    copied = true;
+                    break;
+                }
+            }
             if !copied {
                 self.stored.fill(offset, len, slab).await?;
             }
-            if let Some(from) = from {
-                from.evict_pages(pages);
-                if from.present.load(Ordering::Relaxed) == 0 {
-                    self.from.with(Mutex::lock).take();
+            if !froms.is_empty() {
+                for from in &froms {
+                    from.evict_pages(pages.clone());
                 }
+                self.from.with(Mutex::lock).retain(|from| from.present.load(Ordering::Relaxed) > 0);
             }
             Ok(())
         })
@@ -1694,21 +1712,38 @@ impl Contents for Promoted {
     }
 
     fn revoke(&self) -> u64 {
-        let from = self.from.with(Mutex::lock).take().or_else(|| self.revoke_from.upgrade());
-        from.map_or(0, |from| from.revoke())
+        let mut strong = std::mem::take(&mut *self.from.with(Mutex::lock));
+        for weak in &self.revoke_from {
+            if let Some(other) = weak.upgrade()
+                && !strong.iter().any(|held| Arc::ptr_eq(held, &other))
+            {
+                strong.push(other);
+            }
+        }
+        strong.into_iter().map(|from| from.revoke()).sum()
     }
 
     fn mark_slabs_for_punch(&self) {
-        let from = self.from.with(Mutex::lock).clone().or_else(|| self.revoke_from.upgrade());
-        if let Some(from) = from {
+        let mut strong = self.from.with(Mutex::lock).clone();
+        for weak in &self.revoke_from {
+            if let Some(other) = weak.upgrade()
+                && !strong.iter().any(|held| Arc::ptr_eq(held, &other))
+            {
+                strong.push(other);
+            }
+        }
+        for from in strong {
             from.mark_slabs_for_punch();
         }
     }
 
     fn is_trim_idle(&self) -> bool {
         let from = self.from.with(Mutex::lock);
-        let expected = usize::from(from.is_some());
-        self.revoke_from.strong_count() <= expected
+        self.revoke_from.iter().all(|weak| {
+            let expected =
+                usize::from(from.iter().any(|f| std::ptr::eq(Arc::as_ptr(f), weak.as_ptr())));
+            weak.strong_count() <= expected
+        })
     }
 }
 
@@ -3505,7 +3540,6 @@ mod placement {
     /// so nothing stands in the way of punching it there. Given up, the part is paged in elsewhere
     /// while the list places it, and the list's VM copies its pages from then on rather than share.
     #[test]
-    #[ignore = "board 14819: a placed part's slab once staged to a VM process gone never keeps its home"]
     fn placed_parts_staged_to_vm_processes_gone_keep_their_homes() {
         let (_, cached) = two_parts();
         let part_pages = extent_frame::PART / page_size();
@@ -3525,6 +3559,22 @@ mod placement {
             assert_eq!(cached.evict_pages(0..part_pages), extent_frame::PART);
             let home = cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
             assert_eq!(home, Some(placed[0].at), "its home given up");
+
+            // While a connected VM process still holds a staged slab, eviction must still give up
+            // the home so the slab waits in quarantine rather than being punched under the live VM
+            // (board 14819 AC #1).
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            let live_vm = slabs::VmProcessId::connected();
+            {
+                let parts = cached.parts.with(Mutex::lock);
+                let PartSlot::Present(slab) = &parts.slots[0] else { panic!("part 0 present") };
+                slab.stage_to(live_vm);
+            }
+            assert_eq!(cached.evict_pages(0..part_pages), extent_frame::PART);
+            let home_while_live =
+                cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
+            assert_eq!(home_while_live, None, "live staged slab must go to quarantine");
+            live_vm.gone();
             cached.unplace(0..part_pages);
         });
     }

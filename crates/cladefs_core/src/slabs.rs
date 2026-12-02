@@ -1103,8 +1103,12 @@ impl Arena {
         populated_sweep_gen: u64,
     ) {
         let node = &self.node;
-        node.total_exhausted.store(false, Ordering::Release);
-        node.clear_total_backoff();
+        // An unpopulated placed run makes no room; only a populated free resets relief's
+        // exhaustion and empty-pass backoff (board 14820).
+        if populated {
+            node.total_exhausted.store(false, Ordering::Release);
+            node.clear_total_backoff();
+        }
         let freed = {
             let mut state = self.state.lock().unwrap();
             let swept = state.sweep_gen != populated_sweep_gen;
@@ -1695,10 +1699,18 @@ impl PartSlab {
         }
     }
 
-    /// cladefs: whether it was staged to a VM process since it was allocated, which may map it
-    /// shared until that VM process has made the change taking it away (board 14629).
+    /// cladefs: whether it is staged to any currently connected VM process, which may map it
+    /// shared until that VM process has made the change taking it away (board 14629, board 14819).
+    /// Prunes VM processes that have disconnected so a placed part staged only to exited VMs
+    /// keeps its home on eviction.
     pub fn is_staged(&self) -> bool {
-        !self.staged.lock().unwrap().is_empty()
+        let mut staged = self.staged.lock().unwrap();
+        if staged.is_empty() {
+            return false;
+        }
+        let connected = CONNECTED.lock().unwrap();
+        staged.retain(|vm| connected.contains(&vm.0));
+        !staged.is_empty()
     }
 
     /// The VM processes it was staged to.

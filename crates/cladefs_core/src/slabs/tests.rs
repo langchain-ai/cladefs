@@ -103,7 +103,6 @@ fn placed_runs_hold_memory_only_while_populated() {
 /// the total's. A VM's memory backend ending frees every home its lists placed, each of which
 /// cleared them, so that relief passes that can free nothing run again at once.
 #[test]
-#[ignore = "board 14820: freeing an unpopulated placed run resets relief's exhaustion and backoff"]
 fn placed_runs_freed_unpopulated_leave_relief_as_it_was() {
     let arena = create_arena().unwrap();
     let node = node();

@@ -1875,7 +1875,6 @@ async fn freeing_an_extent_maps_zeros_in_its_place() {
 /// its pages held twice, its windows mapping it, and its cell's FREE, which `held_key` points at the
 /// default arena's copy, maps zeros over nothing of the window that maps the orphan.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14750: public promotion moves one tenant arena's copy of an extent alone"]
 async fn public_bases_extents_move_every_tenants_copy() {
     let dir = tempfile::tempdir().unwrap();
     let ps = page_size();
@@ -1910,6 +1909,13 @@ async fn public_bases_extents_move_every_tenants_copy() {
         (true, false, false),
         "a tenant's copy left beside the default arena's"
     );
+    // Board 14750 AC #2: both promoted tenants' windows were rebound to the default arena's copy,
+    // so freeing the extent in either tenant maps zeros in its window.
+    c1.free(extent).unwrap();
+    c2.free(extent).unwrap();
+    let zeros = [WindowMapping { window_offset: 0, len: ps, contents: MappingContents::Zeros }];
+    assert_eq!(c1.window_mappings().unwrap(), zeros, "tenant 1 FREE must map zeros in window");
+    assert_eq!(c2.window_mappings().unwrap(), zeros, "tenant 2 FREE must map zeros in window");
 }
 
 /// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last
