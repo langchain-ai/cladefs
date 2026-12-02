@@ -111,7 +111,9 @@ impl Footer {
                 .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?,
         };
         if footer.segment == u64::MAX {
-            return Err(Error::Corrupt(Corrupt("a footer: segment number is u64::MAX".into())));
+            return Err(Error::Corrupt(Corrupt(
+                "a footer: segment number u64::MAX overflow".into(),
+            )));
         }
         footer.contents.validate()?;
         Ok(footer)
@@ -221,16 +223,27 @@ impl Contents {
     /// length across runs and own extents overflowing `u64` (boards 14713, 14727).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn validate(&self) -> Result<(), Corrupt> {
-        let mut total_len: u64 = 0;
+        self.validate_sequences_and_totals()?;
         for &(extent, offset, len) in self.runs() {
-            if extent.sequence == u64::MAX {
-                return Err(Corrupt(format!("a footer: extent {extent:?} has last sequence")));
-            }
             offset.checked_add(len).ok_or_else(|| {
                 Corrupt(format!(
                     "a footer: extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
                 ))
             })?;
+        }
+        Ok(())
+    }
+
+    /// Validates sequence numbers (refusing `u64::MAX`) and summed extent lengths (refusing `u64`
+    /// overflow) without checking run `offset + len` bounds, used when a caller checks run bounds
+    /// separately against on-disk data (e.g. torn WAL `Runs::Checked`/`Runs::Held` records).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn validate_sequences_and_totals(&self) -> Result<(), Corrupt> {
+        let mut total_len: u64 = 0;
+        for &(extent, _, len) in self.runs() {
+            if extent.sequence == u64::MAX {
+                return Err(Corrupt(format!("a footer: extent {extent:?} has last sequence")));
+            }
             total_len = total_len.checked_add(len).ok_or_else(|| {
                 Corrupt(format!(
                     "a footer: total extent length overflows u64 at {extent:?} (+{len:#x})"
