@@ -22,8 +22,9 @@ pub(super) use macos::Peer;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::getsockopt;
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
@@ -34,6 +35,9 @@ mod linux {
     pub(in super::super) struct Peer {
         pid: libc::pid_t,
         pidfd: Arc<OwnedFd>,
+        /// `/proc/<pid>/mem` opened at connect and verified against `pidfd`, pinning the peer's
+        /// original `mm_struct` so writes can never target a recycled PID.
+        mem: Option<Arc<File>>,
     }
 
     impl Peer {
@@ -45,14 +49,60 @@ mod linux {
             getsockopt(stream, libc::SOL_SOCKET, SO_PEERPIDFD, &mut pidfd)?;
             // SAFETY: The descriptor the kernel just made, this process's alone.
             let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
-            let peer = Self { pid: cred.pid, pidfd };
+            let mem = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/proc/{}/mem", cred.pid))
+                .ok()
+                .map(Arc::new);
+            let peer = Self { pid: cred.pid, pidfd, mem };
             peer.check()?;
             Ok(peer)
         }
 
-        /// It again: shares its pidfd, for another thread.
+        /// It again: shares its pidfd and mm-pinned `/proc/<pid>/mem`, for another thread.
         pub fn try_clone(&self) -> std::io::Result<Self> {
-            Ok(Self { pid: self.pid, pidfd: self.pidfd.clone() })
+            Ok(Self { pid: self.pid, pidfd: self.pidfd.clone(), mem: self.mem.clone() })
+        }
+
+        /// Whether an mm-pinned `/proc/<pid>/mem` handle is available for safe direct memory
+        /// reads/writes.
+        pub fn has_mem(&self) -> bool {
+            self.mem.is_some()
+        }
+
+        /// Writes `buf` into the peer's pinned `mm_struct` at `addr` (never targets a recycled
+        /// PID). `/proc/<pid>/mem` (`access_remote_vm` without `FAULT_FLAG_ALLOW_RETRY`) returns
+        /// `EIO` on an unpopulated `userfaultfd` `Entry::Lazy` page (e.g. right after snapshot
+        /// restore); on `EIO`, fault the page(s) in via `process_vm_readv` and retry once on the
+        /// pinned `mm_struct`.
+        pub fn write_mem(&self, addr: u64, buf: &[u8]) -> std::io::Result<()> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let Some(mem) = self.mem.as_ref() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "peer /proc/<pid>/mem unavailable",
+                ));
+            };
+            match mem.write_all_at(buf, addr) {
+                Ok(()) => Ok(()),
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                    // Fault in first and (if spanning a page) last byte via `process_vm_readv`,
+                    // which sets `FAULT_FLAG_ALLOW_RETRY` and resolves `Entry::Lazy` via UFFD.
+                    let mut byte = [0u8; 1];
+                    self.read(addr, &mut byte)?;
+                    if buf.len() > 1 {
+                        let last = addr
+                            .checked_add((buf.len() - 1) as u64)
+                            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+                        self.read(last, &mut byte)?;
+                    }
+                    mem.write_all_at(buf, addr)
+                }
+                Err(err) => Err(err),
+            }
         }
 
         /// Fails if the process is gone (`ESRCH`): what was read of its PID since may be another's.
@@ -111,24 +161,44 @@ mod linux {
             if ranges.is_empty() {
                 return Ok(());
             }
+            const STACK_IOV: usize = 64;
             let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-            let remote: Vec<libc::iovec> = ranges
-                .iter()
-                .map(|&(addr, len)| libc::iovec {
-                    iov_base: addr as *mut libc::c_void,
-                    iov_len: len,
-                })
-                .collect();
-            // SAFETY: Reads into `buf`, which outlives the call, from the process's memory.
-            let read = unsafe {
-                libc::process_vm_readv(
-                    self.pid,
-                    &local,
-                    1,
-                    remote.as_ptr(),
-                    remote.len() as libc::c_ulong,
-                    0,
-                )
+            let read = if ranges.len() <= STACK_IOV {
+                let mut stack =
+                    [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; STACK_IOV];
+                for (dst, &(addr, len)) in stack.iter_mut().zip(ranges.iter()) {
+                    *dst = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: len };
+                }
+                // SAFETY: Reads into `buf`, which outlives the call, from the process's memory.
+                unsafe {
+                    libc::process_vm_readv(
+                        self.pid,
+                        &local,
+                        1,
+                        stack.as_ptr(),
+                        ranges.len() as libc::c_ulong,
+                        0,
+                    )
+                }
+            } else {
+                let remote: Vec<libc::iovec> = ranges
+                    .iter()
+                    .map(|&(addr, len)| libc::iovec {
+                        iov_base: addr as *mut libc::c_void,
+                        iov_len: len,
+                    })
+                    .collect();
+                // SAFETY: Reads into `buf`, which outlives the call, from the process's memory.
+                unsafe {
+                    libc::process_vm_readv(
+                        self.pid,
+                        &local,
+                        1,
+                        remote.as_ptr(),
+                        remote.len() as libc::c_ulong,
+                        0,
+                    )
+                }
             };
             if read < 0 {
                 return Err(std::io::Error::last_os_error());

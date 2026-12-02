@@ -5,6 +5,7 @@
 
 struct device;
 struct virtio_extent;
+struct virtio_extent_dirty_run;
 struct vext_disk;
 
 /*
@@ -19,5 +20,11 @@ void vext_disk_remove(struct vext_disk *vd);
 void vext_disk_mark_dirty(struct vext_disk *vd, u64 offset, u64 len);
 /* Attaches or detaches `vd` on `vext`'s DAX window so `dax_operations->flush` reaches it. */
 void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd);
+/* Whether `vext` has a direct COMMIT_DIRTY virtqueue (F_COMMIT_VQ). */
+bool virtio_extent_has_commit_vq(struct virtio_extent *vext);
+/* Sends one COMMIT_DIRTY over `vext`'s direct commit virtqueue and waits for completion. */
+int virtio_extent_commit_dirty_vq(struct virtio_extent *vext,
+				  const struct virtio_extent_dirty_run *runs,
+				  unsigned int n_runs);
 
 #endif

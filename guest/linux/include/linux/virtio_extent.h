@@ -28,9 +28,10 @@
  * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982); 7 F_DISK (board 14870);
  * 8 deleted the request queues so every request goes over the stream, retiring F_STREAM (12),
  * F_STREAM_WINDOW (14), num_request_queues and max_segments (board 15014); 9 added
- * VIRTIO_EXTENT_COMMIT_DIRTY for F_DISK guest-tracked dirty runs.
+ * VIRTIO_EXTENT_COMMIT_DIRTY for F_DISK guest-tracked dirty runs; 10 added
+ * VIRTIO_EXTENT_F_COMMIT_VQ for direct ioeventfd/irqfd F_DISK COMMIT_DIRTY delivery.
  */
-#define VIRTIO_EXTENT_VERSION 9
+#define VIRTIO_EXTENT_VERSION 10
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -105,6 +106,11 @@
  * WRITE, FREE, ROOT, MAP and PRIVATE are refused. Offered with F_PMEM_WINDOW (board 14870).
  */
 #define VIRTIO_EXTENT_F_DISK 16
+/*
+ * cladefs: queue 0 is a direct F_DISK COMMIT_DIRTY split virtqueue handled directly by the extent
+ * daemon over KVM ioeventfd + irqfd, bypassing vsock on ordered disk flushes. Offered with F_DISK.
+ */
+#define VIRTIO_EXTENT_F_COMMIT_VQ 17
 
 #define VIRTIO_EXTENT_T_READ 1
 #define VIRTIO_EXTENT_T_WRITE 2
@@ -282,6 +288,17 @@ struct virtio_extent_commit {
 struct virtio_extent_dirty_run {
 	__le64 offset;
 	__le64 len;
+};
+
+/* F_COMMIT_VQ: OUT header on queue 0, followed by nr_runs * struct virtio_extent_dirty_run. */
+struct virtio_extent_vq_commit_req {
+	__le32 flags;
+	__le32 nr_runs;
+};
+
+/* F_COMMIT_VQ: IN response on queue 0 (0 or positive errno). */
+struct virtio_extent_vq_commit_resp {
+	__le32 status;
 };
 
 struct virtio_extent_root_len {

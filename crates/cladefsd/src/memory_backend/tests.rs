@@ -221,6 +221,7 @@ impl FakeVmm {
             offset: 0,
             page_size: page_size() as usize,
             pmem_id: None,
+            guest_phys_addr: Some(0),
         }];
         // Laid out after guest memory, one after another.
         let mut offset = size;
@@ -231,6 +232,7 @@ impl FakeVmm {
                 offset,
                 page_size: page_size() as usize,
                 pmem_id: Some(id.to_owned()),
+                guest_phys_addr: None,
             });
             offset += len;
         }
@@ -245,7 +247,7 @@ impl FakeVmm {
             match message {
                 ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                 ToVmm::Ready => break,
-                ToVmm::Persisted { .. } => panic!("persisted before ready"),
+                other => panic!("unexpected {other:?} before ready"),
             }
         }
         vmm
@@ -399,6 +401,9 @@ impl FakeVmm {
                 match message {
                     ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                     ToVmm::Persisted { result } => persisted.send(result).unwrap(),
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {}
                     ToVmm::Ready => panic!("ready twice"),
                 }
             }
@@ -1049,6 +1054,7 @@ fn apply_diff_files_overlays_sparse_diffs_before_serving() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&bad_stream, &bad_handshake, &[]).unwrap();
@@ -1131,6 +1137,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
@@ -1191,6 +1198,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream2, &handshake2, &[uffd2.as_raw_fd()]).unwrap();
@@ -1289,6 +1297,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
                 offset: 0,
                 page_size: ps as usize,
                 pmem_id: None,
+                guest_phys_addr: None,
             },
             GuestRegion {
                 base_host_virt_addr: base_b.as_ptr() as u64,
@@ -1296,6 +1305,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
                 offset: region_len,
                 page_size: ps as usize,
                 pmem_id: None,
+                guest_phys_addr: None,
             },
         ],
     };
@@ -1631,6 +1641,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: ram_end - 16 * ps,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: 17 * ps,
@@ -1638,6 +1649,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("a".into()),
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: 1u64 << 63,
@@ -1645,6 +1657,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("b".into()),
+            guest_phys_addr: None,
         },
     ];
     protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
@@ -1675,6 +1688,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: win_a.as_ptr() as u64,
@@ -1682,6 +1696,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 16 * ps,
             page_size: ps as usize,
             pmem_id: Some("dup".into()),
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: win_b.as_ptr() as u64,
@@ -1689,6 +1704,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 20 * ps,
             page_size: ps as usize,
             pmem_id: Some("dup".into()),
+            guest_phys_addr: None,
         },
     ];
     protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
@@ -1962,6 +1978,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     let body = serde_json::to_vec(&handshake).unwrap();
@@ -2642,6 +2659,7 @@ fn failed_multi_window_diff_overlay_leaves_base_cell_untouched() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream, &handshake, &[]).unwrap();
@@ -5057,4 +5075,341 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     let _ = release9_tx.send(());
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, Duration::from_secs(30)).unwrap();
+}
+
+/// Direct `vhost`-style `ioeventfd` + `irqfd` `F_DISK` commit virtqueue (`F_COMMIT_VQ`):
+/// verifies attach, normal `COMMIT_DIRTY` kick -> irqfd completion + persistence, hostile invalid
+/// flags returning `EINVAL` without terminating the VM, `SyncCommitQueue`, and `DetachCommitQueue`.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_commit_virtqueue_persists_dirty_runs_and_syncs_state() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    let ps = page_size();
+    let versions = Versions::of(&vec![0u8; (16 * ps) as usize], 0..0);
+    let disk_path = versions.dir.path().join("vq-commit-disk");
+    let window_size = 16 * ps;
+    let initial_size = 8 * ps;
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0u8; (4 * ps) as usize]).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(window_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "vq-commit-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", window_size)],
+    ));
+
+    // Custom map/reply router on `vmm.stream` so we can assert `CommitQueue*` replies directly.
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel::<ToVmm>();
+    let vmm_reader = vmm.clone();
+    std::thread::spawn(move || {
+        while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+            match message {
+                ToVmm::Map { id, region, entries } => vmm_reader.apply(id, region, &entries, &fds),
+                msg @ (ToVmm::CommitQueueAttached { .. }
+                | ToVmm::CommitQueueRefused { .. }
+                | ToVmm::CommitQueueState { .. }) => {
+                    let _ = cq_tx.send(msg);
+                }
+                ToVmm::Persisted { .. } | ToVmm::Ready => {}
+            }
+        }
+    });
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(initial_size));
+
+    // Allocate two eventfds: `kick` (ioeventfd) and `call` (irqfd).
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let kick_fd =
+        unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)) };
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let call_fd =
+        unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)) };
+
+    // Lay out split virtqueue (size 64) in guest RAM page 0..4 (GPA 0..4*ps).
+    let qsize = 64u16;
+    let desc_gpa = 0u64;
+    let avail_gpa = 1024u64;
+    let used_gpa = 2048u64;
+    let req_gpa = ps;
+    let runs_gpa = ps + 64;
+    let resp_gpa = ps + 256;
+    let ram = vmm.base.as_ptr();
+
+    // Hostile attach with overlapping rings must be refused.
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 100,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: desc_gpa + 16,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 100, .. }
+    ));
+
+    // Hostile attach with non-eventfd descriptors must be refused.
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: Creates a temporary pipe to verify non-eventfd rejection.
+    assert_eq!(unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: Owns the two fresh pipe descriptors.
+    let (pipe_r, pipe_w) =
+        unsafe { (OwnedFd::from_raw_fd(pipe_fds[0]), OwnedFd::from_raw_fd(pipe_fds[1])) };
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 101,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[pipe_r.as_raw_fd(), pipe_w.as_raw_fd()],
+    )
+    .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 101, .. }
+    ));
+    drop((pipe_r, pipe_w));
+
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 1,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueAttached { id: 1 }
+    );
+
+    let write_ram = |gpa: u64, bytes: &[u8]| {
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.add(gpa as usize), bytes.len())
+        };
+    };
+    let read_u32 = |gpa: u64| -> u32 {
+        let mut b = [0u8; 4];
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe { std::ptr::copy_nonoverlapping(ram.add(gpa as usize), b.as_mut_ptr(), 4) };
+        u32::from_le_bytes(b)
+    };
+    let read_u16 = |gpa: u64| -> u16 {
+        let mut b = [0u8; 2];
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe { std::ptr::copy_nonoverlapping(ram.add(gpa as usize), b.as_mut_ptr(), 2) };
+        u16::from_le_bytes(b)
+    };
+    let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&addr.to_le_bytes());
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        b[12..14].copy_from_slice(&flags.to_le_bytes());
+        b[14..16].copy_from_slice(&next.to_le_bytes());
+        write_ram(desc_gpa + u64::from(idx) * 16, &b);
+    };
+    let wait_irq = |fd: RawFd| {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: Polls our owned `call_fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        assert!(rc > 0, "timed out waiting for commit virtqueue irqfd");
+        let mut count = 0u64;
+        // SAFETY: Reads 8-byte counter from our owned `call_fd`.
+        assert_eq!(unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) }, 8);
+        assert!(count >= 1);
+    };
+    let kick = |fd: RawFd| {
+        let one = 1u64;
+        // SAFETY: Writes 8-byte increment to our owned `kick_fd`.
+        assert_eq!(unsafe { libc::write(fd, (&one as *const u64).cast(), 8) }, 8);
+    };
+
+    // Write `0xAB` to disk page 1 and `0xCD` to disk page 3, then submit via queue 0.
+    let disk_base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the disk window mapping.
+    unsafe {
+        std::ptr::write_bytes(disk_base.add(ps as usize), 0xAB, ps as usize);
+        std::ptr::write_bytes(disk_base.add((3 * ps) as usize), 0xCD, ps as usize);
+    }
+    let mut hdr = [0u8; 8];
+    hdr[0..4].copy_from_slice(
+        &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+    );
+    hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+    write_ram(req_gpa, &hdr);
+    let mut runs_raw = [0u8; 32];
+    runs_raw[0..8].copy_from_slice(&ps.to_le_bytes());
+    runs_raw[8..16].copy_from_slice(&ps.to_le_bytes());
+    runs_raw[16..24].copy_from_slice(&(3 * ps).to_le_bytes());
+    runs_raw[24..32].copy_from_slice(&ps.to_le_bytes());
+    write_ram(runs_gpa, &runs_raw);
+    write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+    put_desc(0, req_gpa, 8, 1, 1);
+    put_desc(1, runs_gpa, 32, 1, 2);
+    put_desc(2, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 4, &0u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &1u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 1);
+    assert_eq!(read_u32(used_gpa + 4), 0);
+    assert_eq!(read_u32(used_gpa + 8), 4);
+    assert_eq!(read_u32(resp_gpa), 0);
+
+    // Hostile request with unknown flags must return EINVAL without killing the VM.
+    let mut bad_hdr = [0u8; 8];
+    bad_hdr[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+    bad_hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
+    write_ram(req_gpa, &bad_hdr);
+    write_ram(resp_gpa, &0u32.to_le_bytes());
+    put_desc(3, req_gpa, 8, 1, 4);
+    put_desc(4, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 6, &3u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &2u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 2);
+    assert_eq!(read_u32(resp_gpa), cladefs_core::Errno::EINVAL.raw().cast_unsigned());
+
+    // Hostile request with unaligned dirty run must return EINVAL without panicking flush worker.
+    let mut unaligned_hdr = [0u8; 8];
+    unaligned_hdr[0..4].copy_from_slice(
+        &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+    );
+    unaligned_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut unaligned_run = [0u8; 16];
+    unaligned_run[0..8].copy_from_slice(&ps.to_le_bytes());
+    unaligned_run[8..16].copy_from_slice(&(ps - 512).to_le_bytes());
+    write_ram(req_gpa, &unaligned_hdr);
+    write_ram(runs_gpa, &unaligned_run);
+    write_ram(resp_gpa, &0u32.to_le_bytes());
+    put_desc(5, req_gpa, 8, 1, 6);
+    put_desc(6, runs_gpa, 16, 1, 7);
+    put_desc(7, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 8, &5u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &3u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 3);
+    assert_eq!(read_u32(resp_gpa), cladefs_core::Errno::EINVAL.raw().cast_unsigned());
+
+    // SyncCommitQueue must return exact ring indices (3, 3) and report the dirty response page.
+    let resp_page = resp_gpa & !(ps - 1);
+    protocol::send(&vmm.stream, &FromVmm::SyncCommitQueue { id: 2, device: "root".into() }, &[])
+        .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueState {
+            id: 2,
+            next_avail: 3,
+            next_used: 3,
+            dirty_pages: vec![resp_page],
+            dirty_all: false,
+        }
+    );
+    // DetachCommitQueue with no further writes reports empty dirty_pages.
+    protocol::send(&vmm.stream, &FromVmm::DetachCommitQueue { id: 3, device: "root".into() }, &[])
+        .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueState {
+            id: 3,
+            next_avail: 3,
+            next_used: 3,
+            dirty_pages: Vec::new(),
+            dirty_all: false,
+        }
+    );
+
+    // DetachCommitQueue on an already-detached device must be refused rather than returning zeros.
+    protocol::send(&vmm.stream, &FromVmm::DetachCommitQueue { id: 30, device: "root".into() }, &[])
+        .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 30, .. }
+    ));
+
+    // Re-attach and inject an impossible avail_idx advance (> queue size); Sync must refuse it
+    // and mark the backend broken so the VM cannot resume with a dead worker.
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 4,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 3,
+            next_used: 3,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueAttached { id: 4 }
+    );
+    write_ram(avail_gpa + 2, &(3u16 + qsize + 5).to_le_bytes());
+    protocol::send(&vmm.stream, &FromVmm::SyncCommitQueue { id: 5, device: "root".into() }, &[])
+        .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 5, .. }
+    ));
+
+    // Vm must terminate on its own with an error once `vq_broken` is set on Sync drain failure
+    // (without the VMM closing its socket), preventing a failed snapshot from resuming a dead VQ.
+    assert!(joined_within(serving, std::time::Duration::from_secs(30)).is_err());
+
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0xABu8; ps as usize]);
+    assert_eq!(reopened.read(3 * ps, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0xCDu8; ps as usize]);
 }

@@ -22,10 +22,12 @@
 #include <linux/kthread.h>
 #include <linux/memremap.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/rcupdate.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
@@ -151,6 +153,14 @@ struct virtio_extent {
 	struct vext_window window;
 	/* cladefs: its requests' vsock stream (boards 14663, 15014). */
 	struct vext_stream stream;
+	/* cladefs: direct F_DISK COMMIT_DIRTY virtqueue (F_COMMIT_VQ), NULL if not offered. */
+	struct virtqueue *commit_vq;
+	struct mutex commit_vq_mutex;
+	spinlock_t commit_vq_lock;
+	struct completion commit_vq_done;
+	bool commit_vq_dead;
+	void *commit_buf;
+	struct virtio_extent_vq_commit_resp *commit_resp;
 	/*
 	 * cladefs: its disk, if its window is its cell's block device (F_DISK, board 14870), which
 	 * `disk_work` adds once the kernel has booted (vext_booted): the disk asks the device's stream
@@ -531,12 +541,23 @@ static void vext_stream_shutdown(struct vext_stream *stream)
 	mutex_unlock(&stream->sock_lock);
 }
 
+static void vext_commit_vq_kill(struct virtio_extent *vext)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vext->commit_vq_lock, flags);
+	WRITE_ONCE(vext->commit_vq_dead, true);
+	complete_all(&vext->commit_vq_done);
+	spin_unlock_irqrestore(&vext->commit_vq_lock, flags);
+}
+
 static void vext_stream_fail(struct virtio_extent *vext, int err)
 {
 	struct vext_stream *stream = &vext->stream;
 	unsigned long flags;
 	bool first;
 
+	vext_commit_vq_kill(vext);
 	spin_lock_irqsave(&stream->lock, flags);
 	first = !stream->error;
 	if (first)
@@ -1564,9 +1585,11 @@ static int vext_read_config(struct virtio_extent *vext)
 	virtio_cread_le(vdev, struct virtio_extent_config, max_extent, &config->max_extent);
 	/* cladefs: set as the device opens, and never changed (doc-13). */
 	config->private_max = 0;
+#if IS_ENABLED(CONFIG_FS_DAX)
 	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX) ||
 	    virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW))
 		virtio_cread_le(vdev, struct virtio_extent_config, private_max, &config->private_max);
+#endif
 	/* cladefs: every request goes over the vsock stream (boards 14663, 15014). */
 	virtio_cread_le(vdev, struct virtio_extent_config, stream_port, &config->stream_port);
 	if (!config->stream_port || config->stream_port == VMADDR_PORT_ANY)
@@ -1824,6 +1847,90 @@ void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd)
 static void vext_stats_work(struct work_struct *work);
 static void vext_disk_work(struct work_struct *work);
 
+static void vext_commit_vq_done(struct virtqueue *vq)
+{
+	struct virtio_extent *vext = vq->vdev->priv;
+	unsigned long flags;
+	unsigned int len;
+
+	spin_lock_irqsave(&vext->commit_vq_lock, flags);
+	while (virtqueue_get_buf(vq, &len))
+		complete(&vext->commit_vq_done);
+	spin_unlock_irqrestore(&vext->commit_vq_lock, flags);
+}
+
+bool virtio_extent_has_commit_vq(struct virtio_extent *vext)
+{
+	return vext->commit_vq != NULL && !READ_ONCE(vext->commit_vq_dead);
+}
+
+int virtio_extent_commit_dirty_vq(struct virtio_extent *vext,
+				  const struct virtio_extent_dirty_run *runs,
+				  unsigned int n_runs)
+{
+	const size_t hdr_len = sizeof(struct virtio_extent_vq_commit_req);
+	const size_t max_runs = (PAGE_SIZE - hdr_len) / sizeof(*runs);
+	struct virtio_extent_vq_commit_req *req;
+	struct scatterlist out_sg, in_sg;
+	struct scatterlist *sgs[2] = { &out_sg, &in_sg };
+	size_t payload_len;
+	unsigned long flags;
+	u64 started;
+	int err;
+
+	if (!vext->commit_vq || READ_ONCE(vext->commit_vq_dead))
+		return -ENODEV;
+	if (n_runs > max_runs)
+		return -E2BIG;
+
+	mutex_lock(&vext->commit_vq_mutex);
+	started = ktime_get_ns();
+	vext_busy_begin(vext);
+
+	req = vext->commit_buf;
+	req->flags = cpu_to_le32(VIRTIO_EXTENT_COMMIT_DIRTY);
+	req->nr_runs = cpu_to_le32(n_runs);
+	payload_len = (size_t)n_runs * sizeof(*runs);
+	if (payload_len > 0)
+		memcpy((u8 *)vext->commit_buf + hdr_len, runs, payload_len);
+	vext->commit_resp->status = cpu_to_le32(EIO);
+
+	sg_init_one(&out_sg, vext->commit_buf, hdr_len + payload_len);
+	sg_init_one(&in_sg, vext->commit_resp, sizeof(*vext->commit_resp));
+
+	spin_lock_irqsave(&vext->commit_vq_lock, flags);
+	if (vext->commit_vq_dead || virtqueue_is_broken(vext->commit_vq)) {
+		WRITE_ONCE(vext->commit_vq_dead, true);
+		complete_all(&vext->commit_vq_done);
+		spin_unlock_irqrestore(&vext->commit_vq_lock, flags);
+		err = -ESHUTDOWN;
+		goto out_busy;
+	}
+	reinit_completion(&vext->commit_vq_done);
+	err = virtqueue_add_sgs(vext->commit_vq, sgs, 1, 1, vext, GFP_NOIO);
+	if (!err && unlikely(!virtqueue_kick(vext->commit_vq))) {
+		WRITE_ONCE(vext->commit_vq_dead, true);
+		complete_all(&vext->commit_vq_done);
+		err = -EIO;
+	}
+	spin_unlock_irqrestore(&vext->commit_vq_lock, flags);
+	if (err)
+		goto out_busy;
+
+	wait_for_completion(&vext->commit_vq_done);
+	if (READ_ONCE(vext->commit_vq_dead))
+		err = -ESHUTDOWN;
+	else
+		err = -(int)le32_to_cpu(vext->commit_resp->status);
+
+out_busy:
+	vext_busy_end(vext);
+	atomic64_inc(&vext->requests[VIRTIO_EXTENT_T_COMMIT]);
+	atomic64_add(ktime_get_ns() - started, &vext->request_ns[VIRTIO_EXTENT_T_COMMIT]);
+	mutex_unlock(&vext->commit_vq_mutex);
+	return err;
+}
+
 static int vext_probe(struct virtio_device *vdev)
 {
 	struct virtio_extent *vext;
@@ -1839,6 +1946,9 @@ static int vext_probe(struct virtio_device *vdev)
 	vdev->priv = vext;
 	spin_lock_init(&vext->changed_lock);
 	spin_lock_init(&vext->busy_lock);
+	spin_lock_init(&vext->commit_vq_lock);
+	mutex_init(&vext->commit_vq_mutex);
+	init_completion(&vext->commit_vq_done);
 	mutex_init(&vext->stats_lock);
 	INIT_WORK(&vext->stats_work, vext_stats_work);
 	INIT_WORK(&vext->disk_work, vext_disk_work);
@@ -1850,13 +1960,29 @@ static int vext_probe(struct virtio_device *vdev)
 	if (err)
 		return err;
 #endif
-	/*
-	 * cladefs: no request queues, yet the transport sets up the configuration-change MSI-X
-	 * interrupt (for resize and stats) inside find_vqs (board 15014).
-	 */
-	err = virtio_find_vqs(vdev, 0, NULL, NULL, NULL);
-	if (err)
-		return err;
+#if IS_ENABLED(CONFIG_FS_DAX)
+	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_COMMIT_VQ)) {
+		vext->commit_buf = devm_kzalloc(&vdev->dev, PAGE_SIZE, GFP_KERNEL);
+		vext->commit_resp = devm_kzalloc(&vdev->dev, sizeof(*vext->commit_resp), GFP_KERNEL);
+		if (!vext->commit_buf || !vext->commit_resp)
+			return -ENOMEM;
+		vext->commit_vq = virtio_find_single_vq(vdev, vext_commit_vq_done, "commit");
+		if (IS_ERR(vext->commit_vq)) {
+			err = PTR_ERR(vext->commit_vq);
+			vext->commit_vq = NULL;
+			return err;
+		}
+	} else
+#endif
+	{
+		/*
+		 * cladefs: no request queues, yet the transport sets up the configuration-change
+		 * MSI-X interrupt (for resize and stats) inside find_vqs (board 15014).
+		 */
+		err = virtio_find_vqs(vdev, 0, NULL, NULL, NULL);
+		if (err)
+			return err;
+	}
 	/* cladefs: its requests' stream (boards 14663, 15014). */
 	err = vext_stream_start(vext);
 	if (err) {
@@ -1889,8 +2015,10 @@ static int vext_probe(struct virtio_device *vdev)
 	mutex_lock(&devices_lock);
 	list_add(&vext->node, &devices);
 	/* cladefs: its disk now, if the kernel booted; else once it has (vext_boot_done). */
+#if IS_ENABLED(CONFIG_FS_DAX)
 	if (vext_booted && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
 		schedule_work(&vext->disk_work);
+#endif
 	mutex_unlock(&devices_lock);
 	dev_info(&vdev->dev, "extent store \"%s\", cell %llx, requests over vsock port %u%s\n",
 		 vext->config.tag, vext->config.cell, vext->config.stream_port,
@@ -2032,10 +2160,12 @@ static void vext_reset(struct virtio_device *vdev)
 {
 	struct virtio_extent *vext = vdev->priv;
 
+	vext_commit_vq_kill(vext);
 	vext_stream_close(vext);
 	flush_work(&vext->stats_work);
 	virtio_reset_device(vdev);
 	vdev->config->del_vqs(vdev);
+	vext->commit_vq = NULL;
 	cancel_work_sync(&vext->stats_work);
 }
 
@@ -2047,6 +2177,11 @@ static void vext_remove(struct virtio_device *vdev)
 	mutex_lock(&devices_lock);
 	list_del(&vext->node);
 	mutex_unlock(&devices_lock);
+	/*
+	 * cladefs: wake any waiter blocked on the direct commit virtqueue before `del_gendisk`
+	 * drains in-flight bios (remaining flushes during unbind use the still-open vsock stream).
+	 */
+	vext_commit_vq_kill(vext);
 	/* cladefs: its disk first, whose bios go on using the device (board 14870). */
 	cancel_work_sync(&vext->disk_work);
 	vext_disk_remove(vext->disk);
@@ -2082,6 +2217,7 @@ static const unsigned int vext_features[] = {
 	VIRTIO_EXTENT_F_GRANT,
 #if IS_ENABLED(CONFIG_FS_DAX)
 	VIRTIO_EXTENT_F_DISK,
+	VIRTIO_EXTENT_F_COMMIT_VQ,
 #endif
 };
 
@@ -2127,13 +2263,17 @@ module_exit(vext_exit);
  */
 static int __init vext_boot_done(void)
 {
+#if IS_ENABLED(CONFIG_FS_DAX)
 	struct virtio_extent *vext;
+#endif
 
 	mutex_lock(&devices_lock);
 	vext_booted = true;
+#if IS_ENABLED(CONFIG_FS_DAX)
 	list_for_each_entry(vext, &devices, node)
 		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK))
 			schedule_work(&vext->disk_work);
+#endif
 	mutex_unlock(&devices_lock);
 	return 0;
 }

@@ -191,6 +191,7 @@ impl BackendMemory {
             offset: 0,
             page_size: cladefs::pages::page_size() as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
@@ -300,7 +301,10 @@ impl BackendMemory {
                                 break;
                             }
                         }
-                        ToVmm::Ready => break,
+                        ToVmm::Ready
+                        | ToVmm::CommitQueueAttached { .. }
+                        | ToVmm::CommitQueueRefused { .. }
+                        | ToVmm::CommitQueueState { .. } => break,
                     }
                 }
                 reader_lost.store(true, Ordering::Release);

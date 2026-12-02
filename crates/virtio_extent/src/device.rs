@@ -77,6 +77,8 @@ pub enum Error {
     ReopenWindow(String, cladefs::Error),
     #[error("Extent device {0}: remapping its DAX window after reopen: {1}")]
     ReopenMappings(String, cladefs::Errno),
+    #[error("Extent device {0}: direct commit virtqueue: {1}")]
+    CommitQueue(String, String),
     #[error("Extent device {0}: listening for its guest's stream at {1}: {2}")]
     StreamListener(String, String, std::io::Error),
     #[error("Extent device {0}: the extent daemon serving its guest's stream: {1}")]
@@ -222,6 +224,8 @@ pub enum ReleaseError {
          whose cells aren't handed over"
     )]
     PmemWindow(String),
+    #[error("Extent device {0}: detaching its direct commit virtqueue before release: {1}")]
+    CommitQueue(String, String),
 }
 
 /// Errors activating a device.
