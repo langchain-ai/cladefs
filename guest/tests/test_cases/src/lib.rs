@@ -15,6 +15,8 @@ pub mod encrypted;
 
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_cold_fork;
+use test_dax_disk_cold_fork::TestDaxDiskColdFork;
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_resize;
@@ -175,6 +177,7 @@ pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new("dax-disk-cold-fork", &[Tag::Manual], Box::new(TestDaxDiskColdFork)),
         TestCase::new(
             "dax-disk-import-xfs",
             &[Tag::E2e, Tag::Kernel, Tag::Nightly],
