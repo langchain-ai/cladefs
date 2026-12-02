@@ -566,17 +566,28 @@ fn spawn(
         fs::create_dir_all(&disk_root)?;
         command.env("CLADEFSD_ROOTS", &disk_root);
     }
-    let daemon = command.envs(env.iter().copied()).stderr(log).spawn()?;
-    test_setup.register_cleanup_pid(daemon.id());
+    let mut daemon = command.envs(env.iter().copied()).stderr(log).spawn()?;
+    let pid = daemon.id();
+    let stop_on_err = |daemon: &mut std::process::Child| {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match control(socket) {
             Ok(_) => {
-                give_to_the_jail(socket)?;
+                if let Err(err) = give_to_the_jail(socket) {
+                    stop_on_err(&mut daemon);
+                    return Err(err);
+                }
+                test_setup.register_cleanup_pid(pid);
                 return Ok(daemon);
             }
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Err(err) => return Err(anyhow::anyhow!("the daemon {name}: {err:#}")),
+            Err(err) => {
+                stop_on_err(&mut daemon);
+                return Err(anyhow::anyhow!("the daemon {name}: {err:#}"));
+            }
         }
     }
 }

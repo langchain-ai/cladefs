@@ -1508,6 +1508,12 @@ impl OpenCell {
         upload_wait(epoch).run_async(waited).await.map_err(upload_errno)
     }
 
+    /// Whether `Commit::Ordered` waits for remote Fast WAL durability (`Fsync::FastWal`, doc-29).
+    pub fn waits_for_fast_wal(&self) -> bool {
+        self.uploader.as_ref().and_then(|uploader| uploader.fast_wal_fsync())
+            == Some(bucket_cell::layout::Fsync::FastWal)
+    }
+
     /// The root as of the last commit, empty if none set one (`ROOT`).
     pub fn root(&self) -> Result<Vec<u8>> {
         self.halt.check()?;

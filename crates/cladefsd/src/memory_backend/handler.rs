@@ -1351,6 +1351,11 @@ struct CommitQueueHandle {
     ctrl_bell: Arc<Bell>,
     reply_bell: Arc<Bell>,
     fast_path: Arc<Mutex<VqDiskFastPath>>,
+    stop_flag: Arc<AtomicBool>,
+    /// Held by `write_vq_completion` across guest memory writes; once locked and set to `true`
+    /// during stop/revocation, no old worker can still be writing into or start writing into guest
+    /// memory.
+    publish_gate: Arc<Mutex<bool>>,
     stopped: bool,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1364,6 +1369,10 @@ impl CommitQueueHandle {
             return;
         }
         self.stopped = true;
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut gate) = self.publish_gate.try_lock() {
+            *gate = true;
+        }
         {
             let mut fp = self.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
             fp.revoked = true;
@@ -2507,7 +2516,17 @@ impl Vm {
             return Ok(Err(Errno::EIO));
         }
         self.harvest_disk_outcomes(index)?;
-        let (disk_id, blocks, disk_size, nb, commit_gen, dirty, pending_discards_empty, budget) = {
+        let (
+            disk_id,
+            blocks,
+            disk_size,
+            nb,
+            commit_gen,
+            dirty,
+            pending_discards_empty,
+            budget,
+            waits_for_fast_wal,
+        ) = {
             let disk = self.regions[index].disk_mut().expect("disk verified above");
             if disk.failed {
                 return Ok(Err(Errno::EIO));
@@ -2523,6 +2542,7 @@ impl Vm {
                 std::mem::take(&mut disk.dirty),
                 disk.pending_discards.is_empty(),
                 disk.private_budget_pages,
+                disk.cell.waits_for_fast_wal(),
             )
         };
         let described = self.regions[index].described.clone();
@@ -2590,11 +2610,14 @@ impl Vm {
             }
         };
         let total_bytes: u64 = runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
-        let can_async = is_guest_runs
-            && !sync
-            && pending_discards_empty
-            && budget > 0
-            && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64;
+        let can_async = disk_commit_can_async(
+            is_guest_runs,
+            sync,
+            waits_for_fast_wal,
+            pending_discards_empty,
+            budget,
+            total_bytes,
+        );
         if can_async {
             if runs.is_empty() {
                 self.commit_runs_buf = runs;
@@ -2876,7 +2899,7 @@ impl Vm {
             return Ok(());
         }
         self.wait_for_flush_condition(|s| {
-            s.in_flight != Some(disk_id) && !s.queue.iter().any(|(c, _)| c.disk_id == disk_id)
+            s.in_flight != Some(disk_id) && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
         })?;
         self.harvest_disk_outcomes(index)
     }
@@ -3497,6 +3520,9 @@ impl Vm {
         #[cfg(target_os = "linux")]
         {
             self.revoke_commit_queue(index);
+            if self.vq_broken.load(Ordering::Acquire) {
+                return Err("commit queue revocation failed".into());
+            }
             if !self.drain_inflight_faults()? {
                 return Ok(Err(Errno::EIO));
             }
@@ -3823,8 +3849,49 @@ impl Vm {
                 self.failed_commit_queues.insert(handle.device.clone());
                 self.revoked_commit_queues.remove(&handle.device);
                 handle.signal_stop();
+                self.quiesce_commit_queue_publish(&handle);
                 let _ = handle.thread.take();
                 self.vq_broken.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Acquires `handle.publish_gate` and marks it stopped while continuing to serve UFFD faults
+    /// if an in-progress `write_vq_completion` faulted on a lazy guest page, guaranteeing that no
+    /// old worker can write response/used bytes into guest memory after queue retirement.
+    #[cfg(target_os = "linux")]
+    fn quiesce_commit_queue_publish(&mut self, handle: &CommitQueueHandle) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match handle.publish_gate.try_lock() {
+                Ok(mut stopped) => {
+                    *stopped = true;
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    *poisoned.into_inner() = true;
+                    return;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        log::warn!(
+                            "cladefsd: timed out quiescing in-progress commit queue completion \
+                             write for {:?}",
+                            handle.device
+                        );
+                        return;
+                    }
+                    // Serve any pending UFFD fault in case `write_mem` faulted on a lazy RAM page.
+                    match &self.filling {
+                        Filling::Faults(uffd) => match uffd.next(1, None) {
+                            Ok(Next::Fault(fault)) => {
+                                let _ = self.fault_sync(fault);
+                            }
+                            _ => {}
+                        },
+                        Filling::Eager => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
             }
         }
     }
@@ -4077,6 +4144,7 @@ impl Vm {
             Err(err) => {
                 self.failed_commit_queues.insert(device.to_owned());
                 handle.signal_stop();
+                self.quiesce_commit_queue_publish(&handle);
                 let _ = handle.thread.take();
                 self.vq_broken.store(true, Ordering::Release);
                 Err(err)
@@ -4175,6 +4243,8 @@ impl Vm {
             bound_disk_id,
             active: initial_state,
         }));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let publish_gate = Arc::new(Mutex::new(false));
         let worker_cfg = CommitVqWorkerConfig {
             region_index,
             peer,
@@ -4194,6 +4264,8 @@ impl Vm {
             vq_slow_tx: self.vq_slow_tx.clone(),
             fast_path: fast_path.clone(),
             vq_broken: self.vq_broken.clone(),
+            stop_flag: stop_flag.clone(),
+            publish_gate: publish_gate.clone(),
         };
         let thread = std::thread::Builder::new()
             .name(format!("cladefsd commit-vq {device}"))
@@ -4208,6 +4280,8 @@ impl Vm {
             ctrl_bell,
             reply_bell,
             fast_path,
+            stop_flag,
+            publish_gate,
             stopped: false,
             thread: Some(thread),
         });
@@ -8731,9 +8805,14 @@ struct DiskOutcome {
 /// Shared state between `Vm` and the async flush thread of [`CommitWorker`].
 #[cfg(target_os = "linux")]
 struct FlushState<B = Arc<BlockDevice>> {
-    queue: std::collections::VecDeque<(QueuedCommit<B>, Instant)>,
+    /// Queued `(commit, enqueued_at, seq, urgent)` entries.
+    queue: std::collections::VecDeque<(QueuedCommit<B>, Instant, u64, bool)>,
     queued_bytes: usize,
     urgent_flush: usize,
+    urgent_queued: usize,
+    next_seq: u64,
+    enqueued_seq: HashMap<u64, u64>,
+    flushed_seq: HashMap<u64, u64>,
     #[cfg(test)]
     waiting_linger: bool,
     in_flight: Option<u64>,
@@ -8753,6 +8832,10 @@ impl<B> Default for FlushState<B> {
             queue: std::collections::VecDeque::new(),
             queued_bytes: 0,
             urgent_flush: 0,
+            urgent_queued: 0,
+            next_seq: 1,
+            enqueued_seq: HashMap::new(),
+            flushed_seq: HashMap::new(),
             #[cfg(test)]
             waiting_linger: false,
             in_flight: None,
@@ -8772,6 +8855,10 @@ struct FlushShared<B = Arc<BlockDevice>> {
     state: Mutex<FlushState<B>>,
     condvar: Condvar,
     bell: Arc<Bell>,
+    /// Dedicated per-VQ-worker wakeup pipes (stored as `Weak` and pruned on ring) so `Vm` drain
+    /// waiters consuming `bell` or another disk's VQ worker can never steal a wakeup from a
+    /// `CommitVqWorker` waiting for a durable Fast WAL flush.
+    vq_bells: Mutex<Vec<std::sync::Weak<Bell>>>,
 }
 
 /// RAII guard registering an active drain/fence/backpressure waiter so `flush_thread` bypasses
@@ -8792,13 +8879,33 @@ impl<B> Drop for UrgentFlushGuard<'_, B> {
 
 #[cfg(target_os = "linux")]
 enum TryEnqueue<B = Arc<BlockDevice>> {
-    Enqueued,
+    Enqueued(u64),
     DiskFailed,
     QueueFull(QueuedCommit<B>),
 }
 
 #[cfg(target_os = "linux")]
 impl<B> FlushShared<B> {
+    fn subscribe_vq_bell(&self) -> Result<Arc<Bell>, String> {
+        let bell = Arc::new(Bell::new().map_err(|err| format!("a flush vq bell pipe: {err}"))?);
+        let mut bells = self.vq_bells.lock().unwrap_or_else(PoisonError::into_inner);
+        bells.retain(|w| w.strong_count() > 0);
+        bells.push(Arc::downgrade(&bell));
+        Ok(bell)
+    }
+
+    fn ring_all(&self) {
+        self.bell.ring();
+        let mut bells = self.vq_bells.lock().unwrap_or_else(PoisonError::into_inner);
+        bells.retain(|w| match w.upgrade() {
+            Some(b) => {
+                b.ring();
+                true
+            }
+            None => false,
+        });
+    }
+
     fn enter_urgent(&self) -> UrgentFlushGuard<'_, B> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.urgent_flush += 1;
@@ -8838,10 +8945,47 @@ impl<B> FlushShared<B> {
         Ok(!s.failed_disks.contains(&disk_id))
     }
 
+    /// Returns `Ok(Ok(Some(seq)))` if `disk_id` has an un-flushed commit up to `seq`,
+    /// `Ok(Ok(None))` if all commits for `disk_id` are already flushed, `Ok(Err(()))` if
+    /// `disk_id` failed, or `Err` if the flush worker closed/panicked.
+    fn pending_seq(&self, disk_id: u64) -> Result<Result<Option<u64>, ()>, String> {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.panicked || s.closed {
+            return Err("disk commit worker closed or panicked".into());
+        }
+        if s.failed_disks.contains(&disk_id) {
+            return Ok(Err(()));
+        }
+        let enq = s.enqueued_seq.get(&disk_id).copied().unwrap_or(0);
+        let flushed = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
+        if enq > flushed { Ok(Ok(Some(enq))) } else { Ok(Ok(None)) }
+    }
+
+    /// Returns the highest flushed sequence for `disk_id`, or `Ok(Err(()))` if `disk_id` failed,
+    /// or `Err` if the flush worker panicked or closed.
+    fn poll_flushed_seq(&self, disk_id: u64) -> Result<Result<u64, ()>, String> {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.panicked || s.closed {
+            return Err("disk commit worker closed or panicked".into());
+        }
+        if s.failed_disks.contains(&disk_id) {
+            return Ok(Err(()));
+        }
+        Ok(Ok(s.flushed_seq.get(&disk_id).copied().unwrap_or(0)))
+    }
+
     /// Non-blocking bounded enqueue used by `CommitVqWorker` fast path: enqueues immediately if
     /// within backpressure limits, returns `QueueFull(commit)` if the caller should fall back to
     /// `Vm` backpressure waiting, or `DiskFailed` if `commit.disk_id` already failed.
-    fn try_enqueue_bounded(&self, commit: QueuedCommit<B>) -> Result<TryEnqueue<B>, String> {
+    ///
+    /// When `urgent` is true (`Fsync::FastWal`), marks the queued entry urgent so `flush_thread`
+    /// bypasses `DISK_FLUSH_COALESCE_WINDOW` immediately while still coalescing any commits that
+    /// arrive while a flush is already in flight.
+    fn try_enqueue_bounded(
+        &self,
+        commit: QueuedCommit<B>,
+        urgent: bool,
+    ) -> Result<TryEnqueue<B>, String> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
             let mut pool_cap = s.buf_pool_cap;
@@ -8863,16 +9007,23 @@ impl<B> FlushShared<B> {
         if !within_cap {
             return Ok(TryEnqueue::QueueFull(commit));
         }
+        let seq = s.next_seq;
+        s.next_seq = s.next_seq.saturating_add(1);
+        s.enqueued_seq.insert(commit.disk_id, seq);
         s.queued_bytes = s.queued_bytes.saturating_add(len);
-        s.queue.push_back((commit, Instant::now()));
-        if s.urgent_flush > 0
+        if urgent {
+            s.urgent_queued += 1;
+        }
+        s.queue.push_back((commit, Instant::now(), seq, urgent));
+        if urgent
+            || s.urgent_flush > 0
             || s.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
             || s.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
             || s.queue.len() == 1
         {
             self.condvar.notify_one();
         }
-        Ok(TryEnqueue::Enqueued)
+        Ok(TryEnqueue::Enqueued(seq))
     }
 }
 
@@ -8915,36 +9066,43 @@ impl<B> FlushState<B> {
     fn linger_remaining(&self, now: Instant, coalesce_window: Duration) -> Option<Duration> {
         if self.closed
             || self.urgent_flush > 0
+            || self.urgent_queued > 0
             || self.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
             || self.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
         {
             return None;
         }
-        let (_, since) = self.queue.front()?;
+        let (_, since, _, _) = self.queue.front()?;
         let deadline = *since + coalesce_window;
         deadline.checked_duration_since(now).filter(|d| !d.is_zero())
     }
 
     /// Pops every queued commit belonging to the front entry's disk into `batch`, preserving each
     /// surviving entry's original enqueue timestamp (board 15519, board 15530, review 345).
-    fn pop_target_batch(&mut self, batch: &mut Vec<QueuedCommit<B>>) -> Option<(u64, usize)> {
-        let (front, _) = self.queue.front()?;
+    /// Returns `(disk_id, batch_bytes, max_seq)`.
+    fn pop_target_batch(&mut self, batch: &mut Vec<QueuedCommit<B>>) -> Option<(u64, usize, u64)> {
+        let (front, _, _, _) = self.queue.front()?;
         let target = front.disk_id;
         batch.clear();
         let mut batch_bytes = 0usize;
+        let mut max_seq = 0u64;
         let mut kept = std::collections::VecDeque::with_capacity(self.queue.len());
-        while let Some((item, enqueued_at)) = self.queue.pop_front() {
+        while let Some((item, enqueued_at, seq, urgent)) = self.queue.pop_front() {
             if item.disk_id == target {
                 let len = item.bytes.len();
                 self.queued_bytes = self.queued_bytes.saturating_sub(len);
+                if urgent {
+                    self.urgent_queued = self.urgent_queued.saturating_sub(1);
+                }
                 batch_bytes = batch_bytes.saturating_add(len);
+                max_seq = max_seq.max(seq);
                 batch.push(item);
             } else {
-                kept.push_back((item, enqueued_at));
+                kept.push_back((item, enqueued_at, seq, urgent));
             }
         }
         self.queue = kept;
-        Some((target, batch_bytes))
+        Some((target, batch_bytes, max_seq))
     }
 }
 
@@ -9051,6 +9209,7 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             state: Mutex::new(FlushState::default()),
             condvar: Condvar::new(),
             bell: flush_bell,
+            vq_bells: Mutex::new(Vec::new()),
         });
         let flush_worker = flush.clone();
         // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
@@ -9071,14 +9230,14 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                             s.in_flight_bytes = 0;
                             self.shared.condvar.notify_all();
                         }
-                        self.shared.bell.ring();
+                        self.shared.ring_all();
                     }
                 }
                 let mut guard = FlushExitGuard { shared: flush_worker.clone(), clean: false };
                 let mut coalesce_buf = Vec::new();
                 let mut batch: Vec<QueuedCommit<B>> = Vec::new();
                 loop {
-                    let disk_id = {
+                    let (disk_id, max_seq) = {
                         let mut s =
                             flush_worker.state.lock().unwrap_or_else(PoisonError::into_inner);
                         while s.queue.is_empty() && !s.closed {
@@ -9104,7 +9263,8 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                                 s.waiting_linger = false;
                             }
                         }
-                        let Some((target, batch_bytes)) = s.pop_target_batch(&mut batch) else {
+                        let Some((target, batch_bytes, max_seq)) = s.pop_target_batch(&mut batch)
+                        else {
                             // `s.closed && s.queue.is_empty()`
                             break;
                         };
@@ -9115,12 +9275,12 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                             }
                             s.buf_pool_cap = pool_cap;
                             flush_worker.condvar.notify_all();
-                            flush_worker.bell.ring();
+                            flush_worker.ring_all();
                             continue;
                         }
                         s.in_flight = Some(target);
                         s.in_flight_bytes = batch_bytes;
-                        target
+                        (target, max_seq)
                     };
                     let res = run_flush(&mut coalesce_buf, &batch);
                     {
@@ -9136,6 +9296,8 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                         match res {
                             Ok(stats) => {
                                 s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                                let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
+                                s.flushed_seq.insert(disk_id, prev.max(max_seq));
                             }
                             Err(err) => {
                                 s.failed_disks.insert(disk_id);
@@ -9146,17 +9308,22 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                                 let mut kept =
                                     std::collections::VecDeque::with_capacity(s.queue.len());
                                 let mut pool_cap = s.buf_pool_cap;
-                                while let Some((item, enqueued_at)) = s.queue.pop_front() {
+                                while let Some((item, enqueued_at, seq, urgent)) =
+                                    s.queue.pop_front()
+                                {
                                     if item.disk_id == disk_id {
                                         s.queued_bytes =
                                             s.queued_bytes.saturating_sub(item.bytes.len());
+                                        if urgent {
+                                            s.urgent_queued = s.urgent_queued.saturating_sub(1);
+                                        }
                                         recycle_buf_locked(
                                             &mut s.buf_pool,
                                             &mut pool_cap,
                                             item.bytes,
                                         );
                                     } else {
-                                        kept.push_back((item, enqueued_at));
+                                        kept.push_back((item, enqueued_at, seq, urgent));
                                     }
                                 }
                                 s.buf_pool_cap = pool_cap;
@@ -9165,7 +9332,7 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                         }
                         flush_worker.condvar.notify_all();
                     }
-                    flush_worker.bell.ring();
+                    flush_worker.ring_all();
                 }
                 guard.clean = true;
             })
@@ -9235,8 +9402,11 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             s.buf_pool_cap = pool_cap;
             return Ok(false);
         }
+        let seq = s.next_seq;
+        s.next_seq = s.next_seq.saturating_add(1);
+        s.enqueued_seq.insert(commit.disk_id, seq);
         s.queued_bytes = s.queued_bytes.saturating_add(commit.bytes.len());
-        s.queue.push_back((commit, enqueued_at));
+        s.queue.push_back((commit, enqueued_at, seq, false));
         if s.urgent_flush > 0
             || s.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
             || s.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
@@ -9261,11 +9431,13 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
         let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.failed_disks.remove(&disk_id);
         s.outcomes.remove(&disk_id);
+        s.enqueued_seq.remove(&disk_id);
+        s.flushed_seq.remove(&disk_id);
     }
 
     fn has_pending(&self, disk_id: u64) -> bool {
         let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
-        s.in_flight == Some(disk_id) || s.queue.iter().any(|(c, _)| c.disk_id == disk_id)
+        s.in_flight == Some(disk_id) || s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
     }
 
     fn drain_blocking(&self) {
@@ -9742,6 +9914,44 @@ struct CommitVqWorkerConfig {
     vq_slow_tx: mpsc::SyncSender<VqSlowCommit>,
     fast_path: Arc<Mutex<VqDiskFastPath>>,
     vq_broken: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    publish_gate: Arc<Mutex<bool>>,
+}
+
+/// Whether `commit_disk_at` on the vsock path may acknowledge a disk commit asynchronously before
+/// `FlushWorker` runs `blocks.flush()`. Must be `false` whenever `waits_for_fast_wal` is true
+/// (`Fsync::FastWal`, doc-29) so the guest never receives an ack before Fast WAL durability.
+#[cfg(target_os = "linux")]
+fn disk_commit_can_async(
+    is_guest_runs: bool,
+    sync: bool,
+    waits_for_fast_wal: bool,
+    pending_discards_empty: bool,
+    budget: u64,
+    total_bytes: u64,
+) -> bool {
+    is_guest_runs
+        && !sync
+        && !waits_for_fast_wal
+        && pending_discards_empty
+        && budget > 0
+        && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
+}
+
+/// Evaluates whether a deferred `CommitVqWorker` completion for `(disk_id, target_seq)` is ready
+/// to be published to the guest: `None` while the durable flush is still in flight, `Some(0)` once
+/// durable, or `Some(EIO)` if the disk or flush worker failed.
+#[cfg(target_os = "linux")]
+fn poll_pending_vq_completion<B>(
+    flush: &FlushShared<B>,
+    disk_id: u64,
+    target_seq: u64,
+) -> Option<u32> {
+    match flush.poll_flushed_seq(disk_id) {
+        Ok(Ok(flushed)) if flushed >= target_seq => Some(0),
+        Ok(Ok(_)) => None,
+        Ok(Err(())) | Err(_) => Some(Errno::EIO.raw().cast_unsigned()),
+    }
 }
 
 /// Dedicated per-queue worker thread for direct `F_DISK` `COMMIT_DIRTY` virtqueues
@@ -9756,6 +9966,14 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     /// so a hostile guest rotating response GPAs cannot grow memory or overflow the 64 MiB frame.
     const MAX_DIRTY_RESP_PAGES: usize = 4096;
 
+    struct PendingVqCompletion {
+        head: u16,
+        resp_info: Option<(u64, u64)>,
+        disk_id: u64,
+        target_seq: u64,
+        flush: Arc<FlushShared>,
+    }
+
     let ps = page_size();
     let desc_len = usize::from(cfg.size) * 16;
     let avail_ring_len = usize::from(cfg.size) * 2;
@@ -9769,12 +9987,192 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     let mut last_resp_page: Option<u64> = None;
     let mut last_reclaim_tick = Instant::now();
     let mut broken_err: Option<String> = None;
+    let mut pending_durable: std::collections::VecDeque<PendingVqCompletion> =
+        std::collections::VecDeque::new();
+    let mut cached_vq_bell: Option<(usize, Arc<Bell>)> = None;
+
+    let write_vq_completion = |cfg: &mut CommitVqWorkerConfig,
+                               dirty_resp_pages: &mut BTreeSet<u64>,
+                               dirty_all: &mut bool,
+                               last_resp_page: &mut Option<u64>,
+                               head: u16,
+                               status: u32,
+                               resp_info: Option<(u64, u64)>|
+     -> Result<(), String> {
+        let publish_stopped = cfg.publish_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if *publish_stopped || cfg.stop_flag.load(Ordering::Acquire) {
+            return Err("commit queue stopped before publishing completion".into());
+        }
+        let used_slot = u64::from(cfg.next_used % cfg.size);
+        let used_elem_hva = cfg.used_hva + 4 + used_slot * 8;
+        let written_len = if resp_info.is_some() { 4u32 } else { 0u32 };
+        let mut elem_bytes = [0u8; 8];
+        elem_bytes[..4].copy_from_slice(&u32::from(head).to_le_bytes());
+        elem_bytes[4..8].copy_from_slice(&written_len.to_le_bytes());
+
+        // Write response payload & used element via mm-pinned `/proc/<pid>/mem`, then Release
+        // fence, then publish `used.idx`.
+        if let Some((resp_gpa, resp_hva)) = resp_info {
+            if !*dirty_all {
+                let record_page = |p: u64,
+                                   set: &mut BTreeSet<u64>,
+                                   overflow: &mut bool,
+                                   last: &mut Option<u64>| {
+                    if *last != Some(p) {
+                        if set.len() >= MAX_DIRTY_RESP_PAGES && !set.contains(&p) {
+                            *overflow = true;
+                            set.clear();
+                            *last = None;
+                        } else {
+                            set.insert(p);
+                            *last = Some(p);
+                        }
+                    }
+                };
+                let page = resp_gpa & !(ps - 1);
+                record_page(page, dirty_resp_pages, dirty_all, last_resp_page);
+                if !*dirty_all
+                    && let Some(end_page) = resp_gpa.checked_add(3).map(|e| e & !(ps - 1))
+                    && end_page != page
+                {
+                    record_page(end_page, dirty_resp_pages, dirty_all, last_resp_page);
+                }
+            }
+            cfg.peer
+                .write_mem(resp_hva, &status.to_le_bytes())
+                .map_err(|err| format!("writing commit queue response: {err}"))?;
+        }
+        cfg.peer
+            .write_mem(used_elem_hva, &elem_bytes)
+            .map_err(|err| format!("writing commit queue used elem: {err}"))?;
+        if cfg.stop_flag.load(Ordering::Acquire) {
+            return Err("commit queue stopped before publishing used.idx".into());
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        cfg.next_used = cfg.next_used.wrapping_add(1);
+        cfg.peer
+            .write_mem(cfg.used_hva + 2, &cfg.next_used.to_le_bytes())
+            .map_err(|err| format!("writing commit queue used.idx: {err}"))?;
+        Ok(())
+    };
+
+    let drain_ready_durable =
+        |cfg: &mut CommitVqWorkerConfig,
+         broken_err: &mut Option<String>,
+         dirty_resp_pages: &mut BTreeSet<u64>,
+         dirty_all: &mut bool,
+         last_resp_page: &mut Option<u64>,
+         pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>|
+         -> Result<(), String> {
+            if let Some(err) = broken_err.as_ref() {
+                return Err(err.clone());
+            }
+            let mut completed_any = false;
+            let res = (|| -> Result<(), String> {
+                while let Some(front) = pending_durable.front() {
+                    let Some(status) =
+                        poll_pending_vq_completion(&front.flush, front.disk_id, front.target_seq)
+                    else {
+                        break;
+                    };
+                    let done = pending_durable.pop_front().expect("checked front");
+                    write_vq_completion(
+                        cfg,
+                        dirty_resp_pages,
+                        dirty_all,
+                        last_resp_page,
+                        done.head,
+                        status,
+                        done.resp_info,
+                    )?;
+                    completed_any = true;
+                }
+                if completed_any {
+                    signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd())
+                        .map_err(|err| format!("signaling commit queue call_fd: {err}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(ref err) = res {
+                *broken_err = Some(err.clone());
+                cfg.vq_broken.store(true, Ordering::Release);
+                cfg.vm_bell.ring();
+            }
+            res
+        };
+
+    let get_vq_bell = |cached: &mut Option<(usize, Arc<Bell>)>,
+                       flush: &Arc<FlushShared>|
+     -> Result<Arc<Bell>, String> {
+        let key = Arc::as_ptr(flush) as usize;
+        if let Some((cached_key, bell)) = cached
+            && *cached_key == key
+        {
+            return Ok(bell.clone());
+        }
+        let bell = flush.subscribe_vq_bell()?;
+        *cached = Some((key, bell.clone()));
+        Ok(bell)
+    };
+
+    let wait_all_durable =
+        |cfg: &mut CommitVqWorkerConfig,
+         broken_err: &mut Option<String>,
+         dirty_resp_pages: &mut BTreeSet<u64>,
+         dirty_all: &mut bool,
+         last_resp_page: &mut Option<u64>,
+         pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>,
+         cached_vq_bell: &mut Option<(usize, Arc<Bell>)>|
+         -> Result<(), String> {
+            let deadline = Instant::now() + ANSWER;
+            loop {
+                if cfg.stop_flag.load(Ordering::Acquire) {
+                    return Err("commit queue stopped while waiting for durable flush".into());
+                }
+                drain_ready_durable(
+                    cfg,
+                    broken_err,
+                    dirty_resp_pages,
+                    dirty_all,
+                    last_resp_page,
+                    pending_durable,
+                )?;
+                let Some(flush) = pending_durable.front().map(|p| p.flush.clone()) else {
+                    return Ok(());
+                };
+                if Instant::now() >= deadline {
+                    let err = "timed out waiting for durable Fast WAL disk flush".to_owned();
+                    *broken_err = Some(err.clone());
+                    cfg.vq_broken.store(true, Ordering::Release);
+                    cfg.vm_bell.ring();
+                    return Err(err);
+                }
+                let bell = get_vq_bell(cached_vq_bell, &flush)?;
+                let mut polls = [
+                    libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd {
+                        fd: cfg.ctrl_bell.fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: Polls owned live descriptors `bell` and `ctrl_bell`.
+                let _ = unsafe { libc::poll(polls.as_mut_ptr(), 2, 10) };
+                if polls[0].revents & libc::POLLIN != 0 {
+                    bell.answer();
+                }
+                if polls[1].revents & libc::POLLIN != 0 {
+                    cfg.ctrl_bell.answer();
+                }
+            }
+        };
 
     let mut drain_ring = |cfg: &mut CommitVqWorkerConfig,
                           broken_err: &mut Option<String>,
                           dirty_resp_pages: &mut BTreeSet<u64>,
                           dirty_all: &mut bool,
-                          last_resp_page: &mut Option<u64>|
+                          last_resp_page: &mut Option<u64>,
+                          pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>|
      -> Result<(), String> {
         if let Some(err) = broken_err.as_ref() {
             return Err(err.clone());
@@ -9797,9 +10195,11 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             if pending == 0 {
                 return Ok(());
             }
-            if pending > cfg.size {
+            if usize::from(pending).saturating_add(pending_durable.len()) > usize::from(cfg.size) {
                 return Err(format!(
-                    "commit queue avail_idx advanced by {pending}, past queue size {}",
+                    "commit queue in-flight entries ({pending} new + {} deferred) exceed queue \
+                     size {}",
+                    pending_durable.len(),
                     cfg.size
                 ));
             }
@@ -9812,6 +10212,11 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 .map_err(|err| format!("reading commit queue rings: {err}"))?;
             let (avail_ring_buf, desc_buf) = ring_and_desc_buf.split_at(avail_ring_len);
 
+            enum VqStep {
+                Immediate(Result<(), Errno>),
+                Defer { disk_id: u64, target_seq: u64, flush: Arc<FlushShared> },
+            }
+
             let mut completed_any = false;
             for _ in 0..pending {
                 let ring_slot = usize::from(cfg.next_avail % cfg.size);
@@ -9819,7 +10224,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 let head =
                     u16::from_le_bytes([avail_ring_buf[head_off], avail_ring_buf[head_off + 1]]);
 
-                let (status, resp_info) = match parse_vq_commit_chain(desc_buf, cfg.size, head) {
+                let (step, resp_info) = match parse_vq_commit_chain(desc_buf, cfg.size, head) {
                     Ok(chain) => {
                         let resp_hva = translate_ram_gpa(&cfg.ram_spans, chain.resp_gpa, 4);
                         let mut out_hvas: Vec<(u64, usize)> =
@@ -9836,7 +10241,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         }
                         if !out_ok || resp_hva.is_none() {
                             (
-                                Errno::EINVAL.raw().cast_unsigned(),
+                                VqStep::Immediate(Err(Errno::EINVAL)),
                                 resp_hva.map(|hva| (chain.resp_gpa, hva)),
                             )
                         } else {
@@ -9845,12 +10250,13 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                 .read_vectored(&out_hvas, &mut req_buf)
                                 .map_err(|err| format!("reading commit queue payload: {err}"))?;
 
-                            let outcome: Result<(), Errno> = (|| {
+                            let step: VqStep = (|| {
                                 let need_reclaim = last_reclaim_tick.elapsed() >= RSS_RECLAIM_TICK;
                                 enum Plan {
                                     Done {
                                         disk_id: u64,
                                         flush: Arc<FlushShared>,
+                                        sync_flush: bool,
                                     },
                                     Fast {
                                         epoch: u64,
@@ -9860,6 +10266,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         flush: Arc<FlushShared>,
                                         buf: Vec<u8>,
                                         total_bytes: u64,
+                                        sync_flush: bool,
                                     },
                                     Slow {
                                         expected_disk_id: Option<u64>,
@@ -9871,11 +10278,12 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         .lock()
                                         .unwrap_or_else(PoisonError::into_inner);
                                     if fp.revoked {
-                                        return Err(Errno::EINVAL);
+                                        return VqStep::Immediate(Err(Errno::EINVAL));
                                     }
                                     if let Some(s) = fp.active.as_ref() {
                                         let disk_id = s.disk_id;
                                         let halted = s.cell.halted();
+                                        let sync_flush = s.cell.waits_for_fast_wal();
                                         let disk_size = s.disk_size;
                                         let fast_allowed = s.fast_allowed;
                                         let region_base = s.region_base;
@@ -9884,21 +10292,23 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         let flush = s.flush.clone();
                                         if let Some(bound) = fp.bound_disk_id {
                                             if bound != disk_id {
-                                                return Err(Errno::EINVAL);
+                                                return VqStep::Immediate(Err(Errno::EINVAL));
                                             }
                                         } else {
                                             fp.bound_disk_id = Some(disk_id);
                                         }
                                         if let Some(errno) = halted {
-                                            return Err(errno);
+                                            return VqStep::Immediate(Err(errno));
                                         }
                                         raw_runs.clear();
-                                        parse_vq_commit_req(
+                                        if let Err(errno) = parse_vq_commit_req(
                                             &req_buf,
                                             disk_size,
                                             ps,
                                             &mut raw_runs,
-                                        )?;
+                                        ) {
+                                            return VqStep::Immediate(Err(errno));
+                                        }
                                         if fp.paused || !fast_allowed || need_reclaim {
                                             Plan::Slow { expected_disk_id: Some(disk_id) }
                                         } else {
@@ -9921,7 +10331,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 .map(|r| r.end - r.start)
                                                 .fold(0u64, u64::saturating_add);
                                             if total_bytes == 0 {
-                                                Plan::Done { disk_id, flush }
+                                                Plan::Done { disk_id, flush, sync_flush }
                                             } else if total_bytes
                                                 <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
                                                 && total_bytes <= LARGE_DIRTY_CLAIM_BYTES
@@ -9935,6 +10345,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                     flush,
                                                     buf,
                                                     total_bytes,
+                                                    sync_flush,
                                                 }
                                             } else {
                                                 Plan::Slow { expected_disk_id: Some(disk_id) }
@@ -9942,26 +10353,56 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         }
                                     } else if fp.paused {
                                         raw_runs.clear();
-                                        parse_vq_commit_req(&req_buf, u64::MAX, ps, &mut raw_runs)?;
+                                        if let Err(errno) = parse_vq_commit_req(
+                                            &req_buf,
+                                            u64::MAX,
+                                            ps,
+                                            &mut raw_runs,
+                                        ) {
+                                            return VqStep::Immediate(Err(errno));
+                                        }
                                         Plan::Slow { expected_disk_id: fp.bound_disk_id }
                                     } else {
-                                        return Err(Errno::EINVAL);
+                                        return VqStep::Immediate(Err(Errno::EINVAL));
                                     }
                                 };
 
                                 match plan {
-                                    Plan::Done { disk_id, flush } => {
-                                        match flush.check_disk_ok(disk_id) {
-                                            Ok(true) => {
-                                                crate::metrics::record_disk_commit(0, 0, 0, 0, 0);
-                                                Ok(())
+                                    Plan::Done { disk_id, flush, sync_flush } => {
+                                        if sync_flush {
+                                            match flush.pending_seq(disk_id) {
+                                                Ok(Ok(Some(target_seq))) => {
+                                                    VqStep::Defer { disk_id, target_seq, flush }
+                                                }
+                                                Ok(Ok(None)) => {
+                                                    crate::metrics::record_disk_commit(
+                                                        0, 0, 0, 0, 0,
+                                                    );
+                                                    VqStep::Immediate(Ok(()))
+                                                }
+                                                Ok(Err(())) => VqStep::Immediate(Err(Errno::EIO)),
+                                                Err(err) => {
+                                                    log::error!(
+                                                        "cladefsd: VQ flush worker failed: {err}"
+                                                    );
+                                                    VqStep::Immediate(Err(Errno::EIO))
+                                                }
                                             }
-                                            Ok(false) => Err(Errno::EIO),
-                                            Err(err) => {
-                                                log::error!(
-                                                    "cladefsd: VQ flush worker failed: {err}"
-                                                );
-                                                Err(Errno::EIO)
+                                        } else {
+                                            match flush.check_disk_ok(disk_id) {
+                                                Ok(true) => {
+                                                    crate::metrics::record_disk_commit(
+                                                        0, 0, 0, 0, 0,
+                                                    );
+                                                    VqStep::Immediate(Ok(()))
+                                                }
+                                                Ok(false) => VqStep::Immediate(Err(Errno::EIO)),
+                                                Err(err) => {
+                                                    log::error!(
+                                                        "cladefsd: VQ flush worker failed: {err}"
+                                                    );
+                                                    VqStep::Immediate(Err(Errno::EIO))
+                                                }
                                             }
                                         }
                                     }
@@ -9973,6 +10414,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         flush,
                                         buf,
                                         total_bytes,
+                                        sync_flush,
                                     } => {
                                         let snap = read_runs_snapshot(
                                             &cfg.peer,
@@ -9986,7 +10428,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 log::error!(
                                                     "cladefsd: VQ reading dirty disk pages: {err}"
                                                 );
-                                                return Err(Errno::EIO);
+                                                return VqStep::Immediate(Err(Errno::EIO));
                                             }
                                         };
                                         let still_valid = {
@@ -9996,13 +10438,13 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 .unwrap_or_else(PoisonError::into_inner);
                                             if fp.revoked {
                                                 flush.recycle_buf(bytes);
-                                                return Err(Errno::EINVAL);
+                                                return VqStep::Immediate(Err(Errno::EINVAL));
                                             }
                                             if let Some(s) = fp.active.as_ref()
                                                 && let Some(errno) = s.cell.halted()
                                             {
                                                 flush.recycle_buf(bytes);
-                                                return Err(errno);
+                                                return VqStep::Immediate(Err(errno));
                                             }
                                             fp.epoch == epoch
                                                 && !fp.paused
@@ -10020,18 +10462,18 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 answer: ans_tx,
                                             };
                                             if cfg.vq_slow_tx.send(req).is_err() {
-                                                return Err(Errno::EIO);
+                                                return VqStep::Immediate(Err(Errno::EIO));
                                             }
                                             cfg.vm_bell.ring();
-                                            return ans_rx.recv().unwrap_or(Err(Errno::EIO));
+                                            return VqStep::Immediate(
+                                                ans_rx.recv().unwrap_or(Err(Errno::EIO)),
+                                            );
                                         }
-                                        match flush.try_enqueue_bounded(QueuedCommit {
-                                            disk_id,
-                                            blocks,
-                                            slices,
-                                            bytes,
-                                        }) {
-                                            Ok(TryEnqueue::Enqueued) => {
+                                        match flush.try_enqueue_bounded(
+                                            QueuedCommit { disk_id, blocks, slices, bytes },
+                                            sync_flush,
+                                        ) {
+                                            Ok(TryEnqueue::Enqueued(target_seq)) => {
                                                 crate::metrics::record_disk_commit(
                                                     total_bytes,
                                                     0,
@@ -10039,9 +10481,15 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                     0,
                                                     0,
                                                 );
-                                                Ok(())
+                                                if sync_flush {
+                                                    VqStep::Defer { disk_id, target_seq, flush }
+                                                } else {
+                                                    VqStep::Immediate(Ok(()))
+                                                }
                                             }
-                                            Ok(TryEnqueue::DiskFailed) => Err(Errno::EIO),
+                                            Ok(TryEnqueue::DiskFailed) => {
+                                                VqStep::Immediate(Err(Errno::EIO))
+                                            }
                                             Ok(TryEnqueue::QueueFull(commit)) => {
                                                 flush.recycle_buf(commit.bytes);
                                                 let (ans_tx, ans_rx) = mpsc::sync_channel(1);
@@ -10052,16 +10500,18 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                     answer: ans_tx,
                                                 };
                                                 if cfg.vq_slow_tx.send(req).is_err() {
-                                                    return Err(Errno::EIO);
+                                                    return VqStep::Immediate(Err(Errno::EIO));
                                                 }
                                                 cfg.vm_bell.ring();
-                                                ans_rx.recv().unwrap_or(Err(Errno::EIO))
+                                                VqStep::Immediate(
+                                                    ans_rx.recv().unwrap_or(Err(Errno::EIO)),
+                                                )
                                             }
                                             Err(err) => {
                                                 log::error!(
                                                     "cladefsd: VQ flush worker failed: {err}"
                                                 );
-                                                Err(Errno::EIO)
+                                                VqStep::Immediate(Err(Errno::EIO))
                                             }
                                         }
                                     }
@@ -10077,75 +10527,49 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             answer: ans_tx,
                                         };
                                         if cfg.vq_slow_tx.send(req).is_err() {
-                                            return Err(Errno::EIO);
+                                            return VqStep::Immediate(Err(Errno::EIO));
                                         }
                                         cfg.vm_bell.ring();
-                                        ans_rx.recv().unwrap_or(Err(Errno::EIO))
+                                        VqStep::Immediate(ans_rx.recv().unwrap_or(Err(Errno::EIO)))
                                     }
                                 }
                             })();
-                            let status = match outcome {
-                                Ok(()) => 0u32,
-                                Err(errno) => errno.raw().cast_unsigned(),
-                            };
-                            (status, resp_hva.map(|hva| (chain.resp_gpa, hva)))
+                            (step, resp_hva.map(|hva| (chain.resp_gpa, hva)))
                         }
                     }
-                    Err(errno) => (errno.raw().cast_unsigned(), None),
+                    Err(errno) => (VqStep::Immediate(Err(errno)), None),
                 };
 
                 // Advance `next_avail` only after the request payload has been read and handled.
                 cfg.next_avail = cfg.next_avail.wrapping_add(1);
 
-                let used_slot = u64::from(cfg.next_used % cfg.size);
-                let used_elem_hva = cfg.used_hva + 4 + used_slot * 8;
-                let written_len = if resp_info.is_some() { 4u32 } else { 0u32 };
-                let mut elem_bytes = [0u8; 8];
-                elem_bytes[..4].copy_from_slice(&u32::from(head).to_le_bytes());
-                elem_bytes[4..8].copy_from_slice(&written_len.to_le_bytes());
-
-                // Step 2: Write response payload & used element via mm-pinned `/proc/<pid>/mem`,
-                // then Release fence, then publish `used.idx`.
-                if let Some((resp_gpa, resp_hva)) = resp_info {
-                    if !*dirty_all {
-                        let record_page =
-                            |p: u64,
-                             set: &mut BTreeSet<u64>,
-                             overflow: &mut bool,
-                             last: &mut Option<u64>| {
-                                if *last != Some(p) {
-                                    if set.len() >= MAX_DIRTY_RESP_PAGES && !set.contains(&p) {
-                                        *overflow = true;
-                                        set.clear();
-                                        *last = None;
-                                    } else {
-                                        set.insert(p);
-                                        *last = Some(p);
-                                    }
-                                }
-                            };
-                        let page = resp_gpa & !(ps - 1);
-                        record_page(page, dirty_resp_pages, dirty_all, last_resp_page);
-                        if !*dirty_all
-                            && let Some(end_page) = resp_gpa.checked_add(3).map(|e| e & !(ps - 1))
-                            && end_page != page
-                        {
-                            record_page(end_page, dirty_resp_pages, dirty_all, last_resp_page);
-                        }
+                match step {
+                    VqStep::Immediate(outcome) => {
+                        let status = match outcome {
+                            Ok(()) => 0u32,
+                            Err(errno) => errno.raw().cast_unsigned(),
+                        };
+                        write_vq_completion(
+                            cfg,
+                            dirty_resp_pages,
+                            dirty_all,
+                            last_resp_page,
+                            head,
+                            status,
+                            resp_info,
+                        )?;
+                        completed_any = true;
                     }
-                    cfg.peer
-                        .write_mem(resp_hva, &status.to_le_bytes())
-                        .map_err(|err| format!("writing commit queue response: {err}"))?;
+                    VqStep::Defer { disk_id, target_seq, flush } => {
+                        pending_durable.push_back(PendingVqCompletion {
+                            head,
+                            resp_info,
+                            disk_id,
+                            target_seq,
+                            flush,
+                        });
+                    }
                 }
-                cfg.peer
-                    .write_mem(used_elem_hva, &elem_bytes)
-                    .map_err(|err| format!("writing commit queue used elem: {err}"))?;
-                std::sync::atomic::fence(Ordering::Release);
-                cfg.next_used = cfg.next_used.wrapping_add(1);
-                cfg.peer
-                    .write_mem(cfg.used_hva + 2, &cfg.next_used.to_le_bytes())
-                    .map_err(|err| format!("writing commit queue used.idx: {err}"))?;
-                completed_any = true;
             }
 
             if completed_any {
@@ -10166,12 +10590,33 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     };
 
     loop {
+        // Complete any durable Fast WAL flushes that finished before checking control commands.
+        if broken_err.is_none() && !pending_durable.is_empty() {
+            let _ = drain_ready_durable(
+                &mut cfg,
+                &mut broken_err,
+                &mut dirty_resp_pages,
+                &mut dirty_all,
+                &mut last_resp_page,
+                &mut pending_durable,
+            );
+        }
+
         // Process any pending control commands first.
         let mut stop = false;
         while let Ok(ctrl) = cfg.ctrl_rx.try_recv() {
             match ctrl {
                 VqWorkerCtrl::Barrier { reply } => {
-                    let _ = reply.send(Ok(()));
+                    let res = wait_all_durable(
+                        &mut cfg,
+                        &mut broken_err,
+                        &mut dirty_resp_pages,
+                        &mut dirty_all,
+                        &mut last_resp_page,
+                        &mut pending_durable,
+                        &mut cached_vq_bell,
+                    );
+                    let _ = reply.send(res);
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Sync { reply } => {
@@ -10181,7 +10626,19 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         &mut dirty_resp_pages,
                         &mut dirty_all,
                         &mut last_resp_page,
+                        &mut pending_durable,
                     )
+                    .and_then(|()| {
+                        wait_all_durable(
+                            &mut cfg,
+                            &mut broken_err,
+                            &mut dirty_resp_pages,
+                            &mut dirty_all,
+                            &mut last_resp_page,
+                            &mut pending_durable,
+                            &mut cached_vq_bell,
+                        )
+                    })
                     .map(|()| {
                         let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
                         let all = dirty_all;
@@ -10200,7 +10657,19 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         &mut dirty_resp_pages,
                         &mut dirty_all,
                         &mut last_resp_page,
+                        &mut pending_durable,
                     )
+                    .and_then(|()| {
+                        wait_all_durable(
+                            &mut cfg,
+                            &mut broken_err,
+                            &mut dirty_resp_pages,
+                            &mut dirty_all,
+                            &mut last_resp_page,
+                            &mut pending_durable,
+                            &mut cached_vq_bell,
+                        )
+                    })
                     .map(|()| {
                         let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
                         let all = dirty_all;
@@ -10220,22 +10689,60 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 }
             }
         }
-        if stop {
+        if stop || cfg.stop_flag.load(Ordering::Acquire) {
             break;
         }
 
+        let flush_bell = if broken_err.is_none()
+            && let Some(front_flush) = pending_durable.front().map(|p| p.flush.clone())
+        {
+            match get_vq_bell(&mut cached_vq_bell, &front_flush) {
+                Ok(bell) => {
+                    // Re-check durability after subscribing so a flush that completed before our
+                    // first subscription cannot sleep until the poll timeout.
+                    let _ = drain_ready_durable(
+                        &mut cfg,
+                        &mut broken_err,
+                        &mut dirty_resp_pages,
+                        &mut dirty_all,
+                        &mut last_resp_page,
+                        &mut pending_durable,
+                    );
+                    if broken_err.is_none() && !pending_durable.is_empty() {
+                        Some(bell)
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => {
+                    broken_err = Some(err);
+                    cfg.vq_broken.store(true, Ordering::Release);
+                    cfg.vm_bell.ring();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut polls = [
             libc::pollfd { fd: cfg.kick_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: cfg.ctrl_bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: flush_bell.as_ref().map_or(-1, |b| b.fd().as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // Once broken, only poll `ctrl_bell` so we wait cleanly for `Sync`/`Detach`/`Stop`
         // without spinning on `kick_fd`.
         let (ptr, nfds) = if broken_err.is_some() {
-            (polls[1..].as_mut_ptr(), 1)
+            (polls[1..2].as_mut_ptr(), 1)
+        } else if flush_bell.is_some() {
+            (polls.as_mut_ptr(), 3)
         } else {
             (polls.as_mut_ptr(), 2)
         };
-        // SAFETY: Polls owned live descriptors `kick_fd` and `ctrl_bell`.
+        // SAFETY: Polls owned live descriptors `kick_fd`, `ctrl_bell`, and optional `flush.bell`.
         let rc = unsafe { libc::poll(ptr, nfds, 100) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -10250,6 +10757,21 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         if polls[1].revents & libc::POLLIN != 0 {
             cfg.ctrl_bell.answer();
         }
+        if let Some(ref bell) = flush_bell
+            && (polls[2].revents & libc::POLLIN) != 0
+        {
+            bell.answer();
+            if let Err(err) = drain_ready_durable(
+                &mut cfg,
+                &mut broken_err,
+                &mut dirty_resp_pages,
+                &mut dirty_all,
+                &mut last_resp_page,
+                &mut pending_durable,
+            ) {
+                log::error!("cladefsd: commit virtqueue durable completion error: {err}");
+            }
+        }
         if broken_err.is_none()
             && (polls[0].revents & libc::POLLIN) != 0
             && let Err(err) = drain_ring(
@@ -10258,6 +10780,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 &mut dirty_resp_pages,
                 &mut dirty_all,
                 &mut last_resp_page,
+                &mut pending_durable,
             )
         {
             log::error!("cladefsd: commit virtqueue error: {err}");
@@ -11102,7 +11625,7 @@ mod commit_worker_tests {
         let t_urgent = Instant::now();
         wait_for_flush_with(
             &shared,
-            |s| s.in_flight != Some(1) && !s.queue.iter().any(|(c, _)| c.disk_id == 1),
+            |s| s.in_flight != Some(1) && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == 1),
             |bell| {
                 // Use a 5 s wait timeout (> 2 s elapsed assertion) so a missing completion
                 // `bell.ring()` fails the test rather than silently succeeding on timeout
@@ -11202,6 +11725,8 @@ mod commit_worker_tests {
                     bytes: vec![0xA1; SMALL],
                 },
                 t0,
+                1,
+                false,
             ));
             state.queue.push_back((
                 QueuedCommit {
@@ -11211,13 +11736,15 @@ mod commit_worker_tests {
                     bytes: vec![0xB1; SMALL],
                 },
                 t0 + Duration::from_millis(4),
+                2,
+                false,
             ));
             let at_5ms = t0 + Duration::from_millis(5);
             assert_eq!(state.linger_remaining(at_5ms, window), None);
             // Extract disk 1 using the production `pop_target_batch` path; surviving disk 2
             // (enqueued at t0 + 4ms) must keep its exact 4ms remaining at t0 + 5ms (review 345).
             let mut popped = Vec::new();
-            assert_eq!(state.pop_target_batch(&mut popped), Some((1, SMALL)));
+            assert_eq!(state.pop_target_batch(&mut popped), Some((1, SMALL, 1)));
             assert_eq!(popped.len(), 1);
             assert_eq!(
                 state.linger_remaining(at_5ms, window),
@@ -11494,5 +12021,137 @@ mod commit_worker_tests {
         // Overflowing offset + len must fail.
         let bad_wrap = make_req(&[(u64::MAX - ps + 1, ps)]);
         assert_eq!(parse_vq_commit_req(&bad_wrap, disk_size, ps, &mut runs), Err(Errno::EINVAL));
+    }
+
+    /// Doc-29 Fast WAL on `F_DISK`: urgent commits bypass the 5 ms `DISK_FLUSH_COALESCE_WINDOW`,
+    /// hold durability (`flushed_seq` < `target_seq`) until the gated flush finishes, wake
+    /// subscribed private `vq_bell` pipes (verified via `POLLIN`, not timeout) even if
+    /// `shared.bell` was consumed by another waiter, and propagate flush errors as `Ok(Err(()))`
+    /// (mapped to `EIO`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn urgent_fast_wal_flush_bypasses_coalesce_window_and_tracks_flushed_seq() {
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (mu, cv) = &*self.0;
+                *mu.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cv.notify_all();
+            }
+        }
+        let wait_bell_pollin = |bell: &Bell, timeout_ms: i32| {
+            let mut pfd =
+                libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned live bell read descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            assert_eq!(
+                rc, 1,
+                "expected private vq_bell POLLIN within {timeout_ms} ms, got rc={rc}"
+            );
+            assert_ne!(pfd.revents & libc::POLLIN, 0, "expected POLLIN revents");
+            bell.answer();
+        };
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let flushed = Arc::new(Mutex::new(Vec::<(u64, Vec<u8>)>::new()));
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        let flushed_cb = Arc::clone(&flushed);
+        let worker = CommitWorker::<(), (), ()>::spawn_with_handlers_window(
+            |_, ()| ((), Vec::new()),
+            move |_, batch| {
+                let disk_id = batch[0].disk_id;
+                if disk_id == 8 {
+                    return Err("injected fast-wal append failure".into());
+                }
+                {
+                    let (mu, cv) = &*entered_cb;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                {
+                    let (mu, cv) = &*release_cb;
+                    let mut go = mu.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+                let mut total = Vec::new();
+                for c in batch.iter() {
+                    total.extend_from_slice(&c.bytes);
+                }
+                flushed_cb.lock().unwrap().push((disk_id, total));
+                Ok(DiskStats::default())
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        // Declared after `worker` so unwind releases the gate BEFORE `worker` drops and joins.
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+        let shared = worker.flush_shared();
+        let vq_bell = shared.subscribe_vq_bell().unwrap();
+        assert_eq!(shared.pending_seq(7), Ok(Ok(None)));
+
+        let seq1 = match shared.try_enqueue_bounded(
+            QueuedCommit { disk_id: 7, blocks: (), slices: vec![(0, 4)], bytes: vec![1, 2, 3, 4] },
+            true,
+        ) {
+            Ok(TryEnqueue::Enqueued(s)) => s,
+            Ok(TryEnqueue::QueueFull(_)) => panic!("expected Enqueued, got QueueFull"),
+            Ok(TryEnqueue::DiskFailed) => panic!("expected Enqueued, got DiskFailed"),
+            Err(err) => panic!("expected Enqueued, got Err({err})"),
+        };
+        assert_eq!(seq1, 1);
+
+        // Must enter flush immediately (bypassing 1 h coalesce window) because `urgent = true`.
+        {
+            let (mu, cv) = &*entered;
+            let g = mu.lock().unwrap();
+            let (g2, _) = cv.wait_timeout_while(g, Duration::from_secs(5), |&mut e| !e).unwrap();
+            assert!(*g2, "urgent flush lingered behind coalesce window");
+        }
+        // Vsock commit path must never ack asynchronously when `waits_for_fast_wal` is true.
+        assert!(disk_commit_can_async(true, false, false, true, 64, 4096));
+        assert!(!disk_commit_can_async(true, false, true, true, 64, 4096));
+
+        // While the flush is blocked in-flight, durability MUST NOT be reported yet and VQ
+        // completion polling MUST return `None` (no early ack).
+        assert_eq!(shared.poll_flushed_seq(7), Ok(Ok(0)));
+        assert_eq!(shared.pending_seq(7), Ok(Ok(Some(seq1))));
+        assert_eq!(poll_pending_vq_completion(&shared, 7, seq1), None);
+
+        // Release the flush, drain `shared.bell` as a competing VM waiter would, and verify our
+        // private `vq_bell` still receives an explicit `POLLIN` wakeup and completion becomes 0.
+        {
+            let (mu, cv) = &*release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        shared.bell.wait(5000).unwrap();
+        wait_bell_pollin(&vq_bell, 5000);
+        assert_eq!(shared.poll_flushed_seq(7), Ok(Ok(seq1)));
+        assert_eq!(shared.pending_seq(7), Ok(Ok(None)));
+        assert_eq!(poll_pending_vq_completion(&shared, 7, seq1), Some(0));
+        assert_eq!(*flushed.lock().unwrap(), vec![(7, vec![1, 2, 3, 4])]);
+        assert_eq!(shared.state.lock().unwrap().urgent_queued, 0);
+
+        // A failed flush on disk 8 must ring `vq_bell` and surface `EIO` to the VQ completion path.
+        let seq2 = match shared.try_enqueue_bounded(
+            QueuedCommit { disk_id: 8, blocks: (), slices: vec![(0, 4)], bytes: vec![9; 4] },
+            true,
+        ) {
+            Ok(TryEnqueue::Enqueued(s)) => s,
+            _ => panic!("expected Enqueued for disk 8"),
+        };
+        assert_eq!(seq2, 2);
+        wait_bell_pollin(&vq_bell, 5000);
+        assert_eq!(shared.poll_flushed_seq(8), Ok(Err(())));
+        assert_eq!(shared.pending_seq(8), Ok(Err(())));
+        assert_eq!(
+            poll_pending_vq_completion(&shared, 8, seq2),
+            Some(Errno::EIO.raw().cast_unsigned())
+        );
+        drop(worker);
     }
 }
