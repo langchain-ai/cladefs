@@ -39,7 +39,7 @@ use bucket_cell::trace;
 use futures::future::BoxFuture;
 use local_cell::shared::SharedLock;
 use local_cell::{HostDir, LocalCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -201,6 +201,100 @@ impl EvictionIndex {
     }
 }
 
+/// Indexed table of cached extents by `(ArenaId, ExtentId)`, paired with a secondary index of
+/// non-default (tenant) arenas currently holding each `ExtentId` so public-hit checks are O(1)
+/// and public promotion visits only arenas that actually hold a copy (board 14750, hotbed review
+/// 409 #2505).
+#[derive(Default)]
+struct ExtentsIndex {
+    entries: HashMap<(ArenaId, ExtentId), Cached>,
+    /// For every `ExtentId` currently cached in at least one non-default (tenant) arena, the exact
+    /// set of tenant arenas holding it. Always kept in sync with `entries`.
+    tenant_copies: HashMap<ExtentId, BTreeSet<ArenaId>>,
+}
+
+impl ExtentsIndex {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &(ArenaId, ExtentId)) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&self, key: &(ArenaId, ExtentId)) -> Option<&Cached> {
+        self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &(ArenaId, ExtentId)) -> Option<&mut Cached> {
+        self.entries.get_mut(key)
+    }
+
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.iter()
+    }
+
+    fn values(&self) -> std::collections::hash_map::Values<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.values()
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.keys()
+    }
+
+    fn insert(&mut self, key: (ArenaId, ExtentId), value: Cached) -> Option<Cached> {
+        let prev = self.entries.insert(key, value);
+        if key.0 != ArenaId::DEFAULT && prev.is_none() {
+            self.tenant_copies.entry(key.1).or_default().insert(key.0);
+        }
+        prev
+    }
+
+    fn remove(&mut self, key: &(ArenaId, ExtentId)) -> Option<Cached> {
+        let removed = self.entries.remove(key)?;
+        if key.0 != ArenaId::DEFAULT
+            && let Some(arenas) = self.tenant_copies.get_mut(&key.1)
+        {
+            arenas.remove(&key.0);
+            if arenas.is_empty() {
+                self.tenant_copies.remove(&key.1);
+            }
+        }
+        Some(removed)
+    }
+
+    /// Removes and returns every entry belonging to `arena`.
+    fn remove_arena(&mut self, arena: ArenaId) -> Vec<Cached> {
+        let mut removed = Vec::new();
+        for ((of, extent), cached) in self.entries.extract_if(|(of, _), _| *of == arena) {
+            if of != ArenaId::DEFAULT
+                && let Some(arenas) = self.tenant_copies.get_mut(&extent)
+            {
+                arenas.remove(&of);
+                if arenas.is_empty() {
+                    self.tenant_copies.remove(&extent);
+                }
+            }
+            removed.push(cached);
+        }
+        removed
+    }
+
+    /// O(1) check for whether any non-default (tenant) arena currently holds `extent`.
+    fn has_tenant_copies(&self, extent: ExtentId) -> bool {
+        self.tenant_copies.contains_key(&extent)
+    }
+
+    /// Removes and returns all non-default (tenant) arena copies of `extent` in O(copies).
+    fn take_tenant_copies(&mut self, extent: ExtentId) -> Vec<Cached> {
+        let Some(arenas) = self.tenant_copies.remove(&extent) else {
+            return Vec::new();
+        };
+        arenas.into_iter().filter_map(|arena| self.entries.remove(&(arena, extent))).collect()
+    }
+}
+
 /// Explicit per-host cache of sealed extents (see the module docs, board 10962): its pager's
 /// threads, which read their pages from the cells, and the extents, by arena and ID.
 pub struct ExtentCache {
@@ -218,17 +312,15 @@ pub struct ExtentCache {
     /// under Shuttle, never initialized (`spawn_page_in` uses Shuttle's tasks).
     #[cfg_attr(feature = "shuttle", allow(dead_code))]
     pager: OnceLock<tokio::runtime::Runtime>,
-    /// By the arena their pages are of (TASK-43), and their IDs. Every tenant's, which a panic
-    /// holding aborts the daemon (`local_cell::shared`, TASK-149.24); as do the others here.
-    extents: SharedLock<Mutex<HashMap<(ArenaId, ExtentId), Cached>>>,
+    /// By the arena their pages are of (TASK-43), and their IDs, with a secondary index of
+    /// non-default arena copies per extent. Every tenant's, which a panic holding aborts the
+    /// daemon (`local_cell::shared`, TASK-149.24); as do the others here.
+    extents: SharedLock<Mutex<ExtentsIndex>>,
     /// Ordered index of resident extents (`present > 0`) for O(log N) relief eviction without
     /// scanning or locking every cached extent (board 12315). Pure leaf lock.
     eviction: SharedLock<Mutex<EvictionIndex>>,
     /// Monotonic unique ID per `CachedExtent` instance in [`Self::eviction`].
     next_eviction_id: AtomicU64,
-    /// The arenas but the default that extents were cached of, to look for an extent's copy in,
-    /// taken after `extents` (TASK-234).
-    arenas: SharedLock<Mutex<HashSet<ArenaId>>>,
     /// The cache's clock, which counts the extents asked for.
     clock: AtomicU64,
     /// Monotonic milliseconds advanced by the memory governor using real wall-clock `Instant`
@@ -284,7 +376,6 @@ impl ExtentCache {
             extents: SharedLock::new("extent cache", Mutex::default()),
             eviction: SharedLock::new("extent cache eviction", Mutex::default()),
             next_eviction_id: AtomicU64::new(1),
-            arenas: SharedLock::new("extent cache arenas", Mutex::default()),
             clock: AtomicU64::new(0),
             clock_ms: AtomicU64::new(1),
             refaults: AtomicU64::new(0),
@@ -324,6 +415,9 @@ impl ExtentCache {
         for cached in extents.values() {
             let holders = cached.holders.0.with(Mutex::lock);
             for holder in holders.list.iter() {
+                if holder.swap_hold.is_some() && !holder.is_open() {
+                    continue;
+                }
                 cells.push(holder.cell);
             }
         }
@@ -451,9 +545,10 @@ impl Holders {
         let mut state = self.0.with(Mutex::lock);
         state.list.retain(|holder| {
             if holder.swap_hold.is_some() {
-                // Drop dead swap holds and supersede any active swap hold for the same cell now
-                // that its real `LocalCell` is open again (review 300 finding 1751).
-                holder.is_open() && holder.cell != cell
+                // Keep all live swap holds (including for `cell` itself: `handle_swap` acquires a
+                // `SwapHold` before closing its `LocalCell`, so a concurrent `add` must not wipe
+                // the live token before `LocalCell` drops; hotbed review 409 #2502).
+                holder.is_open()
             } else {
                 holder.is_open() || holder.cell != cell
             }
@@ -509,33 +604,29 @@ impl Holders {
                 if swap.strong_count() == 0 {
                     continue;
                 }
-                let has_live_local =
-                    state.list.iter().any(|h| h.cell == holder.cell && h.local.strong_count() > 0);
+                // Always preserve distinct live swap tokens even when a live `LocalCell` for the
+                // same cell is also present (`handle_swap` registers its `SwapHold` before closing
+                // `LocalCell`; hotbed review 409 #2502).
                 let has_same_swap = state.list.iter().any(|h| {
                     h.cell == holder.cell
                         && h.swap_hold
                             .as_ref()
                             .is_some_and(|existing| std::ptr::eq(existing.as_ptr(), swap.as_ptr()))
                 });
-                if !has_live_local && !has_same_swap {
+                if !has_same_swap {
                     state.list.push(holder);
                 }
             } else if holder.local.strong_count() > 0 {
                 let cell = holder.cell;
-                state.list.retain(|h| {
-                    if h.swap_hold.is_some() {
-                        h.is_open() && h.cell != cell
-                    } else {
-                        h.is_open() || h.cell != cell
-                    }
-                });
+                state.list.retain(|h| h.swap_hold.is_some() || h.is_open() || h.cell != cell);
                 if !state.list.iter().any(|h| std::ptr::eq(h.local.as_ptr(), holder.local.as_ptr()))
                 {
                     state.list.push(holder);
                 }
             } else {
-                // Closed holder record: preserve unless `self` already tracks `holder.cell`.
-                if !state.list.iter().any(|h| h.cell == holder.cell) {
+                // Closed holder record: preserve unless `self` already tracks `holder.cell` via a
+                // non-swap holder record.
+                if !state.list.iter().any(|h| h.swap_hold.is_none() && h.cell == holder.cell) {
                     state.list.push(holder);
                 }
             }
@@ -864,8 +955,7 @@ impl ExtentCache {
     pub fn evict_arena(&self, arena: ArenaId) {
         let evicted: Vec<Cached> = {
             let mut extents = self.extents.with(Mutex::lock);
-            self.arenas.with(Mutex::lock).remove(&arena);
-            extents.extract_if(|(of, _), _| *of == arena).map(|(_, cached)| cached).collect()
+            extents.remove_arena(arena)
         };
         drop(evicted);
         for window in self.live_windows() {
@@ -1008,25 +1098,17 @@ impl ExtentCache {
         if let CachedIn::Public(reach) = &cached_in {
             // Every tenant arena's copy of this extent moves to the default arena even when a
             // default-arena entry already existed from an arena-less private fork (TASK-234,
-            // board 14750, hotbed review 408 #2495).
+            // board 14750, hotbed review 408 #2495, review 409 #2505 — O(1) hit check).
             assert_eq!(reach.extent(), extent, "a tenant's copy moved for another extent");
-            let arenas = self.arenas.with(Mutex::lock);
             if !allow_promote {
-                if arenas.iter().any(|of| extents.contains_key(&(*of, extent))) {
+                if extents.has_tenant_copies(extent) {
                     return None;
                 }
             } else {
-                for of in arenas.iter() {
-                    if let Some(other) = extents.remove(&(*of, extent)) {
-                        promoted_others.push(other);
-                    }
-                }
+                promoted_others = extents.take_tenant_copies(extent);
             }
         }
         if !extents.contains_key(&key) {
-            if !matches!(cached_in, CachedIn::Public(_)) && key.0 != ArenaId::DEFAULT {
-                self.arenas.with(Mutex::lock).insert(key.0);
-            }
             let holders = Arc::new(Holders::default());
             let stored = StoredExtent::new(holders.clone(), local, extent);
             let new = Arc::new(CachedExtent::new_on(self, key.0, extent, Box::new(stored), len));
@@ -1036,7 +1118,7 @@ impl ExtentCache {
         if !promoted_others.is_empty() {
             for other in promoted_others {
                 cached.holders.adopt(&other.holders);
-                let _ = other.extent.promoted_to.set(cached.extent.clone());
+                let _ = other.extent.promoted_to.set(Arc::downgrade(&cached.extent));
                 moved.push(other.extent);
             }
             cached.extent.attach_promoted(&moved);
@@ -1101,14 +1183,11 @@ impl ExtentCache {
         extent: ExtentId,
     ) -> Option<Arc<CachedExtent>> {
         let mut extents = self.extents.with(Mutex::lock);
-        if matches!(cached_in, CachedIn::Public(_)) {
+        if matches!(cached_in, CachedIn::Public(_)) && extents.has_tenant_copies(extent) {
             // Even if a default-arena entry already exists from an arena-less private fork,
             // force the async promotion path whenever any tenant arena still holds `extent`
-            // (hotbed review 408 #2495).
-            let arenas = self.arenas.with(Mutex::lock);
-            if arenas.iter().any(|of| extents.contains_key(&(*of, extent))) {
-                return None;
-            }
+            // (hotbed review 408 #2495, review 409 #2505 — O(1) lookup).
+            return None;
         }
         let key = held_key(&extents, cached_in.arena(), extent);
         let cached = extents.get_mut(&key)?;
@@ -1245,11 +1324,7 @@ pub async fn cached(
 
 /// The key `extent` of `arena` is cached by: the default arena's, if it holds it, as every VM
 /// process may read it, a tenant's too: one copy (TASK-234).
-fn held_key(
-    extents: &HashMap<(ArenaId, ExtentId), Cached>,
-    arena: ArenaId,
-    extent: ExtentId,
-) -> (ArenaId, ExtentId) {
+fn held_key(extents: &ExtentsIndex, arena: ArenaId, extent: ExtentId) -> (ArenaId, ExtentId) {
     let public = (ArenaId::DEFAULT, extent);
     if arena != ArenaId::DEFAULT && extents.contains_key(&public) {
         public
@@ -1284,10 +1359,7 @@ pub fn keys() -> Vec<(ArenaId, ExtentId)> {
 /// Takes out of the cache `extents` those asked for longest ago that nothing else holds, down to
 /// seven eighths of `most`, and returns them, for the caller to let go of past the cache's lock
 /// (TASK-104).
-fn let_go_least_used(
-    extents: &mut HashMap<(ArenaId, ExtentId), Cached>,
-    most: usize,
-) -> Vec<Cached> {
+fn let_go_least_used(extents: &mut ExtentsIndex, most: usize) -> Vec<Cached> {
     // Those no cell open reads first, which none asks for but to cache them anew. Keep a public
     // wrapper indexed while its `Promoted::from` tenant source still has external owners so later
     // `forget()` calls can still reach and revoke it (review 295 finding 1720).
@@ -1875,10 +1947,11 @@ pub struct CachedExtent {
     /// Tenant-arena copies promoted into this default-arena extent (board 14750, hotbed review
     /// 408 #2495, #2498, #2499).
     promoted_from: SharedLock<Mutex<Vec<PromotedSource>>>,
-    /// If this tenant-arena extent was promoted into the default arena, points to the live
-    /// default-arena [`CachedExtent`] so pending `MAP`s and `hold_for_swap` resolve the current
-    /// source atomically (hotbed review 408 #2496, #2497).
-    promoted_to: OnceLock<Arc<CachedExtent>>,
+    /// If this tenant-arena extent was promoted into the default arena, points weakly to the live
+    /// default-arena [`CachedExtent`] so pending `MAP`s, `hold_for_swap`, and live-swap resume
+    /// resolve the current source atomically without forming an `Arc` cycle with
+    /// [`Self::promoted_from`] (hotbed review 408 #2496, #2497; review 409 #2503).
+    promoted_to: OnceLock<Weak<CachedExtent>>,
 }
 
 impl Drop for CachedExtent {
@@ -1939,40 +2012,49 @@ impl CachedExtent {
         Self::new_on(crate::Host::process().cache(), arena, extent, contents, len)
     }
 
-    /// Returns the default-arena [`CachedExtent`] this tenant copy was promoted to, if any
-    /// (hotbed review 408 #2496, #2497).
+    /// Returns the default-arena [`CachedExtent`] this tenant copy was promoted to, if it is still
+    /// live (hotbed review 408 #2496, #2497; review 409 #2503).
     pub fn promoted_to(&self) -> Option<Arc<Self>> {
-        self.promoted_to.get().cloned()
+        self.promoted_to.get().and_then(Weak::upgrade)
     }
 
     /// Returns the current [`CachedExtent`]: the promoted default-arena copy if this tenant copy
-    /// was promoted, otherwise `self` (hotbed review 408 #2496, #2497).
+    /// was promoted and the target is still live, otherwise `self` (hotbed review 408 #2496,
+    /// #2497; review 409 #2503).
     pub fn current(self: &Arc<Self>) -> Arc<Self> {
-        self.promoted_to.get().cloned().unwrap_or_else(|| Arc::clone(self))
+        self.promoted_to().unwrap_or_else(|| Arc::clone(self))
     }
 
     /// Attaches promoted tenant copies to this default-arena extent, holding strong references
     /// ONLY for copies that currently have resident parts (`present > 0`) while keeping paired
     /// weak links for O(N) revocation and trim-idle checks (hotbed review 408 #2495, #2498,
-    /// #2499).
+    /// #2499; review 409 #2503).
     fn attach_promoted(&self, sources: &[Arc<Self>]) {
         let mut promoted = self.promoted_from.with(Mutex::lock);
+        promoted.retain(|src| src.strong.is_some() || src.weak.strong_count() > 0);
         for other in sources {
-            let strong = (other.present.load(Ordering::Relaxed) > 0).then(|| Arc::clone(other));
+            let strong = (other.present.load(Ordering::Acquire) > 0).then(|| Arc::clone(other));
             promoted.push(PromotedSource { strong, weak: Arc::downgrade(other) });
         }
     }
 
     /// Drops strong references to promoted tenant copies that no longer hold resident parts, and
-    /// removes entries whose weak references have expired (hotbed review 408 #2498).
+    /// removes entries whose weak references have expired, dropping any released `Arc`s outside
+    /// `self.promoted_from` (hotbed review 408 #2498; review 409 #2503).
     fn prune_promoted(&self) {
-        let mut promoted = self.promoted_from.with(Mutex::lock);
-        promoted.retain_mut(|src| {
-            if src.strong.as_ref().is_some_and(|arc| arc.present.load(Ordering::Relaxed) == 0) {
-                src.strong = None;
-            }
-            src.strong.is_some() || src.weak.strong_count() > 0
-        });
+        let mut dropped = Vec::new();
+        {
+            let mut promoted = self.promoted_from.with(Mutex::lock);
+            promoted.retain_mut(|src| {
+                if let Some(arc) = src.strong.as_ref()
+                    && arc.present.load(Ordering::Acquire) == 0
+                {
+                    dropped.push(src.strong.take().expect("checked Some"));
+                }
+                src.strong.is_some() || src.weak.strong_count() > 0
+            });
+        }
+        drop(dropped);
     }
 
     /// If `page`'s part is currently `Present`, returns its page range (used to evict duplicate
@@ -1987,6 +2069,11 @@ impl CachedExtent {
     /// The extent this cached entry holds.
     pub fn extent(&self) -> ExtentId {
         self.extent
+    }
+
+    /// The arena holding this cached entry's slabs.
+    pub fn arena(&self) -> ArenaId {
+        self.arena
     }
 
     /// Whether this cached entry has been revoked by [`ExtentCache::forget`].
@@ -2612,7 +2699,7 @@ impl CachedExtent {
                     unreachable!("a part present")
                 };
                 parts.cold_strikes[part] = 0;
-                self.present.fetch_sub(1, Ordering::Relaxed);
+                self.present.fetch_sub(1, Ordering::AcqRel);
                 if parts.pins[part] == 0 {
                     parts.evictable -= 1;
                 }
@@ -2736,6 +2823,14 @@ impl CachedExtent {
         self.changed.notify(usize::MAX);
         // Freed past the extent's lock, each into quarantine if it was staged.
         drop(evictions);
+        // Once a promoted tenant copy's last resident part (e.g. a previously pinned page) is
+        // evicted, immediately release the default entry's strong link so the tenant copy is
+        // reclaimed without waiting for cache trimming (hotbed review 409 #2503).
+        if self.present.load(Ordering::Acquire) == 0
+            && let Some(promoted) = self.promoted_to()
+        {
+            promoted.prune_promoted();
+        }
         bytes
     }
 
@@ -2805,7 +2900,7 @@ impl CachedExtent {
                     if let Some(cache) = &upgraded {
                         cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
                     }
-                    self.present.fetch_add(1, Ordering::Relaxed);
+                    self.present.fetch_add(1, Ordering::AcqRel);
                     if table.pins[part] == 0 {
                         table.evictable += 1;
                         if table.evictable == 1 {

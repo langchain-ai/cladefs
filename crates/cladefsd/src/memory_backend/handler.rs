@@ -4671,10 +4671,14 @@ impl Vm {
     /// Re-registers `self.cell()` on every `CachedExtent` still referenced by guest RAM or
     /// restored `Mapped::Image` window pieces so parts evicted after a live promotion swap page
     /// back in through the new bucket-backed `OpenCell` rather than the dropped ephemeral one,
-    /// and verifies that none of those placed entries was revoked or replaced during the pause
-    /// (review 300 finding 1751).
-    fn rebind_memory_extents(&self, placed: &[Arc<CachedExtent>]) -> Result<(), String> {
-        let cell = self.cell();
+    /// verifies that none of those placed entries was revoked or replaced during the pause
+    /// (review 300 finding 1751), and updates any promoted tenant `piece.cached` handles to their
+    /// live default-arena `CachedExtent` so future refills use the reopened cell while `Placed`
+    /// retains the original handle for balanced `unplace`/`unplace_pinned` (hotbed review 409
+    /// #2504).
+    fn rebind_memory_extents(&mut self, placed: &[Arc<CachedExtent>]) -> Result<(), String> {
+        let cell = self.cell().clone();
+        let mut promoted_rebinds: HashMap<usize, Arc<CachedExtent>> = HashMap::new();
         for cached in placed {
             let extent = cached.extent();
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
@@ -4682,10 +4686,27 @@ impl Vm {
                 .runtime
                 .block_on(cell.rebind_cached(extent))
                 .map_err(|errno| format!("rebinding cached memory extent {extent:?}: {errno:?}"))?;
-            if !Arc::ptr_eq(&current, cached) || cached.is_revoked() {
+            let expected = cached.current();
+            if !Arc::ptr_eq(&current, &expected) || cached.is_revoked() || current.is_revoked() {
                 return Err(format!(
                     "cached memory extent {extent:?} was revoked or replaced during live promotion"
                 ));
+            }
+            if !Arc::ptr_eq(cached, &current) {
+                promoted_rebinds.insert(Arc::as_ptr(cached) as usize, current);
+            }
+        }
+        if !promoted_rebinds.is_empty() {
+            for region in &mut self.regions {
+                if matches!(region.kind, RegionKind::GuestRam { .. }) {
+                    for piece in region.pieces.values_mut() {
+                        if let Some(promoted) =
+                            promoted_rebinds.get(&(Arc::as_ptr(&piece.cached) as usize))
+                        {
+                            piece.cached = Arc::clone(promoted);
+                        }
+                    }
+                }
             }
         }
         Ok(())

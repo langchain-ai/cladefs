@@ -467,6 +467,10 @@ struct WindowState {
     mappings: BTreeMap<u64, Mapping>,
     /// The starts of the mappings, by the identity of their source ([`source_identity`]).
     by_source: HashMap<usize, BTreeSet<u64>>,
+    /// The identities in [`Self::by_source`] originating from each logical [`ExtentId`], so
+    /// [`Window::map_zeros_over_extent`] visits only matching mappings in O(1 + matches) instead
+    /// of scanning every mapped source (hotbed review 409 #2506).
+    by_extent: HashMap<ExtentId, BTreeSet<usize>>,
     /// The contiguous runs of host pages mapped, by host-page-aligned start offset: where in
     /// physical memory each run is (either directly in a source's slab or in a [`ComposedPage`]
     /// below; board 11697).
@@ -596,6 +600,7 @@ impl WindowState {
         Self {
             mappings: BTreeMap::new(),
             by_source: HashMap::new(),
+            by_extent: HashMap::new(),
             ptes: BTreeMap::new(),
             composed: BTreeMap::new(),
             composed_clock: 0,
@@ -805,7 +810,12 @@ impl WindowState {
 
     fn insert(&mut self, start: u64, mapping: Mapping) {
         let identity = source_identity(&mapping.source);
-        self.by_source.entry(identity).or_default().insert(start);
+        let starts = self.by_source.entry(identity).or_default();
+        let first = starts.is_empty();
+        starts.insert(start);
+        if first && let Origin::Extent(extent) = mapping.source.origin() {
+            self.by_extent.entry(extent).or_default().insert(identity);
+        }
         self.gauges.mappings.fetch_add(1, Ordering::Relaxed);
         self.gauges.mapped_bytes.fetch_add(mapping.end - start, Ordering::Relaxed);
         let previous = self.mappings.insert(start, mapping);
@@ -821,6 +831,14 @@ impl WindowState {
         starts.remove(&start);
         if starts.is_empty() {
             self.by_source.remove(&identity);
+            if let Origin::Extent(extent) = mapping.source.origin()
+                && let Some(sources) = self.by_extent.get_mut(&extent)
+            {
+                sources.remove(&identity);
+                if sources.is_empty() {
+                    self.by_extent.remove(&extent);
+                }
+            }
         }
         mapping
     }
@@ -1547,15 +1565,18 @@ impl Window {
         let (ranges, dropped) = {
             let mut state = self.state.with(Mutex::lock);
             let _change = self.change();
+            let Some(sources) = state.by_extent.get(&extent) else { return Vec::new() };
             let mut ranges = Vec::new();
-            for starts in state.by_source.values() {
-                let Some(first) = starts.iter().next() else { continue };
-                if state.mappings[first].source.origin() == Origin::Extent(extent) {
+            for source in sources {
+                if let Some(starts) = state.by_source.get(source) {
                     ranges.extend(starts.iter().map(|start| *start..state.mappings[start].end));
                 }
             }
             if ranges.is_empty() {
                 return Vec::new();
+            }
+            if ranges.len() > 1 {
+                ranges.sort_unstable_by_key(|range| range.start);
             }
             let mut dropped = Vec::new();
             for range in &ranges {
@@ -1648,7 +1669,16 @@ impl Window {
         let ps = page_size();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);
-            let Some(starts) = state.by_source.remove(&source_identity(from)) else { return };
+            let from_id = source_identity(from);
+            let Some(starts) = state.by_source.remove(&from_id) else { return };
+            if let Origin::Extent(old_extent) = from.origin()
+                && let Some(sources) = state.by_extent.get_mut(&old_extent)
+            {
+                sources.remove(&from_id);
+                if sources.is_empty() {
+                    state.by_extent.remove(&old_extent);
+                }
+            }
             let mut gone = Vec::new();
             let mut dropped = Vec::new();
             for start in &starts {
@@ -1661,7 +1691,13 @@ impl Window {
             }
             let gone = coalesce_ranges(gone);
             self.kept_ranges(&mut state, &gone);
-            state.by_source.entry(source_identity(&to)).or_default().extend(starts);
+            let to_id = source_identity(&to);
+            let to_starts = state.by_source.entry(to_id).or_default();
+            let first = to_starts.is_empty();
+            to_starts.extend(starts);
+            if first && let Origin::Extent(new_extent) = to.origin() {
+                state.by_extent.entry(new_extent).or_default().insert(to_id);
+            }
             // Register `to` and unregister `from` while holding `self.state` (matching `place` and
             // `unmapped` lock order `Window -> Source`) so no concurrent fault can stage `to`'s
             // slabs before `to` knows about this window (board 15068).
@@ -2026,6 +2062,7 @@ impl Drop for Window {
                 }
             }
             state.by_source.clear();
+            state.by_extent.clear();
             sources
         };
         for source in sources {
@@ -3479,5 +3516,49 @@ pub mod tests {
         );
         futures::executor::block_on(window.fault(ps, Access::Read)).unwrap();
         assert_eq!(stage.pages(), [0, 1]);
+    }
+
+    /// Hotbed review 409 #2506: `map_zeros_over_extent` uses the `by_extent` index across direct
+    /// mappings, multiple sources for the same logical extent, rebinds (same or different extent),
+    /// and unmapped extents without scanning unrelated sources.
+    #[test]
+    fn map_zeros_over_extent_tracks_rebinds_and_multiple_sources() {
+        let ps = page_size();
+        let a_old = TestSource::numbered(2, 0x10);
+        let a_new = TestSource::numbered(2, 0x20);
+        let b = TestSource::numbered(2, 0x30);
+        let ext_a = match a_old.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        let ext_b = match b.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        let ext_unmapped = ExtentId { cell: 999_2506, sequence: 1 };
+
+        let stage = Arc::new(Recorded::default());
+        let (mut dax, _window) = Dax::copying(6 * ps, stage).unwrap();
+        dax.map(0, &a_old.source(), 0, ps);
+        dax.map(ps, &b.source(), 0, ps);
+        dax.map(2 * ps, &a_old.source(), ps, ps);
+
+        // Unmapped extent returns empty in O(1).
+        assert_eq!(dax.map_zeros_over_extent(ext_unmapped), Vec::<Range<u64>>::new());
+
+        // Rebinding `a_old -> a_new` (which has a distinct TestSource ExtentId) moves its index
+        // entries cleanly so `ext_a` is no longer mapped and `a_new`'s extent owns `0..ps` and
+        // `2*ps..3*ps`.
+        let ext_a_new = match a_new.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        assert_ne!(ext_a, ext_a_new);
+        dax.rebind(&a_old.source(), a_new.source());
+        assert_eq!(dax.map_zeros_over_extent(ext_a), Vec::<Range<u64>>::new());
+        assert_eq!(dax.map_zeros_over_extent(ext_a_new), vec![0..ps, 2 * ps..3 * ps]);
+        // Freeing `ext_a_new` left `b` intact.
+        assert_eq!(dax.map_zeros_over_extent(ext_b), vec![ps..2 * ps]);
+        assert_eq!(dax.map_zeros_over_extent(ext_b), Vec::<Range<u64>>::new());
     }
 }

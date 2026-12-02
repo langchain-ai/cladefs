@@ -4342,6 +4342,143 @@ fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
     joined_within(serving_e, std::time::Duration::from_secs(30)).unwrap();
 }
 
+/// Hotbed review 409 #2504: live promotion of an ephemeral memory cell must succeed and keep a
+/// valid refill source even when a placed guest-RAM extent was promoted from the tenant arena into
+/// `ArenaId::DEFAULT` (via a public base) before live swap resume.
+#[test]
+fn live_promote_ephemeral_memory_survives_public_extent_promotion() {
+    let _ = crate::logging::to_stderr();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+    // the environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///live-mem-pub-promo");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+    let tenant = default_tenant().unwrap();
+    let runtime = daemon.runtime().handle().clone();
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..Default::default() };
+
+    let p0 = pattern(0x31, ps as usize);
+    let p1 = pattern(0x62, ps as usize);
+
+    // 1. Create a bucket-backed base memory cell, write two pages in the same node/extent,
+    //    persist real bucket version `v1`, sync, and shut down VM 1.
+    let base_path = dir.path().join("base-mem");
+    let base_open = runtime
+        .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+            &base_path,
+            ram_size,
+            cladefs_core::CellOf::New(0),
+            bucket_cell::cell::Kind::Memory,
+        ))
+        .unwrap();
+    let base_id = base_open.cell();
+    runtime.block_on(base_open.close());
+
+    let base_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &base_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock1 = dir.path().join("base.sock");
+    let serving1 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() },
+        tenant.clone(),
+        base_embedded,
+        limits,
+    );
+    let vmm1 = std::sync::Arc::new(FakeVmm::start(&sock1, ram_size));
+    let results1 = vmm1.serve_maps();
+    vmm1.store(0, &p0);
+    vmm1.store(ps, &p1);
+    let v1_json = vmm1.persist(&results1);
+    let v1: cladefs_core::CellVersion = serde_json::from_value(v1_json).unwrap();
+    assert_ne!(v1.version, 0);
+    runtime.block_on(crate::cells::sync(daemon, base_path.clone())).unwrap();
+    let _ = vmm1.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving1, std::time::Duration::from_secs(30)).unwrap();
+
+    // 2. Fork `(base_id, v1)` ephemerally (`eph_mem`) and start VM 2 under the tenant's arena.
+    //    Fault page 0 so `eph_mem`'s guest RAM piece caches and places the shared extent in
+    //    `tenant.memory_arena()` while leaving page 1 unfaulted.
+    let eph_root = dir.path().join("eph-cells");
+    std::fs::create_dir_all(&eph_root).unwrap();
+    let (eph_id, eph_path) = runtime
+        .block_on(crate::cells::fork_ephemeral_of_version_in(
+            daemon,
+            base_id,
+            v1.version,
+            eph_root,
+            Some(0),
+        ))
+        .unwrap();
+    let eph_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &eph_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock2 = dir.path().join("eph.sock");
+    let serving2 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock2).unwrap(), socket: sock2.clone() },
+        tenant.clone(),
+        eph_embedded,
+        limits,
+    );
+    let vmm2 = std::sync::Arc::new(FakeVmm::start(&sock2, ram_size));
+    let _results2 = vmm2.serve_maps();
+    assert_eq!(vmm2.read(0, ps), p0);
+
+    // 3. Collect the shared image extents from `base_path`, mark `base_path` public, reopen it as
+    //    a read-only public `OpenCell`, and resolve those extents through `extent_for_list`,
+    //    promoting `eph_mem`'s tenant-arena `CachedExtent` into `ArenaId::DEFAULT` while VM 2
+    //    still holds the pre-promotion tenant handle.
+    let inspect_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &base_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let inspect_blocks = super::handler::open_blocks(&inspect_embedded).unwrap();
+    let (runs, _, lease) = runtime.block_on(inspect_blocks.runs_async_pinned(0, ram_size)).unwrap();
+    let shared_extents: Vec<(cladefs_core::ExtentId, u64, u64)> = runs
+        .into_iter()
+        .filter_map(|(run, contents)| match contents {
+            Some(block_device::Contents::Extent { extent, offset }) => Some((
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence },
+                offset,
+                run.end - run.start,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(!shared_extents.is_empty(), "expected at least one shared extent in base memory cell");
+    drop(lease);
+    drop(inspect_blocks);
+    inspect_embedded.open_cell().make_public().unwrap();
+    drop(inspect_embedded);
+
+    let pub_cell = runtime.block_on(cladefs_core::OpenCell::open(&base_path)).unwrap();
+    assert!(pub_cell.is_public(), "base memory cell must reopen as public");
+    for (ext_id, offset, len) in shared_extents {
+        let (cached, _) = runtime.block_on(pub_cell.extent_for_list(ext_id, offset, len)).unwrap();
+        assert_eq!(cached.arena(), cladefs_core::pages::ArenaId::DEFAULT);
+    }
+    runtime.block_on(pub_cell.close());
+
+    // 4. Live-promote `eph_mem` (`handle_swap` + `rebind_memory_extents`): must accept the
+    //    promoted default-arena `CachedExtent` and update `piece.cached` so subsequent refills
+    //    use the reopened bucket-backed cell.
+    let res = runtime.block_on(crate::promote::promote_on(daemon, eph_path.clone(), 0)).unwrap();
+    assert_eq!(res.cell, eph_id);
+    assert!(!local_cell::host_ephemeral(&eph_path).unwrap());
+
+    // 5. Evict all cached extents and fault page 1 (which sits in the promoted extent): MUST page
+    //    in cleanly through the reopened bucket-backed cell after the ephemeral handle closed.
+    daemon.host.cache().evict_least_used(None, |_| false);
+    assert_eq!(vmm2.read(ps, 2 * ps), p1);
+
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving2, std::time::Duration::from_secs(30)).unwrap();
+}
+
 /// board 15444: on Linux < 6.10, `preadv2(..., RWF_NOWAIT)` on a userfaultfd fails with
 /// `EOPNOTSUPP`. Simulate that kernel via seccomp and verify `F_DISK` window attachment
 /// (`UFFD_EVENT_REMAP` while waiting for the map), lazy guest RAM and disk faults, persist, and

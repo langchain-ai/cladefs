@@ -1592,14 +1592,14 @@ impl OpenCell {
         window_offset: u64,
     ) -> Result<()> {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
-        let cached = cached.current();
-        let source: Arc<dyn Source> = cached.clone();
         let mut dax = self.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
         self.held_sealed(extent)?;
         if within > 0 {
+            let cached = cached.current();
+            let source: Arc<dyn Source> = cached.clone();
             dax.map(window_offset, &source, offset, within);
             // If `cached` was promoted to the default arena concurrently after `current()` and
             // after the promoter snapshotted `from.windows()`, rebind immediately so no stale
@@ -1770,6 +1770,10 @@ impl OpenCell {
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
         let mut pieces = Vec::with_capacity(mappings.len());
+        // Parallel `(piece_index, cached)` list for extent-backed pieces so `map_many_with` can
+        // resolve promotions before and after installing into the DAX window (hotbed review 409
+        // #2501).
+        let mut piece_extents: Vec<(usize, Arc<CachedExtent>)> = Vec::with_capacity(mappings.len());
         // Where each mapping's pieces begin in `pieces`.
         let mut starts = Vec::with_capacity(mappings.len());
         let mut failed = None;
@@ -1780,6 +1784,7 @@ impl OpenCell {
                 MappingContents::Extent { extent, offset } => {
                     match self.mapped_of(extent, offset, len, window_offset).await {
                         Ok((cached, within)) => {
+                            let cached = cached.current();
                             let warmed = if warm && within > 0 {
                                 cached.warm(offset, within).await
                             } else {
@@ -1787,7 +1792,9 @@ impl OpenCell {
                             };
                             warmed.map(|()| {
                                 if within > 0 {
-                                    let source: Arc<dyn Source> = cached;
+                                    let cached = cached.current();
+                                    let source: Arc<dyn Source> = cached.clone();
+                                    piece_extents.push((pieces.len(), cached));
                                     pieces.push(DaxMapping {
                                         offset: window_offset,
                                         len: within,
@@ -1828,9 +1835,36 @@ impl OpenCell {
                     break;
                 }
             }
+            piece_extents.retain(|(idx, _)| *idx < kept);
+            // Resolve any tenant-to-public promotions that happened while collecting the batch
+            // before installing into the window (hotbed review 409 #2501).
+            for (idx, cached) in &mut piece_extents {
+                if let Some(promoted) = cached.promoted_to() {
+                    if let Some((source, _)) = &mut pieces[*idx].source {
+                        *source = promoted.clone();
+                    }
+                    *cached = promoted;
+                }
+            }
             match private {
                 crate::dax::Private::End => dax.map_many(&pieces[..kept]),
                 crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces[..kept]),
+            }
+            // If any kept piece's source was promoted concurrently after `promoted_to()` above and
+            // after the promoter snapshotted `from.windows()`, rebind immediately under the window
+            // lock so no stale tenant source stays installed past promotion (hotbed review 409
+            // #2501).
+            let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
+            for (_, cached) in &piece_extents {
+                if let Some(promoted) = cached.promoted_to()
+                    && rebound
+                        .get_or_insert_with(std::collections::BTreeSet::new)
+                        .insert(Arc::as_ptr(cached) as usize)
+                {
+                    let from_source: Arc<dyn Source> = cached.clone();
+                    let to_source: Arc<dyn Source> = promoted;
+                    dax.rebind(&from_source, to_source);
+                }
             }
         }
         // Each recorded as its own MAP would have it, the one that failed too, but zeros'. When no
