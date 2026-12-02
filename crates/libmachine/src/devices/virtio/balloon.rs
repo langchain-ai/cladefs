@@ -246,7 +246,6 @@ impl VirtioDevice for Device {
         while let Some(chain) = queue.pop(mem) {
             let head = chain.head_index();
             match index {
-                // Each buffer an array of little-endian u32 page numbers: discarded, in runs.
                 // Each buffer an array of little-endian u32 page numbers: held, and each host page
                 // all of whose balloon pages are held given back.
                 INFLATE | DEFLATE => {
@@ -270,6 +269,64 @@ impl VirtioDevice for Device {
             if !queue.add_used(mem, head, 0) {
                 return;
             }
+        }
+    }
+
+    /// Runs `self.free` (`Shared::discard_ram`) outside `GuestRam`'s read lock
+    /// to avoid write-lock self-deadlock while still completing every discard
+    /// before returning the descriptor chain to the used ring (review 366 #2153, #2154).
+    fn process_queue_with_mem(
+        &mut self,
+        index: usize,
+        queues: &mut [DeviceQueue],
+        mem: &crate::backend::GuestMem,
+    ) {
+        if queues.get(index).is_none() {
+            return;
+        }
+        let _ = mem.with_mapped(|m| queues[index].quiet(m));
+        loop {
+            let step = mem.with_mapped(|m| {
+                let queue = &mut queues[index];
+                let chain = queue.pop(m)?;
+                let head = chain.head_index();
+                let mut discards = Vec::new();
+                match index {
+                    INFLATE | DEFLATE => {
+                        for pfn in page_numbers(&chain, m) {
+                            let page = u64::from(pfn) << PFN_SHIFT;
+                            if index == DEFLATE {
+                                self.held.release(page);
+                            } else if let Some(host_page) = self.held.hold(page) {
+                                collect_discards(m, host_page, self.held.host_page, &mut discards);
+                            }
+                        }
+                    }
+                    REPORTING => {
+                        for desc in chain.writable() {
+                            collect_discards(
+                                m,
+                                desc.addr().0,
+                                u64::from(desc.len()),
+                                &mut discards,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Some((head, discards))
+            });
+            let Ok(Some((head, discards))) = step else {
+                return;
+            };
+            for (guest_addr, host, len) in discards {
+                if (self.free)(guest_addr, host, len).is_ok() {
+                    self.shared.discarded.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+            let Ok(true) = mem.with_mapped(|m| queues[index].add_used(m, head, 0)) else {
+                return;
+            };
         }
     }
 
@@ -300,13 +357,16 @@ fn host_page() -> u64 {
     u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
 }
 
-/// Gives the host back the whole host pages of `len` bytes of guest memory at `addr`, which the
-/// guest promised not to need the contents of, through `free`. The bytes given back; ranges
-/// outside guest memory are passed over, as the guest's to get right.
-pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam) -> u64 {
+/// Collects the whole-host-page subranges of `addr..addr + len` that lie inside `mem`'s mapped
+/// regions without dereferencing any unmapped holes (board 15119, review 366 #2153/#2154).
+fn collect_discards(
+    mem: &GuestMemoryMmap,
+    addr: u64,
+    len: u64,
+    out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
+) {
     let page = host_page();
-    let Some(end) = addr.checked_add(len) else { return 0 };
-    let mut freed = 0;
+    let Some(end) = addr.checked_add(len) else { return };
     for region in mem.iter() {
         let start = region.start_addr().0;
         let Some(region_end) = start.checked_add(region.len()) else {
@@ -329,13 +389,24 @@ pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam
         else {
             continue;
         };
-        match free(from, host, to - from) {
-            Ok(()) => freed += to - from,
+        out.push((from, host, to - from));
+    }
+}
+
+/// Gives the host back the whole host pages of `len` bytes of guest memory at `addr`, which the
+/// guest promised not to need the contents of, through `free`. The bytes given back; ranges
+/// outside guest memory are passed over, as the guest's to get right.
+pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam) -> u64 {
+    let mut discards = Vec::new();
+    collect_discards(mem, addr, len, &mut discards);
+    let mut freed = 0;
+    for (from, host, len) in discards {
+        match free(from, host, len) {
+            Ok(()) => freed += len,
             // libmachine has no logger: as its extent device says what it can't undo.
-            Err(e) => eprintln!(
-                "libmachine: the balloon giving back {} bytes at guest {from:#x}: {e}",
-                to - from
-            ),
+            Err(e) => {
+                eprintln!("libmachine: the balloon giving back {len} bytes at guest {from:#x}: {e}")
+            }
         }
     }
     freed

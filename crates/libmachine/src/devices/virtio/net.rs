@@ -79,7 +79,7 @@ impl NetDevice {
 
     /// The device side alone, for tests that play the network thread.
     #[cfg(test)]
-    fn detached() -> (Self, Arc<Link>) {
+    pub(crate) fn detached() -> (Self, Arc<Link>) {
         let link = Link::new().unwrap();
         let shared = Shared::new(crate::net::NetworkConfig::default()).unwrap();
         // A thread that only waits: the test takes frames off the link.
@@ -262,6 +262,13 @@ impl VirtioDevice for NetDevice {
     fn activate(&mut self, features: u64) {
         self.mrg_rxbuf = features & (1 << VIRTIO_NET_F_MRG_RXBUF) != 0;
         self.held.clear();
+    }
+
+    /// Resumes an active net device after `restore()` loaded `self.held`
+    /// without discarding the restored RX buffers (review 366 #2148).
+    fn resume(&mut self, features: u64, _config_vector: Option<EventFd>) -> Result<()> {
+        self.mrg_rxbuf = features & (1 << VIRTIO_NET_F_MRG_RXBUF) != 0;
+        Ok(())
     }
 
     fn reset(&mut self) {

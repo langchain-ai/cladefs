@@ -578,13 +578,28 @@ fn extent_devices(
         .collect()
 }
 
-/// The host memory of the one region of RAM `mem` is, and its size.
-fn ram_host_of(mem: &vm_memory::GuestMemoryMmap) -> Result<(std::ptr::NonNull<u8>, usize)> {
-    use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
-    let region = mem.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
-    let host = mem.get_host_address(region.start_addr())?;
-    let host = std::ptr::NonNull::new(host).expect("RAM's host address");
-    Ok((host, region.len() as usize))
+/// The host memory of the one region of RAM `mem` is, and its size. Refuses if `mem` is a
+/// `GuestRam` with `Backing::None` (`PROT_NONE`) holes so callers never dereference revoked pages
+/// (review 366 #2153).
+fn ram_host_of(mem: &backend::GuestMem) -> Result<(std::ptr::NonNull<u8>, usize)> {
+    match mem {
+        backend::GuestMem::Fixed(m) => {
+            use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+            let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
+            let host = m.get_host_address(region.start_addr())?;
+            let host = std::ptr::NonNull::new(host).expect("RAM's host address");
+            Ok((host, region.len() as usize))
+        }
+        backend::GuestMem::Dynamic(ram) => {
+            if ram.has_no_access() {
+                return Err(Error::AccessRefused(
+                    "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
+                        .into(),
+                ));
+            }
+            Ok((ram.host(), ram.size()))
+        }
+    }
 }
 
 impl Machine {
@@ -714,12 +729,9 @@ impl Machine {
             ram,
             config.nested_virtualization,
         )?;
-        let loaded = linux::load(
-            vm.guest_memory(),
-            config.mem_size as u64,
-            &boot.kernel,
-            boot.initrd.as_deref(),
-        )?;
+        let loaded = vm.guest_memory().with_mapped(|mem| {
+            linux::load(mem, config.mem_size as u64, &boot.kernel, boot.initrd.as_deref())
+        })??;
         // Ours first, so that the caller's can override it.
         let ours = match network {
             Some(_) => format!("{BASE_CMDLINE} {}", crate::net::kernel_ip_param()),
@@ -802,7 +814,7 @@ impl Machine {
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
     ) -> Result<()> {
-        self.snapshot_with_ram(path, options, |_, _| Ok(()))
+        self.snapshot_inner(path.as_ref(), options, false, |_| Ok(()))
     }
 
     /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
@@ -815,6 +827,19 @@ impl Machine {
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
         ram: impl FnOnce(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        self.snapshot_inner(path.as_ref(), options, true, |raw| {
+            let (host, size) = raw.expect("raw host RAM");
+            ram(host, size).map_err(Error::Snapshot)
+        })
+    }
+
+    fn snapshot_inner<T>(
+        &mut self,
+        path: &std::path::Path,
+        options: &SnapshotOptions<'_>,
+        expose_ram: bool,
+        finish: impl FnOnce(Option<(std::ptr::NonNull<u8>, usize)>) -> Result<T>,
     ) -> Result<T> {
         if self.platform != Platform::Board {
             return Err(Error::Snapshot(
@@ -833,6 +858,12 @@ impl Machine {
         // The device thread waits until the state and RAM are written.
         let mut quiesced = pci.quiesce();
         let taken = (|| {
+            if expose_ram && live.vm.guest_memory().has_no_access() {
+                return Err(Error::Snapshot(
+                    "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
+                        .into(),
+                ));
+            }
             let extent_stores = quiesced.take_snapshots(snapshot_mode(options))?;
             let mut e = crate::snapshot::codec::Encoder::default();
             self.encode_cpus(live, &mut e)?;
@@ -840,10 +871,11 @@ impl Machine {
             let mut header = self.header(live.vm.memory_layout());
             header.extent_stores = extent_stores;
             header.caller_data = options.caller_data.to_vec();
+            let state = e.finish();
             let mem = live.vm.guest_memory();
-            crate::snapshot::write(path.as_ref(), &header, &e.finish(), mem, options.ram)?;
-            let (host, size) = ram_host_of(mem)?;
-            ram(host, size).map_err(Error::Snapshot)
+            mem.with_mapped(|m| crate::snapshot::write(path, &header, &state, m, options.ram))??;
+            let raw = if expose_ram { Some(ram_host_of(mem)?) } else { None };
+            finish(raw)
         })();
         quiesced.snapshots_done(taken.is_ok());
         taken

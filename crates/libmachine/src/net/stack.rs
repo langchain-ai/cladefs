@@ -40,7 +40,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
-    IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket,
+    IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
 };
 
 use super::decide::{ConnectionRequest, Decider};
@@ -248,6 +248,9 @@ struct Phy {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
     checksum: ChecksumCapabilities,
+    /// Optional per-poll cap on ingress frames handed to smoltcp (`Some(1)`
+    /// while any half-open socket could revert to `Listen` on a RST).
+    rx_budget: Option<usize>,
 }
 
 struct RxToken(Vec<u8>);
@@ -275,6 +278,14 @@ impl phy::Device for Phy {
     fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
         if self.tx.len() >= OUT_FRAMES {
             return None;
+        }
+        if let Some(budget) = &mut self.rx_budget {
+            if *budget == 0 {
+                return None;
+            }
+            let frame = self.rx.pop_front()?;
+            *budget -= 1;
+            return Some((RxToken(frame), TxToken(&mut self.tx)));
         }
         let frame = self.rx.pop_front()?;
         Some((RxToken(frame), TxToken(&mut self.tx)))
@@ -362,7 +373,7 @@ impl<H: HostNet> Stack<H> {
             c.icmpv4 = Checksum::Tx;
             c
         };
-        let mut phy = Phy { rx: VecDeque::new(), tx: VecDeque::new(), checksum };
+        let mut phy = Phy { rx: VecDeque::new(), tx: VecDeque::new(), checksum, rx_budget: None };
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut phy, now);
@@ -524,30 +535,34 @@ impl<H: HostNet> Stack<H> {
         let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
             return Disposition::Drop;
         };
-        if self.options.verify_checksums && !ip.verify_checksum() {
+        let Ok(ip_repr) = Ipv4Repr::parse(&ip, &self.phy.checksum) else {
             return Disposition::Drop;
-        }
+        };
         // Only the guest's address, unfragmented (smoltcp is built
         // without reassembly; the guest's MTU fits any packet anyway).
-        if ip.src_addr() != GUEST_ADDR || ip.more_frags() || ip.frag_offset() != 0 {
+        if ip_repr.src_addr != GUEST_ADDR || ip.more_frags() || ip.frag_offset() != 0 {
             return Disposition::Drop;
         }
-        let dst = ip.dst_addr();
-        match ip.next_header() {
+        let dst = ip_repr.dst_addr;
+        match ip_repr.next_header {
             // Echo replies from elsewhere would claim the internet answers.
             IpProtocol::Icmp if dst != GATEWAY_ADDR => Disposition::Drop,
             IpProtocol::Tcp => {
                 let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                     return Disposition::Drop;
                 };
+                let Ok(tcp_repr) =
+                    TcpRepr::parse(&tcp, &ip_repr.src_addr.into(), &dst.into(), &self.phy.checksum)
+                else {
+                    return Disposition::Drop;
+                };
                 if !tcp.syn() || tcp.ack() {
                     return Disposition::Pass;
                 }
-                if tcp.rst() || tcp.src_port() == 0 {
-                    return Disposition::Drop;
-                }
-                if self.options.verify_checksums
-                    && !tcp.verify_checksum(&ip.src_addr().into(), &dst.into())
+                if tcp_repr.control != TcpControl::Syn
+                    || tcp.rst()
+                    || tcp.fin()
+                    || tcp_repr.src_port == 0
                 {
                     return Disposition::Drop;
                 }
@@ -557,13 +572,13 @@ impl<H: HostNet> Stack<H> {
                     || dst.is_multicast()
                     || dst.is_unspecified()
                     || (subnet.contains_addr(&IpAddress::Ipv4(dst)) && dst != GATEWAY_ADDR)
-                    || tcp.dst_port() == 0
+                    || tcp_repr.dst_port == 0
                 {
                     return Disposition::Pass;
                 }
                 Disposition::Syn {
-                    guest: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
-                    dst: SocketAddrV4::new(dst, tcp.dst_port()),
+                    guest: SocketAddrV4::new(ip_repr.src_addr, tcp_repr.src_port),
+                    dst: SocketAddrV4::new(dst, tcp_repr.dst_port),
                 }
             }
             _ => Disposition::Pass,
@@ -817,6 +832,7 @@ impl<H: HostNet> Stack<H> {
                 continue;
             };
             let syn = std::mem::take(syn);
+            let guest = conn.guest;
             let dst = conn.dst;
             let mut socket = self.new_socket();
             let listen =
@@ -827,6 +843,7 @@ impl<H: HostNet> Stack<H> {
             }
             let handle = self.sockets.add(socket);
             let saved_rx = std::mem::replace(&mut self.phy.rx, VecDeque::from([syn]));
+            self.phy.rx_budget = None;
             self.iface.poll(now, &mut self.phy, &mut self.sockets);
             let unconsumed = self.phy.rx.pop_front();
             self.phy.rx = saved_rx;
@@ -839,7 +856,10 @@ impl<H: HostNet> Stack<H> {
                 self.ready_conns.push_front(id);
                 break;
             }
-            let accepted = self.sockets.get::<tcp::Socket>(handle).state() != tcp::State::Listen;
+            let expected = IpEndpoint::new(IpAddress::Ipv4(*guest.ip()), guest.port());
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            let accepted =
+                socket.state() != tcp::State::Listen && socket.remote_endpoint() == Some(expected);
             if accepted {
                 if let Some(conn) = self.conns.get_mut(&id) {
                     conn.phase = Phase::Open(handle);
@@ -848,6 +868,41 @@ impl<H: HostNet> Stack<H> {
                 self.sockets.remove(handle);
                 self.forget(id);
             }
+        }
+    }
+
+    /// Whether any open relay socket is still in `SynReceived` (a passive
+    /// smoltcp 0.12 socket in `SynReceived` returns to `Listen` on an accepted
+    /// RST, which must be pruned before dispatching the next ingress frame).
+    fn has_half_open(&self) -> bool {
+        self.conns.values().any(|conn| {
+            matches!(
+                conn.phase,
+                Phase::Open(h) if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::SynReceived
+            )
+        })
+    }
+
+    /// Removes any open relay socket that reverted to `Listen` or whose remote
+    /// endpoint no longer matches its authorized guest tuple.
+    fn prune_listeners(&mut self) {
+        let reverted: Vec<u64> = self
+            .conns
+            .iter()
+            .filter_map(|(&id, conn)| {
+                let Phase::Open(handle) = conn.phase else {
+                    return None;
+                };
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                let expected =
+                    IpEndpoint::new(IpAddress::Ipv4(*conn.guest.ip()), conn.guest.port());
+                let reverted_to_listen = socket.state() == tcp::State::Listen;
+                let wrong_peer = socket.remote_endpoint().is_some_and(|ep| ep != expected);
+                (reverted_to_listen || wrong_peer).then_some(id)
+            })
+            .collect();
+        for id in reverted {
+            self.forget(id);
         }
     }
 
@@ -909,8 +964,27 @@ impl<H: HostNet> Stack<H> {
         let now = self.now;
         self.expire_decisions();
         self.settle_ready(now);
+        self.prune_listeners();
         for _ in 0..POLL_ROUNDS {
-            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+            if self.has_half_open() && !self.phy.rx.is_empty() {
+                while !self.phy.rx.is_empty() && self.phy.tx.len() < OUT_FRAMES {
+                    let before = self.phy.rx.len();
+                    self.phy.rx_budget = Some(1);
+                    self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                    self.phy.rx_budget = None;
+                    self.prune_listeners();
+                    if self.phy.rx.len() == before || !self.has_half_open() {
+                        break;
+                    }
+                }
+                if !self.phy.rx.is_empty() && self.phy.tx.len() < OUT_FRAMES {
+                    self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                    self.prune_listeners();
+                }
+            } else {
+                self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                self.prune_listeners();
+            }
             self.flow_dns();
             // What these queue (replies, relayed data, closes) goes out on
             // the next round's poll; and smoltcp sends one packet per socket
@@ -1108,6 +1182,17 @@ impl<H: HostNet> Stack<H> {
         let open = self.conns.values().filter(|c| matches!(c.phase, Phase::Open(_))).count();
         // The DNS socket, and one per open connection.
         assert_eq!(self.sockets.iter().count(), open + 1);
+        for conn in self.conns.values() {
+            if let Phase::Open(handle) = conn.phase {
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                assert_ne!(socket.state(), tcp::State::Listen);
+                if let Some(ep) = socket.remote_endpoint() {
+                    let expected =
+                        IpEndpoint::new(IpAddress::Ipv4(*conn.guest.ip()), conn.guest.port());
+                    assert_eq!(ep, expected);
+                }
+            }
+        }
         let ready = self.conns.values().filter(|c| matches!(c.phase, Phase::Ready { .. })).count();
         assert_eq!(self.ready_conns.len(), ready);
         for id in &self.ready_conns {
@@ -1223,10 +1308,7 @@ mod tests {
     use std::net::TcpListener;
     use std::time::Duration as StdDuration;
 
-    use smoltcp::wire::{
-        ArpOperation, ArpPacket, ArpRepr, Icmpv4Packet, Icmpv4Repr, TcpControl, TcpRepr,
-        TcpSeqNumber,
-    };
+    use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, Icmpv4Packet, Icmpv4Repr, TcpSeqNumber};
 
     use super::*;
     use crate::net::fuzz::{FakeHost, frames};
@@ -2123,6 +2205,31 @@ mod tests {
         s.guest_frame(syn_rst);
 
         s.guest_frame(syn(0, GATEWAY_ADDR, port));
+
+        // Bad IPv4 version (version 5 instead of 4) with valid IPv4 header checksum.
+        let mut bad_ip_ver = syn(40001, GATEWAY_ADDR, port);
+        bad_ip_ver[14] = (5 << 4) | (bad_ip_ver[14] & 0x0f);
+        {
+            let mut eth = EthernetFrame::new_checked(&mut bad_ip_ver).unwrap();
+            let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).unwrap();
+            ip.fill_checksum();
+        }
+        s.guest_frame(bad_ip_ver);
+
+        // Truncated TCP option (MSS kind=2, len=0 -> invalid option rejected by TcpRepr::parse).
+        let mut bad_tcp_opt = syn(40001, GATEWAY_ADDR, port);
+        bad_tcp_opt[14 + 20 + 20] = 2;
+        bad_tcp_opt[14 + 20 + 21] = 0;
+        {
+            let mut eth = EthernetFrame::new_checked(&mut bad_tcp_opt).unwrap();
+            let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).unwrap();
+            let src = ip.src_addr().into();
+            let dst = ip.dst_addr().into();
+            let mut tcp = TcpPacket::new_checked(ip.payload_mut()).unwrap();
+            tcp.fill_checksum(&src, &dst);
+        }
+        s.guest_frame(bad_tcp_opt);
+
         s.poll(g.tick());
         assert!(s.connection_ids().is_empty(), "malformed SYNs must not open host connections");
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
@@ -2156,6 +2263,51 @@ mod tests {
             "denied connection on guest port 40002 must get RST, not SYN-ACK: {out:?}"
         );
         assert!(s.connection_ids().is_empty(), "unaccepted listener must be removed immediately");
+        s.check_invariants();
+    }
+
+    /// When a passive `SynReceived` socket receives an accepted RST in smoltcp 0.12, smoltcp
+    /// returns it to `State::Listen` and clears its remote endpoint. A denied SYN queued right
+    /// after that RST in the same poll must never claim the reverted listener (review 366 #2146).
+    #[test]
+    fn rst_on_syn_received_cannot_let_denied_syn_hijack_socket() {
+        let one = Ipv4Addr::new(1, 1, 1, 1);
+        let dst = SocketAddrV4::new(one, 443);
+        let shared = policy(EgressPolicy::allow_all());
+        let mut g = Guest::new();
+        let mut s = Stack::new(shared.clone(), FakeHost::default(), 1, Options::default(), g.now);
+        s.guest_frame(arp_request());
+        s.poll(g.tick());
+        s.take_frame();
+
+        // Open connection 40001 to SynReceived (do not send final ACK).
+        s.guest_frame(syn(40001, one, 443));
+        s.poll(g.tick());
+        let id1 = s.connection_ids()[0];
+        s.host_event(id1, Ready { readable: true, writable: true, closed: false });
+        s.poll(g.tick());
+        let syn_ack = tcp_out(&mut s);
+        assert_eq!(syn_ack.len(), 1);
+        assert_eq!(syn_ack[0].0.control, TcpControl::Syn);
+        let their_next = syn_ack[0].0.seq_number + 1;
+
+        // Tighten policy to deny everything, then enqueue BOTH an accepted RST for 40001
+        // (returning its smoltcp socket to Listen) AND a denied SYN for 40002 in the same poll.
+        *shared.policy.write().unwrap() = EgressPolicy::deny_all();
+        s.guest_frame(segment(40001, dst, TcpControl::Rst, 1, their_next, b""));
+        s.guest_frame(syn(40002, one, 443));
+        assert_eq!(shared.counters.snapshot().connections_denied, 1);
+
+        s.poll(g.tick());
+        let out = tcp_out(&mut s);
+        let for_denied: Vec<TcpControl> =
+            out.iter().filter(|(r, _)| r.dst_port == 40002).map(|(r, _)| r.control).collect();
+        assert_eq!(
+            for_denied,
+            vec![TcpControl::Rst],
+            "denied connection 40002 must get RST after 40001's RST, not SYN-ACK: {out:?}"
+        );
+        assert!(s.connection_ids().is_empty(), "reverted SynReceived socket must be retired");
         s.check_invariants();
     }
 

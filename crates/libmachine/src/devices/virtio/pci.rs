@@ -27,8 +27,8 @@
 
 use std::ops::Range;
 
+use crate::backend::GuestMem;
 use crate::sys::{EFD_NONBLOCK, EventFd};
-use vm_memory::GuestMemoryMmap;
 
 use super::queue::DeviceQueue;
 use super::{DeviceState, VIRTIO_F_VERSION_1, VIRTIO_RING_F_EVENT_IDX, VirtioDevice};
@@ -174,7 +174,7 @@ pub(crate) struct VirtioPci {
     msix_cap: usize,
     pci_cfg_cap: usize,
     device: Box<dyn VirtioDevice>,
-    mem: GuestMemoryMmap,
+    mem: GuestMem,
     device_features: u64,
 
     // The common configuration.
@@ -215,11 +215,12 @@ impl VirtioPci {
     /// its MSI-X vectors on GSIs from `first_gsi`.
     pub(crate) fn new(
         device: Box<dyn VirtioDevice>,
-        mem: GuestMemoryMmap,
+        mem: impl Into<GuestMem>,
         bars: &mut BarAllocator,
         first_gsi: u32,
         host: &dyn PciHost,
     ) -> Result<Self> {
+        let mem = mem.into();
         let device_type = device.device_type();
         let invalid = |what: String| {
             Error::InvalidConfig(format!("virtio device type {device_type:#x}: {what}"))
@@ -435,7 +436,7 @@ impl VirtioPci {
             return;
         }
         let before = self.used_positions();
-        self.device.process_queue(index, &mut self.queues, &self.mem);
+        self.device.process_queue_with_mem(index, &mut self.queues, &self.mem);
         self.signal_moved(&before);
     }
 
@@ -445,7 +446,7 @@ impl VirtioPci {
             return;
         }
         let before = self.used_positions();
-        self.device.woken(&mut self.queues, &self.mem);
+        let _ = self.mem.with_mapped(|m| self.device.woken(&mut self.queues, m));
         self.signal_moved(&before);
         if self.device.take_config_change() {
             self.config_generation = self.config_generation.wrapping_add(1);
@@ -473,13 +474,22 @@ impl VirtioPci {
 
     /// Interrupts for each queue whose used ring moved since `before`.
     fn signal_moved(&mut self, before: &[u16]) {
-        for (index, &was) in before.iter().enumerate() {
-            if self.queues[index].next_used() == was {
-                continue;
-            }
-            if self.queues[index].needs_notification(&self.mem) {
-                self.signal_used(index);
-            }
+        let notify: Vec<usize> = self
+            .mem
+            .with_mapped(|m| {
+                before
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &was)| {
+                        (self.queues[index].next_used() != was
+                            && self.queues[index].needs_notification(m))
+                        .then_some(index)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for index in notify {
+            self.signal_used(index);
         }
     }
 
@@ -671,13 +681,22 @@ impl VirtioPci {
             return false;
         }
         let event_idx = self.driver_features & 1 << VIRTIO_RING_F_EVENT_IDX != 0;
-        for q in &mut self.queues {
-            if q.ready() {
-                if !q.is_valid(&self.mem) {
-                    return false;
+        let valid = self
+            .mem
+            .with_mapped(|m| {
+                for q in &mut self.queues {
+                    if q.ready() {
+                        if !q.is_valid(m) {
+                            return false;
+                        }
+                        q.set_event_idx(event_idx);
+                    }
                 }
-                q.set_event_idx(event_idx);
-            }
+                true
+            })
+            .unwrap_or(false);
+        if !valid {
+            return false;
         }
         if !self.start_device() {
             return false;
@@ -701,6 +720,19 @@ impl VirtioPci {
             return false;
         };
         self.device.activate_with_config(self.driver_features, config_vector).is_ok()
+    }
+
+    /// Resumes an already-active device after `device.restore()` loaded its
+    /// saved state, without discarding restored state such as held RX buffers.
+    fn resume_device(&mut self) -> bool {
+        let config_vector = match self.config_vector {
+            NO_VECTOR => Ok(None),
+            v => self.msix.vector_event(v).transpose(),
+        };
+        let Ok(config_vector) = config_vector else {
+            return false;
+        };
+        self.device.resume(self.driver_features, config_vector).is_ok()
     }
 
     fn reset(&mut self) {
@@ -899,33 +931,48 @@ impl VirtioPci {
                 )));
             }
         }
-        // Validate negotiated features and ready queues when activated (matching `activate()`).
+        // Enforce VIRTIO_F_VERSION_1 whenever FEATURES_OK is claimed, even if not yet activated
+        // (review 366 #2157), and validate ready queues when activated (board 15101).
+        if self.status & STATUS_FEATURES_OK != 0
+            && self.driver_features & (1 << VIRTIO_F_VERSION_1) == 0
+        {
+            return Err(Error::Snapshot(format!(
+                "the snapshot's virtio device type {device_type} has STATUS_FEATURES_OK without \
+                 VIRTIO_F_VERSION_1"
+            )));
+        }
         if activated {
-            if self.status & STATUS_FEATURES_OK == 0
-                || self.driver_features & (1 << VIRTIO_F_VERSION_1) == 0
-            {
+            if self.status & STATUS_FEATURES_OK == 0 {
                 return Err(Error::Snapshot(format!(
                     "the snapshot's virtio device type {device_type} is activated without \
-                     STATUS_FEATURES_OK and VIRTIO_F_VERSION_1"
+                     STATUS_FEATURES_OK"
                 )));
             }
             let event_idx = self.driver_features & (1 << VIRTIO_RING_F_EVENT_IDX) != 0;
-            for (i, q) in self.queues.iter_mut().enumerate() {
-                if q.ready() {
-                    if !q.is_valid(&self.mem) {
-                        return Err(Error::Snapshot(format!(
-                            "the snapshot's virtio device type {device_type} queue {i} is ready \
-                             but invalid for guest memory"
-                        )));
+            let invalid_queue = self.mem.with_mapped(|m| {
+                for (i, q) in self.queues.iter_mut().enumerate() {
+                    if q.ready() {
+                        if !q.is_valid(m) {
+                            return Some(i);
+                        }
+                        q.set_event_idx(event_idx);
                     }
-                    q.set_event_idx(event_idx);
                 }
+                None
+            })?;
+            if let Some(i) = invalid_queue {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's virtio device type {device_type} queue {i} is ready \
+                     but invalid for guest memory"
+                )));
             }
         }
-        // Validate and restore device-specific state BEFORE starting device workers (board 15101).
+        // Validate and restore device-specific state BEFORE resuming workers (board 15101), then
+        // resume active devices without clearing restored held RX buffers or losing vsock
+        // transport reset (review 366 #2147, #2148).
         self.device.restore(&state)?;
         if activated {
-            if !self.start_device() {
+            if !self.resume_device() {
                 return Err(Error::Snapshot(format!(
                     "virtio device type {device_type} refused its activation as it was restored"
                 )));
@@ -1022,7 +1069,7 @@ impl PciFunction for VirtioPci {
 mod tests {
     use std::sync::Arc;
 
-    use vm_memory::{Bytes, GuestAddress, MmapRegion};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, MmapRegion};
 
     use super::*;
     use crate::arch::layout::{PCI_MMIO32_ADDR, PCI_MMIO64_ADDR};
@@ -1441,7 +1488,7 @@ mod tests {
         let host = FakeHost::default();
         let mut t = rng(&host);
         let mem = t.mem.clone();
-        let (desc, avail, used, buf) = one_buffer(&mem, 64);
+        let (desc, avail, used, buf) = mem.with_mapped(|m| one_buffer(m, 64)).unwrap();
 
         // MSI-X on, vectors 0 (config) and 1 (the queue) unmasked.
         let control = t.msix_cap + msix::CONTROL_OFFSET;
@@ -1469,12 +1516,12 @@ mod tests {
         assert_eq!(status(&mut t), ALL_OK);
 
         let mut used_ring = [0u8; 12];
-        mem.read_slice(&mut used_ring, GuestAddress(used)).unwrap();
+        mem.with_mapped(|m| m.read_slice(&mut used_ring, GuestAddress(used)).unwrap()).unwrap();
         assert_eq!(u16::from_le_bytes([used_ring[2], used_ring[3]]), 1, "used idx");
         assert_eq!(u32_at(&used_ring, 4), 0, "descriptor 0");
         assert_eq!(u32_at(&used_ring, 8), 64, "all 64 bytes written");
         let mut random = [0u8; 64];
-        mem.read_slice(&mut random, GuestAddress(buf)).unwrap();
+        mem.with_mapped(|m| m.read_slice(&mut random, GuestAddress(buf)).unwrap()).unwrap();
         assert_ne!(random, [0; 64]);
 
         assert_eq!(t.stats().interrupts, 1);
@@ -1505,7 +1552,10 @@ mod tests {
         src.queues[0].set_avail_ring_address(Some(0x1000_0000), Some(0x100));
         src.queues[0].set_used_ring_address(Some(0x3000_0000), Some(0x100));
         src.queues[0].set_ready(true);
-        assert!(!src.queues[0].is_valid(&src.mem), "crafted queue must be invalid");
+        assert!(
+            !src.mem.with_mapped(|m| src.queues[0].is_valid(m)).unwrap(),
+            "crafted queue must be invalid"
+        );
         src.driver_features = 0; // missing VIRTIO_F_VERSION_1
         src.status = 0; // missing STATUS_FEATURES_OK
         src.activated = true;
@@ -1524,9 +1574,187 @@ mod tests {
             "VirtioPci::restore must refuse invalid queues/vectors/features, got {res:?} \
              (activated={}, queue_valid={}, config_vec={}, queue_vec={})",
             dst.activated,
-            dst.queues[0].is_valid(&dst.mem),
+            dst.mem.with_mapped(|m| dst.queues[0].is_valid(m)).unwrap(),
             dst.config_vector,
             dst.queue_vectors[0],
         );
+
+        // Pending activation (activated = false, STATUS_FEATURES_OK set, VIRTIO_F_VERSION_1
+        // missing) must also be refused independently of vectors/queues (review 366 #2157).
+        let mut pending = rng(&host);
+        pending.status = FEATURES_OK;
+        pending.driver_features = 0;
+        pending.activated = false;
+        let mut enc2 = Encoder::default();
+        pending.save(&mut enc2).unwrap();
+        let bytes2 = enc2.finish();
+        let mut dst2 = rng(&host);
+        let mut dec2 = Decoder::new(&bytes2);
+        assert!(
+            matches!(dst2.restore(&mut dec2, &host), Err(Error::Snapshot(_))),
+            "restore must refuse FEATURES_OK without VIRTIO_F_VERSION_1 even when inactive"
+        );
+    }
+
+    /// Restoring an active `VsockDevice` through `VirtioPci::restore` must preserve held RX
+    /// buffers AND schedule/deliver the post-restore `EVENT_TRANSPORT_RESET` event (review 366
+    /// #2147, #2148).
+    #[test]
+    fn restore_active_vsock_preserves_held_rx_buffers_and_delivers_transport_reset() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        use crate::devices::virtio::test_driver::Driver;
+        use crate::devices::virtio::vsock::packet::{HEADER_LEN, Header, Op, TYPE_STREAM};
+        use crate::devices::virtio::vsock::{GUEST_CID, VsockDevice};
+
+        let host = FakeHost::default();
+        let mut d = Driver::new(3, false);
+        let (dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
+        let mut src =
+            VirtioPci::new(Box::new(dev), d.mem.clone(), &mut BarAllocator::new(), 32, &host)
+                .unwrap();
+        // Configure queues from the test driver and activate via PCI status register.
+        src.queues = std::mem::take(&mut d.queues);
+        src.driver_features = 1 << VIRTIO_F_VERSION_1;
+        src.status = FEATURES_OK;
+        write(&mut src, &host, 20, &[ALL_OK]);
+        assert!(src.activated);
+
+        // Create a guest-initiated connection and hold a header-only RX buffer while data is owed.
+        let listener = vsock.listen(7200).unwrap();
+        let req = Header {
+            src_cid: GUEST_CID,
+            dst_cid: 2,
+            src_port: 6000,
+            dst_port: 7200,
+            len: 0,
+            socket_type: TYPE_STREAM,
+            op: Op::Request,
+            flags: 0,
+            buf_alloc: 64 << 10,
+            fwd_cnt: 0,
+        };
+        d.post(1, &[(req.encode().to_vec(), false)]);
+        d.post(0, &[(vec![0; 4096], true)]);
+        d.post(2, &[(vec![0; 4], true)]);
+        src.process_queue(1);
+        let stream = listener.accept(Some(Duration::from_secs(1))).unwrap();
+        src.process_queue(0);
+        // Queue data on host stream, then post a header-only RX buffer which the device holds.
+        (&stream).write_all(b"held-data").unwrap();
+        let _ = d.used(0); // drain response used entry
+        d.post(0, &[(vec![0; HEADER_LEN], true)]);
+        src.process_queue(0);
+        assert!(d.used(0).is_empty(), "header-only RX buffer should be held");
+
+        // Snapshot and restore into a brand-new VirtioPci + VsockDevice.
+        let mut enc = Encoder::default();
+        src.save(&mut enc).unwrap();
+        let bytes = enc.finish();
+
+        let (dst_dev, dst_vsock) = VsockDevice::new(GUEST_CID).unwrap();
+        let mut dst =
+            VirtioPci::new(Box::new(dst_dev), d.mem.clone(), &mut BarAllocator::new(), 32, &host)
+                .unwrap();
+        let mut dec = Decoder::new(&bytes);
+        dst.restore(&mut dec, &host).unwrap();
+        assert!(dst.activated);
+
+        // 1. Transport reset (#2147): `woken()` delivers EVENT_TRANSPORT_RESET into the posted
+        //    event queue buffer, and host `connect()` waits until the guest reposts an event buffer.
+        dst.woken();
+        let events = d.used(2);
+        assert_eq!(events.len(), 1, "restored active vsock must deliver EVENT_TRANSPORT_RESET");
+        let (ev_head, ev_len) = events[0];
+        assert_eq!(
+            d.bytes(2, ev_head, ev_len),
+            0u32.to_le_bytes(),
+            "event payload must be TRANSPORT_RESET (0)"
+        );
+        let connect_err = dst_vsock.connect(7200, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(
+            connect_err.kind(),
+            std::io::ErrorKind::TimedOut,
+            "connect must wait for guest to acknowledge transport reset"
+        );
+        // Guest reposts an event buffer to acknowledge the reset, then connects to an unlisted
+        // port so the device owes a header-only Op::Rst packet.
+        d.post(2, &[(vec![0; 4], true)]);
+        let bad_req = Header {
+            src_cid: GUEST_CID,
+            dst_cid: 2,
+            src_port: 6001,
+            dst_port: 9999,
+            len: 0,
+            socket_type: TYPE_STREAM,
+            op: Op::Request,
+            flags: 0,
+            buf_alloc: 64 << 10,
+            fwd_cnt: 0,
+        };
+        d.post(1, &[(bad_req.encode().to_vec(), false)]);
+        dst.process_queue(1);
+        // 2. Held RX buffer preserved (#2148): with NO new RX buffers posted after restore, the
+        //    restored held header-only buffer receives the Op::Rst reply!
+        let rx_used = d.used(0);
+        assert_eq!(
+            rx_used.len(),
+            1,
+            "restored held RX buffer must survive VirtioPci::restore and receive Op::Rst"
+        );
+        let (rx_head, rx_len) = rx_used[0];
+        let rx_bytes = d.bytes(0, rx_head, rx_len);
+        let rst = Header::decode(rx_bytes[..HEADER_LEN].try_into().unwrap());
+        assert_eq!(rst.op, Op::Rst);
+    }
+
+    /// Restoring an active `NetDevice` through `VirtioPci::restore` must preserve held RX buffers
+    /// (review 366 #2148).
+    #[test]
+    fn restore_active_net_preserves_held_rx_buffers() {
+        use crate::devices::virtio::net::NetDevice;
+        use crate::devices::virtio::test_driver::Driver;
+
+        let host = FakeHost::default();
+        let mut d = Driver::new(2, false);
+        let (dev, link) = NetDevice::detached();
+        let mut src =
+            VirtioPci::new(Box::new(dev), d.mem.clone(), &mut BarAllocator::new(), 32, &host)
+                .unwrap();
+        src.queues = std::mem::take(&mut d.queues);
+        src.driver_features = 1 << VIRTIO_F_VERSION_1;
+        src.status = FEATURES_OK;
+        write(&mut src, &host, 20, &[ALL_OK]);
+        assert!(src.activated);
+
+        // Post a 64-byte RX buffer, then send a 100-byte frame (too big without MRG_RXBUF):
+        // NetDevice drops the oversized frame and holds the 64-byte RX buffer.
+        d.post(0, &[(vec![0; 64], true)]);
+        link.lock().to_guest.push_back(vec![0xaa; 100]);
+        src.woken();
+        assert!(d.used(0).is_empty(), "64-byte RX buffer should be held after oversized frame");
+
+        // Snapshot and restore through VirtioPci::restore.
+        let mut enc = Encoder::default();
+        src.save(&mut enc).unwrap();
+        let bytes = enc.finish();
+
+        let (dst_dev, dst_link) = NetDevice::detached();
+        let mut dst =
+            VirtioPci::new(Box::new(dst_dev), d.mem.clone(), &mut BarAllocator::new(), 32, &host)
+                .unwrap();
+        let mut dec = Decoder::new(&bytes);
+        dst.restore(&mut dec, &host).unwrap();
+        assert!(dst.activated);
+
+        // With NO new RX buffers posted after restore, a small 20-byte frame must be delivered
+        // into the restored held 64-byte RX buffer!
+        dst_link.lock().to_guest.push_back(vec![0x42; 20]);
+        dst.woken();
+        let used = d.used(0);
+        assert_eq!(used.len(), 1, "restored held net RX buffer must receive the small frame");
+        let (head, len) = used[0];
+        assert_eq!(&d.bytes(0, head, len)[12..32], &[0x42; 20]);
     }
 }

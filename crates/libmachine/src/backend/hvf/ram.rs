@@ -10,11 +10,16 @@
 //! change of the host's mapping (`coherence_tests`). While a range is mapped anew, the guest's
 //! accesses there exit, and wait for it before they are retried ([`GuestRam::wait`]).
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::{OnceLock, RwLock};
 
+use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, MmapRegion};
+
 use super::check;
 use super::ffi::*;
+use crate::arch::aarch64::layout;
 use crate::error::{Error, Result};
 
 /// What the RAM's owner does with pages the guest gives back (the balloon's): `len` bytes at
@@ -45,29 +50,98 @@ pub(crate) enum RamAccess {
     Outside,
 }
 
+/// Disjoint, non-adjacent half-open byte-offset intervals `[start, end)` stored in a `BTreeMap`
+/// (`start -> end`) for O(log N) lookup and range-local updates (review 366 #2159).
 #[derive(Default)]
-struct Bound {
-    guest_addr: Option<u64>,
-    /// Sorted, non-overlapping byte-offset ranges (`0..size`) currently mapped as [`Backing::None`].
-    unmapped: Vec<std::ops::Range<u64>>,
+struct IntervalSet {
+    ranges: BTreeMap<u64, u64>,
 }
 
-impl Bound {
-    /// Returns the sorted, non-overlapping subranges of `range` that are NOT in `self.unmapped`.
-    fn mapped_subranges(&self, range: std::ops::Range<u64>) -> Vec<std::ops::Range<u64>> {
+impl IntervalSet {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    fn contains(&self, offset: u64) -> bool {
+        self.ranges.range(..=offset).next_back().is_some_and(|(&s, &e)| offset >= s && offset < e)
+    }
+
+    fn insert(&mut self, range: Range<u64>) {
+        if range.start >= range.end {
+            return;
+        }
+        let mut start = range.start;
+        let mut end = range.end;
+        if let Some((&ps, &pe)) = self.ranges.range(..=start).next_back()
+            && pe >= start
+        {
+            start = ps;
+            end = end.max(pe);
+        }
+        let mut to_remove = Vec::new();
+        for (&s, &e) in self.ranges.range(start..=end) {
+            to_remove.push(s);
+            end = end.max(e);
+        }
+        for s in to_remove {
+            self.ranges.remove(&s);
+        }
+        self.ranges.insert(start, end);
+    }
+
+    fn remove(&mut self, range: Range<u64>) {
+        if range.start >= range.end {
+            return;
+        }
+        let mut to_remove = Vec::new();
+        let mut left: Option<(u64, u64)> = None;
+        let mut right: Option<(u64, u64)> = None;
+        if let Some((&ps, &pe)) = self.ranges.range(..range.start).next_back()
+            && pe > range.start
+        {
+            to_remove.push(ps);
+            left = Some((ps, range.start));
+            if pe > range.end {
+                right = Some((range.end, pe));
+            }
+        }
+        for (&s, &e) in self.ranges.range(range.start..range.end) {
+            to_remove.push(s);
+            if e > range.end {
+                right = Some((range.end, e));
+            }
+        }
+        for s in to_remove {
+            self.ranges.remove(&s);
+        }
+        if let Some((s, e)) = left {
+            self.ranges.insert(s, e);
+        }
+        if let Some((s, e)) = right {
+            self.ranges.insert(s, e);
+        }
+    }
+
+    /// Returns the sorted, non-overlapping subranges of `range` NOT covered by this set.
+    fn complement_in(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        if range.start >= range.end {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut cur = range.start;
-        for u in &self.unmapped {
-            if u.end <= cur {
-                continue;
+        if let Some((_, &pe)) = self.ranges.range(..=cur).next_back()
+            && pe > cur
+        {
+            cur = pe.min(range.end);
+            if cur >= range.end {
+                return out;
             }
-            if u.start >= range.end {
-                break;
+        }
+        for (&s, &e) in self.ranges.range(cur..range.end) {
+            if s > cur {
+                out.push(cur..s);
             }
-            if u.start > cur {
-                out.push(cur..u.start);
-            }
-            cur = u.end.min(range.end);
+            cur = e.min(range.end);
             if cur >= range.end {
                 break;
             }
@@ -77,52 +151,29 @@ impl Bound {
         }
         out
     }
+}
 
-    fn mark_unmapped(&mut self, range: std::ops::Range<u64>) {
-        if range.start >= range.end {
-            return;
-        }
-        let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(self.unmapped.len() + 1);
-        let mut pending = Some(range);
-        for existing in self.unmapped.drain(..) {
-            if let Some(p) = pending.take() {
-                if existing.end < p.start {
-                    merged.push(existing);
-                    pending = Some(p);
-                } else if p.end < existing.start {
-                    merged.push(p);
-                    merged.push(existing);
-                } else {
-                    pending = Some(existing.start.min(p.start)..existing.end.max(p.end));
-                }
-            } else {
-                merged.push(existing);
-            }
-        }
-        if let Some(p) = pending {
-            merged.push(p);
-        }
-        self.unmapped = merged;
-    }
+struct Bound {
+    guest_addr: Option<u64>,
+    /// Offsets currently absent from HVF stage-2 (either `Backing::None` or a failed remap).
+    stage2_unmapped: IntervalSet,
+    /// Offsets currently mapped `PROT_NONE` in host virtual memory (`Backing::None`).
+    no_access: IntervalSet,
+    /// Lazily-rebuilt `GuestMemoryMmap` exposing ONLY host-accessible (non-`no_access`) subranges,
+    /// so host reads/writes and virtio DMA never dereference `PROT_NONE` (review 366 #2153).
+    mapped_mem: Option<GuestMemoryMmap>,
+    mapped_mem_dirty: bool,
+}
 
-    fn mark_mapped(&mut self, range: std::ops::Range<u64>) {
-        if range.start >= range.end {
-            return;
+impl Default for Bound {
+    fn default() -> Self {
+        Self {
+            guest_addr: None,
+            stage2_unmapped: IntervalSet::default(),
+            no_access: IntervalSet::default(),
+            mapped_mem: None,
+            mapped_mem_dirty: true,
         }
-        let mut next = Vec::with_capacity(self.unmapped.len() + 1);
-        for existing in self.unmapped.drain(..) {
-            if existing.end <= range.start || existing.start >= range.end {
-                next.push(existing);
-            } else {
-                if existing.start < range.start {
-                    next.push(existing.start..range.start);
-                }
-                if existing.end > range.end {
-                    next.push(range.end..existing.end);
-                }
-            }
-        }
-        self.unmapped = next;
     }
 }
 
@@ -248,14 +299,15 @@ impl GuestRam {
         let file_offset = libc::off_t::try_from(file_offset)
             .map_err(|_| Error::MemoryAllocation(format!("a file offset of {file_offset:#x}")))?;
         let range = offset..offset + len;
-        // Unmap currently-mapped HVF stage-2 subranges first so the guest cannot observe the
-        // intermediate host `PROT_NONE` or old backing across the remap (board 15102).
+        // Unmap currently-mapped HVF stage-2 subranges first, updating `stage2_unmapped` after
+        // each successful unmap so a partial failure never leaves metadata stale (review 366 #2155).
         if let Some(start) = bound.guest_addr {
-            for r in bound.mapped_subranges(range.clone()) {
+            for r in bound.stage2_unmapped.complement_in(range.clone()) {
                 // SAFETY: `r` is currently mapped in HVF stage-2 at `start + r.start`.
                 check("unmap guest RAM", unsafe {
                     hv_vm_unmap(start + r.start, (r.end - r.start) as usize)
                 })?;
+                bound.stage2_unmapped.insert(r);
             }
         }
         // SAFETY: Within the RAM's reservation, which it owns: replaced in place (`MAP_FIXED`),
@@ -271,41 +323,196 @@ impl GuestRam {
             )
         };
         if mapped == libc::MAP_FAILED {
-            // Stage-2 range is now unmapped; record it so future operations stay consistent.
-            bound.mark_unmapped(range);
+            // Prior host backing is intact on failure; `stage2_unmapped` already records any
+            // subranges unmapped from HVF above (and none pre-bind; review 366 #2156).
             return Err(Error::MemoryAllocation(format!(
                 "mapping {len:#x} bytes of RAM at {offset:#x}: {}",
                 std::io::Error::last_os_error()
             )));
         }
         if is_none {
-            // Leave `Backing::None` unmapped in HVF stage-2 so guest accesses fault cleanly.
-            bound.mark_unmapped(range);
+            // Leave `Backing::None` unmapped in HVF stage-2 and excluded from host views.
+            bound.no_access.insert(range.clone());
+            bound.stage2_unmapped.insert(range);
+            bound.mapped_mem_dirty = true;
         } else {
+            let had_holes = !bound.no_access.is_empty();
+            bound.no_access.remove(range.clone());
+            if had_holes {
+                bound.mapped_mem_dirty = true;
+            }
             if let Some(start) = bound.guest_addr {
                 // SAFETY: `range` is mapped RW in host memory and currently unmapped in HVF.
-                if let Err(err) = check("map guest RAM anew", unsafe {
+                check("map guest RAM anew", unsafe {
                     hv_vm_map(
                         self.host.as_ptr().add(offset as usize).cast(),
                         start + offset,
                         len as usize,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
                     )
-                }) {
-                    bound.mark_unmapped(range);
-                    return Err(err);
-                }
+                })?;
             }
-            bound.mark_mapped(range);
+            bound.stage2_unmapped.remove(range);
         }
         Ok(())
+    }
+
+    /// Replaces only currently-accessible (non-`Backing::None`) subranges of `offset..offset + len`
+    /// with anonymous zeros and rebinds them in HVF, preserving any `Backing::None` holes under
+    /// the same write lock as `map()` (review 366 #2154). Returns the subranges actually discarded.
+    ///
+    /// # Safety
+    ///
+    /// The guest gave back `offset..offset + len` via the balloon and will not rely on its prior
+    /// contents.
+    pub(crate) unsafe fn discard_mapped(&self, offset: u64, len: u64) -> Result<Vec<Range<u64>>> {
+        let page = crate::sys::page_size() as u64;
+        let whole = offset.is_multiple_of(page) && len.is_multiple_of(page);
+        if !whole || offset.checked_add(len).is_none_or(|end| end > self.size as u64) {
+            return Err(Error::MemoryAllocation(format!(
+                "{len:#x} bytes at {offset:#x}, not whole pages of RAM of {:#x}",
+                self.size
+            )));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+        let to_discard = bound.no_access.complement_in(offset..offset + len);
+        let mut discarded = Vec::with_capacity(to_discard.len());
+        for r in to_discard {
+            let r_len = (r.end - r.start) as usize;
+            if let Some(start) = bound.guest_addr {
+                for s in bound.stage2_unmapped.complement_in(r.clone()) {
+                    // SAFETY: `s` is currently mapped in HVF stage-2.
+                    check("unmap guest RAM given back", unsafe {
+                        hv_vm_unmap(start + s.start, (s.end - s.start) as usize)
+                    })?;
+                    bound.stage2_unmapped.insert(s);
+                }
+            }
+            // SAFETY: `r` is a non-`PROT_NONE` subrange of this RAM reservation.
+            let mapped = unsafe {
+                libc::mmap(
+                    self.host.as_ptr().add(r.start as usize).cast(),
+                    r_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(Error::MemoryAllocation(format!(
+                    "discarding {r_len:#x} bytes of RAM at {:#x}: {}",
+                    r.start,
+                    std::io::Error::last_os_error()
+                )));
+            }
+            if let Some(start) = bound.guest_addr {
+                // SAFETY: `r` is now anonymous RW zeros and unmapped in HVF stage-2.
+                check("map guest RAM given back", unsafe {
+                    hv_vm_map(
+                        self.host.as_ptr().add(r.start as usize).cast(),
+                        start + r.start,
+                        r_len,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+                    )
+                })?;
+                bound.stage2_unmapped.remove(r.clone());
+            }
+            discarded.push(r);
+        }
+        Ok(discarded)
+    }
+
+    /// Whether any subrange is currently mapped `Backing::None` (`PROT_NONE`).
+    pub(crate) fn has_no_access(&self) -> bool {
+        !self.bound.read().unwrap_or_else(|e| e.into_inner()).no_access.is_empty()
+    }
+
+    /// Builds a `GuestMemoryMmap` exposing ONLY the host-accessible (non-`Backing::None`)
+    /// subranges of this RAM at `guest_addr`.
+    fn build_mapped_mem(&self, bound: &Bound) -> Result<GuestMemoryMmap> {
+        let base = bound.guest_addr.unwrap_or(layout::RAM_ADDR);
+        let subranges = bound.no_access.complement_in(0..self.size as u64);
+        let mut regions = Vec::with_capacity(subranges.len());
+        for r in subranges {
+            // SAFETY: `r` is excluded from `no_access` (mapped RW in host memory) and lives as
+            // long as `self`; `MmapRegion::build_raw` does not unmap it on drop.
+            let region = unsafe {
+                MmapRegion::build_raw(
+                    self.host.as_ptr().add(r.start as usize),
+                    (r.end - r.start) as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                )
+            }
+            .map_err(|e| Error::MemoryAllocation(e.to_string()))?;
+            let region = GuestRegionMmap::new(region, GuestAddress(base + r.start))
+                .ok_or_else(|| Error::MemoryAllocation("RAM subrange past address space".into()))?;
+            regions.push(region);
+        }
+        GuestMemoryMmap::from_regions(regions).map_err(|e| Error::MemoryAllocation(e.to_string()))
+    }
+
+    /// Runs `f` with a `GuestMemoryMmap` containing ONLY host-accessible subranges while holding
+    /// the RAM's lock so no concurrent `Backing::None` remap can introduce `PROT_NONE` under `f`
+    /// (review 366 #2153).
+    pub(crate) fn with_mapped_mem<R>(&self, f: impl FnOnce(&GuestMemoryMmap) -> R) -> Result<R> {
+        {
+            let bound = self.bound.read().unwrap_or_else(|e| e.into_inner());
+            if !bound.mapped_mem_dirty
+                && let Some(mem) = &bound.mapped_mem
+            {
+                return Ok(f(mem));
+            }
+        }
+        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+        if bound.mapped_mem_dirty || bound.mapped_mem.is_none() {
+            bound.mapped_mem = Some(self.build_mapped_mem(&bound)?);
+            bound.mapped_mem_dirty = false;
+        }
+        Ok(f(bound.mapped_mem.as_ref().expect("just built")))
     }
 
     /// The runs of the RAM's private pages, by offset: those the machine wrote, its kernel's copies
     /// or anonymous pages, resident or compressed (`mincore`), whatever maps the RAM
     /// ([`map`](GuestRam::map)). A page never written, a file's or zeros, or unmapped
     /// ([`Backing::None`]), is none.
-    pub fn private_runs(&self) -> Vec<std::ops::Range<u64>> {
+    pub fn private_runs(&self) -> Vec<Range<u64>> {
+        let bound = self.bound.read().unwrap_or_else(|e| e.into_inner());
+        self.private_runs_locked(&bound)
+    }
+
+    /// Computes private runs merged with accessible portions of `extra` and invokes `f` while
+    /// holding `bound.read()`, ensuring `f` can read every returned run safely without racing a
+    /// `Backing::None` remap (review 366 #2153).
+    pub(crate) fn with_private_runs<T>(
+        &self,
+        extra: &[Range<u64>],
+        f: impl FnOnce(&[Range<u64>]) -> T,
+    ) -> T {
+        let bound = self.bound.read().unwrap_or_else(|e| e.into_inner());
+        let mut runs = self.private_runs_locked(&bound);
+        for r in extra {
+            runs.extend(bound.no_access.complement_in(r.clone()));
+        }
+        runs.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
+        for r in runs {
+            if r.start >= r.end {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        f(&merged)
+    }
+
+    fn private_runs_locked(&self, bound: &Bound) -> Vec<Range<u64>> {
         const MINCORE_INCORE: u8 = 0x1;
         const MINCORE_PAGED_OUT: u8 = 0x20;
         const MINCORE_ANONYMOUS: u8 = 0x80;
@@ -313,9 +520,8 @@ impl GuestRam {
         const CHUNK: u64 = 1 << 30;
         let page = crate::sys::page_size() as u64;
         let size = self.size as u64;
-        let bound = self.bound.read().unwrap_or_else(|e| e.into_inner());
-        let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
-        for mapped in bound.mapped_subranges(0..size) {
+        let mut runs: Vec<Range<u64>> = Vec::new();
+        for mapped in bound.no_access.complement_in(0..size) {
             let mut start = mapped.start;
             while start < mapped.end {
                 let end = (start + CHUNK).min(mapped.end);
@@ -356,8 +562,8 @@ impl GuestRam {
     /// anew there. Ranges already marked [`Backing::None`] stay unmapped in stage-2.
     pub(crate) fn bind(&self, guest_addr: u64) -> Result<()> {
         let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
-        let mapped = bound.mapped_subranges(0..self.size as u64);
-        let mut done: Vec<std::ops::Range<u64>> = Vec::with_capacity(mapped.len());
+        let mapped = bound.no_access.complement_in(0..self.size as u64);
+        let mut done: Vec<Range<u64>> = Vec::with_capacity(mapped.len());
         for r in mapped {
             // SAFETY: The RAM's mapped subrange, mapped as long as the RAM, which the VM holds.
             if let Err(err) = check("map guest RAM", unsafe {
@@ -380,12 +586,21 @@ impl GuestRam {
             done.push(r);
         }
         bound.guest_addr = Some(guest_addr);
+        let no_access_copy = bound.no_access.ranges.clone();
+        bound.stage2_unmapped.ranges = no_access_copy;
+        bound.mapped_mem = None;
+        bound.mapped_mem_dirty = true;
         Ok(())
     }
 
     /// Lets go of the VM, which goes, taking the RAM's mapping with it.
     pub(crate) fn unbind(&self) {
-        self.bound.write().unwrap_or_else(|e| e.into_inner()).guest_addr = None;
+        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+        bound.guest_addr = None;
+        let no_access = bound.no_access.ranges.clone();
+        bound.stage2_unmapped.ranges = no_access;
+        bound.mapped_mem = None;
+        bound.mapped_mem_dirty = true;
     }
 
     /// How `guest_addr` relates to this RAM in the VM it is bound to (waiting for any in-flight
@@ -399,11 +614,7 @@ impl GuestRam {
             return RamAccess::Outside;
         }
         let offset = guest_addr - start;
-        if bound.unmapped.iter().any(|r| r.contains(&offset)) {
-            RamAccess::Unmapped
-        } else {
-            RamAccess::Mapped
-        }
+        if bound.stage2_unmapped.contains(offset) { RamAccess::Unmapped } else { RamAccess::Mapped }
     }
 }
 
@@ -421,13 +632,14 @@ impl cladefs::GuestRam for GuestRam {
         let range = offset..offset + len;
         assert!(offset + len <= self.size as u64, "{len:#x} bytes at {offset:#x} past the RAM");
         if let Some(start) = bound.guest_addr {
-            for r in bound.mapped_subranges(range.clone()) {
+            for r in bound.stage2_unmapped.complement_in(range.clone()) {
                 // SAFETY: `r` is currently mapped in HVF stage-2 at `start + r.start`.
                 if let Err(err) = check("unmap guest RAM", unsafe {
                     hv_vm_unmap(start + r.start, (r.end - r.start) as usize)
                 }) {
                     panic!("{len:#x} bytes of RAM at {offset:#x}: {err}");
                 }
+                bound.stage2_unmapped.insert(r);
             }
             // SAFETY: Within the RAM's reservation, which the VM maps at `start` while bound: its
             // pages mapped anew from what is there now, the guest's accesses waiting meanwhile.
@@ -440,11 +652,15 @@ impl cladefs::GuestRam for GuestRam {
                 )
             };
             if let Err(err) = check("map guest RAM anew", ret) {
-                bound.mark_unmapped(range);
                 panic!("{len:#x} bytes of RAM at {offset:#x}: {err}");
             }
         }
-        bound.mark_mapped(range);
+        let had_holes = !bound.no_access.is_empty();
+        bound.no_access.remove(range.clone());
+        if had_holes {
+            bound.mapped_mem_dirty = true;
+        }
+        bound.stage2_unmapped.remove(range);
     }
 }
 
@@ -452,5 +668,88 @@ impl Drop for GuestRam {
     fn drop(&mut self) {
         // SAFETY: The reservation's own mapping, which no VM maps any more: a VM holds its RAM.
         unsafe { libc::munmap(self.host.as_ptr().cast(), self.size) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_memory::Bytes as _;
+
+    #[test]
+    fn interval_set_handles_fragmented_mappings_in_log_time() {
+        let mut set = IntervalSet::default();
+        const N: u64 = 10_000;
+        for i in 0..N {
+            let start = i * 0x8000;
+            set.insert(start..start + 0x4000);
+        }
+        assert_eq!(set.ranges.len(), N as usize);
+        for i in 0..N {
+            assert!(set.contains(i * 0x8000));
+            assert!(set.contains(i * 0x8000 + 0x3fff));
+            assert!(!set.contains(i * 0x8000 + 0x4000));
+        }
+        // Coalesce the middle range into one interval and split it back.
+        set.insert(0x4000..0x8000 * 100);
+        assert!(set.contains(0x4000));
+        assert!(set.contains(0x8000 * 100 - 1));
+        set.remove(0x8000..0x10000);
+        assert!(!set.contains(0x8000));
+        assert!(set.contains(0x7fff));
+        assert!(set.contains(0x10000));
+        let comp = set.complement_in(0x4000..0x14000);
+        assert_eq!(comp, vec![0x8000..0x10000]);
+    }
+
+    #[test]
+    fn failed_pre_bind_mmap_preserves_existing_backing() {
+        let page = crate::sys::page_size() as u64;
+        let ram = GuestRam::reserve((page * 4) as usize).unwrap();
+        // SAFETY: Test-owned pre-bind GuestRam.
+        unsafe {
+            ram.host().as_ptr().write(0x5a);
+            // Invalid negative/unaligned file offset triggers EINVAL from mmap(MAP_FIXED).
+            let file = tempfile::tempfile().unwrap();
+            let err = ram
+                .map(0, page, Backing::File { fd: std::os::fd::AsFd::as_fd(&file), offset: 1 })
+                .unwrap_err();
+            assert!(matches!(err, Error::MemoryAllocation(_)));
+        }
+        assert!(!ram.has_no_access(), "failed pre-bind mmap must not mark existing RAM unmapped");
+        let byte = ram
+            .with_mapped_mem(|mem| {
+                let mut b = [0u8; 1];
+                mem.read_slice(&mut b, GuestAddress(layout::RAM_ADDR)).unwrap();
+                b[0]
+            })
+            .unwrap();
+        assert_eq!(byte, 0x5a);
+    }
+
+    #[test]
+    fn discard_mapped_preserves_backing_none_holes() {
+        let page = crate::sys::page_size() as u64;
+        let ram = GuestRam::reserve((page * 4) as usize).unwrap();
+        // SAFETY: Test-owned pre-bind GuestRam.
+        unsafe {
+            ram.host().as_ptr().write(0xaa);
+            ram.host().as_ptr().add((page * 2) as usize).write(0xbb);
+            ram.map(page, page, Backing::None).unwrap();
+            let discarded = ram.discard_mapped(0, page * 3).unwrap();
+            assert_eq!(discarded, vec![0..page, page * 2..page * 3]);
+        }
+        assert!(ram.has_no_access());
+        ram.with_mapped_mem(|mem| {
+            let mut b = [0u8; 1];
+            // Discarded mapped pages are zeroed and readable.
+            mem.read_slice(&mut b, GuestAddress(layout::RAM_ADDR)).unwrap();
+            assert_eq!(b[0], 0);
+            mem.read_slice(&mut b, GuestAddress(layout::RAM_ADDR + page * 2)).unwrap();
+            assert_eq!(b[0], 0);
+            // The Backing::None hole remains inaccessible (not mapped back as zeros).
+            assert!(mem.read_slice(&mut b, GuestAddress(layout::RAM_ADDR + page)).is_err());
+        })
+        .unwrap();
     }
 }

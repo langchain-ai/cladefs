@@ -307,3 +307,62 @@ fn snapshot_state_len_is_bounded_before_allocating() {
     assert!(matches!(res, Err(Error::Snapshot(_))), "expected refusal, got {res:?}");
     assert!(grew_mib < 64, "allocating untrusted state_len grew RSS by {grew_mib} MiB");
 }
+
+#[test]
+fn snapshot_open_without_ram_refuses_overflowing_regions_and_total_ram() {
+    let dir = Dir::new("without-ram-overflow");
+    let page = crate::sys::page_size() as u64;
+
+    // 1. Overflowing RAM total across two non-overflowing individual RAM regions.
+    let mut ram_total_hdr = header(4 << 20);
+    ram_total_hdr.layout = MemoryLayout {
+        regions: vec![
+            MemoryRegion::new(0, (1u64 << 63) + page, RegionKind::Ram),
+            MemoryRegion::new(0, 1u64 << 63, RegionKind::Ram),
+        ],
+    };
+    let p1 = dir.0.join("ram-total.snap");
+    write_crafted_snapshot(&p1, &ram_total_hdr, b"", 0);
+    assert!(matches!(Snapshot::open_without_ram(&p1), Err(Error::Snapshot(_))));
+
+    // 2. Overflowing non-RAM (MMIO) region address.
+    let mut mmio_hdr = header(4 << 20);
+    mmio_hdr.layout.regions.push(MemoryRegion::new(u64::MAX - 15, 32, RegionKind::Mmio64));
+    let p2 = dir.0.join("mmio-overflow.snap");
+    write_crafted_snapshot(&p2, &mmio_hdr, b"", 0);
+    assert!(matches!(Snapshot::open_without_ram(&p2), Err(Error::Snapshot(_))));
+}
+
+#[test]
+fn snapshot_write_enforces_state_len_cap_without_clobbering_existing_files() {
+    let dir = Dir::new("state-cap");
+    let path = dir.0.join("snap");
+    let ram_path = dir.0.join("snap.mem");
+    let mem = ram(4 << 20);
+
+    // Write a valid initial split snapshot.
+    let initial = header(4 << 20);
+    write(&path, &initial, b"good", &mem, SnapshotRam::File(&ram_path)).unwrap();
+    let opened = Snapshot::open_split(&path, &ram_path).unwrap();
+    assert_eq!(opened.state.as_slice(), b"good");
+
+    // Measure overhead of encoding `initial` with empty state, then test exact MAX_STATE_LEN
+    // boundary and MAX_STATE_LEN + 1 refusal.
+    let mut enc = Encoder::default();
+    initial.encode(&mut enc);
+    let head_len = enc.finish().len();
+    let max_state = vec![0x55u8; (MAX_STATE_LEN as usize) - head_len];
+    let exact_path = dir.0.join("exact.snap");
+    write(&exact_path, &initial, &max_state, &mem, SnapshotRam::Kept).unwrap();
+    let exact_opened = Snapshot::open_without_ram(&exact_path).unwrap();
+    assert_eq!(exact_opened.state.len(), max_state.len());
+
+    // One byte over MAX_STATE_LEN must fail before touching either existing file.
+    let too_big = vec![0x55u8; (MAX_STATE_LEN as usize) - head_len + 1];
+    let err = write(&path, &initial, &too_big, &mem, SnapshotRam::File(&ram_path)).unwrap_err();
+    assert!(matches!(err, Error::Snapshot(_)), "expected Snapshot error, got {err:?}");
+
+    // Existing split snapshot remains intact and readable.
+    let still_good = Snapshot::open_split(&path, &ram_path).unwrap();
+    assert_eq!(still_good.state.as_slice(), b"good");
+}

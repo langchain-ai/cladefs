@@ -55,15 +55,32 @@ impl Shared {
     fn wait<T>(
         &self,
         timeout: Option<Duration>,
+        op: impl FnMut(&mut State) -> Poll<T>,
+    ) -> io::Result<T> {
+        self.wait_dynamic(|| timeout, op)
+    }
+
+    /// Runs `op` on the state until it is ready, re-checking `get_timeout`
+    /// whenever notified so a timeout set concurrently wakes and bounds an
+    /// already-waiting call (review 366 #2149).
+    fn wait_dynamic<T>(
+        &self,
+        get_timeout: impl Fn() -> Option<Duration>,
         mut op: impl FnMut(&mut State) -> Poll<T>,
     ) -> io::Result<T> {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut last_timeout = get_timeout();
+        let mut deadline = last_timeout.map(|t| Instant::now() + t);
         let mut state = self.lock();
         loop {
             let result = op(&mut state);
             self.wake_device(&mut state);
             if let Poll::Ready(result) = result {
                 return result;
+            }
+            let current_timeout = get_timeout();
+            if current_timeout != last_timeout {
+                last_timeout = current_timeout;
+                deadline = current_timeout.map(|t| Instant::now() + t);
             }
             state = match deadline {
                 None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
@@ -330,6 +347,7 @@ impl VsockStream {
     /// forever). Zero is refused, as for a `TcpStream`.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.read_timeout.store(to_nanos(timeout)?, Ordering::Relaxed);
+        self.shared.notify();
         Ok(())
     }
 
@@ -337,6 +355,7 @@ impl VsockStream {
     /// failing with `TimedOut` (`None`: forever).
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.write_timeout.store(to_nanos(timeout)?, Ordering::Relaxed);
+        self.shared.notify();
         Ok(())
     }
 
@@ -357,6 +376,7 @@ impl VsockStream {
             Shutdown::Both => SHUTDOWN_BOTH,
         };
         self.shared.with(|s| s.shutdown(self.id, how));
+        self.shared.notify();
         Ok(())
     }
 }
@@ -366,17 +386,17 @@ impl Read for &VsockStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.shared.wait(self.read_timeout(), |s| s.read(self.id, buf))
+        self.shared.wait_dynamic(|| self.read_timeout(), |s| s.read(self.id, buf))
     }
 }
 
 impl Write for &VsockStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.shared.wait(self.write_timeout(), |s| s.write(self.id, buf))
+        self.shared.wait_dynamic(|| self.write_timeout(), |s| s.write(self.id, buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.shared.wait(self.write_timeout(), |s| s.flush(self.id))
+        self.shared.wait_dynamic(|| self.write_timeout(), |s| s.flush(self.id))
     }
 }
 

@@ -127,6 +127,15 @@ pub(crate) trait VirtioDevice: Send {
         self.activate(features);
         Ok(())
     }
+    /// Resumes an already-active device after [`restore`](Self::restore) loaded its saved state,
+    /// without discarding restored state such as held RX buffers (review 366 #2147, #2148).
+    fn resume(
+        &mut self,
+        features: u64,
+        config_vector: Option<EventFd>,
+    ) -> crate::error::Result<()> {
+        self.activate_with_config(features, config_vector)
+    }
     /// The driver reset the device.
     fn reset(&mut self) {}
     /// Takes what the driver made available on queue `index` (which is
@@ -134,6 +143,18 @@ pub(crate) trait VirtioDevice: Send {
     /// out on another queue. The transport interrupts the driver for each
     /// queue whose used ring moved, if the driver wants to hear of it.
     fn process_queue(&mut self, index: usize, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap);
+    /// Synchronized entry point used by the PCI transport so devices (like
+    /// `balloon`) that invoke host RAM remapping can drop `GuestRam`'s read
+    /// lock around the remap while still completing discards before `add_used`
+    /// (review 366 #2153, #2154).
+    fn process_queue_with_mem(
+        &mut self,
+        index: usize,
+        queues: &mut [DeviceQueue],
+        mem: &crate::backend::GuestMem,
+    ) {
+        let _ = mem.with_mapped(|m| self.process_queue(index, queues, m));
+    }
     /// An eventfd the host side of the device signals when it has work for
     /// the guest; the device thread then calls [`woken`](Self::woken).
     fn wake_fd(&self) -> Option<&EventFd> {

@@ -301,6 +301,21 @@ impl VirtioDevice for VsockDevice {
         self.shared.notify();
     }
 
+    /// Resumes an active vsock device after `restore()` loaded `self.held`:
+    /// activates the state without clearing restored RX buffers, then schedules
+    /// the post-restore `EVENT_TRANSPORT_RESET` now that `driver_ready` is true
+    /// (review 366 #2147, #2148).
+    fn resume(&mut self, _features: u64, _config_vector: Option<EventFd>) -> Result<()> {
+        self.active = true;
+        let mut s = self.shared.lock();
+        s.activate();
+        s.transport_reset();
+        drop(s);
+        self.shared.notify();
+        let _ = self.wake.write(1);
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.held.clear();
         self.active = false;
@@ -345,10 +360,14 @@ impl VirtioDevice for VsockDevice {
         }
         self.held = held;
         s.generation = nonzero_random();
-        s.transport_reset();
+        if self.active {
+            s.transport_reset();
+        }
         drop(s);
-        self.shared.notify();
-        let _ = self.wake.write(1);
+        if self.active {
+            self.shared.notify();
+            let _ = self.wake.write(1);
+        }
         Ok(())
     }
 

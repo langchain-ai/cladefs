@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use crate::error::{Error, Result};
 use crate::extent::{ExtentCache, ExtentCell, ExtentStore};
@@ -177,11 +177,13 @@ impl MachineHeader {
             })
             .collect::<Result<_>>()?;
         let caller_data = d.bytes()?.to_vec();
+        let layout = MemoryLayout { regions };
+        validate_layout(&layout)?;
         Ok(Self {
             cpu_fingerprint,
             vcpus,
             mem_size,
-            layout: MemoryLayout { regions },
+            layout,
             balloon,
             network,
             disks,
@@ -191,8 +193,25 @@ impl MachineHeader {
     }
 }
 
-/// Upper bound on encoded snapshot state size (`state_len`) accepted from an untrusted header
-/// before allocating the buffer to verify its checksum (board 15100).
+/// Validates that no region's address range (`start + size`) or total RAM size overflows `u64`,
+/// regardless of whether the snapshot is opened inline, split, or without RAM.
+fn validate_layout(layout: &MemoryLayout) -> Result<()> {
+    let mut ram_total = 0u64;
+    for r in &layout.regions {
+        r.start
+            .checked_add(r.size)
+            .ok_or_else(|| Error::Snapshot("snapshot memory region address overflows".into()))?;
+        if r.kind == RegionKind::Ram {
+            ram_total = ram_total
+                .checked_add(r.size)
+                .ok_or_else(|| Error::Snapshot("snapshot total RAM size overflows".into()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Upper bound on encoded snapshot state size (`state_len`) enforced by both writer and reader
+/// before allocating or replacing snapshot files (board 15100).
 const MAX_STATE_LEN: u64 = 16 << 20;
 
 /// Where each RAM region of `layout` goes in the file, from `ram_offset`.
@@ -260,10 +279,17 @@ pub(crate) fn write(
     mem: &GuestMemoryMmap,
     ram: SnapshotRam<'_>,
 ) -> Result<()> {
+    validate_layout(&machine.layout)?;
     let mut head = Encoder::default();
     machine.encode(&mut head);
     let mut all = head.finish();
     all.extend_from_slice(state);
+    if all.len() as u64 > MAX_STATE_LEN {
+        return Err(Error::Snapshot(format!(
+            "snapshot state of {} bytes exceeds limit of {MAX_STATE_LEN} bytes",
+            all.len()
+        )));
+    }
     let (ram_offset, regions) = match ram {
         SnapshotRam::Inline => {
             let at = (HEADER_LEN as u64)
@@ -304,6 +330,7 @@ pub(crate) fn write(
 }
 
 /// Writes guest RAM from `mem` into `file` where `regions` say, and sizes the file to their end.
+/// Regions absent from `mem` (such as `Backing::None` holes) are left sparse.
 fn write_ram(
     file: &File,
     mem: &GuestMemoryMmap,
@@ -312,13 +339,22 @@ fn write_ram(
     let end = regions.last().map_or(0, |(r, offset)| offset + r.size);
     file.set_len(end.max(file.metadata()?.len()))?;
     for (region, offset) in regions {
-        let host =
-            mem.get_host_address(GuestAddress(region.start)).map_err(std::io::Error::other)?;
-        // SAFETY: the region is guest RAM, mapped for as long as `mem`
-        // lives, and nothing writes it while a snapshot is taken (every
-        // vCPU is stopped, the device thread held off).
-        let ram = unsafe { std::slice::from_raw_parts(host, region.size as usize) };
-        write_sparse(file, ram, *offset)?;
+        let region_end = region.start + region.size;
+        for mapped in mem.iter() {
+            let m_start = mapped.start_addr().0;
+            let m_end = m_start.saturating_add(mapped.len());
+            let from = region.start.max(m_start);
+            let to = region_end.min(m_end);
+            if from >= to {
+                continue;
+            }
+            let host = mem.get_host_address(GuestAddress(from)).map_err(std::io::Error::other)?;
+            // SAFETY: `from..to` lies within a mapped region of `mem` (no `PROT_NONE` holes),
+            // and nothing writes it while a snapshot is taken (every vCPU is stopped, the device
+            // thread held off, and `GuestRam`'s read lock is held if backed by `GuestRam`).
+            let ram = unsafe { std::slice::from_raw_parts(host, (to - from) as usize) };
+            write_sparse(file, ram, *offset + (from - region.start))?;
+        }
     }
     Ok(())
 }

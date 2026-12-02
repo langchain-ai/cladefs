@@ -15,8 +15,6 @@ pub(crate) use pc::Pci;
 mod pc {
     use std::sync::{Arc, Mutex};
 
-    use vm_memory::GuestMemoryMmap;
-
     use super::pci::{BarAllocator, PciBus, PciHost};
     use super::virtio::VirtioDevice;
     use super::virtio::pci::VirtioPci;
@@ -88,7 +86,7 @@ mod pc {
         /// shared memory devices placed themselves (`VirtioDevice::placed_shm`).
         pub(crate) fn new(
             devices: Vec<Box<dyn VirtioDevice>>,
-            mem: &GuestMemoryMmap,
+            mem: &crate::backend::GuestMem,
             host: &dyn PciHost,
             mut bars: BarAllocator,
         ) -> Result<Self> {
