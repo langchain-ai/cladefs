@@ -391,7 +391,18 @@ fn is_eio_io(error: &Error) -> bool {
 
 /// How long background framing / durable-sync threads back off before retrying a transient OS
 /// error (board 15015).
+#[cfg(not(feature = "shuttle"))]
 const FRAMING_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Backoff before retrying transient framing/sync errors or waiting on pending sync pressure.
+/// Under Shuttle, yields to the deterministic scheduler instead of sleeping real wall-clock time
+/// (board 14753).
+fn framing_retry_backoff() {
+    #[cfg(feature = "shuttle")]
+    crate::sync::thread::yield_now();
+    #[cfg(not(feature = "shuttle"))]
+    std::thread::sleep(FRAMING_RETRY_BACKOFF);
+}
 
 /// Maximum consecutive transient `EIO` retries in background framing / durable-sync loops so
 /// permanent disk failures terminate instead of looping forever (board 15015, review 245).
@@ -728,7 +739,7 @@ impl<D: Dir> Framer<D> {
                 && !state.standing.is_closed()
             {
                 drop(state);
-                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                framing_retry_backoff();
                 state = self.lock();
                 continue;
             }
@@ -768,7 +779,7 @@ impl<D: Dir> Framer<D> {
                 state.framing.mark_frame_requeued(error);
                 state.framing.queue.push_front(Job::Frame(unframed));
                 drop(state);
-                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                framing_retry_backoff();
                 state = self.lock();
                 continue;
             } else {
@@ -939,7 +950,7 @@ impl<D: Dir> Framer<D> {
                 log::warn!("extent store: making framed segments durable: {error:#}: trying again");
                 state.framing.put_back_written(written, since, error);
                 drop(state);
-                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                framing_retry_backoff();
                 state = self.lock();
                 continue;
             }

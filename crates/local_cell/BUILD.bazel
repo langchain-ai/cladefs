@@ -98,6 +98,7 @@ cladefs_rust_library(
     crate_features = [
         "shuttle",
         "audit",
+        "unkept",
     ],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -133,6 +134,7 @@ cladefs_rust_test(
     crate_features = [
         "shuttle",
         "audit",
+        "unkept",
     ],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
@@ -143,8 +145,13 @@ cladefs_rust_test(
 
 cladefs_rust_test(
     name = "shuttle_test",
-    srcs = glob(["tests/shuttle/**/*.rs"]),
+    srcs = glob(["tests/shuttle/**/*.rs"]) + ["tests/crash/rounds.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
+    crate_features = [
+        "shuttle",
+        "audit",
+        "unkept",
+    ],
     crate_root = "tests/shuttle/main.rs",
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),

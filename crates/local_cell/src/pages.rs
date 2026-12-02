@@ -228,17 +228,21 @@ pub struct PageCache {
     writes: AtomicU64,
     /// Each use's number, which says which files were used least recently.
     uses: AtomicU64,
+    /// Monotonic per-cache file ID so `dirty_files` iterates and breaks ties deterministically
+    /// without depending on heap pointer addresses or `HashMap` `RandomState` (board 14753).
+    next_file_id: AtomicU64,
     /// Its files, those gone pruned as they are walked, or as it doubles past what it held when
     /// last pruned ([`PageCache::track`]), as no flush pass walks it any more (review 162).
     files: Mutex<Vec<Weak<dyn Paged>>>,
     /// cladefs: how many files it held when last pruned.
     files_pruned: AtomicU64,
-    /// cladefs: the files with dirty pages, by their address ([`listing`]): what flush passes and
+    /// cladefs: the files with dirty pages, keyed by monotonic file ID: what flush passes and
     /// writers' write-backs walk, rather than every file, so that what they cost is of what is
     /// dirty, not of every file open (board 13912: 4,096 idle cells' files cost the flushers 50
-    /// ms a second of sorting). A file enters as its first page dirties and leaves once clean,
-    /// both under its pages' lock, which is taken before this one.
-    dirty_files: Mutex<HashMap<usize, Weak<dyn Paged>>>,
+    /// ms a second of sorting), while iterating deterministically under Shuttle (board 14753).
+    /// A file enters as its first page dirties and leaves once clean, both under its pages' lock,
+    /// which is taken before this one.
+    dirty_files: Mutex<BTreeMap<u64, Weak<dyn Paged>>>,
     /// Per-disk flushers, keyed by [`DiskKey`].
     flushers: Mutex<HashMap<DiskKey, Arc<DiskFlusher>>>,
     /// Number of disks (including [`DiskKey::Default`]) with at least one open file, used lock-free
@@ -322,6 +326,7 @@ impl PageCache {
             stalled_ns: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             uses: AtomicU64::new(0),
+            next_file_id: AtomicU64::new(1),
             files: Mutex::default(),
             files_pruned: AtomicU64::new(0),
             dirty_files: Mutex::default(),
@@ -553,28 +558,27 @@ impl PageCache {
     /// Held weakly, each upgraded as the caller reaches it, as [`PageCache::files`] are: a pass
     /// blocked on one file's write-back keeps no other open (board 13570).
     fn dirty_files_by_age(&self) -> impl Iterator<Item = Arc<dyn Paged>> {
-        let listed: Vec<(usize, Weak<dyn Paged>)> = (self.dirty_files.lock().unwrap().iter())
-            .map(|(&at, file)| (at, file.clone()))
+        let listed: Vec<(u64, Weak<dyn Paged>)> = (self.dirty_files.lock().unwrap().iter())
+            .map(|(&id, file)| (id, file.clone()))
             .collect();
         let mut dirty = Vec::with_capacity(listed.len());
-        for (at, listed) in listed {
+        for (id, listed) in listed {
             let unlist = || {
                 let mut files = self.dirty_files.lock().unwrap();
-                // Not another file since made at the same address, listed in its place.
-                if files.get(&at).is_some_and(|file| Weak::ptr_eq(file, &listed)) {
-                    files.remove(&at);
+                if files.get(&id).is_some_and(|file| Weak::ptr_eq(file, &listed)) {
+                    files.remove(&id);
                 }
             };
             let Some(file) = listed.upgrade() else {
                 unlist();
                 continue;
             };
-            if let Some(dirtied) = file.dirtied_or_unlist(&unlist) {
-                dirty.push((dirtied, listed));
+            if let Some(key) = file.dirtied_or_unlist(&unlist) {
+                dirty.push((key, id, listed));
             }
         }
-        dirty.sort_by_key(|(dirtied, _)| *dirtied);
-        dirty.into_iter().filter_map(|(_, file)| file.upgrade())
+        dirty.sort_by_key(|(key, id, _)| (*key, *id));
+        dirty.into_iter().filter_map(|(_, _, file)| file.upgrade())
     }
 
     /// Tracks `file`, one more of its files: the files gone pruned once there are twice as many as
@@ -588,10 +592,14 @@ impl PageCache {
         }
     }
 
-    /// cladefs: lists `file` as one with dirty pages ([`PageCache::dirty_files`]): called as its
-    /// first page dirties, holding its pages' lock.
-    fn list_dirty(&self, file: Weak<dyn Paged>) {
-        self.dirty_files.lock().unwrap().insert(listing(&file), file);
+    /// cladefs: lists `file` under `id` as one with dirty pages ([`PageCache::dirty_files`]):
+    /// called as its first page dirties, holding its pages' lock.
+    fn list_dirty(&self, id: u64, file: Weak<dyn Paged>) {
+        self.dirty_files.lock().unwrap().insert(id, file);
+    }
+
+    fn next_file_id(&self) -> u64 {
+        self.next_file_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// A use's number.
@@ -910,11 +918,13 @@ impl Drop for Dying {
     }
 }
 
-/// A file a [`PageCache`] holds pages of, as its flusher and its eviction see it.
-/// cladefs: what a file is listed by in its cache's dirty set ([`PageCache::dirty_files`]): its
-/// address, which no other file has while it lives.
-fn listing(file: &Weak<dyn Paged>) -> usize {
-    file.as_ptr().cast::<()>() as usize
+/// Ordering key for [`PageCache::dirty_files_by_age`]: real cached files order by their monotonic
+/// logical dirty write sequence (avoiding wall-clock `Instant` jitter/ties under Shuttle; board
+/// 14753), while test mocks overriding `dirtied()` order by their reported `Instant`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DirtyKey {
+    Order(u64),
+    At(Instant),
 }
 
 trait Paged: Send + Sync {
@@ -928,14 +938,15 @@ trait Paged: Send + Sync {
     fn used(&self) -> u64;
     /// When its oldest dirty page was dirtied, if it has one.
     fn dirtied(&self) -> Option<Instant>;
-    /// cladefs: [`Paged::dirtied`]; or, if it has no dirty page, none, having run `unlist` with no
-    /// write dirtying it meanwhile ([`PageCache::dirty_files`]): under its pages' lock.
-    fn dirtied_or_unlist(&self, unlist: &dyn Fn()) -> Option<Instant> {
+    /// cladefs: deterministic dirty ordering key; or, if it has no dirty page, none, having run
+    /// `unlist` with no write dirtying it meanwhile ([`PageCache::dirty_files`]): under its pages'
+    /// lock.
+    fn dirtied_or_unlist(&self, unlist: &dyn Fn()) -> Option<DirtyKey> {
         let dirtied = self.dirtied();
         if dirtied.is_none() {
             unlist();
         }
-        dirtied
+        dirtied.map(DirtyKey::At)
     }
     /// Writes back up to `most` bytes of its dirty pages, in its order.
     fn write_back(&self, most: u64) -> io::Result<()>;
@@ -973,8 +984,9 @@ struct Pages {
     pages: BTreeMap<u64, Page>,
     /// The file's size: its own, or past it, what was written.
     size: u64,
-    /// When the oldest of its dirty pages was dirtied.
-    dirtied: Option<Instant>,
+    /// When the oldest of its dirty pages was dirtied, and the cache's logical write sequence at
+    /// that moment (for deterministic ordering in `dirty_files_by_age`; board 14753).
+    dirtied: Option<(Instant, u64)>,
     /// A write-back that failed, which the next sync reports, once.
     failed: Option<io::Error>,
     /// Whether its write-back is failing: the last failure, until a write-back succeeds. Its
@@ -991,6 +1003,7 @@ pub struct Cached<F: File> {
 /// What a file's openings share: one cache of its pages, however many times it is opened, and
 /// whatever its name ([`crate::HostDir`]'s files, by path).
 pub(crate) struct Shared<F: File> {
+    id: u64,
     file: F,
     cache: Arc<PageCache>,
     /// cladefs: the host disk this file lives on, whose dirty count tracks its dirty pages
@@ -1092,6 +1105,7 @@ impl<F: File> Cached<F> {
             None
         };
         let shared = Arc::new(Shared {
+            id: cache.next_file_id(),
             file,
             cache: cache.clone(),
             disk,
@@ -1581,15 +1595,15 @@ impl<F: File> Paged for Shared<F> {
     }
 
     fn dirtied(&self) -> Option<Instant> {
-        self.read_pages().dirtied
+        self.read_pages().dirtied.map(|(at, _)| at)
     }
 
-    fn dirtied_or_unlist(&self, unlist: &dyn Fn()) -> Option<Instant> {
+    fn dirtied_or_unlist(&self, unlist: &dyn Fn()) -> Option<DirtyKey> {
         let pages = self.read_pages();
         if pages.dirtied.is_none() {
             unlist();
         }
-        pages.dirtied
+        pages.dirtied.map(|(_, order)| DirtyKey::Order(order))
     }
 
     fn write_back(&self, most: u64) -> io::Result<()> {
@@ -1783,9 +1797,9 @@ impl<F: File> File for Cached<F> {
                 pages.first_dirty = pages.first_dirty.min(first_index);
             }
             if pages.dirtied.is_none() {
-                pages.dirtied = Some(Instant::now());
+                pages.dirtied = Some((Instant::now(), number));
                 let paged: Arc<dyn Paged> = self.shared.clone();
-                shared.cache.list_dirty(Arc::downgrade(&paged));
+                shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
             }
             shared.dirty_add(dirtied * PAGE, pages.failing.is_some());
             drop(pages);
@@ -1880,9 +1894,9 @@ impl<F: File> File for Cached<F> {
             pages.first_dirty = pages.first_dirty.min(offset / PAGE);
         }
         if at > offset && pages.dirtied.is_none() {
-            pages.dirtied = Some(Instant::now());
+            pages.dirtied = Some((Instant::now(), number));
             let paged: Arc<dyn Paged> = self.shared.clone();
-            shared.cache.list_dirty(Arc::downgrade(&paged));
+            shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
         }
         let held = shared.cache.held.fetch_add(added * PAGE, Ordering::Relaxed) + added * PAGE;
         shared.cache.peak.fetch_max(held, Ordering::Relaxed);
@@ -2383,7 +2397,7 @@ mod tests {
         for file in &files {
             let paged: Arc<dyn Paged> = file.clone();
             cache.files.lock().unwrap().push(Arc::downgrade(&paged));
-            cache.list_dirty(Arc::downgrade(&paged));
+            cache.list_dirty(cache.next_file_id(), Arc::downgrade(&paged));
         }
         files
     }
@@ -2449,7 +2463,7 @@ mod tests {
         let cache = cache(Options { expire: Duration::from_secs(3600), ..Options::default() });
         let file: Arc<dyn Paged> = Arc::new(Panicking);
         cache.files.lock().unwrap().push(Arc::downgrade(&file));
-        cache.list_dirty(Arc::downgrade(&file));
+        cache.list_dirty(cache.next_file_id(), Arc::downgrade(&file));
         cache.wake();
         (cache, file)
     }
