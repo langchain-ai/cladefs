@@ -12,7 +12,7 @@
 //! - Implements the exact path-style S3 subset `cladefs` (`object_store`) and
 //!   `cladefs-rewind-driver s3-init` use: `PUT`/`HEAD` bucket, `PUT`/`GET`/`HEAD`/`DELETE`
 //!   object (including `If-None-Match`, `If-Match`, `Range`, `x-amz-write-offset-bytes`),
-//!   `POST /<bucket>?delete` (`DeleteObjects`), and `GET /<bucket>?list-type=2` (with `prefix`,
+//!   `POST /<bucket>[/<subpath>]?delete` (`DeleteObjects`), and `GET /<bucket>?list-type=2` (with `prefix`,
 //!   `delimiter`, `continuation-token`, `start-after`, `max-keys`, `encoding-type=url`).
 //! - Serves `GET /_health`, `GET /health/ready`, and `GET /_audit/keys?bucket=<name>`.
 //! - Optionally injects RewindVM BUGGIFY S3 protocol faults (`--faults`) via
@@ -374,10 +374,7 @@ mod imp {
         let checksum = read_u64(48..56)?;
         ensure!(key_len <= bucket_cell::layout::MAX_KEY, "key_len {key_len} exceeds MAX_KEY");
         ensure!(etag_len <= 256, "etag_len {etag_len} too large");
-        ensure!(
-            data_len <= MAX_BODY_LEN as u64,
-            "data_len {data_len} exceeds MAX_BODY_LEN"
-        );
+        ensure!(data_len <= MAX_BODY_LEN as u64, "data_len {data_len} exceeds MAX_BODY_LEN");
         Ok(ParsedHeader {
             version,
             mtime_secs,
@@ -448,7 +445,12 @@ mod imp {
         ))
     }
 
-    fn read_object_slice(mut file: File, data_offset: u64, start: u64, len: usize) -> io::Result<Vec<u8>> {
+    fn read_object_slice(
+        mut file: File,
+        data_offset: u64,
+        start: u64,
+        len: usize,
+    ) -> io::Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -508,12 +510,7 @@ mod imp {
 
     impl Conn {
         fn new(stream: TcpStream) -> Self {
-            Self {
-                stream,
-                buf: Vec::with_capacity(8192),
-                pos: 0,
-                scratch: vec![0u8; 32 * 1024],
-            }
+            Self { stream, buf: Vec::with_capacity(8192), pos: 0, scratch: vec![0u8; 32 * 1024] }
         }
 
         async fn fill(&mut self) -> io::Result<usize> {
@@ -662,10 +659,7 @@ mod imp {
 
     impl HttpRequest {
         fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str())
+            self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
         }
 
         fn should_close(&self) -> bool {
@@ -713,16 +707,15 @@ mod imp {
             if chunk_len == 0 {
                 break;
             }
-            let payload_end = payload_start
-                .checked_add(chunk_len)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "aws chunk end overflow"))?;
+            let payload_end = payload_start.checked_add(chunk_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "aws chunk end overflow")
+            })?;
             let payload = raw.get(payload_start..payload_end).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "truncated aws chunk payload")
             })?;
-            let next_out_len = out
-                .len()
-                .checked_add(payload.len())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "decoded body overflow"))?;
+            let next_out_len = out.len().checked_add(payload.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "decoded body overflow")
+            })?;
             if next_out_len > MAX_BODY_LEN {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -833,9 +826,8 @@ mod imp {
     /// Formats `time` in RFC 7231 / RFC 9110 IMF-fixdate (`Sun, 22 Nov 2026 13:00:00 GMT`).
     fn http_date(time: SystemTime) -> String {
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
+        const MONTHS: [&str; 12] =
+            ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
         let secs = since.as_secs();
         let days = (secs / 86_400) as i64;
@@ -922,7 +914,11 @@ mod imp {
         Close,
     }
 
-    async fn write_response(conn: &mut Conn, resp: &HttpResponse, close: bool) -> io::Result<ConnAction> {
+    async fn write_response(
+        conn: &mut Conn,
+        resp: &HttpResponse,
+        close: bool,
+    ) -> io::Result<ConnAction> {
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nDate: {}\r\n",
             resp.status,
@@ -991,8 +987,8 @@ mod imp {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut out = String::with_capacity(s.len());
         for &b in s.as_bytes() {
-            let unreserved = b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+            let unreserved =
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
             if unreserved {
                 out.push(b as char);
             } else {
@@ -1037,7 +1033,9 @@ mod imp {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     other => {
-                        if let Some(hex) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X")) {
+                        if let Some(hex) =
+                            other.strip_prefix("#x").or_else(|| other.strip_prefix("#X"))
+                        {
                             u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                         } else if let Some(dec) = other.strip_prefix('#') {
                             dec.parse::<u32>().ok().and_then(char::from_u32)
@@ -1074,9 +1072,7 @@ mod imp {
         if trimmed == "*" {
             return true;
         }
-        trimmed
-            .split(',')
-            .any(|candidate| normalize_etag(candidate) == stored_unquoted)
+        trimmed.split(',').any(|candidate| normalize_etag(candidate) == stored_unquoted)
     }
 
     #[derive(Debug)]
@@ -1127,9 +1123,8 @@ mod imp {
     }
 
     fn strip_authority(target: &str) -> &str {
-        if let Some(after_scheme) = target
-            .strip_prefix("http://")
-            .or_else(|| target.strip_prefix("https://"))
+        if let Some(after_scheme) =
+            target.strip_prefix("http://").or_else(|| target.strip_prefix("https://"))
         {
             match after_scheme.find('/') {
                 Some(idx) => &after_scheme[idx..],
@@ -1197,7 +1192,12 @@ mod imp {
 
         // 3. Object-level requests: check key length & optional BUGGIFY protocol faults.
         if key.len() > bucket_cell::layout::MAX_KEY {
-            return HttpResponse::xml_error(400, "KeyTooLongError", "key exceeds 1024 bytes", head_only);
+            return HttpResponse::xml_error(
+                400,
+                "KeyTooLongError",
+                "key exceeds 1024 bytes",
+                head_only,
+            );
         }
 
         if state.faults {
@@ -1223,9 +1223,9 @@ mod imp {
 
         match (req.method.as_str(), key.as_str()) {
             ("GET", "") => handle_list_objects(state, &bucket, raw_query).await,
-            ("POST", "") => {
-                let is_delete = url::form_urlencoded::parse(raw_query.as_bytes())
-                    .any(|(k, _)| k == "delete");
+            ("POST", _) => {
+                let is_delete =
+                    url::form_urlencoded::parse(raw_query.as_bytes()).any(|(k, _)| k == "delete");
                 if is_delete {
                     handle_delete_objects(state, &bucket, &req.body).await
                 } else {
@@ -1319,10 +1319,8 @@ mod imp {
             .collect();
         let prefix = params.get("prefix").map_or("", String::as_str);
         let delimiter = params.get("delimiter").map(String::as_str).filter(|d| !d.is_empty());
-        let continuation_token = params
-            .get("continuation-token")
-            .map(String::as_str)
-            .filter(|t| !t.is_empty());
+        let continuation_token =
+            params.get("continuation-token").map(String::as_str).filter(|t| !t.is_empty());
         let start_after = params.get("start-after").map(String::as_str).filter(|s| !s.is_empty());
         // In S3 ListObjectsV2, continuation-token supersedes start-after.
         let after = continuation_token.or(start_after);
