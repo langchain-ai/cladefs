@@ -830,6 +830,145 @@ impl Pages {
         self.size
     }
 
+    /// Whether `self`'s committed image is a pure size growth of `source`'s committed image:
+    /// `self.size > source.size > 0`, every byte in `0..source.size` matches `source`, and every
+    /// byte in `source.size..self.size` is zero (board 14805, review 421 #2619).
+    ///
+    /// Identical `Ref` subtrees wholly inside `0..source.size` match in O(1) without reading data
+    /// blocks; rewritten nodes or chunks (from height growth or sparse compaction during resize)
+    /// are compared block-by-block.
+    pub async fn is_grown_from(
+        &self,
+        dst_device: &dyn Device,
+        source: &Pages,
+        src_device: &dyn Device,
+    ) -> Result<bool, Error> {
+        let bs = self.block_size();
+        if bs != source.block_size() || source.size == 0 || self.size <= source.size {
+            return Ok(false);
+        }
+        let fanout = self.tree.fanout;
+        let full_src_chunks = source.size / bs as u64;
+        let src_tail = (source.size % bs as u64) as usize;
+        let src_height = source.tree.height();
+        let dst_height = self.tree.height();
+        if dst_height < src_height {
+            return Ok(false);
+        }
+
+        async fn read_children(
+            device: &dyn Device,
+            at: Ref,
+            level: u32,
+            index: u64,
+            count: usize,
+            bs: usize,
+        ) -> Result<Vec<Option<Ref>>, Error> {
+            let mut block = vec![0u8; bs];
+            read_block(device, at.extent, at.block, &mut block).await?;
+            format::validate_node_block(&mut block, level, index, count)?;
+            Ok((0..count).map(|slot| format::read_ref_slot(&block, slot)).collect())
+        }
+
+        let child_count = |counts: &[u64], level: u32, index: u64| -> usize {
+            let below = counts[level as usize - 1];
+            let start = index.saturating_mul(fanout);
+            below.saturating_sub(start).min(fanout) as usize
+        };
+
+        let mut stack: Vec<(u32, u64, Option<Ref>, Option<Ref>)> = Vec::new();
+        let mut cur_dst = self.tree.top;
+        for level in (src_height + 1..=dst_height).rev() {
+            let Some(r) = cur_dst else {
+                break;
+            };
+            let count = child_count(&self.tree.counts, level, 0);
+            let children = read_children(dst_device, r, level, 0, count, bs).await?;
+            cur_dst = children.first().copied().flatten();
+            for (slot, &child) in children.iter().enumerate().skip(1) {
+                if child.is_some() {
+                    stack.push((level - 1, slot as u64, None, child));
+                }
+            }
+        }
+        stack.push((src_height, 0, source.tree.top, cur_dst));
+
+        let mut src_buf = vec![0u8; bs];
+        let mut dst_buf = vec![0u8; bs];
+        while let Some((level, index, src_ref, dst_ref)) = stack.pop() {
+            if src_ref.is_none() && dst_ref.is_none() {
+                continue;
+            }
+            if src_ref == dst_ref
+                && let Some(span) = fanout.checked_pow(level)
+                && let Some(start_chunk) = index.checked_mul(span)
+                && let Some(end_chunk) = start_chunk.checked_add(span)
+                && end_chunk <= full_src_chunks
+            {
+                continue;
+            }
+            if level == 0 {
+                if let Some(r) = src_ref {
+                    read_block(src_device, r.extent, r.block, &mut src_buf).await?;
+                } else {
+                    src_buf.fill(0);
+                }
+                if let Some(r) = dst_ref {
+                    read_block(dst_device, r.extent, r.block, &mut dst_buf).await?;
+                } else {
+                    dst_buf.fill(0);
+                }
+                if index < full_src_chunks {
+                    if src_buf != dst_buf {
+                        return Ok(false);
+                    }
+                } else if index == full_src_chunks && src_tail > 0 {
+                    if src_buf[..src_tail] != dst_buf[..src_tail]
+                        || dst_buf[src_tail..].iter().any(|&b| b != 0)
+                    {
+                        return Ok(false);
+                    }
+                } else if dst_buf.iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+                continue;
+            }
+
+            let src_count = if src_ref.is_some() && source.tree.has((level, index)) {
+                child_count(&source.tree.counts, level, index)
+            } else {
+                0
+            };
+            let dst_count = if dst_ref.is_some() && self.tree.has((level, index)) {
+                child_count(&self.tree.counts, level, index)
+            } else {
+                0
+            };
+            let src_children = match src_ref {
+                Some(r) if src_count > 0 => {
+                    read_children(src_device, r, level, index, src_count, bs).await?
+                }
+                _ => Vec::new(),
+            };
+            let dst_children = match dst_ref {
+                Some(r) if dst_count > 0 => {
+                    read_children(dst_device, r, level, index, dst_count, bs).await?
+                }
+                _ => Vec::new(),
+            };
+            let slots = src_children.len().max(dst_children.len());
+            let base = index.saturating_mul(fanout);
+            for slot in 0..slots {
+                let s = src_children.get(slot).copied().flatten();
+                let d = dst_children.get(slot).copied().flatten();
+                if s.is_some() || d.is_some() {
+                    stack.push((level - 1, base + slot as u64, s, d));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether anything changed since the last commit.
     pub fn changed(&self) -> bool {
         !self.dirty.is_empty()

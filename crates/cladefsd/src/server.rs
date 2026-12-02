@@ -3032,34 +3032,31 @@ impl Connection {
                 .await?;
                 let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
-                // question 631), including initialized `Kind::Disk` `BlockDevice` resize (review
-                // 417 #2589). If resizing fails, release and remove the freshly forked directory
-                // before marking it opened so retries cannot accept an undersized child (review
-                // 417 #2590).
-                if capacity > 0
-                    && let Err(err) = cells::ensure_capacity(&open_cell, capacity).await
-                {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    drop(deferring);
-                    let local = Arc::clone(daemon.host.local());
-                    let cleanup = path.to_owned();
-                    if let Err(cleanup_err) = cells::blocking(move || {
-                        local_cell::remove_cell_dir_on(&local, &cleanup).map_err(|err| {
-                            log::warn!(
-                                "cladefsd: cleaning up failed resized fork at {}: {err:#}",
-                                cleanup.display()
-                            );
-                            Errno::EIO
-                        })
-                    })
-                    .await
+                // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
+                // explicitly growing past the source cell's capacity (review 417 #2589, review 421
+                // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
+                // local deletion (review 417 #2590, review 421 #2620).
+                if capacity > 0 {
+                    let source_capacity = match open_cell.info() {
+                        Ok(info) => info.capacity,
+                        Err(err) => {
+                            cladefs_core::open_cell::release(open_cell).await;
+                            // Clear `unmade` before bucket+local deletion so a failed bucket
+                            // retirement is never blindly wiped by `removed_if_unmade_on`
+                            // (review 421 #2620).
+                            deferring.opened();
+                            cells::delete_held_bucket_cell(daemon, path).await;
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) =
+                        cells::ensure_capacity(&open_cell, capacity, source_capacity).await
                     {
-                        log::warn!(
-                            "cladefsd: failed fork cleanup at {}: {cleanup_err}",
-                            path.display()
-                        );
+                        cladefs_core::open_cell::release(open_cell).await;
+                        deferring.opened();
+                        cells::delete_held_bucket_cell(daemon, path).await;
+                        return Err(err);
                     }
-                    return Err(err);
                 }
                 deferring.opened();
                 open_cell

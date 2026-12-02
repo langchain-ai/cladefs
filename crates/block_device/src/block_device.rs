@@ -1364,6 +1364,18 @@ impl BlockDevice {
         Ok(self.lock()?.pages.size())
     }
 
+    /// Whether `self`'s committed image is a pure size growth of `source`'s committed image:
+    /// `self.size() > source.size() > 0`, every byte in `0..source.size()` matches `source`, and
+    /// every byte in `source.size()..self.size()` is zero (board 14805, review 421 #2619).
+    pub fn is_grown_from(&self, source: &BlockDevice) -> Result<bool, Error> {
+        if std::ptr::eq(self, source) {
+            return Ok(false);
+        }
+        let dst = self.lock()?;
+        let src = source.lock()?;
+        block_on(dst.pages.is_grown_from(&**self.device, &src.pages, &**source.device))
+    }
+
     /// Cumulative timing breakdown of [`BlockDevice::flush`] calls.
     pub fn flush_stats(&self) -> FlushStats {
         let mut stats = self.inner.lock_sync().flush_stats;

@@ -675,15 +675,31 @@ async fn read_disk_image_size(open_cell: &Arc<OpenCell>) -> Result<u64, Errno> {
     .await
 }
 
-/// Ensures an opened/restored cell honors a nonzero requested `capacity` (board 14805, review 417
-/// #2589/#2590): refuses shrinks (`EINVAL`), grows both cell capacity and any initialized
-/// `Kind::Disk` `BlockDevice` image when `capacity` is larger, and is a no-op when already exact.
-pub(super) async fn ensure_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Result<(), Errno> {
+/// Ensures an opened/restored cell honors a nonzero requested `capacity` relative to its source
+/// version's `source_capacity` (board 14805, review 417 #2589/#2590, review 421 #2618):
+/// - refuses shrinks (`capacity < source_capacity` or `capacity < cell_cap`) with `EINVAL`,
+/// - preserves a `Kind::Disk` `BlockDevice` image's existing size on same-capacity restores
+///   (`capacity == source_capacity`, so a disk initialized to a smaller window never outgrows its
+///   saved window), and
+/// - grows both cell capacity and any initialized `CLADEBLK` `BlockDevice` image when `capacity`
+///   exceeds `source_capacity`.
+pub(super) async fn ensure_capacity(
+    open_cell: &Arc<OpenCell>,
+    capacity: u64,
+    source_capacity: u64,
+) -> Result<(), Errno> {
     let cell_cap = open_cell.info()?.capacity;
-    if capacity < cell_cap {
+    if capacity < source_capacity || capacity < cell_cap {
         return Err(Errno::EINVAL);
     }
+    let explicit_grow = capacity > source_capacity;
     if open_cell.kind() == Some(Kind::Disk) {
+        if !explicit_grow {
+            if cell_cap == capacity {
+                return Ok(());
+            }
+            return open_cell.set_capacity(capacity).await;
+        }
         let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
         if !capacity.is_multiple_of(align) {
             return Err(Errno::EINVAL);
@@ -701,6 +717,33 @@ pub(super) async fn ensure_capacity(open_cell: &Arc<OpenCell>, capacity: u64) ->
         open_cell.set_capacity(capacity).await?;
     }
     Ok(())
+}
+
+/// Ownership-aware bucket + local deletion for a freshly forked cell whose post-fork setup (such
+/// as `OPEN_FORK` capacity growth) failed while the caller already holds `path` (review 421
+/// #2620). Tombstones and deletes the child head/reference in the bucket BEFORE removing `path`;
+/// if bucket resolution or deletion fails, leaves the local/tombstoned directory intact so a later
+/// retry or `DeleteCell` can finish retiring the bucket child rather than orphaning it.
+pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
+    let bucket = match bucket_of(daemon, path).await {
+        Ok(bucket) => bucket,
+        Err(err) => {
+            log::warn!(
+                "cladefsd: leaving failed fork at {} intact (resolving bucket failed: {err})",
+                path.display()
+            );
+            return;
+        }
+    };
+    if let Err(err) =
+        cladefs_core::OpenCell::delete_on_outcome(&daemon.host, path, Some(&bucket)).await
+    {
+        log::warn!(
+            "cladefsd: deleting failed fork at {} (preserving local/tombstoned state for retry): \
+             {err:#}",
+            path.display()
+        );
+    }
 }
 
 /// Sets `open_cell`'s capacity to `capacity` bytes. For a `Kind::Disk` cell whose `BlockDevice`
@@ -1584,9 +1627,10 @@ pub(super) async fn fork_ephemeral_of_version(
 }
 
 /// cladefs: `Ok` if `open_cell`, at a restore's `path` already on `daemon`, holds what the version
-/// `version` of `cell` does ([`OpenCell::holds_what`]) and satisfies any nonzero requested
-/// `capacity`. Authorizes cross-tenant restores via `tenant` before opening or recovering the
-/// version (TASK-664, board 2770, review 417 #2590).
+/// `version` of `cell` does ([`OpenCell::holds_what`], or its exact pure-grown `Kind::Disk` image
+/// for a retried growing restore, review 421 #2619) and satisfies any nonzero requested `capacity`.
+/// Authorizes cross-tenant restores via `tenant` before opening or recovering the version
+/// (TASK-664, board 2770, review 417 #2590).
 pub(super) async fn at_version(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
@@ -1603,9 +1647,82 @@ pub(super) async fn at_version(
             .ok_or(Errno::ECONNABORTED)??;
     }
     let (_, kept, _) = kept_version(daemon, (cell, version), capacity, tenant).await?;
-    let holds = open_cell.holds_what(&kept.open_cell);
+    let source_capacity = match kept.open_cell.info() {
+        Ok(info) => info.capacity,
+        Err(errno) => {
+            release_held(kept).await;
+            return Err(errno);
+        }
+    };
+    let mut matches = match open_cell.holds_what(&kept.open_cell) {
+        Ok(holds) => holds,
+        Err(errno) => {
+            release_held(kept).await;
+            return Err(errno);
+        }
+    };
+    // Review 421 #2619: retrying an identical growing restore after `blocks.resize(capacity)` +
+    // `blocks.flush()` changed the `CLADEBLK` root must succeed when the destination's committed
+    // `BlockDevice` image is an exact zero-extended growth of the snapshot's image (no guest
+    // writes), while still rejecting any real write with `EEXIST`.
+    if !matches
+        && capacity > source_capacity
+        && open_cell.kind() == Some(Kind::Disk)
+        && kept.open_cell.kind() == Some(Kind::Disk)
+        && open_cell.info().is_ok_and(|info| info.capacity <= capacity)
+        && open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
+        && kept.open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
+    {
+        let src_cell = Arc::clone(&kept.open_cell);
+        let dst_cell = Arc::clone(open_cell);
+        let grown = blocking(move || {
+            let src_dev = cladefs_fs::OpenCellDevice::new(src_cell, None).map_err(|err| {
+                log::warn!("cladefsd: opening snapshot disk read-only for retry check: {err:#}");
+                Errno::EIO
+            })?;
+            let src_blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(src_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .map_err(|err| {
+                log::warn!("cladefsd: reading snapshot block device for retry check: {err:#}");
+                Errno::EIO
+            })?;
+            let dst_dev = cladefs_fs::OpenCellDevice::new(dst_cell, None).map_err(|err| {
+                log::warn!("cladefsd: opening restored disk read-only for retry check: {err:#}");
+                Errno::EIO
+            })?;
+            let dst_blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(dst_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .map_err(|err| {
+                log::warn!("cladefsd: reading restored block device for retry check: {err:#}");
+                Errno::EIO
+            })?;
+            let dst_size = dst_blocks.size().map_err(|err| {
+                log::warn!("cladefsd: reading restored disk size for retry check: {err:#}");
+                Errno::EIO
+            })?;
+            if dst_size > capacity {
+                return Ok(false);
+            }
+            dst_blocks.is_grown_from(&src_blocks).map_err(|err| {
+                log::warn!("cladefsd: comparing grown disk image for retry check: {err:#}");
+                Errno::EIO
+            })
+        })
+        .await;
+        match grown {
+            Ok(is_grown) => matches = is_grown,
+            Err(errno) => {
+                release_held(kept).await;
+                return Err(errno);
+            }
+        }
+    }
     release_held(kept).await;
-    if !holds? {
+    if !matches {
         log::warn!(
             "cladefsd: refusing a restore of version {version} of {cell} into {}: written since, \
              it holds another state than the snapshot's",
@@ -1614,15 +1731,15 @@ pub(super) async fn at_version(
         return Err(Errno::EEXIST);
     }
     if capacity > 0 {
-        ensure_capacity(open_cell, capacity).await?;
+        ensure_capacity(open_cell, capacity, source_capacity).await?;
     }
     Ok(())
 }
 
 /// cladefs: forks the kept cell at `from` to `path` on `daemon`, once. Refuses a nonzero
-/// `capacity` smaller than the version's own capacity (or misaligned for `Kind::Disk`) before
-/// creating anything on disk (board 14805, hotbed question 631), and routes source read failures
-/// through `let_go_failed` so retries reopen a clean kept cell (review 417 #2591).
+/// `capacity` smaller than the version's own capacity (or misaligned when growing a `Kind::Disk`)
+/// before creating anything on disk (board 14805, hotbed question 631), and routes source read
+/// failures through `let_go_failed` so retries reopen a clean kept cell (review 417 #2591).
 async fn fork_kept(
     daemon: &Arc<Daemon>,
     (from, kept, opened): (PathBuf, Arc<HeldCell>, Opened),
@@ -1637,7 +1754,7 @@ async fn fork_kept(
             if capacity < source_capacity {
                 return Err(Errno::EINVAL);
             }
-            if kept.open_cell.kind() == Some(Kind::Disk) {
+            if capacity > source_capacity && kept.open_cell.kind() == Some(Kind::Disk) {
                 let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
                 if !capacity.is_multiple_of(align) {
                     return Err(Errno::EINVAL);

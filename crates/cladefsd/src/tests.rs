@@ -2385,7 +2385,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         let opened = Arc::new(
             cladefs_core::OpenCell::open_with(
                 &disk_dst,
-                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping),
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
             )
             .await
             .unwrap(),
@@ -2415,6 +2415,222 @@ fn restores_are_of_the_capacity_they_ask_for() {
         "persisted BlockDevice size must match grown OPEN_FORK capacity"
     );
     assert_eq!(first_block, vec![0x5au8; 4096]);
+
+    // Review 421 #2619: retrying the exact same growing restore against `disk_dst` before any
+    // guest writes must succeed (recognizing the daemon's own pure resize), whereas a real guest
+    // write into the grown range must cause the retry to return `EEXIST`.
+    let retried_disk =
+        CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(
+        (retried_disk.capacity(), retried_disk.info().unwrap().capacity),
+        (1 << 25, 1 << 25),
+        "retrying an untouched grown disk restore must succeed"
+    );
+    drop(retried_disk);
+    control(async {
+        use std::sync::Arc;
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&disk_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let writer = Arc::clone(&opened);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(writer, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.write(1 << 24, &vec![0x77u8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let after_guest_write = CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25);
+    assert_eq!(
+        after_guest_write.err().and_then(|e| e.errno()),
+        Some(Errno::EEXIST),
+        "guest write into grown disk must cause restore retry to fail with EEXIST"
+    );
+
+    // Review 421 #2618: a 32 MiB cell whose disk image was initialized to a smaller 16 MiB window
+    // must keep its 16 MiB `BlockDevice` size on a same-capacity (32 MiB) restore.
+    let win_src = dir.path().join("win-src");
+    let win_dst = dir.path().join("win-restored");
+    let win_version = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &win_src,
+            (1 << 25, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &win_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let init_src = Arc::clone(&src);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(1 << 24).unwrap();
+            blocks.write(0, &vec![0x33u8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        Ok::<_, Errno>(cladefs_core::CellVersion {
+            tenant: cell_id.tenant,
+            cell: cell_id.id,
+            version: ver,
+        })
+    })
+    .unwrap();
+    let restored_win = CellClient::connect_forked(&socket, &win_dst, win_version, 1 << 25).unwrap();
+    drop(restored_win);
+    let preserved_size = control(async {
+        use std::sync::Arc;
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&win_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &win_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let check = Arc::clone(&opened);
+        let size = tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
+            let blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.size().unwrap()
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(size)
+    })
+    .unwrap();
+    assert_eq!(
+        preserved_size,
+        1 << 24,
+        "same-capacity restore must preserve smaller window-sized BlockDevice image"
+    );
+
+    // Review 421 #2620: if post-fork growth fails (e.g. corrupt `CLADEBLK` root on an explicit
+    // grow), cleanup must delete both the local directory AND the newly created bucket child head
+    // rather than leaving a live bucket child pinning inherited data.
+    let bad_src = dir.path().join("bad-disk-src");
+    let bad_dst = dir.path().join("bad-disk-restored");
+    let (bad_version, live_heads_before) = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &bad_src,
+            (1 << 24, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &bad_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        src.commit(Some(b"CLADEBLKcorrupt")).await.unwrap();
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let keys = bucket_cell::Bucket::list(&*bucket, "tenants/").await.unwrap();
+        let mut live = 0usize;
+        for meta in keys {
+            if meta.key.ends_with("/head") {
+                let obj = bucket_cell::bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
+                if let Ok(head) = bucket_cell::layout::Head::decode(
+                    cladefs_core::CellId { tenant: 0, id: 0 },
+                    &obj.bytes,
+                ) && !head.deleted()
+                {
+                    live += 1;
+                }
+            }
+        }
+        Ok::<_, Errno>((
+            cladefs_core::CellVersion { tenant: cell_id.tenant, cell: cell_id.id, version: ver },
+            live,
+        ))
+    })
+    .unwrap();
+    let failed_grow = CellClient::connect_forked(&socket, &bad_dst, bad_version, 1 << 25);
+    assert_eq!(failed_grow.err().and_then(|e| e.errno()), Some(Errno::EIO));
+    assert!(!bad_dst.exists(), "failed restore growth must remove local child directory");
+    let live_heads_after = control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let keys = bucket_cell::Bucket::list(&*bucket, "tenants/").await.unwrap();
+        let mut live = 0usize;
+        for meta in keys {
+            if meta.key.ends_with("/head") {
+                let obj = bucket_cell::bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
+                if let Ok(head) = bucket_cell::layout::Head::decode(
+                    cladefs_core::CellId { tenant: 0, id: 0 },
+                    &obj.bytes,
+                ) && !head.deleted()
+                {
+                    live += 1;
+                }
+            }
+        }
+        Ok::<_, Errno>(live)
+    })
+    .unwrap();
+    assert_eq!(
+        live_heads_after, live_heads_before,
+        "failed restore growth must retire the bucket child head instead of leaving it live"
+    );
 }
 
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
