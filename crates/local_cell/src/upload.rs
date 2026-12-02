@@ -834,6 +834,19 @@ pub fn ephemeral_promote_keys(
     Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
 }
 
+/// Encodes `keys` in the versioned `EphemeralKeys` format stored in [`crate::LocalCheckpoint::keys`]
+/// for unit tests constructing authenticated ephemeral checkpoints.
+#[cfg(any(test, feature = "testing"))]
+pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> {
+    let ephemeral_keys = EphemeralKeys {
+        owner: keys.owner,
+        kek: keys.kek.clone(),
+        deks: keys.deks.clone(),
+        inherited: keys.inherited.clone(),
+    };
+    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
+}
+
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
 /// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
 /// reading the parent version's state from the bucket (board 14975).

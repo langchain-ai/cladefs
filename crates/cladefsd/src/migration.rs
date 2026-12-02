@@ -386,6 +386,12 @@ pub(super) struct State {
     incoming: Mutex<IncomingEvents>,
     /// Generation counter bumped on every `incoming` state transition to wake `WaitHandOver`.
     incoming_gen: tokio::sync::watch::Sender<u64>,
+    /// Accepted `(migration, child)` pairs whose live cell directory has already been verified on
+    /// disk and finalized (`migrating = None`) during this daemon run (review 402 #2456), so
+    /// retried `finish_accepted` calls after an RPC timeout do not re-scan every live byte from
+    /// scratch while still re-checking the journal entry, description, and outgoing `MARKER`.
+    /// Cleared on `release`, departure, promotion, or refusal.
+    verified_accepted: Mutex<HashSet<(u64, CellId)>>,
 }
 
 impl State {
@@ -400,7 +406,20 @@ impl State {
             staging: Mutex::new(HashMap::new()),
             incoming: Mutex::new(IncomingEvents::default()),
             incoming_gen,
+            verified_accepted: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn note_verified_accepted(&self, migration: u64, child: CellId) {
+        self.verified_accepted.lock().unwrap().insert((migration, child));
+    }
+
+    fn is_verified_accepted(&self, migration: u64, child: CellId) -> bool {
+        self.verified_accepted.lock().unwrap().contains(&(migration, child))
+    }
+
+    fn clear_verified_accepted(&self, migration: u64, child: CellId) {
+        self.verified_accepted.lock().unwrap().remove(&(migration, child));
     }
 
     fn bump_incoming(&self) {
@@ -1409,11 +1428,11 @@ pub(super) async fn wait_hand_over_on(
                     let Ok(ephemeral) = local_cell::host_ephemeral(&check) else {
                         return Ok(None);
                     };
-                    Ok(Some((found, ephemeral)))
+                    Ok(Some((check, found, ephemeral)))
                 })
                 .await
                 .map_err(control_errno)?;
-                if let Some((found, ephemeral)) = on_disk
+                if let Some((check_dir, found, ephemeral)) = on_disk
                     && found == cell
                 {
                     if !ephemeral {
@@ -1422,12 +1441,103 @@ pub(super) async fn wait_hand_over_on(
                     let still_idle =
                         !daemon.migrations.incoming.lock().unwrap().active.contains_key(&cell);
                     if still_idle {
-                        if migration == 0 {
-                            return Ok(HandedOver { migration: 0, cell });
-                        }
-                        if local_cell::upload::blocking(|| host.accepted(migration))
-                            .map_err(|err| status("reading its acceptance", err))?
-                        {
+                        // Review 397 #2426, review 400 #2440-#2441, review 402 #2457-#2460:
+                        // align disk readiness with `Open` by rejecting durable outgoing/promotion
+                        // markers, requiring `same_dir_checked(&entry.path, &check_dir)` for
+                        // finalized entries, verifying `accepted_cell(migration) == Some(cell)`
+                        // when `migration != 0`, and running full keyed checkpoint + live-segment
+                        // verification for both finalized forked entries and standalone cells.
+                        let local = Arc::clone(daemon.host.local());
+                        let check_dir_for_markers = check_dir.clone();
+                        let blocked_by_marker = local_cell::upload::blocking(move || {
+                            Ok::<bool, Errno>(
+                                crate::cells::exists(
+                                    &check_dir_for_markers.join(crate::migration::MARKER),
+                                )? || crate::cells::exists(
+                                    &check_dir_for_markers.join(local_cell::PROMOTING_MARKER),
+                                )?,
+                            )
+                        })
+                        .map_err(control_errno)?;
+                        let ready_on_disk = if blocked_by_marker {
+                            false
+                        } else {
+                            let entry = local_cell::upload::blocking(|| host.entry(cell))
+                                .map_err(|err| status("reading ephemeral journal entry", err))?;
+                            match entry {
+                                Some(entry) if entry.migrating.is_none() => {
+                                    let entry_path = entry.path.clone();
+                                    let check_dir_for_same = check_dir.clone();
+                                    let same = local_cell::upload::blocking(move || {
+                                        crate::cells::same_dir_checked(
+                                            &entry_path,
+                                            &check_dir_for_same,
+                                        )
+                                    })
+                                    .map_err(control_errno)?;
+                                    if !same {
+                                        false
+                                    } else if migration != 0
+                                        && local_cell::upload::blocking(|| {
+                                            host.accepted_cell(migration)
+                                        })
+                                        .map_err(|err| status("reading its acceptance", err))?
+                                            != Some(cell)
+                                    {
+                                        false
+                                    } else if migration != 0
+                                        && daemon.migrations.is_verified_accepted(migration, cell)
+                                    {
+                                        let entry_path = entry.path.clone();
+                                        let local_chk = Arc::clone(&local);
+                                        local_cell::upload::blocking(move || {
+                                            Ok::<bool, anyhow::Error>(
+                                                !local_cell::unmade_host_on(
+                                                    &local_chk,
+                                                    &entry_path,
+                                                )? && local_cell::host_ephemeral(&entry_path)?
+                                                    && local_cell::host_cell(&entry_path)? == cell,
+                                            )
+                                        })
+                                        .map_err(
+                                            |err| {
+                                                status("verifying ephemeral hand-over state", err)
+                                            },
+                                        )?
+                                    } else {
+                                        host.verify_held(&entry)
+                                            .await
+                                            .map_err(|err| {
+                                                status("verifying ephemeral hand-over state", err)
+                                            })?
+                                            .is_none()
+                                    }
+                                }
+                                Some(_) => false,
+                                None if migration == 0 => {
+                                    let has_accepted = local_cell::upload::blocking(|| {
+                                        host.has_accepted_for(cell)
+                                    })
+                                    .map_err(|err| status("reading acceptances", err))?;
+                                    if has_accepted {
+                                        false
+                                    } else {
+                                        ephemeral_host::verify_standalone_on(
+                                            &daemon.host,
+                                            &check_dir,
+                                            cell,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            status("verifying standalone ephemeral cell", err)
+                                        })?
+                                        .is_none()
+                                    }
+                                }
+                                None => false,
+                            }
+                        };
+                        if ready_on_disk {
                             return Ok(HandedOver { migration, cell });
                         }
                     }
@@ -1930,58 +2040,125 @@ pub(super) mod target {
     ///   cleaned up immediately even when an onward marker or store is present or unreadable
     ///   (review 358 #2116, review 359 #2120); a still-`Receiving` entry still verifies metadata
     ///   and defers with `UNAVAILABLE` if it cannot be finalized safely.
-    fn note_taken_held(
+    async fn note_taken_held(
+        daemon: &Daemon,
         host: &ephemeral_host::Host,
         child: CellId,
         migration: u64,
         purpose: NotePurpose,
     ) -> Result<Option<(Entry, bool)>, Status> {
-        local_cell::upload::blocking(|| -> Result<Option<(Entry, bool)>, Status> {
-            let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
-            let from_receiving = match entry.migrating {
-                // For `Release` on an already-finalized `migrating == None` entry, the source
-                // already received `Ok(true)` and retired: return `Ok(None)` immediately without
-                // reading the cell description or onward `MARKER` (even if corrupt/unreadable) so
-                // `release` cleans up `accepted/<migration>` instead of leaking it (review 358
-                // #2116, review 359 #2120).
-                None if purpose == NotePurpose::Release => return Ok(None),
-                None => false,
-                Some(Migrating::Receiving { id, .. }) if id == migration => true,
-                Some(Migrating::Receiving { .. }) | Some(Migrating::HandedOver { .. }) => {
-                    return Ok(None);
+        let Some(entry) = local_cell::upload::blocking(|| host.entry(child)).map_err(journal)?
+        else {
+            daemon.migrations.clear_verified_accepted(migration, child);
+            return Ok(None);
+        };
+        let from_receiving = match entry.migrating {
+            // For `Release` on an already-finalized `migrating == None` entry, the source
+            // already received `Ok(true)` and retired: return `Ok(None)` immediately without
+            // reading the cell description or onward `MARKER` (even if corrupt/unreadable) so
+            // `release` cleans up `accepted/<migration>` instead of leaking it (review 358
+            // #2116, review 359 #2120).
+            None if purpose == NotePurpose::Release => return Ok(None),
+            None => false,
+            Some(Migrating::Receiving { id, .. }) if id == migration => true,
+            Some(Migrating::Receiving { .. }) | Some(Migrating::HandedOver { .. }) => {
+                daemon.migrations.clear_verified_accepted(migration, child);
+                return Ok(None);
+            }
+        };
+        // Check description kind and outgoing hand-over `MARKER` first so promoted/departed or
+        // marked cells avoid scanning live segments unnecessarily.
+        let path_for_check = entry.path.clone();
+        let local_for_check = Arc::clone(daemon.host.local());
+        enum EphemeralKind {
+            Ephemeral { unmade: bool, cell: Option<CellId> },
+            Promoted,
+        }
+        let kind = local_cell::upload::blocking(move || -> Result<EphemeralKind, Status> {
+            match local_cell::host_ephemeral(&path_for_check) {
+                Ok(true) => {
+                    // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk
+                    // even while `entry.migrating` is still `None`. Defer with `UNAVAILABLE` so
+                    // the original source does not retire while onward ownership (and any staged
+                    // `Head::promoting`) is unresolved (review 355 #2092, review 357 #2109).
+                    if super::marker_at(&path_for_check)
+                        .map_err(|errno| status("checking outgoing hand-over marker", errno))?
+                        .is_some()
+                    {
+                        return Err(Status::unavailable(format!(
+                            "cell {child} has an unresolved outgoing hand-over marker"
+                        )));
+                    }
+                    let unmade = local_cell::unmade_host_on(&local_for_check, &path_for_check)
+                        .map_err(|err| {
+                            Status::unavailable(format!(
+                                "checking cell {child} at {}: {err:#}",
+                                path_for_check.display()
+                            ))
+                        })?;
+                    let cell = local_cell::host_cell(&path_for_check).ok();
+                    Ok(EphemeralKind::Ephemeral { unmade, cell })
                 }
-            };
-            // Verify the destination cell's description on disk: if promotion already flipped it
-            // to bucket-backed (`Ok(false)`), skip rewriting the journal or reclaiming staged
-            // promotion (review 357 #2108); if the description is missing, unreadable, or corrupt,
-            // defer with `UNAVAILABLE` rather than acknowledging a cell this host cannot open
-            // (review 358 #2115).
-            match local_cell::host_ephemeral(&entry.path) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(err) => {
-                    return Err(Status::unavailable(format!(
-                        "reading cell {child} description at {}: {err:#}",
-                        entry.path.display()
-                    )));
+                Ok(false) => match local_cell::host_cell(&path_for_check) {
+                    Ok(id) if id == child => Ok(EphemeralKind::Promoted),
+                    Ok(other) => Err(Status::unavailable(format!(
+                        "bucket-backed cell at {} is {other}, not {child}",
+                        path_for_check.display()
+                    ))),
+                    Err(err) => Err(Status::unavailable(format!(
+                        "reading promoted cell {child} id at {}: {err:#}",
+                        path_for_check.display()
+                    ))),
+                },
+                Err(err) => Err(Status::unavailable(format!(
+                    "reading cell {child} description at {}: {err:#}",
+                    path_for_check.display()
+                ))),
+            }
+        })?;
+        match kind {
+            EphemeralKind::Promoted => {
+                daemon.migrations.clear_verified_accepted(migration, child);
+                return Ok(None);
+            }
+            EphemeralKind::Ephemeral { unmade, cell } => {
+                // Review 402 #2456: once this daemon has verified `(migration, child)` on disk
+                // and finalized its journal entry, reuse that verification on subsequent
+                // `finish_accepted` retries so large cells do not repeatedly re-scan every live
+                // byte past the source's fixed RPC deadline.
+                let reuse_verified = !from_receiving
+                    && purpose == NotePurpose::FinishAccepted
+                    && daemon.migrations.is_verified_accepted(migration, child)
+                    && !unmade
+                    && cell == Some(entry.child);
+                if !reuse_verified {
+                    if !from_receiving && daemon.migrations.is_verified_accepted(migration, child) {
+                        daemon.migrations.clear_verified_accepted(migration, child);
+                    }
+                    match host.verify_held(&entry).await {
+                        Ok(None) => {}
+                        Ok(Some(reason)) => {
+                            return Err(Status::unavailable(format!(
+                                "cell {child} at {} is not validly held: {reason}",
+                                entry.path.display()
+                            )));
+                        }
+                        Err(err) => {
+                            return Err(Status::unavailable(format!(
+                                "verifying cell {child} at {}: {err:#}",
+                                entry.path.display()
+                            )));
+                        }
+                    }
                 }
             }
-            // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk even while
-            // `entry.migrating` is still `None`. Defer with `UNAVAILABLE` so the original source
-            // does not retire while onward ownership (and any staged `Head::promoting`) is
-            // unresolved (review 355 #2092, review 357 #2109).
-            if super::marker_at(&entry.path)
-                .map_err(|errno| status("checking outgoing hand-over marker", errno))?
-                .is_some()
-            {
-                return Err(Status::unavailable(format!(
-                    "cell {child} has an unresolved outgoing hand-over marker"
-                )));
-            }
-            let taken = Entry { migrating: None, ..entry };
-            host.note(&taken).map_err(|err| status("noting the cell", err))?;
-            Ok(Some((taken, from_receiving)))
-        })
+        }
+        let taken = Entry { migrating: None, ..entry };
+        local_cell::upload::blocking(|| {
+            host.note(&taken).map_err(|err| status("noting the cell", err))
+        })?;
+        daemon.migrations.note_verified_accepted(migration, child);
+        Ok(Some((taken, from_receiving)))
     }
 
     /// Notes migration `migration` heard of now (board 5734, board 11653). Never revives a
@@ -2295,13 +2472,16 @@ pub(super) mod target {
                 None
             }
             // Noted, but held here no more: its letting go stopped part way, its disk failing
-            // (board 5721). Only retire automatically once its directory is actually gone so a
-            // pending deletion (`store.deleted` whose rename sync may not be durable yet) is not
-            // retired here before returning `ALREADY_EXISTS` below (review 339 #2020).
+            // (board 5721). Only retire automatically once its directory is actually gone AND no
+            // unreleased acceptance record still names `found.child` (review 339 #2020, review 394
+            // #2393) so a preserved acceptance entry with a missing directory is never retired or
+            // replaced before the source's retry is answered.
             Some((found, None))
                 if !local_cell::upload::blocking(|| host_fs::exists(&found.path)).map_err(
                     |err| status(format_args!("a stat of {}", found.path.display()), err),
-                )? && matches!(host.holds(found), Ok(false)) =>
+                )? && !local_cell::upload::blocking(|| host.has_accepted_for(found.child))
+                    .map_err(journal)?
+                    && matches!(host.holds(found), Ok(false)) =>
             {
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
                 retire(&host, found).await?;
@@ -2732,18 +2912,27 @@ pub(super) mod target {
         // again later. Its files read whole for their CRCs off the runtime's workers, as all of
         // the hand-over's disk work is (board 5378).
         let checked = {
-            let (host, entry, staged) = (host.clone(), entry.clone(), staged.clone());
-            let local = Arc::clone(daemon.host.local());
+            let (entry, staged) = (entry.clone(), staged.clone());
             off(move || {
                 let staged_there = host_fs::exists(&staged)
                     .map_err(|err| status("a stat of the cell staged", err))?;
                 let moved_before = !staged_there
-                    && host.holds(&entry).map_err(|err| status("reading the cell taken", err))?;
+                    && host_fs::exists(&entry.path)
+                        .map_err(|err| status("a stat of the cell taken", err))?;
                 let lacking = match entry.receiving() {
                     Some((_, taken)) if taken != token => {
                         Some(format!("it names token {token:x}, of another take of it"))
                     }
-                    _ if moved_before => None,
+                    // Review 397 #2427, review 400 #2445, review 402 #2454: a pre-acceptance retry
+                    // after rename must verify both that every listed file matches its length/CRC
+                    // (`lacking`) AND that no file on disk was omitted from `files` (`extra_files`,
+                    // matching `!moved_before`'s `prune_extra_files`), before full keyed
+                    // verification below.
+                    _ if moved_before => match lacking(&entry.path, &files) {
+                        Some(lacking) => Some(lacking),
+                        None => extra_files(&entry.path, &files)
+                            .map_err(|err| status("checking moved files", err))?,
+                    },
                     _ => match lacking(&staged, &files) {
                         Some(lacking) => Some(lacking),
                         // Remove any staged segments reaped on the source after an earlier round
@@ -2756,15 +2945,20 @@ pub(super) mod target {
                         None => {
                             prune_extra_files(&staged, &files)
                                 .map_err(|err| status("pruning staged files", err))?;
-                            ephemeral_host::not_its_on(&local, &staged, &entry)
-                                .unwrap_or_else(|err| Some(format!("it does not open: {err:#}")))
+                            None
                         }
                     },
                 };
                 Ok((moved_before, lacking))
             })
         };
-        let (moved_before, lacking) = checked.await?;
+        let (moved_before, mut lacking) = checked.await?;
+        if lacking.is_none() {
+            let verify_path = if moved_before { &entry.path } else { &staged };
+            lacking = ephemeral_host::verify_dir_on(&daemon.host, verify_path, &entry)
+                .await
+                .map_err(|err| status("verifying the cell", err))?;
+        }
         if let Some(lacking) = lacking {
             log::warn!("cladefsd: refusing migration {migration:x}: {lacking}");
             mark_retiring(&daemon, migration);
@@ -2821,7 +3015,9 @@ pub(super) mod target {
             fail::fail_point!("migration::noting_taken", |_| {
                 Err(status("noting the cell", "failpoint migration::noting_taken"))
             });
-            host.note(&taken).map_err(|err| status("noting the cell", err))
+            host.note(&taken).map_err(|err| status("noting the cell", err))?;
+            daemon_for_accept.migrations.note_verified_accepted(migration, taken.child);
+            Ok(())
         })
         .await?;
         // Transfer any staged `Head::promoting` ownership ONLY AFTER `host.accept` succeeds so a
@@ -2876,6 +3072,40 @@ pub(super) mod target {
     fn prune_extra_files(staged: &Path, files: &[FileDigest]) -> std::io::Result<()> {
         let keep: HashSet<&str> = files.iter().map(|digest| digest.path.as_str()).collect();
         prune_dir(staged, "", &keep)
+    }
+
+    /// Read-only counterpart of [`prune_extra_files`] for post-rename retries (`moved_before`,
+    /// review 402 #2454): returns the first file present in `dir` that is not listed in `files`,
+    /// ensuring an incomplete manifest omitting `local-checkpoint` or a live segment cannot skip
+    /// source CRC comparison against the destination directory.
+    fn extra_files(dir: &Path, files: &[FileDigest]) -> std::io::Result<Option<String>> {
+        let keep: HashSet<&str> = files.iter().map(|digest| digest.path.as_str()).collect();
+        find_extra_in_dir(dir, "", &keep)
+    }
+
+    fn find_extra_in_dir(
+        dir: &Path,
+        prefix: &str,
+        keep: &HashSet<&str>,
+    ) -> std::io::Result<Option<String>> {
+        for entry in host_fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let relative =
+                if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
+            if entry.file_type()?.is_dir() {
+                if let Some(extra) = find_extra_in_dir(&path, &relative, keep)? {
+                    return Ok(Some(extra));
+                }
+            } else if !keep.contains(relative.as_str()) {
+                return Ok(Some(format!(
+                    "destination holds {relative:?} which is omitted from the hand-over manifest"
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// Completes durable acceptance finalization for a migration already recorded accepted in
@@ -2934,7 +3164,7 @@ pub(super) mod target {
             return Ok(());
         }
         let Some((taken, from_receiving)) =
-            note_taken_held(host, child, migration, NotePurpose::FinishAccepted)?
+            note_taken_held(daemon, host, child, migration, NotePurpose::FinishAccepted).await?
         else {
             complete_accepted(daemon, migration, child, None, false, false);
             return Ok(());
@@ -3045,22 +3275,35 @@ pub(super) mod target {
                 // writing may have failed past its rename, before its directory's sync, which a crash
                 // then undid, the cell noted taken here while its source, refused, served it again
                 // (Codex's review, hotbed review 86).
-                local_cell::upload::blocking(|| -> Result<(), Status> {
+                local_cell::upload::blocking(|| {
                     host.accept(migration, entry.child)
-                        .map_err(|err| status("remembering it accepted", err))?;
-                    let taken = Entry { migrating: None, ..entry.clone() };
-                    host.note(&taken).map_err(|err| status("noting the cell", err))
+                        .map_err(|err| status("remembering it accepted", err))
                 })?;
-                complete_accepted(
+                // Run the same held-state validation as `finish_accepted` before finalizing the
+                // journal entry or publishing a successful `WaitEphemeralHandOver` outcome so idle
+                // reaping never finalizes a damaged `Receiving` cell (review 394 #2392).
+                match note_taken_held(
                     daemon,
-                    migration,
+                    host,
                     entry.child,
-                    Some(entry.path.clone()),
-                    true,
-                    true,
-                );
+                    migration,
+                    NotePurpose::FinishAccepted,
+                )
+                .await?
+                {
+                    Some((taken, from_receiving)) => complete_accepted(
+                        daemon,
+                        migration,
+                        taken.child,
+                        Some(taken.path),
+                        true,
+                        from_receiving,
+                    ),
+                    None => complete_accepted(daemon, migration, entry.child, None, false, false),
+                }
                 return Ok(());
             }
+            daemon.migrations.clear_verified_accepted(migration, entry.child);
         }
         let retired = async {
             host.drop_moved(entry).map_err(journal)?;
@@ -3139,7 +3382,8 @@ pub(super) mod target {
         // while ALWAYS finalizing any matching `Receiving` entry durably before deleting the
         // acceptance record even if a live writer or opening attempt holds `Claim::Writer`
         // (review 356 #2104).
-        let _ = note_taken_held(&host, child, migration, NotePurpose::Release)?;
+        let _ = note_taken_held(daemon, &host, child, migration, NotePurpose::Release).await?;
+        daemon.migrations.clear_verified_accepted(migration, child);
         forget(daemon, migration);
         local_cell::upload::blocking(|| host.release(migration))
             .map_err(|err| status("forgetting it accepted", err))
@@ -3405,6 +3649,10 @@ pub(super) mod target {
                 std::env::set_var("CLADEFSD_TOKEN", "1");
                 std::env::set_var("CLADEFSD_EPHEMERAL_CELLS", &root);
             }
+            let _ = cladefs_core::bucket::set_kms_on(
+                &daemon.host,
+                Arc::new(extent_keys::testing::KnownKms),
+            );
             (ephemeral_host::open_on(&daemon.host, &root.join("ephemeral")).unwrap(), root)
         }
 
@@ -3880,14 +4128,55 @@ pub(super) mod target {
             assert_eq!(std::fs::read(staged.join("first")).unwrap(), vec![7; 100]);
         }
 
-        /// Encodes a valid ephemeral `local-checkpoint` whose parent matches `origin`, for unit
-        /// tests that stage synthetic ephemeral cell files (board 15174).
+        /// Builds real `KnownKms`-wrapped `EphemeralKeys` bytes and matching `Ring` for `child`
+        /// (forked from `origin` if `Some`, or standalone if `None`), so keyed verification
+        /// (`open_ephemeral_ring` + `LocalCheckpoint::decode_under` + `Parts::of_suffix`) works
+        /// end-to-end in unit tests (review 402 #2453).
+        fn make_ephemeral_keys(
+            child: CellId,
+            origin: Option<Origin>,
+        ) -> (Vec<u8>, Arc<bucket_cell::keys::Ring>) {
+            let kms = extent_keys::testing::KnownKms;
+            let kek_secret = extent_frame::Secret::from_bytes(&[0x22u8; 32]);
+            let wrapped = futures::executor::block_on(extent_keys::kms::Kms::wrap(
+                &kms,
+                child.tenant,
+                &kek_secret,
+            ))
+            .unwrap();
+            let kek = bucket_cell::keys::Kek { generation: 1, wrapped };
+            let dek_secret = extent_frame::Secret::from_bytes(&[0x33u8; 32]);
+            let dek =
+                bucket_cell::keys::wrap_dek((&kek_secret, kek.generation), child, 1, &dek_secret);
+            let inherited = origin
+                .map(|o| {
+                    let parent_dek = extent_frame::Secret::from_bytes(&[0x44u8; 32]);
+                    vec![bucket_cell::keys::wrap_inherited(
+                        (&kek_secret, kek.generation),
+                        child,
+                        o.parent,
+                        1,
+                        &parent_dek,
+                    )]
+                })
+                .unwrap_or_default();
+            let promote = bucket_cell::lifecycle::PromoteKeys {
+                owner: 1,
+                kek: Some(kek),
+                deks: vec![dek],
+                inherited,
+            };
+            let encoded = local_cell::upload::encode_ephemeral_keys_for_test(&promote);
+            let ring = bucket_cell::keys::Ring::writing_under(child, dek_secret);
+            (encoded, ring)
+        }
+
+        /// Encodes a valid, key-authenticated ephemeral `local-checkpoint` whose parent matches
+        /// `origin`, for unit tests that stage synthetic ephemeral cell files (board 15174,
+        /// review 402 #2453).
         fn make_checkpoint_bytes(child: CellId, origin: Origin) -> Vec<u8> {
             let dir = local_cell::MemDir::new();
-            let keys = bucket_cell::keys::Ring::writing_under(
-                child,
-                extent_frame::Secret::from_bytes(&[0x33u8; 32]),
-            );
+            let (encoded_keys, keys) = make_ephemeral_keys(child, Some(origin));
             let state = bucket_cell::State::of(child, bucket_cell::recovery::Extents::new());
             let parent = local_cell::Parent {
                 cell: origin.parent,
@@ -3895,7 +4184,7 @@ pub(super) mod target {
                 at: origin.at,
                 epoch: origin.epoch,
             };
-            let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, Vec::new());
+            let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, encoded_keys);
             let desc = local_cell::Description { block_size: 4096, capacity: 4096, cell: child };
             local_cell::LocalCell::make_ephemeral(
                 &dir,
@@ -5052,6 +5341,16 @@ pub(super) mod target {
                 prepared.bucket,
             );
             std::fs::write(cell.join(local_cell::DESCRIPTION), store_b).unwrap();
+            let origin_b = Origin {
+                parent: CellId { tenant: prepared.parent_tenant, id: prepared.parent_cell },
+                at: prepared.at,
+                epoch: prepared.parent_epoch,
+            };
+            std::fs::write(
+                cell.join(local_cell::LOCAL_CHECKPOINT),
+                make_checkpoint_bytes(child, origin_b),
+            )
+            .unwrap();
             host.accept(new_migration, child).unwrap();
             let entry_b = Entry { migrating: None, ..host.entry(child).unwrap().unwrap() };
             host.note(&entry_b).unwrap();
@@ -5308,7 +5607,11 @@ pub(super) mod target {
             assert_ne!(source_inc, 0);
             assert_ne!(source_inc, host.incarnation());
 
-            let write_desc = |dir: &Path, child: CellId, bucket: &str, ephemeral: bool| {
+            let write_desc = |dir: &Path,
+                              child: CellId,
+                              origin: Origin,
+                              bucket: &str,
+                              ephemeral: bool| {
                 std::fs::create_dir_all(dir).unwrap();
                 let eph = if ephemeral { "ephemeral yes\n" } else { "" };
                 let body = format!(
@@ -5317,6 +5620,13 @@ pub(super) mod target {
                     local_cell::FORMAT.current,
                 );
                 std::fs::write(dir.join(local_cell::DESCRIPTION), body).unwrap();
+                if ephemeral {
+                    std::fs::write(
+                        dir.join(local_cell::LOCAL_CHECKPOINT),
+                        make_checkpoint_bytes(child, origin),
+                    )
+                    .unwrap();
+                }
             };
 
             // #2092, #2109 & #2116: outgoing hand-over marker on disk causes `finish_accepted` to
@@ -5329,7 +5639,18 @@ pub(super) mod target {
             let cell_marked = root.join("vm-outgoing-marked");
             let req = prepare_of(m_marked, &cell_marked);
             let child_marked = CellId { tenant: req.tenant, id: req.cell };
-            write_desc(&cell_marked, child_marked, "not-a-real-bucket://unreachable", true);
+            let origin_marked = Origin {
+                parent: CellId { tenant: req.tenant, id: req.parent_cell },
+                at: req.at,
+                epoch: req.parent_epoch,
+            };
+            write_desc(
+                &cell_marked,
+                child_marked,
+                origin_marked,
+                "not-a-real-bucket://unreachable",
+                true,
+            );
             host.accept(m_marked, child_marked).unwrap();
             let entry_marked = Entry {
                 child: child_marked,
@@ -5395,6 +5716,13 @@ pub(super) mod target {
             std::fs::remove_file(cell_marked.join(super::super::MARKER)).unwrap();
             let entry_marked_live =
                 Entry { bucket: "memory:///live-writer-promo".to_owned(), ..entry_marked.clone() };
+            write_desc(
+                &cell_marked,
+                child_marked,
+                entry_marked.origin,
+                "memory:///live-writer-promo",
+                true,
+            );
             host.note(&entry_marked_live).unwrap();
             runtime.block_on(async {
                 let bucket = cladefs_core::host_cell::bucket_loaded_on(
@@ -5461,7 +5789,13 @@ pub(super) mod target {
                 .expect_err("#2115: corrupt cell description must defer finish_accepted");
             assert_eq!(corrupt_err.code(), tonic::Code::Unavailable, "{corrupt_err:?}");
             // Valid ephemeral description -> proceeds (#2115).
-            write_desc(&cell_live, child_live, "memory:///live-writer-promo", true);
+            write_desc(
+                &cell_live,
+                child_live,
+                entry_marked.origin,
+                "memory:///live-writer-promo",
+                true,
+            );
             runtime.block_on(async {
                 let bucket = cladefs_core::host_cell::bucket_loaded_on(
                     &daemon.host,
@@ -5591,7 +5925,13 @@ pub(super) mod target {
                     "#2114: hold_for_promote must fail EINVAL when description is corrupt"
                 );
             });
-            write_desc(&cell_promo, child_promo, "not-a-real-bucket://unreachable", true);
+            write_desc(
+                &cell_promo,
+                child_promo,
+                entry_marked.origin,
+                "not-a-real-bucket://unreachable",
+                true,
+            );
             host.accept(m_promo, child_promo).unwrap();
             let entry_promo = Entry {
                 child: child_promo,
@@ -5617,7 +5957,13 @@ pub(super) mod target {
                     "#2108: finish_accepted and release must wait on taking(child) during promotion"
                 );
                 // Promotion flips `store` to bucket-backed and retires the ephemeral journal entry.
-                write_desc(&cell_promo, child_promo, "not-a-real-bucket://unreachable", false);
+                write_desc(
+                    &cell_promo,
+                    child_promo,
+                    entry_marked.origin,
+                    "not-a-real-bucket://unreachable",
+                    false,
+                );
                 local_cell::upload::blocking(|| host.forget(child_promo)).unwrap();
                 drop(path_hold);
                 drop(taking_hold);
@@ -5920,6 +6266,1044 @@ pub(super) mod target {
             );
             runtime.block_on(crate::cells::drop_here(&daemon, other_copy.clone())).unwrap();
             assert!(!other_copy.exists(), "already-retired upgraded fork must delete cleanly");
+        }
+
+        /// Board 15554: boot cleanup (`retire_stale`) must NOT retire/forget an accepted
+        /// migration's journal entry when `store` or `local-checkpoint` is missing on disk,
+        /// because forgetting the entry would make a retried `MigrateHandOver` (`finish_accepted`)
+        /// see `host.entry(child) == None` and falsely acknowledge `true` to the source.
+        #[test]
+        fn retire_stale_preserves_accepted_entry_with_missing_store_so_retry_defers() {
+            let daemon = Daemon::new();
+            daemon.serving.send_replace(true);
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let bucket_url = "memory:///cells".to_owned();
+
+            // Helper to write a valid ephemeral cell description (optionally with local-checkpoint).
+            let write_store = |cell_dir: &Path, child: CellId, ephemeral: bool, with_ckpt: bool| {
+                std::fs::create_dir_all(cell_dir).unwrap();
+                let eph = if ephemeral { "ephemeral yes\n" } else { "" };
+                let body = format!(
+                    "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket {bucket_url}\n{eph}",
+                    local_cell::DESCRIPTION_HEADER,
+                    local_cell::FORMAT.current,
+                );
+                std::fs::write(cell_dir.join(local_cell::DESCRIPTION), body).unwrap();
+                if with_ckpt {
+                    let origin =
+                        Origin { parent: CellId { tenant: child.tenant, id: 1 }, at: 1, epoch: 1 };
+                    std::fs::write(
+                        cell_dir.join(local_cell::LOCAL_CHECKPOINT),
+                        make_checkpoint_bytes(child, origin),
+                    )
+                    .unwrap();
+                }
+            };
+
+            // 1. Accepted `Receiving` entry with missing `store` (unmade): `retire_stale` must
+            //    keep the `Receiving` journal entry and `finish_accepted` retry must defer with
+            //    `UNAVAILABLE` instead of acknowledging `true`.
+            let m_missing = 0xd1;
+            let child_missing = CellId { tenant: 1, id: 501 };
+            let dir_missing = root.join("accepted-missing-store");
+            std::fs::create_dir_all(&dir_missing).unwrap();
+            host.accept(m_missing, child_missing).unwrap();
+            let entry_missing = Entry {
+                child: child_missing,
+                path: dir_missing.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_missing, token: 1 }),
+            };
+            host.note(&entry_missing).unwrap();
+
+            // 2. Accepted `Receiving` entry with `store` present but missing `local-checkpoint`:
+            //    `retire_stale` must keep the entry and `finish_accepted` must defer `UNAVAILABLE`.
+            let m_no_ckpt = 0xd2;
+            let child_no_ckpt = CellId { tenant: 1, id: 502 };
+            let dir_no_ckpt = root.join("accepted-missing-ckpt");
+            write_store(&dir_no_ckpt, child_no_ckpt, true, false);
+            host.accept(m_no_ckpt, child_no_ckpt).unwrap();
+            let entry_no_ckpt = Entry {
+                child: child_no_ckpt,
+                path: dir_no_ckpt.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_no_ckpt, token: 2 }),
+            };
+            host.note(&entry_no_ckpt).unwrap();
+
+            // 3. Accepted entry already finalized to `migrating == None` with missing `store`
+            //    while `accepted/<migration>` still exists: `retire_stale` must also preserve the
+            //    entry so retry defers `UNAVAILABLE`.
+            let m_finalized = 0xd3;
+            let child_finalized = CellId { tenant: 1, id: 503 };
+            let dir_finalized = root.join("accepted-finalized-missing-store");
+            std::fs::create_dir_all(&dir_finalized).unwrap();
+            host.accept(m_finalized, child_finalized).unwrap();
+            let entry_finalized = Entry {
+                child: child_finalized,
+                path: dir_finalized.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: None,
+            };
+            host.note(&entry_finalized).unwrap();
+
+            // 4. Accepted `Receiving` entry whose cell was genuinely promoted to bucket-backed on
+            //    disk: `retire_stale` retires it cleanly.
+            let m_promoted = 0xd4;
+            let child_promoted = CellId { tenant: 1, id: 504 };
+            let dir_promoted = root.join("accepted-promoted");
+            write_store(&dir_promoted, child_promoted, false, false);
+            host.accept(m_promoted, child_promoted).unwrap();
+            let entry_promoted = Entry {
+                child: child_promoted,
+                path: dir_promoted.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_promoted, token: 4 }),
+            };
+            host.note(&entry_promoted).unwrap();
+
+            // 5. Review 394 #2390: a bucket-backed cell with a DIFFERENT CellId at `entry.path`
+            //    must NOT be treated as promoted (retire_stale preserves entry, finish_accepted
+            //    defers UNAVAILABLE).
+            let m_other_cell = 0xd5;
+            let child_other = CellId { tenant: 1, id: 505 };
+            let dir_other = root.join("accepted-different-bucket-cell");
+            write_store(&dir_other, CellId { tenant: 1, id: 9999 }, false, false);
+            host.accept(m_other_cell, child_other).unwrap();
+            let entry_other = Entry {
+                child: child_other,
+                path: dir_other.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_other_cell, token: 5 }),
+            };
+            host.note(&entry_other).unwrap();
+
+            // 6. Review 394 #2391: an ephemeral cell with valid `store` and valid
+            //    `local-checkpoint` whose referenced live segment is missing must NOT be finalized
+            //    at boot or acknowledged on retry.
+            let m_missing_seg = 0xd6;
+            let child_missing_seg = CellId { tenant: 1, id: 506 };
+            let dir_missing_seg = root.join("accepted-missing-segment");
+            {
+                let seg_origin = Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 };
+                let mem_dir = local_cell::MemDir::new();
+                let (encoded_keys, keys) = make_ephemeral_keys(child_missing_seg, Some(seg_origin));
+                let state = bucket_cell::State::of(
+                    child_missing_seg,
+                    bucket_cell::recovery::Extents::new(),
+                );
+                let parent = local_cell::Parent {
+                    cell: seg_origin.parent,
+                    version: 1,
+                    at: seg_origin.at,
+                    epoch: seg_origin.epoch,
+                };
+                let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, encoded_keys);
+                let desc = local_cell::Description {
+                    block_size: 4096,
+                    capacity: 1 << 20,
+                    cell: child_missing_seg,
+                };
+                local_cell::LocalCell::make_ephemeral(
+                    &mem_dir,
+                    desc,
+                    Some(&bucket_url),
+                    Some(bucket_cell::cell::Kind::Disk),
+                    &checkpoint,
+                    keys.encrypting(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let opened = local_cell::LocalCell::recover_unmade(mem_dir.clone())
+                    .unwrap()
+                    .open_ephemeral(
+                        local_cell::Options::default(),
+                        local_cell::EphemeralOpening {
+                            parent: Some(Arc::new(state)),
+                            keys,
+                            cache: None,
+                            held: None,
+                        },
+                    )
+                    .unwrap();
+                runtime.block_on(async {
+                    opened.made().unwrap();
+                    let ext = cladefs_core::ExtentId::new(child_missing_seg.id, 1);
+                    opened.write(ext, 0, &vec![0x77u8; 4096]).await.unwrap();
+                    opened.commit(None).await.unwrap();
+                    opened.close_now().await.unwrap();
+                    assert!(opened.checkpoint(true).await.unwrap());
+                    opened.close().await.unwrap();
+                });
+                // Copy store + local-checkpoint to `dir_missing_seg` WITHOUT the live segment,
+                // and also build `dir_trunc_seg` with the live segment truncated to 1 byte
+                // (review 397 #2428).
+                std::fs::create_dir_all(&dir_missing_seg).unwrap();
+                let dir_trunc_seg = root.join("accepted-truncated-segment");
+                std::fs::create_dir_all(&dir_trunc_seg).unwrap();
+                for (rel, bytes) in mem_dir.files() {
+                    if rel == local_cell::DESCRIPTION || rel == local_cell::LOCAL_CHECKPOINT {
+                        std::fs::write(dir_missing_seg.join(&rel), &bytes).unwrap();
+                        std::fs::write(dir_trunc_seg.join(&rel), &bytes).unwrap();
+                    }
+                }
+                let ckpt = local_cell::LocalCheckpoint::decode_unauthenticated(
+                    &std::fs::read(dir_missing_seg.join(local_cell::LOCAL_CHECKPOINT)).unwrap(),
+                )
+                .unwrap();
+                let req_segs = ckpt.required_segments(child_missing_seg).unwrap();
+                assert!(
+                    !req_segs.is_empty(),
+                    "test setup must produce a checkpoint referencing a live segment"
+                );
+                for rel in req_segs {
+                    let trunc_path = dir_trunc_seg.join(&rel);
+                    std::fs::create_dir_all(trunc_path.parent().unwrap()).unwrap();
+                    std::fs::write(&trunc_path, b"x").unwrap();
+                }
+            }
+            host.accept(m_missing_seg, child_missing_seg).unwrap();
+            let entry_missing_seg = Entry {
+                child: child_missing_seg,
+                path: dir_missing_seg.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_missing_seg, token: 6 }),
+            };
+            host.note(&entry_missing_seg).unwrap();
+
+            // 7. Review 397 #2428: a 1-byte truncated live segment must fail `verify_held`
+            //    instead of passing a nonzero-length check.
+            let m_trunc_seg = 0xd7;
+            let child_trunc_seg = child_missing_seg;
+            let dir_trunc_seg = root.join("accepted-truncated-segment");
+            let entry_trunc_seg = Entry {
+                child: child_trunc_seg,
+                path: dir_trunc_seg.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: bucket_url.clone(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: m_trunc_seg, token: 7 }),
+            };
+            let trunc_reason = runtime
+                .block_on(host.verify_held(&entry_trunc_seg))
+                .unwrap()
+                .expect("review 397 #2428: 1-byte truncated live segment must be rejected");
+            assert!(
+                trunc_reason.contains("truncated"),
+                "expected truncated segment reason, got: {trunc_reason}"
+            );
+
+            // Review 397 #2426: `wait_hand_over_on` must NOT report a damaged accepted cell
+            // (`child_missing_seg`) as ready for either the explicit migration ID or `0`.
+            let disk0 = dir.path().join("disk0");
+            std::fs::create_dir_all(&disk0).unwrap();
+            daemon.configure_disks(&[disk0.clone()]).unwrap();
+            let managed_missing = crate::disks::DiskPool::cell_path(
+                &daemon.disk_pool().unwrap().disks()[0],
+                child_missing_seg,
+            );
+            std::fs::create_dir_all(managed_missing.parent().unwrap()).unwrap();
+            for entry_file in std::fs::read_dir(&dir_missing_seg).unwrap() {
+                let entry_file = entry_file.unwrap();
+                std::fs::create_dir_all(&managed_missing).unwrap();
+                std::fs::copy(entry_file.path(), managed_missing.join(entry_file.file_name()))
+                    .unwrap();
+            }
+            for query_m in [m_missing_seg, 0] {
+                let waited = runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_millis(120),
+                        super::super::wait_hand_over_on(&daemon, child_missing_seg, query_m),
+                    )
+                    .await
+                });
+                assert!(
+                    waited.is_err(),
+                    "review 397 #2426: wait_hand_over_on(m={query_m:x}) must not report damaged \
+                     Receiving cell as ready, got {waited:?}"
+                );
+            }
+            std::fs::remove_dir_all(&managed_missing).unwrap();
+
+            let retired = runtime.block_on(host.retire_stale()).unwrap();
+            assert_eq!(retired, 1, "only the genuinely promoted accepted cell should be retired");
+            assert_eq!(
+                host.entry(child_missing).unwrap(),
+                Some(entry_missing.clone()),
+                "board 15554: accepted Receiving entry with missing store must stay intact"
+            );
+            assert_eq!(
+                host.entry(child_no_ckpt).unwrap(),
+                Some(entry_no_ckpt),
+                "board 15554: accepted Receiving entry with missing local-checkpoint must stay intact"
+            );
+            assert_eq!(
+                host.entry(child_finalized).unwrap(),
+                Some(entry_finalized.clone()),
+                "board 15554: accepted finalized entry with missing store must stay intact"
+            );
+            assert_eq!(
+                host.entry(child_other).unwrap(),
+                Some(entry_other),
+                "review 394 #2390: mismatched bucket-backed cell must not retire accepted entry"
+            );
+            assert_eq!(
+                host.entry(child_missing_seg).unwrap(),
+                Some(entry_missing_seg),
+                "review 394 #2391: missing live checkpoint segment must keep Receiving intact"
+            );
+            assert!(
+                host.entry(child_promoted).unwrap().is_none(),
+                "promoted accepted entry must retire cleanly"
+            );
+
+            // Retried hand-over (`finish_accepted`) must defer with `UNAVAILABLE` for all five
+            // damaged/mismatched cells instead of acknowledging `true`.
+            for (migration, label) in [
+                (m_missing, "missing store"),
+                (m_no_ckpt, "missing local-checkpoint"),
+                (m_finalized, "finalized missing store"),
+                (m_other_cell, "different bucket-backed cell"),
+                (m_missing_seg, "missing live segment"),
+            ] {
+                let err = runtime.block_on(finish_accepted(&daemon, &host, migration)).expect_err(
+                    &format!("board 15554: retry with {label} must not acknowledge true"),
+                );
+                assert_eq!(
+                    err.code(),
+                    tonic::Code::Unavailable,
+                    "board 15554: retry with {label} must return UNAVAILABLE, got {err:?}"
+                );
+            }
+
+            // Review 394 #2392: `refuse` (e.g. invoked by `reap_idle`) on a preserved damaged
+            // `Receiving` entry must return `UNAVAILABLE` without finalizing the journal entry or
+            // publishing a successful `WaitEphemeralHandOver` outcome.
+            let refuse_err = runtime
+                .block_on(refuse(
+                    &daemon,
+                    &host,
+                    &entry_missing,
+                    Errno::EAGAIN,
+                    "reaping idle damaged migration",
+                ))
+                .expect_err("review 394 #2392: refuse must not finalize damaged Receiving cell");
+            assert_eq!(refuse_err.code(), tonic::Code::Unavailable);
+            assert_eq!(
+                host.entry(child_missing).unwrap(),
+                Some(entry_missing.clone()),
+                "review 394 #2392: damaged Receiving entry must remain Receiving after refuse"
+            );
+
+            // Review 394 #2393: a new `prepare` for `child_finalized` (whose directory is removed
+            // while its acceptance record still exists) must refuse with `ALREADY_EXISTS` without
+            // retiring the preserved journal entry, and retrying `prepare` for `child_missing`
+            // (same migration ID after restart while accepted) must defer with `UNAVAILABLE`
+            // without wiping the preserved `Receiving` entry.
+            std::fs::remove_dir_all(&dir_finalized).unwrap();
+            let prep_req = MigratePrepareRequest {
+                tenant: child_finalized.tenant,
+                cell: child_finalized.id,
+                parent_tenant: entry_finalized.origin.parent.tenant,
+                parent_cell: entry_finalized.origin.parent.id,
+                at: entry_finalized.origin.at,
+                parent_epoch: entry_finalized.origin.epoch,
+                bucket: bucket_url.clone(),
+                epoch: 2,
+                ..prepare_of(0xd9, &root.join("new-finalized"))
+            };
+            let prep_err = runtime
+                .block_on(prepare(&daemon, prep_req))
+                .expect_err("review 394 #2393: prepare must not retire preserved acceptance");
+            assert_eq!(prep_err.code(), tonic::Code::AlreadyExists, "{prep_err:?}");
+            assert_eq!(
+                host.entry(child_finalized).unwrap(),
+                Some(entry_finalized),
+                "review 394 #2393: preserved finalized entry must remain intact after prepare"
+            );
+
+            let same_id_req = MigratePrepareRequest {
+                tenant: child_missing.tenant,
+                cell: child_missing.id,
+                parent_tenant: entry_missing.origin.parent.tenant,
+                parent_cell: entry_missing.origin.parent.id,
+                at: entry_missing.origin.at,
+                parent_epoch: entry_missing.origin.epoch,
+                bucket: bucket_url.clone(),
+                epoch: entry_missing.epoch,
+                ..prepare_of(m_missing, &entry_missing.path)
+            };
+            let same_id_err = runtime.block_on(prepare(&daemon, same_id_req)).expect_err(
+                "review 394 #2393: same-id prepare retry must not wipe accepted Receiving",
+            );
+            assert_eq!(same_id_err.code(), tonic::Code::AlreadyExists, "{same_id_err:?}");
+            assert_eq!(
+                host.entry(child_missing).unwrap(),
+                Some(entry_missing),
+                "review 394 #2393: preserved Receiving entry must remain intact after same-id prepare"
+            );
+
+            // Review 400 #2440 & review 402 #2460: a populated standalone (parentless) ephemeral
+            // cell has no journal entry, must return immediately from `WaitEphemeralHandOver(cell,
+            // 0)` when its live segment is intact, and must NOT report ready when a live segment
+            // is missing.
+            let standalone_id = CellId { tenant: 1, id: 590 };
+            let standalone_path = crate::disks::DiskPool::cell_path(
+                &daemon.disk_pool().unwrap().disks()[0],
+                standalone_id,
+            );
+            std::fs::create_dir_all(standalone_path.parent().unwrap()).unwrap();
+            let standalone_seg_rel = {
+                let (encoded_keys, keys) = make_ephemeral_keys(standalone_id, None);
+                let ckpt = local_cell::LocalCheckpoint::root(1 << 20, encoded_keys);
+                let desc = local_cell::Description {
+                    block_size: 4096,
+                    capacity: 1 << 20,
+                    cell: standalone_id,
+                };
+                let mem_dir = local_cell::MemDir::new();
+                local_cell::LocalCell::make_ephemeral(
+                    &mem_dir,
+                    desc,
+                    Some("memory:///cells"),
+                    Some(bucket_cell::cell::Kind::Disk),
+                    &ckpt,
+                    keys.encrypting(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let opened = local_cell::LocalCell::recover_unmade(mem_dir.clone())
+                    .unwrap()
+                    .open_ephemeral(
+                        local_cell::Options::default(),
+                        local_cell::EphemeralOpening {
+                            parent: None,
+                            keys,
+                            cache: None,
+                            held: None,
+                        },
+                    )
+                    .unwrap();
+                runtime.block_on(async {
+                    opened.made().unwrap();
+                    let ext = cladefs_core::ExtentId::new(standalone_id.id, 1);
+                    opened.write(ext, 0, &vec![0x66u8; 4096]).await.unwrap();
+                    opened.commit(None).await.unwrap();
+                    opened.close_now().await.unwrap();
+                    assert!(opened.checkpoint(true).await.unwrap());
+                    opened.close().await.unwrap();
+                });
+                std::fs::create_dir_all(&standalone_path).unwrap();
+                for (rel, bytes) in mem_dir.files() {
+                    let dst = standalone_path.join(&rel);
+                    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    std::fs::write(&dst, bytes).unwrap();
+                }
+                let ckpt = local_cell::LocalCheckpoint::decode_unauthenticated(
+                    &std::fs::read(standalone_path.join(local_cell::LOCAL_CHECKPOINT)).unwrap(),
+                )
+                .unwrap();
+                ckpt.required_segments(standalone_id).unwrap().into_iter().next().unwrap()
+            };
+            let waited_standalone = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, standalone_id, 0),
+                )
+                .await
+            });
+            assert!(
+                matches!(
+                    waited_standalone,
+                    Ok(Ok(HandedOver { migration: 0, cell })) if cell == standalone_id
+                ),
+                "review 400 #2440 / review 402 #2460: healthy populated standalone ephemeral cell \
+                 must return immediately for migration=0, got {waited_standalone:?}"
+            );
+            // Remove the standalone cell's live segment: readiness must NOT succeed (#2460).
+            std::fs::remove_file(standalone_path.join(&standalone_seg_rel)).unwrap();
+            let waited_standalone_missing = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(120),
+                    super::super::wait_hand_over_on(&daemon, standalone_id, 0),
+                )
+                .await
+            });
+            assert!(
+                waited_standalone_missing.is_err(),
+                "review 402 #2460: standalone cell missing a live segment must not report ready, \
+                 got {waited_standalone_missing:?}"
+            );
+
+            // Review 400 #2441, review 402 #2457 & #2458:
+            // - Acceptance for another cell (`m_missing`) must NOT satisfy `cell_a`.
+            // - Finalized entry pointing to a DIFFERENT directory than `check_dir` must NOT report
+            //   ready (#2457).
+            // - Durable outgoing `MARKER` or `PROMOTING_MARKER` on `check_dir` must NOT report
+            //   ready (#2458).
+            let cell_a = CellId { tenant: 1, id: 591 };
+            let path_a =
+                crate::disks::DiskPool::cell_path(&daemon.disk_pool().unwrap().disks()[0], cell_a);
+            write_store(&path_a, cell_a, true, true);
+            let entry_a = Entry {
+                child: cell_a,
+                path: path_a.clone(),
+                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+                bucket: "memory:///cells".into(),
+                epoch: 1,
+                migrating: None,
+            };
+            host.note(&entry_a).unwrap();
+            let waited_wrong_m = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(120),
+                    super::super::wait_hand_over_on(&daemon, cell_a, m_missing),
+                )
+                .await
+            });
+            assert!(
+                waited_wrong_m.is_err(),
+                "review 400 #2441: acceptance for another cell must not satisfy wait_hand_over_on, \
+                 got {waited_wrong_m:?}"
+            );
+            // #2458: `MARKER` and `PROMOTING_MARKER` must block readiness.
+            for marker in [super::super::MARKER, local_cell::PROMOTING_MARKER] {
+                let marker_path = path_a.join(marker);
+                std::fs::write(&marker_path, b"1").unwrap();
+                let waited_marked = runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_millis(120),
+                        super::super::wait_hand_over_on(&daemon, cell_a, 0),
+                    )
+                    .await
+                });
+                assert!(
+                    waited_marked.is_err(),
+                    "review 402 #2458: marker {marker} must prevent wait_hand_over_on readiness, \
+                     got {waited_marked:?}"
+                );
+                std::fs::remove_file(&marker_path).unwrap();
+            }
+            // #2457: finalized entry naming a different directory than `path_a` must not report
+            // ready even if that other directory holds a valid cell for `cell_a`.
+            let other_path_a = root.join("cell-a-elsewhere");
+            write_store(&other_path_a, cell_a, true, true);
+            host.note(&Entry { path: other_path_a, ..entry_a.clone() }).unwrap();
+            let waited_wrong_dir = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(120),
+                    super::super::wait_hand_over_on(&daemon, cell_a, 0),
+                )
+                .await
+            });
+            assert!(
+                waited_wrong_dir.is_err(),
+                "review 402 #2457: finalized entry pointing to a different directory must not \
+                 satisfy wait_hand_over_on, got {waited_wrong_dir:?}"
+            );
+            host.note(&entry_a).unwrap();
+
+            // Review 400 #2442-#2443 & review 402 #2451-#2453 & #2456:
+            // - WAL-recovered `Encryption::Sectors` segment (`footer.segment == 0` under file 1)
+            //   passes keyed `verify_held`.
+            // - `finish_accepted` caches verification across retries (#2456) and clears on release.
+            // - Swapping two equal-length valid segments of the same cell is rejected (#2451).
+            // - Flipping 1 ciphertext byte in a wholly-live part is rejected (#2452).
+            // - Punching a dead sector in a partially-live part passes, while zeroing/punching a
+            //   live sector in that partially-live part is rejected (#2452).
+            // - Replacing a segment with one framed under a wrong DEK (passes `NoKeys` CRC!) is
+            //   rejected by keyed `Parts::of_suffix` (#2453).
+            // - Replacing a segment with an `Encryption::Encrypted` (non-Sectors) frame is
+            //   rejected (#2443).
+            let child_wal = CellId { tenant: 1, id: 592 };
+            let dir_wal = root.join("accepted-wal-recovered-seg");
+            {
+                let seg_origin = Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 };
+                let mem_dir = local_cell::MemDir::new();
+                let (encoded_keys, keys) = make_ephemeral_keys(child_wal, Some(seg_origin));
+                let state =
+                    bucket_cell::State::of(child_wal, bucket_cell::recovery::Extents::new());
+                let parent = local_cell::Parent {
+                    cell: seg_origin.parent,
+                    version: 1,
+                    at: seg_origin.at,
+                    epoch: seg_origin.epoch,
+                };
+                let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, encoded_keys);
+                let desc = local_cell::Description {
+                    block_size: 4096,
+                    capacity: 1 << 20,
+                    cell: child_wal,
+                };
+                local_cell::LocalCell::make_ephemeral(
+                    &mem_dir,
+                    desc,
+                    Some("memory:///cells"),
+                    Some(bucket_cell::cell::Kind::Disk),
+                    &checkpoint,
+                    keys.encrypting(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                // Segment 0 -> checkpoint; then write extent 2 into segment 1 and crash-recover
+                // so `closed_again` closes segment 1 with provisional `footer.segment == 0`.
+                let opened = local_cell::LocalCell::recover_unmade(mem_dir.clone())
+                    .unwrap()
+                    .open_ephemeral(
+                        local_cell::Options::default(),
+                        local_cell::EphemeralOpening {
+                            parent: Some(Arc::new(state.clone())),
+                            keys: keys.clone(),
+                            cache: None,
+                            held: None,
+                        },
+                    )
+                    .unwrap();
+                runtime.block_on(async {
+                    opened.made().unwrap();
+                    let ext1 = cladefs_core::ExtentId::new(child_wal.id, 1);
+                    opened.write(ext1, 0, &vec![0x11u8; 4096]).await.unwrap();
+                    opened.commit(None).await.unwrap();
+                    opened.close_now().await.unwrap();
+                    assert!(opened.checkpoint(true).await.unwrap());
+                    let ext2 = cladefs_core::ExtentId::new(child_wal.id, 2);
+                    opened.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap();
+                    opened.commit(None).await.unwrap();
+                    // Drop without closing segment 1 to exercise WAL recovery (`closed_again`).
+                    drop(opened);
+                });
+                let recovered = local_cell::LocalCell::recover_unmade(mem_dir.clone())
+                    .unwrap()
+                    .open_ephemeral(
+                        local_cell::Options::default(),
+                        local_cell::EphemeralOpening {
+                            parent: Some(Arc::new(state.clone())),
+                            keys: keys.clone(),
+                            cache: None,
+                            held: None,
+                        },
+                    )
+                    .unwrap();
+                runtime.block_on(async {
+                    assert!(recovered.checkpoint(true).await.unwrap());
+                    recovered.close().await.unwrap();
+                });
+                std::fs::create_dir_all(&dir_wal).unwrap();
+                for (rel, bytes) in mem_dir.files() {
+                    let dst = dir_wal.join(&rel);
+                    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    std::fs::write(&dst, bytes).unwrap();
+                }
+                let entry_wal = Entry {
+                    child: child_wal,
+                    path: dir_wal.clone(),
+                    origin: seg_origin,
+                    bucket: "memory:///cells".into(),
+                    epoch: 1,
+                    migrating: None,
+                };
+                assert_eq!(
+                    runtime.block_on(host.verify_held(&entry_wal)).unwrap(),
+                    None,
+                    "review 400 #2442: WAL-recovered Sectors segment must pass verify_held"
+                );
+
+                // #2456: `finish_accepted` caches verification across retries and clears on
+                // release so large cells do not repeatedly re-scan every live byte.
+                let m_cached = 0xdd;
+                host.accept(m_cached, child_wal).unwrap();
+                host.note(&entry_wal).unwrap();
+                let before_calls = host.verify_calls();
+                runtime.block_on(finish_accepted(&daemon, &host, m_cached)).unwrap();
+                let after_first = host.verify_calls();
+                assert_eq!(
+                    after_first,
+                    before_calls + 1,
+                    "first finish_accepted must verify the cell on disk"
+                );
+                runtime.block_on(finish_accepted(&daemon, &host, m_cached)).unwrap();
+                assert_eq!(
+                    host.verify_calls(),
+                    after_first,
+                    "review 402 #2456: second finish_accepted retry must reuse cached verification"
+                );
+                runtime.block_on(release(&daemon, m_cached)).unwrap();
+                assert!(
+                    !daemon.migrations.is_verified_accepted(m_cached, child_wal),
+                    "release must clear verified_accepted entry"
+                );
+
+                // #2451: Swapping segment 0 and segment 1 of the SAME cell (same length, same key)
+                // must fail because each footer's `(ExtentId, offset, len)` tuples do not match.
+                let ckpt = local_cell::LocalCheckpoint::decode_unauthenticated(
+                    &std::fs::read(dir_wal.join(local_cell::LOCAL_CHECKPOINT)).unwrap(),
+                )
+                .unwrap();
+                let req_segs: Vec<String> =
+                    ckpt.required_segments(child_wal).unwrap().into_iter().collect();
+                assert_eq!(req_segs.len(), 2, "expected 2 live segments for swap test");
+                let seg0_bytes = std::fs::read(dir_wal.join(&req_segs[0])).unwrap();
+                let seg1_bytes = std::fs::read(dir_wal.join(&req_segs[1])).unwrap();
+                std::fs::write(dir_wal.join(&req_segs[0]), &seg1_bytes).unwrap();
+                std::fs::write(dir_wal.join(&req_segs[1]), &seg0_bytes).unwrap();
+                let swap_reason = runtime
+                    .block_on(host.verify_held(&entry_wal))
+                    .unwrap()
+                    .expect("review 402 #2451: swapped segments of same cell must be rejected");
+                assert!(
+                    swap_reason.contains("footer does not contain live extent"),
+                    "expected footer tuple mismatch reason, got: {swap_reason}"
+                );
+                // Restore original segments.
+                std::fs::write(dir_wal.join(&req_segs[0]), &seg0_bytes).unwrap();
+                std::fs::write(dir_wal.join(&req_segs[1]), &seg1_bytes).unwrap();
+
+                // #2452: Flipping 1 ciphertext byte in a wholly-live part must be rejected.
+                let mut corrupted = seg0_bytes.clone();
+                corrupted[0] ^= 0xff;
+                std::fs::write(dir_wal.join(&req_segs[0]), &corrupted).unwrap();
+                let corrupt_reason =
+                    runtime.block_on(host.verify_held(&entry_wal)).unwrap().expect(
+                        "review 402 #2452: flipped ciphertext byte in wholly-live part must fail",
+                    );
+                assert!(
+                    corrupt_reason.contains("integrity"),
+                    "expected integrity check failure, got: {corrupt_reason}"
+                );
+                std::fs::write(dir_wal.join(&req_segs[0]), &seg0_bytes).unwrap();
+
+                // #2453: A valid `Encryption::Sectors` segment framed under an UNHELD key
+                // (passing `NoKeys` CRC check!) must be rejected by keyed verification.
+                let wrong_dek = extent_frame::Secret::from_bytes(&[0x99u8; 32]);
+                let wrong_key_id = extent_frame::KeyId { cell: child_wal.id, generation: 99 };
+                let obj_key = Arc::new(extent_frame::ObjectKey::sectors(
+                    &wrong_dek,
+                    wrong_key_id,
+                    extent_frame::Salt([0x77u8; 32]),
+                ));
+                let mut raw_sector = vec![0x42u8; 4096];
+                obj_key.encrypt_sectors(0, &mut raw_sector);
+                let raw_part = extent_frame::RawPart::of(0, &raw_sector, &obj_key);
+                let wrong_footer = extent_frame::segment::Footer {
+                    cell: child_wal,
+                    segment: 0,
+                    epoch: 1,
+                    contents: extent_frame::segment::Contents {
+                        extents: vec![(cladefs_core::ExtentId::new(child_wal.id, 1), 0, 4096)],
+                        ..Default::default()
+                    },
+                };
+                let mut in_place = extent_frame::Packer::in_place(obj_key);
+                in_place.push_raw_parts([raw_part]);
+                let wrong_tail =
+                    in_place.finish(&wrong_footer.encode(bucket_cell::layout::FORMAT.current));
+                let mut wrong_seg = raw_sector;
+                wrong_seg.extend_from_slice(&wrong_tail);
+                // Confirm `NoKeys` WOULD have accepted its tail while keyed verification rejects.
+                assert!(
+                    extent_frame::Parts::of_suffix(&wrong_tail, &extent_frame::NoKeys).is_ok(),
+                    "test fixture must pass NoKeys"
+                );
+                std::fs::write(dir_wal.join(&req_segs[0]), &wrong_seg).unwrap();
+                let wrong_key_reason = runtime
+                    .block_on(host.verify_held(&entry_wal))
+                    .unwrap()
+                    .expect("review 402 #2453: segment under unheld key must fail keyed verify");
+                assert!(
+                    wrong_key_reason.contains("keyed part-table"),
+                    "expected keyed part-table rejection, got: {wrong_key_reason}"
+                );
+                std::fs::write(dir_wal.join(&req_segs[0]), &seg0_bytes).unwrap();
+
+                // Replace the live segment with an `Encryption::Encrypted` (non-Sectors) frame:
+                // `verify_held` must reject it (review 400 #2443).
+                let footer = extent_frame::segment::Footer {
+                    cell: child_wal,
+                    segment: 0,
+                    epoch: 1,
+                    contents: extent_frame::segment::Contents::default(),
+                };
+                let key_id = extent_frame::KeyId { cell: child_wal.id, generation: 1 };
+                let dek = extent_frame::Secret::from_bytes(&[0x33u8; 32]);
+                let mut packer = extent_frame::Packer::new((&dek, key_id));
+                let mut non_sectors = packer.push(&vec![0x33u8; 4096]);
+                non_sectors.extend_from_slice(
+                    &packer.finish(&footer.encode(bucket_cell::layout::FORMAT.current)),
+                );
+                std::fs::write(dir_wal.join(&req_segs[0]), &non_sectors).unwrap();
+                let non_sectors_reason = runtime
+                    .block_on(host.verify_held(&entry_wal))
+                    .unwrap()
+                    .expect("review 400 #2443: non-Sectors segment must be rejected");
+                assert!(
+                    non_sectors_reason.contains("Sectors"),
+                    "expected Sectors rejection, got: {non_sectors_reason}"
+                );
+
+                // #2452 partially-live part: write two extents into segment 0, then free extent 1
+                // so sector 0..4096 is punched dead while sector 4096..8192 stays live.
+                let child_partial = CellId { tenant: 1, id: 594 };
+                let dir_partial = root.join("accepted-partial-seg");
+                let (p_keys_bytes, p_ring) = make_ephemeral_keys(child_partial, Some(seg_origin));
+                let p_mem = local_cell::MemDir::new();
+                let p_state =
+                    bucket_cell::State::of(child_partial, bucket_cell::recovery::Extents::new());
+                let p_ckpt = local_cell::LocalCheckpoint::fork(parent, &p_state, p_keys_bytes);
+                local_cell::LocalCell::make_ephemeral(
+                    &p_mem,
+                    local_cell::Description {
+                        block_size: 4096,
+                        capacity: 1 << 20,
+                        cell: child_partial,
+                    },
+                    Some("memory:///cells"),
+                    Some(bucket_cell::cell::Kind::Disk),
+                    &p_ckpt,
+                    p_ring.encrypting(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let p_cell = local_cell::LocalCell::recover_unmade(p_mem.clone())
+                    .unwrap()
+                    .open_ephemeral(
+                        local_cell::Options::default(),
+                        local_cell::EphemeralOpening {
+                            parent: Some(Arc::new(p_state)),
+                            keys: p_ring,
+                            cache: None,
+                            held: None,
+                        },
+                    )
+                    .unwrap();
+                runtime.block_on(async {
+                    p_cell.made().unwrap();
+                    let e1 = cladefs_core::ExtentId::new(child_partial.id, 1);
+                    let e2 = cladefs_core::ExtentId::new(child_partial.id, 2);
+                    p_cell.write(e1, 0, &vec![0xaa; 4096]).await.unwrap();
+                    p_cell.write(e2, 0, &vec![0xbb; 4096]).await.unwrap();
+                    p_cell.commit(None).await.unwrap();
+                    p_cell.close_now().await.unwrap();
+                    assert!(p_cell.checkpoint(true).await.unwrap());
+                    // Free e1 so sector 0..4096 becomes a punched dead sector in segment 0.
+                    p_cell.free(e1).unwrap();
+                    p_cell.commit(None).await.unwrap();
+                    p_cell.close_now().await.unwrap();
+                    assert!(p_cell.checkpoint(true).await.unwrap());
+                    p_cell.close().await.unwrap();
+                });
+                std::fs::create_dir_all(&dir_partial).unwrap();
+                for (rel, bytes) in p_mem.files() {
+                    let dst = dir_partial.join(&rel);
+                    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    std::fs::write(&dst, bytes).unwrap();
+                }
+                let entry_partial = Entry {
+                    child: child_partial,
+                    path: dir_partial.clone(),
+                    origin: seg_origin,
+                    bucket: "memory:///cells".into(),
+                    epoch: 1,
+                    migrating: None,
+                };
+                assert_eq!(
+                    runtime.block_on(host.verify_held(&entry_partial)).unwrap(),
+                    None,
+                    "partially-live segment with punched dead sector must pass verify_held"
+                );
+                // Zero out the live sector (4096..8192): must be rejected (#2452).
+                let p_ckpt_dec = local_cell::LocalCheckpoint::decode_unauthenticated(
+                    &std::fs::read(dir_partial.join(local_cell::LOCAL_CHECKPOINT)).unwrap(),
+                )
+                .unwrap();
+                let p_seg_rel = p_ckpt_dec
+                    .required_segments(child_partial)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                let p_seg_path = dir_partial.join(&p_seg_rel);
+                let mut p_seg_bytes = std::fs::read(&p_seg_path).unwrap();
+                p_seg_bytes[4096..8192].fill(0);
+                std::fs::write(&p_seg_path, &p_seg_bytes).unwrap();
+                let zero_live_reason =
+                    runtime.block_on(host.verify_held(&entry_partial)).unwrap().expect(
+                        "review 402 #2452: zeroed live sector in partially-live part must fail",
+                    );
+                assert!(
+                    zero_live_reason.contains("zeroed") || zero_live_reason.contains("sparse"),
+                    "expected zeroed/sparse live sector rejection, got: {zero_live_reason}"
+                );
+            }
+
+            // Review 400 #2445 & review 402 #2454-#2455: drive REAL prepared migrations through
+            // `prepare` -> `file` -> `hand_over` (stopped at `migration::accepting` right after
+            // `rename`, so `moved_before == true` AND `daemon.migrations.prepared` is populated)
+            // and verify all three post-rename retry cases:
+            //   1. Mismatched `local-checkpoint` CRC -> refused (`Ok(false)`).
+            //   2. Incomplete manifest omitting `local-checkpoint` -> refused (`Ok(false)`).
+            //   3. Matching manifest -> accepted (`Ok(true)`).
+            let stage_moved_before = |m_id: u64, child_id: u64, dir_name: &str| {
+                let c = CellId { tenant: 1, id: child_id };
+                let cell_path = root.join(dir_name);
+                let mut prep = prepare_of(m_id, &cell_path);
+                prep.cell = child_id;
+                let origin = Origin {
+                    parent: CellId { tenant: prep.parent_tenant, id: prep.parent_cell },
+                    at: prep.at,
+                    epoch: prep.parent_epoch,
+                };
+                let (incarnation, token) = runtime.block_on(prepare(&daemon, prep)).unwrap();
+                let store_bytes = format!(
+                    "{}{}\nblock_size 4096\ncell {c}\ncapacity 4096\nbucket memory:///cells\n\
+                     ephemeral yes\n",
+                    local_cell::DESCRIPTION_HEADER,
+                    local_cell::FORMAT.current,
+                )
+                .into_bytes();
+                let ckpt_bytes = make_checkpoint_bytes(c, origin);
+                for (path, bytes) in [
+                    (local_cell::DESCRIPTION.to_owned(), store_bytes.clone()),
+                    (local_cell::LOCAL_CHECKPOINT.to_owned(), ckpt_bytes.clone()),
+                ] {
+                    let len = bytes.len() as u64;
+                    runtime
+                        .block_on(file(
+                            &daemon,
+                            MigrateFileRequest {
+                                migration: m_id,
+                                path,
+                                offset: 0,
+                                bytes,
+                                len,
+                                holes: Vec::new(),
+                            },
+                        ))
+                        .unwrap();
+                }
+                let good_files = vec![
+                    FileDigest {
+                        path: local_cell::DESCRIPTION.into(),
+                        len: store_bytes.len() as u64,
+                        crc: Some(extent_frame::crc(&store_bytes)),
+                    },
+                    FileDigest {
+                        path: local_cell::LOCAL_CHECKPOINT.into(),
+                        len: ckpt_bytes.len() as u64,
+                        crc: Some(extent_frame::crc(&ckpt_bytes)),
+                    },
+                ];
+                fail::cfg("migration::accepting", "1*panic").unwrap();
+                let first_err = runtime
+                    .block_on(hand_over(
+                        &daemon,
+                        MigrateHandOverRequest {
+                            migration: m_id,
+                            incarnation,
+                            token,
+                            files: good_files.clone(),
+                            #[allow(deprecated)]
+                            placement_token: None,
+                            #[allow(deprecated)]
+                            bucket_backed: false,
+                        },
+                    ))
+                    .expect_err("first hand_over must fail at migration::accepting after rename");
+                fail::remove("migration::accepting");
+                assert_eq!(first_err.code(), tonic::Code::Internal);
+                assert!(
+                    cell_path.exists() && !staging(&cell_path, m_id).exists(),
+                    "test setup must leave cell moved_before (renamed into place, not accepted)"
+                );
+                assert!(
+                    daemon.migrations.prepared.lock().unwrap().contains_key(&m_id),
+                    "review 402 #2455: prepared map must still contain migration before retry"
+                );
+                (incarnation, token, good_files)
+            };
+
+            // Case 1 (#2445/#2455): mismatched `local-checkpoint` CRC on `moved_before` retry.
+            let (inc1, tok1, mut bad_crc_files) =
+                stage_moved_before(0xde, 593, "moved-before-bad-crc");
+            bad_crc_files[1].crc = Some(bad_crc_files[1].crc.unwrap() ^ 0xffff_ffff);
+            let res_bad_crc = runtime
+                .block_on(hand_over(
+                    &daemon,
+                    MigrateHandOverRequest {
+                        migration: 0xde,
+                        incarnation: inc1,
+                        token: tok1,
+                        files: bad_crc_files,
+                        #[allow(deprecated)]
+                        placement_token: None,
+                        #[allow(deprecated)]
+                        bucket_backed: false,
+                    },
+                ))
+                .unwrap();
+            assert!(
+                !res_bad_crc,
+                "review 402 #2455: moved_before retry with mismatched CRC must be refused"
+            );
+
+            // Case 2 (#2454): incomplete manifest omitting `local-checkpoint` on `moved_before`.
+            let (inc2, tok2, good_files_2) =
+                stage_moved_before(0xdf, 595, "moved-before-omitted-ckpt");
+            let omitted_ckpt_files = vec![good_files_2[0].clone()];
+            let res_omitted = runtime
+                .block_on(hand_over(
+                    &daemon,
+                    MigrateHandOverRequest {
+                        migration: 0xdf,
+                        incarnation: inc2,
+                        token: tok2,
+                        files: omitted_ckpt_files,
+                        #[allow(deprecated)]
+                        placement_token: None,
+                        #[allow(deprecated)]
+                        bucket_backed: false,
+                    },
+                ))
+                .unwrap();
+            assert!(
+                !res_omitted,
+                "review 402 #2454: moved_before retry omitting local-checkpoint must be refused"
+            );
+
+            // Case 3 (#2455): matching manifest on `moved_before` retry must succeed (`Ok(true)`).
+            let (inc3, tok3, good_files_3) = stage_moved_before(0xe0, 596, "moved-before-matching");
+            let res_matching = runtime
+                .block_on(hand_over(
+                    &daemon,
+                    MigrateHandOverRequest {
+                        migration: 0xe0,
+                        incarnation: inc3,
+                        token: tok3,
+                        files: good_files_3,
+                        #[allow(deprecated)]
+                        placement_token: None,
+                        #[allow(deprecated)]
+                        bucket_backed: false,
+                    },
+                ))
+                .unwrap();
+            assert!(
+                res_matching,
+                "review 402 #2455: moved_before retry with matching manifest must be accepted"
+            );
         }
     }
 }

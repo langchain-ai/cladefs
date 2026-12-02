@@ -372,17 +372,63 @@ impl LocalCheckpoint {
         Self::decode(bytes, &extent_frame::NoKeys)
     }
 
+    /// Decodes a local checkpoint from `bytes`, authenticating its table, footer, and parts under
+    /// `keys` (review 402 #2453).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
+        Self::decode(bytes, keys)
+    }
+
     /// Relative paths (under the cell directory) of every local segment file referenced by live
     /// extents in this checkpoint (review 273 #1511).
     pub fn required_segments(&self, cell: CellId) -> Result<BTreeSet<String>, Error> {
-        let mut paths = BTreeSet::new();
-        for (_, location) in &self.own {
+        Ok(self.required_segment_extents(cell)?.into_keys().collect())
+    }
+
+    /// Relative paths (under the cell directory), segment numbers, and sorted non-overlapping live
+    /// `(ExtentId, offset, len)` tuples for every local segment file referenced by live extents in
+    /// this checkpoint (review 397 #2428, review 402 #2451, #2459).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn required_segment_extents(
+        &self,
+        cell: CellId,
+    ) -> Result<BTreeMap<String, (u64, Vec<(ExtentId, u64, u64)>)>, Error> {
+        let mut by_segment: BTreeMap<String, (u64, Vec<(ExtentId, u64, u64)>)> = BTreeMap::new();
+        for &(extent, ref location) in &self.own {
             let number = number_of(cell, &location.key).with_context(|| {
                 format!("bad segment key {:?} in cell {cell}'s local checkpoint", location.key)
             })?;
-            paths.insert(segment_path(SegmentId { cell: cell.id, number }));
+            let _end = location.offset.checked_add(location.len).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "extent {extent:?} range {} + {} overflows u64 in cell {cell}'s local checkpoint",
+                    location.offset,
+                    location.len
+                )
+            })?;
+            let path = segment_path(SegmentId { cell: cell.id, number });
+            by_segment.entry(path).or_insert_with(|| (number, Vec::new())).1.push((
+                extent,
+                location.offset,
+                location.len,
+            ));
         }
-        Ok(paths)
+        for (path, (_, extents)) in &mut by_segment {
+            extents.sort_unstable_by_key(|&(extent, offset, len)| (offset, len, extent));
+            let mut prev_end: u64 = 0;
+            for &(extent, offset, len) in extents.iter() {
+                if len > 0 && offset < prev_end {
+                    bail!(
+                        "overlapping live extent {extent:?} ({offset}..+{len}) in {path} of cell \
+                         {cell}'s local checkpoint (previous extent ended at {prev_end})"
+                    );
+                }
+                let end = offset.checked_add(len).ok_or_else(|| {
+                    anyhow::anyhow!("extent {extent:?} range overflows u64 in {path}")
+                })?;
+                prev_end = prev_end.max(end);
+            }
+        }
+        Ok(by_segment)
     }
 
     /// The local checkpoint in `dir`, checked by its CRCs alone (no key required).

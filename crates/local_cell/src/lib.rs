@@ -234,7 +234,9 @@ pub use dir::{
 pub use extent_frame::segment::CellId;
 #[cfg(not(madsim))]
 pub use framed::unpacked;
-pub use framed::{Aligned, Located, Packed, Unpacked, read_object, read_whole, unpacks};
+pub use framed::{
+    Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, read_object, read_whole, unpacks,
+};
 pub use framing::{
     buffers_bytes as framing_buffers_bytes, evict_buffers_to as evict_framing_buffers_to,
 };

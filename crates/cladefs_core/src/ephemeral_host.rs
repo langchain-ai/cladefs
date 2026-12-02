@@ -53,11 +53,16 @@ use std::sync::{Arc, Mutex};
 pub struct Host {
     dir: PathBuf,
     incarnation: u64,
+    host: std::sync::Weak<crate::Host>,
     local: Arc<local_cell::Host>,
     host_cells: Arc<crate::host_cell::State>,
     /// Temp filenames currently being staged by concurrent `write_durably` calls, so live
     /// `entries()` scans skip them rather than unlinking in-flight staged notes (board 11556).
     staging: Mutex<std::collections::HashSet<std::ffi::OsString>>,
+    /// Number of full `verify_held` invocations on this host, for unit tests verifying retry
+    /// deduplication (review 402 #2456).
+    #[cfg(any(test, feature = "testing"))]
+    verify_calls: std::sync::atomic::AtomicU64,
 }
 
 /// Per-host state holding the opened ephemeral cells' directory (board 10962).
@@ -143,20 +148,23 @@ pub fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
             .with_context(|| format!("making {}", made.display()))?;
     }
     let path = dir.join(INCARNATION);
-    let incarnation = match read(&path)? {
+    let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES)? {
         Some(incarnation) => incarnation,
         None => {
             let incarnation = rand::random::<u64>() | 1;
-            write_durably(&path, &encode(&incarnation)?)?;
+            write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?)?;
             incarnation
         }
     };
     let host = Arc::new(Host {
         dir: dir.to_owned(),
         incarnation,
+        host: host_ctx.weak(),
         local: host_ctx.local().clone(),
         host_cells: host_ctx.host_cells().clone(),
         staging: Mutex::new(std::collections::HashSet::new()),
+        #[cfg(any(test, feature = "testing"))]
+        verify_calls: std::sync::atomic::AtomicU64::new(0),
     });
     *host_ctx.ephemeral.0.lock().unwrap() = Some(host.clone());
     log::info!("{}", opened(dir, incarnation));
@@ -210,7 +218,10 @@ impl Host {
 
     /// Notes, durably, that it may hold `entry`'s ephemeral cell: before its reference is written.
     pub fn note(&self, entry: &Entry) -> Result<(), Error> {
-        self.write_durably(&self.entry_path(entry.child), &encode(entry)?)
+        self.write_durably(
+            &self.entry_path(entry.child),
+            &encode_bounded(entry, MAX_ENTRY_RECORD_BYTES)?,
+        )
     }
 
     /// Forgets `child`, its reference gone: durably, so that no crash brings its entry back
@@ -231,7 +242,10 @@ impl Host {
     /// Remembers, durably, that it accepted migration `migration`, of the cell `child`, until its
     /// source releases it.
     pub fn accept(&self, migration: u64, child: CellId) -> Result<(), Error> {
-        self.write_durably(&self.accepted_path(migration), &encode(&child)?)
+        self.write_durably(
+            &self.accepted_path(migration),
+            &encode_bounded(&child, MAX_FIXED_RECORD_BYTES)?,
+        )
     }
 
     /// The cell migration `migration` took, if this host accepted it. Failing if its acceptance is
@@ -239,7 +253,7 @@ impl Host {
     /// another format: taken for none, the cell would go unnoted as taken, and a crash lose it
     /// (boards 6908, 8461).
     pub fn accepted_cell(&self, migration: u64) -> Result<Option<CellId>, Error> {
-        read(&self.accepted_path(migration))
+        read_bounded(&self.accepted_path(migration), MAX_FIXED_RECORD_BYTES)
     }
 
     /// Whether it accepted migration `migration`: a `stat` that fails, its error, never taken for
@@ -336,6 +350,29 @@ impl Host {
         Ok(())
     }
 
+    /// Returns whether any non-staged acceptance record under `accepted/` currently names `child`
+    /// (review 394 #2393).
+    pub fn has_accepted_for(&self, child: CellId) -> Result<bool, Error> {
+        Ok(self.accepted_cells()?.contains(&child))
+    }
+
+    /// Returns the set of cell IDs currently named by non-staged acceptance records under
+    /// `accepted/`. Unreadable, oversized, non-regular, or corrupt acceptance records fail cleanly
+    /// (board 8461, review 394 #2398).
+    fn accepted_cells(&self) -> Result<std::collections::HashSet<CellId>, Error> {
+        let mut cells = std::collections::HashSet::new();
+        for found in host_fs::read_dir(self.dir.join(ACCEPTED))? {
+            let path = found?.path();
+            if is_staged(&path) {
+                continue;
+            }
+            if let Some(child) = read_bounded::<CellId>(&path, MAX_FIXED_RECORD_BYTES)? {
+                cells.insert(child);
+            }
+        }
+        Ok(cells)
+    }
+
     /// Retires the references of the ephemeral cells its journal names that it holds no more: its
     /// cell at its path gone, or not an ephemeral cell's of its cell; or a migration's it was
     /// taking, never accepted, which the daemon's going stopped. Those handed over it leaves to
@@ -346,12 +383,14 @@ impl Host {
     /// cladefs: fails first if the host's incarnation was decommissioned, as the bucket of any
     /// entry's reference says ([`Host::refuse_decommissioned`], board 8519).
     pub async fn retire_stale(&self) -> Result<usize, Error> {
-        let entries = local_cell::upload::blocking(|| self.entries())?;
+        let (entries, accepted_cells) = local_cell::upload::blocking(|| {
+            Ok::<_, Error>((self.entries()?, self.accepted_cells()?))
+        })?;
         self.refuse_decommissioned(&entries).await?;
         let mut retired = 0;
         for entry in entries {
             let child = entry.child;
-            match self.retire_if_stale(entry).await {
+            match self.retire_if_stale(entry, &accepted_cells).await {
                 Ok(gone) => retired += usize::from(gone),
                 Err(err) => log::warn!("cladefsd: retiring {child}, held no more: {err:#}"),
             }
@@ -390,7 +429,11 @@ impl Host {
     }
 
     /// [`Host::retire_stale`]'s of `entry`: whether it retired it.
-    async fn retire_if_stale(&self, entry: Entry) -> Result<bool, Error> {
+    async fn retire_if_stale(
+        &self,
+        entry: Entry,
+        accepted_cells: &std::collections::HashSet<CellId>,
+    ) -> Result<bool, Error> {
         if let Some(Migrating::HandedOver { .. }) = entry.migrating {
             return Ok(false);
         }
@@ -401,13 +444,36 @@ impl Host {
             None => false,
         };
         if accepted {
-            let taken = Entry { migrating: None, ..entry };
-            local_cell::upload::blocking(|| self.note(&taken))?;
-            if self.holds(&taken)? {
+            let reason = self.verify_held(&entry).await?;
+            if reason.is_none() {
+                let taken = Entry { migrating: None, ..entry };
+                local_cell::upload::blocking(|| self.note(&taken))?;
                 return Ok(false);
             }
-            self.retire(&taken).await?;
-            return Ok(true);
+            // Only retire an accepted `Receiving` entry if the cell on disk was genuinely
+            // promoted to bucket-backed for `entry.child`. If `store`, `local-checkpoint`, a live
+            // segment, or the cell directory is missing/unmade/mismatched, keep the `Receiving`
+            // journal entry intact so a retried `MigrateHandOver` sees `Some(Receiving)` and
+            // defers with `UNAVAILABLE` instead of seeing `None` and falsely acknowledging `true`
+            // to the source (board 15554, review 394 #2391).
+            let promoted = local_cell::upload::blocking(|| {
+                Ok::<_, Error>(
+                    local_cell::host_ephemeral(&entry.path).is_ok_and(|eph| !eph)
+                        && local_cell::host_cell(&entry.path).is_ok_and(|id| id == entry.child),
+                )
+            })?;
+            if promoted {
+                self.retire(&entry).await?;
+                return Ok(true);
+            }
+            log::warn!(
+                "cladefsd: accepted migration for {} at {} is not validly held on disk ({}); \
+                 keeping Receiving journal entry so retries defer instead of acknowledging",
+                entry.child,
+                entry.path.display(),
+                reason.as_deref().unwrap_or("unknown")
+            );
+            return Ok(false);
         }
         // A migration being taken, which the daemon's going stopped: given up (TASK-698.4).
         if let Some((migration, _)) = entry.receiving() {
@@ -435,6 +501,23 @@ impl Host {
         // the journal entry so retries never confuse pending and finished retirement (review 339
         // #2020/#2021).
         let deleting = local_cell::upload::blocking(|| local_cell::deleting_host(&entry.path))?;
+        if !deleting && accepted_cells.contains(&entry.child) {
+            let promoted = local_cell::upload::blocking(|| {
+                Ok::<_, Error>(
+                    local_cell::host_ephemeral(&entry.path).is_ok_and(|eph| !eph)
+                        && local_cell::host_cell(&entry.path).is_ok_and(|id| id == entry.child),
+                )
+            })?;
+            if !promoted {
+                log::warn!(
+                    "cladefsd: accepted cell {} at {} is not held on disk while acceptance record \
+                     remains; keeping journal entry so retries defer instead of acknowledging",
+                    entry.child,
+                    entry.path.display()
+                );
+                return Ok(false);
+            }
+        }
         if deleting {
             local_cell::upload::blocking(|| host_fs::sync_dir(&entry.path))?;
             self.retire_reference(&entry).await?;
@@ -488,111 +571,411 @@ impl Host {
         local_cell::upload::blocking(|| held(&self.local, entry))
             .with_context(|| format!("reading {}", entry.path.display()))
     }
+
+    /// Number of full `verify_held` invocations on this host (tests only, review 402 #2456).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn verify_calls(&self) -> u64 {
+        self.verify_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Verifies that `entry.path` holds `entry`'s complete, intact, key-authenticated ephemeral
+    /// cell (description, bucket, cell ID, authenticated local-checkpoint, parent origin, and
+    /// every live segment referenced by the checkpoint; board 15554, review 394 #2391, review 402
+    /// #2451-#2453, #2459). Retries once on a validation mismatch to tolerate a concurrent live
+    /// writer atomically publishing a newer checkpoint and unlinking a superseded segment. Returns
+    /// `Ok(None)` when valid, or `Ok(Some(reason))` when definitively incomplete/corrupt/mismatched.
+    pub async fn verify_held(&self, entry: &Entry) -> Result<Option<String>, Error> {
+        let host_ctx =
+            self.host.upgrade().ok_or_else(|| anyhow::anyhow!("ephemeral host context dropped"))?;
+        #[cfg(any(test, feature = "testing"))]
+        self.verify_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let check = || async {
+            let exists = local_cell::upload::blocking(|| host_fs::exists(&entry.path))?;
+            if !exists {
+                return Ok(Some(format!("{} does not exist", entry.path.display())));
+            }
+            verify_dir_on(&host_ctx, &entry.path, entry).await
+        };
+        match check().await? {
+            None => Ok(None),
+            Some(_) => check().await,
+        }
+        .with_context(|| format!("verifying {}", entry.path.display()))
+    }
 }
 
-/// The largest description of a cell directory [`not_its`] reads: a description is a few lines.
+/// The largest description of a cell directory [`verify_dir_on`] reads: a description is a few lines.
 pub const DESCRIPTION_MOST: u64 = 64 << 10;
 
-/// Why the cell directory at `dir` is not `entry`'s ephemeral cell, whole, if it is not: its
-/// description read as its opening reads it, its format checked (`local_cell::Format`), an
-/// ephemeral cell's, of `entry`'s cell, naming `entry`'s bucket (board 8455), and its
-/// `local-checkpoint` present, bounded by `local_cell::MAX_LOCAL_CHECKPOINT_BYTES`, validly
-/// decoded under this build's frozen formats, and naming `entry.origin` as its parent (board
-/// 15174). A migration's target takes a staged cell into place only if it is
-/// (`cladefsd::migration`): taken otherwise, a cell of another build's format, missing its local
-/// checkpoint, or naming a different bucket or parent origin would be accepted, its source then
-/// letting go of the only copy, leaving an unopenable cell or one whose real parent lacks a GC
-/// reference on the target.
-///
-/// What a peer staged is untrusted (AGENTS.md, Trust boundaries): its description is read only if
-/// no larger than [`DESCRIPTION_MOST`], its `local-checkpoint` is checked via `symlink_metadata`
-/// and read bounded by `local_cell::MAX_LOCAL_CHECKPOINT_BYTES`, and `dir` is never opened as a
-/// `HostDir` (which would count its files in the host's disk, board 8455's review).
-pub fn not_its_on(
+/// Maximum byte size accepted when reading or writing fixed-size incarnation or acceptance records
+/// under `ephemeral_host` so a damaged or oversized file cannot exhaust memory at startup (review
+/// 394 #2398, review 397 #2429).
+const MAX_FIXED_RECORD_BYTES: u64 = 64 << 10;
+
+/// Maximum byte size accepted when writing (`Host::note`) or reading (`Host::entry`/`Host::entries`)
+/// variable-size `Entry` journal records (1 MiB, matching `local_cell::MAX_START_BYTES`), so
+/// encoder and decoder enforce the same bound and boot recovery never allocates unbounded memory
+/// (review 397 #2429, review 400 #2446, review 402 #2450).
+const MAX_ENTRY_RECORD_BYTES: u64 = 1 << 20;
+
+/// Timeout for unwrapping an ephemeral cell's wrapped keys through the host KMS during
+/// verification.
+const VERIFY_KEY_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Expected ephemeral cell identity for [`verify_ephemeral_dir_on`].
+enum ExpectedEphemeral<'a> {
+    Forked(&'a Entry),
+    Standalone { child: CellId },
+}
+
+impl ExpectedEphemeral<'_> {
+    fn child(&self) -> CellId {
+        match self {
+            Self::Forked(entry) => entry.child,
+            Self::Standalone { child } => *child,
+        }
+    }
+
+    fn origin(&self) -> Option<Origin> {
+        match self {
+            Self::Forked(entry) => Some(entry.origin),
+            Self::Standalone { .. } => None,
+        }
+    }
+}
+
+/// Decoded unauthenticated metadata read from a cell directory prior to KMS key unwrapping.
+struct UnverifiedCheckpoint {
+    checkpoint_bytes: Vec<u8>,
+    checkpoint: local_cell::LocalCheckpoint,
+    bucket_url: String,
+    origin: Option<Origin>,
+}
+
+/// Reads and validates a cell directory's description and unauthenticated `local-checkpoint`
+/// before unwrapping keys through the host KMS.
+fn read_unverified_checkpoint(
     local: &local_cell::Host,
     dir: &Path,
-    entry: &Entry,
-) -> Result<Option<String>, Error> {
+    expected: ExpectedEphemeral<'_>,
+) -> Result<Result<UnverifiedCheckpoint, String>, Error> {
     use std::io::Read as _;
     if local_cell::unmade_host_on(local, dir)? {
-        return Ok(Some(format!("{} is no cell made whole", dir.display())));
+        return Ok(Err(format!("{} is no cell made whole", dir.display())));
     }
     let description = dir.join(local_cell::DESCRIPTION);
-    let len = host_fs::metadata(&description)?.len();
+    let desc_meta = match host_fs::symlink_metadata(&description) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Err(format!("{} has no description", dir.display())));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !desc_meta.is_file() {
+        return Ok(Err(format!("{}'s description is not a regular file", dir.display())));
+    }
+    let len = desc_meta.len();
     if len > DESCRIPTION_MOST {
-        return Ok(Some(format!("its description is {len} bytes, past {DESCRIPTION_MOST}")));
+        return Ok(Err(format!("its description is {len} bytes, past {DESCRIPTION_MOST}")));
     }
-    if !local_cell::host_ephemeral(dir)? {
-        return Ok(Some(format!("{} is no ephemeral cell's", dir.display())));
+    let is_io_err = |err: &Error| {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+        })
+    };
+    let ephemeral = match local_cell::host_ephemeral(dir) {
+        Ok(ephemeral) => ephemeral,
+        Err(err) if is_io_err(&err) => return Err(err),
+        Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
+    };
+    if !ephemeral {
+        return Ok(Err(format!("{} is no ephemeral cell's", dir.display())));
     }
-    let cell = local_cell::host_cell(dir)?;
-    if cell != entry.child {
-        return Ok(Some(format!("{} is cell {cell}'s, not {}'s", dir.display(), entry.child)));
+    let child = expected.child();
+    let cell = match local_cell::host_cell(dir) {
+        Ok(cell) => cell,
+        Err(err) if is_io_err(&err) => return Err(err),
+        Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
+    };
+    if cell != child {
+        return Ok(Err(format!("{} is cell {cell}'s, not {child}'s", dir.display())));
     }
-    let bucket = local_cell::host_bucket(dir)?;
-    if bucket.as_deref() != Some(entry.bucket.as_str()) {
-        return Ok(Some(format!("it names bucket {bucket:?}, not its parent's")));
-    }
+    let bucket = match local_cell::host_bucket(dir) {
+        Ok(bucket) => bucket,
+        Err(err) if is_io_err(&err) => return Err(err),
+        Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
+    };
+    let bucket_url = match expected {
+        ExpectedEphemeral::Forked(entry) => {
+            if bucket.as_deref() != Some(entry.bucket.as_str()) {
+                return Ok(Err(format!("it names bucket {bucket:?}, not its parent's")));
+            }
+            entry.bucket.clone()
+        }
+        ExpectedEphemeral::Standalone { .. } => match bucket {
+            Some(url) => url,
+            None => crate::host_cell::bucket_for(dir)?,
+        },
+    };
     let checkpoint_path = dir.join(local_cell::LOCAL_CHECKPOINT);
     let checkpoint_meta = match host_fs::symlink_metadata(&checkpoint_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(format!("{} has no local-checkpoint", dir.display())));
+            return Ok(Err(format!("{} has no local-checkpoint", dir.display())));
         }
         Err(err) => return Err(err.into()),
     };
     if !checkpoint_meta.is_file() {
-        return Ok(Some(format!("{}'s local-checkpoint is not a regular file", dir.display())));
+        return Ok(Err(format!("{}'s local-checkpoint is not a regular file", dir.display())));
     }
     let checkpoint_len = checkpoint_meta.len();
     if checkpoint_len > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
-        return Ok(Some(format!(
+        return Ok(Err(format!(
             "its local-checkpoint is {checkpoint_len} bytes, past {}",
             local_cell::MAX_LOCAL_CHECKPOINT_BYTES
         )));
     }
-    let file = host_fs::File::open(&checkpoint_path)?;
+    let mut ckpt_opts = host_fs::OpenOptions::new();
+    ckpt_opts.read(true);
+    #[cfg(unix)]
+    {
+        use host_fs::OpenOptionsExt as _;
+        ckpt_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match ckpt_opts.open(&checkpoint_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Err(format!("{} has no local-checkpoint", dir.display())));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Ok(Err(format!("{}'s local-checkpoint is not a regular file", dir.display())));
+    }
     let mut checkpoint_bytes = Vec::new();
     let max_read = local_cell::MAX_LOCAL_CHECKPOINT_BYTES.saturating_add(1);
     file.take(max_read).read_to_end(&mut checkpoint_bytes)?;
     if checkpoint_bytes.len() as u64 > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
-        return Ok(Some(format!(
+        return Ok(Err(format!(
             "its local-checkpoint grew past {} bytes",
             local_cell::MAX_LOCAL_CHECKPOINT_BYTES
         )));
     }
     let checkpoint = match local_cell::LocalCheckpoint::decode_unauthenticated(&checkpoint_bytes) {
         Ok(checkpoint) => checkpoint,
-        Err(err) => return Ok(Some(format!("its local-checkpoint is invalid: {err:#}"))),
+        Err(err) => return Ok(Err(format!("its local-checkpoint is invalid: {err:#}"))),
     };
-    let Some(parent) = checkpoint.parent() else {
-        return Ok(Some(format!(
-            "{}'s local-checkpoint names no parent origin, expected {:?}",
-            dir.display(),
-            entry.origin
-        )));
-    };
-    let actual = Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch };
-    if actual != entry.origin {
-        return Ok(Some(format!(
-            "{}'s local-checkpoint names parent origin {actual:?}, not {:?}",
-            dir.display(),
-            entry.origin
-        )));
+    match expected {
+        ExpectedEphemeral::Forked(entry) => {
+            let Some(parent) = checkpoint.parent() else {
+                return Ok(Err(format!(
+                    "{}'s local-checkpoint names no parent origin, expected {:?}",
+                    dir.display(),
+                    entry.origin
+                )));
+            };
+            let actual = Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch };
+            if actual != entry.origin {
+                return Ok(Err(format!(
+                    "{}'s local-checkpoint names parent origin {actual:?}, not {:?}",
+                    dir.display(),
+                    entry.origin
+                )));
+            }
+        }
+        ExpectedEphemeral::Standalone { .. } => {
+            if let Some(parent) = checkpoint.parent() {
+                return Ok(Err(format!(
+                    "{}'s local-checkpoint names parent {parent:?}, expected standalone",
+                    dir.display()
+                )));
+            }
+        }
     }
-    // Verify every local segment referenced by live extents in `local-checkpoint` is present and
-    // readable as a regular file on the pruned staged tree before accepting ownership (review 273
-    // #1511).
-    let required = match checkpoint.required_segments(entry.child) {
-        Ok(paths) => paths,
+    Ok(Ok(UnverifiedCheckpoint {
+        checkpoint_bytes,
+        checkpoint,
+        bucket_url,
+        origin: expected.origin(),
+    }))
+}
+
+/// Unwraps the ephemeral cell's wrapped keys through `host_ctx`'s KMS so checkpoint and segment
+/// verification matches `Segments::open` (review 402 #2453). Returns `Ok(Err(reason))` for
+/// definitively invalid/corrupt key metadata and `Err(err)` for transient KMS/runtime errors.
+async fn unwrap_ephemeral_ring(
+    host_ctx: &crate::Host,
+    dir: &Path,
+    bucket_url: &str,
+    child: CellId,
+    origin: Option<Origin>,
+    checkpoint: &local_cell::LocalCheckpoint,
+) -> Result<Result<Arc<bucket_cell::keys::Ring>, String>, Error> {
+    let promote_keys = match local_cell::upload::ephemeral_promote_keys(checkpoint) {
+        Ok(keys) => keys,
         Err(err) => {
-            return Ok(Some(format!(
-                "{}'s local-checkpoint has invalid segment reference: {err:#}",
+            return Ok(Err(format!(
+                "{}'s local-checkpoint has invalid keys: {err:#}",
                 dir.display()
             )));
         }
     };
-    for rel in required {
+    let bucket = crate::host_cell::bucket_in(host_ctx.host_cells(), bucket_url)?;
+    let runtime = crate::bucket::runtime_on(host_ctx)?;
+    match tokio::time::timeout(
+        VERIFY_KEY_BOUND,
+        local_cell::upload::open_ephemeral_ring(&bucket, &runtime, child, origin, &promote_keys),
+    )
+    .await
+    {
+        Ok(Ok(ring)) => Ok(Ok(ring)),
+        Ok(Err(local_cell::upload::Failure::Bucket(
+            err @ (bucket_cell::Error::Corrupt(_)
+            | bucket_cell::Error::Inherited { .. }
+            | bucket_cell::Error::Format { .. }),
+        ))) => Ok(Err(format!("{}'s ephemeral keys failed verification: {err:#}", dir.display()))),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow::anyhow!("unwrapping ephemeral keys for {child} timed out")),
+    }
+}
+
+/// Reads exactly `out.len()` bytes starting at `offset` from `file` (opened with
+/// `bucket_cell::direct::bypass`), returning `UnexpectedEof` if the file ends before
+/// `offset + out.len()` instead of silently zero-filling past EOF (review 402 #2452).
+fn read_direct_exact(
+    file: &host_fs::File,
+    out: &mut [u8],
+    offset: u64,
+    scratch: &mut bucket_cell::direct::Buffer,
+) -> std::io::Result<()> {
+    use bucket_cell::direct::DIRECT_BLOCK;
+    use host_fs::FileExt as _;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let end = offset.checked_add(out.len() as u64).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "read offset overflow")
+    })?;
+    let aligned_start = (offset / DIRECT_BLOCK) * DIRECT_BLOCK;
+    let aligned_end = end.div_ceil(DIRECT_BLOCK) * DIRECT_BLOCK;
+    let span = usize::try_from(aligned_end - aligned_start).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "aligned read span overflow")
+    })?;
+    if scratch.bytes().len() < span {
+        *scratch = bucket_cell::direct::Buffer::new(span);
+    }
+    let buf = &mut scratch.bytes_mut()[..span];
+    let mut done = 0usize;
+    while aligned_start + (done as u64) < end {
+        match file.read_at(&mut buf[done..], aligned_start + (done as u64)) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            Ok(n) => done += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let skip = (offset - aligned_start) as usize;
+    out.copy_from_slice(&buf[skip..skip + out.len()]);
+    Ok(())
+}
+
+/// Reads exactly `len` sector-aligned bytes at sector-aligned `offset` directly into `buf`
+/// (bypassing the page cache), returning `UnexpectedEof` on short reads (review 402 #2452).
+fn read_direct_aligned_exact(
+    file: &host_fs::File,
+    buf: &mut bucket_cell::direct::Buffer,
+    offset: u64,
+    len: usize,
+) -> std::io::Result<()> {
+    use host_fs::FileExt as _;
+    if len == 0 {
+        return Ok(());
+    }
+    if buf.bytes().len() < len {
+        *buf = bucket_cell::direct::Buffer::new(len);
+    }
+    let slice = &mut buf.bytes_mut()[..len];
+    let mut done = 0usize;
+    while done < len {
+        match file.read_at(&mut slice[done..], offset + (done as u64)) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            Ok(n) => done += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether any byte in `range` of `file` falls inside a sparse/punched hole according to
+/// `SEEK_HOLE` (review 402 #2452).
+#[cfg(all(unix, not(madsim)))]
+fn has_sparse_hole(file: &host_fs::File, range: std::ops::Range<u64>) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    if range.is_empty() {
+        return Ok(false);
+    }
+    let Ok(start) = libc::off_t::try_from(range.start) else {
+        return Ok(false);
+    };
+    // SAFETY: `file` is a valid open regular file descriptor; `SEEK_HOLE` performs no pointer
+    // dereference, and all reads use positional `pread`/`read_at` independent of the fd offset.
+    let hole = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) };
+    if hole < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENXIO) => Ok(true),
+            Some(libc::EINVAL | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(err),
+        };
+    }
+    let Ok(hole) = u64::try_from(hole) else {
+        return Ok(false);
+    };
+    Ok(hole < range.end)
+}
+
+#[cfg(not(all(unix, not(madsim))))]
+fn has_sparse_hole(_file: &host_fs::File, _range: std::ops::Range<u64>) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Authenticates `checkpoint_bytes` and every live local segment under `ring` via direct I/O
+/// (review 273 #1511, review 397 #2428, review 400 #2442-#2444, #2447, review 402 #2451-#2453,
+/// #2459).
+fn verify_ephemeral_segments_under(
+    dir: &Path,
+    child: CellId,
+    checkpoint_bytes: &[u8],
+    ring: &bucket_cell::keys::Ring,
+) -> Result<Option<String>, Error> {
+    use bucket_cell::direct::DIRECT_BLOCK;
+    let cell_keys = ring.of(child.id);
+    let checkpoint = match local_cell::LocalCheckpoint::decode_under(checkpoint_bytes, &cell_keys) {
+        Ok(checkpoint) => checkpoint,
+        Err(err) => {
+            return Ok(Some(format!(
+                "{}'s local-checkpoint failed key authentication: {err:#}",
+                dir.display()
+            )));
+        }
+    };
+    let required = match checkpoint.required_segment_extents(child) {
+        Ok(extents) => extents,
+        Err(err) => {
+            return Ok(Some(format!(
+                "{}'s local-checkpoint has invalid segment references: {err:#}",
+                dir.display()
+            )));
+        }
+    };
+    const VERIFY_CHUNK: usize = 64 << 10;
+    let mut scratch = bucket_cell::direct::Buffer::new(VERIFY_CHUNK);
+    let mut part_buf = bucket_cell::direct::Buffer::new(VERIFY_CHUNK);
+    for (rel, (_seg_number, extents)) in required {
         let seg_path = dir.join(&rel);
         let meta = match host_fs::symlink_metadata(&seg_path) {
             Ok(meta) => meta,
@@ -607,12 +990,354 @@ pub fn not_its_on(
                 dir.display()
             )));
         }
-        if meta.len() == 0 {
-            return Ok(Some(format!("{}'s live segment {rel} is empty", dir.display())));
+        let mut opts = host_fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use host_fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        host_fs::File::open(&seg_path)?;
+        let file = match opts.open(&seg_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(format!("{} is missing live segment {rel}", dir.display())));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let fd_meta = file.metadata()?;
+        if !fd_meta.is_file() {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} is not a regular file",
+                dir.display()
+            )));
+        }
+        let file_len = fd_meta.len();
+        if file_len < extent_frame::TRAILER {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} is truncated ({file_len} bytes)",
+                dir.display()
+            )));
+        }
+        if file_len > local_cell::MAX_FRAMED_BYTES {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} is {file_len} bytes, past {}",
+                dir.display(),
+                local_cell::MAX_FRAMED_BYTES
+            )));
+        }
+        bucket_cell::direct::bypass(&file, &seg_path)?;
+        let mut trailer = [0u8; extent_frame::TRAILER as usize];
+        if let Err(err) =
+            read_direct_exact(&file, &mut trailer, file_len - extent_frame::TRAILER, &mut scratch)
+        {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} truncated while reading trailer",
+                    dir.display()
+                )));
+            }
+            return Err(err.into());
+        }
+        let frame = match extent_frame::Frame::of_trailer(&trailer) {
+            Ok(frame) => frame,
+            Err(err) => {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} has invalid frame trailer: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        if frame.size() != file_len {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} length {file_len} does not match framed size {}",
+                dir.display(),
+                frame.size()
+            )));
+        }
+        if !matches!(frame.encryption, extent_frame::Encryption::Sectors { .. }) {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} is not framed as Encryption::Sectors",
+                dir.display()
+            )));
+        }
+        let tail = frame.tail();
+        let Ok(tail_len) = usize::try_from(tail.end - tail.start) else {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} tail length overflows usize",
+                dir.display()
+            )));
+        };
+        let mut tail_bytes = vec![0u8; tail_len];
+        if let Err(err) = read_direct_exact(&file, &mut tail_bytes, tail.start, &mut scratch) {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} truncated while reading tail",
+                    dir.display()
+                )));
+            }
+            return Err(err.into());
+        }
+        // Authenticate the part table and verify key availability under the cell's real keys,
+        // matching `Segments::open` (`read_parts`; review 402 #2453).
+        let parts = match extent_frame::Parts::of_suffix(&tail_bytes, &cell_keys) {
+            Ok(parts) => parts,
+            Err(err) => {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} failed keyed part-table verification: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        let footer_len = match usize::try_from(frame.footer_len) {
+            Ok(len) if len <= tail_bytes.len() => len,
+            _ => {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} footer length past tail",
+                    dir.display()
+                )));
+            }
+        };
+        let footer_bytes = match parts.check_footer(&tail_bytes[..footer_len]) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} has corrupt or unauthentic footer: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        let footer = match extent_frame::segment::Footer::decode(
+            footer_bytes,
+            bucket_cell::layout::FORMAT,
+        ) {
+            Ok(footer) => footer,
+            Err(err) => {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} failed footer decode: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        // WAL-recovered ephemeral segments legitimately carry provisional footer segment `0` under
+        // their actual local file number (review 400 #2442), so verify `footer.cell` and exact
+        // `(ExtentId, offset, len)` tuple membership in `footer.contents.runs()` (including
+        // continued runs) to reject swapped segments of the same cell (review 402 #2451).
+        if footer.cell != child {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} footer names cell {} instead of {child}",
+                dir.display(),
+                footer.cell,
+            )));
+        }
+        if let Err(err) = footer.validate_runs_within(frame.data_len) {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} footer runs out of bounds: {err}",
+                dir.display()
+            )));
+        }
+        let footer_runs: std::collections::HashSet<(storage_device::ExtentId, u64, u64)> =
+            footer.contents.runs().copied().collect();
+        let mut by_part: std::collections::BTreeMap<u64, Vec<std::ops::Range<u64>>> =
+            std::collections::BTreeMap::new();
+        for &(extent, offset, len) in &extents {
+            let end = offset + len;
+            if end > frame.data_len || end > frame.stored_len {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} data/stored length ({}/{}) is shorter than live \
+                     extent {extent:?} ({offset}..{end})",
+                    dir.display(),
+                    frame.data_len,
+                    frame.stored_len,
+                )));
+            }
+            if !footer_runs.contains(&(extent, offset, len)) {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} footer does not contain live extent {extent:?} \
+                     ({offset}..{end})",
+                    dir.display(),
+                )));
+            }
+            if len == 0 {
+                continue;
+            }
+            if !offset.is_multiple_of(DIRECT_BLOCK) || !len.is_multiple_of(DIRECT_BLOCK) {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} live extent {extent:?} ({offset}..{end}) is not \
+                     sector-aligned",
+                    dir.display(),
+                )));
+            }
+            for part_idx in frame.parts_of(offset..end) {
+                let place = frame.part(part_idx);
+                let sub_start = offset.max(place.start);
+                let sub_end = end.min(place.end);
+                if sub_start < sub_end {
+                    by_part.entry(part_idx).or_default().push(sub_start..sub_end);
+                }
+            }
+        }
+        for (part_idx, subranges) in by_part {
+            let part = match parts.part(part_idx) {
+                Ok(part) => part,
+                Err(err) => {
+                    return Ok(Some(format!(
+                        "{}'s live segment {rel} missing part {part_idx}: {err}",
+                        dir.display()
+                    )));
+                }
+            };
+            if part.stored.encoding != extent_frame::Encoding::Raw
+                || part.stored.offset != part.place.start
+                || part.stored.len != part.len()
+                || !part.stored.offset.is_multiple_of(DIRECT_BLOCK)
+                || !part.stored.len.is_multiple_of(DIRECT_BLOCK)
+                || part
+                    .stored
+                    .offset
+                    .checked_add(part.stored.len)
+                    .is_none_or(|e| e > frame.stored_len)
+            {
+                return Ok(Some(format!(
+                    "{}'s live segment {rel} part {part_idx} has invalid Sectors layout",
+                    dir.display()
+                )));
+            }
+            // Because `required_segment_extents` already rejected overlapping ranges, the sum of
+            // clipped subranges equals `part.len()` iff the entire part is live (no dead/punched
+            // sectors). Verify wholly-live parts against both their stored CRC and HMAC tag via
+            // `part.open`; for partially-live parts (which may legitimately have punched dead
+            // sectors), check `SEEK_HOLE`, exact direct reads, and non-zero ciphertext sectors
+            // across live ranges (review 402 #2452, #2453, #2459).
+            let live_bytes: u64 = subranges.iter().map(|r| r.end - r.start).sum();
+            if live_bytes == part.len() {
+                let Ok(part_len) = usize::try_from(part.stored.len) else {
+                    return Ok(Some(format!(
+                        "{}'s live segment {rel} part {part_idx} length overflows usize",
+                        dir.display()
+                    )));
+                };
+                if let Err(err) =
+                    read_direct_aligned_exact(&file, &mut part_buf, part.stored.offset, part_len)
+                {
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        return Ok(Some(format!(
+                            "{}'s live segment {rel} truncated while reading part {part_idx}",
+                            dir.display()
+                        )));
+                    }
+                    return Err(err.into());
+                }
+                if let Err(err) = part.open(&mut part_buf.bytes_mut()[..part_len]) {
+                    return Ok(Some(format!(
+                        "{}'s live segment {rel} part {part_idx} failed integrity check: {err}",
+                        dir.display()
+                    )));
+                }
+            } else {
+                for range in subranges {
+                    if has_sparse_hole(&file, range.clone())? {
+                        return Ok(Some(format!(
+                            "{}'s live segment {rel} has a sparse hole in live extent range \
+                             {}..{}",
+                            dir.display(),
+                            range.start,
+                            range.end
+                        )));
+                    }
+                    let mut pos = range.start;
+                    while pos < range.end {
+                        let take = (range.end - pos).min(VERIFY_CHUNK as u64) as usize;
+                        if let Err(err) = read_direct_aligned_exact(&file, &mut scratch, pos, take)
+                        {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                return Ok(Some(format!(
+                                    "{}'s live segment {rel} truncated while reading live range \
+                                     {}..{}",
+                                    dir.display(),
+                                    range.start,
+                                    range.end
+                                )));
+                            }
+                            return Err(err.into());
+                        }
+                        if scratch.bytes()[..take]
+                            .chunks_exact(DIRECT_BLOCK as usize)
+                            .any(|sector| sector.iter().all(|&b| b == 0))
+                        {
+                            return Ok(Some(format!(
+                                "{}'s live segment {rel} contains zeroed/sparse live sector in \
+                                 {}..{}",
+                                dir.display(),
+                                pos,
+                                pos + (take as u64)
+                            )));
+                        }
+                        pos += take as u64;
+                    }
+                }
+            }
+        }
     }
     Ok(None)
+}
+
+/// Shared keyed ephemeral directory verifier for forked (`ExpectedEphemeral::Forked`) and
+/// standalone (`ExpectedEphemeral::Standalone`) ephemeral cells.
+async fn verify_ephemeral_dir_on(
+    host_ctx: &crate::Host,
+    dir: &Path,
+    expected: ExpectedEphemeral<'_>,
+) -> Result<Option<String>, Error> {
+    let child = expected.child();
+    let local = host_ctx.local().clone();
+    let dir_buf = dir.to_path_buf();
+    let unverified = match local_cell::upload::blocking(|| {
+        read_unverified_checkpoint(&local, &dir_buf, expected)
+    })? {
+        Ok(unverified) => unverified,
+        Err(reason) => return Ok(Some(reason)),
+    };
+    let ring = match unwrap_ephemeral_ring(
+        host_ctx,
+        dir,
+        &unverified.bucket_url,
+        child,
+        unverified.origin,
+        &unverified.checkpoint,
+    )
+    .await?
+    {
+        Ok(ring) => ring,
+        Err(reason) => return Ok(Some(reason)),
+    };
+    let dir_buf = dir.to_path_buf();
+    let checkpoint_bytes = unverified.checkpoint_bytes;
+    local_cell::upload::blocking(move || {
+        verify_ephemeral_segments_under(&dir_buf, child, &checkpoint_bytes, &ring)
+    })
+}
+
+/// Why the cell directory at `dir` is not `entry`'s ephemeral cell, whole, authenticated under its
+/// cell keys, if it is not: its description, `local-checkpoint`, parent origin, wrapped keys, and
+/// every live segment referenced by its checkpoint (boards 8455, 15174, 15554; review 402
+/// #2451-#2453, #2459). Returns `Ok(None)` when valid, `Ok(Some(reason))` when definitively
+/// invalid/corrupt/mismatched, and `Err(err)` on transient disk/KMS/runtime errors.
+pub async fn verify_dir_on(
+    host_ctx: &crate::Host,
+    dir: &Path,
+    entry: &Entry,
+) -> Result<Option<String>, Error> {
+    verify_ephemeral_dir_on(host_ctx, dir, ExpectedEphemeral::Forked(entry)).await
+}
+
+/// Like [`verify_dir_on`], for a standalone (parentless) ephemeral cell directory (review 402
+/// #2460).
+pub async fn verify_standalone_on(
+    host_ctx: &crate::Host,
+    dir: &Path,
+    child: CellId,
+) -> Result<Option<String>, Error> {
+    verify_ephemeral_dir_on(host_ctx, dir, ExpectedEphemeral::Standalone { child }).await
 }
 
 /// Whether the cell directory at `entry`'s path is its ephemeral cell's, whole.
@@ -636,25 +1361,97 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// What the file at `path` of the host's ephemeral cells' directory holds, as [`encode`] wrote it:
-/// none if it is not there. Failing if it is unread, or as [`decode`] fails.
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
-    let bytes = match host_fs::read(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        read => read.with_context(|| format!("reading {}", path.display()))?,
-    };
-    Ok(Some(decode(&bytes).with_context(|| format!("reading {}", path.display()))?))
+/// Like [`encode`], rejecting encoded records exceeding `max_bytes` so the writer enforces the
+/// same size bound as [`read_bounded`] (review 397 #2429, review 402 #2450).
+fn encode_bounded(value: &impl Serialize, max_bytes: u64) -> Result<Vec<u8>, Error> {
+    let bytes = encode(value)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "encoded ephemeral host record of {} bytes exceeds {max_bytes} byte limit",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
-/// What a file of the host's ephemeral cells' directory holds, `bytes`: failing if its first line
-/// names no version of [`FORMAT`] ([`Format`]), one this build doesn't read
-/// ([`formats::Refused`]), or if it is not whole (board 8461). Its bytes are untrusted (AGENTS.md,
-/// Trust boundaries): split once, the version's digits alone parsed.
+/// What the file at `path` of the host's ephemeral cells' directory holds, as [`encode_bounded`]
+/// wrote it: none if it is not there, bounded by [`MAX_ENTRY_RECORD_BYTES`].
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    read_bounded(path, MAX_ENTRY_RECORD_BYTES)
+}
+
+/// Maximum byte length of the version header line (`"cladefs ephemeral host <u32>\n"`).
+const MAX_HEADER_LINE_BYTES: u64 = 128;
+
+/// Reads a regular file under the ephemeral host directory, enforcing `max_bytes` before reading
+/// or deserializing so damaged/oversized files cannot exhaust memory at startup (review 394 #2398,
+/// review 397 #2429, review 400 #2446, review 402 #2450). Validates the bounded header line first
+/// so bad-header files within `max_bytes` fail without buffering the rest of the file.
+fn read_bounded<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> Result<Option<T>, Error> {
+    use std::io::{BufRead as _, Read as _};
+    let meta = match host_fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
+    };
+    if !meta.is_file() {
+        bail!("reading {}: not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), meta.len());
+    }
+    let mut opts = host_fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use host_fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
+    };
+    let fd_meta = file.metadata().with_context(|| format!("reading {}", path.display()))?;
+    if !fd_meta.is_file() {
+        bail!("reading {}: not a regular file", path.display());
+    }
+    if fd_meta.len() > max_bytes {
+        bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), fd_meta.len());
+    }
+    let mut reader = std::io::BufReader::new(file);
+    let mut header_line = Vec::with_capacity(MAX_HEADER_LINE_BYTES as usize);
+    let n = (&mut reader)
+        .take(MAX_HEADER_LINE_BYTES)
+        .read_until(b'\n', &mut header_line)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if n == 0 {
+        return Err(Error::new(Format { found: String::new() })
+            .context(format!("reading {}", path.display())));
+    }
+    let has_newline = header_line.last() == Some(&b'\n');
+    let line = if has_newline { &header_line[..header_line.len() - 1] } else { &header_line[..] };
+    let version =
+        parse_header_version(line).with_context(|| format!("reading {}", path.display()))?;
+    FORMAT.check(version).with_context(|| format!("reading {}", path.display()))?;
+    if !has_newline {
+        bail!("reading {}: truncated after header", path.display());
+    }
+    let remaining_limit = max_bytes.saturating_sub(n as u64);
+    let mut json =
+        Vec::with_capacity(fd_meta.len().saturating_sub(n as u64).min(remaining_limit) as usize);
+    (&mut reader)
+        .take(remaining_limit.saturating_add(1))
+        .read_to_end(&mut json)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if json.len() as u64 > remaining_limit {
+        bail!("reading {}: grew past {max_bytes} byte limit", path.display());
+    }
+    Ok(Some(serde_json::from_slice(&json).with_context(|| format!("reading {}", path.display()))?))
+}
+
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
-    let found = lines.next().unwrap_or_default();
-    // Not UTF-8, or no number: no version, refused below, naming what was found.
+fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
     let version = std::str::from_utf8(found)
         .ok()
         .and_then(|line| line.strip_prefix(HEADER))
@@ -664,6 +1461,19 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
         let found = String::from_utf8_lossy(found).chars().take(64).collect();
         return Err(Error::new(Format { found }));
     };
+    Ok(version)
+}
+
+/// What a file of the host's ephemeral cells' directory holds, `bytes`: failing if its first line
+/// names no version of [`FORMAT`] ([`Format`]), one this build doesn't read
+/// ([`formats::Refused`]), or if it is not whole (board 8461). Its bytes are untrusted (AGENTS.md,
+/// Trust boundaries): split once, the version's digits alone parsed.
+#[cfg(test)]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
+    let found = lines.next().unwrap_or_default();
+    let version = parse_header_version(found)?;
     let json = lines.next().unwrap_or_default();
     FORMAT.check(version)?;
     // Version 2's types are the current ones. A later version keeps them, as they are, decodes
@@ -1025,5 +1835,76 @@ mod tests {
                 "expected decommissioned error, got: {err:#}"
             );
         });
+    }
+
+    /// Review 394 #2398 & review 397 #2429: `accepted_cells` rejects oversized and non-regular
+    /// files in `accepted/`, while variable-size `Entry` journal records over 64 KiB remain
+    /// readable for frozen format compatibility.
+    #[test]
+    fn oversized_or_non_regular_acceptance_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).unwrap();
+        let big = host.accepted_path(0x99);
+        host_fs::write(&big, vec![b'x'; (MAX_FIXED_RECORD_BYTES as usize) + 1]).unwrap();
+        let err = host.accepted_cells().expect_err("oversized acceptance file must be rejected");
+        assert!(format!("{err:#}").contains("exceeds"), "unexpected error: {err:#}");
+        host_fs::remove_file(&big).unwrap();
+
+        let subdir = host.accepted_path(0x9a);
+        host_fs::create_dir(&subdir).unwrap();
+        let err = host.accepted_cells().expect_err("directory in accepted/ must be rejected");
+        assert!(format!("{err:#}").contains("not a regular file"), "unexpected error: {err:#}");
+        host_fs::remove_dir(&subdir).unwrap();
+
+        // Variable-size `Entry` records exceeding `MAX_FIXED_RECORD_BYTES` must stay readable.
+        let large_entry = Entry {
+            child: CellId { tenant: 1, id: 777 },
+            path: dir.path().join("cell"),
+            origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+            bucket: format!("memory:///{}", "a".repeat((MAX_FIXED_RECORD_BYTES as usize) + 1024)),
+            epoch: 1,
+            migrating: None,
+        };
+        host.note(&large_entry).unwrap();
+        assert_eq!(host.entry(large_entry.child).unwrap(), Some(large_entry.clone()));
+        assert_eq!(host.entries().unwrap(), vec![large_entry]);
+
+        // Review 400 #2446: a large corrupt entry with an invalid header must be rejected on its
+        // bounded header line without buffering the whole file.
+        let corrupt_child = CellId { tenant: 1, id: 778 };
+        let corrupt_path = host.entry_path(corrupt_child);
+        host_fs::write(&corrupt_path, vec![b'Z'; MAX_ENTRY_RECORD_BYTES as usize]).unwrap();
+        let corrupt_err =
+            host.entry(corrupt_child).expect_err("corrupt large entry must be rejected");
+        assert!(
+            corrupt_err.chain().any(|c| c.is::<Format>()),
+            "expected Format error on bad header, got: {corrupt_err:#}"
+        );
+        host_fs::remove_file(&corrupt_path).unwrap();
+
+        // Review 402 #2450 & review 397 #2429: entries exceeding `MAX_ENTRY_RECORD_BYTES` are
+        // rejected symmetrically on both write (`Host::note`) and read (even with a valid header
+        // followed by a huge JSON string).
+        let huge_entry = Entry {
+            child: CellId { tenant: 1, id: 779 },
+            path: dir.path().join("cell"),
+            origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
+            bucket: format!("memory:///{}", "b".repeat(MAX_ENTRY_RECORD_BYTES as usize)),
+            epoch: 1,
+            migrating: None,
+        };
+        let note_err = host.note(&huge_entry).expect_err("oversized entry note must be rejected");
+        assert!(format!("{note_err:#}").contains("exceeds"), "unexpected error: {note_err:#}");
+        let huge_path = host.entry_path(huge_entry.child);
+        let mut huge_json = format!("{HEADER}2\n{{\"bucket\":\"").into_bytes();
+        huge_json.resize((MAX_ENTRY_RECORD_BYTES as usize) + 1, b'a');
+        host_fs::write(&huge_path, &huge_json).unwrap();
+        let read_err = host.entry(huge_entry.child).expect_err("oversized entry must be rejected");
+        assert!(format!("{read_err:#}").contains("exceeds"), "unexpected error: {read_err:#}");
+        let entries_err = host.entries().expect_err("entries() must reject oversized entry");
+        assert!(
+            format!("{entries_err:#}").contains("exceeds"),
+            "unexpected error: {entries_err:#}"
+        );
     }
 }
