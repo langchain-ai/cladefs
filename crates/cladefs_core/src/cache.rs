@@ -39,7 +39,7 @@ use bucket_cell::trace;
 use futures::future::BoxFuture;
 use local_cell::shared::SharedLock;
 use local_cell::{HostDir, LocalCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -589,60 +589,60 @@ impl Holders {
     }
 
     /// Adopts all open holders, active swap holds, closed-holder history, and `closed_overflow`
-    /// from `other` so public promotion never loses revocation history or paused swap holds
-    /// (hotbed review 408 #2497).
-    fn adopt(&self, other: &Holders) {
-        let (other_list, other_overflow) = {
+    /// from `others` in O(|self| + sum(|other|)) time using hash indexes while preserving read
+    /// order, distinct live swap tokens (even alongside a live `LocalCell` for the same cell), and
+    /// bounded closed-holder history (hotbed review 408 #2497, review 409 #2502, review 410 #2518).
+    fn adopt_all(&self, others: &[&Holders]) {
+        let mut incoming_lists = Vec::with_capacity(others.len());
+        let mut incoming_overflow = false;
+        let mut incoming_count = 0usize;
+        for other in others {
             let state = other.0.with(Mutex::lock);
-            (state.list.clone(), state.closed_overflow)
-        };
+            incoming_overflow |= state.closed_overflow;
+            incoming_count += state.list.len();
+            incoming_lists.push(state.list.clone());
+        }
         let mut state = self.0.with(Mutex::lock);
-        state.closed_overflow |= other_overflow;
-        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
-        for holder in other_list {
+        state.closed_overflow |= incoming_overflow;
+        let total = state.list.len() + incoming_count;
+        let mut live_local_cells: HashSet<crate::CellId> = HashSet::with_capacity(total);
+        for holder in state.list.iter().chain(incoming_lists.iter().flat_map(|l| l.iter())) {
+            if holder.swap_hold.is_none() && holder.local.strong_count() > 0 {
+                live_local_cells.insert(holder.cell);
+            }
+        }
+        let mut seen_locals: HashSet<usize> = HashSet::with_capacity(live_local_cells.len());
+        let mut seen_swaps: HashSet<(crate::CellId, usize)> = HashSet::new();
+        let mut seen_closed_cells: HashSet<crate::CellId> = HashSet::new();
+        let mut merged: Vec<Holder> = Vec::with_capacity(total);
+        let mut closed_buf: Vec<Holder> = Vec::new();
+        let existing = std::mem::take(&mut state.list);
+        for holder in existing.into_iter().chain(incoming_lists.into_iter().flatten()) {
             if let Some(swap) = &holder.swap_hold {
                 if swap.strong_count() == 0 {
                     continue;
                 }
-                // Always preserve distinct live swap tokens even when a live `LocalCell` for the
-                // same cell is also present (`handle_swap` registers its `SwapHold` before closing
-                // `LocalCell`; hotbed review 409 #2502).
-                let has_same_swap = state.list.iter().any(|h| {
-                    h.cell == holder.cell
-                        && h.swap_hold
-                            .as_ref()
-                            .is_some_and(|existing| std::ptr::eq(existing.as_ptr(), swap.as_ptr()))
-                });
-                if !has_same_swap {
-                    state.list.push(holder);
+                if seen_swaps.insert((holder.cell, swap.as_ptr() as usize)) {
+                    merged.push(holder);
                 }
             } else if holder.local.strong_count() > 0 {
-                let cell = holder.cell;
-                state.list.retain(|h| h.swap_hold.is_some() || h.is_open() || h.cell != cell);
-                if !state.list.iter().any(|h| std::ptr::eq(h.local.as_ptr(), holder.local.as_ptr()))
-                {
-                    state.list.push(holder);
+                if seen_locals.insert(holder.local.as_ptr() as usize) {
+                    merged.push(holder);
                 }
-            } else {
-                // Closed holder record: preserve unless `self` already tracks `holder.cell` via a
-                // non-swap holder record.
-                if !state.list.iter().any(|h| h.swap_hold.is_none() && h.cell == holder.cell) {
-                    state.list.push(holder);
-                }
+            } else if !live_local_cells.contains(&holder.cell)
+                && seen_closed_cells.insert(holder.cell)
+            {
+                closed_buf.push(holder);
             }
         }
-        let closed = state.list.iter().filter(|h| !h.is_open()).count();
-        if closed > MAX_CLOSED_HOLDERS {
-            let mut to_drop = closed - MAX_CLOSED_HOLDERS;
-            state.list.retain(|holder| {
-                if to_drop > 0 && !holder.is_open() {
-                    to_drop -= 1;
-                    return false;
-                }
-                true
-            });
+        if closed_buf.len() > MAX_CLOSED_HOLDERS {
+            let skip = closed_buf.len() - MAX_CLOSED_HOLDERS;
+            merged.extend(closed_buf.into_iter().skip(skip));
             state.closed_overflow = true;
+        } else {
+            merged.extend(closed_buf);
         }
+        state.list = merged;
     }
 
     /// Those open still, in the order they asked, with their object storage.
@@ -1052,8 +1052,8 @@ impl ExtentCache {
             }
             // If `found` already existed before publication and already held some of `pages`
             // `Present`, `bring_in` returned immediately without calling `fill`, so evict any
-            // duplicate resident pages from `moved` now and drop strong refs to empty promoted
-            // copies (hotbed review 408 #2495, #2498).
+            // duplicate resident pages from `moved` now (each emptied source releases its own
+            // `resident` slot in O(1); hotbed review 408 #2495, #2498; review 410 #2519, #2520).
             for page in &pages {
                 if let Some(part_pages) = found.present_part_pages(*page) {
                     for from in &moved {
@@ -1061,7 +1061,11 @@ impl ExtentCache {
                     }
                 }
             }
-            found.prune_promoted();
+            for from in &moved {
+                if from.present.load(Ordering::Acquire) == 0 {
+                    found.release_promoted_resident(from.eviction_id);
+                }
+            }
         }
         Ok(found)
     }
@@ -1116,8 +1120,10 @@ impl ExtentCache {
         }
         let cached = extents.get_mut(&key).expect("cached");
         if !promoted_others.is_empty() {
+            let other_holders: Vec<&Holders> =
+                promoted_others.iter().map(|other| other.holders.as_ref()).collect();
+            cached.holders.adopt_all(&other_holders);
             for other in promoted_others {
-                cached.holders.adopt(&other.holders);
                 let _ = other.extent.promoted_to.set(Arc::downgrade(&cached.extent));
                 moved.push(other.extent);
             }
@@ -1790,15 +1796,19 @@ pub async fn fetched(
     }
 }
 
-/// A tenant-arena [`CachedExtent`] promoted into a default-arena [`CachedExtent`] (TASK-234,
-/// board 14750, hotbed review 408 #2495, #2498, #2499).
-///
-/// `strong` is held ONLY while the tenant copy still has resident parts (`present > 0`) to copy
-/// slab-to-slab; `weak` stays paired with `strong` so trim-idle, revoke, and punch-marking checks
-/// run in O(N) time without retaining unfaulted copies strongly.
-struct PromotedSource {
-    strong: Option<Arc<CachedExtent>>,
-    weak: Weak<CachedExtent>,
+/// Promoted tenant copies attached to a default-arena [`CachedExtent`], indexed by each tenant
+/// copy's unique `eviction_id` (TASK-234, board 14750, hotbed review 408 #2495/#2498/#2499,
+/// review 410 #2519/#2520):
+/// - `resident`: strong refs ONLY for tenant copies that currently hold at least one resident part
+///   (`present > 0`), so `fill()` skips empty copies in O(1) and `evict_pages_with_cause()`
+///   releases each emptied source by `eviction_id` in O(1).
+/// - `tracked`: weak links to every still-live promoted tenant copy for trim-idle, punch-marking,
+///   and revocation; `CachedExtent::drop` removes its own entry in O(1) so dead `Weak` allocations
+///   never accumulate on long-lived public extents.
+#[derive(Default)]
+struct PromotedSources {
+    resident: HashMap<u64, Arc<CachedExtent>>,
+    tracked: HashMap<u64, Weak<CachedExtent>>,
 }
 
 /// cladefs: where a page-in read its part from, which it says once it has, before its pages are
@@ -1945,8 +1955,8 @@ pub struct CachedExtent {
     /// it any more ([`Source::is_retired`], board 14723).
     retired: AtomicBool,
     /// Tenant-arena copies promoted into this default-arena extent (board 14750, hotbed review
-    /// 408 #2495, #2498, #2499).
-    promoted_from: SharedLock<Mutex<Vec<PromotedSource>>>,
+    /// 408 #2495, #2498, #2499; review 410 #2519, #2520).
+    promoted_from: SharedLock<Mutex<PromotedSources>>,
     /// If this tenant-arena extent was promoted into the default arena, points weakly to the live
     /// default-arena [`CachedExtent`] so pending `MAP`s, `hold_for_swap`, and live-swap resume
     /// resolve the current source atomically without forming an `Arc` cycle with
@@ -1958,6 +1968,11 @@ impl Drop for CachedExtent {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.upgrade() {
             cache.eviction_remove(self.eviction_id);
+        }
+        // Unregister our weak link from the promoted default-arena extent in O(1) so dead `Weak`
+        // allocations never linger on a long-lived public extent (hotbed review 410 #2520).
+        if let Some(promoted) = self.promoted_to() {
+            promoted.untrack_promoted(self.eviction_id);
         }
     }
 }
@@ -2002,7 +2017,10 @@ impl CachedExtent {
             used: AtomicU64::new(0),
             changed: event_listener::Event::new(),
             retired: AtomicBool::new(false),
-            promoted_from: SharedLock::new("promoted extent sources", Mutex::new(Vec::new())),
+            promoted_from: SharedLock::new(
+                "promoted extent sources",
+                Mutex::new(PromotedSources::default()),
+            ),
             promoted_to: OnceLock::new(),
         }
     }
@@ -2025,36 +2043,48 @@ impl CachedExtent {
         self.promoted_to().unwrap_or_else(|| Arc::clone(self))
     }
 
-    /// Attaches promoted tenant copies to this default-arena extent, holding strong references
-    /// ONLY for copies that currently have resident parts (`present > 0`) while keeping paired
-    /// weak links for O(N) revocation and trim-idle checks (hotbed review 408 #2495, #2498,
-    /// #2499; review 409 #2503).
+    /// Attaches promoted tenant copies to this default-arena extent in O(k), holding strong
+    /// references ONLY for copies that currently have resident parts (`present > 0`) while keeping
+    /// weak links indexed by `eviction_id` (hotbed review 408 #2495, #2498, #2499; review 409
+    /// #2503; review 410 #2519, #2520).
     fn attach_promoted(&self, sources: &[Arc<Self>]) {
         let mut promoted = self.promoted_from.with(Mutex::lock);
-        promoted.retain(|src| src.strong.is_some() || src.weak.strong_count() > 0);
         for other in sources {
-            let strong = (other.present.load(Ordering::Acquire) > 0).then(|| Arc::clone(other));
-            promoted.push(PromotedSource { strong, weak: Arc::downgrade(other) });
+            promoted.tracked.insert(other.eviction_id, Arc::downgrade(other));
+            if other.present.load(Ordering::SeqCst) > 0 {
+                promoted.resident.insert(other.eviction_id, Arc::clone(other));
+            }
         }
     }
 
-    /// Drops strong references to promoted tenant copies that no longer hold resident parts, and
-    /// removes entries whose weak references have expired, dropping any released `Arc`s outside
-    /// `self.promoted_from` (hotbed review 408 #2498; review 409 #2503).
-    fn prune_promoted(&self) {
-        let mut dropped = Vec::new();
-        {
+    /// Releases the strong reference for promoted tenant source `eviction_id` in O(1) once it no
+    /// longer holds any resident parts, dropping the `Arc` outside `self.promoted_from` (hotbed
+    /// review 410 #2519).
+    fn release_promoted_resident(&self, eviction_id: u64) {
+        let dropped = {
             let mut promoted = self.promoted_from.with(Mutex::lock);
-            promoted.retain_mut(|src| {
-                if let Some(arc) = src.strong.as_ref()
-                    && arc.present.load(Ordering::Acquire) == 0
-                {
-                    dropped.push(src.strong.take().expect("checked Some"));
+            match promoted.resident.get(&eviction_id) {
+                Some(arc) if arc.present.load(Ordering::SeqCst) == 0 => {
+                    promoted.resident.remove(&eviction_id)
                 }
-                src.strong.is_some() || src.weak.strong_count() > 0
-            });
-        }
+                _ => None,
+            }
+        };
         drop(dropped);
+    }
+
+    /// Removes the weak tracking entry for promoted tenant source `eviction_id` in O(1) when that
+    /// tenant source is dropped (hotbed review 410 #2520).
+    fn untrack_promoted(&self, eviction_id: u64) {
+        self.promoted_from.with(Mutex::lock).tracked.remove(&eviction_id);
+    }
+
+    /// `(resident_count, tracked_count)` of promoted tenant sources currently attached to this
+    /// extent (for tests verifying O(1) release and zero leaked weak entries).
+    #[cfg(test)]
+    pub fn promoted_counts(&self) -> (usize, usize) {
+        let promoted = self.promoted_from.with(Mutex::lock);
+        (promoted.resident.len(), promoted.tracked.len())
     }
 
     /// If `page`'s part is currently `Present`, returns its page range (used to evict duplicate
@@ -2574,9 +2604,9 @@ impl CachedExtent {
             return false;
         }
         let promoted = self.promoted_from.with(Mutex::lock);
-        promoted.iter().all(|src| {
-            let expected = usize::from(src.strong.is_some());
-            src.weak.strong_count() <= expected
+        promoted.tracked.iter().all(|(id, weak)| {
+            let expected = usize::from(promoted.resident.contains_key(id));
+            weak.strong_count() <= expected
         })
     }
 
@@ -2599,8 +2629,11 @@ impl CachedExtent {
         let targets: Vec<Arc<Self>> = {
             let promoted = self.promoted_from.with(Mutex::lock);
             promoted
+                .tracked
                 .iter()
-                .filter_map(|src| src.strong.clone().or_else(|| src.weak.upgrade()))
+                .filter_map(|(id, weak)| {
+                    promoted.resident.get(id).cloned().or_else(|| weak.upgrade())
+                })
                 .collect()
         };
         for from in targets {
@@ -2653,14 +2686,19 @@ impl CachedExtent {
         }
         self.changed.notify(usize::MAX);
         // Revoke any promoted tenant sources (board 15177, board 14750, review 408 #2499 — O(N))
-        // outside the `parts` lock so unmigrated plaintext in tenant arenas is evicted and punched.
-        let promoted_targets: Vec<Arc<Self>> = {
+        // outside the `parts` and `promoted_from` locks so unmigrated plaintext in tenant arenas
+        // is evicted and punched.
+        let taken = {
             let mut promoted = self.promoted_from.with(Mutex::lock);
             std::mem::take(&mut *promoted)
-                .into_iter()
-                .filter_map(|src| src.strong.or_else(|| src.weak.upgrade()))
-                .collect()
         };
+        let mut resident = taken.resident;
+        let mut promoted_targets: Vec<Arc<Self>> = taken
+            .tracked
+            .into_iter()
+            .filter_map(|(id, weak)| resident.remove(&id).or_else(|| weak.upgrade()))
+            .collect();
+        promoted_targets.extend(resident.into_values());
         let promoted_evicted: u64 = promoted_targets.into_iter().map(|from| from.revoke()).sum();
         let evicted = self.evict() + promoted_evicted;
         let identity = self as *const Self as *const () as usize;
@@ -2699,7 +2737,7 @@ impl CachedExtent {
                     unreachable!("a part present")
                 };
                 parts.cold_strikes[part] = 0;
-                self.present.fetch_sub(1, Ordering::AcqRel);
+                self.present.fetch_sub(1, Ordering::SeqCst);
                 if parts.pins[part] == 0 {
                     parts.evictable -= 1;
                 }
@@ -2824,12 +2862,13 @@ impl CachedExtent {
         // Freed past the extent's lock, each into quarantine if it was staged.
         drop(evictions);
         // Once a promoted tenant copy's last resident part (e.g. a previously pinned page) is
-        // evicted, immediately release the default entry's strong link so the tenant copy is
-        // reclaimed without waiting for cache trimming (hotbed review 409 #2503).
-        if self.present.load(Ordering::Acquire) == 0
+        // evicted, immediately release its own `resident` slot on the default entry in O(1) so the
+        // tenant copy is reclaimed without waiting for cache trimming or scanning sibling sources
+        // (hotbed review 409 #2503, review 410 #2519).
+        if self.present.load(Ordering::SeqCst) == 0
             && let Some(promoted) = self.promoted_to()
         {
-            promoted.prune_promoted();
+            promoted.release_promoted_resident(self.eviction_id);
         }
         bytes
     }
@@ -2990,7 +3029,11 @@ impl CachedExtent {
         let len = self.len.saturating_sub(offset).min(slab.len());
         let froms: Vec<Arc<Self>> = {
             let promoted = self.promoted_from.with(Mutex::lock);
-            promoted.iter().filter_map(|src| src.strong.clone()).collect()
+            if promoted.resident.is_empty() {
+                Vec::new()
+            } else {
+                promoted.resident.values().cloned().collect()
+            }
         };
         let mut copied = false;
         for from in &froms {
@@ -3014,7 +3057,6 @@ impl CachedExtent {
             for from in &froms {
                 from.evict_pages(pages.clone());
             }
-            self.prune_promoted();
         }
         Ok(slab)
     }

@@ -4686,14 +4686,28 @@ impl Vm {
                 .runtime
                 .block_on(cell.rebind_cached(extent))
                 .map_err(|errno| format!("rebinding cached memory extent {extent:?}: {errno:?}"))?;
-            let expected = cached.current();
-            if !Arc::ptr_eq(&current, &expected) || cached.is_revoked() || current.is_revoked() {
+            let live = if Arc::ptr_eq(&current, cached) {
+                // `rebind_cached` matched `cached` directly; follow `current()` once in case a
+                // public promotion occurred after `rebind_cached` released the cache lock (hotbed
+                // review 410 #2516). Promotion already adopted `cell` from `cached`'s holders.
+                current.current()
+            } else {
+                // Otherwise `current` must be the default-arena entry `cached` was promoted into.
+                let expected = cached.current();
+                if !Arc::ptr_eq(&current, &expected) {
+                    return Err(format!(
+                        "cached memory extent {extent:?} was revoked or replaced during live promotion"
+                    ));
+                }
+                current
+            };
+            if cached.is_revoked() || live.is_revoked() {
                 return Err(format!(
                     "cached memory extent {extent:?} was revoked or replaced during live promotion"
                 ));
             }
-            if !Arc::ptr_eq(cached, &current) {
-                promoted_rebinds.insert(Arc::as_ptr(cached) as usize, current);
+            if !Arc::ptr_eq(cached, &live) {
+                promoted_rebinds.insert(Arc::as_ptr(cached) as usize, live);
             }
         }
         if !promoted_rebinds.is_empty() {

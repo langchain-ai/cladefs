@@ -2122,8 +2122,9 @@ async fn public_promotion_pre_promotion_swap_hold_pinned_acyclic_and_map_many() 
         "promoted_to must not keep an extra strong ref on default (Arc cycle)"
     );
 
-    // Unpin `pre_promo_a1`, drop our handle, and evict `a1`: `evict_pages_with_cause` must prune
-    // `default.promoted_from`, releasing `pre_promo_a1` immediately (#2503).
+    // Unpin `pre_promo_a1`, drop our handle, and evict `a1`: `evict_pages_with_cause` must
+    // release `resident` in O(1) and `CachedExtent::drop` must remove `tracked` in O(1), leaving
+    // zero resident or dead weak records on `default` (#2503, #2519, #2520).
     pre_promo_a1.unplace_pinned(0..1);
     drop(pre_promo_a1);
     let evicted = crate::Host::process().cache().evict_least_used(Some(a1.id()), |_| false);
@@ -2133,12 +2134,87 @@ async fn public_promotion_pre_promotion_swap_hold_pinned_acyclic_and_map_many() 
         0,
         "evicting the last page of a promoted tenant copy must release its strong ref immediately"
     );
+    assert_eq!(
+        default_weak.upgrade().unwrap().promoted_counts(),
+        (0, 0),
+        "default entry must retain zero resident or dead weak promotion records (#2520)"
+    );
 
     // Drop `swap_hold` and forget `c1_id` -> default is revoked and dropped completely.
     drop(swap_hold);
     let (_, forgot_closed) = crate::Host::process().cache().forget(|id| id == c1_id);
     assert_eq!(forgot_closed, 1);
     assert_eq!(default_weak.strong_count(), 0, "default entry must be fully dropped with no cycle");
+}
+
+/// Hotbed review 410 #2517: `map_many_warm` racing with a tenant-to-public promotion must still
+/// leave the installed public extent warmed (resident) before returning, never installing a cold
+/// default-arena source after warming only the superseded tenant copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn map_many_warm_warms_promoted_default_source_on_concurrent_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let (p_tenant, p_base) = (dir.path().join("tenant"), dir.path().join("base"));
+    let source = made(&p_tenant, 1 << 24).await;
+    let mut extents = Vec::new();
+    for seq in 1..=8u64 {
+        let ext = id(&source, seq);
+        write(&source, ext, 0, &pattern(seq as u8, len)).await.unwrap();
+        extents.push(ext);
+    }
+    source.commit(None).await.unwrap();
+    source.fork_to(&p_base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    drop(source);
+
+    let opened = OpenCell::open(&p_base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    drop(opened);
+
+    let arena = Arena::new().unwrap();
+    let tenant = Arc::new(
+        Opening::here().unwrap().arena(Some(arena.clone())).open(&p_tenant).await.unwrap(),
+    );
+    let _w_tenant = tenant.create_dax_window(extents.len() as u64 * ps, None).unwrap();
+    let public = Arc::new(OpenCell::open(&p_base).await.unwrap());
+    let _w_pub = public.create_dax_window(extents.len() as u64 * ps, None).unwrap();
+
+    // Seed all extents in the tenant arena cold (unfaulted), then race `map_many_warm` on the
+    // tenant against public promotion of every extent.
+    let mappings: Vec<WindowMapping> = extents
+        .iter()
+        .enumerate()
+        .map(|(i, &extent)| WindowMapping {
+            window_offset: i as u64 * ps,
+            len: ps,
+            contents: MappingContents::Extent { extent, offset: 0 },
+        })
+        .collect();
+    tenant.map_many(&mappings).await.unwrap();
+    for &ext in &extents {
+        let cached = cache::find(arena.id(), ext).expect("cold tenant copy cached");
+        assert_eq!(cached.held(), 0);
+    }
+
+    let public_task = {
+        let public = Arc::clone(&public);
+        let extents = extents.clone();
+        tokio::spawn(async move {
+            for (i, &ext) in extents.iter().enumerate() {
+                public.map(ext, 0, ps, i as u64 * ps).await.unwrap();
+            }
+        })
+    };
+    tenant.map_many_warm(&mappings).await.unwrap();
+    public_task.await.unwrap();
+
+    // Every extent must now live in `ArenaId::DEFAULT` with its page warmed (resident), and the
+    // tenant arena must hold none.
+    for &ext in &extents {
+        assert!(cache::find(arena.id(), ext).is_none());
+        let default = cache::find(ArenaId::DEFAULT, ext).expect("promoted default copy");
+        assert!(default.held() >= 1, "MAP_MANY_WARM must warm promoted default source for {ext:?}");
+    }
 }
 
 /// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last

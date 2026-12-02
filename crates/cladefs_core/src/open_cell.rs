@@ -1770,10 +1770,12 @@ impl OpenCell {
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
         let mut pieces = Vec::with_capacity(mappings.len());
-        // Parallel `(piece_index, cached)` list for extent-backed pieces so `map_many_with` can
-        // resolve promotions before and after installing into the DAX window (hotbed review 409
-        // #2501).
-        let mut piece_extents: Vec<(usize, Arc<CachedExtent>)> = Vec::with_capacity(mappings.len());
+        // Parallel `(piece_index, mapping_at, cached, offset, within)` list for extent-backed
+        // pieces so `map_many_with` can resolve promotions (and re-warm promoted default sources
+        // outside the DAX lock for `MAP_MANY_WARM`) before and after installing into the DAX
+        // window (hotbed review 409 #2501, review 410 #2517).
+        let mut piece_extents: Vec<(usize, usize, Arc<CachedExtent>, u64, u64)> =
+            Vec::with_capacity(mappings.len());
         // Where each mapping's pieces begin in `pieces`.
         let mut starts = Vec::with_capacity(mappings.len());
         let mut failed = None;
@@ -1784,17 +1786,26 @@ impl OpenCell {
                 MappingContents::Extent { extent, offset } => {
                     match self.mapped_of(extent, offset, len, window_offset).await {
                         Ok((cached, within)) => {
-                            let cached = cached.current();
-                            let warmed = if warm && within > 0 {
-                                cached.warm(offset, within).await
-                            } else {
-                                Ok(())
-                            };
+                            let mut cached = cached.current();
+                            let mut warmed = Ok(());
+                            if warm && within > 0 {
+                                loop {
+                                    warmed = cached.warm(offset, within).await;
+                                    if warmed.is_err() {
+                                        break;
+                                    }
+                                    if let Some(promoted) = cached.promoted_to() {
+                                        cached = promoted;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
                             warmed.map(|()| {
                                 if within > 0 {
                                     let cached = cached.current();
                                     let source: Arc<dyn Source> = cached.clone();
-                                    piece_extents.push((pieces.len(), cached));
+                                    piece_extents.push((pieces.len(), at, cached, offset, within));
                                     pieces.push(DaxMapping {
                                         offset: window_offset,
                                         len: within,
@@ -1819,9 +1830,42 @@ impl OpenCell {
                 break;
             }
         }
-        {
-            let mut dax = self.dax.lock(&self.halt)?;
-            let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
+        // Reconcile any piece promoted while later pieces in the batch were collected/warmed (or
+        // right before acquiring `self.dax`), warming promoted default-arena ranges outside the
+        // DAX lock so `MAP_MANY_WARM` never installs a cold public extent (hotbed review 410
+        // #2517). Each piece can transition tenant -> default at most once, so this loop always
+        // terminates in bounded steps.
+        loop {
+            if warm {
+                let mut warm_failed: Option<(usize, Errno)> = None;
+                for (idx, at, cached, offset, within) in &mut piece_extents {
+                    while let Some(promoted) = cached.promoted_to() {
+                        match promoted.warm(*offset, *within).await {
+                            Ok(()) => {
+                                if let Some((source, _)) = &mut pieces[*idx].source {
+                                    *source = promoted.clone();
+                                }
+                                *cached = promoted;
+                            }
+                            Err(errno) => {
+                                warm_failed = Some((*at, errno));
+                                break;
+                            }
+                        }
+                    }
+                    if warm_failed.is_some() {
+                        break;
+                    }
+                }
+                if let Some((fail_at, errno)) = warm_failed {
+                    let prefix = starts[fail_at];
+                    failed = Some((fail_at, errno));
+                    pieces.truncate(prefix);
+                    piece_extents.retain(|(p_idx, _, _, _, _)| *p_idx < prefix);
+                }
+            }
+            let mut dax_guard = self.dax.lock(&self.halt)?;
+            let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
             // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723): the
             // first freed since it was looked up fails there, as its lookup would have.
             let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
@@ -1835,10 +1879,20 @@ impl OpenCell {
                     break;
                 }
             }
-            piece_extents.retain(|(idx, _)| *idx < kept);
-            // Resolve any tenant-to-public promotions that happened while collecting the batch
-            // before installing into the window (hotbed review 409 #2501).
-            for (idx, cached) in &mut piece_extents {
+            pieces.truncate(kept);
+            piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
+            // If `warm` is requested and any kept piece was promoted right before acquiring
+            // `self.dax`, release the lock and warm the promoted default-arena source before
+            // installing (hotbed review 410 #2517).
+            if warm
+                && piece_extents.iter().any(|(_, _, cached, _, _)| cached.promoted_to().is_some())
+            {
+                drop(dax_guard);
+                continue;
+            }
+            // Resolve any tenant-to-public promotions that happened while collecting a non-warm
+            // batch before installing into the window (hotbed review 409 #2501).
+            for (idx, _, cached, _, _) in &mut piece_extents {
                 if let Some(promoted) = cached.promoted_to() {
                     if let Some((source, _)) = &mut pieces[*idx].source {
                         *source = promoted.clone();
@@ -1847,15 +1901,15 @@ impl OpenCell {
                 }
             }
             match private {
-                crate::dax::Private::End => dax.map_many(&pieces[..kept]),
-                crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces[..kept]),
+                crate::dax::Private::End => dax.map_many(&pieces),
+                crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
             }
             // If any kept piece's source was promoted concurrently after `promoted_to()` above and
             // after the promoter snapshotted `from.windows()`, rebind immediately under the window
             // lock so no stale tenant source stays installed past promotion (hotbed review 409
             // #2501).
             let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
-            for (_, cached) in &piece_extents {
+            for (_, _, cached, _, _) in &piece_extents {
                 if let Some(promoted) = cached.promoted_to()
                     && rebound
                         .get_or_insert_with(std::collections::BTreeSet::new)
@@ -1866,6 +1920,7 @@ impl OpenCell {
                     dax.rebind(&from_source, to_source);
                 }
             }
+            break;
         }
         // Each recorded as its own MAP would have it, the one that failed too, but zeros'. When no
         // refused accesses wait to be matched, only the tail of `WindowChanges::MOST` entries can
