@@ -16,9 +16,17 @@
 //! - KVM / Firecracker VMs on Linux (via `cladefsd.sock`).
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Upper bound on a single JSON-RPC response line from `libmachine-worker.mjs` (16 MiB).
+const MAX_RPC_LINE_BYTES: usize = 16 << 20;
+
+/// Maximum time to wait for graceful worker exit before sending `SIGKILL`.
+const STOP_GRACE_PERIOD: Duration = Duration::from_secs(5);
+const DROP_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// Errors returned by the `unkernel` backend.
 #[derive(Debug, thiserror::Error)]
@@ -217,9 +225,19 @@ pub struct UnkernelDiskInfo {
 /// Captured output from [`UnkernelMachine::exec`] / [`UnkernelMachine::sh`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnkernelExecOutput {
+    /// Guest exit code (`-1` if terminated by a signal with no numeric exit code).
     pub exit_code: i32,
+    /// Termination signal reported by `unkernel`, if the guest command was killed by a signal.
+    pub signal: Option<String>,
     pub stdout: String,
     pub stderr: String,
+}
+
+impl UnkernelExecOutput {
+    /// Returns `true` iff the command exited with code 0 and no termination signal.
+    pub fn success(&self) -> bool {
+        self.exit_code == 0 && self.signal.is_none()
+    }
 }
 
 /// Live DAX counters for a disk attached to an [`UnkernelMachine`].
@@ -335,7 +353,9 @@ struct BootResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireExecResult {
-    exit_code: i32,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    signal: Option<String>,
     stdout: String,
     stderr: String,
 }
@@ -366,7 +386,7 @@ fn parse_u64_str(s: &str, label: &str) -> Result<u64, UnkernelError> {
 /// A live `unkernel` Wasm/Linux sandbox whose DAX disks share `cladefsd`'s host page cache.
 pub struct UnkernelMachine {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     disks: Vec<UnkernelDiskInfo>,
@@ -374,9 +394,15 @@ pub struct UnkernelMachine {
 }
 
 impl UnkernelMachine {
-    /// Spawns the Node/V8 worker, attaches all configured `CladefsDaxDisk`s to
+    /// Spawns the Node/V8 worker, attaches the configured `CladefsDaxDisk` to
     /// `config.cladefs_socket`, and boots the `unkernel` Linux guest.
     pub fn boot(config: UnkernelConfig) -> Result<Self, UnkernelError> {
+        if config.dax.len() > 1 {
+            return Err(UnkernelError::InvalidConfig(format!(
+                "at most 1 CladefsDaxDisk is supported per unkernel instance (got {})",
+                config.dax.len()
+            )));
+        }
         for (label, path) in [
             ("node_bin", &config.runtime.node_bin),
             ("unkernel_dir", &config.runtime.unkernel_dir),
@@ -414,7 +440,7 @@ impl UnkernelMachine {
 
         let mut machine = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
             disks: Vec::new(),
@@ -516,7 +542,21 @@ impl UnkernelMachine {
             args: &'a [&'a str],
         }
         let res: WireExecResult = self.rpc("exec", Params { program, args })?;
-        Ok(UnkernelExecOutput { exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr })
+        let exit_code = match (res.exit_code, &res.signal) {
+            (Some(code), _) => code,
+            (None, Some(_)) => -1,
+            (None, None) => {
+                return Err(UnkernelError::Protocol(
+                    "exec reply missing both exitCode and signal".into(),
+                ));
+            }
+        };
+        Ok(UnkernelExecOutput {
+            exit_code,
+            signal: res.signal,
+            stdout: res.stdout,
+            stderr: res.stderr,
+        })
     }
 
     /// Convenience helper running `sh -c <script>` inside the guest.
@@ -645,8 +685,32 @@ impl UnkernelMachine {
         self.stopped = true;
         let rpc_res: Result<serde_json::Value, UnkernelError> =
             self.rpc("stop", serde_json::json!({}));
-        let _ = self.child.wait();
+        // Close stdin so the worker's `rl.on('close')` exits even if the stop RPC was rejected.
+        self.stdin.take();
+        self.reap_with_deadline(STOP_GRACE_PERIOD);
         rpc_res.map(|_| ())
+    }
+
+    fn reap_with_deadline(&mut self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
     }
 
     fn rpc<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -659,17 +723,30 @@ impl UnkernelMachine {
 
         let line = serde_json::to_string(&RpcRequest { id, op, params })
             .map_err(|err| UnkernelError::Protocol(format!("serializing '{op}': {err}")))?;
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| UnkernelError::Exited(format!("worker stdin closed before '{op}'")))?;
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
 
-        let mut resp_line = String::new();
-        let n = self.stdout.read_line(&mut resp_line)?;
+        let mut resp_bytes = Vec::new();
+        let n = (&mut self.stdout)
+            .take((MAX_RPC_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut resp_bytes)?;
         if n == 0 {
             let status = self.child.try_wait().ok().flatten();
             return Err(UnkernelError::Exited(format!(
                 "EOF waiting for '{op}' reply (exit status: {status:?})"
             )));
         }
+        if resp_bytes.len() > MAX_RPC_LINE_BYTES {
+            return Err(UnkernelError::Protocol(format!(
+                "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
+            )));
+        }
+        let resp_line = String::from_utf8(resp_bytes)
+            .map_err(|err| UnkernelError::Protocol(format!("non-UTF-8 reply to '{op}': {err}")))?;
 
         let resp: RpcResponse = serde_json::from_str(resp_line.trim()).map_err(|err| {
             UnkernelError::Protocol(format!(
@@ -698,11 +775,10 @@ impl Drop for UnkernelMachine {
     fn drop(&mut self) {
         if !self.stopped {
             self.stopped = true;
-            let _ = self.rpc::<_, serde_json::Value>("stop", serde_json::json!({}));
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
+            // Closing stdin triggers the worker's `rl.on('close')` graceful shutdown without
+            // blocking `Drop` indefinitely on a stalled RPC reply.
+            self.stdin.take();
+            self.reap_with_deadline(DROP_GRACE_PERIOD);
         }
     }
 }

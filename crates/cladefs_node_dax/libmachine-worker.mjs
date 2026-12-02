@@ -97,12 +97,19 @@ async function handleRequest(req) {
       pathToFileURL(unkernelEntry).href
     );
 
+    const daxSpecs = params.dax ?? [];
+    if (daxSpecs.length > 1) {
+      throw new Error(
+        `at most 1 CladefsDaxDisk is supported per unkernel instance (got ${daxSpecs.length})`
+      );
+    }
+
     const socketPath = path.resolve(params.cladefsSocket);
     connectDaemon({ socket: socketPath });
 
     const openedDisks = [];
     try {
-      for (const spec of params.dax ?? []) {
+      for (const spec of daxSpecs) {
         openedDisks.push(openDiskSpec(spec, socketPath));
       }
 
@@ -158,7 +165,8 @@ async function handleRequest(req) {
   if (op === 'exec') {
     const res = await vm.exec(params.program, params.args ?? []);
     return {
-      exitCode: res.exitCode ?? 0,
+      exitCode: res.exitCode ?? null,
+      signal: res.signal ?? null,
       stdout: res.stdout ?? '',
       stderr: res.stderr ?? '',
     };

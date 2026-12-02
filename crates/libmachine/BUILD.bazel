@@ -1,0 +1,41 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# On Linux, `libmachine` exposes the cross-platform `unkernel` backend (`src/unkernel.rs`) so
+# Linux callers can boot `unkernel` sandboxes sharing `cladefsd.sock`'s host page cache with
+# KVM/Firecracker VMs. (The HVF VMM backend is macOS arm64 only and built via Cargo.)
+_LINUX_SRCS = [
+    "src/lib.rs",
+    "src/unkernel.rs",
+]
+
+_COMPAT = select({
+    "//tools/bazel:linux_or_madsim": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_DEPS = [
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:thiserror",
+]
+
+cladefs_rust_library(
+    name = "libmachine",
+    srcs = _LINUX_SRCS,
+    target_compatible_with = _COMPAT,
+    deps = _DEPS,
+)
+
+cladefs_rust_test(
+    name = "libmachine_test",
+    crate = ":libmachine",
+    target_compatible_with = _COMPAT,
+)

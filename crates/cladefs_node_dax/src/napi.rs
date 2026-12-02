@@ -33,6 +33,13 @@ pub type NapiFinalize = Option<
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NapiTypeTag {
+    pub lower: u64,
+    pub upper: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum NapiValueType {
     Undefined = 0,
@@ -187,6 +194,18 @@ unsafe extern "C" {
         value: NapiValue,
         result: *mut *mut c_void,
     ) -> NapiStatus;
+    pub fn napi_type_tag_object(
+        env: NapiEnv,
+        value: NapiValue,
+        type_tag: *const NapiTypeTag,
+    ) -> NapiStatus;
+    pub fn napi_check_object_type_tag(
+        env: NapiEnv,
+        value: NapiValue,
+        type_tag: *const NapiTypeTag,
+        result: *mut bool,
+    ) -> NapiStatus;
+    pub fn napi_is_arraybuffer(env: NapiEnv, value: NapiValue, result: *mut bool) -> NapiStatus;
     pub fn napi_create_reference(
         env: NapiEnv,
         value: NapiValue,
@@ -403,6 +422,7 @@ impl Env {
         let mut ta_type = NapiTypedArrayType::Uint8;
         let mut len = 0usize;
         let mut data = ptr::null_mut();
+        let mut arraybuffer = ptr::null_mut();
         // SAFETY: `val` was verified to be a TypedArray; optional out-params may be null.
         let status = unsafe {
             napi_get_typedarray_info(
@@ -411,11 +431,20 @@ impl Env {
                 &mut ta_type,
                 &mut len,
                 &mut data,
-                ptr::null_mut(),
+                &mut arraybuffer,
                 ptr::null_mut(),
             )
         };
         Self::check(status, "napi_get_typedarray_info")?;
+        let mut is_ab = false;
+        // SAFETY: `arraybuffer` was returned by `napi_get_typedarray_info`.
+        let ab_status = unsafe { napi_is_arraybuffer(self.0, arraybuffer, &mut is_ab) };
+        Self::check(ab_status, "napi_is_arraybuffer")?;
+        if !is_ab {
+            bail!(
+                "SharedArrayBuffer-backed TypedArray views are not supported for direct disk I/O"
+            );
+        }
         if !matches!(ta_type, NapiTypedArrayType::Uint8 | NapiTypedArrayType::Uint8Clamped) {
             bail!("expected Uint8Array / Buffer, got {ta_type:?}");
         }
@@ -425,7 +454,8 @@ impl Env {
         if data.is_null() {
             bail!("TypedArray has null backing pointer");
         }
-        // SAFETY: V8 keeps the TypedArray backing store alive for the synchronous N-API call.
+        // SAFETY: Non-shared `ArrayBuffer` backing store cannot be mutated concurrently by another
+        // worker thread during this synchronous N-API call.
         Ok(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) })
     }
 
@@ -439,6 +469,7 @@ impl Env {
         let mut ta_type = NapiTypedArrayType::Uint8;
         let mut len = 0usize;
         let mut data = ptr::null_mut();
+        let mut arraybuffer = ptr::null_mut();
         // SAFETY: `val` was verified to be a TypedArray; optional out-params may be null.
         let status = unsafe {
             napi_get_typedarray_info(
@@ -447,11 +478,20 @@ impl Env {
                 &mut ta_type,
                 &mut len,
                 &mut data,
-                ptr::null_mut(),
+                &mut arraybuffer,
                 ptr::null_mut(),
             )
         };
         Self::check(status, "napi_get_typedarray_info")?;
+        let mut is_ab = false;
+        // SAFETY: `arraybuffer` was returned by `napi_get_typedarray_info`.
+        let ab_status = unsafe { napi_is_arraybuffer(self.0, arraybuffer, &mut is_ab) };
+        Self::check(ab_status, "napi_is_arraybuffer")?;
+        if !is_ab {
+            bail!(
+                "SharedArrayBuffer-backed TypedArray views are not supported for direct disk I/O"
+            );
+        }
         if !matches!(ta_type, NapiTypedArrayType::Uint8 | NapiTypedArrayType::Uint8Clamped) {
             bail!("expected Uint8Array / Buffer, got {ta_type:?}");
         }
@@ -461,7 +501,8 @@ impl Env {
         if data.is_null() {
             bail!("TypedArray has null backing pointer");
         }
-        // SAFETY: V8 keeps the TypedArray backing store alive for the synchronous N-API call.
+        // SAFETY: Non-shared `ArrayBuffer` backing store cannot be accessed concurrently by another
+        // worker thread during this synchronous N-API call.
         Ok(unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) })
     }
 
@@ -504,7 +545,12 @@ impl Env {
         self.set_prop(exports, name, func)
     }
 
-    pub fn create_external<T>(self, value: Box<T>, finalize: NapiFinalize) -> Result<NapiValue> {
+    pub fn create_tagged_external<T>(
+        self,
+        value: Box<T>,
+        finalize: NapiFinalize,
+        tag: &NapiTypeTag,
+    ) -> Result<NapiValue> {
         let raw = Box::into_raw(value).cast::<c_void>();
         let mut out = ptr::null_mut();
         // SAFETY: `raw` is a heap allocation owned by the JS external; freed if creation fails.
@@ -515,12 +561,21 @@ impl Env {
             drop(unsafe { Box::from_raw(raw.cast::<T>()) });
             Self::check(status, "napi_create_external")?;
         }
+        // SAFETY: `out` is a freshly created N-API External; `tag` is a valid type tag.
+        let tag_status = unsafe { napi_type_tag_object(self.0, out, tag) };
+        Self::check(tag_status, "napi_type_tag_object")?;
         Ok(out)
     }
 
-    pub fn get_external_ptr<T>(self, val: NapiValue) -> Result<*mut T> {
+    pub fn get_tagged_external_ptr<T>(self, val: NapiValue, tag: &NapiTypeTag) -> Result<*mut T> {
+        let mut matches = false;
+        // SAFETY: `val`, `tag`, and `matches` are valid for the call.
+        let tag_status = unsafe { napi_check_object_type_tag(self.0, val, tag, &mut matches) };
+        if tag_status != NapiStatus::Ok || !matches {
+            bail!("invalid native DiskHandle external (type tag mismatch)");
+        }
         let mut raw = ptr::null_mut();
-        // SAFETY: `val` and `raw` are valid for the call.
+        // SAFETY: `val` matched this addon's unique `NapiTypeTag` above.
         let status = unsafe { napi_get_value_external(self.0, val, &mut raw) };
         Self::check(status, "napi_get_value_external")?;
         if raw.is_null() {

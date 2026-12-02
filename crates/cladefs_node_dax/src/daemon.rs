@@ -238,30 +238,38 @@ pub enum DiskBackend {
 
 impl DiskBackend {
     /// Opens a [`BlockDevice`] over an [`EmbeddedCell`], initializing its logical size to
-    /// `initial_size` if the cell is brand new (`blocks.size() == 0`).
+    /// `initial_size` if the cell is brand new (`blocks.size() == 0`). When `read_only` is true
+    /// and `initial_size` is `None`, opens via [`BlockDevice::open_read_only`] to avoid writer
+    /// recovery mutations.
     pub fn from_embedded(
         daemon: Daemon,
         cell: Arc<EmbeddedCell>,
         initial_size: Option<u64>,
+        read_only: bool,
     ) -> Result<Self> {
         let device = cell.cached_device().context("creating cached OpenCellDevice")?;
-        let blocks = BlockDevice::open(
-            DeviceHolder::new(device),
-            block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
-        )
-        .context("opening BlockDevice over embedded cell")?;
-        // Match cladefsd F_DISK compaction threshold to minimize read-back churn on random writes.
-        blocks.set_sparse_denom(8);
-        let current = blocks.size()?;
-        if current == 0
-            && let Some(size) = initial_size
-        {
-            ensure!(
-                size > 0 && size.is_multiple_of(4096),
-                "initial disk size must be a positive multiple of 4096"
-            );
-            blocks.resize(size)?;
-            blocks.flush()?;
+        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
+        let blocks = if read_only && initial_size.is_none() {
+            BlockDevice::open_read_only(DeviceHolder::new(device), opts)
+                .context("opening read-only BlockDevice over embedded cell")?
+        } else {
+            BlockDevice::open(DeviceHolder::new(device), opts)
+                .context("opening BlockDevice over embedded cell")?
+        };
+        if !read_only {
+            // Match cladefsd F_DISK compaction threshold to minimize read-back churn on random writes.
+            blocks.set_sparse_denom(8);
+            let current = blocks.size()?;
+            if current == 0
+                && let Some(size) = initial_size
+            {
+                ensure!(
+                    size > 0 && size.is_multiple_of(4096),
+                    "initial disk size must be a positive multiple of 4096"
+                );
+                blocks.resize(size)?;
+                blocks.flush()?;
+            }
         }
         Ok(Self::Embedded { daemon, cell, blocks })
     }
@@ -272,25 +280,31 @@ impl DiskBackend {
         client: Arc<CellClient>,
         socket: PathBuf,
         initial_size: Option<u64>,
+        read_only: bool,
     ) -> Result<Self> {
         let device =
             DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over client")?;
-        let blocks = BlockDevice::open(
-            DeviceHolder::new(device),
-            block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
-        )
-        .context("opening BlockDevice over external cladefsd cell")?;
-        blocks.set_sparse_denom(8);
-        let current = blocks.size()?;
-        if current == 0
-            && let Some(size) = initial_size
-        {
-            ensure!(
-                size > 0 && size.is_multiple_of(4096),
-                "initial disk size must be a positive multiple of 4096"
-            );
-            blocks.resize(size)?;
-            blocks.flush()?;
+        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
+        let blocks = if read_only && initial_size.is_none() {
+            BlockDevice::open_read_only(DeviceHolder::new(device), opts)
+                .context("opening read-only BlockDevice over external cladefsd cell")?
+        } else {
+            BlockDevice::open(DeviceHolder::new(device), opts)
+                .context("opening BlockDevice over external cladefsd cell")?
+        };
+        if !read_only {
+            blocks.set_sparse_denom(8);
+            let current = blocks.size()?;
+            if current == 0
+                && let Some(size) = initial_size
+            {
+                ensure!(
+                    size > 0 && size.is_multiple_of(4096),
+                    "initial disk size must be a positive multiple of 4096"
+                );
+                blocks.resize(size)?;
+                blocks.flush()?;
+            }
         }
         Ok(Self::External { client, blocks, socket })
     }
@@ -376,6 +390,10 @@ impl DiskBackend {
                     .map_err(|errno| anyhow::anyhow!("making cell version: {errno}"))
             }
             Self::External { client, blocks, .. } => {
+                ensure!(
+                    keep_last.is_none(),
+                    "keepLast retention is not supported over external cladefsd connections"
+                );
                 blocks.flush().context("flushing BlockDevice before external make_version")?;
                 // Seal any uncommitted dying frees left by BlockDevice::flush so `cladefsd` sees
                 // `open_cell.is_quiescent() == true` before minting the immutable version.
@@ -422,12 +440,12 @@ pub fn create_disk_cell_with_socket(
             })?
             .create_disk_cell(tenant, capacity)
             .map_err(|err| anyhow::anyhow!("creating external disk cell: {err:#}"))?;
-        return DiskBackend::from_external(Arc::new(client), sock, Some(disk_size));
+        return DiskBackend::from_external(Arc::new(client), sock, Some(disk_size), false);
     }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.create_embedded(tenant, capacity, Kind::Disk))
         .map_err(|err| anyhow::anyhow!("creating disk cell: {err:#}"))?;
-    DiskBackend::from_embedded(daemon, cell, Some(disk_size))
+    DiskBackend::from_embedded(daemon, cell, Some(disk_size), false)
 }
 
 /// Creates a new `Kind::Disk` cell using the default backend (external socket if connected, else
@@ -437,7 +455,11 @@ pub fn create_disk_cell(tenant: u64, capacity: u64, disk_size: u64) -> Result<Di
 }
 
 /// Opens an existing `Kind::Disk` cell on an external `cladefsd` Unix socket or embedded daemon.
-pub fn open_disk_cell_with_socket(socket: Option<&Path>, cell_id: CellId) -> Result<DiskBackend> {
+pub fn open_disk_cell_with_socket(
+    socket: Option<&Path>,
+    cell_id: CellId,
+    read_only: bool,
+) -> Result<DiskBackend> {
     if let Some(sock) = resolve_socket(socket) {
         let client = DaemonConnection::connect(&sock)
             .map_err(|err| {
@@ -445,17 +467,17 @@ pub fn open_disk_cell_with_socket(socket: Option<&Path>, cell_id: CellId) -> Res
             })?
             .open_cell(cell_id)
             .map_err(|err| anyhow::anyhow!("opening external disk cell {cell_id}: {err:#}"))?;
-        return DiskBackend::from_external(Arc::new(client), sock, None);
+        return DiskBackend::from_external(Arc::new(client), sock, None, read_only);
     }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.open_embedded(cell_id))
         .map_err(|err| anyhow::anyhow!("opening disk cell {cell_id}: {err:#}"))?;
-    DiskBackend::from_embedded(daemon, cell, None)
+    DiskBackend::from_embedded(daemon, cell, None, read_only)
 }
 
 /// Opens an existing `Kind::Disk` cell using the default backend.
 pub fn open_disk_cell(cell_id: CellId) -> Result<DiskBackend> {
-    open_disk_cell_with_socket(None, cell_id)
+    open_disk_cell_with_socket(None, cell_id, false)
 }
 
 /// Forks an immutable `CellVersion` into a new writable `BlockDevice` cell on an external
@@ -465,6 +487,7 @@ pub fn fork_disk_cell_with_socket(
     tenant: u64,
     from: CellVersion,
     capacity: u64,
+    read_only: bool,
 ) -> Result<DiskBackend> {
     if let Some(sock) = resolve_socket(socket) {
         let client = DaemonConnection::connect(&sock)
@@ -473,18 +496,18 @@ pub fn fork_disk_cell_with_socket(
             })?
             .open_forked_cell(tenant, from, capacity)
             .map_err(|err| anyhow::anyhow!("forking external disk cell from {from:?}: {err:#}"))?;
-        return DiskBackend::from_external(Arc::new(client), sock, None);
+        return DiskBackend::from_external(Arc::new(client), sock, None, read_only);
     }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.fork_embedded(tenant, from, capacity))
         .map_err(|err| anyhow::anyhow!("forking disk cell from {from:?}: {err:#}"))?;
-    DiskBackend::from_embedded(daemon, cell, None)
+    DiskBackend::from_embedded(daemon, cell, None, read_only)
 }
 
 /// Forks an immutable `CellVersion` into a new writable `BlockDevice` cell using the default
 /// backend.
 pub fn fork_disk_cell(tenant: u64, from: CellVersion, capacity: u64) -> Result<DiskBackend> {
-    fork_disk_cell_with_socket(None, tenant, from, capacity)
+    fork_disk_cell_with_socket(None, tenant, from, capacity, false)
 }
 
 /// Imports an OCI layout, tar archive, host directory, or raw sparse disk image into a new

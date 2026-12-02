@@ -8,14 +8,17 @@ use crate::daemon::{
     self, DiskBackend, LocalDaemonOptions, create_disk_cell_with_socket,
     fork_disk_cell_with_socket, import_disk_cell, open_disk_cell_with_socket,
 };
-use crate::dax::{AttachConfig, DaxAttachment, external_memory_deleter, reserve_external_memory64};
+use crate::dax::{
+    AttachConfig, DaxAttachment, external_memory_deleter, registered_external_memory_ram_limit,
+    reserve_external_memory64,
+};
 use crate::dax_ffi::{
     NapiEnv, NapiValue, NodeWasmMemorySpan, node_wasm_dax_attach,
     node_wasm_dax_create_external_memory64, node_wasm_dax_detach, node_wasm_dax_get_span,
     node_wasm_dax_rearm_dirty,
 };
 use crate::napi::{
-    Env, NAPI_VERSION, NapiCallbackInfo, NapiRef, NapiStatus, napi_create_reference,
+    Env, NAPI_VERSION, NapiCallbackInfo, NapiRef, NapiStatus, NapiTypeTag, napi_create_reference,
     napi_delete_reference, napi_get_reference_value, wrap_callback,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,6 +29,10 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Unique 128-bit N-API type tag identifying `DiskHandle` externals created by this addon.
+const DISK_HANDLE_TYPE_TAG: NapiTypeTag =
+    NapiTypeTag { lower: 0x636c_6164_6566_7364, upper: 0x4441_5868_616e_646c };
 
 /// Native disk object wrapped inside a JS N-API external.
 struct DiskHandle {
@@ -47,12 +54,16 @@ impl DiskHandle {
             // SAFETY: `memory_ref` is a valid N-API reference created during `attachMemory`.
             let status = unsafe { napi_get_reference_value(env.0, attached.memory_ref, &mut mem) };
             if status == NapiStatus::Ok && !mem.is_null() {
-                // SAFETY: Detaches V8 DAX hooks BEFORE dropping `attached.dax` (state_table,
-                // dirty_list, dirty_count, fault_ctx).
+                // SAFETY: Detaches V8 DAX hooks BEFORE revoking mappings and dropping
+                // `attached.dax` (state_table, dirty_list, dirty_count, fault_ctx).
                 unsafe {
                     node_wasm_dax_detach(env.0, mem);
                 }
             }
+            // Revoke all shared arena mappings (`PROT_NONE`), synchronously drain external
+            // `cladefsd` receiver callbacks, and drop pins BEFORE releasing our strong reference
+            // to `memory`.
+            attached.dax.revoke_window();
             // SAFETY: Releases our strong N-API reference to the `WebAssembly.Memory`.
             unsafe {
                 let _ = napi_delete_reference(env.0, attached.memory_ref);
@@ -91,16 +102,16 @@ impl DiskHandle {
         if self.closed {
             return Ok(());
         }
-        let commit_res = if commit_dirty && !self.read_only && self.attachment.is_some() {
-            self.commit_in_env(env).map(|_| ())
-        } else {
-            Ok(())
-        };
+        // Flush/commit BOTH attached AND unattached writable handles when requested, and leave
+        // the handle open/retryable if commit fails (never detaching or dropping the writeback
+        // batch on error).
+        if commit_dirty && !self.read_only {
+            self.commit_in_env(env)?;
+        }
         self.detach_in_env(env);
         let close_res =
             if let Some(backend) = self.backend.take() { backend.close() } else { Ok(()) };
         self.closed = true;
-        commit_res?;
         close_res
     }
 }
@@ -148,7 +159,11 @@ fn make_disk_external(env: Env, backend: DiskBackend, read_only: bool) -> Result
         read_only,
         closed: false,
     });
-    env.create_external(handle, Some(finalize_disk_handle))
+    env.create_tagged_external(handle, Some(finalize_disk_handle), &DISK_HANDLE_TYPE_TAG)
+}
+
+fn get_disk_handle_ptr(env: Env, val: NapiValue) -> Result<*mut DiskHandle> {
+    env.get_tagged_external_ptr::<DiskHandle>(val, &DISK_HANDLE_TYPE_TAG)
 }
 
 /// `startDaemon(options)`
@@ -398,7 +413,8 @@ unsafe extern "C" fn js_open_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -> 
             None => None,
         };
 
-        let backend = open_disk_cell_with_socket(socket.as_deref(), CellId { tenant, id: cell })?;
+        let backend =
+            open_disk_cell_with_socket(socket.as_deref(), CellId { tenant, id: cell }, read_only)?;
         let cell_id = backend.cell_id();
         let actual_size = backend.blocks().size()?;
         let handle = make_disk_external(env, backend, read_only)?;
@@ -454,6 +470,7 @@ unsafe extern "C" fn js_fork_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -> 
             tenant,
             CellVersion { tenant: from_tenant, cell: from_cell, version: from_version },
             capacity,
+            read_only,
         )?;
         let cell_id = backend.cell_id();
         let actual_size = backend.blocks().size()?;
@@ -532,27 +549,17 @@ unsafe extern "C" fn js_import_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -
     })
 }
 
-/// `diskAttachMemory(handle, memory, { ramLimit, physBase, windowLen, totalBytes?, privateBudgetBytes? })`
+/// `diskAttachMemory(handle, memory, { ramLimit?, physBase, windowLen, totalBytes?, privateBudgetBytes?, dirtyCap? })`
 unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<3>(info)?;
         ensure!(argc >= 3, "diskAttachMemory(handle, memory, opts) requires 3 args");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
-        // SAFETY: Valid `DiskHandle` owned by N-API external, accessed synchronously on JS thread.
-        let handle = unsafe { &mut *handle_ptr };
-        ensure!(!handle.closed, "disk handle is closed");
-        ensure!(handle.attachment.is_none(), "disk is already attached to a WebAssembly.Memory");
-
         let memory = argv[1];
         let opts = argv[2];
 
-        let mut span = NodeWasmMemorySpan::default();
-        // SAFETY: Queries raw span from V8 for `memory`.
-        let got_span = unsafe { node_wasm_dax_get_span(env.0, memory, &mut span) };
-        ensure!(got_span, "memory must be a WebAssembly.Memory");
-        ensure!(span.is_memory64, "memory must be a memory64 WebAssembly.Memory");
-        ensure!(!span.data.is_null(), "WebAssembly.Memory has null backing pointer");
-
+        // Decode ALL JS option properties FIRST (before borrowing `DiskHandle` or querying V8's
+        // backing span) so JS property getters cannot reenter the addon or mutate state while a
+        // mutable borrow or cached span is live.
         let phys_base = env.get_u64(
             env.get_opt_prop(opts, "physBase")?.context("attachMemory: physBase is required")?,
             "physBase",
@@ -561,13 +568,13 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
             env.get_opt_prop(opts, "windowLen")?.context("attachMemory: windowLen is required")?,
             "windowLen",
         )?;
-        let ram_limit = match env.get_opt_prop(opts, "ramLimit")? {
-            Some(v) => env.get_u64(v, "ramLimit")?,
-            None => phys_base,
+        let requested_ram_limit = match env.get_opt_prop(opts, "ramLimit")? {
+            Some(v) => Some(env.get_u64(v, "ramLimit")?),
+            None => None,
         };
-        let total_bytes = match env.get_opt_prop(opts, "totalBytes")? {
-            Some(v) => env.get_u64(v, "totalBytes")?,
-            None => span.byte_length as u64,
+        let requested_total_bytes = match env.get_opt_prop(opts, "totalBytes")? {
+            Some(v) => Some(env.get_u64(v, "totalBytes")?),
+            None => None,
         };
         let private_budget_bytes = match env.get_opt_prop(opts, "privateBudgetBytes")? {
             Some(v) => env.get_u64(v, "privateBudgetBytes")?,
@@ -579,6 +586,40 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
             }
             None => None,
         };
+
+        // No JS callbacks execute past this point. Validate `DiskHandle` and fetch fresh span.
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
+        // SAFETY: Valid type-tagged `DiskHandle` accessed synchronously on JS thread, with no JS
+        // reentrancy below.
+        let handle = unsafe { &mut *handle_ptr };
+        ensure!(!handle.closed, "disk handle is closed");
+        ensure!(handle.attachment.is_none(), "disk is already attached to a WebAssembly.Memory");
+
+        let mut span = NodeWasmMemorySpan::default();
+        // SAFETY: Queries fresh raw span from V8 for `memory`.
+        let got_span = unsafe { node_wasm_dax_get_span(env.0, memory, &mut span) };
+        ensure!(got_span, "memory must be a WebAssembly.Memory");
+        ensure!(span.is_memory64, "memory must be a memory64 WebAssembly.Memory");
+        ensure!(!span.data.is_null(), "WebAssembly.Memory has null backing pointer");
+
+        // Bind `ramLimit` to the backing store's actual RW prefix recorded at allocation time so
+        // callers can never accidentally expose the `[ramBytes, physBase)` `PROT_NONE` guard hole
+        // as unchecked RAM.
+        let base_ptr = span.data.cast::<u8>();
+        let registered_ram = registered_external_memory_ram_limit(base_ptr);
+        let ram_limit = match (requested_ram_limit, registered_ram) {
+            (Some(req), Some(actual)) => {
+                ensure!(
+                    req <= actual,
+                    "ramLimit ({req:#x}) exceeds WebAssembly.Memory RW prefix ({actual:#x})"
+                );
+                req
+            }
+            (None, Some(actual)) => actual,
+            (Some(req), None) => req,
+            (None, None) => phys_base,
+        };
+        let total_bytes = requested_total_bytes.unwrap_or(span.byte_length as u64);
         ensure!(
             total_bytes <= span.byte_capacity as u64,
             "totalBytes ({total_bytes}) exceeds WebAssembly.Memory capacity ({})",
@@ -587,26 +628,31 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
 
         let backend = Arc::clone(handle.backend.as_ref().context("disk handle is closed")?);
         let disk_size = backend.blocks().size()?;
-        let dax = DaxAttachment::new(
-            backend,
-            span.data.cast::<u8>(),
-            AttachConfig {
-                ram_limit,
-                phys_base,
-                window_len,
-                total_bytes,
-                disk_size,
-                read_only: handle.read_only,
-                private_budget_bytes,
-                dirty_cap,
-            },
-        )?;
+        // SAFETY: `base_ptr` belongs to `memory` (`byte_capacity >= total_bytes`), and we hold a
+        // strong `napi_ref` to `memory` until `node_wasm_dax_detach` + `dax.revoke_window()` run.
+        let dax = unsafe {
+            DaxAttachment::new(
+                backend,
+                base_ptr,
+                AttachConfig {
+                    ram_limit,
+                    phys_base,
+                    window_len,
+                    total_bytes,
+                    disk_size,
+                    read_only: handle.read_only,
+                    private_budget_bytes,
+                    dirty_cap,
+                },
+            )
+        }?;
 
         let ffi_opts = dax.ffi_options();
-        // SAFETY: `dax` is heap-boxed with stable addresses and will stay alive until
-        // `node_wasm_dax_detach` is called in `detach_in_env`.
+        // SAFETY: `dax` is heap-allocated (`Arc`) with stable addresses and stays alive until
+        // `node_wasm_dax_detach` completes in `detach_in_env`.
         let attached = unsafe { node_wasm_dax_attach(env.0, memory, &ffi_opts) };
         if !attached {
+            dax.revoke_window();
             bail!(
                 "node_wasm_dax_attach failed (ramLimit={ram_limit:#x}, physBase={phys_base:#x}, windowLen={window_len:#x}, totalBytes={total_bytes:#x})"
             );
@@ -616,10 +662,11 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
         // SAFETY: Creates a strong reference (refcount=1) to keep `memory` alive while attached.
         let ref_status = unsafe { napi_create_reference(env.0, memory, 1, &mut memory_ref) };
         if ref_status != NapiStatus::Ok {
-            // SAFETY: Clean up V8 attachment if creating the N-API reference failed.
+            // SAFETY: Clean up V8 attachment and revoke window if creating the N-API ref failed.
             unsafe {
                 node_wasm_dax_detach(env.0, memory);
             }
+            dax.revoke_window();
             Env::check(ref_status, "napi_create_reference")?;
         }
 
@@ -633,7 +680,7 @@ unsafe extern "C" fn js_disk_commit(env: NapiEnv, info: NapiCallbackInfo) -> Nap
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<1>(info)?;
         ensure!(argc >= 1, "diskCommit(handle) requires 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         let pages = handle.commit_in_env(env)?;
@@ -646,7 +693,7 @@ unsafe extern "C" fn js_disk_unmap(env: NapiEnv, info: NapiCallbackInfo) -> Napi
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<3>(info)?;
         ensure!(argc >= 3, "diskUnmap(handle, off, len) requires 3 args");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         ensure!(!handle.closed, "disk handle is closed");
@@ -668,7 +715,7 @@ unsafe extern "C" fn js_disk_resize(env: NapiEnv, info: NapiCallbackInfo) -> Nap
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<2>(info)?;
         ensure!(argc >= 2, "diskResize(handle, newSize) requires 2 args");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         ensure!(!handle.closed, "disk handle is closed");
@@ -690,7 +737,7 @@ unsafe extern "C" fn js_disk_reclaim(env: NapiEnv, info: NapiCallbackInfo) -> Na
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<2>(info)?;
         ensure!(argc >= 1, "diskReclaim(handle, maxPages?) requires at least 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         ensure!(!handle.closed, "disk handle is closed");
@@ -712,7 +759,7 @@ unsafe extern "C" fn js_disk_make_version(env: NapiEnv, info: NapiCallbackInfo) 
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<2>(info)?;
         ensure!(argc >= 1, "diskMakeVersion(handle, keepLast?) requires at least 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         ensure!(!handle.closed, "disk handle is closed");
@@ -733,36 +780,45 @@ unsafe extern "C" fn js_disk_make_version(env: NapiEnv, info: NapiCallbackInfo) 
     })
 }
 
-/// `diskWrite(handle, offset, bytes)` — direct write into `BlockDevice` (useful for seeding before
-/// attaching or making a base version).
+/// `diskWrite(handle, offset, bytes)` — direct write into `BlockDevice` (only permitted while
+/// detached from `WebAssembly.Memory`).
 unsafe extern "C" fn js_disk_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<3>(info)?;
         ensure!(argc >= 3, "diskWrite(handle, offset, bytes) requires 3 args");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
-        // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
+        let offset = env.get_u64(argv[1], "offset")?;
+        let bytes = env.get_bytes_slice(argv[2])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
+        // SAFETY: Valid type-tagged `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         ensure!(!handle.closed, "disk handle is closed");
         ensure!(!handle.read_only, "cannot write to a read-only DAX disk");
-        let offset = env.get_u64(argv[1], "offset")?;
-        let bytes = env.get_bytes_slice(argv[2])?;
+        ensure!(
+            handle.attachment.is_none(),
+            "cannot call direct diskWrite while attached to WebAssembly.Memory; detach first"
+        );
         let backend = handle.backend.as_ref().context("disk handle is closed")?;
         backend.blocks().write(offset, bytes)?;
         env.undefined()
     })
 }
 
-/// `diskRead(handle, offset, outBytes) -> bytesRead`
+/// `diskRead(handle, offset, outBytes) -> bytesRead` — direct read from `BlockDevice` (only
+/// permitted while detached from `WebAssembly.Memory`).
 unsafe extern "C" fn js_disk_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<3>(info)?;
         ensure!(argc >= 3, "diskRead(handle, offset, outBytes) requires 3 args");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
-        // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
-        let handle = unsafe { &mut *handle_ptr };
-        ensure!(!handle.closed, "disk handle is closed");
         let offset = env.get_u64(argv[1], "offset")?;
         let buf = env.get_bytes_slice_mut(argv[2])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
+        // SAFETY: Valid type-tagged `DiskHandle` accessed synchronously on JS thread.
+        let handle = unsafe { &mut *handle_ptr };
+        ensure!(!handle.closed, "disk handle is closed");
+        ensure!(
+            handle.attachment.is_none(),
+            "cannot call direct diskRead while attached to WebAssembly.Memory; detach first"
+        );
         let backend = handle.backend.as_ref().context("disk handle is closed")?;
         let read = backend.blocks().read(offset, buf)?;
         env.f64(read as f64)
@@ -774,7 +830,7 @@ unsafe extern "C" fn js_disk_stats(env: NapiEnv, info: NapiCallbackInfo) -> Napi
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<1>(info)?;
         ensure!(argc >= 1, "diskStats(handle) requires 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &*handle_ptr };
         let stats = match handle.attachment.as_ref() {
@@ -808,7 +864,7 @@ unsafe extern "C" fn js_disk_detach(env: NapiEnv, info: NapiCallbackInfo) -> Nap
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<1>(info)?;
         ensure!(argc >= 1, "diskDetach(handle) requires 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         handle.detach_in_env(env);
@@ -821,7 +877,7 @@ unsafe extern "C" fn js_disk_close(env: NapiEnv, info: NapiCallbackInfo) -> Napi
     wrap_callback(env, |env| {
         let (argv, argc) = env.get_args::<2>(info)?;
         ensure!(argc >= 1, "diskClose(handle, commitDirty?) requires at least 1 arg");
-        let handle_ptr = env.get_external_ptr::<DiskHandle>(argv[0])?;
+        let handle_ptr = get_disk_handle_ptr(env, argv[0])?;
         // SAFETY: Valid `DiskHandle` accessed synchronously on JS thread.
         let handle = unsafe { &mut *handle_ptr };
         let commit_dirty =

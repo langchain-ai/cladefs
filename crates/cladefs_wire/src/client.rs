@@ -70,6 +70,43 @@ pub trait CustomStage: Send + Sync {
     }
 }
 
+/// Detachable slot holding the active [`CustomStage`] for a [`CellClient`] so a custom DAX
+/// attachment can cleanly drain receiver callbacks on detach, roll back on partial setup failure,
+/// and reattach to the same-sized `cladefsd` window.
+struct CustomStageSlot {
+    size: u64,
+    budget: usize,
+    active: Mutex<Option<Arc<dyn CustomStage>>>,
+}
+
+impl CustomStageSlot {
+    fn new(stage: Arc<dyn CustomStage>) -> Self {
+        let size = stage.size();
+        let budget = stage.budget();
+        Self { size, budget, active: Mutex::new(Some(stage)) }
+    }
+
+    fn current(&self) -> Option<Arc<dyn CustomStage>> {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn take(&self) -> Option<Arc<dyn CustomStage>> {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn set_if_empty(&self, stage: Arc<dyn CustomStage>) -> Result<(), Errno> {
+        if stage.size() != self.size {
+            return Err(Errno::EINVAL);
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        *active = Some(stage);
+        Ok(())
+    }
+}
+
 /// Platform (`HvfStage` / `Arc<UffdSecondStage>`) or custom (`CustomStage`) second stage held by a
 /// [`CellClient`].
 enum WindowStage {
@@ -77,21 +114,21 @@ enum WindowStage {
     Platform(PlatformStage),
     #[cfg(target_os = "linux")]
     Platform(Arc<PlatformStage>),
-    Custom(Arc<dyn CustomStage>),
+    Custom(Arc<CustomStageSlot>),
 }
 
 impl WindowStage {
     fn size(&self) -> u64 {
         match self {
             Self::Platform(s) => s.size(),
-            Self::Custom(s) => s.size(),
+            Self::Custom(s) => s.size,
         }
     }
 
     fn budget(&self) -> usize {
         match self {
             Self::Platform(s) => s.budget(),
-            Self::Custom(s) => s.budget(),
+            Self::Custom(s) => s.current().map_or(s.budget, |c| c.budget()),
         }
     }
 
@@ -105,14 +142,14 @@ impl WindowStage {
     fn installed(&self) -> u64 {
         match self {
             Self::Platform(s) => s.installed(),
-            Self::Custom(s) => s.installed(),
+            Self::Custom(s) => s.current().map_or(0, |c| c.installed()),
         }
     }
 
     fn private_pages(&self) -> u64 {
         match self {
             Self::Platform(s) => s.private_pages(),
-            Self::Custom(s) => s.private_pages(),
+            Self::Custom(s) => s.current().map_or(0, |c| c.private_pages()),
         }
     }
 
@@ -154,35 +191,55 @@ impl WindowStage {
     fn release(&self) {
         match self {
             Self::Platform(s) => s.release(),
-            Self::Custom(s) => s.release(),
+            Self::Custom(s) => {
+                if let Some(c) = s.take() {
+                    c.release();
+                }
+            }
         }
     }
 
     fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
         match self {
             Self::Platform(s) => s.map(offset, phys, len),
-            Self::Custom(s) => s.map(offset, phys, len),
+            Self::Custom(s) => {
+                if let Some(c) = s.current() {
+                    c.map(offset, phys, len);
+                }
+            }
         }
     }
 
     fn unmap(&self, offset: u64, len: u64, private: Private) {
         match self {
             Self::Platform(s) => s.unmap(offset, len, private),
-            Self::Custom(s) => s.unmap(offset, len, private),
+            Self::Custom(s) => {
+                if let Some(c) = s.current() {
+                    c.unmap(offset, len, private);
+                }
+            }
         }
     }
 
     fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
         match self {
             Self::Platform(s) => s.remap(offset, len, private, anew),
-            Self::Custom(s) => s.remap(offset, len, private, anew),
+            Self::Custom(s) => {
+                if let Some(c) = s.current() {
+                    c.remap(offset, len, private, anew);
+                }
+            }
         }
     }
 
     fn window_mapped(&self, offset: u64, len: u64) {
         match self {
             Self::Platform(s) => s.window_mapped(offset, len),
-            Self::Custom(s) => s.window_mapped(offset, len),
+            Self::Custom(s) => {
+                if let Some(c) = s.current() {
+                    c.window_mapped(offset, len);
+                }
+            }
         }
     }
 }
@@ -1129,6 +1186,9 @@ impl CellClient {
     /// Attaches a custom cross-platform DAX second stage (e.g. `cladefs_node_dax`'s V8 `memory64`
     /// stage) to this cell's `cladefsd` connection so `cladefsd` serves `STAGE_MAP`, `STAGE_REMAP`,
     /// and `STAGE_UNMAP` directly out of its shared `ExtentCache` and arena FDs.
+    ///
+    /// Rolls back cleanly if setup fails partway, and supports detaching
+    /// ([`Self::detach_custom_window`]) and reattaching a same-sized custom stage.
     pub fn attach_custom_window(&self, stage: Arc<dyn CustomStage>) -> Result<(), Error> {
         let mut faults = self.faults.lock().unwrap();
         if faults.is_some() {
@@ -1136,16 +1196,68 @@ impl CellClient {
         }
         let size = stage.size();
         let budget = stage.budget() as u64;
-        let wrapped = Arc::new(WindowStage::Custom(stage));
-        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
-        self.copying.store(true, Ordering::Release);
-        let faults_of =
-            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
-        self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        self.start_window_worker(wrapped, faults_of)?;
+
+        let (wrapped, slot) = if let Some(existing) = self.client.stage.get() {
+            let WindowStage::Custom(slot) = &**existing else {
+                return Err(Error::new(Errno::EEXIST));
+            };
+            slot.set_if_empty(stage).map_err(Error::new)?;
+            (Arc::clone(existing), Arc::clone(slot))
+        } else {
+            let slot = Arc::new(CustomStageSlot::new(stage));
+            let wrapped = Arc::new(WindowStage::Custom(Arc::clone(&slot)));
+            self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
+            (wrapped, slot)
+        };
+
+        if self.window_faults.get().is_none() {
+            if let Err(err) =
+                self.client.request_blocking(&Request::Window { size, copying: true, budget })
+            {
+                slot.take();
+                return Err(Error::from(err));
+            }
+            self.copying.store(true, Ordering::Release);
+            let faults_of =
+                Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
+            if let Err(err) = self.start_window_worker(wrapped, faults_of.clone()) {
+                let _ = self.unmap_window_for_release(size);
+                slot.take();
+                return Err(err);
+            }
+            let _ = self.window_faults.set(faults_of);
+        }
+
         *faults = Some(FaultHandle::External);
         Ok(())
+    }
+
+    /// Detaches the active [`CustomStage`], unmaps all pages in `cladefsd` and completes a
+    /// synchronous round-trip so every receiver-thread callback has finished and been ACKed before
+    /// returning. Allows a subsequent same-sized [`Self::attach_custom_window`].
+    pub fn detach_custom_window(&self) -> Result<(), Error> {
+        let mut faults = self.faults.lock().unwrap();
+        if !matches!(*faults, Some(FaultHandle::External)) {
+            return Ok(());
+        }
+        let size = if let Some(existing) = self.client.stage.get() {
+            if let WindowStage::Custom(slot) = &**existing {
+                if let Some(old) = slot.take() {
+                    old.release();
+                }
+                Some(slot.size)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let res = match size {
+            Some(len) => self.unmap_window_for_release(len).map_err(Error::from),
+            None => Ok(()),
+        };
+        *faults = None;
+        res
     }
 
     /// Faults the window's page at `offset` in through the daemon, as a guest's access would:

@@ -660,6 +660,17 @@ async function main() {
         assert.equal(extDisk.commit(), 1);
         assert.ok(extDisk.reclaim() > 0);
         assert.equal(BigInt.asUintN(64, extVm.ex.load64(baseAddr + 0n)), 0x54a7_edca_c4e0_0001n);
+
+        // External keepLast must fail explicitly rather than being silently ignored (#2537)
+        assert.throws(() => extDisk.makeVersion(3), /keepLast/i);
+
+        // External detach + reattach on the SAME disk handle must succeed cleanly (#2536)
+        extDisk.detach();
+        const extMem2 = CladefsDaxDisk.createMemory(RAM_BYTES, PHYS_BASE + WINDOW_LEN);
+        extDisk.attachMemory(extMem2, { physBase: PHYS_BASE, windowLen: WINDOW_LEN });
+        const extInst2 = new WebAssembly.Instance(wasmModule, { env: { mem: extMem2 } });
+        assert.equal(BigInt.asUintN(64, extInst2.exports.load64(baseAddr + 0n)), 0x54a7_edca_c4e0_0001n);
+
         extDisk.close();
         embRef.close();
 
@@ -681,6 +692,66 @@ async function main() {
         disconnectDaemon();
         rmSync(sockPath, { force: true });
       }
+    }
+
+    // =========================================================================
+    // 5. Review 412 safety & API boundary regression checks
+    // =========================================================================
+    {
+      // 5a. Unattached write + default close() flushes cleanly (#2535)
+      const unatt = CladefsDaxDisk.create({
+        capacity: CELL_CAPACITY,
+        diskSize: 64 * 1024,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      const unattId = unatt.cellId;
+      const seed = Buffer.alloc(4096, 0x5c);
+      unatt.write(0, seed);
+      // SharedArrayBuffer-backed TypedArray must be rejected for direct I/O (#2546)
+      const sabView = new Uint8Array(new SharedArrayBuffer(4096));
+      assert.throws(() => unatt.write(0, sabView), /SharedArrayBuffer/i);
+      assert.throws(() => unatt.read(0, sabView), /SharedArrayBuffer/i);
+      unatt.close(); // default commitDirty=true must flush unattached writes!
+
+      const checkUnatt = CladefsDaxDisk.open({
+        tenant: unattId.tenant,
+        cell: unattId.cell,
+        readOnly: true,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      const readBack = Buffer.alloc(4096);
+      assert.equal(checkUnatt.read(0, readBack), 4096);
+      assert.equal(readBack[0], 0x5c);
+
+      // 5b. ramLimit exceeding actual allocated ramBytes must be rejected (#2543)
+      const guardMem = CladefsDaxDisk.createMemory(RAM_BYTES, PHYS_BASE + WINDOW_LEN);
+      assert.throws(
+        () => checkUnatt.attachMemory(guardMem, { ramLimit: PHYS_BASE, physBase: PHYS_BASE, windowLen: WINDOW_LEN }),
+        /exceeds WebAssembly\.Memory RW prefix/i
+      );
+
+      // Attach cleanly (ramLimit auto-derived from backing store's actual RAM_BYTES!)
+      checkUnatt.attachMemory(guardMem, { physBase: PHYS_BASE, windowLen: WINDOW_LEN });
+
+      // 5c. Direct disk.read / disk.write rejected while attached (#2544)
+      assert.throws(() => checkUnatt.read(0, readBack), /while attached/i);
+
+      // 5d. Duplicate attachment of a second disk onto the same WebAssembly.Memory rejected (#2534)
+      const dupDisk = CladefsDaxDisk.fork({
+        from: v1,
+        capacity: CELL_CAPACITY,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      assert.throws(
+        () => dupDisk.attachMemory(guardMem, { physBase: PHYS_BASE, windowLen: WINDOW_LEN }),
+        /already has an active/i
+      );
+      dupDisk.close();
+      checkUnatt.close();
+      console.log('[test] 5 PASS: review-412 safety/boundary checks (unattached flush, SAB, ramLimit, attached I/O, dup attach)');
     }
 
     // Trigger GC if exposed, then drain & stop daemon cleanly.

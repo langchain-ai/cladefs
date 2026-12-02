@@ -129,7 +129,6 @@ export class CladefsDaxDisk {
   #attached = false;
   #closed = false;
   #privateBudgetBytes = 0;
-  #lastRamBytes;
 
   constructor(internal) {
     this.#handle = internal.handle;
@@ -212,7 +211,6 @@ export class CladefsDaxDisk {
 
   /** Reserve an external `memory64` `WebAssembly.Memory` sized for `ramBytes` and this disk. */
   createMemory(ramBytes, totalBytes = this.physBase + this.windowLen, shared = false) {
-    this.#lastRamBytes = ramBytes;
     return createExternalMemory64(ramBytes, totalBytes, shared);
   }
 
@@ -220,14 +218,15 @@ export class CladefsDaxDisk {
    * Attach this disk to a `memory64` `WebAssembly.Memory` using pure-Rust `fault_cb` and
    * `fast_wp_dirty_list = true`.
    *
-   * Defaults `ramLimit` to `opts.ramBytes ?? opts.ramLimit ?? this.#lastRamBytes ?? physBase`
-   * so the `[ramBytes, physBase)` `PROT_NONE` hole is guarded with `state_table = 0` (clean
-   * `WebAssembly.RuntimeError` OOB trap instead of `SIGSEGV`).
+   * When `opts.ramBytes` / `opts.ramLimit` is omitted, native `diskAttachMemory` automatically
+   * derives `ramLimit` from the backing store's actual RW prefix recorded at creation time (and
+   * rejects any explicit `ramLimit` exceeding it) so the `[ramBytes, physBase)` `PROT_NONE` hole
+   * is always guarded with `state_table = 0`.
    */
   attachMemory(memory, opts = {}) {
     const physBase = opts.physBase ?? this.physBase;
     const windowLen = opts.windowLen ?? this.windowLen;
-    const ramLimit = opts.ramBytes ?? opts.ramLimit ?? this.#lastRamBytes ?? physBase;
+    const ramLimit = opts.ramBytes ?? opts.ramLimit;
     const totalBytes = opts.totalBytes ?? physBase + windowLen;
     const privateBudgetBytes = opts.privateBudgetBytes ?? this.#privateBudgetBytes;
 
@@ -235,7 +234,7 @@ export class CladefsDaxDisk {
     this.windowLen = windowLen;
 
     native.diskAttachMemory(this.#handle, memory, {
-      ramLimit,
+      ...(ramLimit !== undefined ? { ramLimit } : {}),
       physBase,
       windowLen,
       totalBytes,
@@ -319,10 +318,10 @@ export class CladefsDaxDisk {
   /** Commit dirty pages (unless `opts.commit === false`), detach DAX from V8, and close the cell. */
   close(opts) {
     if (this.#closed) return;
+    const commitDirty = opts?.commit !== false;
+    native.diskClose(this.#handle, commitDirty);
     this.#closed = true;
     this.#attached = false;
     this.#memory = null;
-    const commitDirty = opts?.commit !== false;
-    native.diskClose(this.#handle, commitDirty);
   }
 }
