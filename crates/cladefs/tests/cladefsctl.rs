@@ -1458,6 +1458,11 @@ fn review_424_kms_pinning_registry_and_standalone_shred() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "format-bucket {flag} {bad_val} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(&raw_64_hex),
+            "rejected --master-key-id must never echo a raw master key to stderr: {stderr}"
+        );
     }
 
     // #2639 / #2660 / #2661: auto-pinning from [kms].url strips host-local keys=/ca= (including

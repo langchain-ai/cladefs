@@ -734,6 +734,13 @@ async fn rotate_master_key(
         .await
         .map_err(|err| format!("--rotate-master-key: reading bucket identity: {err}"))?
         .map(|id| id.number);
+    if own_num.is_none() && vars.has_numbered(bucket_cell::identity::ROOT) {
+        return Err(
+            "--rotate-master-key: bucket is unformatted while [buckets.1] / CLADEFSD_BUCKET_1_* \
+             overrides exist; run `cladefsctl format-bucket` first"
+                .to_owned(),
+        );
+    }
     let numbered = own_num.map(|n| vars.numbered(n));
     let effective = numbered.as_ref().unwrap_or(vars);
     let keys = MasterKeys::from_vars(effective)?.ok_or_else(|| {
@@ -742,8 +749,22 @@ async fn rotate_master_key(
              master key: the newest first, then those to rotate from"
         )
     })?;
-    let rotated = bucket_cell::bucket_kms::rotate_recorded(bucket, &keys).await;
-    let (rotated, recorded) = rotated.map_err(|err| format!("--rotate-master-key: {err}"))?;
+    // Bind registry publication to the identity used for key selection: when `own_num` was None,
+    // rotate existing KEK objects without touching the registry so a concurrent `format-bucket`
+    // cannot have its numbered pin overwritten by global keys (review 431 #2701).
+    let (rotated, recorded) = match own_num {
+        Some(_) => bucket_cell::bucket_kms::rotate_recorded(bucket, &keys)
+            .await
+            .map_err(|err| format!("--rotate-master-key: {err}"))?,
+        None => {
+            let rotated = bucket_cell::bucket_kms::rotate(&*bucket.own(), &keys)
+                .await
+                .map_err(|err| format!("--rotate-master-key: {err}"))?;
+            let recorded =
+                if rotated.refused.is_empty() { Recorded::Unrecorded } else { Recorded::Refused };
+            (rotated, recorded)
+        }
+    };
     let Rotated { rewrapped, newest, destroyed, refused } = rotated;
     eprintln!(
         "cladefs-gc: master key {}: rewrapped {rewrapped} tenants' KEKs, {newest} under it already, \

@@ -485,15 +485,22 @@ async fn shred_buckets_inner(
 
     // Determine whether the home bucket is under a named external KMS or a bucket KMS using the
     // same effective numbered home scope as boot (`vars.numbered(n)`) (board 15296, review 272
-    // #1519, review 430 #2683).
+    // #1519, review 430 #2683). On an unpinned home bucket, also check global `vars` so a bucket
+    // that auto-formatted on first cell creation under a global named KMS is never treated as a
+    // bucket KMS while the external KEK still lives (review 431 #2699).
     let own_num = own.unwrap_or(NAMED);
     let own_entry = own.and_then(&entry_of);
     let own_vars = own.map(|n| vars.numbered(n));
     let effective_own_vars = own_vars.as_ref().unwrap_or(vars);
     let own_selected = match own_override {
         Some(named) => Ok(named.map(str::to_owned)),
-        None => select_named_kms(own_entry.as_ref(), effective_own_vars)
-            .map(|opt| opt.map(|(u, _)| u.to_owned())),
+        None => match select_named_kms(own_entry.as_ref(), effective_own_vars) {
+            Ok(Some((u, _))) => Ok(Some(u.to_owned())),
+            Ok(None) => {
+                select_named_kms(own_entry.as_ref(), vars).map(|opt| opt.map(|(u, _)| u.to_owned()))
+            }
+            Err(why) => Err(why),
+        },
     };
     match own_selected {
         Err(why) => shredded.failed.push((own_num, why)),
@@ -3291,6 +3298,20 @@ mod tests {
             assert!(
                 shredded.destroyed.is_empty(),
                 "must not tombstone external-KMS bucket: {shredded:?}"
+            );
+            assert_eq!(shredded.named, vec![(1, b1_kms_url.clone())]);
+
+            // #2699: if global CLADEFS_KMS is set alongside bucket-1 master key on an unpinned
+            // bucket, shred_buckets still detects the global external KMS and never tombstones.
+            let mixed_vars = Vars::new([
+                (KMS_VAR.to_owned(), b1_kms_url.clone()),
+                (format!("CLADEFSD_BUCKET_1_{MASTER_KEY_VAR}"), key_a),
+            ]);
+            let shredded =
+                shred_buckets(&legacy_routed, &mixed_vars, 8, Duration::from_secs(5)).await;
+            assert!(
+                shredded.destroyed.is_empty(),
+                "must not tombstone when global external KMS is configured: {shredded:?}"
             );
             assert_eq!(shredded.named, vec![(1, b1_kms_url)]);
         });

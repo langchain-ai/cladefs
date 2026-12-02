@@ -143,8 +143,9 @@ fn resolve_kms_pin(
     if let Some(id) = details.master_key_id.as_deref() {
         if !extent_keys::kms::master::MasterKeyId::is_valid(id) {
             let refused = anyhow::anyhow!(
-                "{what}: invalid --master-key-id {id:?}: must be 16 lowercase hexadecimal \
-                 characters (a master key ID, never a 64-hex raw master key)"
+                "{what}: invalid --master-key-id (len {}): must be 16 lowercase hexadecimal \
+                 characters (a master key ID, never a 64-hex raw master key)",
+                id.len()
             );
             return Err(crate::Error::new(refused.context(Errno::EINVAL)));
         }
@@ -251,8 +252,9 @@ pub fn add_bucket_on(
         && !extent_keys::kms::master::MasterKeyId::is_valid(id)
     {
         let refused = anyhow::anyhow!(
-            "add-bucket: invalid --master-key-id {id:?}: must be 16 lowercase hexadecimal \
-             characters (a master key ID, never a 64-hex raw master key)"
+            "add-bucket: invalid --master-key-id (len {}): must be 16 lowercase hexadecimal \
+             characters (a master key ID, never a 64-hex raw master key)",
+            id.len()
         );
         return Err(crate::Error::new(refused.context(Errno::EINVAL)));
     }
@@ -691,6 +693,19 @@ fn build_host_keys_on(
     let own = || host_bucket_on(host).map(|bucket| bucket.own().clone());
     let pinned =
         home_entry.is_some_and(|e| e.details.kms.is_some() || e.details.master_key_id.is_some());
+    // An unformatted home bucket will auto-format as root bucket 1 on first cell creation; refuse
+    // booting it ambiguously when `[buckets.1]` / `CLADEFSD_BUCKET_1_*` overrides exist so boot
+    // and standalone shred can never disagree on bucket 1's KMS backend (review 431 #2699).
+    if home_entry.is_none()
+        && crate::host_cell::host_bucket_url_on(host).is_some()
+        && vars.has_numbered(bucket_cell::identity::ROOT)
+    {
+        let why = "unformatted home bucket cannot boot with [buckets.1] / CLADEFSD_BUCKET_1_* \
+                   overrides; run `cladefsctl format-bucket` first"
+            .to_owned();
+        log::error!("cladefs: the host's KMS: {why}");
+        return Err(why);
+    }
     // When the home bucket's allocated number is known, apply its numbered overrides
     // (`[buckets.<N>]` / `CLADEFSD_BUCKET_<N>_*`) just as `format-bucket` / `add-bucket` did
     // when pinning it (review 427 #2656).
