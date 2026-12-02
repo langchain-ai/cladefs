@@ -523,7 +523,7 @@ impl DiskPool {
     pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
-            if crate::cells::exists(&cached)? {
+            if crate::cells::entry_exists(&cached)? {
                 return Ok(Some(cached));
             }
             bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
@@ -531,7 +531,7 @@ impl DiskPool {
         }
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
-            if crate::cells::exists(&candidate)? {
+            if crate::cells::entry_exists(&candidate)? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }

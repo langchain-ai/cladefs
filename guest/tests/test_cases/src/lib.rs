@@ -598,6 +598,7 @@ mod tests {
         assert_eq!(
             linux_only,
             [
+                ("dax-disk-cold-fork", "measures Linux KVM UFFD + XFS DAX cold-fork latency"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("ext4-loop-persists", looped),

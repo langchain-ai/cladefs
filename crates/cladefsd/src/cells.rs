@@ -1684,6 +1684,17 @@ pub(super) fn exists(path: &Path) -> Result<bool, Errno> {
     host_fs::exists(path).map_err(|err| stat_failed(path, err))
 }
 
+/// Whether any directory entry exists at `path` (including a dangling symlink), checked via
+/// `lstat` (`symlink_metadata`) so broken symlinks at cell paths are not mistaken for absent
+/// directories (board 15682, hotbed review 264 #1448).
+pub(super) fn entry_exists(path: &Path) -> Result<bool, Errno> {
+    match host_fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(stat_failed(path, err)),
+    }
+}
+
 /// The errno of a `stat` of `path` that failed with `err`, said: `EIO`, the host's disk's.
 pub(super) fn stat_failed(path: &Path, err: std::io::Error) -> Errno {
     log::warn!("cladefsd: a stat of {}: {err}", path.display());

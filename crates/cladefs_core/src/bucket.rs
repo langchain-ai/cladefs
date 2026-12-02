@@ -5479,6 +5479,9 @@ mod tests {
             bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
                 .await
                 .unwrap();
+            bucket_cell::identity::format(&*member2, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
             let routed = Arc::new(RoutedBucket::new(
                 Arc::clone(&home),
                 Arc::new(Member2Resolve(Arc::clone(&member2))),

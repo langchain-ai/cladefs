@@ -35,9 +35,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::Condvar;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -152,6 +156,7 @@ impl LookaheadProgress {
         self.insert_completed(completed);
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.active.clear();
@@ -236,6 +241,7 @@ impl DiskLookahead {
         (progress.generation, worker_id)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn reset(&mut self) {
         self.last_node = None;
         self.window = 0;
@@ -980,6 +986,7 @@ struct Disk {
     dirty: BTreeSet<u64>,
     /// Last `commit_gen` at which each image node had committed dirty writes, for LRU victim
     /// ordering during reclaim (O(nodes), never per-page).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     node_last_gen: HashMap<u64, u64>,
     /// High-water page budget before clean private nodes are reclaimed after a commit.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
@@ -1007,6 +1014,7 @@ struct Disk {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     failed: bool,
     /// Host-side sequential logical-node lookahead state (board 15559).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     lookahead: DiskLookahead,
     /// Tracks active background lookahead tasks and their handles so `detach_disk` can abort and
     /// fence until every upgraded `Arc<BlockDevice>` / `Arc<OpenCell>` has dropped (review 380
@@ -1474,6 +1482,7 @@ impl Region {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn nodes(&self) -> Option<&HashMap<u64, Placed>> {
         match &self.kind {
             RegionKind::GuestRam { nodes } => Some(nodes),
@@ -1622,6 +1631,7 @@ enum Event {
 }
 
 /// Control request from the VMM for a direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "commit vq needs Linux"))]
 enum CommitQueueControl {
     Attach {
         id: u64,

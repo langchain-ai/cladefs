@@ -1192,7 +1192,7 @@ impl Cladefsd for Control {
                 let host = Arc::clone(&self.daemon.host);
                 let still_exists = cells::blocking(move || {
                     cells::removed_if_unmade_marked_on(&host, &existing)?;
-                    if cells::exists(&existing)? {
+                    if cells::entry_exists(&existing)? {
                         return Ok(true);
                     }
                     pool_check.forget_cell(target_id);

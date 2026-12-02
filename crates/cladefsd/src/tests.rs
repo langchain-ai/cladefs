@@ -7535,7 +7535,10 @@ fn vm_processes_within_the_bounds_are_served_on() {
     const ROUNDS: u64 = 8;
     host();
     let dir = tempfile::tempdir().unwrap();
-    let (client, served) = connect(&dir.path().join("store"), 1 << 30);
+    // 8 writers x 8 rounds x 64 MiB = 4 GiB of uncommitted overwrites; board 15552 routes
+    // overwrites of open `Packing::Own` extents through segment overlays counted against the
+    // `2 * capacity` uncommitted-write limit, so size capacity at 4 GiB (8 GiB limit).
+    let (client, served) = connect(&dir.path().join("store"), 4 << 30);
     let client = std::sync::Arc::new(client);
     let extent = pattern(3, crate::wire::MAX_PAYLOAD as usize);
     let extent = std::sync::Arc::new(extent);
@@ -9208,8 +9211,54 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
         "refused for good"
     );
 
-    // Released, an acceptance whose cell's noting failed has it noted taken first.
+    // Released, an acceptance whose cell's noting failed has it noted taken first. Stage a valid,
+    // key-authenticated ephemeral cell at `path` (matching what `hand_over` publishes before
+    // `accept`) so `note_taken_held` verifies it on disk (board 15554, board 15753).
     let (_, token) = control(target::prepare(daemon, prepare(0x19, 4))).unwrap();
+    let kek_secret = extent_frame::Secret::from_bytes(&[0x22u8; 32]);
+    let wrapped_kek = control(extent_keys::kms::Kms::wrap(
+        &extent_keys::testing::KnownKms,
+        child.tenant,
+        &kek_secret,
+    ))
+    .unwrap();
+    let kek = bucket_cell::keys::Kek { generation: 1, wrapped: wrapped_kek };
+    let dek_secret = extent_frame::Secret::from_bytes(&[0x33u8; 32]);
+    let dek = bucket_cell::keys::wrap_dek((&kek_secret, kek.generation), child, 1, &dek_secret);
+    let parent_dek = extent_frame::Secret::from_bytes(&[0x44u8; 32]);
+    let inherited = vec![bucket_cell::keys::wrap_inherited(
+        (&kek_secret, kek.generation),
+        child,
+        parent,
+        1,
+        &parent_dek,
+    )];
+    let promote = bucket_cell::lifecycle::PromoteKeys {
+        owner: 1,
+        kek: Some(kek),
+        deks: vec![dek],
+        inherited,
+    };
+    let encoded_keys = local_cell::upload::encode_ephemeral_keys_for_test(&promote);
+    let ring = bucket_cell::keys::Ring::writing_under(child, dek_secret);
+    local_cell::create_cell_dir(&path).unwrap();
+    let checkpoint = local_cell::LocalCheckpoint::fork(
+        local_cell::Parent { cell: parent, version: 1, at: 3, epoch: 1 },
+        &bucket_cell::State::new(child),
+        encoded_keys,
+    );
+    local_cell::create_host_ephemeral_on(
+        daemon.host.local(),
+        &path,
+        local_cell::Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: child },
+        "memory:///cells",
+        bucket_cell::cell::Kind::Disk,
+        &checkpoint,
+        ring.encrypting(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    local_cell::made_host_on(daemon.host.local(), &path).unwrap();
     ephemeral.accept(0x19, child).unwrap();
     assert_eq!(ephemeral.entry(child).unwrap().unwrap().receiving(), Some((0x19, token)));
     control(target::release(daemon, 0x19)).unwrap();

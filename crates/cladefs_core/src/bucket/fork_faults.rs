@@ -284,8 +284,22 @@ impl World {
 
     /// Deletes the fork at `path`, as the control API does.
     async fn delete(&self, path: &Path, case: &str) {
+        let had_metadata = path.join(local_cell::DESCRIPTION).exists()
+            || path.join("store.deleted").exists()
+            || path.join("unmade").exists();
         let deleted = OpenCell::delete(path, Some(&self.bucket)).await;
-        assert_eq!(deleted.map_err(|err| err.to_string()), Ok(()), "{case}: deleting it");
+        if had_metadata {
+            assert_eq!(deleted.map_err(|err| err.to_string()), Ok(()), "{case}: deleting it");
+        } else {
+            // Board 15630 / board 15760: a simulated crash after `create_cell_dir` and before
+            // `UNMADE` or `store` were written leaves an empty unmarked directory; `OpenCell::delete`
+            // removes it locally and reports `ENOENT` (`LocalRemovedMissingMetadata`).
+            assert!(
+                matches!(deleted, Ok(()))
+                    || deleted.as_ref().err().and_then(|err| err.errno()) == Some(Errno::ENOENT),
+                "{case}: deleting empty pre-store directory: {deleted:?}"
+            );
+        }
         assert!(!path.exists(), "{case}: it is there still");
     }
 
