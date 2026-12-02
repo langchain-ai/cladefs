@@ -2121,7 +2121,7 @@ impl OpenCell {
         id: u64,
         extra: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        host_fs::create_dir(path).map_err(|err| match err.kind() {
+        local_cell::create_cell_dir(path).map_err(|err| match err.kind() {
             std::io::ErrorKind::AlreadyExists => Error::new(Errno::EEXIST),
             _ => Error::new(anyhow::Error::new(err).context(format!("making {}", path.display()))),
         })?;

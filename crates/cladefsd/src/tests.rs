@@ -10795,6 +10795,7 @@ fn board_15630_parent_sync_failure_after_rmdir_clears_daemon_bookkeeping() {
             .expect("created cell must be in disk pool");
         let key = crate::cells::cell_dir_key(&cell_dir);
         daemon.upload_intervals.lock().unwrap().insert(key.clone(), Duration::from_secs(15));
+        assert!(pool.has_indexed_cell(id), "created cell must be indexed in DiskPool");
 
         fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
         let status = client
@@ -10809,8 +10810,10 @@ fn board_15630_parent_sync_failure_after_rmdir_clears_daemon_bookkeeping() {
             !daemon.upload_intervals.lock().unwrap().contains_key(&key),
             "upload_intervals must be cleared when parent sync fails after rmdir"
         );
+        // Check raw index membership BEFORE any `find_cell` call so stale-entry eviction inside
+        // `find_cell` cannot mask a missing `forget_cell` call (hotbed review 407 #2494).
         assert!(
-            local_cell::upload::blocking(|| pool.find_cell(id)).unwrap().is_none(),
+            !pool.has_indexed_cell(id),
             "disk pool index must forget cell when parent sync fails after rmdir"
         );
 

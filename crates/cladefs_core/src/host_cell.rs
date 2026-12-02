@@ -1125,7 +1125,12 @@ pub fn discard_on(host: &crate::Host, path: &Path) {
     };
     if let Err(err) = removed {
         log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
-        local_cell::left_unmade_on(host.local(), path);
+        // If `rmdir` already succeeded and only syncing the parent failed, do not insert `path`
+        // into `left_unmade` or write an `unmade` marker onto a later replacement (hotbed review
+        // 407 #2493).
+        if !local_cell::local_removed_despite_error(&err) {
+            local_cell::left_unmade_on(host.local(), path);
+        }
     }
 }
 
@@ -1989,18 +1994,18 @@ pub async fn delete_on_target(
     if !described {
         return delete_tombstoned_on(host_ctx, path, target, &token).await;
     }
-    // Live non-ephemeral cell: delete through `delete_live_with_on`, which resolves any bucket
-    // directly from the claimed live `store` (preferring its recorded bucket URL over any
-    // pre-looked-up fallback; hotbed review 406 #2480). If `store` vanished before `delete_live`
-    // checked it (`Ok(false)`), fall through to `delete_tombstoned_on` rather than skipping bucket
-    // deletion on a tombstoned directory.
-    let deleted_live = delete_live_with_on(host_ctx, path, async |dir, cell| match target {
+    // Live non-ephemeral cell: delete through `delete_live_with_on`, which reads `LiveCellMeta`
+    // (`cell`, `version`, `bucket`, `token`) coherently from the single claimed directory fd
+    // rather than re-reading by pathname (hotbed review 406 #2480, review 407 #2488). If `store`
+    // vanished before claim (`Ok(false)`), fall through to `delete_tombstoned_on` rather than
+    // skipping bucket deletion on a tombstoned directory.
+    let deleted_live = delete_live_with_on(host_ctx, path, async |dir, meta| match target {
         DeleteTarget::LocalOnly => Ok(()),
         DeleteTarget::Bucket(fallback_bucket) => {
-            if upload::blocking(|| local_cell::host_version(dir))?.is_some() {
+            if meta.version.is_some() {
                 return Ok(());
             }
-            let opened_bucket = match upload::blocking(|| local_cell::host_bucket(dir))? {
+            let opened_bucket = match meta.bucket {
                 Some(url) => Some(
                     bucket_loaded_on(host_ctx, &url)
                         .await
@@ -2010,12 +2015,15 @@ pub async fn delete_on_target(
             };
             let Some(target_bucket) = opened_bucket.as_deref().or(fallback_bucket) else {
                 return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EIO).context(
-                    format!("bucket-backed cell {cell} at {} has no bucket URL", dir.display()),
+                    format!(
+                        "bucket-backed cell {} at {} has no bucket URL",
+                        meta.cell,
+                        dir.display()
+                    ),
                 ))));
             };
-            let placed = upload::blocking(|| local_cell::host_token(dir))?;
-            let token = placed.map_or_else(&token, Ok)?;
-            local_cell::upload::delete_cell(target_bucket, cell, token).await
+            let token = meta.token.map_or_else(&token, Ok)?;
+            local_cell::upload::delete_cell(target_bucket, meta.cell, token).await
         }
     })
     .await?;
@@ -2127,14 +2135,14 @@ fn map_delete_host_err(err: anyhow::Error) -> Error {
 async fn delete_live_with_on(
     host: &crate::Host,
     path: &Path,
-    elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
+    elsewhere: impl AsyncFnOnce(&Path, local_cell::LiveCellMeta) -> Result<(), Failure>,
 ) -> Result<bool, Error> {
     if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
-    let deleting = async |cell| -> anyhow::Result<()> {
+    let deleting = async |meta| -> anyhow::Result<()> {
         failpoint!("delete::elsewhere");
-        Ok(elsewhere(path, cell).await?)
+        Ok(elsewhere(path, meta).await?)
     };
     let deleted = local_cell::delete_live_host_on(host.local(), path, deleting).await;
     if matches!(deleted, Ok(true))
