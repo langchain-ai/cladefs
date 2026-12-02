@@ -2725,9 +2725,10 @@ impl Vm {
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         bucket_cell::buggify::maybe_yield_sync("mem::resize_disk_flush");
         // `disk.blocks` contains only committed state (`pending_discards` are applied only during
-        // `commit_disk`), so flushing `resize` persists `new_size` and the new cell capacity
-        // atomically without committing uncommitted discards ahead of uncommitted guest writes
-        // (board 15269, board 15661, hotbed review 429 #2689).
+        // `commit_disk`), so flushing `resize` persists `new_size` (and, when `new_size` exceeds
+        // the cell's current capacity, the grown cell capacity) atomically without shrinking a
+        // larger pre-provisioned cell or committing uncommitted discards ahead of uncommitted
+        // guest writes (board 15269, board 15661, hotbed review 429 #2689).
         let resized = disk.blocks.resize(new_size).and_then(|()| {
             if growth.is_some() {
                 disk.blocks.flush_with_capacity(new_size)
