@@ -837,3 +837,48 @@ fn overflowing_expires_in_must_not_panic_or_poison_token_slot() {
         panic_msg(second),
     );
 }
+
+/// Board 14812: 503 responses with oversized bodies from both the Azure OAuth token endpoint and
+/// the Key Vault endpoint are retried rather than refused immediately on `Unread::TooLong`.
+#[test]
+fn failures_of_the_service_with_long_bodies_are_tried_again() {
+    let token_fails = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let vault_fails = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t_fails = token_fails.clone();
+    let v_fails = vault_fails.clone();
+    let server = Server::start(move |base, request| {
+        let path = request.route();
+        if path.ends_with("/oauth2/v2.0/token") {
+            if t_fails.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Response::of(503, "x".repeat(http::TOKEN_MAX + 1));
+            }
+            return Response::of(
+                200,
+                r#"{"token_type":"Bearer","expires_in":3600,"access_token":"token-ok"}"#,
+            );
+        }
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match segments[..] {
+            ["keys", name, "wrapkey"] => {
+                if v_fails.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return Response::of(503, "y".repeat(http::MAX + 1));
+                }
+                let req: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let mut value = decode(req["value"].as_str().unwrap()).unwrap();
+                value.reverse();
+                Response::of(
+                    200,
+                    format!(
+                        r#"{{"kid":"{base}/keys/{name}/v1","value":"{}"}}"#,
+                        BASE64URL.encode(value)
+                    ),
+                )
+            }
+            _ => Response::of(404, r#"{"error":{"code":"NotFound","message":"no such path"}}"#),
+        }
+    });
+    let kms = over(server.base(), "t-{tenant}", None);
+    block_on(kms.wrap(9, &Secret::random())).unwrap();
+    assert_eq!(token_fails.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(vault_fails.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

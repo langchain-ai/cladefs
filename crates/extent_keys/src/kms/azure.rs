@@ -590,7 +590,16 @@ impl Inner {
             .map_err(|err| unread(Unread::Transport(err)))?;
         let status = response.status();
         let after = retry::retry_after(response.headers());
-        let answer = http::body(response, http::MAX).await.map_err(unread)?;
+        let answer = match http::body(response, http::MAX).await {
+            Ok(answer) => answer,
+            // A 429/5xx is transient whatever its body (board 14812).
+            Err(Unread::TooLong(_)) if retry::transient_status(status.as_u16()) => {
+                let mut refused = refusal(tenant, id, op, status.as_u16(), &[]);
+                refused.failed.after = after;
+                return Err(refused);
+            }
+            Err(err) => return Err(unread(err)),
+        };
         if status.is_success() {
             return Ok(answer);
         }
@@ -769,18 +778,29 @@ impl Fetcher {
         };
         let response = request.send().await.map_err(|err| unread(Unread::Transport(err)))?;
         let status = response.status();
+        let code = status.as_u16();
         let after = retry::retry_after(response.headers());
-        let answer = http::body(response, http::TOKEN_MAX).await.map_err(unread)?;
+        let starting =
+            matches!(self.source, Source::ManagedIdentity { .. }) && matches!(code, 404 | 410);
+        let answer = match http::body(response, http::TOKEN_MAX).await {
+            Ok(answer) => answer,
+            // A transient authority/IMDS status (429/5xx, or IMDS starting 404/410) is retried
+            // even when its error page exceeds TOKEN_MAX (board 14812).
+            Err(Unread::TooLong(max)) if retry::transient_status(code) || starting => {
+                return Err(Failed::transient(
+                    format!("the authority answered HTTP {code}: {}", Unread::TooLong(max).why()),
+                    after,
+                ));
+            }
+            Err(err) => return Err(unread(err)),
+        };
         if !status.is_success() {
             // The authority's refusals name no secret: its error and description.
             let why = String::from_utf8_lossy(&answer).chars().take(300).collect::<String>();
-            let code = status.as_u16();
             let why = format!("the authority answered HTTP {code}: {why}");
             // The metadata service answers 404 while the identity is not yet the machine's, and
             // 410 as it starts, each to be asked again (Azure's IMDS documentation); the
             // authority's 4xx are the credentials', which no try again changes.
-            let starting =
-                matches!(self.source, Source::ManagedIdentity { .. }) && matches!(code, 404 | 410);
             return Err(match retry::transient_status(code) || starting {
                 true => Failed::transient(why, after),
                 false => Failed::refused(why),
