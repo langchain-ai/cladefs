@@ -95,7 +95,7 @@ fn a_snapshot_reads_back_what_was_written() {
 #[test]
 fn every_ram_region_has_its_place() {
     let layout = memory_layout(5 << 30);
-    let offsets = ram_offsets(&layout, 4 << 20);
+    let offsets = ram_offsets(&layout, 4 << 20).unwrap();
     assert_eq!(
         offsets.iter().map(|(r, o)| (r.start, r.size, *o)).collect::<Vec<_>>(),
         [(RAM_ADDR, 5 << 30, 4 << 20)]
@@ -234,7 +234,6 @@ fn write_crafted_snapshot(path: &Path, machine: &MachineHeader, state: &[u8], ra
 /// `Snapshot::open_parts` must be refused with `Error::Snapshot`, never panic or wrap around
 /// `ram_len < end`.
 #[test]
-#[ignore = "board 15099: snapshot open panics/wraps on u64 overflow in RAM region sizes"]
 fn snapshot_ram_region_size_overflow_is_refused() {
     let dir = Dir::new("ram-overflow");
     let page = crate::sys::page_size() as u64;
@@ -286,7 +285,6 @@ fn peak_resident() -> u64 {
 /// A tiny sparse snapshot file declaring a huge `state_len` (256 MiB) must be refused without
 /// allocating and faulting hundreds of MiB of heap memory before verifying the checksum.
 #[test]
-#[ignore = "board 15100: Snapshot::open_parts allocates unbounded vec![0; state_len] from untrusted header"]
 fn snapshot_state_len_is_bounded_before_allocating() {
     const CLAIMED_STATE: u64 = 256 << 20;
     let dir = Dir::new("huge-state");

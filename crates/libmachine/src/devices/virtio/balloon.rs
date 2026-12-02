@@ -308,10 +308,19 @@ pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam
     let Some(end) = addr.checked_add(len) else { return 0 };
     let mut freed = 0;
     for region in mem.iter() {
-        let (start, region_end) = (region.start_addr().0, region.start_addr().0 + region.len());
+        let start = region.start_addr().0;
+        let Some(region_end) = start.checked_add(region.len()) else {
+            continue;
+        };
         let (from, to) = (addr.max(start), end.min(region_end));
-        // Whole host pages of the range, within the region.
-        let (from, to) = (from.next_multiple_of(page), to - to % page);
+        if from >= to {
+            continue;
+        }
+        // Whole host pages of the range, within the region (board 15119: checked rounding).
+        let Some(from) = from.checked_next_multiple_of(page) else {
+            continue;
+        };
+        let to = to - to % page;
         if from >= to {
             continue;
         }

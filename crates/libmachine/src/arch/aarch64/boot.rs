@@ -73,11 +73,29 @@ pub(crate) fn load(
     if mem_size < 2 * FDT_MAX {
         return Err(boot_err(format!("{mem_size} bytes of RAM is too little to boot")));
     }
-    let entry = RAM_ADDR + text_offset;
+    if image_size < image.len() as u64 {
+        return Err(boot_err(format!(
+            "{}: declared image_size ({image_size}) is smaller than file length ({})",
+            kernel.display(),
+            image.len()
+        )));
+    }
+    let entry = RAM_ADDR.checked_add(text_offset).ok_or_else(|| {
+        boot_err(format!("{}: kernel text_offset {text_offset:#x} overflows", kernel.display()))
+    })?;
     // The last 2 MiB of RAM, which RAM's size (a page multiple) may leave unaligned.
-    let fdt = (RAM_ADDR + mem_size - FDT_MAX) & !(FDT_MAX - 1);
+    let fdt = RAM_ADDR
+        .checked_add(mem_size)
+        .and_then(|end| end.checked_sub(FDT_MAX))
+        .map(|addr| addr & !(FDT_MAX - 1))
+        .ok_or_else(|| boot_err(format!("RAM size {mem_size:#x} overflows")))?;
     // image_size covers the kernel's BSS too, which it needs free behind it.
-    let kernel_end = entry + image_size;
+    let kernel_end = entry.checked_add(image_size).ok_or_else(|| {
+        boot_err(format!(
+            "{}: kernel text_offset + image_size ({image_size:#x}) overflows",
+            kernel.display()
+        ))
+    })?;
     if kernel_end > fdt {
         return Err(boot_err(format!(
             "a {image_size}-byte kernel does not fit in {mem_size} bytes of RAM"
@@ -130,7 +148,6 @@ mod tests {
     /// Crafted arm64 Image header fields `text_offset` / `image_size` must not panic with
     /// arithmetic overflow or wrap `kernel_end` past the `kernel_end > fdt` bounds check.
     #[test]
-    #[ignore = "board 15189: boot::load unchecked u64 additions panic/wrap on crafted arm64 Image header"]
     fn load_rejects_overflowing_header_fields() {
         let dir = tempfile::tempdir().unwrap();
         let mem_size = 8 << 20;
@@ -157,7 +174,6 @@ mod tests {
     /// bypasses the `kernel_end > fdt` check and writes image bytes directly into the FDT region
     /// (and can collide with an initrd placed at `>= kernel_end`).
     #[test]
-    #[ignore = "board 15189: boot::load accepts image_size < image.len() and writes past fdt"]
     fn load_rejects_image_larger_than_declared_image_size() {
         let dir = tempfile::tempdir().unwrap();
         let mem_size: usize = 8 << 20;

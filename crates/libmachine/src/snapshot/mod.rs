@@ -191,31 +191,49 @@ impl MachineHeader {
     }
 }
 
+/// Upper bound on encoded snapshot state size (`state_len`) accepted from an untrusted header
+/// before allocating the buffer to verify its checksum (board 15100).
+const MAX_STATE_LEN: u64 = 16 << 20;
+
 /// Where each RAM region of `layout` goes in the file, from `ram_offset`.
-pub(crate) fn ram_offsets(layout: &MemoryLayout, ram_offset: u64) -> Vec<(MemoryRegion, u64)> {
+pub(crate) fn ram_offsets(
+    layout: &MemoryLayout,
+    ram_offset: u64,
+) -> Result<Vec<(MemoryRegion, u64)>> {
     let mut at = ram_offset;
-    layout
-        .of_kind(RegionKind::Ram)
-        .map(|r| {
-            let offset = at;
-            at = (at + r.size).next_multiple_of(RAM_ALIGN);
-            (*r, offset)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for r in layout.of_kind(RegionKind::Ram) {
+        let offset = at;
+        r.start
+            .checked_add(r.size)
+            .ok_or_else(|| Error::Snapshot("snapshot RAM region address overflows".into()))?;
+        let end = at
+            .checked_add(r.size)
+            .ok_or_else(|| Error::Snapshot("snapshot RAM offsets overflow".into()))?;
+        at = end
+            .checked_next_multiple_of(RAM_ALIGN)
+            .ok_or_else(|| Error::Snapshot("snapshot RAM offset alignment overflows".into()))?;
+        out.push((*r, offset));
+    }
+    Ok(out)
 }
 
 /// Where each RAM region of `layout` goes in a RAM file of its own: one after the other from its
 /// start, as Firecracker's memory files hold them.
-fn flat_offsets(layout: &MemoryLayout) -> Vec<(MemoryRegion, u64)> {
-    let mut at = 0;
-    layout
-        .of_kind(RegionKind::Ram)
-        .map(|r| {
-            let offset = at;
-            at += r.size;
-            (*r, offset)
-        })
-        .collect()
+fn flat_offsets(layout: &MemoryLayout) -> Result<Vec<(MemoryRegion, u64)>> {
+    let mut at = 0u64;
+    let mut out = Vec::new();
+    for r in layout.of_kind(RegionKind::Ram) {
+        let offset = at;
+        r.start
+            .checked_add(r.size)
+            .ok_or_else(|| Error::Snapshot("snapshot RAM region address overflows".into()))?;
+        at = at
+            .checked_add(r.size)
+            .ok_or_else(|| Error::Snapshot("snapshot RAM offsets overflow".into()))?;
+        out.push((*r, offset));
+    }
+    Ok(out)
 }
 
 /// Where a snapshot's RAM goes ([`SnapshotOptions::ram`](crate::SnapshotOptions::ram)).
@@ -248,10 +266,13 @@ pub(crate) fn write(
     all.extend_from_slice(state);
     let (ram_offset, regions) = match ram {
         SnapshotRam::Inline => {
-            let at = (HEADER_LEN as u64 + all.len() as u64).next_multiple_of(RAM_ALIGN);
-            (at, ram_offsets(&machine.layout, at))
+            let at = (HEADER_LEN as u64)
+                .checked_add(all.len() as u64)
+                .and_then(|end| end.checked_next_multiple_of(RAM_ALIGN))
+                .ok_or_else(|| Error::Snapshot("snapshot state length overflows".into()))?;
+            (at, ram_offsets(&machine.layout, at)?)
         }
-        SnapshotRam::File(_) | SnapshotRam::Kept => (0, flat_offsets(&machine.layout)),
+        SnapshotRam::File(_) | SnapshotRam::Kept => (0, flat_offsets(&machine.layout)?),
     };
 
     let mut header = Vec::with_capacity(HEADER_LEN);
@@ -441,7 +462,10 @@ impl Snapshot {
         let (state_len, ram_offset) = (u64_at(16), u64_at(24));
         let file_len = file.metadata().map_err(io)?.len();
         let inline = ram_offset != 0;
-        if state_len > file_len || (inline && HEADER_LEN as u64 + state_len > ram_offset) {
+        let state_end = (HEADER_LEN as u64).checked_add(state_len);
+        if state_len > MAX_STATE_LEN
+            || state_end.is_none_or(|end| end > file_len || (inline && end > ram_offset))
+        {
             return Err(not_a_snapshot(path, "its header is damaged"));
         }
         let mut state = vec![0; state_len as usize];
@@ -454,11 +478,11 @@ impl Snapshot {
         let machine = MachineHeader::decode(&mut d)?;
         let machine_len = state.len() - d.remaining();
         let (ram, ram_path, regions) = match (inline, ram_path) {
-            (true, RamPart::Inline) => (file, path, ram_offsets(&machine.layout, ram_offset)),
+            (true, RamPart::Inline) => (file, path, ram_offsets(&machine.layout, ram_offset)?),
             (false, RamPart::File(ram_path)) => {
                 let ram = File::open(ram_path)
                     .map_err(|source| Error::Io { path: ram_path.to_owned(), source })?;
-                (ram, ram_path, flat_offsets(&machine.layout))
+                (ram, ram_path, flat_offsets(&machine.layout)?)
             }
             (_, RamPart::Without) => {
                 let rest = state.split_off(machine_len);
@@ -485,7 +509,11 @@ impl Snapshot {
         };
         let ram_len =
             ram.metadata().map_err(|source| Error::Io { path: ram_path.into(), source })?;
-        let end = regions.last().map_or(0, |(r, offset)| offset + r.size);
+        let end = regions.last().map_or(Ok(0), |(r, offset)| {
+            offset
+                .checked_add(r.size)
+                .ok_or_else(|| not_a_snapshot(path, "its RAM region offsets overflow"))
+        })?;
         if ram_len.len() < end {
             return Err(not_a_snapshot(
                 path,

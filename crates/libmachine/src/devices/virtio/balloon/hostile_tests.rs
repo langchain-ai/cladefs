@@ -77,7 +77,6 @@ fn an_inflate_chain_is_not_gathered_whole() {
 /// overflow in debug builds and wrapping `from` to 0 in release builds (discarding the entire RAM
 /// region if it starts at 0).
 #[test]
-#[ignore = "board 15119: balloon::discard panics/wraps on next_multiple_of overflow for addr near u64::MAX"]
 fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
     const DESC_F_WRITE: u16 = 2;
     let (mut device, balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();

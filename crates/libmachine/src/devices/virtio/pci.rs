@@ -860,7 +860,8 @@ impl VirtioPci {
         self.config_vector = d.u16()?;
         self.queue_select = d.u16()?;
         self.isr = d.u8()?;
-        self.activated = d.bool()?;
+        let activated = d.bool()?;
+        self.activated = false;
         self.config_generation = d.u8()?;
         let n = d.count(1)?;
         if n != self.queues.len() {
@@ -881,12 +882,56 @@ impl VirtioPci {
                 self.driver_features & !self.device_features
             )));
         }
-        if self.activated && !self.start_device() {
+        // Validate restored MSI-X vectors before activation (board 15101).
+        let msix_count = self.msix.count();
+        if self.config_vector != NO_VECTOR && self.config_vector >= msix_count {
             return Err(Error::Snapshot(format!(
-                "virtio device type {device_type} refused its activation as it was restored"
+                "the snapshot's virtio device type {device_type} has out-of-range config vector \
+                 {} (table size {msix_count})",
+                self.config_vector
             )));
         }
+        for (i, &vector) in self.queue_vectors.iter().enumerate() {
+            if vector != NO_VECTOR && vector >= msix_count {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's virtio device type {device_type} queue {i} has out-of-range \
+                     vector {vector} (table size {msix_count})"
+                )));
+            }
+        }
+        // Validate negotiated features and ready queues when activated (matching `activate()`).
+        if activated {
+            if self.status & STATUS_FEATURES_OK == 0
+                || self.driver_features & (1 << VIRTIO_F_VERSION_1) == 0
+            {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's virtio device type {device_type} is activated without \
+                     STATUS_FEATURES_OK and VIRTIO_F_VERSION_1"
+                )));
+            }
+            let event_idx = self.driver_features & (1 << VIRTIO_RING_F_EVENT_IDX) != 0;
+            for (i, q) in self.queues.iter_mut().enumerate() {
+                if q.ready() {
+                    if !q.is_valid(&self.mem) {
+                        return Err(Error::Snapshot(format!(
+                            "the snapshot's virtio device type {device_type} queue {i} is ready \
+                             but invalid for guest memory"
+                        )));
+                    }
+                    q.set_event_idx(event_idx);
+                }
+            }
+        }
+        // Validate and restore device-specific state BEFORE starting device workers (board 15101).
         self.device.restore(&state)?;
+        if activated {
+            if !self.start_device() {
+                return Err(Error::Snapshot(format!(
+                    "virtio device type {device_type} refused its activation as it was restored"
+                )));
+            }
+            self.activated = true;
+        }
         self.sync_bars(host)
     }
 
@@ -1448,7 +1493,6 @@ mod tests {
     /// just like `activate` / `write_common_field`, and must not start the device before
     /// `device.restore` succeeds.
     #[test]
-    #[ignore = "board 15101: VirtioPci::restore activates unvalidated queues/vectors/features before device.restore"]
     fn restore_refuses_invalid_queues_vectors_and_unnegotiated_activation() {
         let host = FakeHost::default();
         let mut src = rng(&host);
