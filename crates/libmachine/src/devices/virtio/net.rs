@@ -162,11 +162,12 @@ impl NetDevice {
     /// Writes `frame` into receive buffers: as many as it takes with
     /// MRG_RXBUF, else one, which must hold it all.
     fn place(&mut self, frame: &[u8], queue: &mut DeviceQueue, mem: &GuestMemoryMmap) -> Placed {
+        const MIN_ETH_FRAME: usize = 14;
         let need = HEADER_LEN + frame.len();
         // A zero-capacity buffer can never carry bytes in any mode; in non-mergeable mode a buffer
-        // smaller than the virtio-net header can never carry any frame (review 382 #2313, review
-        // 383 #2315).
-        let min_buf = if self.mrg_rxbuf { 1 } else { HEADER_LEN };
+        // smaller than the virtio-net header plus the 14-byte Ethernet header can never carry any
+        // Ethernet frame (review 382 #2313, review 383 #2315, review 384 #2318).
+        let min_buf = if self.mrg_rxbuf { 1 } else { HEADER_LEN + MIN_ETH_FRAME };
         loop {
             // Reconcile any unusable buffers (e.g. restored from older snapshots) so they cannot
             // wedge non-mergeable RX delivery or consume ring slots.
@@ -595,14 +596,15 @@ mod tests {
         let (mut restored, _) = NetDevice::detached();
         restored.restore_with_queues(&saved, &d.queues).unwrap();
 
-        // 2. Live zero-capacity AND sub-header RX buffers followed by a usable RX buffer in
-        //    non-mergeable mode: both unusable buffers are returned empty and the frame is
-        //    delivered into the usable buffer (review 382 #2313, review 383 #2315).
+        // 2. Live zero-capacity AND sub-Ethernet-frame RX buffers (12..25 bytes, e.g. 25 bytes)
+        //    followed by a usable RX buffer in non-mergeable mode: both unusable buffers are
+        //    returned empty and the frame is delivered into the usable buffer (review 382 #2313,
+        //    review 383 #2315, review 384 #2318).
         let (mut dev2, link2) = NetDevice::detached();
         dev2.activate(0);
         let mut d2 = Driver::new(2, false);
         d2.post(RX, &[(vec![0; 16], false)]); // head 0: read-only => 0 writable capacity
-        d2.post(RX, &[(vec![0; HEADER_LEN - 1], true)]); // head 1: sub-header writable capacity
+        d2.post(RX, &[(vec![0; HEADER_LEN + 13], true)]); // head 1: 25 bytes (< virtio + eth hdr)
         d2.post(RX, &[(vec![0; 1500], true)]); // head 2: usable
         link2.lock().to_guest.push_back(frame(100, 9));
         dev2.process_queue(RX, &mut d2.queues, &d2.mem);
@@ -610,30 +612,35 @@ mod tests {
         assert_eq!(used, vec![(0, 0), (1, 0), (2, (HEADER_LEN + 100) as u32)]);
         assert!(dev2.held.is_empty());
 
-        // 3. Restored legacy snapshot containing zero-capacity and sub-header held buffers (with
-        //    distinct previously-consumed heads 5 and 6) reconciles both empty on receive and
-        //    delivers the frame into the newly posted head 0 (review 383 #2315, #2316).
+        // 3. Restored legacy snapshot containing zero-capacity and 25-byte held buffers matching
+        //    two previously-consumed descriptors (heads 0 and 1) reconciles both empty on receive
+        //    and delivers the frame into the newly posted head 2 (review 383 #2315, review 384
+        //    #2318, #2319).
+        let mut d3 = Driver::new(2, false);
+        d3.post(RX, &[(vec![0; 16], false)]); // head 0
+        d3.post(RX, &[(vec![0; HEADER_LEN + 13], true)]); // head 1
+        assert_eq!(d3.queues[RX].pop(&d3.mem).unwrap().head_index(), 0);
+        assert_eq!(d3.queues[RX].pop(&d3.mem).unwrap().head_index(), 1);
         let mut e = Encoder::default();
         e.count(2);
-        e.u16(5);
+        e.u16(0);
         e.count(0);
-        e.u16(6);
+        e.u16(1);
         e.count(1);
         e.u64(0x1000);
-        e.u64((HEADER_LEN - 1) as u64);
+        e.u64((HEADER_LEN + 13) as u64);
         let legacy = DeviceState { version: STATE_VERSION, data: e.finish() };
         let (mut dev3, link3) = NetDevice::detached();
-        let mut d3 = Driver::new(2, false);
         dev3.restore_with_queues(&legacy, &d3.queues).unwrap();
         dev3.resume(0, None).unwrap();
-        d3.post(RX, &[(vec![0; 1500], true)]); // distinct head 0
+        d3.post(RX, &[(vec![0; 1500], true)]); // head 2 (3rd submission total)
         link3.lock().to_guest.push_back(frame(100, 5));
         dev3.process_queue(RX, &mut d3.queues, &d3.mem);
         let used3 = d3.used(RX);
         assert_eq!(
             used3,
-            vec![(5, 0), (6, 0), (0, (HEADER_LEN + 100) as u32)],
-            "legacy unusable buffers reconciled empty with distinct head IDs"
+            vec![(0, 0), (1, 0), (2, (HEADER_LEN + 100) as u32)],
+            "legacy unusable buffers reconciled empty with consistent queue cursors"
         );
     }
 }

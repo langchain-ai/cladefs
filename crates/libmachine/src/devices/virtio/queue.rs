@@ -63,10 +63,10 @@ impl DeviceQueue {
         let size = self.queue.size();
         // Skip at most one ring's worth of out-of-range heads (`head >= size`) so a broken
         // avail-ring entry cannot strand valid entries behind it or leave notifications suppressed
-        // when returning `None` (review 382 #2311, review 383 #2314).
+        // when returning `None` (review 382 #2311, review 383 #2314, review 384 #2317).
         let max_skip = usize::from(size);
         let mut skipped = 0usize;
-        let mut rearmed = false;
+        let mut empty_rechecks = 0usize;
         loop {
             if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
                 if chain.head_index() < size {
@@ -74,20 +74,22 @@ impl DeviceQueue {
                 }
                 skipped += 1;
                 if skipped >= max_skip {
-                    let _ = self.queue.enable_notification(mem);
                     return None;
                 }
+                // An invalid head was consumed; if the ring is now empty, allow a fresh
+                // `enable_notification` check so a valid entry posted concurrently is never
+                // stranded behind a stale EVENT_IDX threshold (review 384 #2317).
+                empty_rechecks = 0;
                 continue;
             }
-            if rearmed {
-                let _ = self.queue.enable_notification(mem);
+            if empty_rechecks > 0 {
                 return None;
             }
-            rearmed = true;
+            empty_rechecks += 1;
             match self.queue.enable_notification(mem) {
                 // More arrived meanwhile: drain it quietly again. (Looking only
-                // once more: an index the ring refuses, a driver lying about
-                // it, must not spin the device.)
+                // once more when nothing is popped: an index the ring refuses, a
+                // driver lying about it, must not spin the device.)
                 Ok(true) => self.quiet(mem),
                 // Empty and asked to notify; or the rings are unreadable, and
                 // the driver must reset the device.
