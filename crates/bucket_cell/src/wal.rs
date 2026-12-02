@@ -352,8 +352,15 @@ mod tests {
             let mut wal = log(&first);
             let extent = |sequence| ExtentId::new(1, sequence);
             let mut close_contents = |contents: Contents| {
+                let data_len = contents
+                    .extents
+                    .iter()
+                    .chain(contents.continued.iter().flat_map(|c| c.extents.iter()))
+                    .map(|&(_, offset, len)| offset + len as u64)
+                    .max()
+                    .unwrap_or(0) as usize;
                 let footer = first.chain().close(contents);
-                let data = Data::default();
+                let data = Data::with_segment(vec![0; data_len]);
                 let segment =
                     first.add_segment(data.frame(&footer, first.keys().encrypting())).unwrap();
                 wal.push(footer, data);
@@ -392,8 +399,15 @@ mod tests {
             let mut wal = log(&first);
             let extent = |sequence| ExtentId::new(1, sequence);
             let mut close_contents = |contents: Contents| {
+                let data_len = contents
+                    .extents
+                    .iter()
+                    .chain(contents.continued.iter().flat_map(|c| c.extents.iter()))
+                    .map(|&(_, offset, len)| offset + len as u64)
+                    .max()
+                    .unwrap_or(0) as usize;
                 let footer = first.chain().close(contents);
-                let data = Data::default();
+                let data = Data::with_segment(vec![0; data_len]);
                 let segment =
                     first.add_segment(data.frame(&footer, first.keys().encrypting())).unwrap();
                 wal.push(footer, data);

@@ -1410,8 +1410,10 @@ async fn state_of_origin<B: Bucket>(
     from: CellId,
     touched: &mut BTreeSet<String>,
 ) -> Result<Arc<State>, Attempt> {
+    // A head naming its own cell as its origin is corrupt; never recurse into `state_at`
+    // (board 14525).
     if origin.parent == from {
-        return state_at(checkpoints, origin.parent, origin.at, touched, false).await;
+        return Err(own_origin(from));
     }
     let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
     match checkpoints.read_key(&key, origin.parent).await? {
@@ -3092,6 +3094,53 @@ mod tests {
                  as Corrupt instead of overflowing/wrapping `through + 1` (got {:?})",
                 res.err()
             );
+        });
+    }
+
+    /// Board 14525: a crafted or corrupt head naming its own cell as its origin must be rejected
+    /// as `Corrupt` at `Head::decode` and must never recurse without bound in `recovery.rs`.
+    #[test]
+    fn self_origin_head_is_refused_without_recursion() {
+        futures::executor::block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            let cell = test_cell(25);
+            let self_origin = Origin { parent: cell, at: 0, epoch: 1 };
+            for made in [
+                crate::record::Made::Clone(self_origin),
+                crate::record::Made::Forking { origin: self_origin, version: 1 },
+            ] {
+                let mut head = Head::of(made, 1);
+                head.epoch = 1;
+                let bytes = layout::encode(&head);
+                let decoded = Head::decode(cell, &bytes);
+                assert!(
+                    matches!(decoded, Err(Error::Corrupt(_))),
+                    "Head::decode must reject self-origin head {made:?} as Corrupt (got {decoded:?})"
+                );
+
+                crate::bucket::Bucket::put(
+                    &bucket,
+                    &layout::head(cell),
+                    bytes.into(),
+                    crate::bucket::PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+
+                let checkpoints = Checkpoints::new(&bucket, 1);
+                let direct =
+                    state_of_origin(&checkpoints, self_origin, cell, &mut BTreeSet::new()).await;
+                assert!(
+                    matches!(direct, Err(Attempt::Failed(Error::Corrupt(_)))),
+                    "state_of_origin must reject self-origin without recursing"
+                );
+                let recovered = recover_keys(&checkpoints, cell, None).await;
+                assert!(
+                    matches!(recovered, Err(Error::Corrupt(_))),
+                    "recover_keys must reject self-origin head as Corrupt (got {:?})",
+                    recovered.err()
+                );
+            }
         });
     }
 }

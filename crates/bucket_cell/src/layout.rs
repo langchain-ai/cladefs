@@ -1528,6 +1528,14 @@ impl Head {
                 "{cell}'s head: checkpoint segment exhausted"
             )));
         }
+        // A cell cannot be its own origin (in-cell forks were removed; a crafted or corrupt head
+        // naming `cell` as its own origin would otherwise recurse without bound during recovery;
+        // board 14525).
+        if head.origin().is_some_and(|origin| origin.parent == cell) {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}'s head names the cell itself as its origin"
+            )));
+        }
         Ok(head)
     }
 
