@@ -5143,37 +5143,37 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     drop(_reset);
 
     // Review 380 #2299 + review 387 #2339 + review 389 #2365 + review 393 #2383 + review 395
-    // #2407: gate the lookahead worker inside `blocks.upgrade()` (owning `Arc<BlockDevice>` ->
-    // `Arc<OpenCell>`), install a controlled cleanup acknowledgement in `Drop` that runs BEFORE
-    // `blocks` drops and BEFORE `leave_task()`, AND require positive acknowledgement from
-    // `LookaheadTracker::abort_and_wait` that `detach_disk` entered the wait loop with an active
-    // worker (eliminating scheduler-timing dependence), then release cleanup, bound `detach_disk`
-    // completion, and assert exact equality with `baseline_refs`.
+    // #2407 + review 396 #2417: gate the lookahead worker inside `blocks.upgrade()` (owning
+    // `Arc<BlockDevice>` -> `Arc<OpenCell>`), install a controlled cleanup acknowledgement in
+    // `Drop` that runs BEFORE `blocks` drops and BEFORE `leave_task()`, observe both entry into
+    // `LookaheadTracker::abort_and_wait` AND the server's exact reply boundary `(active_after_fence,
+    // cell_refs_at_reply)` captured on the server thread right after `stop_and_wait_lookahead()`
+    // and right before returning `Ok(Ok(()))`, proving deterministically with zero scheduler-timing
+    // dependence that removing the wait loop fails `assert!(!active_after_fence)` and that zero
+    // lookahead refs survive at the reply boundary.
     let win_base = vmm.window_addr(0, 0) as u64;
     let (lookup_started_rx, lookup_release_tx, cancelling_rx, finish_tx, _clear_lookup) =
         super::handler::test_hooks::on_lookahead_lookup(win_base);
     let (detach_waiting_rx, _clear_detach_waiting) =
         super::handler::test_hooks::on_detach_waiting_for_lookahead(win_base);
+    let (detach_boundary_rx, _clear_detach_boundary) =
+        super::handler::test_hooks::on_detach_reply_boundary(win_base);
     assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
     runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(10), lookup_started_rx).await })
         .expect("sequential fault on node 8 did not enter lookahead tree lookup")
         .unwrap();
-    let detach_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let detach_flag = std::sync::Arc::clone(&detach_done);
     let rt_detach = runtime.clone();
     let win_detach = window.clone();
     let cell_detach = disk_cell.clone();
     let (detach_tx, detach_rx) = std::sync::mpsc::channel();
     let detach_thread = std::thread::spawn(move || {
         let res = rt_detach.block_on(win_detach.detach_disk("root", cell_detach));
-        detach_flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = detach_tx.send(res);
     });
     // Wait for `detach_disk` to abort the lookahead task (hitting `LookupCleanupGate::drop`) AND
-    // explicitly observe `detach_disk` entering `LookaheadTracker::abort_and_wait`'s wait loop
-    // while `state.tasks > 0` (fails deterministically if `abort_and_wait` is removed or skips
-    // waiting).
+    // explicitly observe `detach_disk` entering `LookaheadTracker::abort_and_wait` while
+    // `state.tasks > 0`.
     cancelling_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("detach_disk did not cancel the gated lookahead worker");
@@ -5181,10 +5181,25 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
         "detach_disk did not enter LookaheadTracker::abort_and_wait while worker was active",
     );
     assert!(
-        !detach_done.load(std::sync::atomic::Ordering::Acquire),
-        "detach_disk replied before the cancelled lookahead worker finished dropping its device ref"
+        matches!(detach_boundary_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "detach_disk reached the reply boundary before the cancelled lookahead worker finished"
     );
     finish_tx.send(()).unwrap();
+    let (active_after_fence, cell_refs_at_reply) = detach_boundary_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk did not reach reply boundary after lookahead cleanup was released");
+    assert!(
+        !active_after_fence,
+        "detach_disk crossed stop_and_wait_lookahead() while a lookahead/reclaim worker was still active"
+    );
+    // At the server reply boundary (before this test drops `disk_cell` and while `detach_disk`
+    // holds `&Arc<OpenCell>` in the RPC payload), `baseline_refs` + test `disk_cell` + RPC
+    // `cell_detach` leaves zero extra lookahead/reclaim references.
+    assert_eq!(
+        cell_refs_at_reply,
+        baseline_refs + 2,
+        "detach_disk replied while an OpenCell reference from an active lookahead task was still held"
+    );
     let detach_res = detach_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("detach_disk hung after lookahead cleanup was released");

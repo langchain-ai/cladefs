@@ -658,6 +658,9 @@ impl ObjectBucket {
         prefix: &str,
     ) -> Self {
         let prefix = prefix.trim_matches('/').to_owned();
+        #[cfg(any(test, feature = "testing"))]
+        let backend: Arc<dyn ObjectStore> =
+            Arc::new(test_hooks::HookedObjectStore::new(backend, &prefix));
         let (counts, honoured, decoded) = Default::default();
         let objectids = crate::objectid::Allocator::new();
         let rewrites = Default::default();
@@ -1555,26 +1558,13 @@ impl ObjectBucket {
         range: ByteRange,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
         let (backend, path) = (self.backend.clone(), self.path(key));
-        #[cfg(any(test, feature = "testing"))]
-        let hook_key = key.to_owned();
         let range = match range {
             ByteRange::Bounded(range) => GetRange::Bounded(range),
             ByteRange::Suffix(n) => GetRange::Suffix(n),
         };
         let get = async move {
             let timed = self.counts.request(Request::GetRange, Some(&path));
-            #[cfg(any(test, feature = "testing"))]
-            let _active_bounded = matches!(range, GetRange::Bounded(_))
-                .then(test_hooks::ActiveBoundedGetRangeGuard::enter);
             let got = async {
-                #[cfg(any(test, feature = "testing"))]
-                if matches!(range, GetRange::Bounded(_))
-                    && let Some((started_tx, release_rx)) =
-                        test_hooks::take_bounded_get_range_gate(&hook_key)
-                {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.await;
-                }
                 let options = GetOptions { range: Some(range.clone()), ..GetOptions::default() };
                 let result = match backend.get_opts(&path, options).await {
                     // A backend that reads no suffix of an object (Azure Blob Storage, TASK-46),
@@ -2311,15 +2301,23 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     }
 }
 
-/// Test-only hooks observing in-flight bounded [`ObjectBucket::object_get_range`] requests at the
-/// bucket backend (after request submission and before completion; board 15558 AC #2, review 395
-/// finding 2406).
+/// Test-only observation hooks inside `HookedObjectStore::get_opts` (the `dyn ObjectStore`
+/// backend itself, after `ObjectBucket::object_get_range` submits `backend.get_opts`) so tests
+/// can verify true overlapping bounded range GETs inside the object-store backend (board 15558
+/// AC #2, review 395 #2406, review 396 #2416).
 #[cfg(any(test, feature = "testing"))]
 pub mod test_hooks {
     use futures::channel::oneshot;
+    use futures::stream::BoxStream;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
     use std::collections::HashMap;
+    use std::fmt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     type GetRangeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
@@ -2327,9 +2325,9 @@ pub mod test_hooks {
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static ACTIVE_BOUNDED_GET_RANGES: AtomicUsize = AtomicUsize::new(0);
 
-    pub(super) struct ActiveBoundedGetRangeGuard;
+    struct ActiveBoundedGetRangeGuard;
     impl ActiveBoundedGetRangeGuard {
-        pub(super) fn enter() -> Self {
+        fn enter() -> Self {
             ACTIVE_BOUNDED_GET_RANGES.fetch_add(1, Ordering::AcqRel);
             Self
         }
@@ -2361,8 +2359,111 @@ pub mod test_hooks {
         (started_rx, release_tx, ClearBoundedGetRangeGate(key))
     }
 
-    pub(super) fn take_bounded_get_range_gate(key: &str) -> Option<GetRangeGate> {
+    fn take_bounded_get_range_gate(key: &str) -> Option<GetRangeGate> {
         BOUNDED_GET_RANGE_GATES.lock().unwrap().remove(key)
+    }
+
+    /// Transparent `ObjectStore` wrapper used under `test`/`testing` to observe and gate bounded
+    /// `get_opts` requests inside the backend itself (review 396 finding 2416).
+    pub(super) struct HookedObjectStore {
+        inner: Arc<dyn ObjectStore>,
+        prefix: String,
+    }
+
+    impl HookedObjectStore {
+        pub(super) fn new(inner: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+            Self { inner, prefix: prefix.to_owned() }
+        }
+
+        fn key_of<'a>(&self, location: &'a Path) -> &'a str {
+            let raw = location.as_ref();
+            if self.prefix.is_empty() {
+                raw
+            } else {
+                raw.strip_prefix(&self.prefix)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(raw)
+            }
+        }
+    }
+
+    impl fmt::Debug for HookedObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    impl fmt::Display for HookedObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HookedObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let is_bounded = matches!(options.range, Some(GetRange::Bounded(_)));
+            let _active = is_bounded.then(ActiveBoundedGetRangeGuard::enter);
+            if is_bounded
+                && let Some((started_tx, release_rx)) =
+                    take_bounded_get_range_gate(self.key_of(location))
+            {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
     }
 }
 

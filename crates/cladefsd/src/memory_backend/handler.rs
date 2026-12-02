@@ -720,6 +720,10 @@ struct Disk {
 struct LookaheadTracker {
     state: Mutex<LookaheadTrackerState>,
     idle: Condvar,
+    /// Detach-only cancellation token for off-path deferred dying-extent reclamation (set ONLY in
+    /// `abort_and_wait`, NEVER in `cancel_and_reset_lookahead`/`abort_all`, so `discard_disk` /
+    /// `resize_disk` canceling lookahead cannot cancel or strand reclamation; review 396 #2414).
+    reclaim_cancel: Arc<AtomicBool>,
     #[cfg(test)]
     notify_base: AtomicU64,
 }
@@ -747,6 +751,10 @@ struct LookaheadTrackerState {
     /// finding 2336).
     credits: usize,
     handles: Vec<tokio::task::JoinHandle<()>>,
+    /// Handle of the single-flight reclaim worker, kept separate from lookahead `handles` so
+    /// `abort_all()` (`discard_disk` / `resize_disk`) only aborts lookahead tasks (review 396
+    /// finding 2414).
+    reclaim_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -754,6 +762,12 @@ impl LookaheadTracker {
     #[cfg(test)]
     fn set_notify_base(&self, base: u64) {
         self.notify_base.store(base, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn has_active_work(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.tasks > 0 || state.reclaim_active
     }
 
     fn try_enter(&self) -> bool {
@@ -791,16 +805,15 @@ impl LookaheadTracker {
 
     /// Schedules at most one background blocking worker per disk to reclaim deferred dying extents
     /// off the demand-fault critical path (`reclaim_active` single-flight + `reclaim_pending`
-    /// coalescing; review 393 #2377, review 395 #2403/#2404/#2405). The spawned worker owns its
-    /// `Arc<BlockDevice>` inside `ReclaimTaskGuard` and explicitly drops it BEFORE clearing
-    /// `reclaim_active` and notifying `idle`.
+    /// coalescing; review 393 #2377, review 395 #2403/#2404/#2405, review 396 #2413/#2414/#2415).
+    /// The spawned worker owns its `Arc<BlockDevice>` inside `ReclaimTaskGuard` and explicitly
+    /// drops it BEFORE clearing `reclaim_active` and notifying `idle`.
     fn schedule_reclaim_if_needed(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
         blocks: &Arc<BlockDevice>,
-        cancel: &Arc<AtomicBool>,
     ) {
-        if cancel.load(Ordering::Acquire) || !blocks.has_deferred_dying() {
+        if self.reclaim_cancel.load(Ordering::Acquire) || !blocks.has_deferred_dying() {
             return;
         }
         {
@@ -815,67 +828,60 @@ impl LookaheadTracker {
             state.reclaim_active = true;
             state.reclaim_pending = false;
         }
-        self.spawn_reclaim_worker(runtime, Arc::clone(blocks), Arc::clone(cancel));
+        self.spawn_reclaim_worker(runtime, Arc::clone(blocks));
     }
 
     fn spawn_reclaim_worker(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
         blocks: Arc<BlockDevice>,
-        cancel: Arc<AtomicBool>,
     ) {
         struct ReclaimTaskGuard {
             tracker: Arc<LookaheadTracker>,
             runtime: tokio::runtime::Handle,
             blocks: Option<Arc<BlockDevice>>,
             weak_blocks: std::sync::Weak<BlockDevice>,
-            cancel: Arc<AtomicBool>,
         }
         impl Drop for ReclaimTaskGuard {
             fn drop(&mut self) {
-                // Drop `Arc<BlockDevice>` (and its `OpenCell` ref) FIRST before clearing
+                // Drop `Arc<BlockDevice>` (and its `OpenCell` ref) FIRST before ever clearing
                 // `reclaim_active` and notifying `idle` (review 395 finding 2405).
                 drop(self.blocks.take());
-                let retry = {
-                    let mut state =
-                        self.tracker.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.reclaim_pending
-                        && !state.draining
-                        && !self.cancel.load(Ordering::Acquire)
-                    {
-                        // Keep `reclaim_active = true` across the handoff so `abort_and_wait`
-                        // never observes idle while the follow-up worker is being spawned.
-                        state.reclaim_pending = false;
-                        true
-                    } else {
-                        state.reclaim_active = false;
-                        state.reclaim_pending = false;
-                        if state.tasks == 0 {
-                            self.tracker.idle.notify_all();
-                        }
-                        false
-                    }
-                };
-                if retry {
-                    let next = self
-                        .weak_blocks
-                        .upgrade()
-                        .filter(|b| !self.cancel.load(Ordering::Acquire) && b.has_deferred_dying());
-                    if let Some(next_blocks) = next {
-                        self.tracker.spawn_reclaim_worker(
-                            &self.runtime,
-                            next_blocks,
-                            Arc::clone(&self.cancel),
-                        );
-                    } else {
+                loop {
+                    let should_retry = {
                         let mut state =
                             self.tracker.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        state.reclaim_active = false;
-                        state.reclaim_pending = false;
-                        if state.tasks == 0 {
-                            self.tracker.idle.notify_all();
+                        if state.reclaim_pending
+                            && !state.draining
+                            && !self.tracker.reclaim_cancel.load(Ordering::Acquire)
+                        {
+                            // Keep `reclaim_active = true` across the handoff so `abort_and_wait`
+                            // never observes idle while the follow-up worker is being spawned.
+                            state.reclaim_pending = false;
+                            true
+                        } else {
+                            state.reclaim_active = false;
+                            state.reclaim_pending = false;
+                            if state.tasks == 0 {
+                                self.tracker.idle.notify_all();
+                            }
+                            false
                         }
+                    };
+                    if !should_retry {
+                        return;
                     }
+                    let next = self.weak_blocks.upgrade().filter(|b| {
+                        !self.tracker.reclaim_cancel.load(Ordering::Acquire)
+                            && b.has_deferred_dying()
+                    });
+                    if let Some(next_blocks) = next {
+                        self.tracker.spawn_reclaim_worker(&self.runtime, next_blocks);
+                        return;
+                    }
+                    // Loop back under the tracker mutex instead of clearing `reclaim_pending`
+                    // unconditionally, so any last-snapshot notification arriving during
+                    // `has_deferred_dying()` is observed rather than erased (review 396 #2415).
                 }
             }
         }
@@ -885,7 +891,6 @@ impl LookaheadTracker {
             runtime: runtime.clone(),
             blocks: Some(blocks),
             weak_blocks,
-            cancel,
         };
         let handle = runtime.spawn_blocking(move || {
             // Closure captures ONLY `guard` (no separate `Arc<BlockDevice>`), guaranteeing
@@ -900,13 +905,16 @@ impl LookaheadTracker {
                 let Some(blocks) = guard.blocks.as_ref() else {
                     break;
                 };
-                blocks.reclaim_deferred_dying(&guard.cancel);
-                if guard.cancel.load(Ordering::Acquire) {
+                blocks.reclaim_deferred_dying(&guard.tracker.reclaim_cancel);
+                if guard.tracker.reclaim_cancel.load(Ordering::Acquire) {
                     break;
                 }
+                // Re-run ONLY when a caller explicitly signalled `reclaim_pending` (never on
+                // `blocks.has_deferred_dying()`, so a persistently failing `free()` batch exits
+                // cleanly instead of spinning; review 396 finding 2413).
                 let more = {
                     let state = guard.tracker.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    !state.draining && (state.reclaim_pending || blocks.has_deferred_dying())
+                    !state.draining && state.reclaim_pending
                 };
                 if !more {
                     break;
@@ -914,7 +922,8 @@ impl LookaheadTracker {
             }
             drop(guard);
         });
-        self.register_handle(handle);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reclaim_handle = Some(handle);
     }
 
     fn abort_all(&self) {
@@ -925,9 +934,13 @@ impl LookaheadTracker {
     }
 
     fn abort_and_wait(&self) {
+        self.reclaim_cancel.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.draining = true;
         for handle in state.handles.drain(..) {
+            handle.abort();
+        }
+        if let Some(handle) = state.reclaim_handle.take() {
             handle.abort();
         }
         #[cfg(test)]
@@ -1521,41 +1534,22 @@ struct MemoryHandle {
     embedded: Arc<EmbeddedCell>,
 }
 
-/// Snapshot metadata carried across a post-`send_map` `BringIn` requeue so a concurrent
-/// `Ordered` / `CommitVqWorker` root commit detected before waking the vCPU remaps cleanly with
-/// the latest `tree_epoch` while keeping the prior snapshot pinned (review 395 finding 2399).
-#[cfg(target_os = "linux")]
-struct BringInRemap {
-    node: u64,
-    disk_id: Option<u64>,
-    range: Range<u64>,
-    from_to: Range<u64>,
-    node_bytes: u64,
-    tree_epoch: u64,
-}
-
 /// Kind of asynchronous cold UFFD work running off the `Vm::run` thread (board 15558, review 380).
 #[cfg(target_os = "linux")]
 enum ColdWork {
     /// Already-mapped pieces waiting on `ExtentCache::bring_in`. When requeued from
-    /// `apply_node_listing`, `lease` keeps `BlockDevice::active_runs > 0` through installation and
-    /// `remap` re-checks `tree_epoch` before waking the vCPU (review 395 findings 2399 & 2402).
-    BringIn {
-        installs: Vec<(u64, u64)>,
-        lease: Option<block_device::PinnedRuns>,
-        remap: Option<BringInRemap>,
-    },
-    /// Unmapped (or remapping-on-epoch-change) image node whose tree lookup, extent open, `place`,
-    /// and `bring_in` (or over-budget disk materialization) run off the `Vm::run` thread
-    /// (finding 2297, review 395 finding 2399).
+    /// `apply_node_listing`, `lease` keeps `BlockDevice::active_runs > 0` through installation
+    /// without ever remapping an already-published node (review 395 #2399/#2402, review 396
+    /// #2408).
+    BringIn { installs: Vec<(u64, u64)>, lease: Option<block_device::PinnedRuns> },
+    /// Unmapped image node whose tree lookup, extent open, `place`, and `bring_in` (or
+    /// over-budget disk materialization) run off the `Vm::run` thread (finding 2297).
     PrepareNode {
         node: u64,
         disk_id: Option<u64>,
         range: Range<u64>,
         from_to: Range<u64>,
         node_bytes: u64,
-        allow_remap: bool,
-        prior_lease: Option<block_device::PinnedRuns>,
     },
     /// Already-materialized anonymous disk page evicted by `MADV_DONTNEED`, read off-thread.
     ReadBackingPage { offset: u64, disk_id: Option<u64> },
@@ -1576,16 +1570,8 @@ enum ColdOutcome {
 /// (review 389 findings 2351 & 2362, review 395 findings 2399 & 2402).
 #[cfg(target_os = "linux")]
 enum DeferredWork {
-    Fault {
-        fault: Fault,
-        lookahead_observed: bool,
-    },
-    BringIn {
-        index: usize,
-        installs: Vec<(u64, u64)>,
-        lease: Option<block_device::PinnedRuns>,
-        remap: Option<BringInRemap>,
-    },
+    Fault { fault: Fault, lookahead_observed: bool },
+    BringIn { index: usize, installs: Vec<(u64, u64)>, lease: Option<block_device::PinnedRuns> },
 }
 
 #[cfg(target_os = "linux")]
@@ -3506,6 +3492,8 @@ impl Vm {
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits
         // before dropping `Disk` and replying.
+        #[cfg(all(test, target_os = "linux"))]
+        let mut active_after_fence = false;
         #[cfg(target_os = "linux")]
         {
             self.revoke_commit_queue(index);
@@ -3514,6 +3502,10 @@ impl Vm {
             }
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.stop_and_wait_lookahead();
+                #[cfg(test)]
+                {
+                    active_after_fence = disk.lookahead_tracker.has_active_work();
+                }
             }
             let disk_id = self.regions[index].disk().map(|d| d.id);
             self.drain_disk(index)?;
@@ -3544,6 +3536,12 @@ impl Vm {
             {
                 let _ = uffd.wake(base, window_len);
             }
+            #[cfg(test)]
+            test_hooks::notify_detach_reply_boundary(
+                base,
+                active_after_fence,
+                Arc::strong_count(cell),
+            );
         }
         Ok(Ok(()))
     }
@@ -4273,7 +4271,7 @@ impl Vm {
                             }
                         }
                     }
-                    DeferredWork::BringIn { index, installs, lease, remap } => {
+                    DeferredWork::BringIn { index, installs, lease } => {
                         match self.try_install_all_or_requeue(
                             index,
                             installs,
@@ -4281,7 +4279,6 @@ impl Vm {
                             admitted_at,
                             false,
                             lease,
-                            remap,
                         ) {
                             Ok(FaultOutcome::Resolved(_)) => {
                                 let wake_res = self
@@ -4798,7 +4795,6 @@ impl Vm {
                         admitted_at,
                         true,
                         None,
-                        None,
                     );
                 }
                 match self.try_install_all_or_requeue(
@@ -4807,7 +4803,6 @@ impl Vm {
                     wake,
                     admitted_at,
                     true,
-                    None,
                     None,
                 )? {
                     FaultOutcome::Resolved(_) => {}
@@ -4842,7 +4837,6 @@ impl Vm {
                             admitted_at,
                             true,
                             None,
-                            None,
                         );
                     }
                     match self.try_install_all_or_requeue(
@@ -4851,7 +4845,6 @@ impl Vm {
                         wake,
                         admitted_at,
                         true,
-                        None,
                         None,
                     )? {
                         FaultOutcome::Resolved(_) => {}
@@ -4957,7 +4950,6 @@ impl Vm {
         }
         let (from, to) = (start - image_start, end - image_start);
         let is_disk = self.regions[index].disk().is_some();
-        let mut prior_lease: Option<block_device::PinnedRuns> = None;
         loop {
             let mut listing = Listing::default();
             let (mut tree_epoch, mut lease) =
@@ -4974,22 +4966,6 @@ impl Vm {
                     self.regions[index].layout.undo(steps);
                     drop(listing);
                     drop(lease);
-                    if prior_lease.is_some()
-                        && self.regions[index]
-                            .nodes()
-                            .is_some_and(|nodes| nodes.contains_key(&node))
-                    {
-                        let lazy = [Entry::Lazy { offset: from, len: to - from }];
-                        let lazy_steps = self.lay_out(index, &lazy);
-                        drop(lazy_steps);
-                        self.send_map(index, lazy.to_vec(), &[])?;
-                        cut(&mut self.regions[index].pieces, from, to);
-                        if let Some(nodes) = self.regions[index].nodes_mut() {
-                            nodes.remove(&node);
-                        }
-                    }
-                    drop(prior_lease);
-                    self.check_image_healthy(index, &format!("materializing node {node}"))?;
                     self.materialize_disk_node(index, node, start..end, from)?;
                     self.maybe_spawn_deferred_reclaim(index);
                     let host = |at: u64| described.base_host_virt_addr + (at - image_start);
@@ -5000,7 +4976,6 @@ impl Vm {
                     // What it placed, unplaced, before the node's runs change.
                     drop(listing);
                     drop(lease);
-                    drop(prior_lease.take());
                     rewrite(&blocks, start..end)?;
                     listing = Listing::default();
                     (tree_epoch, lease) = self.list_image(&mut listing, index, from..to, None)?;
@@ -5054,8 +5029,6 @@ impl Vm {
             if let Some(disk) = region.disk_mut() {
                 disk.remove_lazy(from..to);
             }
-            // Prior snapshot's pieces and placements are now replaced; safe to drop `prior_lease`.
-            drop(prior_lease.take());
             #[cfg(target_os = "linux")]
             if is_disk {
                 self.refresh_vq_fast_path(index);
@@ -5065,17 +5038,11 @@ impl Vm {
             // while holding `lease` so no concurrent flush can free or retire them (review 395
             // findings 2399 & 2400).
             self.prefetch_pieces(index, &installs)?;
+            self.check_image_healthy(index, &format!("installing node {node}"))?;
             for (offset, len) in installs {
                 self.install(index, offset, len)?;
             }
             self.check_image_healthy(index, &format!("mapping node {node}"))?;
-            if is_disk && tree_epoch != blocks.tree_epoch() {
-                // Concurrent `Ordered` / VQ commit superseded the root during `send_map` or
-                // `install`: keep `lease` alive as `prior_lease` and remap against the new
-                // epoch before waking the vCPU.
-                prior_lease = Some(lease);
-                continue;
-            }
             drop(lease);
             #[cfg(target_os = "linux")]
             self.maybe_spawn_deferred_reclaim(index);
@@ -5095,6 +5062,7 @@ impl Vm {
         range: Range<u64>,
         from: u64,
     ) -> Result<(), String> {
+        self.check_image_healthy(index, &format!("materializing node {node}"))?;
         let (_, blocks, _) = self.image_of(index);
         let len = (range.end - range.start) as usize;
         let mut bytes = vec![0u8; len];
@@ -5104,7 +5072,11 @@ impl Vm {
         if read != len {
             return Err(format!("{read} bytes of disk node at {:#x}, of {len}", range.start));
         }
-        self.install_materialized_bytes(index, node, from, &bytes)
+        // Re-check health after the blocking read before copying bytes into guest memory, and
+        // again after copying before returning to wake (review 396 findings 2411 & 2412).
+        self.check_image_healthy(index, &format!("materializing node {node}"))?;
+        self.install_materialized_bytes(index, node, from, &bytes)?;
+        self.check_image_healthy(index, &format!("materializing node {node}"))
     }
 
     /// Copies already-read bytes of an over-budget `F_DISK` node into its existing `Entry::Lazy`
@@ -6064,7 +6036,9 @@ impl Vm {
     }
 
     /// Validates that an image-backed region's `BlockDevice` has not suffered a terminal root
-    /// commit failure and its `OpenCell` has not halted (review 395 finding 2402).
+    /// commit failure, its `OpenCell` has not halted, and no asynchronous `Ordered` writeback
+    /// failure (`disk.failed` / `FlushShared::failed_disks` / panicked flush worker) has occurred
+    /// (review 395 finding 2402, review 396 finding 2411).
     fn check_image_healthy(&self, index: usize, context: &str) -> Result<(), String> {
         if !self.regions[index].of_an_image() {
             return Ok(());
@@ -6075,6 +6049,23 @@ impl Vm {
         }
         if let Some(errno) = cell.halted() {
             return Err(format!("cell halted before {context}: {errno:?}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(disk) = self.regions[index].disk() {
+            if disk.failed {
+                return Err(format!("disk writeback failed before {context}"));
+            }
+            if let Some(committer) = self.committer.as_ref() {
+                match committer.flush.check_disk_ok(disk.id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(format!("disk writeback failed before {context}"));
+                    }
+                    Err(err) => {
+                        return Err(format!("disk commit worker failed before {context}: {err}"));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -6255,8 +6246,6 @@ impl Vm {
                     wake,
                     node_bytes,
                     false,
-                    false,
-                    None,
                     admitted_at,
                 );
             }
@@ -6275,8 +6264,6 @@ impl Vm {
                         wake,
                         node_bytes,
                         true,
-                        false,
-                        None,
                         admitted_at,
                     );
                 }
@@ -6291,21 +6278,13 @@ impl Vm {
                 return Ok(FaultOutcome::Resolved(Some(self.map_node(index, node)?)));
             }
             drop(steps);
-            let disk_id = self.regions[index].disk().map(|d| d.id);
             return self.apply_node_listing(
                 index,
-                BringInRemap {
-                    node,
-                    disk_id,
-                    range: start..end,
-                    from_to: from..to,
-                    node_bytes,
-                    tree_epoch,
-                },
+                node,
+                from..to,
                 wake,
                 listing,
                 lease,
-                None,
                 admitted_at,
                 true,
             );
@@ -6320,74 +6299,49 @@ impl Vm {
             wake,
             node_bytes,
             false,
-            false,
-            None,
             admitted_at,
         )
     }
 
     /// Commits a prepared node `Listing` (`send_map`, `pieces`, `nodes`, `lazy_ranges`) while
     /// holding `lease: PinnedRuns` across both `send_map` and page installation (and any requeued
-    /// `BringIn`), drops `prior_lease` only after replacing `pieces` / `nodes`, re-checks image
-    /// health (`blocks.is_failed()` / `cell.halted()`) and `tree_epoch` before waking the vCPU,
-    /// and remaps cleanly if a concurrent `Ordered` / `CommitVqWorker` commit superseded the root
-    /// mid-publication (review 380 #2298, review 389 #2351, review 395 #2399/#2401/#2402).
+    /// `BringIn`), without ever remapping an already-published node (preserving private guest
+    /// writes while keeping referenced extents pinned against concurrent compaction; review 380
+    /// #2298, review 389 #2351, review 395 #2399/#2401/#2402, review 396 #2408/#2410/#2411).
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     fn apply_node_listing(
         &mut self,
         index: usize,
-        remap: BringInRemap,
+        node: u64,
+        from_to: Range<u64>,
         wake: Range<u64>,
         listing: Listing,
         lease: block_device::PinnedRuns,
-        prior_lease: Option<block_device::PinnedRuns>,
         admitted_at: Instant,
         allow_defer: bool,
     ) -> Result<FaultOutcome, String> {
         let Listing { entries, fds, pieces, placed, .. } = listing;
-        self.check_image_healthy(index, &format!("mapping node {}", remap.node))?;
+        self.check_image_healthy(index, &format!("mapping node {node}"))?;
         // Clear `from_to` from the VQ fast-path's cached `lazy_ranges` BEFORE installing pages
         // into guest memory so a concurrent flush cannot discard a write to a newly mapped page.
         if self.regions[index].disk().is_some() {
-            self.clear_vq_lazy_range(index, remap.from_to.clone());
+            self.clear_vq_lazy_range(index, from_to.clone());
         }
         self.send_map(index, entries, &fds)?;
         let region = &mut self.regions[index];
-        cut(&mut region.pieces, remap.from_to.start, remap.from_to.end);
+        cut(&mut region.pieces, from_to.start, from_to.end);
         let installs: Vec<(u64, u64)> =
             pieces.iter().map(|(offset, piece)| (*offset, piece.len)).collect();
         region.pieces.extend(pieces);
         if let Some(nodes) = region.nodes_mut() {
-            drop(nodes.insert(remap.node, placed));
+            drop(nodes.insert(node, placed));
         }
         if let Some(disk) = region.disk_mut() {
-            disk.remove_lazy(remap.from_to.clone());
+            disk.remove_lazy(from_to);
         }
-        // Old snapshot's `pieces` and `placed` are replaced; safe to drop `prior_lease`.
-        drop(prior_lease);
         if self.regions[index].disk().is_some() {
             self.refresh_vq_fast_path(index);
-        }
-        self.check_image_healthy(index, &format!("mapping node {}", remap.node))?;
-        let blocks = self.image_of(index).1;
-        if remap.disk_id.is_some() && remap.tree_epoch != blocks.tree_epoch() {
-            // A concurrent `Ordered` / `CommitVqWorker` commit superseded the root during
-            // `send_map`: keep `lease` alive as `prior_lease` so no mapped extent can be freed
-            // while we remap against the new epoch before waking the vCPU (review 395 #2399).
-            return self.admit_or_defer_prepare_node(
-                None,
-                index,
-                remap.node,
-                remap.range,
-                remap.from_to,
-                wake,
-                remap.node_bytes,
-                false,
-                true,
-                Some(lease),
-                admitted_at,
-            );
         }
         self.try_install_all_or_requeue(
             index,
@@ -6396,17 +6350,15 @@ impl Vm {
             admitted_at,
             allow_defer,
             Some(lease),
-            Some(remap),
         )
     }
 
     /// Attempts to install every `(offset, len)` range in `installs` using only already-present
     /// cache parts while keeping any `lease: PinnedRuns` alive through installation and any
-    /// requeued `BringIn`. Validates image health (`blocks.is_failed()` / `cell.halted()`) and
-    /// `remap.tree_epoch` before resolving/waking (review 380 #2298, review 387 #2332, review 389
-    /// #2351, review 395 #2399/#2402).
+    /// requeued `BringIn`. Validates image health (`blocks.is_failed()`, `cell.halted()`,
+    /// `disk.failed`, and `FlushShared::failed_disks`) before and after installation (review 380
+    /// #2298, review 387 #2332, review 389 #2351, review 395 #2399/#2402, review 396 #2408/#2411).
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     fn try_install_all_or_requeue(
         &mut self,
         index: usize,
@@ -6415,37 +6367,8 @@ impl Vm {
         admitted_at: Instant,
         allow_defer: bool,
         lease: Option<block_device::PinnedRuns>,
-        remap: Option<BringInRemap>,
     ) -> Result<FaultOutcome, String> {
         self.check_image_healthy(index, "installing image pages")?;
-        if let Some(ref remap_info) = remap {
-            let disk_matches = match remap_info.disk_id {
-                Some(expected) => self.regions[index].disk().is_some_and(|d| d.id == expected),
-                None => self.regions[index].disk().is_none(),
-            };
-            if !disk_matches {
-                drop(lease);
-                return Ok(FaultOutcome::Resolved(Some(wake)));
-            }
-            if remap_info.disk_id.is_some()
-                && remap_info.tree_epoch != self.image_of(index).1.tree_epoch()
-            {
-                let remap_info = remap.expect("checked Some");
-                return self.admit_or_defer_prepare_node(
-                    None,
-                    index,
-                    remap_info.node,
-                    remap_info.range,
-                    remap_info.from_to,
-                    wake,
-                    remap_info.node_bytes,
-                    false,
-                    true,
-                    lease,
-                    admitted_at,
-                );
-            }
-        }
         for (pos, &(offset, len)) in installs.iter().enumerate() {
             let mut cur_off = offset;
             let mut cur_len = len;
@@ -6478,21 +6401,12 @@ impl Vm {
                             admitted_at,
                             true,
                             lease,
-                            remap,
                         );
                     }
                     // Called from `finish_cold_fault` or `Vm::run` replay when
                     // `inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS`.
                     let pending_wake = wake.clone();
-                    self.spawn_cold_bring_in(
-                        index,
-                        remaining,
-                        wake,
-                        fetches,
-                        admitted_at,
-                        lease,
-                        remap,
-                    );
+                    self.spawn_cold_bring_in(index, remaining, wake, fetches, admitted_at, lease);
                     return Ok(FaultOutcome::Pending(pending_wake));
                 }
                 // Piece disappeared concurrently (e.g. unmapped): nothing left to install here.
@@ -6500,25 +6414,6 @@ impl Vm {
             }
         }
         self.check_image_healthy(index, "installing image pages")?;
-        if let Some(remap_info) = remap
-            && remap_info.disk_id.is_some()
-            && self.regions[index].disk().is_some_and(|d| Some(d.id) == remap_info.disk_id)
-            && remap_info.tree_epoch != self.image_of(index).1.tree_epoch()
-        {
-            return self.admit_or_defer_prepare_node(
-                None,
-                index,
-                remap_info.node,
-                remap_info.range,
-                remap_info.from_to,
-                wake,
-                remap_info.node_bytes,
-                false,
-                true,
-                lease,
-                admitted_at,
-            );
-        }
         drop(lease);
         self.maybe_spawn_deferred_reclaim(index);
         Ok(FaultOutcome::Resolved(Some(wake)))
@@ -6638,18 +6533,17 @@ impl Vm {
         admitted_at: Instant,
         allow_defer: bool,
         lease: Option<block_device::PinnedRuns>,
-        remap: Option<BringInRemap>,
     ) -> Result<FaultOutcome, String> {
         if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS {
             let pending_wake = wake.clone();
-            self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease, remap);
+            self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease);
             return Ok(FaultOutcome::Pending(pending_wake));
         }
         if allow_defer && self.deferred_cold_faults.len() < MAX_DEFERRED_COLD_FAULTS {
             self.deferred_cold_faults.push_back(DeferredColdFault {
                 wake: wake.clone(),
                 admitted_at,
-                work: DeferredWork::BringIn { index, installs, lease, remap },
+                work: DeferredWork::BringIn { index, installs, lease },
             });
             return Ok(FaultOutcome::Pending(wake));
         }
@@ -6659,12 +6553,11 @@ impl Vm {
             }
         }
         let pending_wake = wake.clone();
-        self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease, remap);
+        self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease);
         Ok(FaultOutcome::Pending(pending_wake))
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     fn spawn_cold_bring_in(
         &mut self,
         index: usize,
@@ -6673,12 +6566,11 @@ impl Vm {
         fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
         admitted_at: Instant,
         lease: Option<block_device::PinnedRuns>,
-        remap: Option<BringInRemap>,
     ) {
         self.insert_cold_task(
             index,
             wake,
-            ColdWork::BringIn { installs, lease, remap },
+            ColdWork::BringIn { installs, lease },
             admitted_at,
             move || {
                 Box::pin(async move {
@@ -6703,8 +6595,6 @@ impl Vm {
         wake: Range<u64>,
         node_bytes: u64,
         materialize_only: bool,
-        allow_remap: bool,
-        prior_lease: Option<block_device::PinnedRuns>,
         admitted_at: Instant,
     ) -> Result<FaultOutcome, String> {
         let defer = fault
@@ -6732,15 +6622,7 @@ impl Vm {
         self.insert_cold_task(
             index,
             wake,
-            ColdWork::PrepareNode {
-                node,
-                disk_id,
-                range,
-                from_to,
-                node_bytes,
-                allow_remap,
-                prior_lease,
-            },
+            ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
             admitted_at,
             move || {
                 Box::pin(async move {
@@ -6817,25 +6699,23 @@ impl Vm {
 
     /// Schedules single-flight deferred dying-extent reclamation off the demand-fault critical path
     /// on a blocking thread tracked by `Disk::lookahead_tracker` (cancelled and joined before
-    /// `detach_disk` closes `BlockDevice`; review 393 #2377, review 395 #2403/#2405).
+    /// `detach_disk` closes `BlockDevice`; review 393 #2377, review 395 #2403/#2405, review 396
+    /// #2413/#2414/#2415).
     #[cfg(target_os = "linux")]
     fn maybe_spawn_deferred_reclaim(&self, index: usize) {
         let Some(disk) = self.regions[index].disk() else {
             return;
         };
-        disk.lookahead_tracker.schedule_reclaim_if_needed(
-            &self.runtime,
-            &disk.blocks,
-            &disk.lookahead_cancel,
-        );
+        disk.lookahead_tracker.schedule_reclaim_if_needed(&self.runtime, &disk.blocks);
     }
 
     /// Completes one finished asynchronous cold fault: validates mapping state, `tree_epoch`,
-    /// device failure, cell halt, and extent retirement, applies any prepared mapping or
-    /// materialized bytes, installs present pages (re-enqueuing on eviction race without
+    /// device failure, cell halt, writeback failure, and extent retirement, applies any prepared
+    /// mapping or materialized bytes, installs present pages (re-enqueuing on eviction race without
     /// blocking), wakes parked vCPUs, triggers off-path deferred reclamation if needed, and
     /// records the full admission-to-wake latency (board 15558, review 380 #2297/#2298/#2306,
-    /// review 389 #2355/#2356, review 393 #2373/#2374/#2377/#2382, review 395 #2399/#2401/#2402).
+    /// review 389 #2355/#2356, review 393 #2373/#2374/#2377/#2382, review 395 #2399/#2401/#2402,
+    /// review 396 #2408/#2411/#2412).
     #[cfg(target_os = "linux")]
     fn finish_cold_fault(&mut self, done: ColdFaultDone) -> Result<ColdFinishOutcome, String> {
         let Some(pending) = self.inflight_faults.remove(&done.id) else {
@@ -6886,7 +6766,7 @@ impl Vm {
         let outcome = result?;
         let index = pending.index;
         match (pending.work, outcome) {
-            (ColdWork::BringIn { installs, lease, remap }, ColdOutcome::BroughtIn) => {
+            (ColdWork::BringIn { installs, lease }, ColdOutcome::BroughtIn) => {
                 match self.try_install_all_or_requeue(
                     index,
                     installs,
@@ -6894,7 +6774,6 @@ impl Vm {
                     pending.admitted_at,
                     false,
                     lease,
-                    remap,
                 )? {
                     FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
                     FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
@@ -6904,15 +6783,7 @@ impl Vm {
                 }
             }
             (
-                ColdWork::PrepareNode {
-                    node,
-                    disk_id,
-                    range,
-                    from_to,
-                    node_bytes,
-                    allow_remap,
-                    prior_lease,
-                },
+                ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
                 ColdOutcome::PreparedListing { listing, tree_epoch, lease },
             ) => {
                 let disk_matches = match disk_id {
@@ -6920,24 +6791,19 @@ impl Vm {
                     None => self.regions[index].disk().is_none(),
                 };
                 if !disk_matches
-                    || (!allow_remap
-                        && self.regions[index]
-                            .nodes()
-                            .is_some_and(|nodes| nodes.contains_key(&node)))
+                    || self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node))
                 {
                     drop(listing);
                     drop(lease);
-                    drop(prior_lease);
                     return Ok(ColdFinishOutcome::Done);
                 }
-                // Validate that no terminal root-commit failure, cell halt, `rewrite()`, or
-                // `Ordered` / VQ flush invalidated this snapshot while the task ran, WITHOUT
-                // calling `drain_disk` on the VM thread (review 389 #2353/#2355, review 393
-                // #2373/#2382, review 395 #2399/#2401/#2402).
+                // Validate that no terminal root-commit/writeback failure, cell halt, `rewrite()`,
+                // or `Ordered` / VQ flush invalidated this snapshot BEFORE `send_map` publishes
+                // the node, WITHOUT calling `drain_disk` on the VM thread (review 389 #2353/#2355,
+                // review 393 #2373/#2382, review 395 #2399/#2401/#2402, review 396 #2408/#2411).
                 if let Err(err) = self.check_image_healthy(index, &format!("mapping node {node}")) {
                     drop(listing);
                     drop(lease);
-                    drop(prior_lease);
                     return Err(err);
                 }
                 let blocks = self.image_of(index).1;
@@ -6955,8 +6821,6 @@ impl Vm {
                         pending.wake,
                         node_bytes,
                         false,
-                        allow_remap,
-                        prior_lease,
                         pending.admitted_at,
                     )? {
                         FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
@@ -6980,15 +6844,12 @@ impl Vm {
                             pending.wake,
                             node_bytes,
                             true,
-                            allow_remap,
-                            prior_lease,
                             pending.admitted_at,
                         )? {
                             FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                             _ => Ok(ColdFinishOutcome::Requeued),
                         };
                     }
-                    drop(prior_lease);
                     // Fence all other in-flight cold preparations before `map_node` -> `rewrite()`
                     // mutates the shared guest-RAM `BlockDevice` root (review 387 finding 2333,
                     // review 389 finding 2356).
@@ -7003,15 +6864,15 @@ impl Vm {
                 }
                 drop(steps);
                 // Keep `lease` alive through `apply_node_listing` (`send_map` + install + any
-                // requeued `BringIn`) and drop `prior_lease` only after replacing `pieces`/`nodes`
-                // (review 395 finding 2399).
+                // requeued `BringIn`) without ever remapping after publication (review 395 #2399,
+                // review 396 #2408).
                 match self.apply_node_listing(
                     index,
-                    BringInRemap { node, disk_id, range, from_to, node_bytes, tree_epoch },
+                    node,
+                    from_to,
                     pending.wake,
                     listing,
                     lease,
-                    prior_lease,
                     pending.admitted_at,
                     false,
                 )? {
@@ -7023,15 +6884,7 @@ impl Vm {
                 }
             }
             (
-                ColdWork::PrepareNode {
-                    node,
-                    disk_id,
-                    range,
-                    from_to,
-                    node_bytes,
-                    allow_remap,
-                    prior_lease,
-                },
+                ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
                 ColdOutcome::PreparedMaterialized { bytes, tree_epoch },
             ) => {
                 let disk_matches = match disk_id {
@@ -7039,20 +6892,11 @@ impl Vm {
                     None => self.regions[index].disk().is_none(),
                 };
                 if !disk_matches
-                    || (!allow_remap
-                        && self.regions[index]
-                            .nodes()
-                            .is_some_and(|nodes| nodes.contains_key(&node)))
+                    || self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node))
                 {
-                    drop(prior_lease);
                     return Ok(ColdFinishOutcome::Done);
                 }
-                if let Err(err) =
-                    self.check_image_healthy(index, &format!("materializing node {node}"))
-                {
-                    drop(prior_lease);
-                    return Err(err);
-                }
+                self.check_image_healthy(index, &format!("materializing node {node}"))?;
                 let blocks = self.image_of(index).1;
                 if tree_epoch != blocks.tree_epoch() {
                     return match self.admit_or_defer_prepare_node(
@@ -7064,31 +6908,14 @@ impl Vm {
                         pending.wake,
                         node_bytes,
                         true,
-                        allow_remap,
-                        prior_lease,
                         pending.admitted_at,
                     )? {
                         FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                         _ => Ok(ColdFinishOutcome::Requeued),
                     };
                 }
-                if allow_remap
-                    && self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node))
-                {
-                    // Remap from an earlier `Entry::File` mapping back to anonymous `Entry::Lazy`
-                    // before copying materialized bytes and releasing `prior_lease`.
-                    let lazy =
-                        [Entry::Lazy { offset: from_to.start, len: from_to.end - from_to.start }];
-                    let steps = self.lay_out(index, &lazy);
-                    drop(steps);
-                    self.send_map(index, lazy.to_vec(), &[])?;
-                    cut(&mut self.regions[index].pieces, from_to.start, from_to.end);
-                    if let Some(nodes) = self.regions[index].nodes_mut() {
-                        nodes.remove(&node);
-                    }
-                }
-                drop(prior_lease);
                 self.install_materialized_bytes(index, node, from_to.start, &bytes)?;
+                self.check_image_healthy(index, &format!("materializing node {node}"))?;
                 Ok(ColdFinishOutcome::Done)
             }
             (
@@ -7102,17 +6929,11 @@ impl Vm {
                 if !disk_matches || self.regions[index].layout.is_unmapped(offset) {
                     return Ok(ColdFinishOutcome::Done);
                 }
-                let (cell, blocks, _) = self.image_of(index);
-                if blocks.is_failed() {
-                    return Err(format!(
-                        "block device failed before installing backing page at {offset:#x}"
-                    ));
-                }
-                if let Some(errno) = cell.halted() {
-                    return Err(format!(
-                        "cell halted before installing backing page at {offset:#x}: {errno:?}"
-                    ));
-                }
+                self.check_image_healthy(
+                    index,
+                    &format!("installing backing page at {offset:#x}"),
+                )?;
+                let blocks = self.image_of(index).1;
                 // If an `Ordered` flush committed a new tree epoch while we were reading, wake
                 // without installing stale bytes so the guest re-faults cleanly against the new
                 // root (and checks `has_pending_disk_commits`).
@@ -7127,6 +6948,10 @@ impl Vm {
                         return Err(format!("installing backing page at {address:#x}: {err}"));
                     }
                 }
+                self.check_image_healthy(
+                    index,
+                    &format!("installing backing page at {offset:#x}"),
+                )?;
                 Ok(ColdFinishOutcome::Done)
             }
             _ => unreachable!("mismatched ColdWork and ColdOutcome"),
@@ -7210,49 +7035,12 @@ impl Vm {
                         Err(err) => Err(err),
                     }
                 }
-                DeferredWork::BringIn { index, installs, lease, remap } => (|| {
+                DeferredWork::BringIn { index, installs, lease } => (|| {
                     self.check_image_healthy(index, "installing deferred pages")?;
-                    if let Some(ref remap_info) = remap {
-                        let disk_matches = match remap_info.disk_id {
-                            Some(expected) => {
-                                self.regions[index].disk().is_some_and(|d| d.id == expected)
-                            }
-                            None => self.regions[index].disk().is_none(),
-                        };
-                        if !disk_matches {
-                            drop(lease);
-                            return self
-                                .uffd()
-                                .wake(wake.start, wake.end - wake.start)
-                                .map_err(|err| format!("waking deferred faults: {err}"));
-                        }
-                        if remap_info.disk_id.is_some()
-                            && remap_info.tree_epoch != self.image_of(index).1.tree_epoch()
-                        {
-                            // Remap synchronously against the new epoch while keeping `lease`
-                            // pinned until `map_node` replaces `pieces` and `nodes`.
-                            let _ = self.map_node(index, remap_info.node)?;
-                            drop(lease);
-                            self.maybe_spawn_deferred_reclaim(index);
-                            return self
-                                .uffd()
-                                .wake(wake.start, wake.end - wake.start)
-                                .map_err(|err| format!("waking deferred faults: {err}"));
-                        }
-                    }
                     for (offset, len) in installs {
                         self.install(index, offset, len)?;
                     }
                     self.check_image_healthy(index, "installing deferred pages")?;
-                    if let Some(remap_info) = remap
-                        && remap_info.disk_id.is_some()
-                        && self.regions[index]
-                            .disk()
-                            .is_some_and(|d| Some(d.id) == remap_info.disk_id)
-                        && remap_info.tree_epoch != self.image_of(index).1.tree_epoch()
-                    {
-                        let _ = self.map_node(index, remap_info.node)?;
-                    }
                     drop(lease);
                     self.maybe_spawn_deferred_reclaim(index);
                     self.uffd()
@@ -7363,7 +7151,6 @@ impl Vm {
             progress: Arc<Mutex<LookaheadProgress>>,
             runtime: tokio::runtime::Handle,
             blocks: std::sync::Weak<BlockDevice>,
-            cancel: Arc<AtomicBool>,
             generation: u64,
             worker_id: u64,
             planned_start: u64,
@@ -7380,10 +7167,13 @@ impl Vm {
                         self.planned_start..reached,
                     );
                 }
-                if !self.cancel.load(Ordering::Acquire)
+                // Check the detach-only `reclaim_cancel` token (NOT the lookahead cancel token
+                // replaced on `discard_disk`/`resize_disk`) so canceling lookahead while it holds
+                // the last `active_runs` snapshot still schedules reclamation (review 396 #2414).
+                if !self.tracker.reclaim_cancel.load(Ordering::Acquire)
                     && let Some(blocks) = self.blocks.upgrade()
                 {
-                    self.tracker.schedule_reclaim_if_needed(&self.runtime, &blocks, &self.cancel);
+                    self.tracker.schedule_reclaim_if_needed(&self.runtime, &blocks);
                     drop(blocks);
                 }
                 self.tracker.leave_task();
@@ -7405,7 +7195,6 @@ impl Vm {
             progress,
             runtime: runtime.clone(),
             blocks: blocks.clone(),
-            cancel: Arc::clone(&cancel),
             generation,
             worker_id,
             planned_start,
@@ -7518,7 +7307,7 @@ impl Vm {
                 // to 0 while deferred dying extents are waiting; kick off bounded background
                 // reclamation immediately without waiting for data prefetch to finish (review 395
                 // finding 2404).
-                tracker_for_task.schedule_reclaim_if_needed(&runtime, &blocks, &cancel);
+                tracker_for_task.schedule_reclaim_if_needed(&runtime, &blocks);
                 match res {
                     Ok(Some(runs)) => runs,
                     Ok(None) | Err(_) => return,
@@ -10797,6 +10586,41 @@ pub(super) mod test_hooks {
             && let Some(tx) = DETACH_WAITING_FOR_LOOKAHEAD.lock().unwrap().remove(&window_base)
         {
             let _ = tx.send(());
+        }
+    }
+
+    static DETACH_REPLY_BOUNDARY: LazyLock<
+        Mutex<HashMap<u64, std::sync::mpsc::Sender<(bool, usize)>>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearDetachReplyBoundaryHook(u64);
+    impl Drop for ClearDetachReplyBoundaryHook {
+        fn drop(&mut self) {
+            DETACH_REPLY_BOUNDARY.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    /// Observes `(active_after_fence, cell_refs_at_reply)` captured on the server thread right
+    /// after `stop_and_wait_lookahead()` crosses the fence and right before `detach_disk` replies
+    /// `Ok(Ok(()))`, proving deterministically that the server waited until every worker dropped
+    /// its `BlockDevice` / `OpenCell` ref (review 396 finding 2417).
+    pub(in crate::memory_backend) fn on_detach_reply_boundary(
+        window_base: u64,
+    ) -> (std::sync::mpsc::Receiver<(bool, usize)>, ClearDetachReplyBoundaryHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        DETACH_REPLY_BOUNDARY.lock().unwrap().insert(window_base, tx);
+        (rx, ClearDetachReplyBoundaryHook(window_base))
+    }
+
+    pub(super) fn notify_detach_reply_boundary(
+        window_base: u64,
+        active_after_fence: bool,
+        cell_refs_at_reply: usize,
+    ) {
+        if window_base != 0
+            && let Some(tx) = DETACH_REPLY_BOUNDARY.lock().unwrap().remove(&window_base)
+        {
+            let _ = tx.send((active_after_fence, cell_refs_at_reply));
         }
     }
 
