@@ -2628,7 +2628,7 @@ fn apply_dirty_disk_file(
     unit: u64,
     disk_size: u64,
 ) -> Result<(), Errno> {
-    use std::io::{Seek as _, SeekFrom};
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let unit_len = usize::try_from(unit).map_err(|_| Errno::EINVAL)?;
     let record_len = 8u64.checked_add(unit).ok_or(Errno::EINVAL)?;
     let expected_len = units.checked_mul(record_len).ok_or(Errno::EINVAL)?;
