@@ -18,7 +18,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   CladefsDaxDisk,
@@ -44,13 +44,13 @@ function usageAndExit(reason) {
 }
 
 function resolvePaths() {
-  const unkernelDir = process.env.UNKERNEL_DIR;
-  if (!unkernelDir) {
-    usageAndExit("UNKERNEL_DIR is not set");
-  }
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const unkernelDir = process.env.UNKERNEL_DIR || path.join(repoRoot, "vendor", "unkernel");
   const unkernelNodeEntry = path.join(path.resolve(unkernelDir), "js", "node.ts");
   if (!fs.existsSync(unkernelNodeEntry)) {
-    usageAndExit(`unkernel entrypoint not found: ${unkernelNodeEntry}`);
+    usageAndExit(
+      `unkernel entrypoint not found: ${unkernelNodeEntry} (run \`git submodule update --init vendor/unkernel\` or set UNKERNEL_DIR)`
+    );
   }
 
   const e2eDir = process.env.UNKERNEL_E2E_DIR ? path.resolve(process.env.UNKERNEL_E2E_DIR) : null;

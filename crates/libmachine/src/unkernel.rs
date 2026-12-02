@@ -126,9 +126,21 @@ impl UnkernelRuntime {
                 })?
             }
         };
-        let unkernel_dir = std::env::var_os("UNKERNEL_DIR")
-            .map(PathBuf::from)
-            .ok_or_else(|| UnkernelError::InvalidConfig("UNKERNEL_DIR is not set".into()))?;
+        let unkernel_dir = match std::env::var_os("UNKERNEL_DIR") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let vendored = workspace_root.join("vendor/unkernel");
+                if vendored.join("js/node.ts").exists() {
+                    vendored
+                } else {
+                    return Err(UnkernelError::InvalidConfig(
+                        "UNKERNEL_DIR is not set and vendor/unkernel/js/node.ts does not exist \
+                         (run `git submodule update --init vendor/unkernel`)"
+                            .into(),
+                    ));
+                }
+            }
+        };
         let worker_script = match std::env::var_os("CLADEFS_UNKERNEL_WORKER") {
             Some(p) => PathBuf::from(p),
             None => workspace_root.join("crates/cladefs_node_dax/libmachine-worker.mjs"),

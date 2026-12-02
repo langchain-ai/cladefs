@@ -2,3 +2,7 @@
 	path = vendor/firecracker
 	url = https://github.com/semistrict/firecracker.git
 	branch = cladefs-v1.18.0-r8
+[submodule "vendor/unkernel"]
+	path = vendor/unkernel
+	url = https://github.com/semistrict/unkernel.git
+	branch = feat/xfs-fs-dax-kwdax

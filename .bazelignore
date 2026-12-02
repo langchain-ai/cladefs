@@ -5,3 +5,4 @@ guide/node_modules
 guide/dist
 explainer/node_modules
 vendor/firecracker/build
+vendor/unkernel
