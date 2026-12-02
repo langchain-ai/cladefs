@@ -19,24 +19,31 @@ pub struct Config {
     /// The directory machines' kernels and initramfses are named in (`Boot`'s paths): nothing
     /// outside it boots.
     pub images: PathBuf,
-    /// The helper binary each machine's VM runs in, a process of its own (`machined-vm`, built
-    /// with machined, beside it: `Config::default_helper`).
+    /// The VMM binary each machine runs in: `firecracker` on Linux, or `machined-vm` beside
+    /// machined on macOS ([`Config::default_helper`]).
     pub helper: PathBuf,
-    /// machined's own directory: its machines' vsock sockets. Made mode 0700 if it isn't there;
-    /// what machined left in it before is removed as it starts. Short: its vsock sockets' paths,
-    /// past it, must fit a Unix socket's (about 100 bytes).
+    /// machined's own directory: its machines' vsock sockets (and Firecracker API sockets/logs on
+    /// Linux). Made mode 0700 if it isn't there; what machined left in it before is removed as it
+    /// starts. Short: its vsock sockets' paths, past it, must fit a Unix socket's (about 100
+    /// bytes).
     pub state: PathBuf,
     /// cladefs's extent daemon, which machined embeds (libcladefs, one a process): what its
     /// machines' roots are cells of, and whose control API (cladefsd's Cladefsd service) machined
     /// serves on its endpoint beside its own. [`Config::default_cladefs`] is a developer's.
     pub cladefs: CladefsConfig,
+    /// Optional base directory under `/sys/fs/cgroup` where each Linux Firecracker VM gets its own
+    /// leaf cgroup v2 for `cladefsd`'s TMO+zram governor (defaults to
+    /// `/sys/fs/cgroup/machined-vms`). Ignored on macOS.
+    #[cfg(target_os = "linux")]
+    pub cgroup_base: Option<PathBuf>,
 }
 
 /// cladefs's daemon's configuration: cladefsd's TOML (`cladefsd --config`), or built.
 pub use libcladefs::Config as CladefsConfig;
 
 impl Config {
-    /// The helper binary beside this process's own: `machined-vm`.
+    /// The default VMM binary: `firecracker` on Linux (beside machined, on `PATH`, or
+    /// `/usr/local/bin/firecracker`), or `machined-vm` beside machined on macOS.
     pub fn default_helper() -> std::io::Result<PathBuf> {
         crate::vmm::default_helper()
     }

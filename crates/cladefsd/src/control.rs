@@ -934,6 +934,94 @@ impl Daemon {
             .await
             .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
     }
+
+    /// Returns the logical capacity (in bytes) of the existing managed cell `cell`.
+    pub async fn cell_capacity(self: &Arc<Self>, cell: cladefs_core::CellId) -> Result<u64, Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let state = cells::stat(self, cell_dir).await?;
+        Ok(state.info.capacity)
+    }
+
+    /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
+    /// `tenant` on the daemon's managed disk pool (zero bucket uploads).
+    pub async fn create_ephemeral_memory_cell(
+        self: &Arc<Self>,
+        tenant: u64,
+        capacity: u64,
+    ) -> Result<cladefs_core::CellId, Errno> {
+        room_for_a_cell(self).map_err(|_| Errno::ENOSPC)?;
+        let (disk, staging) = stage_for(self, tenant).await.map_err(|_| Errno::EIO)?;
+        let made = match cells::create(
+            self,
+            staging.clone(),
+            capacity,
+            cladefs_core::CellId { tenant, id: 0 },
+            (None, Kind::Memory, None, None, true),
+        )
+        .await
+        {
+            Ok(made) => made,
+            Err(err) => {
+                cleanup_staging(self, staging).await;
+                return Err(err);
+            }
+        };
+        commit_staged(self, disk, made, staging).await.map_err(|_| Errno::EIO)?;
+        Ok(made)
+    }
+
+    /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
+    /// at `socket`, accessible to `(uid, gid)`.
+    pub async fn serve_memory_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        socket: PathBuf,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let served = MemoryServed {
+            socket,
+            owner: (Some(uid), Some(gid)),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+        };
+        serve_memory(self, cell.tenant, &cell_dir, served).await.map(|_| ())
+    }
+
+    /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
+    pub async fn delete_managed_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+    ) -> Result<(), Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let pool_find = Arc::clone(&pool);
+        let cell_dir =
+            cells::blocking(move || pool_find.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let result = cells::delete_result(self, cell_dir).await;
+        if result.local_removed {
+            pool.forget_cell(cell);
+        }
+        match result.outcome {
+            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(()),
+            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
+                Err(Errno::ENOENT)
+            }
+            Err(errno) => Err(errno),
+        }
+    }
 }
 
 #[tonic::async_trait]

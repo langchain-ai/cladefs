@@ -10,8 +10,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-use libmachine::net::{EgressPolicy, HostPattern, NetworkConfig, Ports, Rule};
-use libmachine::{CellId, ExtentCell, ExtentStore, LinuxBoot, MachineConfig};
+use machine_net::{Action, EgressPolicy, HostPattern, NetworkConfig, Ports, Rule};
 use tonic::Status;
 
 use crate::proto;
@@ -31,6 +30,24 @@ const MAX_EGRESS_RULES: usize = 256;
 const DEFAULT_MEMORY: u64 = 256 << 20;
 /// The guest's page size, which RAM is a multiple of.
 const PAGE: u64 = 4096;
+/// Firecracker's vsock stream port for the root extent-store device (`0x4658_0000`, "FX\0\0").
+#[cfg(target_os = "linux")]
+pub(crate) const CLADEFS_STREAM_PORT: u32 = 0x4658_0000;
+/// Firecracker's maximum KVM vCPU count (`MAX_SUPPORTED_KVM_VCPUS`).
+#[cfg(target_os = "linux")]
+const MAX_FIRECRACKER_VCPUS: u32 = 32;
+
+/// The extent store device's tag a machine's root is mounted from (`root=`).
+pub(crate) const ROOT_TAG: &str = "root";
+/// A DAX window's size is a multiple of this (2 MiB).
+pub(crate) const DAX_ALIGN: u64 = 2 << 20;
+/// Maximum DAX window size supported by the wire protocol and PCI BAR aperture (64 GiB).
+const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
+/// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
+/// (0): sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
+/// preallocating host RAM (hotbed review 292 finding 1690).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DEFAULT_ROOT_DAX_WINDOW: u64 = MAX_ROOT_DAX_WINDOW;
 
 fn invalid(message: impl Into<String>) -> Status {
     Status::invalid_argument(message)
@@ -123,6 +140,12 @@ pub(crate) fn vsock_ports(ports: &[u32]) -> Result<(), Status> {
     if ports.contains(&u32::MAX) {
         return Err(invalid("vsock_listen_ports: u32::MAX (VMADDR_PORT_ANY) is reserved"));
     }
+    #[cfg(target_os = "linux")]
+    if ports.contains(&CLADEFS_STREAM_PORT) {
+        return Err(invalid(format!(
+            "vsock_listen_ports: port {CLADEFS_STREAM_PORT} is reserved for cladefs extent streams"
+        )));
+    }
     let distinct: BTreeSet<_> = ports.iter().collect();
     if distinct.len() != ports.len() {
         return Err(invalid(format!("vsock_listen_ports: duplicate port in {ports:?}")));
@@ -130,132 +153,11 @@ pub(crate) fn vsock_ports(ports: &[u32]) -> Result<(), Status> {
     Ok(())
 }
 
-/// What a spec makes: the machine, what it boots, and its vsock ports.
-#[derive(Debug, Clone)]
-pub(crate) struct Plan {
-    pub(crate) config: MachineConfig,
-    pub(crate) boot: LinuxBoot,
-}
-
-/// A spec, checked, made into what machined starts.
-pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
-    let vcpus = match spec.vcpus {
-        0 => 1,
-        n if n <= MachineConfig::MAX_VCPUS => n,
-        n => return Err(invalid(format!("{n} vCPUs: at most {}", MachineConfig::MAX_VCPUS))),
-    };
-    let memory = match spec.memory_bytes {
-        0 => DEFAULT_MEMORY,
-        n if n.is_multiple_of(PAGE) => n,
-        n => return Err(invalid(format!("memory_bytes {n}: a multiple of {PAGE}"))),
-    };
-    let mem_size = usize::try_from(memory)
-        .map_err(|_| invalid(format!("memory_bytes {memory}: more than this host can address")))?;
-    let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
-    if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
-        return Err(invalid(format!(
-            "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
-        )));
-    }
-    let kernel = image(images, "kernel", &boot.kernel)?;
-    let initrd = match boot.initramfs.as_str() {
-        "" => None,
-        initramfs => Some(image(images, "initramfs", initramfs)?),
-    };
-    let network = spec.network.as_ref().map(network).transpose()?;
-    let root = root(spec)?;
-    vsock_ports(&spec.vsock_listen_ports)?;
-    labels(&spec.labels)?;
-    nested_virtualization(spec.nested_virtualization)?;
-    optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
-    Ok(Plan {
-        config: MachineConfig {
-            mem_size,
-            vcpus,
-            network,
-            // machined keeps the console itself (src/console.rs).
-            serial_capture_limit: 0,
-            // The daemon its helper connects to is the helper's to name (`crate::helper`).
-            extent_stores: vec![root],
-            balloon: spec.balloon,
-            nested_virtualization: spec.nested_virtualization,
-            ..MachineConfig::default()
-        },
-        boot: LinuxBoot {
-            kernel,
-            initrd,
-            cmdline: format!(
-                "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait {}",
-                boot.command_line
-            ),
-        },
-    })
-}
-
-/// Nested virtualization, if asked for, on a host that has it: refused as the machine is made,
-/// not as each start fails.
-fn nested_virtualization(asked: bool) -> Result<(), Status> {
-    if !asked {
-        return Ok(());
-    }
-    match MachineConfig::nested_virtualization_supported() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Status::failed_precondition(
-            "nested_virtualization: this host's Hypervisor.framework gives VMs no EL2 (Apple M3 \
-             and later, macOS 15 and later)",
-        )),
-        Err(e) => Err(crate::errors::status(e)),
-    }
-}
-
-/// The extent store device's tag a machine's root is mounted from (`root=`).
-const ROOT_TAG: &str = "root";
-/// A DAX window's size is a multiple of this.
-const DAX_ALIGN: u64 = 2 << 20;
-
-/// Maximum DAX window size supported by the wire protocol and arm64 PCI BAR aperture (64 GiB).
-const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
-/// Default DAX window size for `F_DISK` root cells when `root_dax_window_bytes` is unset (0):
-/// sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
-/// preallocating host RAM (hotbed review 292 finding 1690).
-const DEFAULT_ROOT_DAX_WINDOW: u64 = MAX_ROOT_DAX_WINDOW;
-
-/// A machine's root: the cell its spec names, on an `F_DISK` extent store device, which its
-/// kernel mounts as XFS with DAX (`/dev/vext0`). Every machine boots from a cell: there is no
-/// machine without one.
-fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
-    let root = spec.root.as_ref().ok_or_else(|| {
-        invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
-    })?;
-    if root.cell == 0 {
-        return Err(invalid("root: cell 0 names no cell"));
-    }
-    let dax_window_size = match spec.root_dax_window_bytes {
-        0 => Some(DEFAULT_ROOT_DAX_WINDOW),
-        n if n <= MAX_ROOT_DAX_WINDOW
-            && n.is_multiple_of(DAX_ALIGN)
-            && n.checked_next_power_of_two()
-                .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
-        {
-            Some(n)
-        }
-        n => {
-            return Err(invalid(format!(
-                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW} \
-                 whose BAR fits in {} bytes, or 0 for default",
-                ExtentStore::MAX_DAX_WINDOW_SIZE
-            )));
-        }
-    };
-    let cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
-    Ok(ExtentStore { dax_window_size, disk: true, ..ExtentStore::new(ROOT_TAG, cell, 0) })
-}
-
-/// A machine's network: its egress rules, as libmachine's policy.
+/// A machine's network: its egress rules, as [`NetworkConfig`].
 pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status> {
     if !network.port_forwards.is_empty() {
         return Err(Status::unimplemented(
-            "port forwards wait on libmachine's network taking inbound connections (board 13486)",
+            "port forwards wait on the userspace network stack taking inbound connections (board 13486)",
         ));
     }
     if network.egress.len() > MAX_EGRESS_RULES {
@@ -267,8 +169,8 @@ pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status>
     let mut policy = EgressPolicy::deny_all();
     for rule in &network.egress {
         let action = match proto::EgressAction::try_from(rule.action) {
-            Ok(proto::EgressAction::Allow) => libmachine::net::Action::Allow,
-            Ok(proto::EgressAction::Deny) => libmachine::net::Action::Deny,
+            Ok(proto::EgressAction::Allow) => Action::Allow,
+            Ok(proto::EgressAction::Deny) => Action::Deny,
             Ok(proto::EgressAction::Unspecified) | Err(_) => {
                 return Err(invalid(format!("egress rule {:?}: no action", rule.host)));
             }
@@ -294,6 +196,240 @@ pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status>
     config.validate().map_err(|e| invalid(e.to_string()))?;
     Ok(config)
 }
+
+// ---------------------------------------------------------------------------
+// macOS Hypervisor.framework (libmachine) Plan
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod platform {
+    use super::*;
+    use libmachine::{CellId, ExtentCell, ExtentStore, LinuxBoot, MachineConfig};
+
+    /// What a spec makes on macOS: the libmachine config and Linux boot descriptor.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Plan {
+        pub(crate) config: MachineConfig,
+        pub(crate) boot: LinuxBoot,
+    }
+
+    pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
+        let vcpus = match spec.vcpus {
+            0 => 1,
+            n if n <= MachineConfig::MAX_VCPUS => n,
+            n => return Err(invalid(format!("{n} vCPUs: at most {}", MachineConfig::MAX_VCPUS))),
+        };
+        let memory = match spec.memory_bytes {
+            0 => DEFAULT_MEMORY,
+            n if n.is_multiple_of(PAGE) => n,
+            n => return Err(invalid(format!("memory_bytes {n}: a multiple of {PAGE}"))),
+        };
+        let mem_size = usize::try_from(memory).map_err(|_| {
+            invalid(format!("memory_bytes {memory}: more than this host can address"))
+        })?;
+        let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
+        if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
+            return Err(invalid(format!(
+                "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
+            )));
+        }
+        let kernel = image(images, "kernel", &boot.kernel)?;
+        let initrd = match boot.initramfs.as_str() {
+            "" => None,
+            initramfs => Some(image(images, "initramfs", initramfs)?),
+        };
+        let network = spec.network.as_ref().map(network).transpose()?;
+        let root = root(spec)?;
+        vsock_ports(&spec.vsock_listen_ports)?;
+        labels(&spec.labels)?;
+        nested_virtualization(spec.nested_virtualization)?;
+        optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
+        Ok(Plan {
+            config: MachineConfig {
+                mem_size,
+                vcpus,
+                network,
+                serial_capture_limit: 0,
+                extent_stores: vec![root],
+                balloon: spec.balloon,
+                nested_virtualization: spec.nested_virtualization,
+                ..MachineConfig::default()
+            },
+            boot: LinuxBoot {
+                kernel,
+                initrd,
+                cmdline: format!(
+                    "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait {}",
+                    boot.command_line
+                ),
+            },
+        })
+    }
+
+    fn nested_virtualization(asked: bool) -> Result<(), Status> {
+        if !asked {
+            return Ok(());
+        }
+        match MachineConfig::nested_virtualization_supported() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Status::failed_precondition(
+                "nested_virtualization: this host's Hypervisor.framework gives VMs no EL2 (Apple M3 \
+                 and later, macOS 15 and later)",
+            )),
+            Err(e) => Err(crate::errors::status(e)),
+        }
+    }
+
+    fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
+        let root = spec.root.as_ref().ok_or_else(|| {
+            invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
+        })?;
+        if root.cell == 0 {
+            return Err(invalid("root: cell 0 names no cell"));
+        }
+        let dax_window_size = match spec.root_dax_window_bytes {
+            0 => Some(DEFAULT_ROOT_DAX_WINDOW),
+            n if n <= MAX_ROOT_DAX_WINDOW
+                && n.is_multiple_of(DAX_ALIGN)
+                && n.checked_next_power_of_two()
+                    .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
+            {
+                Some(n)
+            }
+            n => {
+                return Err(invalid(format!(
+                    "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
+                     {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} bytes, or 0 for default",
+                    ExtentStore::MAX_DAX_WINDOW_SIZE
+                )));
+            }
+        };
+        let cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
+        Ok(ExtentStore { dax_window_size, disk: true, ..ExtentStore::new(ROOT_TAG, cell, 0) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux Firecracker Plan
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use libcladefs::CellId;
+
+    /// What a spec makes on Linux: a validated Firecracker launch plan.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Plan {
+        pub(crate) vcpus: u32,
+        pub(crate) mem_size_mib: u32,
+        pub(crate) kernel: PathBuf,
+        pub(crate) initrd: Option<PathBuf>,
+        pub(crate) boot_args: String,
+        pub(crate) root: CellId,
+        /// Explicit `pmem` DAX window size in bytes, or `None` to size from the root cell's
+        /// capacity at boot.
+        pub(crate) root_dax_window_bytes: Option<u64>,
+        pub(crate) network: Option<NetworkConfig>,
+        pub(crate) balloon: bool,
+        pub(crate) memory_backend_socket: Option<PathBuf>,
+    }
+
+    pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
+        let vcpus = match spec.vcpus {
+            0 => 1,
+            n if n <= MAX_FIRECRACKER_VCPUS => n,
+            n => return Err(invalid(format!("{n} vCPUs: at most {MAX_FIRECRACKER_VCPUS}"))),
+        };
+        let memory = match spec.memory_bytes {
+            0 => DEFAULT_MEMORY,
+            n if n.is_multiple_of(1 << 20) => n,
+            n if n.is_multiple_of(PAGE) => {
+                return Err(invalid(format!(
+                    "memory_bytes {n}: Firecracker requires a multiple of 1 MiB"
+                )));
+            }
+            n => return Err(invalid(format!("memory_bytes {n}: a multiple of {PAGE}"))),
+        };
+        let mem_size_mib =
+            u32::try_from(memory >> 20).ok().filter(|&mib| mib > 0).ok_or_else(|| {
+                invalid(format!("memory_bytes {memory}: out of range for Firecracker"))
+            })?;
+        let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
+        if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
+            return Err(invalid(format!(
+                "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
+            )));
+        }
+        let kernel = image(images, "kernel", &boot.kernel)?;
+        let initrd = match boot.initramfs.as_str() {
+            "" => None,
+            initramfs => Some(image(images, "initramfs", initramfs)?),
+        };
+        let network = spec.network.as_ref().map(network).transpose()?;
+        let root_proto = spec.root.as_ref().ok_or_else(|| {
+            invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
+        })?;
+        if root_proto.cell == 0 {
+            return Err(invalid("root: cell 0 names no cell"));
+        }
+        let root = CellId { tenant: root_proto.tenant, id: root_proto.cell };
+        let root_dax_window_bytes = match spec.root_dax_window_bytes {
+            0 => None,
+            n if n <= MAX_ROOT_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => Some(n),
+            n => {
+                return Err(invalid(format!(
+                    "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
+                     {MAX_ROOT_DAX_WINDOW}, or 0 for default"
+                )));
+            }
+        };
+        vsock_ports(&spec.vsock_listen_ports)?;
+        labels(&spec.labels)?;
+        if spec.nested_virtualization {
+            return Err(Status::failed_precondition(
+                "nested_virtualization: Firecracker does not expose nested virtualization to Linux \
+                 KVM guests",
+            ));
+        }
+        let memory_backend_socket =
+            optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
+
+        let mut parts = vec![
+            "console=ttyS0".to_owned(),
+            "reboot=k".to_owned(),
+            "panic=-1".to_owned(),
+            "8250.nr_uarts=1".to_owned(),
+            "i8042.noaux".to_owned(),
+            "i8042.nokbd".to_owned(),
+            "root=/dev/vext0".to_owned(),
+            "rootfstype=xfs".to_owned(),
+            "rootflags=dax=always".to_owned(),
+            "rw".to_owned(),
+            "rootwait".to_owned(),
+        ];
+        if network.is_some() {
+            parts.push(machine_net::kernel_ip_param());
+        }
+        if !boot.command_line.trim().is_empty() {
+            parts.push(boot.command_line.clone());
+        }
+        Ok(Plan {
+            vcpus,
+            mem_size_mib,
+            kernel,
+            initrd,
+            boot_args: parts.join(" "),
+            root,
+            root_dax_window_bytes,
+            network,
+            balloon: spec.balloon,
+            memory_backend_socket,
+        })
+    }
+}
+
+pub(crate) use platform::plan;
 
 #[cfg(test)]
 mod tests {
@@ -355,11 +491,9 @@ mod tests {
         let images = dir.path().join("images");
         std::fs::create_dir(&images).unwrap();
         std::fs::write(images.join("vmlinux"), b"k").unwrap();
-        for bad in [
-            (1u64 << 63) + (2 << 20),
-            ExtentStore::MAX_DAX_WINDOW_SIZE + (2 << 20),
-            ExtentStore::MAX_DAX_WINDOW_SIZE * 2,
-        ] {
+        for bad in
+            [(1u64 << 63) + (2 << 20), MAX_ROOT_DAX_WINDOW + (2 << 20), MAX_ROOT_DAX_WINDOW * 2]
+        {
             let spec = proto::MachineSpec {
                 boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
                 root: Some(proto::Cell { tenant: 1, cell: 1 }),

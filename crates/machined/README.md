@@ -1,18 +1,50 @@
 # machined
 
-The server libmachine is for (board 13467): one process running many machines, each a Linux
-guest on libmachine (`crates/libmachine`, doc-30), on Hypervisor.framework, managed over a gRPC API of its own,
-`machined.v1.Machined` ([`proto/machined/v1/machined.proto`](proto/machined/v1/machined.proto)).
-It embeds cladefs's extent daemon, one per process, shared by its machines (libcladefs, board
+The multi-VM server for CladeFS (board 13467): one process running many microVMs — **Firecracker**
+on Linux (KVM) or **libmachine** (`crates/libmachine`, doc-30) on arm64 macOS (Hypervisor.framework)
+— managed over `machined.v1.Machined` ([`proto/machined/v1/machined.proto`](proto/machined/v1/machined.proto)).
+It embeds cladefs's extent daemon, one per process, shared by its machines (`libcladefs`, board
 13471), and serves that daemon's `cladefs.cladefsd.v1.Cladefsd` (and its health service) on the
 same endpoint, so that one endpoint manages both cells and machines. Every machine boots from a
-cell (board 13992): its `root`, Fxfs on its extent store device, which its kernel mounts as `/`
-(`root=root rootfstype=cladefs rw`); `CreateCell`, `ImportImage` (a container image) and
-`ForkCell` of the Cladefsd service make one, and a cell is one machine's at a time.
+`Kind::Disk` cell (board 13992): its `root`, XFS-DAX on `/dev/vext0` (`root=/dev/vext0
+rootfstype=xfs rootflags=dax=always rw rootwait`); `CreateCell`, `ImportImage` and `ForkCell` of
+the Cladefsd service make one, and a cell is one machine's at a time.
+
+## Linux Firecracker density & lifecycle features
+
+On Linux, `machined` drives Firecracker directly (`--api-sock`, `--enable-pci`) with zero wrapper
+helper processes per VM and enables the full CladeFS high-density stack out of the box:
+
+- **Per-VM cgroup v2 leaf (`--cgroup-base`, default `/sys/fs/cgroup/machined-vms`):** places every
+  Firecracker child into its own leaf cgroup v2 outside `machined`'s own cgroup with `+memory`
+  enabled before `InstanceStart` / `/snapshot/load`, so `machined`'s embedded `cladefsd` TMO+zram
+  governor automatically observes each VM's PSI and proactively compresses cold pages into zram.
+- **XFS-DAX `F_DISK` + `Mappings` memory backend:** attaches the root cell via `PUT /cladefs/root`
+  (`disk: true`, vsock `stream` on port `0x4658_0000`) paired with a backend-served `PUT /pmem/root`
+  sized to the disk cell (or `root_dax_window_bytes`), backed by either a caller-supplied
+  `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
+- **Virtio-balloon (`balloon: true`):** configures `free_page_reporting: true`, `deflate_on_oom:
+  true`, `stats_polling_interval_s: 0` (zero idle polling wakeups).
+- **Zero-thread userspace networking (`Network`):** creates a point-to-point TAP interface per
+  networked VM (no host bridge, no IP allocation, no nftables/iptables mutation) pumped by a single
+  Tokio `AsyncFd` + `epoll` task running `machine_net` (`10.0.2.2/30`, gateway/DNS/loopback
+  `10.0.2.1`, ordered `EgressRule` enforcement) — identical semantics to macOS and safe for
+  restoring many VMs from a single snapshot without IP/MAC collisions.
+- **Pause, snapshot, cold-park, live migration, and restore:** full support for `PauseMachine`,
+  `ResumeMachine`, `SnapshotMachine` (persisting guest RAM directly into a `ServeMemory` memory
+  cell or split flat file), `ReleaseMachineCells` / `ReopenMachineCells` (`PATCH /cladefs/root`),
+  and `RestoreMachine`.
 
 ## Running it
 
 ```sh
+# Linux (Bazel)
+bazel build //crates/machined:machined //vendor:firecracker
+machined --images /var/lib/machined/images --state /run/machined \
+    --firecracker bazel-bin/vendor/firecracker \
+    --socket /run/machined.sock
+
+# macOS (Cargo)
 cargo build --release -p machined
 machined --images /var/lib/machined/images --state /var/lib/machined/state \
     --socket /run/machined.sock
@@ -20,9 +52,15 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
 
 - `--images DIR`: where kernels and initramfses are. A machine's `Boot` names them relative to
   it; nothing outside it boots (no `..`, no absolute path, no symbolic link out of it).
-- `--state DIR`: machined's own directory, made mode 0700: its machines' vsock sockets. Short: the
-  vsock sockets' paths under it must fit a Unix socket's (about 100 bytes); machined refuses to
-  start otherwise. What an earlier machined left there goes as it starts.
+- `--state DIR`: machined's own directory, made mode 0700: its machines' vsock sockets (and
+  Firecracker API sockets/logs on Linux). Short: the vsock sockets' paths under it must fit a Unix
+  socket's (about 100 bytes); machined refuses to start otherwise. What an earlier machined left
+  there goes as it starts.
+- `--helper PATH` (alias `--firecracker`): the VMM binary (`firecracker` on Linux, defaulting to
+  beside `machined`, `PATH`, or `/usr/local/bin/firecracker`; `machined-vm` beside `machined` on
+  macOS).
+- `--cgroup-base PATH` (Linux only): base directory under `/sys/fs/cgroup` for per-VM cgroup v2
+  leaves (defaults to `/sys/fs/cgroup/machined-vms`).
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`):
   its disks, bucket, KMS and memory budget. Unless given, one local disk in `<state>/cladefs`
   with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made

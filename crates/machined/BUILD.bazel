@@ -1,0 +1,143 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "build.rs", "src/**/*", "tests/**/*", "README.md"], allow_empty = True),
+)
+
+filegroup(
+    name = "tls_testdata",
+    srcs = glob(["tests/tls/**/*"]),
+)
+
+_COMPAT = select({
+    "//tools/bazel:linux_or_madsim": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_ALIASES = {
+    "@crates//:madsim-tokio": "tokio",
+    "@crates//:tonic": "tonic",
+}
+
+cargo_build_script(
+    name = "machined_build_script",
+    srcs = ["build.rs"],
+    crate_root = "build.rs",
+    data = ["//crates/machined/proto:proto"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(build_proc_macro = True),
+    deps = all_crate_deps(build = True),
+)
+
+_LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/main.rs",
+        "src/bin/**",
+    ],
+)
+
+cladefs_rust_library(
+    name = "machined_lib",
+    srcs = _LIB_SRCS,
+    aliases = _ALIASES,
+    crate_name = "machined",
+    crate_root = "src/lib.rs",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_build_script",
+        "//crates/libcladefs",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_library(
+    name = "machined_lib_for_test",
+    srcs = _LIB_SRCS,
+    aliases = _ALIASES,
+    crate_name = "machined",
+    crate_root = "src/lib.rs",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_build_script",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_binary(
+    name = "machined",
+    srcs = ["src/main.rs"],
+    aliases = _ALIASES,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_lib",
+        "//crates/libcladefs",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_test(
+    name = "machined_unit_test",
+    aliases = _ALIASES,
+    crate = ":machined_lib_for_test",
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        "//crates/cladefs_core:cladefs_core_for_test",
+        "//crates/cladefsd:cladefsd_for_test",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "machined_linux_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/linux_firecracker.rs",
+    ],
+    aliases = _ALIASES,
+    crate_root = "tests/linux_firecracker.rs",
+    data = [":tls_testdata"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_lib_for_test",
+        "//crates/cladefs_core:cladefs_core_for_test",
+        "//crates/cladefsd:cladefsd_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "machined_linux_e2e_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/linux_firecracker_e2e.rs",
+    ],
+    aliases = _ALIASES,
+    crate_root = "tests/linux_firecracker_e2e.rs",
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_lib_for_test",
+        "//crates/cladefs_core:cladefs_core_for_test",
+        "//crates/cladefsd:cladefsd_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)

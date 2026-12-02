@@ -23,6 +23,7 @@ filegroup(
         "//crates/bucket_cell:cladefs-gc",
         "//crates/cladefs:cladefsctl",
         "//crates/cladefs:cladefsd",
+        "//crates/machined:machined",
     ],
     visibility = ["//visibility:public"],
 )
@@ -65,6 +66,8 @@ filegroup(
         "//crates/host_fs:crate_files",
         "//crates/libcladefs:crate_files",
         "//crates/local_cell:crate_files",
+        "//crates/machine_net:crate_files",
+        "//crates/machined:crate_files",
         "//crates/node_local:crate_files",
         "//crates/sqlite_cladefs:crate_files",
         "//crates/storage_device:crate_files",

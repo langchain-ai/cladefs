@@ -308,7 +308,7 @@ pub struct Destination<'a> {
 /// policy allows nothing.
 ///
 /// ```
-/// use libmachine::net::{EgressPolicy, HostPattern, Ports};
+/// use machine_net::{EgressPolicy, HostPattern, Ports};
 /// let policy = EgressPolicy::deny_all()
 ///     .allow(HostPattern::name("*.pypi.org")?, 443)
 ///     .allow("127.0.0.1".parse::<std::net::IpAddr>()?, 8080)

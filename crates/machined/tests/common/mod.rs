@@ -159,6 +159,7 @@ pub fn cpio_to_tar(cpio: &[u8], tar: &Path) {
 
 /// The memory process `pid` holds: its physical footprint (what Activity Monitor shows, which
 /// leaves out pages given back as reusable).
+#[cfg(target_os = "macos")]
 pub fn footprint(pid: u32) -> u64 {
     // SAFETY: zeroed is a valid rusage_info_v2, which proc_pid_rusage fills.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };

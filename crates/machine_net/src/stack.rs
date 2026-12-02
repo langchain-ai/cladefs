@@ -50,16 +50,16 @@ use super::policy::{Action, Destination, Verdict};
 use super::{GATEWAY_ADDR, GUEST_ADDR, MTU, PREFIX_LEN, Shared};
 
 /// The gateway's MAC address, and the guest's (locally administered).
-pub(crate) const GATEWAY_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
-pub(crate) const GUEST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
+pub const GATEWAY_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+pub const GUEST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
 /// The largest Ethernet frame: the MTU and the Ethernet header (no FCS).
-pub(crate) const MAX_FRAME: usize = MTU as usize + 14;
+pub const MAX_FRAME: usize = MTU as usize + 14;
 /// The most guest connections (open, or waiting for their host connection)
 /// at once; a SYN past it is refused. Each holds two TCP_BUFFERs.
-pub(crate) const MAX_CONNECTIONS: usize = 128;
+pub const MAX_CONNECTIONS: usize = 128;
 /// Each direction's buffer of a relayed TCP connection: what is in flight
 /// between the guest and the host socket.
-pub(crate) const TCP_BUFFER: usize = 256 << 10;
+pub const TCP_BUFFER: usize = 256 << 10;
 /// The most DNS lookups in flight; a query past it gets SERVFAIL.
 const MAX_LOOKUPS: usize = 32;
 /// How many addresses the stack remembers names for.
@@ -77,15 +77,15 @@ const POLL_ROUNDS: usize = 64;
 
 /// A host socket's readiness, as epoll reports it.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Ready {
-    pub(crate) readable: bool,
-    pub(crate) writable: bool,
+pub struct Ready {
+    pub readable: bool,
+    pub writable: bool,
     /// An error or hang-up: reading and writing will say which.
-    pub(crate) closed: bool,
+    pub closed: bool,
 }
 
 /// A host connection the stack relays a guest connection to.
-pub(crate) trait HostStream: Read + Write {
+pub trait HostStream: Read + Write {
     /// Once the non-blocking connect is done (the socket became writable
     /// or failed): whether it succeeded.
     fn connect_result(&self) -> io::Result<()>;
@@ -97,7 +97,7 @@ pub(crate) trait HostStream: Read + Write {
 
 /// Why a name did not resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LookupError {
+pub enum LookupError {
     /// The name does not exist (or has no IPv4 address).
     NoName,
     /// The resolver failed; the guest may ask again.
@@ -105,7 +105,7 @@ pub(crate) enum LookupError {
 }
 
 /// The host side: sockets and name resolution.
-pub(crate) trait HostNet {
+pub trait HostNet {
     type Stream: HostStream;
     /// Starts a non-blocking connection to `to`; its readiness comes back
     /// through [`Stack::host_event`] with `id`.
@@ -306,12 +306,12 @@ impl phy::Device for Phy {
 
 /// How a stack is set up; the defaults are production's.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Options {
+pub struct Options {
     /// Off only for the fuzzer, so that its mutated frames get past the
     /// checksums.
-    pub(crate) verify_checksums: bool,
+    pub verify_checksums: bool,
     /// Each direction's buffer of a relayed connection.
-    pub(crate) tcp_buffer: usize,
+    pub tcp_buffer: usize,
 }
 
 impl Default for Options {
@@ -321,7 +321,7 @@ impl Default for Options {
 }
 
 /// The guest's network stack.
-pub(crate) struct Stack<H: HostNet> {
+pub struct Stack<H: HostNet> {
     iface: Interface,
     phy: Phy,
     sockets: SocketSet<'static>,
@@ -356,13 +356,7 @@ pub(crate) struct Stack<H: HostNet> {
 impl<H: HostNet> Stack<H> {
     /// A stack applying `shared`'s policy, host entries and decider, and
     /// logging to it; its TCP sequence numbers and ports from `seed`.
-    pub(crate) fn new(
-        shared: Arc<Shared>,
-        host: H,
-        seed: u64,
-        options: Options,
-        now: Instant,
-    ) -> Self {
+    pub fn new(shared: Arc<Shared>, host: H, seed: u64, options: Options, now: Instant) -> Self {
         let checksum = if options.verify_checksums {
             ChecksumCapabilities::default()
         } else {
@@ -429,7 +423,7 @@ impl<H: HostNet> Stack<H> {
     /// Sets the stack's clock, for what happens before the next poll
     /// (frames from the guest, answers): the network thread calls it when
     /// it wakes, so that a SYN after a long idle sees the real time.
-    pub(crate) fn set_now(&mut self, now: Instant) {
+    pub fn set_now(&mut self, now: Instant) {
         self.now = self.now.max(now);
     }
 
@@ -439,18 +433,18 @@ impl<H: HostNet> Stack<H> {
         id
     }
 
-    pub(crate) fn host(&self) -> &H {
+    pub fn host(&self) -> &H {
         &self.host
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
-    pub(crate) fn host_mut(&mut self) -> &mut H {
+    pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
     }
 
     /// The connections' IDs, for tests and the fuzzer.
     #[cfg(any(test, feature = "fuzzing"))]
-    pub(crate) fn connection_ids(&self) -> Vec<u64> {
+    pub fn connection_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self.conns.keys().copied().collect();
         ids.sort_unstable();
         ids
@@ -458,7 +452,7 @@ impl<H: HostNet> Stack<H> {
 
     /// The IDs of the connections waiting for the decider.
     #[cfg(any(test, feature = "fuzzing"))]
-    pub(crate) fn deciding_ids(&self) -> Vec<u64> {
+    pub fn deciding_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self.deciding.keys().copied().collect();
         ids.sort_unstable();
         ids
@@ -467,7 +461,7 @@ impl<H: HostNet> Stack<H> {
     /// The connection (connecting, open or waiting for the decider) from
     /// `guest` to `dst`, if any.
     #[cfg(any(test, feature = "fuzzing"))]
-    pub(crate) fn connection_id(&self, guest: SocketAddrV4, dst: SocketAddrV4) -> Option<u64> {
+    pub fn connection_id(&self, guest: SocketAddrV4, dst: SocketAddrV4) -> Option<u64> {
         self.tuples.get(&(guest, dst)).copied()
     }
 
@@ -479,7 +473,7 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// A frame from the guest.
-    pub(crate) fn guest_frame(&mut self, frame: Vec<u8>) {
+    pub fn guest_frame(&mut self, frame: Vec<u8>) {
         match self.inspect(&frame) {
             Disposition::Pass => self.push_rx(frame),
             Disposition::Drop => {}
@@ -488,18 +482,18 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// The next frame for the guest.
-    pub(crate) fn take_frame(&mut self) -> Option<Vec<u8>> {
+    pub fn take_frame(&mut self) -> Option<Vec<u8>> {
         self.phy.tx.pop_front()
     }
 
     /// Whether frames for the guest are waiting.
-    pub(crate) fn has_frames(&self) -> bool {
+    pub fn has_frames(&self) -> bool {
         !self.phy.tx.is_empty()
     }
 
     /// How many guest frames the stack can accept without exceeding its queue
     /// bounds or piling up ingress while its egress queue is full.
-    pub(crate) fn rx_room(&self) -> usize {
+    pub fn rx_room(&self) -> usize {
         if self.phy.tx.len() >= OUT_FRAMES {
             0
         } else {
@@ -508,12 +502,12 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// Whether smoltcp has output queue room for more frames.
-    pub(crate) fn has_tx_room(&self) -> bool {
+    pub fn has_tx_room(&self) -> bool {
         self.phy.tx.len() < OUT_FRAMES
     }
 
     /// Whether queued ingress frames or settled SYNs are waiting to be polled.
-    pub(crate) fn has_pending_rx(&self) -> bool {
+    pub fn has_pending_rx(&self) -> bool {
         !self.phy.rx.is_empty() || !self.ready_conns.is_empty()
     }
 
@@ -715,7 +709,7 @@ impl<H: HostNet> Stack<H> {
     /// The decider's answer about connection `id` (None: it panicked or
     /// gave none, and the default applies). Ignored if the connection's
     /// deadline passed first.
-    pub(crate) fn decided(&mut self, id: u64, answer: Option<Verdict>) {
+    pub fn decided(&mut self, id: u64, answer: Option<Verdict>) {
         let Some(pending) = self.deciding.remove(&id) else {
             return;
         };
@@ -755,7 +749,7 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// When the next decider deadline is, from `now`.
-    pub(crate) fn decision_delay(&self, now: Instant) -> Option<Duration> {
+    pub fn decision_delay(&self, now: Instant) -> Option<Duration> {
         self.deciding
             .values()
             .map(|p| if p.deadline > now { p.deadline - now } else { Duration::ZERO })
@@ -791,7 +785,7 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// A host socket's readiness changed.
-    pub(crate) fn host_event(&mut self, id: u64, ready: Ready) {
+    pub fn host_event(&mut self, id: u64, ready: Ready) {
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
@@ -920,7 +914,7 @@ impl<H: HostNet> Stack<H> {
     }
 
     /// The answer to DNS lookup `id`.
-    pub(crate) fn resolved(&mut self, id: u64, result: Result<Vec<Ipv4Addr>, LookupError>) {
+    pub fn resolved(&mut self, id: u64, result: Result<Vec<Ipv4Addr>, LookupError>) {
         let Some((endpoint, query)) = self.lookups.remove(&id) else {
             return;
         };
@@ -946,7 +940,7 @@ impl<H: HostNet> Stack<H> {
 
     /// When the stack next needs [`poll`](Self::poll), if nothing else
     /// happens first: smoltcp's timers, and the decider's deadlines.
-    pub(crate) fn poll_delay(&mut self, now: Instant) -> Option<Duration> {
+    pub fn poll_delay(&mut self, now: Instant) -> Option<Duration> {
         if !self.ready_conns.is_empty() && self.phy.tx.len() < OUT_FRAMES {
             return Some(Duration::ZERO);
         }
@@ -960,7 +954,7 @@ impl<H: HostNet> Stack<H> {
     /// Lets smoltcp take the guest's frames and make its own, answers DNS
     /// queries, and relays data between guest and host connections, until
     /// nothing moves (or a few rounds have passed).
-    pub(crate) fn poll(&mut self, now: Instant) {
+    pub fn poll(&mut self, now: Instant) {
         self.set_now(now);
         let now = self.now;
         self.expire_decisions();
@@ -1158,7 +1152,7 @@ impl<H: HostNet> Stack<H> {
 
     /// Checks the stack's bookkeeping, for tests and the fuzzer.
     #[cfg(any(test, feature = "fuzzing"))]
-    pub(crate) fn check_invariants(&self) {
+    pub fn check_invariants(&self) {
         assert!(self.conns.len() + self.deciding.len() <= MAX_CONNECTIONS);
         assert_eq!(self.conns.len() + self.deciding.len(), self.tuples.len());
         for (key, id) in &self.tuples {
@@ -1312,9 +1306,28 @@ mod tests {
     use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, Icmpv4Packet, Icmpv4Repr, TcpSeqNumber};
 
     use super::*;
-    use crate::net::fuzz::{FakeHost, frames};
-    use crate::net::host::RealStreams;
-    use crate::net::{EgressPolicy, HostPattern, Hosts, NetworkConfig, Ports};
+    use crate::fuzz::{FakeHost, frames};
+    use crate::{EgressPolicy, HostPattern, Hosts, NetworkConfig, Ports};
+
+    #[derive(Default)]
+    struct RealStreams;
+
+    impl HostNet for RealStreams {
+        type Stream = std::net::TcpStream;
+        fn connect(&mut self, _id: u64, to: SocketAddrV4) -> io::Result<std::net::TcpStream> {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+            socket.set_nonblocking(true)?;
+            socket.set_tcp_nodelay(true)?;
+            match socket.connect(&to.into()) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+                Err(e) => return Err(e),
+            }
+            Ok(std::net::TcpStream::from(socket))
+        }
+        fn resolve(&mut self, _id: u64, _name: String) {}
+        fn decide(&mut self, _id: u64, _request: ConnectionRequest, _decider: Decider) {}
+    }
 
     fn policy(p: EgressPolicy) -> Arc<Shared> {
         Shared::new(NetworkConfig::new(p)).unwrap()
@@ -1569,8 +1582,7 @@ mod tests {
     #[test]
     fn dns_answers_and_names_feed_the_policy() {
         let mut g = Guest::new();
-        let p =
-            EgressPolicy::deny_all().allow(crate::net::HostPattern::name("pypi.org").unwrap(), 443);
+        let p = EgressPolicy::deny_all().allow(crate::HostPattern::name("pypi.org").unwrap(), 443);
         let mut s = Stack::new(policy(p), FakeHost::default(), 1, Options::default(), g.now);
         s.guest_frame(arp_request());
         s.poll(g.tick());

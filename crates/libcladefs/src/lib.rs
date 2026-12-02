@@ -281,6 +281,54 @@ impl Daemon {
             .map_err(Error::new)
     }
 
+    /// Returns the logical capacity in bytes of the existing managed cell `cell`.
+    pub async fn cell_capacity(&self, cell: CellId) -> Result<u64, Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon
+            .run(async move { daemon.cell_capacity(cell).await })
+            .await
+            .map_err(|errno| Error::new(anyhow::Error::new(errno).context(format!("stat {cell}"))))
+    }
+
+    /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
+    /// `tenant` on the daemon's managed disk pool (zero bucket uploads).
+    pub async fn create_ephemeral_memory_cell(
+        &self,
+        tenant: u64,
+        capacity: u64,
+    ) -> Result<CellId, Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon
+            .run(async move { daemon.create_ephemeral_memory_cell(tenant, capacity).await })
+            .await
+            .map_err(|errno| {
+                Error::new(anyhow::Error::new(errno).context("creating ephemeral memory cell"))
+            })
+    }
+
+    /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
+    /// at `socket`, accessible to the current process's effective user and group.
+    pub async fn serve_memory(&self, cell: CellId, socket: impl AsRef<Path>) -> Result<(), Error> {
+        // SAFETY: plain syscalls that cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let daemon = Arc::clone(&self.daemon);
+        let socket = socket.as_ref().to_owned();
+        self.daemon
+            .run(async move { daemon.serve_memory_cell(cell, socket, uid, gid).await })
+            .await
+            .map_err(|errno| {
+                Error::new(anyhow::Error::new(errno).context(format!("serving memory cell {cell}")))
+            })
+    }
+
+    /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
+    pub async fn delete_cell(&self, cell: CellId) -> Result<(), Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon.run(async move { daemon.delete_managed_cell(cell).await }).await.map_err(
+            |errno| Error::new(anyhow::Error::new(errno).context(format!("deleting cell {cell}"))),
+        )
+    }
+
     /// The daemon's control API, the Cladefsd gRPC service, health and its FUSE mount's Mount
     /// (which refuses every call unless the daemon is built with `mount`), for
     /// the process to serve on an endpoint of its own

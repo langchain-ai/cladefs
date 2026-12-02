@@ -106,3 +106,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<machine_net::Error> for Error {
+    fn from(err: machine_net::Error) -> Self {
+        match err {
+            machine_net::Error::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            other => Self::InvalidConfig(other.to_string()),
+        }
+    }
+}

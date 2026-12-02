@@ -2663,6 +2663,7 @@ dependencies = [
  "libc",
  "libcladefs",
  "libmachine-agent",
+ "machine_net",
  "sha2 0.11.0",
  "smoltcp",
  "socket2",
@@ -2827,6 +2828,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "machine_net"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "smoltcp",
+ "socket2",
+ "thiserror",
+]
+
+[[package]]
 name = "machined"
 version = "0.1.0"
 dependencies = [
@@ -2839,11 +2850,16 @@ dependencies = [
  "libmachine",
  "libmachine-agent",
  "log",
+ "machine_net",
  "madsim-tokio",
  "madsim-tonic",
  "madsim-tonic-build",
  "prost 0.14.4",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "socket2",
  "tar",
  "tempfile",
  "tokio-stream",

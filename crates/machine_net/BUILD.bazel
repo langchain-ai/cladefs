@@ -1,0 +1,29 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*"], allow_empty = True),
+)
+
+_LIB_SRCS = glob(["src/**/*.rs"])
+
+cladefs_rust_library(
+    name = "machine_net",
+    srcs = _LIB_SRCS,
+    deps = all_crate_deps(normal = True),
+)
+
+cladefs_rust_test(
+    name = "machine_net_test",
+    crate = ":machine_net",
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)

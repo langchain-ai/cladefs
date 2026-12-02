@@ -15,9 +15,8 @@
 //! thread is in `Machine::run`, or none is.
 
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::io;
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,12 +24,12 @@ use std::thread::JoinHandle;
 
 use crate::sys::{EFD_NONBLOCK, EventFd, Polled, Poller};
 use smoltcp::time::Instant;
-use socket2::{Domain, SockRef, Socket, Type};
+use socket2::{Domain, Socket, Type};
 
 use super::Shared;
 use super::decide::{ConnectionRequest, Decider};
 use super::policy::Verdict;
-use super::stack::{HostNet, HostStream, LookupError, Options, Ready, Stack};
+use super::stack::{HostNet, LookupError, Options, Ready, Stack};
 use crate::error::{Error, Result};
 
 /// The most frames waiting in each direction of the link; past it, the
@@ -169,23 +168,6 @@ pub(crate) struct RealStreams {
     decider: Option<DeciderThread>,
 }
 
-impl HostStream for TcpStream {
-    fn connect_result(&self) -> io::Result<()> {
-        if let Some(e) = self.take_error()? {
-            return Err(e);
-        }
-        self.peer_addr().map(|_| ())
-    }
-
-    fn shutdown_write(&self) {
-        let _ = self.shutdown(Shutdown::Write);
-    }
-
-    fn reset_on_drop(&self) {
-        let _ = SockRef::from(self).set_linger(Some(std::time::Duration::ZERO));
-    }
-}
-
 impl HostNet for RealStreams {
     type Stream = TcpStream;
 
@@ -210,7 +192,7 @@ impl HostNet for RealStreams {
         };
         let (thread_tx, thread_wake) = (tx.clone(), wake.clone());
         let spawned = std::thread::Builder::new().name("libmachine-dns".into()).spawn(move || {
-            let result = lookup(&name);
+            let result = machine_net::lookup_ipv4(&name);
             // The machine may be gone; then nobody is waiting.
             if thread_tx.send((id, result)).is_ok() {
                 let _ = thread_wake.write(1);
@@ -249,46 +231,6 @@ impl RealStreams {
         }
         Ok(())
     }
-}
-
-/// The IPv4 addresses the host's resolver gives for `name`.
-fn lookup(name: &str) -> std::result::Result<Vec<Ipv4Addr>, LookupError> {
-    let Ok(cname) = CString::new(name) else {
-        return Err(LookupError::NoName);
-    };
-    // SAFETY: an all-zero addrinfo is a valid "no hints" value.
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_family = libc::AF_INET;
-    hints.ai_socktype = libc::SOCK_STREAM;
-    let mut list: *mut libc::addrinfo = std::ptr::null_mut();
-    // SAFETY: the name is NUL-terminated, the hints initialized, and the
-    // list is freed below.
-    let rc = unsafe { libc::getaddrinfo(cname.as_ptr(), std::ptr::null(), &hints, &mut list) };
-    match rc {
-        0 => {}
-        // The name exists, without an IPv4 address.
-        libc::EAI_NODATA => return Ok(Vec::new()),
-        libc::EAI_NONAME => return Err(LookupError::NoName),
-        _ => return Err(LookupError::Failed),
-    }
-    let mut addrs = Vec::new();
-    let mut entry = list;
-    while !entry.is_null() {
-        // SAFETY: getaddrinfo returned a valid list, not yet freed.
-        let ai = unsafe { &*entry };
-        if ai.ai_family == libc::AF_INET && !ai.ai_addr.is_null() {
-            // SAFETY: an AF_INET entry's address is a sockaddr_in.
-            let sin = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in) };
-            let addr = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
-            }
-        }
-        entry = ai.ai_next;
-    }
-    // SAFETY: the list came from getaddrinfo and is freed once.
-    unsafe { libc::freeaddrinfo(list) };
-    Ok(addrs)
 }
 
 /// A random seed for smoltcp's TCP sequence numbers and ports.

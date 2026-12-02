@@ -8,7 +8,7 @@
 //!   machined --images DIR --state DIR [--socket PATH] [--tcp ADDR --tls-cert PEM --tls-key PEM
 //!            --tls-client-ca PEM]
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod run {
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -16,7 +16,8 @@ mod run {
     use clap::Parser;
     use machined::{Config, Tcp};
 
-    /// machined: many libmachine machines in one process, managed over gRPC.
+    /// machined: many microVMs (Firecracker on Linux, libmachine on macOS) in one process, managed
+    /// over gRPC.
     #[derive(Parser)]
     #[command(version)]
     struct Flags {
@@ -41,14 +42,19 @@ mod run {
         /// machined's own directory (its vsock sockets): short.
         #[arg(long)]
         state: PathBuf,
-        /// The helper binary each machine's VM runs in: `machined-vm` beside machined unless
-        /// given.
-        #[arg(long)]
+        /// The VMM binary each machine runs in (`firecracker` on Linux, `machined-vm` beside
+        /// machined on macOS unless given).
+        #[arg(long, alias = "firecracker")]
         helper: Option<PathBuf>,
         /// cladefs's daemon's configuration, cladefsd's TOML (`cladefsd --config`): unless given,
         /// one local disk in <state>/cladefs, under a master key of its own there.
         #[arg(long)]
         cladefs_config: Option<PathBuf>,
+        /// Base directory under /sys/fs/cgroup for per-VM cgroup v2 leaves on Linux (default:
+        /// /sys/fs/cgroup/machined-vms).
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        cgroup_base: Option<PathBuf>,
     }
 
     /// A logger writing to standard error: what machined says, at `RUST_LOG`'s level (`info`
@@ -100,6 +106,8 @@ mod run {
             images: flags.images,
             helper,
             state: flags.state,
+            #[cfg(target_os = "linux")]
+            cgroup_base: flags.cgroup_base,
         };
         tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
             let server = machined::start(config).await?;
@@ -122,13 +130,13 @@ mod run {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> std::io::Result<()> {
     run::main()
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn main() {
-    eprintln!("machined runs on arm64 macOS (Hypervisor.framework)");
+    eprintln!("machined runs on Linux (Firecracker/KVM) and arm64 macOS (Hypervisor.framework)");
     std::process::exit(1);
 }
