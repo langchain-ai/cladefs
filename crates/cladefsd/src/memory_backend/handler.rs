@@ -764,12 +764,6 @@ impl LookaheadTracker {
         self.notify_base.store(base, Ordering::Release);
     }
 
-    #[cfg(test)]
-    fn has_active_work(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.tasks > 0 || state.reclaim_active
-    }
-
     fn try_enter(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.handles.retain(|h| !h.is_finished());
@@ -933,7 +927,7 @@ impl LookaheadTracker {
         }
     }
 
-    fn abort_and_wait(&self) {
+    fn abort_and_wait(&self) -> bool {
         self.reclaim_cancel.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.draining = true;
@@ -952,7 +946,12 @@ impl LookaheadTracker {
         while state.tasks > 0 || state.reclaim_active {
             state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
+        // Sample task/reclaim activity under the EXACT same `MutexGuard` before unlocking so a
+        // test removing only the `while` loop above is guaranteed to observe `true` regardless of
+        // worker scheduling (review 398 finding 2432).
+        let active_after_wait = state.tasks > 0 || state.reclaim_active;
         state.draining = false;
+        active_after_wait
     }
 }
 
@@ -967,12 +966,13 @@ impl Disk {
 
     /// Cancels all lookahead tasks, aborts their futures, and blocks until every task guard has
     /// dropped (guaranteeing no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>` survives past
-    /// `detach_disk`; review 380 finding 2299).
+    /// `detach_disk`; review 380 finding 2299). Returns whether any task/reclaim remained active
+    /// under the tracker mutex on exit (always `false`).
     #[cfg(target_os = "linux")]
-    fn stop_and_wait_lookahead(&mut self) {
+    fn stop_and_wait_lookahead(&mut self) -> bool {
         self.lookahead.reset();
         self.lookahead_cancel.store(true, Ordering::Release);
-        self.lookahead_tracker.abort_and_wait();
+        self.lookahead_tracker.abort_and_wait()
     }
     fn is_lazy(&self, offset: u64) -> bool {
         let idx = self.lazy_ranges.partition_point(|r| r.end <= offset);
@@ -1039,7 +1039,7 @@ impl DiskStats {
 impl Drop for Disk {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        self.stop_and_wait_lookahead();
+        let _ = self.stop_and_wait_lookahead();
         let s = &self.stats;
         if s.commits > 0 {
             let f = self.blocks.flush_stats();
@@ -3501,11 +3501,13 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             if let Some(disk) = self.regions[index].disk_mut() {
-                disk.stop_and_wait_lookahead();
+                let active = disk.stop_and_wait_lookahead();
                 #[cfg(test)]
                 {
-                    active_after_fence = disk.lookahead_tracker.has_active_work();
+                    active_after_fence = active;
                 }
+                #[cfg(not(test))]
+                let _ = active;
             }
             let disk_id = self.regions[index].disk().map(|d| d.id);
             self.drain_disk(index)?;
@@ -4851,7 +4853,9 @@ impl Vm {
                         other => return Ok(other),
                     }
                 } else {
+                    self.check_image_healthy(index, "installing image pages")?;
                     self.install(index, offset, ps)?;
+                    self.check_image_healthy(index, "installing image pages")?;
                 }
             } else if !self.regions[index].layout.is_unregistered_zeros(offset) {
                 // Node was materialized directly into its `Entry::Lazy` anonymous VMA (e.g.
@@ -4870,6 +4874,10 @@ impl Vm {
                 if self.has_pending_disk_commits(index) {
                     self.drain_disk(index)?;
                 }
+                // Validate writeback/device/cell health AFTER `drain_disk` (which may harvest
+                // `disk.failed` while returning `Ok(())`) and again around `copy_dontwake` before
+                // waking the reader (review 398 findings 2430 & 2431).
+                self.check_image_healthy(index, &format!("reading backing page at {offset:#x}"))?;
                 let (_, blocks, from) = self.image_of(index);
                 let mut page = vec![0u8; ps as usize];
                 let read = blocks.read(from + offset, &mut page).map_err(|err| {
@@ -4881,13 +4889,21 @@ impl Vm {
                         from + offset
                     ));
                 }
-                match self.uffd().copy(address, &page, false) {
+                self.check_image_healthy(
+                    index,
+                    &format!("installing backing page at {offset:#x}"),
+                )?;
+                match self.uffd().copy_dontwake(address, &page, false) {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                     Err(err) => {
                         return Err(format!("installing backing page at {address:#x}: {err}"));
                     }
                 }
+                self.check_image_healthy(
+                    index,
+                    &format!("installing backing page at {offset:#x}"),
+                )?;
             }
             address..address + ps
         } else if allow_async {
@@ -5095,10 +5111,14 @@ impl Vm {
         // Clear `from..from + len` from the VQ fast-path's cached `lazy_ranges` BEFORE `UFFDIO_COPY`
         // makes the pages writable in guest memory so a concurrent flush cannot discard a write.
         self.clear_vq_lazy_range(index, from..from + len as u64);
-        // Fast path: install the whole node in one `UFFDIO_COPY` ioctl; fall back to page-by-page
-        // if part of the range was already populated (`EEXIST`), crossed a VMA boundary after a
-        // partial-node resize (`ENOENT`), or made partial progress (`EAGAIN`).
-        match self.uffd().copy(base + from, bytes, false) {
+        // Validate health AFTER `clear_vq_lazy_range` and use `UFFDIO_COPY_MODE_DONTWAKE` so no
+        // parked reader is woken until the caller's final health check succeeds and calls
+        // `uffd.wake(...)` (review 398 finding 2431).
+        self.check_image_healthy(index, &format!("materializing node {node}"))?;
+        // Fast path: install the whole node in one `UFFDIO_COPY` ioctl (`DONTWAKE`); fall back to
+        // page-by-page if part of the range was already populated (`EEXIST`), crossed a VMA
+        // boundary after a partial-node resize (`ENOENT`), or made partial progress (`EAGAIN`).
+        match self.uffd().copy_dontwake(base + from, bytes, false) {
             Ok(()) => {}
             Err(err)
                 if matches!(
@@ -5107,8 +5127,10 @@ impl Vm {
                 ) =>
             {
                 for off in (0..len).step_by(ps as usize) {
+                    self.check_image_healthy(index, &format!("materializing node {node}"))?;
                     let address = base + from + off as u64;
-                    match self.uffd().copy(address, &bytes[off..off + ps as usize], false) {
+                    match self.uffd().copy_dontwake(address, &bytes[off..off + ps as usize], false)
+                    {
                         Ok(()) => {}
                         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                         Err(err) => {
@@ -5126,7 +5148,7 @@ impl Vm {
             disk.remove_lazy(from..from + len as u64);
         }
         self.refresh_vq_fast_path(index);
-        Ok(())
+        self.check_image_healthy(index, &format!("materializing node {node}"))
     }
 
     /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
@@ -6941,7 +6963,7 @@ impl Vm {
                     return Ok(ColdFinishOutcome::Done);
                 }
                 let address = self.regions[index].described.base_host_virt_addr + offset;
-                match self.uffd().copy(address, &page, false) {
+                match self.uffd().copy_dontwake(address, &page, false) {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                     Err(err) => {
@@ -7553,13 +7575,20 @@ impl Vm {
                         {
                             // In the VM's page tables from now on: punched as it is freed.
                             slab.list();
-                            match uffd.continue_(address, run_bytes, wp) {
+                            let do_continue = |addr: u64, bytes: u64| {
+                                if allow_sync_refetch {
+                                    uffd.continue_(addr, bytes, wp)
+                                } else {
+                                    uffd.continue_dontwake(addr, bytes, wp)
+                                }
+                            };
+                            match do_continue(address, run_bytes) {
                                 Ok(()) => Ok(run_bytes),
                                 Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
                                     if run_pages > 1 {
                                         let mut res = Ok(run_bytes);
                                         for off in (0..run_bytes).step_by(ps as usize) {
-                                            match uffd.continue_(address + off, ps, wp) {
+                                            match do_continue(address + off, ps) {
                                                 Ok(()) => {}
                                                 Err(e)
                                                     if e.raw_os_error() == Some(libc::EEXIST) => {}
@@ -7586,10 +7615,19 @@ impl Vm {
                                         &mut bytes,
                                     )
                                 })
-                                .and_then(|()| match uffd.copy(address, &bytes, wp) {
-                                    Ok(()) => Ok(ps),
-                                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Ok(ps),
-                                    Err(err) => Err(err),
+                                .and_then(|()| {
+                                    let res = if allow_sync_refetch {
+                                        uffd.copy(address, &bytes, wp)
+                                    } else {
+                                        uffd.copy_dontwake(address, &bytes, wp)
+                                    };
+                                    match res {
+                                        Ok(()) => Ok(ps),
+                                        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                                            Ok(ps)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
                                 })
                         },
                     );
