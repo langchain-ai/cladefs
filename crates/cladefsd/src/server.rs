@@ -3052,6 +3052,10 @@ impl Connection {
                 // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
                 // local deletion (review 417 #2590, review 421 #2620).
                 if capacity > 0 {
+                    let expected_head = open_cell
+                        .holder()
+                        .map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
+                        .unwrap_or(bucket_cell::lifecycle::UnmadeHead::Untaken);
                     let source_capacity = match open_cell.info() {
                         Ok(info) => info.capacity,
                         Err(err) => {
@@ -3060,7 +3064,7 @@ impl Connection {
                             // retirement is never blindly wiped by `removed_if_unmade_on`
                             // (review 421 #2620).
                             deferring.opened();
-                            cells::delete_held_bucket_cell(daemon, path).await;
+                            cells::delete_held_bucket_cell(daemon, path, expected_head).await;
                             return Err(err);
                         }
                     };
@@ -3069,7 +3073,7 @@ impl Connection {
                     {
                         cladefs_core::open_cell::release(open_cell).await;
                         deferring.opened();
-                        cells::delete_held_bucket_cell(daemon, path).await;
+                        cells::delete_held_bucket_cell(daemon, path, expected_head).await;
                         return Err(err);
                     }
                 }

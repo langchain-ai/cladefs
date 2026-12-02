@@ -2681,28 +2681,63 @@ fn restores_are_of_the_capacity_they_ask_for() {
         )
         .await
         .unwrap();
-        // Simulate an unsettled owned-child `unmade` marker left behind alongside the published
-        // `store` (as `make_child_on` writes for newly forked children; board 15718).
-        local_cell::upload::blocking(|| local_cell::mark_unmade_owned_on(&unmade_retry_dst))
-            .unwrap();
+        // Simulate an unsettled owned-child `unmade` marker carrying this opener's holder left
+        // behind alongside the published `store` (as `open_with_head_on` persists before
+        // `head::take` for newly forked children; board 15718, review 444 #2812).
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        assert!(
-            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_some(),
-            "old published child head must be live before retry"
-        );
+        let old_head = bucket_cell::head::live(&*bucket, old_child_id)
+            .await
+            .unwrap()
+            .expect("old published child head must be live before retry");
+        local_cell::upload::blocking(|| {
+            local_cell::mark_unmade_owned_head_on(
+                &unmade_retry_dst,
+                bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: old_head.holder },
+            )
+        })
+        .unwrap();
         Ok::<_, Errno>(())
     })
     .unwrap();
     let replacement =
         CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
     assert_eq!(replacement.capacity(), 1 << 25);
-    assert_ne!(replacement.cell(), old_child_id.id);
+    let replacement_id =
+        cladefs_core::CellId { tenant: replacement.tenant(), id: replacement.cell() };
+    assert_ne!(replacement_id.id, old_child_id.id);
     drop(replacement);
     control(async {
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
         assert!(
             bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_none(),
-            "retrying OPEN_FORK over an unmade published child must retire the old bucket head"
+            "retrying OPEN_FORK over an unmade published child with matching holder must retire \
+             the old bucket head"
+        );
+        // Review 444 #2812: if an abandoned fork directory carries `Untaken` (or another
+        // creator's holder) while a different writer took the published child at the same token,
+        // retrying at that path must NOT retire the live writer's head.
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&unmade_retry_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        local_cell::upload::blocking(|| local_cell::mark_unmade_owned_on(&unmade_retry_dst))
+            .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let replacement2 =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
+    assert_ne!(replacement2.cell(), replacement_id.id);
+    drop(replacement2);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, replacement_id).await.unwrap().is_some(),
+            "review 444 #2812: Untaken fork marker must NOT retire a head already taken by \
+             another writer"
         );
         Ok::<_, Errno>(())
     })

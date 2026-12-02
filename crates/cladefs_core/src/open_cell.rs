@@ -1045,6 +1045,12 @@ impl OpenCell {
         self.local.description().cell
     }
 
+    /// The initial taking's holder ID of this open cell's bucket uploader, if any (review 444
+    /// #2812).
+    pub fn holder(&self) -> Option<u64> {
+        self.uploader.as_ref().and_then(local_cell::upload::Uploader::initial_holder)
+    }
+
     /// cladefs: the bytes the cell's files take of the host's disk, as its open cell's footprint
     /// counts them: what is not acknowledged in the bucket yet, and the open segment (doc-22).
     pub fn disk_bytes(&self) -> u64 {

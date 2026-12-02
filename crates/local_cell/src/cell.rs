@@ -1810,7 +1810,7 @@ impl<D: Dir> LocalCell<D> {
         bucket: Option<&str>,
         kind: Option<Kind>,
         version: Option<u64>,
-        unmade_marker: &'static [u8],
+        unmade_marker: &[u8],
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         Self::make_described(
@@ -1832,7 +1832,7 @@ impl<D: Dir> LocalCell<D> {
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
-        (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&'static [u8]>),
+        (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&[u8]>),
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;

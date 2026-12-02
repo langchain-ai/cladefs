@@ -698,9 +698,13 @@ impl DiskPool {
         first.host_disk.set_policy(merged);
     }
 
-    /// Removes any leftover `.staging-*` directories left by a prior crash across all disks.
-    pub(crate) fn reap_staging(&self) -> usize {
+    /// Removes non-owned leftover `.staging-*` directories left by a prior crash across all disks,
+    /// returning `(removed_count, pending_owned)` where `pending_owned` holds any `.staging-*`
+    /// directories carrying `store` plus an owned (or unreadable) `unmade` marker so startup can
+    /// reconcile bucket retirement before removing them (review 444 #2816).
+    pub(crate) fn reap_staging_with_pending(&self) -> (usize, Vec<PathBuf>) {
         let mut removed = 0;
+        let mut pending_owned = Vec::new();
         for disk in &self.disks {
             let Ok(tenants) = host_fs::read_dir(&disk.cells_dir) else { continue };
             for tenant_entry in tenants.flatten() {
@@ -708,11 +712,23 @@ impl DiskPool {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     if name.to_str().is_some_and(|s| s.starts_with(".staging-")) {
-                        if let Err(err) = host_fs::remove_dir_all(entry.path()) {
-                            log::warn!(
-                                "cladefsd: reaping staging {}: {err}",
-                                entry.path().display()
+                        let path = entry.path();
+                        let has_store = !matches!(
+                            host_fs::exists(path.join(local_cell::DESCRIPTION)),
+                            Ok(false)
+                        );
+                        let preserve = has_store
+                            && !matches!(
+                                local_cell::unmade_ownership_host(&path),
+                                Ok(local_cell::UnmadeOwnership::Absent
+                                    | local_cell::UnmadeOwnership::Unmarked)
                             );
+                        if preserve {
+                            pending_owned.push(path);
+                            continue;
+                        }
+                        if let Err(err) = host_fs::remove_dir_all(&path) {
+                            log::warn!("cladefsd: reaping staging {}: {err}", path.display());
                         } else {
                             removed += 1;
                         }
@@ -720,7 +736,7 @@ impl DiskPool {
                 }
             }
         }
-        removed
+        (removed, pending_owned)
     }
 }
 
@@ -859,8 +875,21 @@ mod tests {
 
         let leftover = DiskPool::staging_path(disk, cell.tenant).unwrap();
         std::fs::create_dir_all(&leftover).unwrap();
-        assert_eq!(pool.reap_staging(), 1);
+        // Review 444 #2816: an owned `.staging-*` directory carrying `store` + owned `UNMADE`
+        // must be preserved in `pending_owned` for bucket retirement instead of blindly deleted.
+        let owned_leftover = DiskPool::staging_path(disk, cell.tenant).unwrap();
+        std::fs::create_dir_all(&owned_leftover).unwrap();
+        std::fs::write(owned_leftover.join(local_cell::DESCRIPTION), b"cell=1").unwrap();
+        local_cell::mark_unmade_owned_head_on(
+            &owned_leftover,
+            bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: 0x42 },
+        )
+        .unwrap();
+        let (reaped, pending) = pool.reap_staging_with_pending();
+        assert_eq!(reaped, 1);
+        assert_eq!(pending, vec![owned_leftover.clone()]);
         assert!(!leftover.exists());
+        assert!(owned_leftover.exists());
         assert!(final_path.is_dir());
     }
 

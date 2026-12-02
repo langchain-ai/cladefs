@@ -1303,21 +1303,18 @@ pub async fn force_delete(bucket: &impl Bucket, cell: CellId, holder: u64) -> Re
 }
 
 /// Expected bucket head state an abandoned unmade directory is permitted to retire via
-/// [`delete_unmade_child`] (board 15718, review 439 #2793).
+/// [`delete_unmade_child`] (board 15718, review 439 #2793, review 444 #2812/#2813).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmadeHead {
-    /// Newly minted root (`New`/`Named`) whose creator won `keys::make` (`epoch == 0`) and never
-    /// took the head: refuses any head taken by a later writer (`epoch > 0`), committed to
+    /// Newly minted root or forked child whose creator published an untaken head (`epoch == 0`)
+    /// and has not yet taken it: refuses any head taken by any writer (`epoch > 0`), committed to
     /// (`end > 0`), checkpointed, versioned, or using Fast WAL.
     Untaken,
-    /// Newly created head that is either still untaken (`epoch == 0, end == 0`) or taken solely by
-    /// this creator's `holder` (`epoch == 1, head.holder == holder`), refusing any head taken by
-    /// another writer even under the same host fencing token (review 439 #2793).
+    /// Newly created head (root or fork) that is either still untaken (`epoch == 0, end == 0`) or
+    /// taken solely by this creator's pre-persisted `holder` (`epoch == 1, head.holder == holder`),
+    /// refusing any head taken by another writer even under the same host fencing token (review
+    /// 439 #2793, review 444 #2812/#2813).
     OwnedBy { holder: u64 },
-    /// Newly forked child (`make_child_on`) whose freshly generated `CellId` has never been
-    /// returned to a caller: allows `epoch <= 1` with an origin and no checkpoints/versions/Fast
-    /// WAL, refusing any later writer (`epoch > 1`) or promoting head.
-    Fork,
 }
 
 fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
@@ -1330,17 +1327,10 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
         UnmadeHead::Untaken => untaken,
         UnmadeHead::OwnedBy { holder } => {
             untaken
-                || (found.epoch == 1
+                || (holder != 0
+                    && found.epoch == 1
                     && found.holder == holder
-                    && found.versions.is_empty()
-                    && found.fast_wal.is_none())
-        }
-        UnmadeHead::Fork => {
-            found.origin().is_some()
-                && found.epoch <= 1
-                && found.checkpoint.is_none()
-                && found.versions.is_empty()
-                && found.fast_wal.is_none()
+                    && found.versions.is_empty())
         }
     }
 }
@@ -2963,13 +2953,14 @@ mod tests {
                 .unwrap();
             assert!(
                 matches!(
-                    delete_unmade_child(&*bucket, c75, 99, u64::MAX, UnmadeHead::Fork).await,
+                    delete_unmade_child(&*bucket, c75, 99, u64::MAX, UnmadeHead::Untaken).await,
                     Err(Error::Stale)
                 ),
                 "delete_unmade_child must refuse promoting heads with Error::Stale (board 15718)"
             );
-            // Review 439 #2793: Untaken / mismatched OwnedBy must refuse a head already taken by
-            // another writer even under the same host fencing token.
+            // Review 439 #2793, review 444 #2812/#2813: Untaken / mismatched OwnedBy must refuse
+            // a head already taken by another writer even under the same host fencing token, while
+            // OwnedBy { holder } retires both untaken heads and epoch-1 heads of that holder.
             let c93 = test_cell(2793);
             assert!(crate::keys::make(&*bucket, &kms, c93, 1).await.unwrap());
             let read93 = head::read(&*bucket, c93).await.unwrap();
@@ -3005,10 +2996,27 @@ mod tests {
                 "OwnedBy must refuse a head held by a different holder with the same token"
             );
             assert!(
+                matches!(
+                    delete_unmade_child(&*bucket, c93, 99, 50, UnmadeHead::OwnedBy { holder: 0 })
+                        .await,
+                    Err(Error::Stale)
+                ),
+                "OwnedBy with zero holder must refuse an already-taken head"
+            );
+            assert!(
                 delete_unmade_child(&*bucket, c93, 99, 50, UnmadeHead::OwnedBy { holder: 777 })
                     .await
                     .unwrap(),
                 "OwnedBy with matching holder and epoch 1 must retire the abandoned head"
+            );
+            // Untaken head retired by OwnedBy (crash before head::take; review 444 #2813).
+            let c94 = test_cell(2813);
+            assert!(crate::keys::make(&*bucket, &kms, c94, 1).await.unwrap());
+            assert!(
+                delete_unmade_child(&*bucket, c94, 99, 50, UnmadeHead::OwnedBy { holder: 777 })
+                    .await
+                    .unwrap(),
+                "OwnedBy must also retire an untaken (epoch 0) head if crash occurred before take"
             );
             assert!(delete_existing(&*bucket, c75, 99, u64::MAX).await.unwrap());
             let h75 = head::get(&*bucket, c75).await.unwrap().unwrap();

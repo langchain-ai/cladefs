@@ -881,13 +881,12 @@ pub async fn create_unmade_with_kind_on(
     let mut created_dir_inode: Option<(u64, u64)> = None;
     let mut created_bucket: Option<Arc<RoutedBucket>> = None;
     let mut created_cell: Option<CellId> = None;
-    let mut created_owned = false;
+    let mut created_owned_head: Option<bucket_cell::lifecycle::UnmadeHead> = None;
     let keeping_token = keeping.token;
     let create_dir = || -> Result<Option<(u64, u64)>, Failure> {
         upload::blocking(|| {
-            local_cell::create_cell_dir(path)
-                .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
-            Ok(dir_inode(path).ok().flatten())
+            local_cell::create_cell_dir_inode(path)
+                .map_err(|err| Failure::local(err, format!("creating {}", path.display())))
         })
     };
     let made = async {
@@ -997,19 +996,24 @@ pub async fn create_unmade_with_kind_on(
             },
         };
         created_cell = Some(cell);
-        created_owned = owned_bucket_child;
+        // Pre-generate and persist our non-zero taking `holder` into `UNMADE` BEFORE writing
+        // `store` and BEFORE calling `head::take`, so a failure or crash after the epoch-1 take
+        // (including Fast WAL activation or `made()` failure) still matches `OwnedBy { holder }`
+        // and never wedges with `ESTALE`, while any other writer's take is still rejected (review
+        // 444 #2813).
+        let intended_holder = owned_bucket_child.then(next_holder);
+        created_owned_head =
+            intended_holder.map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder });
         let recovering = upload::blocking(|| -> Result<_, Failure> {
             let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-            if owned_bucket_child {
-                // Write `UNMADE_OWNED_MARKER` through `HostDir` before `store` ONLY when this
-                // creation won conditional bucket head creation (board 15718, review 437
-                // #2761/#2765).
-                local_cell::create_host_owned_with_on(
+            if let Some(head) = created_owned_head {
+                local_cell::create_host_owned_head_with_on(
                     host.local(),
                     path,
                     description,
                     &url,
                     kind,
+                    head,
                     |_| Ok(()),
                 )?;
             } else {
@@ -1025,20 +1029,27 @@ pub async fn create_unmade_with_kind_on(
         // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
         // head/keys and runs to completion (board 5599, board 14867).
         let mut opened = if initial_head.is_some() {
-            opened_with_head_on(host, recovering, keeping, initial_head).await?
-        } else {
-            crate::caller::finish_to_end(opened_with_head_on(host, recovering, keeping, None))
+            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
                 .await?
+        } else {
+            crate::caller::finish_to_end(opened_with_head_and_holder_on(
+                host,
+                recovering,
+                keeping,
+                None,
+                intended_holder,
+            ))
+            .await?
         };
         opened.owned_bucket_child = owned_bucket_child;
         opened.created_dir_inode = created_dir_inode;
         Ok(opened)
     };
-    // Leave nothing half made behind. Retire any newly minted untaken root head before discarding
-    // the local directory so local cleanup never orphans a live bucket root (review 439 #2797).
+    // Leave nothing half made behind. Retire any newly minted root head matching our pre-persisted
+    // `created_owned_head` before discarding the local directory via descriptor-bound cleanup
+    // (review 439 #2797, review 444 #2813/#2814).
     let made = made.await;
     if made.is_err() && created_dir {
-        let owned_head = created_owned.then_some(bucket_cell::lifecycle::UnmadeHead::Untaken);
         retire_and_discard_created_on(
             host,
             path,
@@ -1046,7 +1057,7 @@ pub async fn create_unmade_with_kind_on(
             created_cell,
             keeping_token,
             created_dir_inode,
-            owned_head,
+            created_owned_head,
         )
         .await;
     }
@@ -1114,7 +1125,35 @@ pub async fn open_with_head_on(
         Ok(LocalCell::recover(host_dir_on(host, path)?)?)
     });
     match recovered {
-        Ok(recovering) => opened_with_head_on(host, recovering, keeping, initial_head).await,
+        Ok(recovering) => {
+            // If opening a freshly forked `OwnedUntaken` child directory for the first time (e.g.
+            // under `defer_durability_on` in `OPEN_FORK`), bind the intended non-zero taking
+            // `holder` in `UNMADE` before `head::take` so a crash or error after the epoch-1 take
+            // can still retire our own take without matching any other host's writer (review 444
+            // #2812).
+            let intended_holder = upload::blocking(|| -> Result<Option<u64>, Failure> {
+                match local_cell::unmade_ownership_host(path) {
+                    Ok(local_cell::UnmadeOwnership::OwnedUntaken) => {
+                        let holder = next_holder();
+                        local_cell::mark_unmade_owned_head_on(
+                            path,
+                            bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder },
+                        )
+                        .map_err(|err| {
+                            Failure::local(err, format!("recording holder at {}", path.display()))
+                        })?;
+                        Ok(Some(holder))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(Failure::local(
+                        err,
+                        format!("reading unmade marker at {}", path.display()),
+                    )),
+                }
+            })?;
+            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
+                .await
+        }
         Err(recover_err) => {
             // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
             // review 118): if local WAL recovery fails (e.g. damaged cache files), peek the cell's
@@ -1208,13 +1247,22 @@ pub async fn take_with_head_on(
     }
 }
 
+fn next_holder() -> u64 {
+    loop {
+        let holder: u64 = rand::random();
+        if holder != 0 {
+            return holder;
+        }
+    }
+}
+
 /// The cell `recovering` recovered, opened on `host` with its uploader as `keeping` says.
 async fn opened_on(
     host: &crate::Host,
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    opened_with_head_on(host, recovering, keeping, None).await
+    opened_with_head_and_holder_on(host, recovering, keeping, None, None).await
 }
 
 /// Like [`opened_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader.
@@ -1224,13 +1272,26 @@ async fn opened_with_head_on(
     keeping: upload::Options,
     initial_head: Option<bucket_cell::head::Read>,
 ) -> Result<Opened, Failure> {
+    opened_with_head_and_holder_on(host, recovering, keeping, initial_head, None).await
+}
+
+/// Like [`opened_with_head_on`], using a caller-supplied non-zero `holder` when given (so newly
+/// created roots and forks persist their intended taking holder in `UNMADE` before `head::take`;
+/// review 444 #2812/#2813).
+async fn opened_with_head_and_holder_on(
+    host: &crate::Host,
+    recovering: Recovering<HostDir>,
+    keeping: upload::Options,
+    initial_head: Option<bucket_cell::head::Read>,
+    intended_holder: Option<u64>,
+) -> Result<Opened, Failure> {
     let url = recovering.bucket().map(str::to_owned);
     let path = || recovering_path(&recovering);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    let holder: u64 = rand::random();
+    let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
     let holding = (holder, keeping);
     let opening = upload::open_with_head_cancellable(
@@ -1270,47 +1331,21 @@ pub fn unmade(path: &Path) -> bool {
     unmade_on(crate::Host::process(), path).expect("a stat of a cell directory")
 }
 
-/// Returns `Ok(Some((dev, ino)))` for `path` without following symlinks, or `Ok(None)` if absent.
-fn dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
-    use host_fs::MetadataExt as _;
-    match host_fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-/// Returns `true` iff `path` still exists and matches the original creator's `(dev, ino)` and
-/// `CellId` (when known), preventing failed creation cleanup from ever removing or marking a
-/// concurrent replacement directory (review 439 #2794).
-fn same_created_dir(
-    path: &Path,
-    expected_inode: Option<(u64, u64)>,
-    expected_cell: Option<CellId>,
-) -> bool {
-    match dir_inode(path) {
-        Ok(None) => return false,
-        Ok(Some(got)) if expected_inode.is_some_and(|want| got != want) => return false,
-        Ok(Some(_)) => {}
-        Err(_) => return false,
-    }
-    if let Some(want) = expected_cell
-        && let Ok(got) = local_cell::host_cell(path)
-        && got != want
-    {
-        return false;
-    }
-    true
-}
-
-/// Removes what a making that failed left at `path` on `host`.
+/// Removes what a making that failed left at `path` on `host` (for non-bucket-owned temporary or
+/// ephemeral directories without a separately tracked inode).
 pub fn discard_on(host: &crate::Host, path: &Path) {
-    discard_created_on(host, path, None, None, None);
+    if let Err(err) = local_cell::remove_unmade_local_only_on(host.local(), path) {
+        log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
+        if !local_cell::local_removed_despite_error(&err) {
+            local_cell::left_unmade_on(host.local(), path);
+        }
+    }
 }
 
 /// Retires any newly minted owned bucket head (matching `owned_head`) before discarding the local
-/// directory at `path`, preserving the owned unmade directory on disk if bucket retirement fails
-/// while `store` exists so retries can still retire the bucket head (review 439 #2793/#2794/#2797).
+/// directory at `path` via descriptor-bound cleanup, preserving the owned unmade directory on disk
+/// if bucket retirement fails transiently while `store` exists so retries can still retire the
+/// bucket head (review 439 #2793/#2794/#2797, review 444 #2814/#2815).
 pub async fn retire_and_discard_created_on(
     host: &crate::Host,
     path: &Path,
@@ -1331,28 +1366,34 @@ pub async fn retire_and_discard_created_on(
         .await
         {
             Ok(_) => {}
+            Err(bucket_cell::Error::Stale) => {
+                // Another writer already took or promoted this cell in the bucket: leave the live
+                // bucket head untouched and proceed to descriptor-bound local-only cleanup (never
+                // writing `store.deleted`; review 444 #2812/#2815).
+                log::warn!(
+                    "cladefs: abandoned created cell {cell} at {} already owned by another writer; \
+                     leaving bucket head intact",
+                    path.display()
+                );
+            }
             Err(err) => {
                 log::warn!(
                     "cladefs: retiring abandoned created cell {cell} at {}: {err:#}",
                     path.display()
                 );
-                // If `store` already exists at our directory, keep the directory intact and marked
-                // with `head_kind` so a later retry at `path` can still retire the bucket head
-                // instead of erasing the sole local record (review 439 #2797).
-                let has_store = upload::blocking(|| {
-                    same_created_dir(path, expected_inode, expected_cell)
-                        && matches!(host_fs::exists(path.join(local_cell::DESCRIPTION)), Ok(true))
+                // On a transient bucket error, preserve our verified directory with `owned_head`
+                // via its open descriptor when `store` exists so a later retry (or boot staging
+                // reaper) can still retire the bucket head (review 439 #2797, review 444 #2814).
+                let preserved = upload::blocking(|| {
+                    local_cell::preserve_created_unmade_with_store_on(
+                        host.local(),
+                        path,
+                        expected_inode,
+                        expected_cell,
+                        head_kind,
+                    )
                 });
-                if has_store {
-                    upload::blocking(|| {
-                        if same_created_dir(path, expected_inode, expected_cell) {
-                            local_cell::left_unmade_with_ownership_on(
-                                host.local(),
-                                path,
-                                Some(head_kind),
-                            );
-                        }
-                    });
+                if preserved {
                     return;
                 }
             }
@@ -1363,10 +1404,10 @@ pub async fn retire_and_discard_created_on(
     });
 }
 
-/// Removes what a cell creation that failed left at `path` on `host`, verifying directory identity
-/// `(expected_inode, expected_cell)` BEFORE removal and BEFORE any fallback `left_unmade` write so
-/// a concurrent replacement at `path` is never removed or marked unmade (board 15718, review 437
-/// #2762/#2763, review 439 #2794).
+/// Removes what a cell creation that failed left at `path` on `host` via descriptor-bound cleanup
+/// bound to `(expected_inode, expected_cell)`, so a concurrent replacement at `path` is never
+/// removed or marked unmade and `store.deleted` is never written (board 15718, review 437
+/// #2762/#2763, review 439 #2794, review 444 #2814/#2815).
 pub fn discard_created_on(
     host: &crate::Host,
     path: &Path,
@@ -1374,25 +1415,13 @@ pub fn discard_created_on(
     expected_cell: Option<CellId>,
     owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
 ) {
-    if !same_created_dir(path, expected_inode, expected_cell) {
-        return;
-    }
-    let removed = if owned_head.is_some() {
-        local_cell::remove_cell_dir_on(host.local(), path)
-    } else {
-        local_cell::remove_unmade_local_only_on(host.local(), path)
-    };
-    if let Err(err) = removed {
-        log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
-        // If `rmdir` already succeeded and only syncing the parent failed, or if `path` no longer
-        // matches our original directory identity, do NOT insert `path` into `left_unmade` or
-        // write `unmade` onto a replacement directory (review 407 #2493, review 439 #2794).
-        if !local_cell::local_removed_despite_error(&err)
-            && same_created_dir(path, expected_inode, expected_cell)
-        {
-            local_cell::left_unmade_with_ownership_on(host.local(), path, owned_head);
-        }
-    }
+    local_cell::discard_created_unmade_dir_on(
+        host.local(),
+        path,
+        expected_inode,
+        expected_cell,
+        owned_head,
+    );
 }
 
 /// Forks `local`, a cell at a version, to `child` on `host`.
@@ -1426,12 +1455,17 @@ where
 {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     let inheriting = uploader.inheriting(child).await?;
-    upload::blocking(|| local_cell::create_cell_dir(path)).map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-        }
-        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
-    })?;
+    let created_inode =
+        upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
+            match err.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
+                }
+                _ => Error::new(
+                    anyhow::Error::new(err).context(format!("creating {}", path.display())),
+                ),
+            }
+        })?;
     let cell = child.cell;
     let failed = |err| fork_failure(cell, err);
     let made = match record(child, inheriting).await {
@@ -1445,8 +1479,18 @@ where
         }),
     };
     let Err(err) = made else { return Ok(()) };
-    // Leave nothing half made behind: no cell, and no fork whose cell went.
-    upload::blocking(|| discard_on(host, path));
+    // Leave nothing half made behind: discard our created directory via descriptor-bound cleanup
+    // first (TASK-609: a failed fork leaves no directory on a live host, and a crash during
+    // `unfork` leaves no empty directory without `store`), then unfork in the bucket.
+    upload::blocking(|| {
+        discard_created_on(
+            host,
+            path,
+            created_inode,
+            Some(cell),
+            Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+        );
+    });
     if let Err(why) = uploader.unfork(child).await {
         log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
     }
@@ -1848,18 +1892,11 @@ fn make_child_on(
         .kind()
         .ok_or_else(|| anyhow::anyhow!("{} names no cell's kind", parent.dir().path().display()))?;
     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-    local_cell::create_host_owned_fork_with_on(
-        host.local(),
-        path,
-        description,
-        &url,
-        kind,
-        |making| {
-            prepare(making)?;
-            durable_in_parent(making, path);
-            Ok(())
-        },
-    )?;
+    local_cell::create_host_owned_with_on(host.local(), path, description, &url, kind, |making| {
+        prepare(making)?;
+        durable_in_parent(making, path);
+        Ok(())
+    })?;
     local_cell::made_host_on(host.local(), path)?;
     Ok(())
 }

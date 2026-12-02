@@ -701,16 +701,11 @@ fn cell_id(tenant: u64, cell: u64) -> Result<cladefs_core::CellId, Status> {
     Ok(cladefs_core::CellId { tenant, id: cell })
 }
 
-/// Best-effort removal of a failed staging directory under `daemon`.
-async fn cleanup_staging(daemon: &Daemon, staging: PathBuf) {
+/// Best-effort cleanup of a failed staging directory under `daemon`, carrying any pending owned
+/// bucket retirement through to retry instead of erasing the sole local record (review 444 #2816).
+async fn cleanup_staging(daemon: &Arc<Daemon>, staging: PathBuf) {
     cells::remove_upload_interval(daemon, &staging);
-    let local = Arc::clone(daemon.host.local());
-    // Best-effort cleanup after an earlier failure; the primary error is returned to the caller.
-    let _ = cells::blocking(move || {
-        cells::discard_staged(&local, &staging);
-        Ok(())
-    })
-    .await;
+    cells::cleanup_staged_cell(daemon, &staging).await;
 }
 
 /// The API's calls, served from `daemon`'s cells, its managed disk pool, and its grants.
@@ -829,7 +824,7 @@ async fn stage_for(
 /// Atomically moves `staging` into `<disk>/cells/<TENANT>/<CELL>`, registering `made` in the
 /// pool and migrating any per-cell upload interval entry.
 async fn commit_staged(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     disk: Arc<crate::disks::ManagedDisk>,
     made: cladefs_core::CellId,
     staging: PathBuf,
