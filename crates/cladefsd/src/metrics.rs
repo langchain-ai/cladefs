@@ -102,6 +102,17 @@
 //!   `cladefsd_tail_fetches_total{source}`, alike, the objects' tails they read (`part_cache`,
 //!   `bucket`), which come from no peer: by no bytes, as one from the bucket may take two GETs, of
 //!   more than it keeps.
+//! - cladefs (board 15591): `cladefsd_peer_served_parts_by_source_total{source}` (`memory`,
+//!   `part_cache`, `bucket`), `cladefsd_part_fetches_by_priority_total{source,priority}`,
+//!   `cladefsd_fetch_bucket_gets_total{kind}` and `cladefsd_fetch_bucket_get_bytes_total{kind}`
+//!   (`tail`, `part`, `coalesced`, `whole`), `cladefsd_fetch_flights_coalesced_total{kind}`
+//!   (`demand`, `ahead`, `peer_stored`, `hydrate`), `cladefsd_fetch_budget_in_flight{priority}`,
+//!   `cladefsd_fetch_budget_in_flight_bytes{priority}`, `cladefsd_fetch_budget_waiting{priority}`,
+//!   `cladefsd_fetch_budget_wait_events_total{priority}`,
+//!   `cladefsd_fetch_budget_wait_seconds_total{priority}`,
+//!   `cladefsd_fetch_budget_promotions_total`, `cladefsd_part_memory_bytes`,
+//!   `cladefsd_part_memory_limit_bytes`, `cladefsd_part_memory_evictions_total{kind}`
+//!   (`unpacked`, `stored`), and `cladefsd_part_unpacks_total`.
 //! - cladefs: `cladefsd_process_cpu_seconds_total`, the daemon's CPU time;
 //!   `cladefsd_process_anon_bytes` and `cladefsd_process_anon_max_bytes`, its anonymous
 //!   memory, as last sampled and at most; `cladefsd_process_anon_budget_bytes`, what its
@@ -460,7 +471,7 @@ impl Laps {
 }
 
 /// The metrics of `daemon` as of now, in Prometheus' text format.
-pub(super) fn render_on(daemon: &Daemon) -> String {
+pub fn render_on(daemon: &Daemon) -> String {
     let mut out = String::new();
     let mut laps = Laps::new();
     render_requests(&mut out);
@@ -735,6 +746,20 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         for (outcome, value) in [("served", served.parts), ("missing", served.missing)] {
             let _ = writeln!(out, "{name}{{outcome=\"{outcome}\"}} {value}");
         }
+        let name = "cladefsd_peer_served_parts_by_source_total";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Parts the daemon served its peers, by backing source \
+             (distinguishes warm peer hits from cold-peer bucket pass-throughs)."
+        );
+        let _ = writeln!(out, "# TYPE {name} counter");
+        for (source, value) in [
+            ("memory", served.from_memory),
+            ("part_cache", served.from_part_cache),
+            ("bucket", served.from_bucket),
+        ] {
+            let _ = writeln!(out, "{name}{{source=\"{source}\"}} {value}");
+        }
         for (name, help, value) in [
             (
                 "cladefsd_peer_asked_parts_total",
@@ -759,7 +784,8 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     }
 
     // cladefs: where the host's fetchers found the parts and tails they fetched.
-    let fetches = cladefs_core::bucket::memory_on(&daemon.host).fetches();
+    let fetch_memory = cladefs_core::bucket::memory_on(&daemon.host);
+    let fetches = fetch_memory.fetches();
     let parts = Source::ALL.map(|source| (source, fetches.parts(source)));
     let tails = [Source::PartCache, Source::Bucket].map(|source| (source, fetches.tails(source)));
     for (name, help, values) in [
@@ -784,6 +810,145 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         for (source, value) in values {
             let _ = writeln!(out, "{name}{{source=\"{}\"}} {value}", source.name());
         }
+    }
+
+    // board 15591: fetch priority split, GET amplification, flight coalescing, Budget QoS, and
+    // PartMemory LRU health.
+    {
+        use bucket_cell::fetch::{BucketGetKind, CoalescedKind, Priority};
+        let name = "cladefsd_part_fetches_by_priority_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Parts the host's fetchers found, by source and priority.",
+        );
+        for source in Source::ALL {
+            for priority in Priority::ALL {
+                let value = fetches.parts_by_priority(source, priority);
+                let _ = writeln!(
+                    out,
+                    "{name}{{source=\"{}\",priority=\"{}\"}} {value}",
+                    source.name(),
+                    priority.name()
+                );
+            }
+        }
+        let name = "cladefsd_fetch_bucket_gets_total";
+        family(&mut out, name, "counter", "Bucket GETs issued by the host's fetchers, by kind.");
+        for kind in BucketGetKind::ALL {
+            let value = fetches.bucket_gets(kind).count;
+            let _ = writeln!(out, "{name}{{kind=\"{}\"}} {value}", kind.name());
+        }
+        let name = "cladefsd_fetch_bucket_get_bytes_total";
+        family(&mut out, name, "counter", "Bytes downloaded by fetcher bucket GETs, by kind.");
+        for kind in BucketGetKind::ALL {
+            let value = fetches.bucket_gets(kind).bytes;
+            let _ = writeln!(out, "{name}{{kind=\"{}\"}} {value}", kind.name());
+        }
+        let name = "cladefsd_fetch_flights_coalesced_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Callers that joined an in-flight fetch instead of issuing a duplicate GET, by kind.",
+        );
+        for kind in CoalescedKind::ALL {
+            let value = fetches.coalesced(kind);
+            let _ = writeln!(out, "{name}{{kind=\"{}\"}} {value}", kind.name());
+        }
+
+        let budget = cladefs_core::bucket::budget_stats_on(&daemon.host);
+        let name = "cladefsd_fetch_budget_in_flight";
+        family(
+            &mut out,
+            name,
+            "gauge",
+            "Bucket GETs currently in flight in the fetch budget, by priority.",
+        );
+        let _ = writeln!(out, "{name}{{priority=\"demand\"}} {}", budget.in_flight_demand);
+        let _ = writeln!(out, "{name}{{priority=\"ahead\"}} {}", budget.in_flight_ahead);
+
+        let name = "cladefsd_fetch_budget_in_flight_bytes";
+        family(
+            &mut out,
+            name,
+            "gauge",
+            "Bytes reserved by in-flight bucket GETs in the fetch budget, by priority.",
+        );
+        let _ = writeln!(out, "{name}{{priority=\"demand\"}} {}", budget.in_flight_demand_bytes);
+        let _ = writeln!(out, "{name}{{priority=\"ahead\"}} {}", budget.in_flight_ahead_bytes);
+
+        let name = "cladefsd_fetch_budget_waiting";
+        family(
+            &mut out,
+            name,
+            "gauge",
+            "Bucket GETs currently queued in the fetch budget, by priority.",
+        );
+        let _ = writeln!(out, "{name}{{priority=\"demand\"}} {}", budget.waiting_demand);
+        let _ = writeln!(out, "{name}{{priority=\"ahead\"}} {}", budget.waiting_ahead);
+
+        let name = "cladefsd_fetch_budget_wait_events_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Bucket GETs that queued in the fetch budget before admission, by priority.",
+        );
+        let _ = writeln!(out, "{name}{{priority=\"demand\"}} {}", budget.wait_events_demand);
+        let _ = writeln!(out, "{name}{{priority=\"ahead\"}} {}", budget.wait_events_ahead);
+
+        let name = "cladefsd_fetch_budget_wait_seconds_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Cumulative seconds bucket GETs waited in the fetch budget queue, by priority.",
+        );
+        let _ =
+            writeln!(out, "{name}{{priority=\"demand\"}} {}", budget.wait_ns_demand as f64 / 1e9);
+        let _ = writeln!(out, "{name}{{priority=\"ahead\"}} {}", budget.wait_ns_ahead as f64 / 1e9);
+
+        single(
+            &mut out,
+            "cladefsd_fetch_budget_promotions_total",
+            "counter",
+            "Queued Ahead fetch budget waiters promoted to Demand.",
+            budget.promotions,
+        );
+
+        single(
+            &mut out,
+            "cladefsd_part_memory_bytes",
+            "gauge",
+            "Bytes currently held in the host's in-memory PartMemory LRU.",
+            fetch_memory.recent_bytes(),
+        );
+        single(
+            &mut out,
+            "cladefsd_part_memory_limit_bytes",
+            "gauge",
+            "Current byte limit of the host's in-memory PartMemory LRU.",
+            fetch_memory.recent_limit(),
+        );
+        let (ev_unpacked, ev_stored) = fetch_memory.recent_evictions();
+        let name = "cladefsd_part_memory_evictions_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Entries evicted from the host's PartMemory LRU, by kind.",
+        );
+        let _ = writeln!(out, "{name}{{kind=\"unpacked\"}} {ev_unpacked}");
+        let _ = writeln!(out, "{name}{{kind=\"stored\"}} {ev_stored}");
+        single(
+            &mut out,
+            "cladefsd_part_unpacks_total",
+            "counter",
+            "Zstd-compressed bucket parts unpacked by this process.",
+            bucket_cell::fetch::unpacks(),
+        );
     }
 
     // cladefs: what the process holds and spent, against its budget (TASK-330.2), sampled now: the

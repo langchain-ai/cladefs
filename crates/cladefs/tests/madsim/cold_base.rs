@@ -416,6 +416,23 @@ fn snapshot_node(node: &madsim::runtime::NodeHandle) -> NodeFetchSnapshot {
     NodeFetchSnapshot { counts, peers }
 }
 
+/// Scrapes `node`'s live Prometheus exposition text (`cladefsd::metrics::render_on`) and returns
+/// the integer value of `series` (e.g. `cladefsd_fetch_bucket_gets_total{kind="whole"}`).
+fn scrape_prom_u64(node: &madsim::runtime::NodeHandle, series: &str) -> u64 {
+    let daemon = daemon_on(node.id()).expect("daemon booted on node");
+    let text = cladefs::cladefsd::metrics::render_on(&daemon);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(series)
+            && let Some(val) = rest.strip_prefix(' ')
+        {
+            return val.trim().parse::<u64>().unwrap_or_else(|err| {
+                panic!("failed to parse Prometheus value for {series} from {line:?}: {err}")
+            });
+        }
+    }
+    panic!("Prometheus series {series:?} not found in render_on output");
+}
+
 fn delta_node(before: NodeFetchSnapshot, after: NodeFetchSnapshot) -> NodeFetchDelta {
     let dp = |s: Source| after.counts.parts(s).count.saturating_sub(before.counts.parts(s).count);
     let dt = |s: Source| after.counts.tails(s).saturating_sub(before.counts.tails(s));
@@ -708,10 +725,55 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         s1_deltas[2].bucket_parts,
         s1_deltas[3].bucket_parts,
     );
+    // Board 15591: Prometheus `cladefsd_peer_served_parts_by_source_total` exposes true peer
+    // cache hits vs cold-peer R2 pass-throughs (which `outcome="given"` alone hides).
+    let h1_served_cache = scrape_prom_u64(
+        &nodes[0],
+        "cladefsd_peer_served_parts_by_source_total{source=\"part_cache\"}",
+    );
+    let h1_served_bucket =
+        scrape_prom_u64(&nodes[0], "cladefsd_peer_served_parts_by_source_total{source=\"bucket\"}");
+    let cold_peers_served_bucket =
+        scrape_prom_u64(&nodes[2], "cladefsd_peer_served_parts_by_source_total{source=\"bucket\"}")
+            + scrape_prom_u64(
+                &nodes[3],
+                "cladefsd_peer_served_parts_by_source_total{source=\"bucket\"}",
+            );
+    assert!(
+        h1_served_cache > 0 && h1_served_bucket == 0,
+        "expected host1 to serve peers from local part_cache with 0 bucket pass-throughs \
+         (part_cache={h1_served_cache}, bucket={h1_served_bucket})"
+    );
+    assert!(
+        cold_peers_served_bucket >= 16,
+        "expected Prometheus peer_served_parts_by_source{{source=\"bucket\"}} on cold host3+host4 \
+         to expose R2 pass-throughs (got {cold_peers_served_bucket})"
+    );
 
     // --- Step 2: host3 forks the same base and reads the SAME half A (now warm in cluster!) ---
     wan.reset_metrics();
     let before_s2: Vec<_> = nodes.iter().map(snapshot_node).collect();
+    let peer_bucket_before_s2: u64 = [0, 1, 3]
+        .iter()
+        .map(|&i| {
+            scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"bucket\"}",
+            )
+        })
+        .sum();
+    let peer_warm_before_s2: u64 = [0, 1, 3]
+        .iter()
+        .map(|&i| {
+            scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"memory\"}",
+            ) + scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"part_cache\"}",
+            )
+        })
+        .sum();
     let s2_start = madsim::time::Instant::now();
     let reads_a2 = half_a.clone();
     nodes[2]
@@ -762,6 +824,37 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
     assert!(
         s2_elapsed * 2 < s1_elapsed,
         "expected warm-cluster host3 ({s2_elapsed:?}) to be >2x faster than cold host2 ({s1_elapsed:?})"
+    );
+    let peer_bucket_after_s2: u64 = [0, 1, 3]
+        .iter()
+        .map(|&i| {
+            scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"bucket\"}",
+            )
+        })
+        .sum();
+    let peer_warm_after_s2: u64 = [0, 1, 3]
+        .iter()
+        .map(|&i| {
+            scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"memory\"}",
+            ) + scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_peer_served_parts_by_source_total{source=\"part_cache\"}",
+            )
+        })
+        .sum();
+    assert_eq!(
+        peer_bucket_after_s2 - peer_bucket_before_s2,
+        0,
+        "warm Step 2 peers must have 0 bucket pass-throughs"
+    );
+    assert!(
+        peer_warm_after_s2 - peer_warm_before_s2 >= 30,
+        "warm Step 2 peers must serve >= 30 parts from memory/part_cache (got {})",
+        peer_warm_after_s2 - peer_warm_before_s2
     );
 
     // --- Step 3: host4 forks same base and reads untouched half B (still cold in cluster!) ---
@@ -959,6 +1052,25 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
          (before={} MiB, after={} MiB)",
         recent_before_ahead >> 20,
         recent_after_ahead >> 20
+    );
+    // Board 15591: assert directly against host2's live Prometheus exposition metrics.
+    let demand_waits =
+        scrape_prom_u64(&nodes[1], "cladefsd_fetch_budget_wait_events_total{priority=\"demand\"}");
+    let ahead_waits =
+        scrape_prom_u64(&nodes[1], "cladefsd_fetch_budget_wait_events_total{priority=\"ahead\"}");
+    let unpacked_evictions =
+        scrape_prom_u64(&nodes[1], "cladefsd_part_memory_evictions_total{kind=\"unpacked\"}");
+    assert_eq!(
+        demand_waits, 0,
+        "foreground Demand must experience 0 budget queue wait events under Ahead saturation"
+    );
+    assert!(
+        ahead_waits > 0,
+        "expected 128 concurrent Ahead fetches to queue under AheadLimits (got {ahead_waits})"
+    );
+    assert_eq!(
+        unpacked_evictions, 0,
+        "PartCacheOnly fetch_ahead must not evict foreground unpacked entries from PartMemory"
     );
 }
 
@@ -1165,6 +1277,19 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
         "expected cluster-wide bucket parts ({total_bucket_parts}) <= cold_parts ({cold_parts}) \
          with board 15572 owner flight coalescing"
     );
+    // Board 15591: verify peer_stored coalescing directly in Prometheus across the cold nodes.
+    let peer_stored_coalesced: u64 = (1..4)
+        .map(|i| {
+            scrape_prom_u64(
+                &nodes[i],
+                "cladefsd_fetch_flights_coalesced_total{kind=\"peer_stored\"}",
+            )
+        })
+        .sum();
+    assert!(
+        peer_stored_coalesced > 0,
+        "expected Prometheus fetch_flights_coalesced{{kind=\"peer_stored\"}} > 0 across concurrent forks"
+    );
 }
 
 /// Scenario 6 (board 15561): Whole-segment single-GET hydration into `PartCache` under 40 ms WAN.
@@ -1289,6 +1414,28 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
         "whole-segment hydration must stay bounded by Budget Ahead bytes cap (got peak {})",
         hyd_wan.peak_in_flight_gets
     );
+    // Board 15591: verify GET amplification & priority split directly in Prometheus.
+    assert_eq!(
+        scrape_prom_u64(&nodes[1], "cladefsd_fetch_bucket_gets_total{kind=\"whole\"}"),
+        segments
+    );
+    assert_eq!(scrape_prom_u64(&nodes[1], "cladefsd_fetch_bucket_gets_total{kind=\"part\"}"), 0);
+    assert_eq!(scrape_prom_u64(&nodes[1], "cladefsd_fetch_bucket_gets_total{kind=\"tail\"}"), 0);
+    assert_eq!(
+        scrape_prom_u64(
+            &nodes[1],
+            "cladefsd_part_fetches_by_priority_total{source=\"bucket\",priority=\"ahead\"}"
+        ),
+        segments * extents_per_seg * 2
+    );
+    assert_eq!(
+        scrape_prom_u64(
+            &nodes[1],
+            "cladefsd_part_fetches_by_priority_total{source=\"bucket\",priority=\"demand\"}"
+        ),
+        0
+    );
+    assert_eq!(scrape_prom_u64(&nodes[1], "cladefsd_part_memory_bytes"), 0);
 
     // --- Phase B: Read all 96 parts on host2 -> 100% local PartCache, 0 bucket part/tail GETs ---
     wan.reset_metrics();
@@ -1327,5 +1474,20 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
         "expected all {} parts served from local PartCache, got {}",
         total_extents * 2,
         h2_delta.part_cache_parts
+    );
+    assert_eq!(
+        scrape_prom_u64(
+            &nodes[1],
+            "cladefsd_part_fetches_by_priority_total{source=\"bucket\",priority=\"demand\"}"
+        ),
+        0,
+        "post-hydration scan must experience 0 foreground demand R2 stalls"
+    );
+    assert!(
+        scrape_prom_u64(
+            &nodes[1],
+            "cladefsd_part_fetches_by_priority_total{source=\"part_cache\",priority=\"demand\"}"
+        ) >= total_extents * 2,
+        "post-hydration scan must record all demand parts served from part_cache in Prometheus"
     );
 }

@@ -57,6 +57,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use storage_device::ExtentId;
 
 /// Whether a read waits for its data.
@@ -64,6 +65,97 @@ use storage_device::ExtentId;
 pub enum Priority {
     Demand,
     Ahead,
+}
+
+impl Priority {
+    pub const ALL: [Self; 2] = [Self::Demand, Self::Ahead];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Demand => "demand",
+            Self::Ahead => "ahead",
+        }
+    }
+}
+
+/// Kind of bucket GET issued by a [`Fetcher`] (board 15591), exposing GET amplification
+/// (`parts_fetched / bucket_gets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BucketGetKind {
+    Tail = 0,
+    Part = 1,
+    Coalesced = 2,
+    Whole = 3,
+}
+
+impl BucketGetKind {
+    pub const ALL: [Self; 4] = [Self::Tail, Self::Part, Self::Coalesced, Self::Whole];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tail => "tail",
+            Self::Part => "part",
+            Self::Coalesced => "coalesced",
+            Self::Whole => "whole",
+        }
+    }
+}
+
+/// Kind of caller that joined an already-in-flight fetch instead of issuing a duplicate GET
+/// (board 15591, board 15572).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoalescedKind {
+    Demand = 0,
+    Ahead = 1,
+    PeerStored = 2,
+    Hydrate = 3,
+}
+
+impl CoalescedKind {
+    pub const ALL: [Self; 4] = [Self::Demand, Self::Ahead, Self::PeerStored, Self::Hydrate];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Demand => "demand",
+            Self::Ahead => "ahead",
+            Self::PeerStored => "peer_stored",
+            Self::Hydrate => "hydrate",
+        }
+    }
+}
+
+/// Snapshot of [`Budget`] occupancy, queueing, wait latency, and promotions (board 15591).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetStats {
+    pub in_flight_demand: u64,
+    pub in_flight_ahead: u64,
+    pub in_flight_demand_bytes: u64,
+    pub in_flight_ahead_bytes: u64,
+    pub waiting_demand: u64,
+    pub waiting_ahead: u64,
+    pub wait_events_demand: u64,
+    pub wait_events_ahead: u64,
+    pub wait_ns_demand: u64,
+    pub wait_ns_ahead: u64,
+    pub promotions: u64,
+}
+
+impl BudgetStats {
+    fn add(&mut self, other: Self) {
+        self.in_flight_demand = self.in_flight_demand.saturating_add(other.in_flight_demand);
+        self.in_flight_ahead = self.in_flight_ahead.saturating_add(other.in_flight_ahead);
+        self.in_flight_demand_bytes =
+            self.in_flight_demand_bytes.saturating_add(other.in_flight_demand_bytes);
+        self.in_flight_ahead_bytes =
+            self.in_flight_ahead_bytes.saturating_add(other.in_flight_ahead_bytes);
+        self.waiting_demand = self.waiting_demand.saturating_add(other.waiting_demand);
+        self.waiting_ahead = self.waiting_ahead.saturating_add(other.waiting_ahead);
+        self.wait_events_demand = self.wait_events_demand.saturating_add(other.wait_events_demand);
+        self.wait_events_ahead = self.wait_events_ahead.saturating_add(other.wait_events_ahead);
+        self.wait_ns_demand = self.wait_ns_demand.saturating_add(other.wait_ns_demand);
+        self.wait_ns_ahead = self.wait_ns_ahead.saturating_add(other.wait_ns_ahead);
+        self.promotions = self.promotions.saturating_add(other.promotions);
+    }
 }
 
 /// How many requests may be in flight, of how many bytes in all. One goes whatever its size.
@@ -207,6 +299,21 @@ impl Budgets {
             }
         }
     }
+
+    /// Aggregated [`BudgetStats`] across all buckets in this budget set (board 15591).
+    pub fn stats(&self) -> BudgetStats {
+        match self {
+            Self::One(budget) => budget.stats(),
+            Self::PerBucket(per) => {
+                let each = per.1.lock().unwrap();
+                let mut total = BudgetStats::default();
+                for budget in each.values() {
+                    total.add(budget.stats());
+                }
+                total
+            }
+        }
+    }
 }
 
 impl From<Arc<Budget>> for Budgets {
@@ -219,11 +326,18 @@ impl From<Arc<Budget>> for Budgets {
 struct Queues {
     requests: usize,
     bytes: u64,
-    /// Foreground [`Priority::Demand`] requests currently in flight (board 15557).
+    /// Foreground [`Priority::Demand`] requests and bytes currently in flight (board 15557, 15591).
     demand_requests: usize,
+    demand_bytes: u64,
     /// Background [`Priority::Ahead`] requests and bytes currently in flight (board 15557).
     ahead_requests: usize,
     ahead_bytes: u64,
+    /// Number of requests that had to wait in queue before admission, by [`Priority`] (board 15591).
+    wait_events: [u64; 2],
+    /// Cumulative nanoseconds spent waiting in queue before admission, by [`Priority`] (board 15591).
+    wait_ns: [u64; 2],
+    /// Queued `Ahead` waiters promoted to `Demand` (board 15591).
+    promotions: u64,
     /// cladefs: the most bytes in flight at once (TASK-317).
     peak: u64,
     tickets: u64,
@@ -234,6 +348,8 @@ struct Queues {
 struct Waiter {
     ticket: u64,
     bytes: u64,
+    /// Timestamp stamped only if the waiter actually queued past immediate admission (board 15591).
+    entered_at: Option<Instant>,
     go: oneshot::Sender<Slot>,
 }
 
@@ -251,7 +367,10 @@ impl Drop for Slot {
             queues.requests -= 1;
             queues.bytes -= self.bytes;
             match self.priority {
-                Priority::Demand => queues.demand_requests -= 1,
+                Priority::Demand => {
+                    queues.demand_requests -= 1;
+                    queues.demand_bytes -= self.bytes;
+                }
                 Priority::Ahead => {
                     queues.ahead_requests -= 1;
                     queues.ahead_bytes -= self.bytes;
@@ -283,6 +402,24 @@ impl Budget {
         self.ahead
     }
 
+    /// Snapshot of current occupancy, queue depth, wait latency, and promotions (board 15591).
+    pub fn stats(&self) -> BudgetStats {
+        let q = self.queues.lock().unwrap();
+        BudgetStats {
+            in_flight_demand: q.demand_requests as u64,
+            in_flight_ahead: q.ahead_requests as u64,
+            in_flight_demand_bytes: q.demand_bytes,
+            in_flight_ahead_bytes: q.ahead_bytes,
+            waiting_demand: q.waiting[Priority::Demand as usize].len() as u64,
+            waiting_ahead: q.waiting[Priority::Ahead as usize].len() as u64,
+            wait_events_demand: q.wait_events[Priority::Demand as usize],
+            wait_events_ahead: q.wait_events[Priority::Ahead as usize],
+            wait_ns_demand: q.wait_ns[Priority::Demand as usize],
+            wait_ns_ahead: q.wait_ns[Priority::Ahead as usize],
+            promotions: q.promotions,
+        }
+    }
+
     /// cladefs: the bytes its requests in flight hold now, and the most they held at once
     /// (TASK-317): within its limit, but for a request larger than it, which goes alone.
     pub fn held(&self) -> (u64, u64) {
@@ -301,8 +438,14 @@ impl Budget {
         let mut queues = self.queues.lock().unwrap();
         queues.tickets += 1;
         let ticket = queues.tickets;
-        queues.waiting[priority as usize].push_back(Waiter { ticket, bytes, go });
+        queues.waiting[priority as usize].push_back(Waiter { ticket, bytes, entered_at: None, go });
         self.admit(&mut queues);
+        // Only pay `Instant::now()` when the request actually queued rather than going immediately.
+        if let Some(waiter) = queues.waiting[priority as usize].back_mut()
+            && waiter.ticket == ticket
+        {
+            waiter.entered_at = Some(Instant::now());
+        }
         // Its sender goes only with a slot, and the budget, which holds it, outlives this.
         (ticket, async move { given.await.expect("a waiter is given its place") })
     }
@@ -319,9 +462,23 @@ impl Budget {
         let mut queues = self.queues.lock().unwrap();
         let ahead = &mut queues.waiting[Priority::Ahead as usize];
         if let Some(at) = ahead.iter().position(|waiter| waiter.ticket == ticket) {
-            let waiter = ahead.remove(at).unwrap();
+            let mut waiter = ahead.remove(at).unwrap();
+            // Attribute any queue time accrued while Ahead to Ahead, and only count Demand wait
+            // if the promoted waiter still cannot be admitted immediately under Demand's limits.
+            if let Some(entered) = waiter.entered_at.take() {
+                let p = Priority::Ahead as usize;
+                queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
+                queues.wait_ns[p] =
+                    queues.wait_ns[p].saturating_add(entered.elapsed().as_nanos() as u64);
+            }
+            queues.promotions = queues.promotions.saturating_add(1);
             queues.waiting[Priority::Demand as usize].push_back(waiter);
             self.admit(&mut queues);
+            if let Some(still_waiting) = queues.waiting[Priority::Demand as usize].back_mut()
+                && still_waiting.ticket == ticket
+            {
+                still_waiting.entered_at = Some(Instant::now());
+            }
         }
     }
 
@@ -353,6 +510,7 @@ impl Budget {
             queues.requests += 1;
             queues.bytes += bytes;
             queues.demand_requests += 1;
+            queues.demand_bytes += bytes;
             queues.peak = queues.peak.max(queues.bytes);
             let slot = Slot { budget: Some(self.clone()), bytes, priority: Priority::Demand };
             // Its reader gave up: its place goes to the next.
@@ -361,6 +519,12 @@ impl Budget {
                 queues.requests -= 1;
                 queues.bytes -= bytes;
                 queues.demand_requests -= 1;
+                queues.demand_bytes -= bytes;
+            } else if let Some(at) = waiter.entered_at {
+                let p = Priority::Demand as usize;
+                queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
+                queues.wait_ns[p] =
+                    queues.wait_ns[p].saturating_add(at.elapsed().as_nanos() as u64);
             }
         }
         // 2. Background Ahead goes only when no Demand waits, bounded by `AheadLimits` so
@@ -395,6 +559,11 @@ impl Budget {
                 queues.bytes -= bytes;
                 queues.ahead_requests -= 1;
                 queues.ahead_bytes -= bytes;
+            } else if let Some(at) = waiter.entered_at {
+                let p = Priority::Ahead as usize;
+                queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
+                queues.wait_ns[p] =
+                    queues.wait_ns[p].saturating_add(at.elapsed().as_nanos() as u64);
             }
         }
     }
@@ -539,7 +708,13 @@ impl Default for Memory {
 #[derive(Default)]
 struct Fetches {
     parts: [Counter; 4],
+    /// Parts found by `(source, priority)` (board 15591).
+    parts_by_priority: [[AtomicU64; 2]; 4],
     tails: [AtomicU64; 4],
+    /// Bucket GETs issued by [`BucketGetKind`] and their downloaded byte totals (board 15591).
+    bucket_gets: [Counter; 4],
+    /// Callers that coalesced onto an existing in-flight fetch by [`CoalescedKind`] (board 15591).
+    coalesced: [AtomicU64; 4],
 }
 
 #[derive(Default)]
@@ -581,7 +756,10 @@ pub struct Tally {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FetchCounts {
     parts: [Tally; 4],
+    parts_by_priority: [[u64; 2]; 4],
     tails: [u64; 4],
+    bucket_gets: [Tally; 4],
+    coalesced: [u64; 4],
 }
 
 impl FetchCounts {
@@ -590,9 +768,24 @@ impl FetchCounts {
         self.parts[at(source)]
     }
 
+    /// The parts found at `source` for requests of `priority` (board 15591).
+    pub fn parts_by_priority(&self, source: Source, priority: Priority) -> u64 {
+        self.parts_by_priority[at(source)][priority as usize]
+    }
+
     /// The tails read from `source`: none in memory, as those are not counted.
     pub fn tails(&self, source: Source) -> u64 {
         self.tails[at(source)]
+    }
+
+    /// Bucket GETs issued of `kind` and their total downloaded bytes (board 15591).
+    pub fn bucket_gets(&self, kind: BucketGetKind) -> Tally {
+        self.bucket_gets[kind as usize]
+    }
+
+    /// Callers coalesced onto an in-flight fetch of `kind` (board 15591).
+    pub fn coalesced(&self, kind: CoalescedKind) -> u64 {
+        self.coalesced[kind as usize]
     }
 }
 
@@ -621,22 +814,44 @@ impl Memory {
     /// cladefs: where the host's fetchers found the parts and tails they fetched, since its start
     /// ([`Fetches`]).
     pub fn fetches(&self) -> FetchCounts {
-        let Fetches { parts, tails } = &self.fetches;
+        let Fetches { parts, parts_by_priority, tails, bucket_gets, coalesced } = &self.fetches;
         FetchCounts {
             parts: std::array::from_fn(|at| parts[at].load()),
+            parts_by_priority: std::array::from_fn(|s| {
+                std::array::from_fn(|p| parts_by_priority[s][p].load(Ordering::Relaxed))
+            }),
             tails: std::array::from_fn(|at| tails[at].load(Ordering::Relaxed)),
+            bucket_gets: std::array::from_fn(|k| bucket_gets[k].load()),
+            coalesced: std::array::from_fn(|k| coalesced[k].load(Ordering::Relaxed)),
         }
     }
 
-    /// cladefs: counts a part of `bytes` stored bytes found at `source`.
-    fn found_part(&self, source: Source, bytes: u64) {
+    /// cladefs: counts a part of `bytes` stored bytes found at `source` for `priority`.
+    fn found_part(&self, source: Source, bytes: u64, priority: Priority) {
         trace::note(Some(source));
-        self.fetches.parts[at(source)].add(bytes);
+        let idx = at(source);
+        self.fetches.parts[idx].add(bytes);
+        self.fetches.parts_by_priority[idx][priority as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a bucket GET of `kind` returning `bytes` (board 15591).
+    fn record_bucket_get(&self, kind: BucketGetKind, bytes: u64) {
+        self.fetches.bucket_gets[kind as usize].add(bytes);
+    }
+
+    /// Records a caller coalescing onto an existing in-flight fetch (board 15591).
+    fn record_coalesced(&self, kind: CoalescedKind) {
+        self.fetches.coalesced[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// cladefs: counts a tail read from `source`.
     fn found_tail(&self, source: Source) {
         self.fetches.tails[at(source)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative `(unpacked, stored)` evictions from the host's `PartMemory` LRU (board 15591).
+    pub fn recent_evictions(&self) -> (u64, u64) {
+        self.recent.evictions()
     }
 
     /// Bytes held in cached object tails.
@@ -843,11 +1058,11 @@ async fn land<T: Clone>(flight: Flight<T>) -> Result<T, Error> {
     found
 }
 
-/// A part of an object, read by its tail.
+/// A part of an object, read by its tail, with the backing [`Source`] that supplied it.
 #[derive(Clone)]
 enum FetchedPart {
-    /// Its bytes (either stored ciphertext/compressed or already unpacked plaintext).
-    Data(Fetched),
+    /// Its bytes (either stored ciphertext/compressed or already unpacked plaintext) and source.
+    Data(Fetched, Source),
     /// The object is gone.
     Gone,
 }
@@ -999,6 +1214,12 @@ impl PartMemory {
         self.kept.lock().unwrap().limit
     }
 
+    /// Cumulative `(unpacked, stored)` LRU evictions from this cache (board 15591).
+    pub fn evictions(&self) -> (u64, u64) {
+        let kept = self.kept.lock().unwrap();
+        (kept.evictions_unpacked, kept.evictions_stored)
+    }
+
     /// Updates the cache's byte limit to `limit`, evicting least-recently-used entries down to it,
     /// and returns bytes still held (board 12313).
     pub fn size_to(&self, limit: u64) -> u64 {
@@ -1034,6 +1255,7 @@ impl PartMemory {
         }
         let (id, dropped) = kept.parts.pop_oldest()?;
         kept.bytes -= Recent::entry_size(&id, &dropped);
+        kept.evictions_unpacked = kept.evictions_unpacked.saturating_add(1);
         match dropped {
             Fetched::Unpacked(PartBytes { bytes: PartBacking::Boxed(arc), .. }) => {
                 Arc::into_inner(arc)
@@ -1146,11 +1368,21 @@ struct Recent {
     peak: u64,
     limit: u64,
     forget_gen: u64,
+    evictions_unpacked: u64,
+    evictions_stored: u64,
 }
 
 impl Recent {
     fn new(limit: u64) -> Self {
-        Self { parts: LruMap::new(), bytes: 0, peak: 0, limit, forget_gen: 0 }
+        Self {
+            parts: LruMap::new(),
+            bytes: 0,
+            peak: 0,
+            limit,
+            forget_gen: 0,
+            evictions_unpacked: 0,
+            evictions_stored: 0,
+        }
     }
 
     fn entry_size(id: &PartKey, fetched: &Fetched) -> u64 {
@@ -1174,6 +1406,14 @@ impl Recent {
             && let Some((id, dropped)) = self.parts.pop_oldest()
         {
             self.bytes -= Self::entry_size(&id, &dropped);
+            match dropped {
+                Fetched::Unpacked(_) => {
+                    self.evictions_unpacked = self.evictions_unpacked.saturating_add(1);
+                }
+                Fetched::Stored { .. } => {
+                    self.evictions_stored = self.evictions_stored.saturating_add(1);
+                }
+            }
         }
     }
 }
@@ -1385,7 +1625,7 @@ impl<B: Bucket> Fetcher<B> {
                 let (flight, new, _reading) =
                     self.join_kind(&key, part, &tail, ahead, owner, false, false)?;
                 match land(flight).await? {
-                    FetchedPart::Data(_) => fetched += u64::from(new),
+                    FetchedPart::Data(_, _) => fetched += u64::from(new),
                     FetchedPart::Gone => return Ok(None),
                 }
             }
@@ -1451,7 +1691,7 @@ impl<B: Bucket> Fetcher<B> {
             let (flight, new, _reading) =
                 self.join_kind(key, part, &tail, Priority::Ahead, Some(owner), false, false)?;
             match land(flight).await? {
-                FetchedPart::Data(_) => {
+                FetchedPart::Data(_, _) => {
                     if new {
                         total.parts += 1;
                         total.bytes += stored_len;
@@ -1490,7 +1730,7 @@ impl<B: Bucket> Fetcher<B> {
                 let (flight, new, _reading) =
                     self.join_kind(key, part, &tail, Priority::Ahead, None, false, false)?;
                 match land(flight).await? {
-                    FetchedPart::Data(_) => {
+                    FetchedPart::Data(_, _) => {
                         if new {
                             total.parts += 1;
                             total.bytes += stored.len;
@@ -1525,6 +1765,9 @@ impl<B: Bucket> Fetcher<B> {
             entry.readers += 1;
             entry.flight.clone()
         };
+        if !new {
+            self.shared.memory.record_coalesced(CoalescedKind::Hydrate);
+        }
         (flight, new, HydratingGuard { map, key: key.to_owned() })
     }
 
@@ -1603,11 +1846,11 @@ impl<B: Bucket> Fetcher<B> {
         for (number, part) in numbers.zip(parts) {
             let opened_part = part_of(&opened, key, number)?;
             let part = match part {
-                FetchedPart::Data(Fetched::Unpacked(plain)) => {
+                FetchedPart::Data(Fetched::Unpacked(plain), _) => {
                     opened_part.check_open()?;
                     plain
                 }
-                FetchedPart::Data(Fetched::Stored { bytes }) => {
+                FetchedPart::Data(Fetched::Stored { bytes }, _) => {
                     let plain = if opened_part.as_is() {
                         PartBytes::from_arc(bytes)
                     } else {
@@ -1712,29 +1955,43 @@ impl<B: Bucket> Fetcher<B> {
     /// board 15572), and kept then, never asking another peer. None if the object is gone, or
     /// holds no such part. The asker checks them against the CRC its own tail gives.
     pub async fn stored_part(&self, key: &str, part: u64) -> Result<Option<Arc<[u8]>>, Error> {
+        Ok(self.stored_part_sourced(key, part).await?.map(|(bytes, _)| bytes))
+    }
+
+    /// Like [`Fetcher::stored_part`], also returning the backing [`Source`] (`Memory`,
+    /// `PartCache`, or `Bucket`) regardless of whether OTel tracing is enabled (board 15591).
+    pub async fn stored_part_sourced(
+        &self,
+        key: &str,
+        part: u64,
+    ) -> Result<Option<(Arc<[u8]>, Source)>, Error> {
         let Some(tail) = land(self.shared.tail(key)).await? else { return Ok(None) };
         if tail.part(key, part).is_err() {
             return Ok(None);
         }
         if let Some(bytes) = self.shared.recent_stored(key, part) {
-            self.shared.memory.found_part(Source::Memory, bytes.len() as u64);
-            return Ok(Some(bytes));
+            self.shared.memory.found_part(Source::Memory, bytes.len() as u64, Priority::Demand);
+            return Ok(Some((bytes, Source::Memory)));
         }
         match self.flight_kind(key, part, &tail, Priority::Demand, None, true, true).await? {
-            FetchedPart::Data(Fetched::Stored { bytes }) => Ok(Some(bytes)),
-            FetchedPart::Data(Fetched::Unpacked(_)) => {
+            FetchedPart::Data(Fetched::Stored { bytes }, source) => Ok(Some((bytes, source))),
+            FetchedPart::Data(Fetched::Unpacked(_), _) => {
                 // Rare race: we joined a local demand flight after it already began unpacking in
                 // place, or it hit an already-unpacked `PartMemory` entry. The flight wrote stored
                 // bytes to `PartCache` via `keep()` before unpacking, so read them locally first.
                 if let Some(bytes) = self.shared.kept(key, part)? {
-                    self.shared.memory.found_part(Source::PartCache, bytes.len() as u64);
-                    return Ok(Some(bytes.into()));
+                    self.shared.memory.found_part(
+                        Source::PartCache,
+                        bytes.len() as u64,
+                        Priority::Demand,
+                    );
+                    return Ok(Some((bytes.into(), Source::PartCache)));
                 }
                 // `PartCache` evicted or skipped keeping the part; fetch stored bytes once from
                 // the bucket under the budget.
                 let opened = tail.part(key, part)?;
                 let fetched = self.shared.fetch_stored_fallback(key, part, &opened.stored).await?;
-                Ok(fetched.map(Into::into))
+                Ok(fetched.map(|b| (b.into(), Source::Bucket)))
             }
             FetchedPart::Gone => Ok(None),
         }
@@ -1752,8 +2009,12 @@ impl<B: Bucket> Fetcher<B> {
         priority: Priority,
     ) -> Result<FetchedPart, Error> {
         if let Some(fetched) = self.shared.recent_part(key, part) {
-            self.shared.memory.found_part(Source::Memory, tail.part(key, part)?.stored.len);
-            return Ok(FetchedPart::Data(fetched));
+            self.shared.memory.found_part(
+                Source::Memory,
+                tail.part(key, part)?.stored.len,
+                priority,
+            );
+            return Ok(FetchedPart::Data(fetched, Source::Memory));
         }
         let owner = self.shared.peers.as_ref().and_then(|peers| peers.owner(key, part));
         self.flight(key, part, tail, priority, owner).await
@@ -1839,6 +2100,16 @@ impl<B: Bucket> Fetcher<B> {
             waited.readers += 1;
             waited.flight.clone()
         };
+        if !new {
+            let kind = if need_stored {
+                CoalescedKind::PeerStored
+            } else if priority == Priority::Demand {
+                CoalescedKind::Demand
+            } else {
+                CoalescedKind::Ahead
+            };
+            self.shared.memory.record_coalesced(kind);
+        }
         Ok((flight, new, Reading { parts, id }))
     }
 }
@@ -2036,27 +2307,35 @@ impl<B: Bucket> Fetching<B> {
         let forget_gen = self.memory.recent.forget_gen();
         let opened = tail.part(key, part)?;
         let stored = opened.stored;
-        let initial_need_stored = self
+        let (initial_priority, initial_need_stored) = self
             .memory
             .parts
             .lock()
             .unwrap()
             .flights
             .get(&id)
-            .map_or(need_stored, |w| w.need_stored);
+            .map_or((Priority::Demand, need_stored), |w| (w.priority, w.need_stored));
         let cached = if initial_need_stored {
             self.recent_stored(key, part).map(|bytes| Fetched::Stored { bytes })
         } else {
             self.recent_part(key, part)
         };
         if let Some(fetched) = cached {
-            self.memory.found_part(Source::Memory, stored.len);
-            return Ok(FetchedPart::Data(fetched));
+            self.memory.found_part(Source::Memory, stored.len, initial_priority);
+            return Ok(FetchedPart::Data(fetched, Source::Memory));
         }
-        let bytes = match self.kept(key, part)? {
+        let (bytes, source) = match self.kept(key, part)? {
             Some(bytes) => {
-                self.memory.found_part(Source::PartCache, stored.len);
-                bytes
+                let priority = self
+                    .memory
+                    .parts
+                    .lock()
+                    .unwrap()
+                    .flights
+                    .get(&id)
+                    .map_or(initial_priority, |w| w.priority);
+                self.memory.found_part(Source::PartCache, stored.len, priority);
+                (bytes, Source::PartCache)
             }
             None => {
                 let from_peer = match owner {
@@ -2065,7 +2344,15 @@ impl<B: Bucket> Fetching<B> {
                             if bytes.len() as u64 == stored.len && stored.check(&bytes).is_ok() =>
                         {
                             owner.gave(stored.len);
-                            self.memory.found_part(Source::Peer, stored.len);
+                            let priority = self
+                                .memory
+                                .parts
+                                .lock()
+                                .unwrap()
+                                .flights
+                                .get(&id)
+                                .map_or(initial_priority, |w| w.priority);
+                            self.memory.found_part(Source::Peer, stored.len, priority);
                             Some(bytes)
                         }
                         Some(_) => {
@@ -2079,8 +2366,8 @@ impl<B: Bucket> Fetching<B> {
                     },
                     None => None,
                 };
-                let fetched = match from_peer {
-                    Some(bytes) => Some(bytes),
+                let (fetched, source) = match from_peer {
+                    Some(bytes) => (Some(bytes), Source::Peer),
                     None => {
                         let budget = self.budgets.of(key);
                         let given = {
@@ -2098,14 +2385,22 @@ impl<B: Bucket> Fetching<B> {
                         drop(slot);
                         let fetched = fetched?;
                         if fetched.is_some() {
-                            self.memory.found_part(Source::Bucket, stored.len);
+                            let priority = self
+                                .memory
+                                .parts
+                                .lock()
+                                .unwrap()
+                                .flights
+                                .get(&id)
+                                .map_or(initial_priority, |w| w.priority);
+                            self.memory.found_part(Source::Bucket, stored.len, priority);
                         }
-                        fetched
+                        (fetched, Source::Bucket)
                     }
                 };
                 let Some(fetched) = fetched else { return Ok(FetchedPart::Gone) };
                 self.keep(key, part, &fetched);
-                fetched
+                (fetched, source)
             }
         };
         // For demand reads with no peer `stored_part` caller joined on this flight
@@ -2142,7 +2437,7 @@ impl<B: Bucket> Fetching<B> {
                                 forget_gen,
                             );
                         }
-                        return Ok(FetchedPart::Data(fetched));
+                        return Ok(FetchedPart::Data(fetched, source));
                     }
                 }
                 Err(Error::NoKey(_)) => {}
@@ -2158,7 +2453,7 @@ impl<B: Bucket> Fetching<B> {
                 recent.put_bucket_at_gen(key, part, fetched.clone(), forget_gen);
             }
         }
-        Ok(FetchedPart::Data(fetched))
+        Ok(FetchedPart::Data(fetched, source))
     }
 
     /// Fallback single-part bucket GET for [`Fetcher::stored_part`] when a coalesced flight
@@ -2175,7 +2470,7 @@ impl<B: Bucket> Fetching<B> {
         drop(slot);
         let fetched = fetched?;
         if let Some(bytes) = &fetched {
-            self.memory.found_part(Source::Bucket, stored.len);
+            self.memory.found_part(Source::Bucket, stored.len, Priority::Demand);
             self.keep(key, part, bytes);
         }
         Ok(fetched)
@@ -2208,6 +2503,7 @@ impl<B: Bucket> Fetching<B> {
         let got = bucket::get(&*self.bucket, key).await;
         drop(slot);
         let Some(object) = got? else { return Ok(Hydrated::default()) };
+        self.memory.record_bucket_get(BucketGetKind::Whole, object.bytes.len() as u64);
         let (raw_tail, part_slices) = validate_whole_object(key, &object.bytes)?;
         let parsed_tail = Tail::of(key, raw_tail.clone())?;
         let tail_size = parsed_tail.size();
@@ -2242,7 +2538,11 @@ impl<B: Bucket> Fetching<B> {
         });
         for &(part, ref range) in &part_slices {
             if range.end >= range.start {
-                self.memory.found_part(Source::Bucket, (range.end - range.start) as u64);
+                self.memory.found_part(
+                    Source::Bucket,
+                    (range.end - range.start) as u64,
+                    Priority::Ahead,
+                );
             }
             let _ = part;
         }
@@ -2282,6 +2582,7 @@ impl<B: Bucket> Fetching<B> {
             }
             Err(bucket::Unread::Refused(refused)) => return Err(refused.into()),
         };
+        self.memory.record_bucket_get(BucketGetKind::Coalesced, fetched.len() as u64);
         let slices = validate_coalesced_run(key, start, &fetched, run)?;
         let key_owned = key.to_owned();
         let (parts_kept, bytes_kept) = blocking(|| {
@@ -2307,7 +2608,7 @@ impl<B: Bucket> Fetching<B> {
             (count, bytes)
         });
         for &(_, stored) in run {
-            self.memory.found_part(Source::Bucket, stored.len);
+            self.memory.found_part(Source::Bucket, stored.len, Priority::Ahead);
         }
         Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1 })
     }
@@ -2325,7 +2626,10 @@ impl<B: Bucket> Fetching<B> {
         let range = ByteRange::Bounded(stored.range());
         trace::note(Some(Source::Bucket));
         match bucket::get_range(&*self.bucket, key, range).await {
-            Ok(Some(fetched)) if stored.check(&fetched).is_ok() => Ok(Some(fetched)),
+            Ok(Some(fetched)) if stored.check(&fetched).is_ok() => {
+                self.memory.record_bucket_get(BucketGetKind::Part, fetched.len() as u64);
+                Ok(Some(fetched))
+            }
             Ok(None) => Ok(None),
             Ok(Some(_)) => Err(Error::Corrupt(format!("part {part} of {key}, by its CRC"))),
             Err(bucket::Unread::Past(_)) => {
@@ -2442,6 +2746,7 @@ impl<B: Bucket> Fetching<B> {
                 let read = object::tail(&*self.bucket, key).await;
                 drop(slot);
                 let Some(tail) = read? else { return Ok(None) };
+                self.memory.record_bucket_get(BucketGetKind::Tail, tail.bytes.len() as u64);
                 self.memory.found_tail(Source::Bucket);
                 self.keep_tail(key, &tail);
                 tail
@@ -4655,5 +4960,91 @@ mod tests {
         let peer_hydrated = peer_res.borrow().clone().unwrap().unwrap();
         assert_eq!((peer_hydrated.parts, peer_hydrated.gets), (3, 0));
         assert!((0..3).all(|p| cache2.holds(KEY, p)));
+    }
+
+    /// board 15591: verifies `BudgetStats` (in-flight, waits, promotions), `FetchCounts`
+    /// (`bucket_gets` by kind, `coalesced` by kind, `parts_by_priority`), and `PartMemory`
+    /// eviction counters.
+    #[test]
+    fn fetch_metrics_track_budget_waits_amplification_coalescing_and_evictions() {
+        // 1. Budget stats: waits and promotions.
+        let budget = Budget::new(Limits { requests: 2, bytes: 2 * PART });
+        let enter_p = |p: Priority| {
+            let (ticket, given) = budget.enter(p, PART);
+            (ticket, given.boxed())
+        };
+        let (_, s1) = enter_p(Priority::Ahead);
+        let slot1 = s1.now_or_never().unwrap();
+        let (t2, mut s2) = enter_p(Priority::Ahead);
+        assert!((&mut s2).now_or_never().is_none());
+        let st = budget.stats();
+        assert_eq!((st.in_flight_ahead, st.waiting_ahead, st.wait_events_ahead), (1, 1, 0));
+        // Promoting t2 moves it into the reserved Demand slot immediately: its prior Ahead queue
+        // wait is attributed to Ahead, and Demand incurs 0 wait events.
+        budget.promote(t2);
+        let slot2 = (&mut s2).now_or_never().unwrap();
+        let st = budget.stats();
+        assert_eq!(
+            (
+                st.in_flight_demand,
+                st.in_flight_ahead,
+                st.promotions,
+                st.wait_events_ahead,
+                st.wait_events_demand
+            ),
+            (1, 1, 1, 1, 0)
+        );
+        drop(slot1);
+        drop(slot2);
+
+        // 2. BucketGetKind + CoalescedKind + parts_by_priority.
+        let data = pattern(4 * PART);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let mem = memory();
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+        let mut reads = Reads::new();
+        let loc = location(4 * PART);
+
+        // Part 0: concurrent local demand + peer stored_part -> Tail + Part + PeerStored coalesce.
+        let _d0 = reads.read(&fetcher, loc.clone(), 0, 64, Priority::Demand);
+        bucket.complete(0, Fault::None); // tail
+        reads.run();
+        let f_peer = fetcher.clone();
+        let _p0 = reads.spawned(async move { f_peer.stored_part(KEY, 0).await });
+        complete_all(&bucket, &mut reads);
+
+        // Parts 1..4: coalesced range GET -> Coalesced kind.
+        let f_range = fetcher.clone();
+        let _r = reads.spawned(async move { f_range.fetch_ahead_range(KEY, 1..4).await });
+        complete_all(&bucket, &mut reads);
+
+        // Second key hydrated whole by two concurrent callers -> Whole kind + Hydrate coalesce.
+        let key2 = layout::segment(test_cell(1), 77, 1);
+        block_on(Direct(bucket.clone()).put(&key2, whole(&data).into(), PutMode::Create)).unwrap();
+        let (f_h1, k1) = (fetcher.clone(), key2.clone());
+        let _h1 = reads.spawned(async move { f_h1.hydrate_object(&k1).await });
+        let (f_h2, k2) = (fetcher.clone(), key2.clone());
+        let _h2 = reads.spawned(async move { f_h2.hydrate_object(&k2).await });
+        complete_all(&bucket, &mut reads);
+
+        let counts = mem.fetches();
+        assert_eq!(counts.bucket_gets(BucketGetKind::Tail).count, 1);
+        assert_eq!(counts.bucket_gets(BucketGetKind::Part).count, 1);
+        assert_eq!(counts.bucket_gets(BucketGetKind::Coalesced).count, 1);
+        assert_eq!(counts.bucket_gets(BucketGetKind::Whole).count, 1);
+        assert_eq!(counts.coalesced(CoalescedKind::PeerStored), 1);
+        assert_eq!(counts.coalesced(CoalescedKind::Hydrate), 1);
+        assert_eq!(counts.parts_by_priority(Source::Bucket, Priority::Demand), 1);
+        assert_eq!(counts.parts_by_priority(Source::Bucket, Priority::Ahead), 7);
+
+        // 3. PartMemory evictions tracked by unpacked vs stored.
+        let pm = PartMemory::new(2 * PART);
+        pm.put_local(1, 0, PartBytes::from_box(vec![0u8; PART as usize].into_boxed_slice()));
+        pm.put_local(1, 1, PartBytes::from_box(vec![0u8; PART as usize].into_boxed_slice()));
+        pm.put_local(1, 2, PartBytes::from_box(vec![0u8; PART as usize].into_boxed_slice()));
+        assert_eq!(pm.evictions(), (1, 0));
     }
 }

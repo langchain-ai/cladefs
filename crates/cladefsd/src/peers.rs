@@ -207,6 +207,12 @@ pub(super) struct PartsServed {
     missing: AtomicU64,
     /// cladefs: the stored bytes of the parts it served them.
     bytes: AtomicU64,
+    /// Parts served from in-memory `PartMemory` without touching disk or bucket (board 15591).
+    from_memory: AtomicU64,
+    /// Parts served from local disk `PartCache` without hitting the bucket (board 15591).
+    from_part_cache: AtomicU64,
+    /// Parts served by passing through to the bucket (cold peer miss, board 15591).
+    from_bucket: AtomicU64,
 }
 
 /// Has `daemon` serve the hosts sharing its bucket, at `address` (`CLADEFSD_PEER_ADDRESS`),
@@ -362,6 +368,10 @@ pub(super) struct ServedCounts {
     pub bytes: u64,
     /// Parts it had not as they asked.
     pub missing: u64,
+    /// Parts served from memory, local part cache, or bucket pass-through (board 15591).
+    pub from_memory: u64,
+    pub from_part_cache: u64,
+    pub from_bucket: u64,
 }
 
 /// What `daemon`'s cells' fetchers asked its peers, and what its peers asked it, if it serves
@@ -374,6 +384,9 @@ pub(super) fn counts_on(
         parts: daemon.peers_served.parts.load(Ordering::Relaxed),
         bytes: daemon.peers_served.bytes.load(Ordering::Relaxed),
         missing: daemon.peers_served.missing.load(Ordering::Relaxed),
+        from_memory: daemon.peers_served.from_memory.load(Ordering::Relaxed),
+        from_part_cache: daemon.peers_served.from_part_cache.load(Ordering::Relaxed),
+        from_bucket: daemon.peers_served.from_bucket.load(Ordering::Relaxed),
     };
     Some((counts, served))
 }
@@ -382,7 +395,7 @@ pub(super) fn counts_on(
 pub(super) fn line_on(daemon: &Daemon) -> Option<String> {
     let (counts, served) = counts_on(daemon)?;
     let cladefs_core::bucket::peers::Counts { asked, given, given_bytes, missing, failed } = counts;
-    let ServedCounts { parts: served, bytes: served_bytes, missing: served_missing } = served;
+    let ServedCounts { parts: served, bytes: served_bytes, missing: served_missing, .. } = served;
     Some(format!(
         "peers: asked={asked} given={given} given-bytes={given_bytes} missing={missing} \
          failed={failed} served={served} served-bytes={served_bytes} \
@@ -843,14 +856,26 @@ impl proto::peer_server::Peer for Server {
             return Err(Status::invalid_argument(format!("{key}: no parts served")));
         }
         let asked = Asked { key, part };
-        match self.serving.part(asked).await {
-            Ok(Some(bytes)) => {
+        match self.serving.part_sourced(asked).await {
+            Ok((Some(bytes), source)) => {
                 let served = &self.daemon.peers_served;
                 served.parts.fetch_add(1, Ordering::Relaxed);
                 served.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                match source {
+                    Some(bucket_cell::trace::Source::Memory) => {
+                        served.from_memory.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(bucket_cell::trace::Source::PartCache) => {
+                        served.from_part_cache.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(bucket_cell::trace::Source::Bucket) => {
+                        served.from_bucket.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 Ok(Response::new(GetPartResponse { bytes: bytes.to_vec() }))
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 self.daemon.peers_served.missing.fetch_add(1, Ordering::Relaxed);
                 Err(Status::not_found(format!("part {part}: none")))
             }

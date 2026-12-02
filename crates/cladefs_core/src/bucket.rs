@@ -1025,6 +1025,12 @@ pub fn memory_on(host: &crate::Host) -> &Arc<fetch::Memory> {
     &host.bucket_state().memory
 }
 
+/// Aggregated fetch [`fetch::BudgetStats`] across all per-bucket GET budgets on `host`
+/// (board 15591).
+pub fn budget_stats_on(host: &crate::Host) -> fetch::BudgetStats {
+    host.bucket_state().budget.stats()
+}
+
 /// cladefs: has `host`'s uploads hold at most `bytes` of the objects they upload at once
 /// (TASK-317).
 pub fn set_upload_memory_on(host: &crate::Host, bytes: u64) -> Result<(), String> {
@@ -1314,6 +1320,15 @@ impl Serving {
     /// so a timed-out peer request releases its queued place in the GET budget rather than
     /// issuing an orphaned bucket GET later (TASK-542, board 2480).
     pub async fn part(&self, asked: peers::Asked) -> Result<Option<Arc<[u8]>>, Failure> {
+        Ok(self.part_sourced(asked).await?.0)
+    }
+
+    /// Like [`Serving::part`], also reporting the farthest [`bucket_cell::trace::Source`]
+    /// (`Memory`, `PartCache`, or `Bucket`) consulted to serve the part (board 15591).
+    pub async fn part_sourced(
+        &self,
+        asked: peers::Asked,
+    ) -> Result<(Option<Arc<[u8]>>, Option<bucket_cell::trace::Source>), Failure> {
         struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
         impl<T> Drop for AbortOnDrop<T> {
             fn drop(&mut self) {
@@ -1326,7 +1341,10 @@ impl Serving {
         let mut serving = AbortOnDrop(self.runtime.spawn(
             bucket_cell::trace::Parent::current().around(async move {
                 let peers::Asked { key, part } = asked;
-                Ok(parts.stored_part(&key, part).await?)
+                match parts.stored_part_sourced(&key, part).await? {
+                    Some((bytes, source)) => Ok((Some(bytes), Some(source))),
+                    None => Ok((None, None)),
+                }
             }),
         ));
         (&mut serving.0).await.map_err(|err| Failure::local(err, "serving a peer"))?
