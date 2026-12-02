@@ -32,6 +32,7 @@ mod linux {
     const SO_PEERPIDFD: libc::c_int = 77;
 
     /// A VM process, connected.
+    #[derive(Clone)]
     pub(in super::super) struct Peer {
         pid: libc::pid_t,
         pidfd: Arc<OwnedFd>,
@@ -124,6 +125,20 @@ mod linux {
         /// Whether the connected peer is this process itself (in-process unit tests).
         pub fn is_self(&self) -> bool {
             self.pid as u32 == std::process::id()
+        }
+
+        /// Non-blocking check for whether the peer has already exited (`pidfd` readable with
+        /// `POLLIN` or `pidfd_send_signal(0)` returning `ESRCH`). Used by the eager-VM exit fence
+        /// as a fallback if reactor registration transiently fails (hotbed review 428 #2678).
+        pub fn has_exited(&self) -> bool {
+            let mut pfd =
+                libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Single valid `pollfd` over our owned `pidfd`.
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                return true;
+            }
+            matches!(self.check(), Err(err) if err.raw_os_error() == Some(libc::ESRCH))
         }
 
         /// Waits asynchronously until the peer process has exited (its `pidfd` becomes readable),
@@ -328,8 +343,17 @@ mod macos {
             self.pid as u32 == std::process::id()
         }
 
-        pub fn exited_already(&self) -> bool {
-            self.already_exited
+        pub fn has_exited(&self) -> bool {
+            if self.already_exited {
+                return true;
+            }
+            let Some(exits) = &self.exits else {
+                return false;
+            };
+            let mut pfd = libc::pollfd { fd: exits.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Single valid `pollfd` over our owned kqueue descriptor.
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
         }
 
         pub async fn exited(&self) -> std::io::Result<()> {

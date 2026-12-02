@@ -963,6 +963,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         stream_disk_size: AtomicU64::new(0),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        notified_disk_size: AtomicU64::new(0),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
         dax_disk: tokio::sync::Mutex::new(None),
@@ -1740,6 +1742,11 @@ pub(super) struct Connection {
     /// grow before telling the guest.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_disk_size: AtomicU64,
+    /// Last logical disk byte size acknowledged to the guest via `tell_capacity` (or at attach),
+    /// tracked separately from `stream_disk_size` so retries after a transient commit/flush/notify
+    /// error never skip notifying the guest (hotbed review 428 #2674).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    notified_disk_size: AtomicU64,
     /// Serializes online DAX disk resizes on this connection.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     disk_resizing: tokio::sync::Mutex<()>,

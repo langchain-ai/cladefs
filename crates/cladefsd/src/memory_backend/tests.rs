@@ -157,6 +157,8 @@ struct FakeVmm {
     stream: UnixStream,
     /// Number of `ToVmm::Map` messages applied on window regions (`region > 0`).
     window_maps: std::sync::atomic::AtomicUsize,
+    /// Last `Entry::File` arena file offset mapped into region 0 (for reservation reclamation tests).
+    last_file_offset: std::sync::atomic::AtomicU64,
 }
 
 /// Reserves `size` bytes of anonymous memory, the test's.
@@ -250,6 +252,7 @@ impl FakeVmm {
             wp,
             stream,
             window_maps: std::sync::atomic::AtomicUsize::new(0),
+            last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
         };
         // Its maps until it is ready.
         loop {
@@ -291,14 +294,20 @@ impl FakeVmm {
         let tracked = if self.wp && region > 0 { WP } else { 0 };
         for entry in entries {
             let (offset, len, fd, file_offset, mode, open) = match *entry {
-                Entry::File { fd, file_offset, offset, len } => (
-                    offset,
-                    len,
-                    fds[fd].as_raw_fd(),
-                    file_offset,
-                    Some(MISSING | MINOR | tracked),
-                    true,
-                ),
+                Entry::File { fd, file_offset, offset, len } => {
+                    if region == 0 {
+                        self.last_file_offset
+                            .store(file_offset, std::sync::atomic::Ordering::Release);
+                    }
+                    (
+                        offset,
+                        len,
+                        fds[fd].as_raw_fd(),
+                        file_offset,
+                        Some(MISSING | MINOR | tracked),
+                        true,
+                    )
+                }
                 Entry::Zeros { offset, len } => (offset, len, -1, 0, None, true),
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                 Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING | tracked), true),
@@ -1162,6 +1171,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         wp: false,
         stream,
         window_maps: std::sync::atomic::AtomicUsize::new(0),
+        last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
     };
     let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     match msg {
@@ -1231,6 +1241,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         wp: false,
         stream: stream2,
         window_maps: std::sync::atomic::AtomicUsize::new(0),
+        last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
     };
     let (msg2, fds2) = protocol::recv::<ToVmm>(&vmm2.stream).unwrap();
     match msg2 {
@@ -1504,7 +1515,10 @@ fn child_vmm() {
             // Disconnect the memory backend socket while retaining our `MAP_PRIVATE` mapping.
             vmm.stream.shutdown(std::net::Shutdown::Both).unwrap();
             let mut ctl = UnixStream::connect(ctl_path).unwrap();
+            let mapped_offset = vmm.last_file_offset.load(std::sync::atomic::Ordering::Acquire);
+            assert_ne!(mapped_offset, u64::MAX, "eager VM received no Entry::File mapping");
             ctl.write_all(b"D").unwrap();
+            ctl.write_all(&mapped_offset.to_le_bytes()).unwrap();
             let mut cmd = [0u8; 1];
             ctl.read_exact(&mut cmd).unwrap();
             assert_eq!(cmd[0], b'C');
@@ -2178,9 +2192,10 @@ fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext
 
     let (mut ctl, _) = ctl_listener.accept().unwrap();
     ctl.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-    let mut ready = [0u8; 1];
+    let mut ready = [0u8; 9];
     ctl.read_exact(&mut ready).unwrap();
     assert_eq!(ready[0], b'D');
+    let mapped_offset = u64::from_le_bytes(ready[1..9].try_into().unwrap());
 
     // Backend thread finishes promptly after the child closes its backend socket, while the
     // exit-fencing task retains the child's pinned `Placed` guards until process exit.
@@ -2206,6 +2221,11 @@ fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext
         "revoke disconnected eager vm",
     );
     let reused = cladefs_core::slabs::alloc(arena, pages, Wait::No).unwrap();
+    assert_ne!(
+        reused.location().offset,
+        mapped_offset,
+        "pinned arena offset {mapped_offset:#x} was reused while disconnected eager VM was still alive"
+    );
     reused.write(0, &vec![0xDDu8; size as usize]).unwrap();
 
     // Ask the still-alive disconnected child to read both a previously faulted page (0) and a
@@ -2220,7 +2240,8 @@ fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext
         "disconnected eager VM observed reused arena plaintext 0xDD while still alive: {observed:02x?}"
     );
 
-    // Let the child exit cleanly and confirm the exit-fencing task releases the pinned slab.
+    // Let the child exit cleanly and confirm the exit-fencing task releases the specific pinned
+    // offset reservation so it can be allocated again (hotbed review 428 #2680).
     let _ = ctl.write_all(b"X");
     drop(ctl);
     let status = exited_within(&mut child, std::time::Duration::from_secs(5));
@@ -2228,14 +2249,25 @@ fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let _ = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
-        if cladefs_core::slabs::arena_bytes(arena) == 0 {
+        let mut probe = Vec::new();
+        let mut reclaimed = false;
+        for _ in 0..64 {
+            let Ok(slab) = cladefs_core::slabs::alloc(arena, pages, Wait::No) else {
+                break;
+            };
+            if slab.location().offset == mapped_offset {
+                reclaimed = true;
+                break;
+            }
+            probe.push(slab);
+        }
+        drop(probe);
+        if reclaimed {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "fenced eager arena bytes ({}) were not reclaimed after child VM exited",
-            cladefs_core::slabs::arena_bytes(arena)
+            "fenced eager arena offset {mapped_offset:#x} was not released for reuse after child VM exited"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

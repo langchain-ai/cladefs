@@ -794,6 +794,8 @@ impl Connection {
                                                 if let Some(size) = disk_size {
                                                     self.stream_disk_size
                                                         .store(size, Ordering::Release);
+                                                    self.notified_disk_size
+                                                        .store(size, Ordering::Release);
                                                 }
                                                 *state = GuestStream::Listening {
                                                     listener,
@@ -1813,16 +1815,23 @@ impl Connection {
             return Err(Errno::ENOSPC);
         }
         // Resize and flush the `BlockDevice` (and remap the VM window) BEFORE persisting
-        // `open_cell`'s new capacity so a failed resize never leaves `open_cell.capacity`
-        // diverged from `BlockDevice::size()` and `stream_disk_size` (board 15661).
+        // `open_cell`'s new capacity: `resize_disk_inner` stages in-memory quota headroom up to
+        // `capacity` so full disks never hit `ENOSPC` during CoW metadata growth and atomically
+        // commits both the new `BlockDevice` root and new cell capacity together (board 15661,
+        // hotbed review 428 #2674/#2676).
         if capacity > current {
             let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
             window.resize_disk(device, open_cell.clone(), capacity).await?;
             self.stream_disk_size.store(capacity, Ordering::Release);
+        }
+        if open_cell.info()?.capacity != capacity {
             open_cell.set_capacity(capacity).await?;
-            self.tell_capacity(capacity, false)?;
         } else {
-            open_cell.set_capacity(capacity).await?;
+            open_cell.flush().await?;
+        }
+        if capacity > self.notified_disk_size.load(Ordering::Acquire) {
+            self.tell_capacity(capacity, false)?;
+            self.notified_disk_size.store(capacity, Ordering::Release);
         }
         Ok(())
     }
@@ -1971,6 +1980,7 @@ impl Connection {
             }
         };
         self.stream_disk_size.store(size, Ordering::Release);
+        self.notified_disk_size.store(size, Ordering::Release);
         *guard = Some(DaxDisk {
             blocks,
             window_len,
@@ -2107,18 +2117,17 @@ impl Connection {
         if capacity < disk.size {
             return Err(Errno::ENOTSUP);
         }
-        let (old_cap, held) = crate::cells::capacity(open_cell)?;
+        let (_, held) = crate::cells::capacity(open_cell)?;
         if capacity < held {
             return Err(Errno::ENOSPC);
         }
         if capacity > disk.size {
-            // Only raise cell capacity ahead of `pull_and_apply_dirty_disk` if the cell is nearly
-            // full and dirty writes might need quota headroom; roll it back if resize/flush fails
-            // so `open_cell.capacity` never diverges from `BlockDevice::size()` (board 15661).
-            let bumped_early = old_cap < capacity && old_cap.saturating_sub(held) < (1 << 20);
-            if bumped_early {
-                open_cell.set_capacity(capacity).await?;
-            }
+            // Stage purely in-memory quota headroom up to `capacity` so dirty guest writes and
+            // CoW metadata writes during growth never hit `ENOSPC` under the old quota, while
+            // `flush_dax_disk` atomically commits both the new `BlockDevice` root and new cell
+            // capacity together with zero premature durable quota bump (board 15661, hotbed
+            // review 428 #2674/#2675/#2676).
+            let growth = open_cell.stage_capacity_growth(capacity)?;
             let res: Result<(), Errno> = async {
                 // Pull and apply dirty guest pages coherently before flushing the resize so
                 // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board
@@ -2134,20 +2143,19 @@ impl Connection {
                 Ok(())
             }
             .await;
-            if let Err(err) = res {
-                if bumped_early && let Err(rb) = open_cell.set_capacity(old_cap).await {
-                    log::warn!("cladefsd: rolling back DAX cell capacity to {old_cap}: {rb}");
-                }
-                return Err(err);
-            }
+            drop(growth);
+            res?;
             disk.size = capacity;
             self.stream_disk_size.store(capacity, Ordering::Release);
-            if !bumped_early {
-                open_cell.set_capacity(capacity).await?;
-            }
-            self.tell_capacity(capacity, false)?;
-        } else {
+        }
+        if open_cell.info()?.capacity != capacity {
             open_cell.set_capacity(capacity).await?;
+        } else {
+            open_cell.flush().await?;
+        }
+        if capacity > self.notified_disk_size.load(Ordering::Acquire) {
+            self.tell_capacity(capacity, false)?;
+            self.notified_disk_size.store(capacity, Ordering::Release);
         }
         Ok(())
     }

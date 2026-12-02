@@ -681,6 +681,44 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     removed
 }
 
+/// Atomically removes an empty leftover cell directory at `cell_dir` (e.g., when a prior
+/// [`remove_cell_dir_on`] unlinked `store.deleted` and then failed `rmdir`; board 14556) and syncs
+/// its parent directory, without ever touching files if another creator populated `cell_dir`
+/// concurrently (hotbed review 428 #2677). Returns `Ok(true)` if the empty directory was removed,
+/// or `Ok(false)` if it was already gone (`NotFound`) or is now non-empty (`DirectoryNotEmpty` /
+/// `ENOTEMPTY` / `EEXIST`).
+pub fn remove_empty_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<bool, Error> {
+    let removed = crate::footprint::removing_on(host, cell_dir, || -> Result<bool, Error> {
+        match removals::remove_dir(cell_dir) {
+            Ok(()) => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || err.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    || matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(Error::from(err)
+                    .context(format!("removing empty cell directory {}", cell_dir.display())));
+            }
+        }
+        fail::fail_point!("local_cell::sync_parent_after_rmdir", |_| Err(Error::new(
+            RemovedAfterSyncError(std::io::Error::other(
+                "failpoint local_cell::sync_parent_after_rmdir"
+            ))
+        )));
+        removals::sync_dir(parent(cell_dir))
+            .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+        Ok(true)
+    });
+    if matches!(host_fs::exists(cell_dir), Ok(false)) {
+        crate::deferral::forget_on(host, cell_dir);
+        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+    }
+    removed
+}
+
 /// [`remove_cell_dir_on`] on the process's default host outside `madsim`.
 #[cfg(not(madsim))]
 pub fn remove_cell_dir(cell_dir: &Path) -> Result<(), Error> {
@@ -2206,5 +2244,29 @@ mod tests {
             !host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&path)),
             "left_unmade must be cleared even when parent sync fails after rmdir"
         );
+    }
+
+    /// Hotbed review 428 #2677: `remove_empty_cell_dir_on` removes an empty leftover directory,
+    /// preserves parent sync, and refuses to delete a directory that gained replacement files.
+    #[test]
+    fn remove_empty_cell_dir_refuses_non_empty_and_removes_empty() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+
+        let populated = temp.path().join("replaced");
+        create_cell_dir(&populated).unwrap();
+        let marker = populated.join(DESCRIPTION);
+        host_fs::write(&marker, b"replacement").unwrap();
+        assert!(
+            !remove_empty_cell_dir_on(&host, &populated).unwrap(),
+            "non-empty directory must not be removed"
+        );
+        assert!(marker.is_file(), "replacement file must remain untouched");
+
+        let empty = temp.path().join("empty-remnant");
+        create_cell_dir(&empty).unwrap();
+        assert!(remove_empty_cell_dir_on(&host, &empty).unwrap(), "empty dir must be removed");
+        assert!(!empty.exists(), "empty remnant directory should be gone");
+        assert!(!remove_empty_cell_dir_on(&host, &empty).unwrap(), "missing dir returns false");
     }
 }

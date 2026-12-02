@@ -1011,8 +1011,13 @@ pub(super) async fn set_open_capacity(
                 })
             })
             .await?;
+            // Stage purely in-memory quota headroom up to `capacity` so flushing a full disk across
+            // a block-tree height boundary cannot hit `ENOSPC` under the old quota, while the
+            // `BlockDevice` root commit atomically persists both the new disk size and new cell
+            // capacity together (board 15661, hotbed review 428 #2676).
+            let growth = open_cell.stage_capacity_growth(capacity)?;
             let cell = Arc::clone(open_cell);
-            blocking(move || {
+            let resized = blocking(move || {
                 blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
                     log::error!(
                         "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
@@ -1022,11 +1027,14 @@ pub(super) async fn set_open_capacity(
                     Errno::EIO
                 })
             })
-            .await?;
-            // Commit `OpenCell` capacity AFTER `BlockDevice` resize/flush succeeds so a failed
-            // resize never leaves `open_cell.capacity` ahead of `BlockDevice::size()` (board
-            // 15661).
-            open_cell.set_capacity(capacity).await?;
+            .await;
+            drop(growth);
+            resized?;
+            if open_cell.info()?.capacity != capacity {
+                open_cell.set_capacity(capacity).await?;
+            } else {
+                open_cell.flush().await?;
+            }
         } else {
             open_cell.set_capacity(capacity).await?;
         }

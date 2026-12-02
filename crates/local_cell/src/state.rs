@@ -788,6 +788,11 @@ pub(crate) struct Space {
     holding: Holding,
     /// The bytes writes in progress may add.
     reserved: u64,
+    /// Temporary in-memory write-check ceiling and pending atomic capacity target for an in-flight
+    /// disk growth (`(guard_id, target_capacity)`). Never persisted until a root-bearing commit
+    /// atomically promotes it alongside the new root (board 15661, hotbed review 428 #2675/#2676).
+    staged_capacity: Option<(u64, u64)>,
+    next_stage_id: u64,
 }
 
 /// cladefs: how many extents a cell holds, and the bytes they hold, as [`Space`] keeps them on
@@ -880,7 +885,7 @@ pub(crate) struct Granted {
 impl Space {
     /// The room of a cell of `capacity` bytes whose extents hold what `holding` says.
     pub fn new(capacity: u64, holding: Holding) -> Self {
-        Self { capacity, holding, reserved: 0 }
+        Self { capacity, holding, reserved: 0, staged_capacity: None, next_stage_id: 0 }
     }
 
     /// The most bytes its extents may hold.
@@ -888,17 +893,52 @@ impl Space {
         self.capacity
     }
 
+    /// Effective write ceiling: durable `capacity`, or an in-flight staged disk-growth target while
+    /// a `CapacityGrowth` guard is held.
+    fn write_limit(&self) -> u64 {
+        self.staged_capacity.map_or(self.capacity, |(_, cap)| cap.max(self.capacity))
+    }
+
     /// Fails with [`NoSpace`], saying the numbers (TASK-79.105), unless a write may add `grows`
     /// bytes, writes since the last commit, this one's included, wasting `wasted` bytes.
     pub fn check(&self, grows: u64, wasted: u64) -> anyhow::Result<()> {
-        let used = self.holding.all.bytes + self.past_slack(wasted);
-        if used + self.reserved + grows > self.capacity {
+        let limit = self.write_limit();
+        let used = self.holding.all.bytes + wasted.saturating_sub(limit);
+        if used + self.reserved + grows > limit {
             return Err(anyhow::Error::new(NoSpace).context(format!(
-                "{used} bytes used, {} reserved and {grows} written past the capacity's {}",
-                self.reserved, self.capacity
+                "{used} bytes used, {} reserved and {grows} written past the capacity's {limit}",
+                self.reserved
             )));
         }
         Ok(())
+    }
+
+    /// Stages a purely in-memory write-check headroom and atomic root-commit capacity target for
+    /// a disk growth (`capacity > self.capacity`). Returns `Ok(None)` when `capacity <= self.capacity`.
+    pub fn stage_capacity_growth(&mut self, capacity: u64) -> anyhow::Result<Option<u64>> {
+        if capacity <= self.capacity {
+            return Ok(None);
+        }
+        if self.staged_capacity.is_some() {
+            return Err(anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EBUSY))
+                .context("another capacity growth is already in progress"));
+        }
+        let id = self.next_stage_id;
+        self.next_stage_id = self.next_stage_id.wrapping_add(1);
+        self.staged_capacity = Some((id, capacity));
+        Ok(Some(id))
+    }
+
+    /// The pending atomic capacity target staged by `stage_capacity_growth`, if any.
+    pub fn staged_capacity(&self) -> Option<u64> {
+        self.staged_capacity.map(|(_, cap)| cap)
+    }
+
+    /// Clears the staged capacity growth if `id` is `None` or matches the currently staged guard.
+    pub fn clear_staged_capacity(&mut self, id: Option<u64>) {
+        if id.is_none() || self.staged_capacity.is_some_and(|(cur, _)| Some(cur) == id) {
+            self.staged_capacity = None;
+        }
     }
 
     /// cladefs: of `wasted`, what is past the capacity's worth, which counts as used (TASK-79.2).

@@ -1081,6 +1081,18 @@ impl OpenCell {
         })
     }
 
+    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth so
+    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
+    /// old quota while the next root-bearing commit atomically persists both the new root and the
+    /// new capacity together (board 15661, hotbed review 428 #2675/#2676).
+    pub fn stage_capacity_growth(
+        &self,
+        capacity: u64,
+    ) -> Result<Option<local_cell::CapacityGrowth<HostDir>>> {
+        let admitted = self.admit(Changing::Capacity)?;
+        admitted.local().stage_capacity_growth(capacity).map_err(errno)
+    }
+
     /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
     /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
     /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it).

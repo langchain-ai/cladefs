@@ -311,6 +311,21 @@ pub struct DirHold<D: Dir> {
     _taken: Arc<TakenDir<D>>,
 }
 
+/// RAII guard for purely in-memory quota headroom staged during an in-flight disk growth
+/// ([`LocalCell::stage_capacity_growth`]). Dropping the guard before a root-bearing commit clears
+/// the staged headroom without touching durable cell state (board 15661, hotbed review 428
+/// #2675/#2676).
+pub struct CapacityGrowth<D: Dir> {
+    state: Arc<SharedLock<Mutex<State<D::File>>>>,
+    id: u64,
+}
+
+impl<D: Dir> Drop for CapacityGrowth<D> {
+    fn drop(&mut self) {
+        self.state.with(Mutex::lock).space.clear_staged_capacity(Some(self.id));
+    }
+}
+
 /// What a commit ordered but not yet durable leaves for the flush that makes it durable.
 struct Pending<F> {
     /// Commit epoch of this pending commit.
@@ -3445,6 +3460,10 @@ impl<D: Dir> LocalCell<D> {
         epoch: u64,
         root: Option<&[u8]>,
     ) -> Result<(), Error> {
+        let staged_capacity = root.and_then(|_| state.space.staged_capacity());
+        if let Some(target) = staged_capacity {
+            state.space.check_capacity(target)?;
+        }
         // cladefs: the frees it makes are its, by its number, from now on: kept as freed by a
         // commit to come until one makes them, whichever commits come between (a relocation's,
         // doc-27).
@@ -3452,7 +3471,10 @@ impl<D: Dir> LocalCell<D> {
             state.kept.freed_by(extent, epoch);
         }
         state.trim_kept(epoch);
-        let (changes, capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
+        let (changes, mut capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
+        if let Some(target) = staged_capacity {
+            capacity = Some(target);
+        }
         self.count_open(state);
         // The open segment's footer records them, before the segment closes; cladefs: and its log,
         // unless it closes with them (TASK-165.9).
@@ -3461,6 +3483,14 @@ impl<D: Dir> LocalCell<D> {
             state.segments.record(epoch, &changes, changed, &state.extents, state.next_sequence)?;
         if let Some(root) = root {
             state.root = root.to_vec();
+        }
+        if let Some(target) = staged_capacity {
+            state.space.set_capacity(target);
+            if let Some(granted) = state.granted.as_mut() {
+                granted.ceiling = granted.ceiling.min(target);
+            }
+            Self::regrant(state);
+            state.space.clear_staged_capacity(None);
         }
         self.committed(state, epoch, records, None)
     }
@@ -5666,6 +5696,22 @@ impl<D: Dir> LocalCell<D> {
         })
     }
 
+    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth, so
+    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
+    /// old quota while the next root-bearing commit atomically persists both the new root and the
+    /// new capacity together (board 15661, hotbed review 428 #2675/#2676). Dropping the returned
+    /// guard without a root commit reverts the in-memory headroom cleanly without touching disk.
+    pub fn stage_capacity_growth(&self, capacity: u64) -> Result<Option<CapacityGrowth<D>>, Error> {
+        let mut state = self.writable()?;
+        let block_size = self.block_size as u64;
+        ensure!(capacity >= block_size, "a capacity of {capacity} is less than a block");
+        state.space.check_capacity(capacity)?;
+        let Some(id) = state.space.stage_capacity_growth(capacity)? else {
+            return Ok(None);
+        };
+        Ok(Some(CapacityGrowth { state: Arc::clone(&self.state), id }))
+    }
+
     /// Sets the most bytes the cell's extents may hold, durably: cladefs: a commit of its own,
     /// which seals nothing, and takes none of what changed since the last commit, the next's, so
     /// that the extents a guest has open stay open (TASK-165.9); ordered with the others, as its
@@ -7042,5 +7088,57 @@ mod tests {
             assert_eq!(got_after, got);
             cell.close().await.unwrap();
         }
+    }
+
+    /// Board 15661, hotbed review 428 #2675/#2676: `stage_capacity_growth` gives in-memory quota
+    /// headroom so a full cell can write growth metadata/dirty data without prematurely persisting
+    /// the new capacity, reverts cleanly on drop without a root commit, and atomically persists
+    /// both the new root and new capacity in a single commit when a root-bearing commit runs.
+    #[tokio::test]
+    async fn staged_capacity_growth_provides_headroom_and_commits_atomically_with_root() {
+        let cell_id = CellId { tenant: 7, id: 77 };
+        let initial_cap = 3 * 4096u64;
+        let grown_cap = 6 * 4096u64;
+        let dir = crate::MemDir::new();
+        let description = Description { block_size: 4096, capacity: initial_cap, cell: cell_id };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+
+        let ext1 = ExtentId::new(cell_id.id, 1);
+        let ext2 = ExtentId::new(cell_id.id, 2);
+        cell.write(ext1, 0, &vec![0x11u8; initial_cap as usize]).await.unwrap();
+        cell.commit(Some(b"root-v1")).await.unwrap();
+
+        // Cell is 100% full: writing another block fails with NoSpace.
+        let err = cell.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSpace>().is_some(), "expected NoSpace, got {err:#}");
+
+        // Staging headroom allows writing past `initial_cap` while keeping `info().capacity` at
+        // `initial_cap`, and dropping without a root commit reverts the headroom cleanly.
+        let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        assert!(
+            cell.stage_capacity_growth(grown_cap).is_err(),
+            "concurrent staged growth must be rejected"
+        );
+        drop(growth);
+        let err = cell.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSpace>().is_some(), "headroom must revert on drop");
+
+        // Now stage growth, write a new extent past `initial_cap`, and commit with a new root:
+        // both the root and the new capacity must become durable atomically in that commit.
+        let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
+        cell.write(ext2, 0, &vec![0x33u8; 4096]).await.unwrap();
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        cell.commit(Some(b"root-v2")).await.unwrap();
+        drop(growth);
+        assert_eq!(cell.info().unwrap().capacity, grown_cap);
+        assert_eq!(cell.root().unwrap(), b"root-v2");
+        cell.close().await.unwrap();
+
+        // Reopen and confirm both `root-v2` and `grown_cap` survived durably together.
+        let reopened = LocalCell::open(dir, Options::default()).unwrap();
+        assert_eq!(reopened.info().unwrap().capacity, grown_cap);
+        assert_eq!(reopened.root().unwrap(), b"root-v2");
+        reopened.close().await.unwrap();
     }
 }

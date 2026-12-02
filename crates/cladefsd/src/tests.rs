@@ -4205,11 +4205,10 @@ async fn requests_attach_nothing() {
     assert_eq!(read, Err(Errno::ENOENT));
 }
 
-/// doc-26: a VM process is handed its tenant's arena and the default one read-only: it copies its
-/// guest's writes into memory of its own, and writes no page the daemon's cache holds.
+/// doc-26, board 13541: a VM process is handed its tenant's arena and the default one read-only on
+/// both Linux and macOS: it copies its guest's writes into memory of its own, and writes no page
+/// the daemon's cache holds.
 #[test]
-// cladefs: on macOS its arenas are files unlinked as they are made, handed writable (board 13541).
-#[cfg(target_os = "linux")]
 fn vm_processes_are_handed_their_memory_read_only() {
     use crate::wire::*;
     host();
@@ -4238,6 +4237,81 @@ fn vm_processes_are_handed_their_memory_read_only() {
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "handed writable");
     }
+}
+
+/// Board 13541, hotbed review 428 #2679: arena descriptors handed to VM processes (both the
+/// tenant's own arena and the default/public arena) must be read-only on both Linux and macOS,
+/// refusing `PROT_WRITE MAP_SHARED` mappings and direct `pwrite` calls while still allowing
+/// `PROT_READ MAP_SHARED`.
+#[test]
+fn vm_processes_cannot_map_handed_arenas_writable() {
+    use std::os::fd::AsRawFd as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (client, served) = connect(&dir.path().join("store"), 1 << 24);
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(7, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    // Fault into the tenant arena so its backing object is non-empty on both Linux and macOS.
+    assert_eq!(read(&client, extent, 0, BLOCK), Ok(pattern(7, BLOCK)));
+
+    let ps = page_size() as usize;
+    for (name, fd) in [
+        ("tenant", client.physical_memory().as_raw_fd()),
+        ("public", client.public_memory().as_raw_fd()),
+    ] {
+        // SAFETY: Attempts a shared writable mapping of the handed read-only arena descriptor.
+        let rw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ps,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(
+            rw,
+            libc::MAP_FAILED,
+            "{name} arena descriptor must refuse PROT_WRITE MAP_SHARED"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES),
+            "{name} arena writable MAP_SHARED must fail with EACCES"
+        );
+        // SAFETY: Attempts `pwrite` on the handed read-only arena descriptor.
+        let wrote = unsafe { libc::pwrite(fd, [0xAAu8; 4].as_ptr().cast(), 4, 0) };
+        assert_eq!(wrote, -1, "{name} arena descriptor must refuse pwrite");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF),
+            "{name} arena pwrite must fail with EBADF"
+        );
+    }
+    // SAFETY: Verifies `PROT_READ MAP_SHARED` still succeeds on the non-empty tenant arena fd.
+    let ro = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            ps,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            client.physical_memory().as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(
+        ro,
+        libc::MAP_FAILED,
+        "tenant arena descriptor must allow PROT_READ MAP_SHARED: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: Unmaps the read-only mapping created immediately above.
+    assert_eq!(unsafe { libc::munmap(ro, ps) }, 0);
+    drop(client);
+    served.join().unwrap();
 }
 
 /// TASK-702.1: with `CLADEFSD_READ_TRACES` naming a directory, a VM's reads are traced, and the

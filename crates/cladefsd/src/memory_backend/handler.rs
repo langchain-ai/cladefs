@@ -2559,7 +2559,7 @@ impl Vm {
                 disk.cancel_and_reset_lookahead();
             }
         }
-        let result = self.resize_disk_inner(index, new_size);
+        let result = self.resize_disk_inner(index, cell, new_size);
         #[cfg(target_os = "linux")]
         self.resume_commit_queue(index);
         result
@@ -2568,6 +2568,7 @@ impl Vm {
     fn resize_disk_inner(
         &mut self,
         index: usize,
+        cell: &Arc<OpenCell>,
         new_size: u64,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
@@ -2586,11 +2587,20 @@ impl Vm {
         if new_size == old_size {
             return Ok(Ok(()));
         }
+        // Stage purely in-memory quota headroom up to `new_size` so flushing a full disk across
+        // a block-tree height boundary cannot hit `ENOSPC` under the old quota, while the
+        // `BlockDevice` root commit atomically persists both `new_size` and the new cell capacity
+        // together (board 15661, hotbed review 428 #2676).
+        let growth = match cell.stage_capacity_growth(new_size) {
+            Ok(guard) => guard,
+            Err(errno) => return Ok(Err(errno)),
+        };
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         // `disk.blocks` contains only committed state (`pending_discards` are applied only during
         // `commit_disk`), so flushing `resize` persists `new_size` durably without committing
         // uncommitted discards ahead of uncommitted guest writes (board 15269, board 15661).
         let resized = disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush());
+        drop(growth);
         if let Err(err) = resized {
             log::error!("cladefsd: resizing a disk to {new_size} bytes: {err:#}");
             disk.failed = true;
@@ -3288,6 +3298,9 @@ impl Vm {
                 let read = blocks
                     .read(off, &mut committed_buf[..len])
                     .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
+                if let Some(disk) = self.regions[index].disk() {
+                    zero_discarded_bytes(off, &mut committed_buf[..len], &disk.pending_discards);
+                }
                 if read != len || live_buf[..len] != committed_buf[..len] {
                     modified = true;
                     break;
@@ -5179,6 +5192,9 @@ impl Vm {
                         from + offset
                     ));
                 }
+                if let Some(disk) = self.regions[index].disk() {
+                    zero_discarded_bytes(from + offset, &mut page, &disk.pending_discards);
+                }
                 self.check_image_healthy(
                     index,
                     &format!("installing backing page at {offset:#x}"),
@@ -5311,19 +5327,15 @@ impl Vm {
             drop(steps);
             let Listing { entries, fds, pieces, placed, .. } = listing;
             // For an eager VM process, page every pinned part in before sending the map so a
-            // page-in failure never leaves the VM partially remapped (review 242 finding 1259),
-            // and retain `placed` in `self.eager_pinned` BEFORE `send_map` so even a disconnect
-            // mid-map cannot unpin arena offsets while the VM process is still alive (board 15421).
+            // page-in failure never leaves the VM partially remapped (review 242 finding 1259).
+            // Only move `placed` to `self.eager_pinned` if `send_map` fails (when the VM may have
+            // applied part of the map before disconnecting); once `send_map` succeeds, the VM has
+            // atomically replaced the node's mapping so `region.nodes` owns the active `placed`
+            // and drops any superseded generation cleanly (board 15421, review 428 #2672).
             let eager = matches!(self.filling, Filling::Eager);
-            let node_placed = if eager {
+            if eager {
                 self.page_in_pieces(&pieces)?;
-                if !placed.is_empty() {
-                    self.eager_pinned.push(placed);
-                }
-                Placed::default()
-            } else {
-                placed
-            };
+            }
             // Clear `from..to` from the VQ fast-path's cached `lazy_ranges` BEFORE installing pages
             // into the guest address space so a concurrent flush can never skip newly writable
             // pages.
@@ -5331,7 +5343,12 @@ impl Vm {
             if is_disk {
                 self.clear_vq_lazy_range(index, from..to);
             }
-            self.send_map(index, entries, &fds)?;
+            if let Err(err) = self.send_map(index, entries, &fds) {
+                if eager && !placed.is_empty() {
+                    self.eager_pinned.push(placed);
+                }
+                return Err(err);
+            }
             let region = &mut self.regions[index];
             cut(&mut region.pieces, from, to);
             let installs: Vec<(u64, u64)> =
@@ -5339,7 +5356,7 @@ impl Vm {
             region.pieces.extend(pieces);
             // What it mapped before, mapped no more.
             if let Some(nodes) = region.nodes_mut() {
-                drop(nodes.insert(node, node_placed));
+                drop(nodes.insert(node, placed));
             }
             if let Some(disk) = region.disk_mut() {
                 disk.remove_lazy(from..to);
@@ -5386,6 +5403,9 @@ impl Vm {
             .map_err(|err| format!("reading disk node at {:#x}: {err:#}", range.start))?;
         if read != len {
             return Err(format!("{read} bytes of disk node at {:#x}, of {len}", range.start));
+        }
+        if let Some(disk) = self.regions[index].disk() {
+            zero_discarded_bytes(range.start, &mut bytes, &disk.pending_discards);
         }
         // Re-check health after the blocking read before copying bytes into guest memory, and
         // again after copying before returning to wake (review 396 findings 2411 & 2412).
@@ -8495,39 +8515,33 @@ impl Drop for Vm {
 
 /// Defers dropping `pinned` arena placements for a disconnected out-of-process `Filling::Eager`
 /// VM until its process exits so no slab offset it mapped can be reused while its `MAP_PRIVATE`
-/// VMAs may still exist (board 15421).
+/// VMAs may still exist (board 15421, hotbed review 428 #2678). Keeps ownership of `pinned` in a
+/// retryable async fence (never calling `std::mem::forget`) so transient reactor registration
+/// errors still enforce the `EAGER_EXIT_GRACE` kill deadline and reclaim reservations once exit is
+/// observed.
 fn fence_eager_pinned_until_exit(
     runtime: &tokio::runtime::Handle,
     peer: &Peer,
     pinned: Vec<Placed>,
 ) {
+    if peer.has_exited() {
+        return;
+    }
+    let peer = peer.clone();
     #[cfg(target_os = "linux")]
     {
-        match peer.check() {
-            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return,
-            Ok(()) | Err(_) => {}
-        }
-        let Ok(peer) = peer.try_clone() else {
-            log::error!(
-                "cladefsd: cloning peer {} to fence eager arena pages; retaining pinned slabs",
-                peer.pid()
-            );
-            std::mem::forget(pinned);
-            return;
-        };
         runtime.spawn(async move {
-            let held = pinned;
-            match tokio::time::timeout(EAGER_EXIT_GRACE, peer.exited()).await {
-                Ok(Ok(())) => drop(held),
-                Ok(Err(err)) => {
-                    log::error!(
-                        "cladefsd: waiting for disconnected eager VM {} to exit: {err}; \
-                         retaining pinned arena pages",
-                        peer.pid()
-                    );
-                    std::mem::forget(held);
+            let _held = pinned;
+            let deadline = tokio::time::Instant::now() + EAGER_EXIT_GRACE;
+            let mut killed = false;
+            let mut logged_err = false;
+            const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+            loop {
+                if peer.has_exited() {
+                    return;
                 }
-                Err(_) => {
+                if !killed && tokio::time::Instant::now() >= deadline {
+                    killed = true;
                     log::warn!(
                         "cladefsd: disconnected eager VM {} did not exit within \
                          {EAGER_EXIT_GRACE:?}; sending SIGKILL to reclaim pinned arena pages",
@@ -8541,15 +8555,41 @@ fn fence_eager_pinned_until_exit(
                             peer.pid()
                         );
                     }
+                    continue;
+                }
+                if !killed {
+                    match tokio::time::timeout_at(deadline, peer.exited()).await {
+                        Ok(Ok(())) => return,
+                        Ok(Err(err)) => {
+                            if !logged_err {
+                                log::warn!(
+                                    "cladefsd: waiting for disconnected eager VM {} to exit: \
+                                     {err}; retrying until exit",
+                                    peer.pid()
+                                );
+                                logged_err = true;
+                            }
+                            let left =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            tokio::time::sleep(RETRY_INTERVAL.min(left)).await;
+                        }
+                        Err(_) => {
+                            // Loop iteration above enforces `deadline` and sends `SIGKILL`.
+                        }
+                    }
+                } else {
                     match peer.exited().await {
-                        Ok(()) => drop(held),
+                        Ok(()) => return,
                         Err(err) => {
-                            log::error!(
-                                "cladefsd: waiting for killed eager VM {} to exit: {err}; \
-                                 retaining pinned arena pages",
-                                peer.pid()
-                            );
-                            std::mem::forget(held);
+                            if !logged_err {
+                                log::warn!(
+                                    "cladefsd: waiting for killed eager VM {} to exit: {err}; \
+                                     retrying until exit",
+                                    peer.pid()
+                                );
+                                logged_err = true;
+                            }
+                            tokio::time::sleep(RETRY_INTERVAL).await;
                         }
                     }
                 }
@@ -8558,28 +8598,27 @@ fn fence_eager_pinned_until_exit(
     }
     #[cfg(target_os = "macos")]
     {
-        if peer.exited_already() {
-            return;
-        }
-        let Ok(peer) = peer.try_clone() else {
-            log::error!(
-                "cladefsd: cloning peer {} to fence eager arena pages; retaining pinned slabs",
-                peer.pid()
-            );
-            std::mem::forget(pinned);
-            return;
-        };
         runtime.spawn(async move {
-            let held = pinned;
-            match peer.exited().await {
-                Ok(()) => drop(held),
-                Err(err) => {
-                    log::error!(
-                        "cladefsd: waiting for disconnected eager VM {} to exit: {err}; \
-                         retaining pinned arena pages",
-                        peer.pid()
-                    );
-                    std::mem::forget(held);
+            let _held = pinned;
+            let mut logged_err = false;
+            const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+            loop {
+                if peer.has_exited() {
+                    return;
+                }
+                match peer.exited().await {
+                    Ok(()) => return,
+                    Err(err) => {
+                        if !logged_err {
+                            log::warn!(
+                                "cladefsd: waiting for disconnected eager VM {} to exit: {err}; \
+                                 retrying until exit",
+                                peer.pid()
+                            );
+                            logged_err = true;
+                        }
+                        tokio::time::sleep(RETRY_INTERVAL).await;
+                    }
                 }
             }
         });
