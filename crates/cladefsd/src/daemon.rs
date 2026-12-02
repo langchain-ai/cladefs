@@ -211,6 +211,12 @@ impl Daemon {
         &self.host
     }
 
+    /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn part_cache(&self) -> Option<Arc<Cache>> {
+        crate::storage::opened_cache(self)
+    }
+
     /// Its metrics as of now, in Prometheus' text format: what `GET /metrics` answers
     /// (`CLADEFSD_METRICS`), for a process that embeds the daemon and serves them itself, and for
     /// the simulation, whose hosts each say their own.

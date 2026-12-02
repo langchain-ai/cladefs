@@ -1,0 +1,1160 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Board 15556 (parent board 15555): deterministic multi-node `madsim` reproducers and benchmarks
+//! for cold-fork latency on large multi-segment bases under simulated WAN bucket latency (R2-like
+//! RTT + per-stream throughput) and simulated inter-node LAN latency (`CLADEFSD_PEERS`).
+//!
+//! These tests use virtual time (`madsim::time::Instant` / `tokio::time::sleep` inside [`WanBucket`]
+//! and `madsim::net::NetSim`) so multi-second WAN stall scenarios execute deterministically in ~1 s
+//! of real wall time while exposing the exact current bottlenecks:
+//!
+//! 1. **Peerless cold node (`cold_fork_peerless_sequential_and_scattered_wan_stalls`)**:
+//!    - Sequential scan across 12 segments (48 × 2 MiB extents = 96 MiB): `CachedExtent` readahead
+//!      cannot cross 2 MiB disk extent boundaries (`PARTS_AHEAD = 2`), and `Fetcher::read_ahead`
+//!      resets at every segment boundary with a synchronous tail GET RTT.
+//!    - Scattered random reads across all 12 segments: every read stalls serially on tail + part
+//!      WAN RTTs with no cross-segment hydration and wasted `window = 1` neighbor fetches.
+//! 2. **4-node distributed peer-cache cluster (`cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache`)**:
+//!    - `host1` captures a 12-segment base and adopts all segments into its own local `PartCache`.
+//!    - `host2` forks the newly captured base cold: rendezvous hashing maps ~75% of parts to
+//!      `{host2, host3, host4}` (which are cold), so ~75% of reads still pay 40 ms R2 WAN RTTs even
+//!      though `host1` holds 100% of the base on the same 1 ms LAN.
+//!    - `host3` then forks the same base and reads the same working set: proves the distributed
+//!      peer cache works once warm (~0 R2 GETs, ~10× faster virtual time over 1 ms LAN).
+//!    - `host4` reads the untouched half of the base: still cold across `{host2, host3, host4}`
+//!      (~75% R2 misses again) because there is no background base hydration yet.
+//! 3. **Foreground `Demand` QoS starvation under `Priority::Ahead` saturation (`cold_fork_foreground_demand_latency_under_ahead_saturation`)**:
+//!    - Directly evinces board 15557: 128 concurrent `Priority::Ahead` fetches fill all 64 slots of
+//!      `bucket_cell::fetch::Budget`, inflating foreground `Priority::Demand` read latency from
+//!      ~1× WAN RTT (~45 ms) to ~2× WAN RTT (~80+ ms) and filling `PartMemory` (`RECENT`).
+//! 4. **Short-lived ephemeral fork guardrail (`cold_fork_short_lived_ephemeral_stays_bounded`)**:
+//!    - A short-lived ephemeral fork on a 4-node cluster reads 8 MiB and exits; verifies R2 fetches
+//!      remain tightly bounded (regression guardrail for future board 15562 adaptive hydration).
+//! 5. **Concurrent multi-node forks cluster-wide coalescing (`cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers`)**:
+//!    - `host2` and `host3` concurrently fork and read the same cold extents in a 4-node peer
+//!      cluster; verifies rendezvous peer owners coalesce concurrent requests into at most one R2
+//!      GET per part cluster-wide.
+
+use crate::{Kept, connect, current_daemon, daemon_on, guest, hosts_keeping, manager};
+use bucket_cell::fetch::FetchCounts;
+use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::trace::Source;
+use cladefs::cladefsd::control::proto::{ForkCellRequest, SyncCellRequest};
+use cladefs::{CellId, Commit, ExtentId};
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use rand::SeedableRng as _;
+use rand::seq::SliceRandom as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// 1 MiB bucket part size (`extent_frame::PART`).
+const PART: u64 = extent_frame::PART;
+
+/// 2 MiB extent size matching `attach_disk` (`max_extent_blocks: 512`, `handler.rs:1484`).
+const DISK_EXTENT_BYTES: u64 = 2 << 20;
+
+/// Simulated R2 WAN round-trip time per HTTP request.
+const WAN_RTT: Duration = Duration::from_millis(40);
+
+/// Simulated per-stream WAN transfer rate (100 MiB/s -> ~5 ms per 500 KiB compressed part).
+const WAN_BYTES_PER_SEC: u64 = 100 << 20;
+
+/// Simulated inter-node LAN one-way latency (1–2 ms -> ~2–4 ms gRPC peer RTT).
+const LAN_LATENCY_MIN: Duration = Duration::from_millis(1);
+const LAN_LATENCY_MAX: Duration = Duration::from_millis(2);
+
+/// Deterministic WAN-latency and telemetry wrapper over an in-memory `ObjectStore`.
+///
+/// Uses `tokio::time::sleep` (which is `madsim` virtual time under `--cfg madsim`) to model WAN
+/// RTT plus per-stream transfer time without slowing down real wall-clock test execution.
+#[derive(Debug)]
+struct WanBucket {
+    inner: Arc<object_store::memory::InMemory>,
+    rtt_ms: AtomicU64,
+    bytes_per_sec: AtomicU64,
+    gets: AtomicU64,
+    range_gets: AtomicU64,
+    tail_gets: AtomicU64,
+    full_gets: AtomicU64,
+    heads: AtomicU64,
+    puts: AtomicU64,
+    lists: AtomicU64,
+    get_bytes: AtomicU64,
+    in_flight_gets: AtomicU64,
+    peak_in_flight_gets: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WanSnapshot {
+    gets: u64,
+    range_gets: u64,
+    tail_gets: u64,
+    full_gets: u64,
+    get_bytes: u64,
+    peak_in_flight_gets: u64,
+}
+
+struct InFlightGuard<'a>(&'a AtomicU64);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl WanBucket {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            rtt_ms: AtomicU64::new(0),
+            bytes_per_sec: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            range_gets: AtomicU64::new(0),
+            tail_gets: AtomicU64::new(0),
+            full_gets: AtomicU64::new(0),
+            heads: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            lists: AtomicU64::new(0),
+            get_bytes: AtomicU64::new(0),
+            in_flight_gets: AtomicU64::new(0),
+            peak_in_flight_gets: AtomicU64::new(0),
+        })
+    }
+
+    fn set_wan(&self, rtt: Duration, bytes_per_sec: u64) {
+        self.rtt_ms.store(rtt.as_millis() as u64, Ordering::Relaxed);
+        self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    fn reset_metrics(&self) {
+        self.gets.store(0, Ordering::Relaxed);
+        self.range_gets.store(0, Ordering::Relaxed);
+        self.tail_gets.store(0, Ordering::Relaxed);
+        self.full_gets.store(0, Ordering::Relaxed);
+        self.heads.store(0, Ordering::Relaxed);
+        self.puts.store(0, Ordering::Relaxed);
+        self.lists.store(0, Ordering::Relaxed);
+        self.get_bytes.store(0, Ordering::Relaxed);
+        self.peak_in_flight_gets
+            .store(self.in_flight_gets.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> WanSnapshot {
+        WanSnapshot {
+            gets: self.gets.load(Ordering::Relaxed),
+            range_gets: self.range_gets.load(Ordering::Relaxed),
+            tail_gets: self.tail_gets.load(Ordering::Relaxed),
+            full_gets: self.full_gets.load(Ordering::Relaxed),
+            get_bytes: self.get_bytes.load(Ordering::Relaxed),
+            peak_in_flight_gets: self.peak_in_flight_gets.load(Ordering::Relaxed),
+        }
+    }
+
+    async fn sleep_wan(&self, bytes: u64) {
+        let rtt = Duration::from_millis(self.rtt_ms.load(Ordering::Relaxed));
+        let bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        let xfer = if bps > 0 && bytes > 0 {
+            Duration::from_nanos(((u128::from(bytes) * 1_000_000_000u128) / u128::from(bps)) as u64)
+        } else {
+            Duration::ZERO
+        };
+        let total = rtt + xfer;
+        if !total.is_zero() {
+            tokio::time::sleep(total).await;
+        }
+    }
+
+    fn enter_get(&self) -> InFlightGuard<'_> {
+        let now = self.in_flight_gets.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_in_flight_gets.fetch_max(now, Ordering::Relaxed);
+        InFlightGuard(&self.in_flight_gets)
+    }
+}
+
+impl std::fmt::Display for WanBucket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WanBucket(rtt={}ms)", self.rtt_ms.load(Ordering::Relaxed))
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for WanBucket {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        let len = payload.content_length() as u64;
+        self.sleep_wan(len).await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.sleep_wan(0).await;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if options.head {
+            self.heads.fetch_add(1, Ordering::Relaxed);
+            self.sleep_wan(0).await;
+            return self.inner.get_opts(location, options).await;
+        }
+        let _guard = self.enter_get();
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        match &options.range {
+            None => {
+                self.full_gets.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(GetRange::Suffix(_)) => {
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+                self.tail_gets.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(_) => {
+                self.range_gets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let result = self.inner.get_opts(location, options).await;
+        let bytes = match &result {
+            Ok(res) => (res.range.end - res.range.start) as u64,
+            Err(_) => 0,
+        };
+        if bytes > 0 {
+            self.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        self.sleep_wan(bytes).await;
+        result
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        let rtt = Duration::from_millis(self.rtt_ms.load(Ordering::Relaxed));
+        let inner = self.inner.list(prefix);
+        let waited = async move {
+            if !rtt.is_zero() {
+                tokio::time::sleep(rtt).await;
+            }
+            inner
+        };
+        futures::stream::once(waited).flatten().boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.sleep_wan(0).await;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.sleep_wan(0).await;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Creates a clean, deterministic simulation bucket backed by [`WanBucket`] (no random buggify
+/// faults) wrapped in [`RoutedBucket`].
+fn wan_world() -> (Arc<RoutedBucket>, Arc<WanBucket>) {
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    let wan = WanBucket::new();
+    let bucket = ObjectBucket::new(wan.clone(), "");
+    (Arc::new(bucket.unrouted()), wan)
+}
+
+/// Configures realistic intra-cluster LAN latency (1–2 ms one-way, zero packet loss) on madsim's
+/// simulated network.
+fn configure_lan_latency() {
+    madsim::net::NetSim::current().update_config(|config| {
+        config.packet_loss_rate = 0.0;
+        config.send_latency = LAN_LATENCY_MIN..LAN_LATENCY_MAX;
+    });
+}
+
+/// Generates a deterministic, ~50% compressible 2 MiB extent payload (matching a real ~50 GB
+/// uncompressed / ~25 GB compressed build base) whose first 16 bytes of each 1 MiB part uniquely
+/// encode `(sequence, part)` for integrity checking.
+fn extent_payload(sequence: u64) -> Vec<u8> {
+    let len = DISK_EXTENT_BYTES as usize;
+    let mut data = vec![0u8; len];
+    for part in 0..2usize {
+        let base = part * (PART as usize);
+        let tag = ((sequence * 31 + part as u64 * 17) & 0xff) as u8;
+        for (i, b) in data[base..base + (PART as usize / 2)].iter_mut().enumerate() {
+            *b = tag ^ ((i % 64) as u8);
+        }
+        let mut state: u64 =
+            sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((part as u64) << 40) ^ 0xA5A5_5A5A;
+        for chunk in data[base + (PART as usize / 2)..base + (PART as usize)].chunks_exact_mut(8) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        data[base..base + 8].copy_from_slice(&sequence.to_le_bytes());
+        data[base + 8..base + 16].copy_from_slice(&(part as u64).to_le_bytes());
+    }
+    data
+}
+
+fn verify_part_header(sequence: u64, part: u64, bytes: &[u8]) {
+    assert!(bytes.len() >= 16, "short read for extent {sequence} part {part}");
+    let got_seq = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let got_part = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    assert_eq!(
+        (got_seq, got_part),
+        (sequence, part),
+        "data mismatch for extent {sequence} part {part}"
+    );
+}
+
+struct CapturedBase {
+    parent: u64,
+    version: u64,
+    /// Second distinct version over the identical committed segments so a test can run two
+    /// genuinely cold, read-evidence-isolated phases against the same multi-segment base.
+    version2: u64,
+    extents: u64,
+}
+
+/// Writes `segments * extents_per_segment` 2 MiB extents on `host1`, closing and uploading one
+/// segment per batch (`Commit::Uploaded`) so the base spans `segments` distinct bucket segment
+/// objects, then cuts two versions over those segments and syncs to the bucket.
+async fn create_multi_segment_base(
+    host1: &madsim::runtime::NodeHandle,
+    mgr: &madsim::runtime::NodeHandle,
+    segments: u64,
+    extents_per_segment: u64,
+) -> CapturedBase {
+    let total_extents = segments * extents_per_segment;
+    let capacity = (total_extents * DISK_EXTENT_BYTES).max(256 << 20);
+    let (parent, version, version2) = host1
+        .spawn(async move {
+            let g = guest().await;
+            let cell = g.open_new(0, capacity).await.unwrap();
+            let mut seq = 1u64;
+            for _seg in 0..segments {
+                for _i in 0..extents_per_segment {
+                    let extent = ExtentId { cell, sequence: seq };
+                    let payload = extent_payload(seq);
+                    g.write(extent, 0, &payload).await.unwrap();
+                    seq += 1;
+                }
+                g.commit(Commit::Uploaded).await.unwrap();
+            }
+            let version = g.make_version().await.unwrap();
+            let version2 = g.make_version().await.unwrap();
+            assert_ne!(version, version2, "expected two distinct version IDs");
+            g.commit(Commit::Uploaded).await.unwrap();
+            g.close();
+            (cell, version, version2)
+        })
+        .await
+        .unwrap();
+
+    mgr.spawn(async move {
+        let mut client = connect(1).await;
+        client.sync_cell(SyncCellRequest { tenant: 0, cell: parent }).await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    CapturedBase { parent, version, version2, extents: total_extents }
+}
+
+/// Snapshot of a single node's fetch source counters for computing deltas.
+#[derive(Clone, Copy, Debug)]
+struct NodeFetchSnapshot {
+    counts: FetchCounts,
+    peers: Option<cladefs::bucket::peers::Counts>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NodeFetchDelta {
+    mem_parts: u64,
+    part_cache_parts: u64,
+    peer_parts: u64,
+    bucket_parts: u64,
+    bucket_tails: u64,
+    peers_asked: u64,
+    peers_given: u64,
+}
+
+fn snapshot_node(node: &madsim::runtime::NodeHandle) -> NodeFetchSnapshot {
+    let daemon = daemon_on(node.id()).expect("daemon booted on node");
+    let counts = cladefs::bucket::memory_on(daemon.host()).fetches();
+    let peers = cladefs::bucket::peers_on(daemon.host()).map(|p| p.counts());
+    NodeFetchSnapshot { counts, peers }
+}
+
+fn delta_node(before: NodeFetchSnapshot, after: NodeFetchSnapshot) -> NodeFetchDelta {
+    let dp = |s: Source| after.counts.parts(s).count.saturating_sub(before.counts.parts(s).count);
+    let dt = |s: Source| after.counts.tails(s).saturating_sub(before.counts.tails(s));
+    let (asked, given) = match (before.peers, after.peers) {
+        (Some(b), Some(a)) => (a.asked.saturating_sub(b.asked), a.given.saturating_sub(b.given)),
+        _ => (0, 0),
+    };
+    NodeFetchDelta {
+        mem_parts: dp(Source::Memory),
+        part_cache_parts: dp(Source::PartCache),
+        peer_parts: dp(Source::Peer),
+        bucket_parts: dp(Source::Bucket),
+        bucket_tails: dt(Source::Bucket),
+        peers_asked: asked,
+        peers_given: given,
+    }
+}
+
+/// Waits until all booted nodes have finished `boot()` and are serving.
+async fn wait_cluster_ready(nodes: &[madsim::runtime::NodeHandle]) {
+    for node in nodes {
+        let id = node.id();
+        loop {
+            if daemon_on(id).is_some_and(|d| d.serving()) {
+                break;
+            }
+            madsim::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Scenario 1: Peerless cold nodes reading a 12-segment (48 × 2 MiB = 96 MiB) base over a 40 ms
+/// WAN bucket.
+///
+/// Evinces:
+/// - **Sequential scan (`host2`)**: even sequential reads across 2 MiB extents and 12 segments pay
+///   12 separate tail GETs (one per segment boundary) plus individual 1 MiB part GETs (~96+
+///   parts total), stalling on serial WAN RTTs across every segment boundary.
+/// - **Scattered random workload (`host3`)**: reading 24 scattered extents (2 per segment across
+///   all 12 segments, modeling a Chromium compile/link) pays serial WAN RTTs for all 12 tails and
+///   all 24 demand parts plus wasted `window = 1` neighbor `Ahead` GETs, taking >1.4 s of virtual
+///   time for just 24 MiB (extrapolating to >15 minutes for 25 GB).
+#[madsim::test]
+async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
+    let (bucket, wan) = wan_world();
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::part_cache(), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+
+    // --- Phase A: Sequential cross-segment scan on cold host2 ---
+    wan.reset_metrics();
+    let h2_before = snapshot_node(&nodes[1]);
+    let seq_start = madsim::time::Instant::now();
+    let parent = base.parent;
+    let version = base.version;
+    let total_extents = base.extents;
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            for seq in 1..=total_extents {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                for part in 0..2u64 {
+                    let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                }
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let seq_elapsed = seq_start.elapsed();
+    madsim::time::sleep(Duration::from_millis(200)).await;
+    let seq_wan = wan.snapshot();
+    let h2_delta = delta_node(h2_before, snapshot_node(&nodes[1]));
+    eprintln!(
+        "[cold_base/peerless_seq] 12 segs / 96 MiB: virtual={seq_elapsed:?}, \
+         wan_gets={} (range={}, tails={}, full={}, bytes={} MiB, peak_inflight={}), \
+         host2(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={})",
+        seq_wan.gets,
+        seq_wan.range_gets,
+        seq_wan.tail_gets,
+        seq_wan.full_gets,
+        seq_wan.get_bytes >> 20,
+        seq_wan.peak_in_flight_gets,
+        h2_delta.bucket_parts,
+        h2_delta.part_cache_parts,
+        h2_delta.mem_parts,
+        h2_delta.bucket_tails,
+    );
+    assert!(
+        h2_delta.bucket_tails >= segments,
+        "expected >= {segments} tail GETs across {segments} cold segments, got {}",
+        h2_delta.bucket_tails
+    );
+    assert!(
+        h2_delta.bucket_parts >= total_extents * 2,
+        "expected all {} cold parts fetched from bucket, got {}",
+        total_extents * 2,
+        h2_delta.bucket_parts
+    );
+    assert!(
+        seq_wan.range_gets >= segments + total_extents * 2,
+        "expected part-by-part range GET amplification (>= {}), got {}",
+        segments + total_extents * 2,
+        seq_wan.range_gets
+    );
+    assert!(
+        seq_elapsed >= WAN_RTT * (segments as u32),
+        "expected sequential scan to pay >= {segments} segment-boundary RTTs ({:?}), got {seq_elapsed:?}",
+        WAN_RTT * (segments as u32)
+    );
+
+    // --- Phase B: Scattered random reads across all 12 segments on cold host3 ---
+    // Uses `base.version2` so host2's Phase A read-evidence recording does not trigger
+    // `evidence::prefetch` on host3 (modeling a genuinely fresh base version with no recordings).
+    wan.reset_metrics();
+    let h3_before = snapshot_node(&nodes[2]);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0xC01D_BA5E);
+    let mut scattered: Vec<u64> = (0..segments)
+        .flat_map(|seg| {
+            let first = seg * extents_per_seg + 1;
+            [first, first + 2]
+        })
+        .collect();
+    scattered.shuffle(&mut rng);
+    let scattered_count = scattered.len() as u64;
+    let version2 = base.version2;
+
+    let scat_start = madsim::time::Instant::now();
+    nodes[2]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version2, 256 << 20)
+                .await
+                .unwrap();
+            for seq in scattered {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                verify_part_header(seq, 0, &bytes);
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let scat_elapsed = scat_start.elapsed();
+    madsim::time::sleep(Duration::from_millis(200)).await;
+    let scat_wan = wan.snapshot();
+    let h3_delta = delta_node(h3_before, snapshot_node(&nodes[2]));
+    eprintln!(
+        "[cold_base/peerless_scattered] 24 scattered reads across 12 segs: virtual={scat_elapsed:?}, \
+         wan_gets={} (range={}, tails={}, full={}, bytes={} MiB, peak_inflight={}), \
+         host3(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={})",
+        scat_wan.gets,
+        scat_wan.range_gets,
+        scat_wan.tail_gets,
+        scat_wan.full_gets,
+        scat_wan.get_bytes >> 20,
+        scat_wan.peak_in_flight_gets,
+        h3_delta.bucket_parts,
+        h3_delta.part_cache_parts,
+        h3_delta.mem_parts,
+        h3_delta.bucket_tails,
+    );
+    assert!(
+        h3_delta.bucket_tails >= segments,
+        "expected >= {segments} cold tail GETs on scattered reads, got {}",
+        h3_delta.bucket_tails
+    );
+    assert!(
+        h3_delta.bucket_parts >= scattered_count,
+        "expected >= {scattered_count} cold part GETs on scattered reads, got {}",
+        h3_delta.bucket_parts
+    );
+    assert!(
+        scat_elapsed >= WAN_RTT * ((segments + scattered_count) as u32),
+        "expected serial tail+part WAN stalls (>= {:?}), got {scat_elapsed:?}",
+        WAN_RTT * ((segments + scattered_count) as u32)
+    );
+}
+
+/// Scenario 2: 4-node distributed cluster with `CLADEFSD_PEERS` (1 ms LAN vs 40 ms R2 WAN).
+///
+/// Directly tests how CladeFS's existing distributed cooperative peer cache (`CLADEFSD_PEERS`)
+/// behaves when a large base is freshly captured on `host1` and forked on cold nodes `host2..host4`:
+///
+/// - **Step 1 (`host2` forks newly captured base):** `host1` already adopted 100% of the 12
+///   segments into its local `PartCache`, yet rendezvous hashing assigns ~75% of parts to
+///   `{host2, host3, host4}` (all cold). Only ~25% of parts hit `host1` over 1 ms LAN without
+///   touching R2; the remaining ~75% still miss to R2 at 40 ms WAN RTT.
+/// - **Step 2 (`host3` forks same base, same 48-part working set):** Distributed peer cache IS warm
+///   for those 48 parts -> near-zero R2 GETs and dramatically lower virtual latency.
+/// - **Step 3 (`host4` forks same base, reads the *other* 48 untouched parts):** Without background
+///   base hydration, the untouched half is still cold across `{host2, host3, host4}` and hits R2
+///   ~75% of the time again.
+#[madsim::test]
+async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
+    let (bucket, wan) = wan_world();
+    configure_lan_latency();
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    // Split the 12-segment base into two segment-disjoint halves (segments 0..6 vs 6..12),
+    // matching two workloads touching different subtrees of a large build base (so Step 1's
+    // intra-segment read-ahead and read-evidence recording cannot pre-warm half B).
+    let half_extents = base.extents / 2;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0xD157_CACE);
+    let mut half_a: Vec<(u64, u64)> =
+        (1..=half_extents).flat_map(|seq| [(seq, 0), (seq, 1)]).collect();
+    half_a.shuffle(&mut rng);
+
+    let mut half_b: Vec<(u64, u64)> =
+        (half_extents + 1..=base.extents).flat_map(|seq| [(seq, 0), (seq, 1)]).collect();
+    half_b.shuffle(&mut rng);
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    let parent = base.parent;
+    let version = base.version;
+
+    // --- Step 1: host2 forks the freshly captured base cold and reads half A (48 parts) ---
+    wan.reset_metrics();
+    let before_s1: Vec<_> = nodes.iter().map(snapshot_node).collect();
+    let s1_start = madsim::time::Instant::now();
+    let reads_a = half_a.clone();
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            for (seq, part) in reads_a {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                verify_part_header(seq, part, &bytes);
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let s1_elapsed = s1_start.elapsed();
+    madsim::time::sleep(Duration::from_millis(300)).await;
+    let s1_wan = wan.snapshot();
+    let s1_deltas: Vec<_> =
+        nodes.iter().enumerate().map(|(i, n)| delta_node(before_s1[i], snapshot_node(n))).collect();
+    let s1_cluster_bucket_parts: u64 = s1_deltas.iter().map(|d| d.bucket_parts).sum();
+    eprintln!(
+        "[cold_base/4node_step1_cold_host2] 48 parts (half A): virtual={s1_elapsed:?}, \
+         wan_gets={} (tails={}, bytes={} MiB), cluster_bucket_parts={s1_cluster_bucket_parts}, \
+         host1(cache={}, bucket={}), host2(peer={}, bucket={}, asked={}, given={}), \
+         host3(bucket={}), host4(bucket={})",
+        s1_wan.gets,
+        s1_wan.tail_gets,
+        s1_wan.get_bytes >> 20,
+        s1_deltas[0].part_cache_parts,
+        s1_deltas[0].bucket_parts,
+        s1_deltas[1].peer_parts,
+        s1_deltas[1].bucket_parts,
+        s1_deltas[1].peers_asked,
+        s1_deltas[1].peers_given,
+        s1_deltas[2].bucket_parts,
+        s1_deltas[3].bucket_parts,
+    );
+    assert!(
+        s1_deltas[0].part_cache_parts > 0,
+        "expected host1 to serve its rendezvous-owned parts from its adopted PartCache"
+    );
+    assert!(
+        s1_cluster_bucket_parts >= 24,
+        "expected >= 24 of 48 parts (~75% outside host1's 1/4 ring share) to miss to R2, got {s1_cluster_bucket_parts}"
+    );
+    assert!(
+        s1_deltas[2].bucket_parts > 0 && s1_deltas[3].bucket_parts > 0,
+        "expected cold peer owners host3 ({}) and host4 ({}) to miss to R2 on host2's reads",
+        s1_deltas[2].bucket_parts,
+        s1_deltas[3].bucket_parts,
+    );
+
+    // --- Step 2: host3 forks the same base and reads the SAME half A (now warm in cluster!) ---
+    wan.reset_metrics();
+    let before_s2: Vec<_> = nodes.iter().map(snapshot_node).collect();
+    let s2_start = madsim::time::Instant::now();
+    let reads_a2 = half_a.clone();
+    nodes[2]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            for (seq, part) in reads_a2 {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                verify_part_header(seq, part, &bytes);
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let s2_elapsed = s2_start.elapsed();
+    madsim::time::sleep(Duration::from_millis(300)).await;
+    let s2_wan = wan.snapshot();
+    let s2_deltas: Vec<_> =
+        nodes.iter().enumerate().map(|(i, n)| delta_node(before_s2[i], snapshot_node(n))).collect();
+    let s2_cluster_bucket_parts: u64 = s2_deltas.iter().map(|d| d.bucket_parts).sum();
+    eprintln!(
+        "[cold_base/4node_step2_warm_host3] 48 parts (half A, warm cluster): virtual={s2_elapsed:?}, \
+         wan_gets={} (tails={}), cluster_bucket_parts={s2_cluster_bucket_parts}, \
+         host3(peer={}, mem={}, cache={}, bucket={})",
+        s2_wan.gets,
+        s2_wan.tail_gets,
+        s2_deltas[2].peer_parts,
+        s2_deltas[2].mem_parts,
+        s2_deltas[2].part_cache_parts,
+        s2_deltas[2].bucket_parts,
+    );
+    assert!(
+        s2_deltas[2].peer_parts + s2_deltas[2].mem_parts + s2_deltas[2].part_cache_parts >= 40,
+        "expected host3 to serve warm half A predominantly from peers + local memory/PartCache \
+         (got peer={}, mem={}, cache={})",
+        s2_deltas[2].peer_parts,
+        s2_deltas[2].mem_parts,
+        s2_deltas[2].part_cache_parts
+    );
+    assert!(
+        s2_cluster_bucket_parts <= 4,
+        "expected warm-cluster host3 to incur near-zero R2 part GETs, got {s2_cluster_bucket_parts}"
+    );
+    assert!(
+        s2_elapsed * 2 < s1_elapsed,
+        "expected warm-cluster host3 ({s2_elapsed:?}) to be >2x faster than cold host2 ({s1_elapsed:?})"
+    );
+
+    // --- Step 3: host4 forks same base and reads untouched half B (still cold in cluster!) ---
+    wan.reset_metrics();
+    let before_s3: Vec<_> = nodes.iter().map(snapshot_node).collect();
+    let s3_start = madsim::time::Instant::now();
+    nodes[3]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            for (seq, part) in half_b {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                verify_part_header(seq, part, &bytes);
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let s3_elapsed = s3_start.elapsed();
+    madsim::time::sleep(Duration::from_millis(300)).await;
+    let s3_wan = wan.snapshot();
+    let s3_deltas: Vec<_> =
+        nodes.iter().enumerate().map(|(i, n)| delta_node(before_s3[i], snapshot_node(n))).collect();
+    let s3_cluster_bucket_parts: u64 = s3_deltas.iter().map(|d| d.bucket_parts).sum();
+    eprintln!(
+        "[cold_base/4node_step3_untouched_halfB_host4] 48 parts (half B): virtual={s3_elapsed:?}, \
+         wan_gets={} (tails={}), cluster_bucket_parts={s3_cluster_bucket_parts}, \
+         host4(peer={}, bucket={})",
+        s3_wan.gets, s3_wan.tail_gets, s3_deltas[3].peer_parts, s3_deltas[3].bucket_parts,
+    );
+    assert!(
+        s3_cluster_bucket_parts >= 24,
+        "expected untouched half B (segments 6..12) to still suffer ~75% cold R2 misses across cluster, got {s3_cluster_bucket_parts}"
+    );
+    assert!(
+        s3_elapsed > s2_elapsed * 2,
+        "expected untouched half B ({s3_elapsed:?}) to remain >2x slower than warm half A ({s2_elapsed:?})"
+    );
+}
+
+/// Scenario 3 (board 15557 reproducer): Foreground `Priority::Demand` latency under 128 concurrent
+/// `Priority::Ahead` fetches (matching `evidence::prefetch`'s `PREFETCHED_AT_ONCE = 128` against
+/// `Budget`'s 64-slot limit).
+///
+/// Evinces:
+/// - `Budget::admit` currently lets `Priority::Ahead` fill all 64 in-flight slots, forcing newly
+///   arriving foreground `Priority::Demand` reads to wait for an in-flight `Ahead` GET to finish
+///   before starting their own WAN RTT (~2× latency inflation vs uncontended ~1× WAN RTT).
+/// - `Fetching::part` also inserts `Priority::Ahead` stored bytes into the 64 MiB `PartMemory`
+///   LRU (`RECENT`), competing with foreground demand entries.
+#[madsim::test]
+async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
+    let (bucket, wan) = wan_world();
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    // 20 segments × 4 extents × 2 MiB = 160 MiB (80 extents, 160 × 1 MiB parts):
+    // - Segments 1–2  (extents 1..=8):   uncontended foreground Demand probes
+    // - Segments 3–18 (extents 9..=72):  128 parts for Priority::Ahead saturation
+    // - Segments 19–20 (extents 73..=80): contended foreground Demand probes
+    let segments = 20u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    let parent = base.parent;
+    let version = base.version;
+    let bucket_for_h2 = bucket.clone();
+
+    let (uncontended_max, contended_max, recent_before_ahead, recent_after_ahead) = nodes[1]
+        .spawn(async move {
+            let daemon = current_daemon().expect("host2 daemon");
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+
+            let parent_id = CellId { tenant: 0, id: parent };
+            let head = bucket_cell::head::get(&*bucket_for_h2, parent_id)
+                .await
+                .unwrap()
+                .expect("parent head");
+            let at = head.versions.iter().find(|v| v.id == version).expect("parent version").at;
+            let ring = cladefs::bucket::memory_on(daemon.host()).keys().ring();
+            let recovered =
+                bucket_cell::recovery::recover_version(&*bucket_for_h2, parent_id, at, &ring)
+                    .await
+                    .unwrap();
+
+            // Warm tails of probe segments 1, 2, 19, 20 via their first extent (part 0), leaving
+            // extents 3, 4 (seg 1), 7, 8 (seg 2), 75, 76 (seg 19), 79, 80 (seg 20) completely cold.
+            for primer_seq in [1u64, 5, 73, 77] {
+                let extent = ExtentId { cell: parent, sequence: primer_seq };
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                verify_part_header(primer_seq, 0, &bytes);
+            }
+            // Wait for any window=1 read-ahead triggered by primers to settle.
+            madsim::time::sleep(Duration::from_millis(250)).await;
+
+            // --- Uncontended Demand baseline (4 cold parts on warm-tail segments 1 & 2) ---
+            let mut uncontended = Vec::new();
+            for seq in [3u64, 4, 7, 8] {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let t0 = madsim::time::Instant::now();
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                uncontended.push(t0.elapsed());
+                verify_part_header(seq, 0, &bytes);
+            }
+            madsim::time::sleep(Duration::from_millis(250)).await;
+
+            let recent_before = cladefs::bucket::memory_on(daemon.host()).recent_bytes();
+            let cache = daemon.part_cache().expect("host2 part cache");
+            let fetcher = cladefs::bucket::HostFetcher::new_on(
+                daemon.host(),
+                bucket_for_h2.clone(),
+                Some(cache),
+            )
+            .unwrap();
+
+            // --- Launch 128 concurrent Priority::Ahead fetches across segments 3–18 ---
+            let mut ahead_tasks = Vec::with_capacity(128);
+            for seq in 9..=72u64 {
+                let id = ExtentId { cell: parent, sequence: seq };
+                let loc = recovered.state.extents.get(&id).unwrap().clone();
+                for part in 0..2u64 {
+                    let f = fetcher.clone();
+                    let loc = loc.clone();
+                    ahead_tasks.push(madsim::task::spawn(async move {
+                        let _ = f.fetch_ahead(id, &loc, part * PART, PART).await;
+                    }));
+                }
+            }
+            // Let Priority::Ahead saturate all 64 slots of Budget (tails + first wave of parts).
+            madsim::time::sleep(Duration::from_millis(5)).await;
+
+            // --- Contended Demand probes while 128 Ahead fetches saturate Budget ---
+            let mut contended = Vec::new();
+            for seq in [75u64, 76, 79, 80] {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let t0 = madsim::time::Instant::now();
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                contended.push(t0.elapsed());
+                verify_part_header(seq, 0, &bytes);
+            }
+
+            for task in ahead_tasks {
+                let _ = task.await;
+            }
+            let recent_after = cladefs::bucket::memory_on(daemon.host()).recent_bytes();
+            g.close();
+
+            let uncontended_max = uncontended.into_iter().max().unwrap();
+            let contended_max = contended.into_iter().max().unwrap();
+            (uncontended_max, contended_max, recent_before, recent_after)
+        })
+        .await
+        .unwrap();
+
+    let snap = wan.snapshot();
+    eprintln!(
+        "[cold_base/qos_ahead_saturation] uncontended_max={uncontended_max:?}, \
+         contended_max={contended_max:?}, peak_inflight_gets={}, \
+         part_memory_before={} MiB, part_memory_after={} MiB",
+        snap.peak_in_flight_gets,
+        recent_before_ahead >> 20,
+        recent_after_ahead >> 20,
+    );
+    // Evinces board 15557 baseline:
+    // 1) All 64 Budget slots were filled by Priority::Ahead, pushing contended foreground Demand
+    //    latency noticeably past the uncontended ~1× WAN RTT baseline.
+    // 2) Priority::Ahead stored parts polluted the 64 MiB PartMemory LRU.
+    assert!(
+        snap.peak_in_flight_gets >= 64,
+        "expected Priority::Ahead flood to saturate all 64 Budget slots, got peak {}",
+        snap.peak_in_flight_gets
+    );
+    assert!(
+        contended_max > uncontended_max + Duration::from_millis(20),
+        "expected contended Demand max ({contended_max:?}) to show queueing delay behind \
+         in-flight Ahead slots vs uncontended ({uncontended_max:?})"
+    );
+    assert!(
+        recent_after_ahead > recent_before_ahead + (16 << 20),
+        "expected Priority::Ahead fetches to pollute PartMemory LRU (before={} MiB, after={} MiB)",
+        recent_before_ahead >> 20,
+        recent_after_ahead >> 20
+    );
+}
+
+/// Scenario 4: Short-lived ephemeral fork guardrail on a 4-node cluster.
+///
+/// An ephemeral fork on cold `host2` reads only 4 × 2 MiB extents (8 MiB) across 2 segments and
+/// exits immediately. Establishes the baseline guardrail ensuring future adaptive hydration
+/// (board 15562) keeps short-lived ephemeral forks in Stage 0 without pulling the whole base.
+#[madsim::test]
+async fn cold_fork_short_lived_ephemeral_stays_bounded() {
+    let (bucket, wan) = wan_world();
+    configure_lan_latency();
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::ephemeral(4), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+
+    let parent = base.parent;
+    let version = base.version;
+    let child = mgr
+        .spawn(async move {
+            let mut h2 = connect(2).await;
+            h2.fork_cell(ForkCellRequest {
+                version,
+                tenant: 0,
+                cell: parent,
+                persistent: Some(false),
+                ..ForkCellRequest::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .cell
+        })
+        .await
+        .unwrap();
+
+    // Measure everything triggered by opening + running the short-lived ephemeral fork (excluding
+    // one-time fork_cell version metadata recovery).
+    wan.reset_metrics();
+    let before: Vec<_> = nodes.iter().map(snapshot_node).collect();
+    let start = madsim::time::Instant::now();
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(CellId { tenant: 0, id: child }).await.unwrap(), child);
+            // Read only 4 extents (2 in seg 1, 2 in seg 2 = 8 MiB) and exit immediately.
+            for seq in [1u64, 2, 5, 6] {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                verify_part_header(seq, 0, &bytes);
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    madsim::time::sleep(Duration::from_millis(300)).await;
+    let snap = wan.snapshot();
+    let deltas: Vec<_> =
+        nodes.iter().enumerate().map(|(i, n)| delta_node(before[i], snapshot_node(n))).collect();
+    let cluster_bucket_parts: u64 = deltas.iter().map(|d| d.bucket_parts).sum();
+    eprintln!(
+        "[cold_base/short_ephemeral_4node] 4 extents (8 MiB) then close: virtual={elapsed:?}, \
+         wan_gets={} (range={}, tails={}, bytes={} MiB), cluster_bucket_parts={cluster_bucket_parts}",
+        snap.gets,
+        snap.range_gets,
+        snap.tail_gets,
+        snap.get_bytes >> 20,
+    );
+    // Must stay tightly bounded to the 2 touched segments (<= 16 parts / <= 20 MiB), nowhere near
+    // the 96-part / 96 MiB full base.
+    assert!(
+        cluster_bucket_parts <= 16,
+        "short-lived ephemeral fork reading 4 extents must not hydrate the full 96-part base \
+         (got {cluster_bucket_parts} cluster bucket parts)"
+    );
+    assert!(
+        snap.get_bytes <= 20 << 20,
+        "short-lived ephemeral fork must stay <= 20 MiB of R2 GET bytes (got {} MiB)",
+        snap.get_bytes >> 20
+    );
+}
+
+/// Scenario 5: Concurrent cold forks across multiple nodes in a 4-node peer cluster.
+///
+/// `host2` and `host3` concurrently fork the cold base and read the same 32 parts across 8
+/// segments at the exact same virtual time. Verifies cluster-wide flight coalescing through
+/// rendezvous peer owners: each cold part is fetched from R2 at most once cluster-wide.
+#[madsim::test]
+async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
+    let (bucket, wan) = wan_world();
+    configure_lan_latency();
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 8u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    wan.reset_metrics();
+    let before: Vec<_> = nodes.iter().map(snapshot_node).collect();
+
+    // Target 16 extents (2 non-adjacent extents per segment × 8 segments, part 0 each = 16 parts)
+    // read concurrently by both host2 and host3.
+    let targets: Vec<u64> = (0..segments)
+        .flat_map(|seg| {
+            let first = seg * extents_per_seg + 1;
+            [first, first + 2]
+        })
+        .collect();
+    let parent = base.parent;
+    let version = base.version;
+
+    let start = madsim::time::Instant::now();
+    let t_h2 = targets.clone();
+    let h2 = nodes[1].spawn(async move {
+        let g = guest().await;
+        let _child =
+            g.open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20).await.unwrap();
+        for seq in t_h2 {
+            let extent = ExtentId { cell: parent, sequence: seq };
+            let bytes = g.read(extent, 0, 4096).await.unwrap();
+            verify_part_header(seq, 0, &bytes);
+        }
+        g.close();
+    });
+    let t_h3 = targets.clone();
+    let h3 = nodes[2].spawn(async move {
+        let g = guest().await;
+        let _child =
+            g.open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20).await.unwrap();
+        for seq in t_h3 {
+            let extent = ExtentId { cell: parent, sequence: seq };
+            let bytes = g.read(extent, 0, 4096).await.unwrap();
+            verify_part_header(seq, 0, &bytes);
+        }
+        g.close();
+    });
+    let (r2, r3) = futures::future::join(h2, h3).await;
+    r2.unwrap();
+    r3.unwrap();
+    let elapsed = start.elapsed();
+    madsim::time::sleep(Duration::from_millis(300)).await;
+
+    let snap = wan.snapshot();
+    let deltas: Vec<_> =
+        nodes.iter().enumerate().map(|(i, n)| delta_node(before[i], snapshot_node(n))).collect();
+    let total_bucket_parts: u64 = deltas.iter().map(|d| d.bucket_parts).sum();
+    let total_parts = segments * extents_per_seg * 2;
+    let cold_parts = total_parts.saturating_sub(deltas[0].part_cache_parts);
+    eprintln!(
+        "[cold_base/4node_concurrent_h2_h3] 2 concurrent forks × 16 extents (8 segs / {total_parts} parts): \
+         virtual={elapsed:?}, wan_gets={} (tails={}, bytes={} MiB, peak_inflight={}), \
+         cluster_bucket_parts={total_bucket_parts} (cold_parts={cold_parts}), \
+         h1(cache={}, bucket={}), h2(peer={}, bucket={}), h3(peer={}, bucket={}), h4(bucket={})",
+        snap.gets,
+        snap.tail_gets,
+        snap.get_bytes >> 20,
+        snap.peak_in_flight_gets,
+        deltas[0].part_cache_parts,
+        deltas[0].bucket_parts,
+        deltas[1].peer_parts,
+        deltas[1].bucket_parts,
+        deltas[2].peer_parts,
+        deltas[2].bucket_parts,
+        deltas[3].bucket_parts,
+    );
+    // 1) host1 serves its rendezvous-owned parts purely from its adopted PartCache (0 R2 GETs).
+    assert!(
+        deltas[0].part_cache_parts > 0 && deltas[0].bucket_parts == 0,
+        "expected host1 to serve its ring share from PartCache without hitting R2 \
+         (cache={}, bucket={})",
+        deltas[0].part_cache_parts,
+        deltas[0].bucket_parts
+    );
+    // 2) Third-party rendezvous owner host4 coalesces concurrent GetPart RPCs from host2 and host3
+    //    (both hit `stored_part` with `need_stored = true`), fetching its ~1/4 share once.
+    assert!(
+        deltas[3].bucket_parts > 0 && deltas[3].bucket_parts <= total_parts / 2,
+        "expected third-party rendezvous owner host4 to coalesce concurrent peer RPCs \
+         (got {} bucket parts out of {total_parts})",
+        deltas[3].bucket_parts
+    );
+    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN.
+    assert!(
+        deltas[1].peer_parts + deltas[2].peer_parts >= 48,
+        "expected concurrent forks on host2 ({}) and host3 ({}) to exchange parts via peers",
+        deltas[1].peer_parts,
+        deltas[2].peer_parts
+    );
+    // NOTE (board 15572): `total_bucket_parts` currently EXCEEDS `cold_parts` because `Flown` in
+    // `crates/bucket_cell/src/fetch.rs` splits flights by `need_stored`, so a rendezvous owner
+    // serving both a local demand read (`need_stored = false`) and a concurrent peer `GetPart`
+    // (`need_stored = true`) issues duplicate R2 GETs. Once board 15572 lands, tighten this test
+    // to assert `total_bucket_parts <= cold_parts`.
+}

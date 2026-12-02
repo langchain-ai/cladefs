@@ -15,6 +15,8 @@
 
 #![cfg(madsim)]
 
+#[path = "madsim/cold_base.rs"]
+mod cold_base;
 #[path = "madsim/regions.rs"]
 mod regions;
 #[path = "madsim/reopen.rs"]
@@ -56,10 +58,13 @@ struct Kept {
     /// Of how many hosts, 1 to it, all serving their peers and asking each other: every host given
     /// the same list, itself among them, so that each finds a part's owner the same.
     peers: Option<u8>,
+    /// Whether the host opens a local disk part cache (`CLADEFSD_PART_CACHE`), even without peers.
+    part_cache: bool,
     /// Whether they keep ephemeral cells (doc-25).
     ephemeral: bool,
-    /// cladefs: of hosts with peers, how many directories their part caches keep their shards in
-    /// beyond the first, each a disk of a JBOD of its own (`CLADEFSD_PART_CACHE`, board 15001).
+    /// cladefs: of hosts with a part cache, how many directories their part caches keep their
+    /// shards in beyond the first, each a disk of a JBOD of its own (`CLADEFSD_PART_CACHE`,
+    /// board 15001).
     more_shards: u8,
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
@@ -68,27 +73,38 @@ struct Kept {
 
 impl Kept {
     /// Nothing more.
-    const NONE: Self = Self { peers: None, ephemeral: false, more_shards: 0, cache_bytes: None };
+    const NONE: Self = Self {
+        peers: None,
+        part_cache: false,
+        ephemeral: false,
+        more_shards: 0,
+        cache_bytes: None,
+    };
+
+    /// Local disk part cache without peer sharing.
+    const fn part_cache() -> Self {
+        Self { part_cache: true, ..Self::NONE }
+    }
 
     /// Of `count` hosts, peers serving each other parts of the bucket's objects (TASK-406.2).
     const fn peers(count: u8) -> Self {
-        Self { peers: Some(count), ..Self::NONE }
+        Self { peers: Some(count), part_cache: true, ..Self::NONE }
     }
 
     /// Of `count` hosts, peers keeping ephemeral cells.
     fn ephemeral(count: u8) -> Self {
-        Self { peers: Some(count), ephemeral: true, ..Self::NONE }
+        Self { peers: Some(count), part_cache: true, ephemeral: true, ..Self::NONE }
     }
 
     /// cladefs: the directories of the part cache's shards of a host whose root is `root`, if it
     /// keeps one: each a disk of its own ([`host_fs::faults::kill_disk`] kills one alone).
     fn shards(&self, root: &Path) -> Vec<PathBuf> {
-        match self.peers {
-            None => Vec::new(),
-            Some(_) => std::iter::once(root.join("cache"))
-                .chain((1..=self.more_shards).map(|shard| root.join(format!("cache{shard}"))))
-                .collect(),
+        if !self.part_cache && self.peers.is_none() {
+            return Vec::new();
         }
+        std::iter::once(root.join("cache"))
+            .chain((1..=self.more_shards).map(|shard| root.join(format!("cache{shard}"))))
+            .collect()
     }
 }
 
@@ -168,8 +184,6 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
     if let Some(peers) = peers {
         let peers: Vec<String> =
             peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
-        let shards: Vec<String> =
-            kept.shards(root).iter().map(|shard| shard.display().to_string()).collect();
         vars.extend([
             ("CLADEFSD_PEER_ADDRESS", SocketAddr::new(ip, PEERS).to_string()),
             ("CLADEFSD_PEERS", peers.join(",")),
@@ -179,8 +193,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
                 "CLADEFSD_PEER_TLS",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls").to_owned(),
             ),
-            ("CLADEFSD_PART_CACHE", shards.join(":")),
         ]);
+    }
+    let shards = kept.shards(root);
+    if !shards.is_empty() {
+        let shards: Vec<String> = shards.iter().map(|shard| shard.display().to_string()).collect();
+        vars.push(("CLADEFSD_PART_CACHE", shards.join(":")));
         if let Some(bytes) = kept.cache_bytes {
             vars.push(("CLADEFSD_PART_CACHE_BYTES", bytes.to_string()));
         }
