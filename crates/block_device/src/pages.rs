@@ -268,9 +268,6 @@ struct Tree {
     tick: u64,
     /// Maximum cached nodes retained after a lookup/visit/apply completes.
     max_nodes: usize,
-    /// Monotonic generation bumped on every committed root replacement ([`Pages::apply`]) so
-    /// unlocked snapshot reads can merge newly loaded nodes back only if the tree is unchanged.
-    generation: u64,
 }
 
 impl Tree {
@@ -358,6 +355,19 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
+        let _ = self.load_checked(device, places, || true).await?;
+        Ok(())
+    }
+
+    /// Variant of [`Tree::load`] that invokes `should_continue` before each level of device reads
+    /// and returns `Ok(None)` if aborted early, or `Ok(Some(blocks_read))` with the count of
+    /// actual device block reads performed (review 387 finding 2335).
+    async fn load_checked(
+        &mut self,
+        device: &dyn Device,
+        places: impl IntoIterator<Item = Place>,
+        mut should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<usize>, Error> {
         let now = self.next_tick();
         let mut wanted: Option<BTreeSet<Place>> = None;
         for place in places {
@@ -378,12 +388,21 @@ impl Tree {
             }
         }
         let Some(wanted) = wanted else {
-            return Ok(());
+            return Ok(Some(0));
         };
+        let mut blocks_read = 0usize;
         for level in (1..=self.height()).rev() {
             let reads: Vec<(u64, Option<Ref>)> = (wanted.range((level, 0)..=(level, u64::MAX)))
                 .map(|&(_, index)| (index, self.at((level, index))))
                 .collect();
+            if reads.is_empty() {
+                continue;
+            }
+            if !should_continue() {
+                return Ok(None);
+            }
+            let level_reads = reads.iter().filter(|(_, at)| at.is_some()).count();
+            blocks_read = blocks_read.saturating_add(level_reads);
             let (block_size, fanout) = (self.block_size, self.fanout);
             let children = self.counts[level as usize - 1];
             let mut read = futures::stream::iter(reads)
@@ -407,7 +426,7 @@ impl Tree {
                 }
             }
         }
-        Ok(())
+        Ok(Some(blocks_read))
     }
 
     /// Visits allocated places on paths to `chunks`, top down, each level in order: reading the
@@ -702,7 +721,6 @@ impl Pages {
             node_pool: Vec::new(),
             tick: 0,
             max_nodes: MAX_CACHED_NODES,
-            generation: 0,
         };
         Ok(Self {
             committed: root.clone(),
@@ -818,7 +836,6 @@ impl Pages {
             node_pool: Vec::new(),
             tick: 0,
             max_nodes: self.tree.max_nodes,
-            generation: self.tree.generation,
         };
         let mut extents = BTreeSet::new();
         tree.visit(device, 0..u64::MAX, |_, at| {
@@ -1039,9 +1056,9 @@ impl Pages {
     }
 
     /// Snapshots the committed tree root plus any already-cached nodes along the paths to `chunks`
-    /// so [`TreeSnapshot::runs`] can load missing tree nodes without holding `BlockDevice`'s mutex
-    /// across device I/O (board 15559, review 380 finding 2300).
-    pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>) -> TreeSnapshot {
+    /// so [`TreeSnapshot::runs_checked`] can load missing tree nodes without holding
+    /// `BlockDevice`'s mutex across device I/O (board 15559, review 380 finding 2300).
+    pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>, epoch: u64) -> TreeSnapshot {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
@@ -1073,16 +1090,17 @@ impl Pages {
                 node_pool: Vec::new(),
                 tick: 0,
                 max_nodes: usize::MAX,
-                generation: self.tree.generation,
             },
             preloaded,
+            epoch,
         }
     }
 
-    /// Merges tree nodes loaded by an unlocked [`TreeSnapshot::runs`] back into `self.tree` if the
-    /// committed root generation has not changed since the snapshot was taken.
+    /// Merges tree nodes loaded by an unlocked [`TreeSnapshot`] back into `self.tree` (caller
+    /// must verify `Inner::tree_epoch == loaded.epoch` under `BlockDevice::inner`; review 387
+    /// finding 2327).
     pub(crate) fn merge_loaded_nodes(&mut self, loaded: LoadedNodes) {
-        if self.tree.generation != loaded.generation || loaded.nodes.is_empty() {
+        if loaded.nodes.is_empty() {
             return;
         }
         let now = self.tree.next_tick();
@@ -1936,7 +1954,6 @@ impl Pages {
             }
         }
         (tree.top, tree.counts) = (root.top, counts);
-        tree.generation = tree.generation.wrapping_add(1);
         tree.trim();
         self.committed = root;
         self.cut = n;
@@ -2021,30 +2038,41 @@ fn runs_from_tree(tree: &Tree, chunks: Range<u64>) -> Extents {
 pub(crate) struct TreeSnapshot {
     tree: Tree,
     preloaded: BTreeSet<Place>,
+    epoch: u64,
 }
 
-/// Tree nodes loaded during an unlocked [`TreeSnapshot::runs`] call, tagged with the committed
-/// root generation so they can be merged back into [`Pages::tree`] if no commit replaced it.
+/// Tree nodes loaded during an unlocked [`TreeSnapshot::runs_checked`] call, tagged with
+/// `Inner::tree_epoch` so they are merged back only if no commit, stage, or rollback replaced the
+/// tree meanwhile (review 387 finding 2327).
 pub(crate) struct LoadedNodes {
-    generation: u64,
+    pub(crate) epoch: u64,
     nodes: HashMap<Place, Node>,
 }
 
 impl TreeSnapshot {
-    pub(crate) async fn runs(
+    pub(crate) async fn runs_checked(
         mut self,
         device: &dyn Device,
         chunks: Range<u64>,
-    ) -> Result<(Extents, LoadedNodes), Error> {
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<(Extents, LoadedNodes, usize)>, Error> {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
-        if !known.is_empty() {
+        let blocks_read = if !known.is_empty() {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
-            self.tree.load(device, nodes.map(|index| (1, index))).await?;
-        }
+            let Some(read) = self
+                .tree
+                .load_checked(device, nodes.map(|index| (1, index)), should_continue)
+                .await?
+            else {
+                return Ok(None);
+            };
+            read
+        } else {
+            0
+        };
         let runs = runs_from_tree(&self.tree, chunks);
-        let generation = self.tree.generation;
         let preloaded = self.preloaded;
         let nodes = self
             .tree
@@ -2053,7 +2081,7 @@ impl TreeSnapshot {
             .filter(|(place, _)| !preloaded.contains(place))
             .map(|(place, (_, node))| (place, node))
             .collect();
-        Ok((runs, LoadedNodes { generation, nodes }))
+        Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes }, blocks_read)))
     }
 }
 

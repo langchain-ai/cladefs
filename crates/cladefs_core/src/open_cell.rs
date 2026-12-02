@@ -1688,6 +1688,43 @@ impl OpenCell {
         Ok(Some((cached, within - offset)))
     }
 
+    /// Speculative lookahead variant of [`OpenCell::extent_for_list`]: resolves or creates the
+    /// `CachedExtent` without ever triggering an unbudgeted tenant-to-public promotion copy
+    /// (review 387 finding 2335).
+    pub fn extent_for_lookahead(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
+        self.halt.check()?;
+        let extent_len = match self.local.extent(extent).map_err(errno)? {
+            Some((_, true)) => return Err(refuse_open_map(extent)),
+            Some((len, false)) => len,
+            None => return Err(Errno::ENOENT),
+        };
+        let unit = crate::dax::map_unit();
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let cached_in = match self.arenas.public_reach(&self.local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(self.arenas.of(extent)),
+        };
+        let Some(cached) = self.host.cache().cached_for_lookahead(
+            &self.local,
+            cached_in,
+            Some(self.fetcher()),
+            extent,
+            extent_len,
+        ) else {
+            return Ok(None);
+        };
+        let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
+        Ok(Some((cached, within - offset)))
+    }
+
     /// cladefs: maps each of `mappings`, in order, as [`OpenCell::map`] or
     /// [`OpenCell::map_zeros_at`] would, in one change of the window (`MAP_MANY`): the first
     /// that fails fails the call, those before it mapped. A snapshot's window's mappings

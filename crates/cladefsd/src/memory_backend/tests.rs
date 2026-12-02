@@ -4873,15 +4873,35 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         "expected >= 2 resolved cold faults recorded in queue histogram"
     );
 
-    // Review 380 finding 2292: evicting an already-mapped extent part before a commit copies it
-    // via `process_vm_readv` must resolve the nested fault synchronously without deadlocking.
-    if let Ok(Some((cached0, _))) = disk_cell.try_extent_for_list_hot(eid0, 0, ps) {
-        let _ = cached0.evict();
-    }
-    assert_eq!(
-        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![0..ps])),
-        Ok(())
-    );
+    // Review 380 finding 2292 + review 387 finding 2340: require actual eviction of node 0's
+    // already-mapped extent part, observe the real storage refill triggered by `process_vm_readv`
+    // inside `commit_dirty`, and bound completion so a nested-fault deadlock fails fast.
+    let (cached0, _) = disk_cell
+        .try_extent_for_list_hot(eid0, 0, ps)
+        .unwrap()
+        .expect("node 0 extent must be cached before eviction");
+    assert!(cached0.evict() > 0, "expected node 0 part eviction before commit_dirty");
+    drop(cached0);
+    let (copy_fill_rx, copy_release_tx, _clear0) =
+        cladefs_core::cache::test_hooks::on_read_part(eid0, 0);
+    let rt_commit = runtime.clone();
+    let win_commit = window.clone();
+    let cell_commit = disk_cell.clone();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let commit_thread = std::thread::spawn(move || {
+        let res = rt_commit.block_on(win_commit.commit_dirty("root", cell_commit, vec![0..ps]));
+        let _ = commit_tx.send(res);
+    });
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), copy_fill_rx).await })
+        .expect("commit_dirty did not trigger expected cold refill on evicted page 0")
+        .unwrap();
+    copy_release_tx.send(()).unwrap();
+    let commit_res = commit_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("commit_dirty deadlocked on nested evicted-page copy fault");
+    commit_thread.join().unwrap();
+    assert_eq!(commit_res, Ok(()));
 
     assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell)), Ok(()));
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
@@ -4891,7 +4911,8 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
 /// board 15559: Host-side sequential `BlockDevice` node lookahead warms subsequent logical nodes
 /// into `ExtentCache` across 2 MiB extent boundaries without blocking `Vm::run`, is immediately
 /// suppressed whenever the memory governor reports pressure, and drops all cell references before
-/// `detach_disk` returns (review 380 findings 2299 & 2305).
+/// `detach_disk` returns even while lookahead work is in flight (review 380 #2299/#2305,
+/// review 387 #2339).
 #[test]
 fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     use std::os::fd::AsFd;
@@ -4906,17 +4927,20 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     // 10 logical nodes (~6.8 MiB) written as distinct 1-node chunks so sequential reads cross
     // multiple extent boundaries (> 2 MiB max_extent_blocks).
     let disk_size = 10 * nb;
-    let eid3 = seed_disk_cell(&disk_path, disk_size, |blocks| {
+    let (eid3, eid9) = seed_disk_cell(&disk_path, disk_size, |blocks| {
         for n in 0..10u64 {
             blocks.write(n * nb, &vec![(0x50 + n) as u8; ps as usize]).unwrap();
             blocks.flush().unwrap();
         }
-        match blocks.runs(3 * nb, ps).unwrap().into_iter().next() {
-            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
-                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+        let extent_at = |off: u64| -> cladefs_core::ExtentId {
+            match blocks.runs(off, ps).unwrap().into_iter().next() {
+                Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                    cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+                }
+                other => panic!("expected extent at {off:#x}, got {other:?}"),
             }
-            other => panic!("expected extent for node 3, got {other:?}"),
-        }
+        };
+        (extent_at(3 * nb), extent_at(9 * nb))
     });
 
     let tenant = default_tenant().unwrap();
@@ -4925,6 +4949,9 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
         .unwrap();
+    // Capture exact baseline strong count BEFORE cloning `disk_cell` or attaching to `Vm`
+    // (review 387 finding 2339).
+    let baseline_refs = std::sync::Arc::strong_count(disk_embedded.open_cell());
     let disk_cell = disk_embedded.open_cell().clone();
     runtime
         .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
@@ -5010,17 +5037,24 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     );
     drop(_reset);
 
-    // Review 380 finding 2299: `detach_disk` must fence and drop every lookahead strong reference
-    // before replying so `OpenCell` strong count immediately returns to baseline.
-    let expected_refs = std::sync::Arc::strong_count(&disk_embedded.open_cell().clone());
+    // Review 380 #2299 + review 387 #2339: trigger an active in-flight lookahead for node 9, hold
+    // it inside `StoredExtent::fill`, detach the disk while lookahead is still active, and assert
+    // exact equality with `baseline_refs` immediately after `detach_disk` returns.
+    let (started9_rx, release9_tx, _clear9) =
+        cladefs_core::cache::test_hooks::on_read_part(eid9, 0);
+    assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started9_rx).await })
+        .expect("sequential fault on node 8 did not launch lookahead read for node 9")
+        .unwrap();
     assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell.clone())), Ok(()));
     drop(disk_cell);
-    // Only `disk_embedded` (and the temp clone in `strong_count`) should hold the cell now.
-    let refs_after = std::sync::Arc::strong_count(disk_embedded.open_cell());
-    assert!(
-        refs_after < expected_refs,
-        "expected detach_disk to drop all disk/lookahead OpenCell refs (before={expected_refs}, after={refs_after})"
+    assert_eq!(
+        std::sync::Arc::strong_count(disk_embedded.open_cell()),
+        baseline_refs,
+        "detach_disk leaked an OpenCell reference from an active lookahead task"
     );
+    let _ = release9_tx.send(());
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, Duration::from_secs(30)).unwrap();
 }

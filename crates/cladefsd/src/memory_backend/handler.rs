@@ -62,11 +62,14 @@ const MAX_LOOKAHEAD_INFLIGHT: usize = 2;
 #[cfg(target_os = "linux")]
 const MAX_LOOKAHEAD_BYTES: u64 = 8 << 20;
 
-/// Maximum distinct physical cache parts warmed by one sequential `BlockDevice` node lookahead
-/// trigger so short fragmented runs cannot multiply speculative fills past [`MAX_LOOKAHEAD_BYTES`]
-/// (review 380 finding 2301).
-#[cfg(target_os = "linux")]
-const MAX_LOOKAHEAD_PARTS: usize = (MAX_LOOKAHEAD_BYTES / extent_frame::PART) as usize;
+/// Shared progress watermark between [`DiskLookahead`] and its active background workers so
+/// aborted, suppressed, or budget-truncated workers roll back any unprocessed tail of their
+/// planned window (review 387 finding 2337).
+#[derive(Default)]
+struct LookaheadProgress {
+    warmed_end: u64,
+    generation: u64,
+}
 
 /// Sequential logical-node lookahead tracker for `RegionKind::Disk` (board 15559).
 /// Doubles the lookahead window (`1 -> 2 -> 4 -> 8` nodes) on consecutive sequential node faults
@@ -75,7 +78,7 @@ const MAX_LOOKAHEAD_PARTS: usize = (MAX_LOOKAHEAD_BYTES / extent_frame::PART) as
 struct DiskLookahead {
     last_node: Option<u64>,
     window: u64,
-    warmed_end: u64,
+    progress: Arc<Mutex<LookaheadProgress>>,
 }
 
 impl DiskLookahead {
@@ -83,19 +86,21 @@ impl DiskLookahead {
 
     /// Advances sequential observation for a fault on logical `node` (within `0..max_nodes`) and
     /// returns the candidate range of subsequent logical nodes to warm into `ExtentCache` without
-    /// advancing `warmed_end` until admission succeeds ([`Self::commit_warmed`]; review 380 #2303).
+    /// advancing `warmed_end` until admission succeeds ([`Self::admit_window`]; review 380 #2303).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn plan_fault(&mut self, node: u64, max_nodes: u64) -> Range<u64> {
         let sequential = self.last_node.is_some_and(|prev| node == prev.saturating_add(1));
         self.last_node = Some(node);
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         if !sequential {
             self.window = 0;
-            self.warmed_end = 0;
+            progress.warmed_end = 0;
+            progress.generation = progress.generation.wrapping_add(1);
             return 0..0;
         }
         self.window =
             if self.window == 0 { 1 } else { self.window.saturating_mul(2).min(Self::MAX_WINDOW) };
-        let start = node.saturating_add(1).max(self.warmed_end);
+        let start = node.saturating_add(1).max(progress.warmed_end);
         let end = node.saturating_add(1).saturating_add(self.window).min(max_nodes);
         if start >= end {
             return 0..0;
@@ -103,16 +108,22 @@ impl DiskLookahead {
         start..end
     }
 
-    /// Marks `..end` as admitted for lookahead after governor and concurrency checks pass.
+    /// Reserves `..end` as queued after governor and concurrency checks pass, returning the
+    /// progress generation so the worker can roll back any unprocessed tail on early exit
+    /// (review 387 finding 2337).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn commit_warmed(&mut self, end: u64) {
-        self.warmed_end = self.warmed_end.max(end);
+    fn admit_window(&mut self, end: u64) -> u64 {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.warmed_end = progress.warmed_end.max(end);
+        progress.generation
     }
 
     fn reset(&mut self) {
         self.last_node = None;
         self.window = 0;
-        self.warmed_end = 0;
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.warmed_end = 0;
+        progress.generation = progress.generation.wrapping_add(1);
     }
 }
 
@@ -630,7 +641,14 @@ struct LookaheadTracker {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct LookaheadTrackerState {
-    inflight: usize,
+    /// Active lookahead async tasks that may hold upgraded `Arc<BlockDevice>` / `Arc<OpenCell>`:
+    /// `abort_and_wait` fences until `tasks == 0` before `detach_disk` replies (review 380 #2299).
+    tasks: usize,
+    /// Active concurrency credits spanning both the lookahead task AND every dispatched pager
+    /// `read_part` fill (which holds no `BlockDevice` / `OpenCell`), so aborting/resetting cannot
+    /// release the concurrency slot until in-flight pager fills actually complete (review 387
+    /// finding 2336).
+    credits: usize,
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -639,10 +657,11 @@ impl LookaheadTracker {
     fn try_enter(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.handles.retain(|h| !h.is_finished());
-        if state.inflight >= MAX_LOOKAHEAD_INFLIGHT {
+        if state.tasks >= MAX_LOOKAHEAD_INFLIGHT || state.credits >= MAX_LOOKAHEAD_INFLIGHT {
             return false;
         }
-        state.inflight += 1;
+        state.tasks += 1;
+        state.credits += 1;
         true
     }
 
@@ -652,12 +671,17 @@ impl LookaheadTracker {
         state.handles.push(handle);
     }
 
-    fn leave(&self) {
+    fn leave_task(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.inflight = state.inflight.saturating_sub(1);
-        if state.inflight == 0 {
+        state.tasks = state.tasks.saturating_sub(1);
+        if state.tasks == 0 {
             self.idle.notify_all();
         }
+    }
+
+    fn leave_credit(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.credits = state.credits.saturating_sub(1);
     }
 
     fn abort_all(&self) {
@@ -672,7 +696,7 @@ impl LookaheadTracker {
         for handle in state.handles.drain(..) {
             handle.abort();
         }
-        while state.inflight > 0 {
+        while state.tasks > 0 {
             state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -1140,7 +1164,6 @@ enum ColdOutcome {
 #[cfg(target_os = "linux")]
 struct PendingColdFault {
     index: usize,
-    node: Option<u64>,
     wake: Range<u64>,
     work: ColdWork,
     admitted_at: Instant,
@@ -1149,14 +1172,10 @@ struct PendingColdFault {
 
 #[cfg(target_os = "linux")]
 impl PendingColdFault {
-    fn covers(&self, index: usize, address: u64, node: Option<u64>) -> bool {
-        if self.index != index {
-            return false;
-        }
-        if self.wake.contains(&address) {
-            return true;
-        }
-        node.is_some() && self.node == node
+    /// Coalesces strictly by effective wake range so a 1-page `BringIn` or `ReadBackingPage` can
+    /// never swallow a sibling page's fault in the same node (review 387 finding 2324).
+    fn covers(&self, index: usize, address: u64) -> bool {
+        self.index == index && self.wake.contains(&address)
     }
 }
 
@@ -1232,9 +1251,11 @@ struct Vm {
     #[cfg(target_os = "linux")]
     inflight_faults: HashMap<u64, PendingColdFault>,
     /// Cold faults deferred when `inflight_faults` is at [`MAX_INFLIGHT_COLD_FAULTS`] so `Vm::run`
-    /// keeps serving hot faults without blocking (review 380 finding 2296).
+    /// keeps serving hot faults without blocking (review 380 finding 2296). Stores the effective
+    /// wake range alongside each fault so deduplication never swallows sibling pages (review 387
+    /// finding 2324).
     #[cfg(target_os = "linux")]
-    deferred_cold_faults: std::collections::VecDeque<(Fault, Instant)>,
+    deferred_cold_faults: std::collections::VecDeque<(Fault, Range<u64>, Instant)>,
     /// Set to `true` in `Vm::drop` before aborting cold tasks so aborted guards do not ring `bell`
     /// during teardown, while real task panics still deliver an error completion (findings 2295 &
     /// 2310).
@@ -1833,7 +1854,9 @@ impl Vm {
         };
         #[cfg(target_os = "linux")]
         {
-            self.drain_inflight_faults()?;
+            if !self.drain_inflight_faults()? {
+                return Ok(Err(Errno::EIO));
+            }
             self.drain_disk(index)?;
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
@@ -1940,7 +1963,9 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
-        self.drain_inflight_faults()?;
+        if !self.drain_inflight_faults()? {
+            return Ok(Err(Errno::EIO));
+        }
         self.harvest_disk_outcomes(index)?;
         let (disk_id, blocks, disk_size, nb, commit_gen, dirty, pending_discards_empty, budget) = {
             let disk = self.regions[index].disk_mut().expect("disk verified above");
@@ -2228,6 +2253,9 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+            while let Some(fault) = self.pending_faults.pop_front() {
+                self.fault_sync(fault)?;
+            }
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
@@ -2239,7 +2267,8 @@ impl Vm {
 
     /// Waits for `pred` on the async flush worker's shared state while continuing to serve
     /// `userfaultfd` faults synchronously (so nested barrier waits cannot admit new async cold
-    /// faults after `drain_inflight_faults`; review 380 findings 2292 & 2294).
+    /// faults after `drain_inflight_faults` and never strand buffered `pending_faults`; review 380
+    /// findings 2292 & 2294, review 387 finding 2325).
     #[cfg(target_os = "linux")]
     fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), String>
     where
@@ -2249,6 +2278,9 @@ impl Vm {
             return Ok(());
         };
         wait_for_flush_with(&shared, pred, |bell| {
+            while let Some(fault) = self.pending_faults.pop_front() {
+                self.fault_sync(fault)?;
+            }
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
@@ -2619,7 +2651,9 @@ impl Vm {
             test_hooks::notify_discard_barrier_entered(
                 self.regions[index].described.base_host_virt_addr,
             );
-            self.drain_inflight_faults()?;
+            if !self.drain_inflight_faults()? {
+                return Ok(Err(Errno::EIO));
+            }
             self.drain_disk(index)?;
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
@@ -2904,7 +2938,9 @@ impl Vm {
         // and drain queued async `Ordered` commits before dropping `Disk` and replying.
         #[cfg(target_os = "linux")]
         {
-            self.drain_inflight_faults()?;
+            if !self.drain_inflight_faults()? {
+                return Ok(Err(Errno::EIO));
+            }
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.stop_and_wait_lookahead();
             }
@@ -2969,9 +3005,20 @@ impl Vm {
             }
             #[cfg(target_os = "linux")]
             if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS
-                && let Some((fault, admitted_at)) = self.deferred_cold_faults.pop_front()
+                && let Some((fault, _wake, admitted_at)) = self.deferred_cold_faults.pop_front()
             {
-                self.fault_inner(fault, true, admitted_at)?;
+                let inflight_before = self.inflight_faults.len();
+                let deferred_before = self.deferred_cold_faults.len();
+                let res = self.fault_inner(fault, true, admitted_at);
+                // Record latency if the deferred fault resolved synchronously (e.g. became hot or
+                // failed) rather than spawning or re-deferring (review 387 finding 2338).
+                if res.is_err()
+                    || (self.inflight_faults.len() == inflight_before
+                        && self.deferred_cold_faults.len() == deferred_before)
+                {
+                    crate::metrics::record_uffd_fault_queue(admitted_at.elapsed(), res.is_err());
+                }
+                res?;
                 continue;
             }
             if let Ok(req) = self.swaps.try_recv() {
@@ -3170,7 +3217,12 @@ impl Vm {
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
     fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        self.drain_inflight_faults()?;
+        if !self.drain_inflight_faults()? {
+            // VM disconnected during drain: drop `req` so `pause_for_swap` sees backend exit
+            // without releasing `self.memory` while workers could still be unwinding (review 387
+            // finding 2330).
+            return Ok(());
+        }
         // Hold placement-aware cache identity for this cell BEFORE closing `self.memory` so an
         // unrelated closed cell's `forget()` cannot revoke our still-mapped `CachedExtent`s during
         // the pause, while a shred of this cell still revokes them and is caught on resume
@@ -3416,7 +3468,8 @@ impl Vm {
             // A window's: of a page a file entry maps, as its zeros and nothing fault nowhere.
             // One a change remapped since the fault finds its new mapping, woken.
             if allow_async {
-                if self.inflight_covers(index, address, None) {
+                let wake = address..address + ps;
+                if self.inflight_covers(index, address) {
                     return Ok(());
                 }
                 let fetches = self.missing_piece_fetches(index, &[(offset, ps)]);
@@ -3424,28 +3477,20 @@ impl Vm {
                     return self.admit_or_defer_bring_in(
                         fault,
                         index,
-                        None,
                         vec![(offset, ps)],
-                        address..address + ps,
+                        wake,
                         fetches,
                         admitted_at,
                     );
                 }
-                if let Some((rem_off, rem_len)) = self.try_install_present(index, offset, ps)? {
-                    let fetches = self.missing_piece_fetches(index, &[(rem_off, rem_len)]);
-                    if !fetches.is_empty() {
-                        return self.admit_or_defer_bring_in(
-                            fault,
-                            index,
-                            None,
-                            vec![(rem_off, rem_len)],
-                            address..address + ps,
-                            fetches,
-                            admitted_at,
-                        );
-                    }
-                    // Part became present again concurrently; complete install synchronously.
-                    self.install(index, rem_off, rem_len)?;
+                if !self.try_install_all_or_requeue(
+                    index,
+                    vec![(offset, ps)],
+                    wake,
+                    admitted_at,
+                    Some(fault),
+                )? {
+                    return Ok(());
                 }
             } else {
                 self.install(index, offset, ps)?;
@@ -3454,7 +3499,7 @@ impl Vm {
         }
         let node = self.node_of(index, offset);
         let woken = if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
-            if allow_async && self.inflight_covers(index, address, Some(node)) {
+            if allow_async && self.inflight_covers(index, address) {
                 return Ok(());
             }
             let has_piece = self.regions[index]
@@ -3464,32 +3509,26 @@ impl Vm {
                 .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len);
             if has_piece {
                 if allow_async {
+                    let wake = address..address + ps;
                     let fetches = self.missing_piece_fetches(index, &[(offset, ps)]);
                     if !fetches.is_empty() {
                         return self.admit_or_defer_bring_in(
                             fault,
                             index,
-                            Some(node),
                             vec![(offset, ps)],
-                            address..address + ps,
+                            wake,
                             fetches,
                             admitted_at,
                         );
                     }
-                    if let Some((rem_off, rem_len)) = self.try_install_present(index, offset, ps)? {
-                        let fetches = self.missing_piece_fetches(index, &[(rem_off, rem_len)]);
-                        if !fetches.is_empty() {
-                            return self.admit_or_defer_bring_in(
-                                fault,
-                                index,
-                                Some(node),
-                                vec![(rem_off, rem_len)],
-                                address..address + ps,
-                                fetches,
-                                admitted_at,
-                            );
-                        }
-                        self.install(index, rem_off, rem_len)?;
+                    if !self.try_install_all_or_requeue(
+                        index,
+                        vec![(offset, ps)],
+                        wake,
+                        admitted_at,
+                        Some(fault),
+                    )? {
+                        return Ok(());
                     }
                 } else {
                     self.install(index, offset, ps)?;
@@ -3503,7 +3542,6 @@ impl Vm {
                     return self.admit_or_defer_read_backing_page(
                         fault,
                         index,
-                        node,
                         offset,
                         address..address + ps,
                         admitted_at,
@@ -3533,7 +3571,7 @@ impl Vm {
             }
             Some(address..address + ps)
         } else if allow_async {
-            if self.inflight_covers(index, address, Some(node)) {
+            if self.inflight_covers(index, address) {
                 return Ok(());
             }
             // Fast hot path: if every tree leaf, extent cache entry, and cache part covering this
@@ -4045,7 +4083,9 @@ impl Vm {
         // persist-time faults or `keep_private` scan memory or read disk `BlockDevice`s.
         #[cfg(target_os = "linux")]
         {
-            self.drain_inflight_faults()?;
+            if !self.drain_inflight_faults()? {
+                return Ok(());
+            }
             self.drain_all_disks()?;
         }
         let committed = self.keep_private(asked).and_then(|kept| {
@@ -4487,42 +4527,69 @@ impl Vm {
         fetches
     }
 
-    /// Returns `true` if any in-flight asynchronous cold fault already covers `(index, address)`
-    /// or `(index, node)`, so duplicate vCPU faults can coalesce onto its `UFFDIO_WAKE` without
-    /// consuming another slot (review 380 finding 2296).
+    /// Returns `bring_in` futures for every distinct part in `ranges` of region `index`
+    /// unconditionally (used when `try_install_present` observed a concurrent eviction race so we
+    /// always requeue asynchronously rather than calling sync `block_on`; review 387 #2332).
     #[cfg(target_os = "linux")]
-    fn inflight_covers(&self, index: usize, address: u64, node: Option<u64>) -> bool {
-        self.inflight_faults.values().any(|p| p.covers(index, address, node))
+    fn piece_bring_in_fetches(
+        &self,
+        index: usize,
+        ranges: &[(u64, u64)],
+    ) -> Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>> {
+        let ps = page_size();
+        let region = &self.regions[index];
+        let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
+        let mut fetches = Vec::new();
+        for &(offset, len) in ranges {
+            let mut at = offset;
+            while at < offset + len {
+                let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
+                    at += ps;
+                    continue;
+                };
+                if at >= piece_offset + piece.len {
+                    at += ps;
+                    continue;
+                }
+                let end = (offset + len).min(piece_offset + piece.len);
+                let mut page = piece.page + (at - piece_offset) / ps;
+                let end_page = piece.page + (end - piece_offset).div_ceil(ps);
+                while page < end_page {
+                    let step = piece.cached.brought_in_with(page);
+                    if seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
+                        fetches.push(piece.cached.clone().bring_in(page));
+                    }
+                    page = page.saturating_add(step);
+                }
+                at = end;
+            }
+        }
+        fetches
+    }
+
+    /// Returns `true` if any in-flight asynchronous cold fault's effective `wake` range already
+    /// covers `(index, address)`, so duplicate vCPU faults coalesce onto its `UFFDIO_WAKE` without
+    /// consuming another slot or swallowing sibling pages (review 380 #2296, review 387 #2324).
+    #[cfg(target_os = "linux")]
+    fn inflight_covers(&self, index: usize, address: u64) -> bool {
+        self.inflight_faults.values().any(|p| p.covers(index, address))
     }
 
     #[cfg(target_os = "linux")]
-    fn deferred_covers(&self, index: usize, address: u64, node: Option<u64>) -> bool {
-        let ps = page_size();
-        let base = self.regions[index].described.base_host_virt_addr;
-        let end = base + self.regions[index].described.size as u64;
-        self.deferred_cold_faults.iter().any(|(f, _)| {
-            let addr = f.address & !(ps - 1);
-            if !(base..end).contains(&addr) {
-                return false;
-            }
-            if addr == address {
-                return true;
-            }
-            if let Some(target_node) = node
-                && self.regions[index].of_an_image()
-            {
-                return self.node_of(index, addr - base) == target_node;
-            }
-            false
-        })
+    fn deferred_covers(&self, address: u64) -> bool {
+        self.deferred_cold_faults.iter().any(|(_, wake, _)| wake.contains(&address))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn sync_vm_inflight_test_hook_count(&self, count: usize) {
+        for region in &self.regions {
+            test_hooks::set_vm_inflight(region.described.base_host_virt_addr, count);
+        }
     }
 
     #[cfg(all(test, target_os = "linux"))]
     fn sync_vm_inflight_test_hook(&self) {
-        let count = self.inflight_faults.len();
-        for region in &self.regions {
-            test_hooks::set_vm_inflight(region.described.base_host_virt_addr, count);
-        }
+        self.sync_vm_inflight_test_hook_count(self.inflight_faults.len());
     }
 
     /// Non-blocking hot-path image listing: succeeds with `Ok(Some(listing))` only when every
@@ -4673,6 +4740,13 @@ impl Vm {
         let host = |at: u64| described.base_host_virt_addr + (at - image_start);
         let wake = host(start)..host(end);
 
+        // Board 15559 + review 387 finding 2342: record sequential disk node faults at demand
+        // admission (never completion order, and including materialized nodes; coalesced retries
+        // already returned via `inflight_covers` above).
+        if self.regions[index].disk().is_some() {
+            self.maybe_spawn_disk_lookahead(index, node, node_bytes);
+        }
+
         if let Some(listing) = self.try_list_image_hot(index, from..to)? {
             let steps = self.lay_out(index, &listing.entries);
             if self.mappings(windows) > budget {
@@ -4692,6 +4766,14 @@ impl Vm {
                     )?;
                     return Ok(None);
                 }
+                // Fence all in-flight cold preparations before `map_node` -> `rewrite()` mutates
+                // the shared guest-RAM `BlockDevice` root (review 387 finding 2333).
+                if !self.drain_inflight_faults()? {
+                    return Ok(None);
+                }
+                if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
+                    return Ok(Some(wake));
+                }
                 return Ok(Some(self.map_node(index, node)?));
             }
             drop(steps);
@@ -4700,7 +4782,6 @@ impl Vm {
                 node,
                 from..to,
                 wake.clone(),
-                node_bytes,
                 listing,
                 admitted_at,
                 Some(fault),
@@ -4722,8 +4803,8 @@ impl Vm {
         Ok(None)
     }
 
-    /// Commits a prepared node `Listing` (`send_map`, `pieces`, `nodes`, `lazy_ranges`, lookahead)
-    /// and installs all resident pages without blocking on storage I/O. Returns `Ok(true)` if all
+    /// Commits a prepared node `Listing` (`send_map`, `pieces`, `nodes`, `lazy_ranges`) and
+    /// installs all resident pages without blocking on storage I/O. Returns `Ok(true)` if all
     /// pages were installed (caller should wake `wake`), or `Ok(false)` if an eviction raced
     /// before install and was re-enqueued asynchronously (review 380 finding 2298).
     #[cfg(target_os = "linux")]
@@ -4734,7 +4815,6 @@ impl Vm {
         node: u64,
         from_to: Range<u64>,
         wake: Range<u64>,
-        node_bytes: u64,
         listing: Listing,
         admitted_at: Instant,
         defer_fault: Option<Fault>,
@@ -4752,22 +4832,18 @@ impl Vm {
         if let Some(disk) = region.disk_mut() {
             disk.remove_lazy(from_to);
         }
-        if self.regions[index].disk().is_some() {
-            self.maybe_spawn_disk_lookahead(index, node, node_bytes);
-        }
-        self.try_install_all_or_requeue(index, Some(node), installs, wake, admitted_at, defer_fault)
+        self.try_install_all_or_requeue(index, installs, wake, admitted_at, defer_fault)
     }
 
     /// Attempts to install every `(offset, len)` range in `installs` using only already-present
     /// cache parts. If any part was evicted before `each_present` ran, re-enqueues the remaining
-    /// ranges asynchronously rather than calling `block_on(bring_in)` on `Vm::run` (review 380
-    /// finding 2298). Returns `Ok(true)` if everything installed cleanly, `Ok(false)` if
-    /// re-enqueued asynchronously.
+    /// ranges asynchronously without ever calling sync `block_on(bring_in)` on `Vm::run`
+    /// (review 380 finding 2298, review 387 finding 2332). Returns `Ok(true)` if everything
+    /// installed cleanly, `Ok(false)` if re-enqueued asynchronously.
     #[cfg(target_os = "linux")]
     fn try_install_all_or_requeue(
         &mut self,
         index: usize,
-        node: Option<u64>,
         installs: Vec<(u64, u64)>,
         wake: Range<u64>,
         admitted_at: Instant,
@@ -4783,13 +4859,23 @@ impl Vm {
                 let mut remaining = Vec::with_capacity(installs.len() - pos);
                 remaining.push((rem_off, rem_len));
                 remaining.extend_from_slice(&installs[pos + 1..]);
-                let fetches = self.missing_piece_fetches(index, &remaining);
+                let mut fetches = self.missing_piece_fetches(index, &remaining);
+                if fetches.is_empty() && retries == 0 {
+                    // Part raced back to present right after `try_install_present`; retry non-
+                    // blocking install once before forcing an async `bring_in` requeue.
+                    retries += 1;
+                    cur_off = rem_off;
+                    cur_len = rem_len;
+                    continue;
+                }
+                if fetches.is_empty() {
+                    fetches = self.piece_bring_in_fetches(index, &remaining);
+                }
                 if !fetches.is_empty() {
                     if let Some(fault) = defer_fault {
                         self.admit_or_defer_bring_in(
                             fault,
                             index,
-                            node,
                             remaining,
                             wake,
                             fetches,
@@ -4798,43 +4884,28 @@ impl Vm {
                     } else {
                         // Called from `finish_cold_fault` after removing `done.id`, so
                         // `inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS`.
-                        self.spawn_cold_bring_in(
-                            index,
-                            node,
-                            remaining,
-                            wake,
-                            fetches,
-                            admitted_at,
-                        );
+                        self.spawn_cold_bring_in(index, remaining, wake, fetches, admitted_at);
                     }
                     return Ok(false);
                 }
-                retries += 1;
-                if retries > 2 {
-                    // Thrashing race: install remaining synchronously to guarantee forward progress.
-                    for (r_off, r_len) in remaining {
-                        self.install(index, r_off, r_len)?;
-                    }
-                    return Ok(true);
-                }
-                cur_off = rem_off;
-                cur_len = rem_len;
+                // Piece disappeared concurrently (e.g. unmapped): nothing left to install here.
+                break;
             }
         }
         Ok(true)
     }
 
     /// Checks capacity before admitting a new asynchronous cold fault. When `inflight_faults` is
-    /// at [`MAX_INFLIGHT_COLD_FAULTS`], defers `fault` into `deferred_cold_faults` (up to
-    /// [`MAX_DEFERRED_COLD_FAULTS`]) without blocking `Vm::run` so unrelated hot faults proceed
-    /// immediately (review 380 findings 2293 & 2296). Returns `Ok(true)` if the caller should
-    /// spawn now, or `Ok(false)` if the fault was deferred or the VM disconnected (`gone`).
+    /// at [`MAX_INFLIGHT_COLD_FAULTS`], defers `fault` (alongside its effective `wake` range) into
+    /// `deferred_cold_faults` (up to [`MAX_DEFERRED_COLD_FAULTS`]) without blocking `Vm::run` so
+    /// unrelated hot faults proceed immediately (review 380 #2293 & #2296, review 387 #2324).
+    /// Returns `Ok(true)` if the caller should spawn now, or `Ok(false)` if the fault was deferred
+    /// or the VM disconnected (`gone`).
     #[cfg(target_os = "linux")]
     fn ensure_cold_slot_or_defer(
         &mut self,
         fault: Option<Fault>,
-        index: usize,
-        node: Option<u64>,
+        wake: &Range<u64>,
         admitted_at: Instant,
     ) -> Result<bool, String> {
         if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS {
@@ -4845,8 +4916,8 @@ impl Vm {
         {
             let ps = page_size();
             let address = fault.address & !(ps - 1);
-            if !self.deferred_covers(index, address, node) {
-                self.deferred_cold_faults.push_back((fault, admitted_at));
+            if !self.deferred_covers(address) {
+                self.deferred_cold_faults.push_back((fault, wake.clone(), admitted_at));
             }
             return Ok(false);
         }
@@ -4860,12 +4931,13 @@ impl Vm {
 
     /// Spawns a cold fault task with panic/unwind safety (`ColdFaultGuard`) and tracked
     /// `JoinHandle` so task panics cannot strand vCPUs or barriers and VM teardown cancels
-    /// outstanding waiter futures immediately (review 380 findings 2295 & 2310).
+    /// outstanding waiter futures immediately (review 380 #2295 & #2310). Publishes in-flight
+    /// counters BEFORE spawning the task so cross-thread observers never race task startup
+    /// (review 387 finding 2343).
     #[cfg(target_os = "linux")]
     fn insert_cold_task<F>(
         &mut self,
         index: usize,
-        node: Option<u64>,
         wake: Range<u64>,
         work: ColdWork,
         admitted_at: Instant,
@@ -4909,6 +4981,9 @@ impl Vm {
 
         let id = self.next_cold_id;
         self.next_cold_id = self.next_cold_id.wrapping_add(1).max(1);
+        crate::metrics::inc_uffd_faults_in_flight();
+        #[cfg(test)]
+        self.sync_vm_inflight_test_hook_count(self.inflight_faults.len() + 1);
         let guard = ColdFaultGuard {
             id,
             tx: self.cold_done_tx.clone(),
@@ -4921,28 +4996,23 @@ impl Vm {
             guard.send(result);
         });
         self.inflight_faults
-            .insert(id, PendingColdFault { index, node, wake, work, admitted_at, handle });
-        crate::metrics::inc_uffd_faults_in_flight();
-        #[cfg(test)]
-        self.sync_vm_inflight_test_hook();
+            .insert(id, PendingColdFault { index, wake, work, admitted_at, handle });
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     fn admit_or_defer_bring_in(
         &mut self,
         fault: Fault,
         index: usize,
-        node: Option<u64>,
         installs: Vec<(u64, u64)>,
         wake: Range<u64>,
         fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
         admitted_at: Instant,
     ) -> Result<(), String> {
-        if !self.ensure_cold_slot_or_defer(Some(fault), index, node, admitted_at)? {
+        if !self.ensure_cold_slot_or_defer(Some(fault), &wake, admitted_at)? {
             return Ok(());
         }
-        self.spawn_cold_bring_in(index, node, installs, wake, fetches, admitted_at);
+        self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at);
         Ok(())
     }
 
@@ -4950,7 +5020,6 @@ impl Vm {
     fn spawn_cold_bring_in(
         &mut self,
         index: usize,
-        node: Option<u64>,
         installs: Vec<(u64, u64)>,
         wake: Range<u64>,
         fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
@@ -4958,7 +5027,6 @@ impl Vm {
     ) {
         self.insert_cold_task(
             index,
-            node,
             wake,
             ColdWork::BringIn { installs },
             admitted_at,
@@ -4987,7 +5055,7 @@ impl Vm {
         materialize_only: bool,
         admitted_at: Instant,
     ) -> Result<(), String> {
-        if !self.ensure_cold_slot_or_defer(fault, index, Some(node), admitted_at)? {
+        if !self.ensure_cold_slot_or_defer(fault, &wake, admitted_at)? {
             return Ok(());
         }
         let (cell, blocks, image_start) = self.image_of(index);
@@ -5007,29 +5075,18 @@ impl Vm {
         let task_range = range.clone();
         self.insert_cold_task(
             index,
-            Some(node),
             wake,
             ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
             admitted_at,
             move || {
                 Box::pin(async move {
                     if materialize_only {
-                        let len = (task_range.end - task_range.start) as usize;
-                        let start = task_range.start;
-                        let bytes = tokio::task::spawn_blocking(move || {
-                            let mut bytes = vec![0u8; len];
-                            let read = blocks.read(start, &mut bytes).map_err(|err| {
-                                format!("reading disk node at {start:#x}: {err:#}")
-                            })?;
-                            if read != len {
-                                return Err(format!(
-                                    "{read} bytes of disk node at {start:#x}, of {len}"
-                                ));
-                            }
-                            Ok(bytes)
-                        })
-                        .await
-                        .map_err(|err| format!("joining disk node read: {err}"))??;
+                        // Pure async unlocked read (no `spawn_blocking`, no `BlockDevice` mutex
+                        // held across I/O, immediately cancellable on `Vm::drop`; review 387
+                        // findings 2329 & 2331).
+                        let bytes =
+                            read_image_bytes_async(cell, blocks, task_range, pending_discards)
+                                .await?;
                         return Ok(ColdOutcome::PreparedMaterialized(bytes));
                     }
                     let listing = prepare_node_listing(
@@ -5054,40 +5111,36 @@ impl Vm {
         &mut self,
         fault: Fault,
         index: usize,
-        node: u64,
         offset: u64,
         wake: Range<u64>,
         admitted_at: Instant,
     ) -> Result<(), String> {
-        if !self.ensure_cold_slot_or_defer(Some(fault), index, Some(node), admitted_at)? {
+        if !self.ensure_cold_slot_or_defer(Some(fault), &wake, admitted_at)? {
             return Ok(());
         }
         let ps = page_size();
-        let (_, blocks, image_start) = self.image_of(index);
+        let (cell, blocks, image_start) = self.image_of(index);
         let disk_id = self.regions[index].disk().map(|d| d.id);
-        let read_at = image_start + offset;
+        let read_range = image_start + offset..image_start + offset + ps;
+        let pending_discards: Vec<Range<u64>> = self.regions[index]
+            .disk()
+            .map(|d| {
+                d.pending_discards
+                    .iter()
+                    .filter(|r| r.end > read_range.start && r.start < read_range.end)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         self.insert_cold_task(
             index,
-            Some(node),
             wake,
             ColdWork::ReadBackingPage { offset, disk_id },
             admitted_at,
             move || {
                 Box::pin(async move {
-                    let bytes = tokio::task::spawn_blocking(move || {
-                        let mut page = vec![0u8; ps as usize];
-                        let read = blocks.read(read_at, &mut page).map_err(|err| {
-                            format!("reading backing page at {read_at:#x}: {err:#}")
-                        })?;
-                        if read != ps as usize {
-                            return Err(format!(
-                                "short read ({read} of {ps}) for backing page at {read_at:#x}"
-                            ));
-                        }
-                        Ok(page)
-                    })
-                    .await
-                    .map_err(|err| format!("joining backing page read: {err}"))??;
+                    let bytes =
+                        read_image_bytes_async(cell, blocks, read_range, pending_discards).await?;
                     Ok(ColdOutcome::BackingPage(bytes))
                 })
             },
@@ -5143,7 +5196,6 @@ impl Vm {
             (ColdWork::BringIn { installs }, ColdOutcome::BroughtIn) => self
                 .try_install_all_or_requeue(
                     index,
-                    pending.node,
                     installs,
                     pending.wake,
                     pending.admitted_at,
@@ -5186,6 +5238,14 @@ impl Vm {
                         )?;
                         return Ok(false);
                     }
+                    // Fence all other in-flight cold preparations before `map_node` -> `rewrite()`
+                    // mutates the shared guest-RAM `BlockDevice` root (review 387 finding 2333).
+                    if !self.drain_inflight_faults()? {
+                        return Ok(false);
+                    }
+                    if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
+                        return Ok(true);
+                    }
                     let _ = self.map_node(index, node)?;
                     return Ok(true);
                 }
@@ -5195,7 +5255,6 @@ impl Vm {
                     node,
                     from_to,
                     pending.wake,
-                    node_bytes,
                     listing,
                     pending.admitted_at,
                     None,
@@ -5282,32 +5341,56 @@ impl Vm {
     }
 
     /// Barrier fence: waits for all in-flight asynchronous cold UFFD page-ins to install and wake,
-    /// and synchronously resolves any deferred cold faults before any state-mutating operation
-    /// (`persist`, `commit_disk`, `discard_disk`, `resize_disk`, `detach_disk`, `handle_swap`;
-    /// board 15558, review 380 findings 2293, 2294, 2296).
+    /// and synchronously resolves any deferred cold faults (recording their end-to-end queue
+    /// latency; review 387 #2338) before any state-mutating operation (`persist`, `commit_disk`,
+    /// `discard_disk`, `resize_disk`, `detach_disk`, `handle_swap`, over-budget RAM rewrite).
+    /// Returns `Ok(true)` when fully fenced, or `Ok(false)` if the VM disconnected (`self.gone`),
+    /// aborting any remaining cold tasks before returning so callers never proceed on a partial
+    /// fence (review 380 #2293/#2294/#2296, review 387 #2330).
     #[cfg(target_os = "linux")]
-    fn drain_inflight_faults(&mut self) -> Result<(), String> {
+    fn drain_inflight_faults(&mut self) -> Result<bool, String> {
         while !self.inflight_faults.is_empty() {
             if !self.wait_one_cold_fault()? {
-                return Ok(());
+                self.abort_remaining_cold_faults();
+                return Ok(false);
             }
         }
-        while let Some((fault, _admitted_at)) = self.deferred_cold_faults.pop_front() {
+        while let Some((fault, _wake, admitted_at)) = self.deferred_cold_faults.pop_front() {
             if self.gone.load(Ordering::Acquire) {
-                return Ok(());
+                self.abort_remaining_cold_faults();
+                return Ok(false);
             }
-            self.fault_sync(fault)?;
+            let res = self.fault_sync(fault);
+            crate::metrics::record_uffd_fault_queue(admitted_at.elapsed(), res.is_err());
+            res?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn abort_remaining_cold_faults(&mut self) {
+        self.cold_cancelled.store(true, Ordering::Release);
+        if !self.inflight_faults.is_empty() {
+            let count = self.inflight_faults.len() as u64;
+            for (_, pending) in self.inflight_faults.drain() {
+                pending.handle.abort();
+            }
+            crate::metrics::dec_uffd_faults_in_flight(count);
+            #[cfg(test)]
+            self.sync_vm_inflight_test_hook();
+        }
+        self.deferred_cold_faults.clear();
     }
 
     /// Board 15559: on sequential `RegionKind::Disk` node faults (`node == prev + 1`), spawns a
     /// non-blocking bounded background task on `self.runtime` to warm the next `1 -> 2 -> 4 -> 8`
     /// logical `BlockDevice` nodes into `ExtentCache` across 2 MiB extent boundaries. Suppressed
     /// immediately under memory governor pressure, thrashing, or full conditions; uses unlocked
-    /// [`BlockDevice::runs_async`], overlays `pending_discards`, budgets distinct physical cache
-    /// parts, rechecks cancel/pressure at every I/O boundary, and is joined before `detach_disk`
-    /// replies (review 380 findings 2299–2305).
+    /// [`BlockDevice::runs_async_checked`], deducts metadata reads from the 8 MiB budget, overlays
+    /// `pending_discards`, reserves phase-aware slab bytes atomically via
+    /// [`CachedExtent::read_ahead_budgeted`], keeps concurrency credits held until pager fills
+    /// finish, rolls back any unprocessed tail of the planned window, and joins task refs before
+    /// `detach_disk` replies (review 380 #2299–2305, review 387 #2334–2337 & #2342).
     #[cfg(target_os = "linux")]
     fn maybe_spawn_disk_lookahead(&mut self, index: usize, node: u64, node_bytes: u64) {
         let daemon = Arc::clone(self.tenant.daemon());
@@ -5329,12 +5412,15 @@ impl Vm {
         if len == 0 {
             return;
         }
-        // Bound concurrent lookahead tasks per disk (`MAX_LOOKAHEAD_INFLIGHT = 2`); only advance
-        // `warmed_end` once both pressure and task-cap admission succeed (finding 2303).
+        // Bound concurrent lookahead tasks & active pager fills per disk
+        // (`MAX_LOOKAHEAD_INFLIGHT = 2`); only reserve the window once admission succeeds.
         if !disk.lookahead_tracker.try_enter() {
             return;
         }
-        disk.lookahead.commit_warmed(nodes.end);
+        let planned_start = nodes.start;
+        let planned_end = nodes.end;
+        let generation = disk.lookahead.admit_window(planned_end);
+        let progress = Arc::clone(&disk.lookahead.progress);
         let pending_discards: Vec<Range<u64>> = disk
             .pending_discards
             .iter()
@@ -5345,20 +5431,55 @@ impl Vm {
         let cell = Arc::downgrade(&disk.cell);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
-        // Construct `LookaheadGuard` OUTSIDE `async move` so even if `handle.abort()` drops the
-        // future before its first poll, `LookaheadGuard::drop` still runs and decrements
-        // `inflight` (avoiding a hang in `stop_and_wait_lookahead`), while binding `_guard` first
-        // inside the async block ensures every upgraded `Arc<BlockDevice>` / `Arc<OpenCell>` drops
-        // before `_guard` leaves `tracker` (review 380 finding 2299).
-        struct LookaheadGuard(Arc<LookaheadTracker>);
-        impl Drop for LookaheadGuard {
+
+        // `LookaheadTaskGuard` is constructed OUTSIDE `async move` so even a pre-poll abort drops
+        // `tasks` and rolls back the unprocessed tail of `planned_start..planned_end`, while
+        // binding `_task_guard` first inside the async block guarantees every upgraded
+        // `Arc<BlockDevice>` / `Arc<OpenCell>` drops BEFORE `leave_task()` wakes `detach_disk`.
+        struct LookaheadTaskGuard {
+            tracker: Arc<LookaheadTracker>,
+            progress: Arc<Mutex<LookaheadProgress>>,
+            generation: u64,
+            planned_end: u64,
+            reached_node: Arc<AtomicU64>,
+        }
+        impl Drop for LookaheadTaskGuard {
             fn drop(&mut self) {
-                self.0.leave();
+                let reached = self.reached_node.load(Ordering::Acquire);
+                if reached < self.planned_end {
+                    let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+                    if progress.generation == self.generation
+                        && progress.warmed_end == self.planned_end
+                    {
+                        progress.warmed_end = reached;
+                    }
+                }
+                self.tracker.leave_task();
             }
         }
-        let guard = LookaheadGuard(Arc::clone(&tracker));
+        // `LookaheadCreditGuard` holds NO `BlockDevice` or `OpenCell` — only `Arc<LookaheadTracker>`
+        // — and is shared with every pager `read_part` spawned by `read_ahead_budgeted`, so
+        // cancelling/aborting lookahead cannot release the concurrency credit until all spawned
+        // pager fills actually finish (review 387 finding 2336).
+        struct LookaheadCreditGuard(Arc<LookaheadTracker>);
+        impl Drop for LookaheadCreditGuard {
+            fn drop(&mut self) {
+                self.0.leave_credit();
+            }
+        }
+        let reached_node = Arc::new(AtomicU64::new(planned_start));
+        let task_guard = LookaheadTaskGuard {
+            tracker: Arc::clone(&tracker),
+            progress,
+            generation,
+            planned_end,
+            reached_node: Arc::clone(&reached_node),
+        };
+        let credit: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(LookaheadCreditGuard(Arc::clone(&tracker)));
         let handle = self.runtime.spawn(async move {
-            let _guard = guard;
+            let _task_guard = task_guard;
+            let _credit = Arc::clone(&credit);
             if cancel.load(Ordering::Acquire) {
                 return;
             }
@@ -5366,108 +5487,121 @@ impl Vm {
                 crate::metrics::record_disk_lookahead_suppressed();
                 return;
             }
-            // Unlocked async radix-tree lookup so speculative metadata I/O never holds the demand
-            // path's `BlockDevice` mutex (finding 2300).
-            let runs = {
+            // Unlocked async radix-tree lookup that rechecks cancel/pressure before each tree
+            // level and reports cold tree block reads so metadata fills are charged against the
+            // same 8 MiB budget (review 380 #2300, review 387 #2335).
+            let (runs, tree_blocks_read) = {
                 let Some(blocks) = blocks.upgrade() else { return };
-                match blocks.runs_async(start, len).await {
-                    Ok(runs) => runs,
-                    Err(_) => return,
+                let cancel_ref = &cancel;
+                let daemon_ref = &daemon;
+                match blocks
+                    .runs_async_checked(start, len, || {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        if !crate::governor::lookahead_allowed_on(daemon_ref) {
+                            crate::metrics::record_disk_lookahead_suppressed();
+                            return false;
+                        }
+                        true
+                    })
+                    .await
+                {
+                    Ok(Some(res)) => res,
+                    Ok(None) | Err(_) => return,
                 }
             };
-            if cancel.load(Ordering::Acquire) {
+            let meta_bytes = (tree_blocks_read as u64).saturating_mul(extent_frame::PART);
+            let mut remaining_bytes = MAX_LOOKAHEAD_BYTES.saturating_sub(meta_bytes);
+            if remaining_bytes == 0 || cancel.load(Ordering::Acquire) {
                 return;
             }
             if !crate::governor::lookahead_allowed_on(&daemon) {
                 crate::metrics::record_disk_lookahead_suppressed();
                 return;
             }
-            // Overlay uncommitted `discard_disk` holes (finding 2304) and bound candidate extents
-            // by distinct physical cache parts (`MAX_LOOKAHEAD_PARTS`; finding 2301).
-            let mut extents: Vec<(ExtentId, u64, u64)> = Vec::new();
-            let mut seen_parts: BTreeSet<(ExtentId, u64)> = BTreeSet::new();
-            let part_bytes = extent_frame::PART;
-            'runs: for (raw_run, raw_contents) in runs {
+            // Overlay uncommitted `discard_disk` holes (finding 2304) and merge contiguous runs
+            // per extent while tracking the logical `run_end` byte offset covered by each step.
+            let mut steps: Vec<(Option<(ExtentId, u64, u64)>, u64)> = Vec::new();
+            for (raw_run, raw_contents) in runs {
                 for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
-                    let Some(Contents::Extent { extent, offset: at }) = contents else {
-                        continue;
-                    };
-                    let run_len = run.end - run.start;
+                    let run_len = run.end.saturating_sub(run.start);
                     if run_len == 0 {
                         continue;
                     }
-                    let eid = ExtentId { cell: extent.cell, sequence: extent.sequence };
-                    let first_part = at / part_bytes;
-                    let last_part = (at + run_len - 1) / part_bytes;
-                    let mut admitted_end = at;
-                    for p in first_part..=last_part {
-                        if !seen_parts.contains(&(eid, p)) {
-                            if seen_parts.len() >= MAX_LOOKAHEAD_PARTS {
-                                break;
+                    match contents {
+                        Some(Contents::Extent { extent, offset: at }) => {
+                            let eid = ExtentId { cell: extent.cell, sequence: extent.sequence };
+                            if let Some((Some(last), last_end)) = steps.last_mut()
+                                && last.0 == eid
+                                && last.1.saturating_add(last.2) == at
+                            {
+                                last.2 = last.2.saturating_add(run_len);
+                                *last_end = run.end;
+                            } else {
+                                steps.push((Some((eid, at, run_len)), run.end));
                             }
-                            seen_parts.insert((eid, p));
                         }
-                        admitted_end = ((p + 1) * part_bytes).min(at + run_len);
-                    }
-                    let admitted_len = admitted_end.saturating_sub(at);
-                    if admitted_len == 0 {
-                        break 'runs;
-                    }
-                    if let Some(last) = extents.last_mut()
-                        && last.0 == eid
-                        && last.1.saturating_add(last.2) == at
-                    {
-                        last.2 = last.2.saturating_add(admitted_len);
-                    } else {
-                        extents.push((eid, at, admitted_len));
-                    }
-                    if admitted_len < run_len {
-                        break 'runs;
+                        Some(Contents::Zeros) | None => {
+                            steps.push((None, run.end));
+                        }
                     }
                 }
             }
-            let mut remaining_bytes = MAX_LOOKAHEAD_BYTES;
-            for (eid, at, run_len) in extents {
-                if remaining_bytes == 0 || cancel.load(Ordering::Acquire) {
+            for (entry, run_end) in steps {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some((eid, at, run_len)) = entry else {
+                    reached_node
+                        .store(run_end.div_ceil(node_bytes).min(planned_end), Ordering::Release);
+                    continue;
+                };
+                if remaining_bytes == 0 {
                     break;
                 }
                 if !crate::governor::lookahead_allowed_on(&daemon) {
                     crate::metrics::record_disk_lookahead_suppressed();
                     break;
                 }
+                // `extent_for_lookahead` never triggers unbudgeted tenant->public promotion moves
+                // and holds `cell` only synchronously (review 387 finding 2335).
                 let cached = {
                     let Some(cell) = cell.upgrade() else { break };
-                    match cell.extent_for_list(eid, at, run_len).await {
-                        Ok((cached, within)) if within > 0 => Some((cached, within)),
+                    match cell.extent_for_lookahead(eid, at, run_len) {
+                        Ok(Some((cached, within))) if within > 0 => Some((cached, within)),
                         _ => None,
                     }
                 };
-                if let Some((cached, within)) = cached {
-                    // Recheck cancel and governor pressure immediately before starting pager I/O
-                    // (finding 2302).
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !crate::governor::lookahead_allowed_on(&daemon) {
-                        crate::metrics::record_disk_lookahead_suppressed();
-                        break;
-                    }
-                    // Charge exact physical slab fill bytes across unpopulated parts before
-                    // scheduling `read_ahead` (finding 2301).
-                    let fill_bytes = cached.pending_part_bytes(at, within);
-                    if fill_bytes == 0 {
-                        continue;
-                    }
-                    if fill_bytes > remaining_bytes {
-                        break;
-                    }
-                    remaining_bytes = remaining_bytes.saturating_sub(fill_bytes);
-                    // Only count extents where `read_ahead` newly filled >= 1 part into `Present`
-                    // (finding 2305).
-                    if cached.read_ahead(at, within).await > 0 {
-                        crate::metrics::record_disk_lookahead_extent();
-                    }
+                let Some((cached, within)) = cached else {
+                    break;
+                };
+                if cancel.load(Ordering::Acquire) {
+                    break;
                 }
+                if !crate::governor::lookahead_allowed_on(&daemon) {
+                    crate::metrics::record_disk_lookahead_suppressed();
+                    break;
+                }
+                // Atomically reserve phase-aware physical slab bytes under `cached.parts` lock as
+                // slots transition to `Filling`, attaching `credit` to every spawned pager fill
+                // (review 387 findings 2334 & 2336).
+                let (filled, fully_admitted) = cached
+                    .read_ahead_budgeted(
+                        at,
+                        within,
+                        &mut remaining_bytes,
+                        Some(Arc::clone(&credit)),
+                    )
+                    .await;
+                if filled > 0 {
+                    crate::metrics::record_disk_lookahead_extent();
+                }
+                if !fully_admitted {
+                    break;
+                }
+                reached_node
+                    .store(run_end.div_ceil(node_bytes).min(planned_end), Ordering::Release);
             }
         });
         tracker.register_handle(handle);
@@ -5811,25 +5945,54 @@ async fn prepare_node_listing(
     Ok(listing)
 }
 
+/// Pure async unlocked image range reader for off-thread over-budget disk node materialization and
+/// evicted backing-page refills: avoids `spawn_blocking` and `BlockDevice::read`'s blocking mutex
+/// so hot tree probes never contend behind cold I/O and aborting the task on `Vm::drop` releases
+/// `BlockDevice` and `OpenCell` immediately (review 387 findings 2329 & 2331).
+#[cfg(target_os = "linux")]
+async fn read_image_bytes_async(
+    cell: Arc<OpenCell>,
+    blocks: Arc<BlockDevice>,
+    range: Range<u64>,
+    pending_discards: Vec<Range<u64>>,
+) -> Result<Vec<u8>, String> {
+    let len = (range.end - range.start) as usize;
+    let mut bytes = vec![0u8; len];
+    let runs = blocks
+        .runs_async(range.start, range.end - range.start)
+        .await
+        .map_err(|err| format!("reading image runs at {:#x}: {err:#}", range.start))?;
+    for (raw_run, raw_contents) in runs {
+        for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
+            let Some(Contents::Extent { extent, offset: at }) = contents else {
+                continue;
+            };
+            let dst_start = (run.start - range.start) as usize;
+            let run_len = (run.end - run.start) as usize;
+            let eid = ExtentId { cell: extent.cell, sequence: extent.sequence };
+            let (cached, within) = cell
+                .extent_for_list(eid, at, run_len as u64)
+                .await
+                .map_err(|errno| format!("opening {eid:?} at {at:#x}: {errno:?}"))?;
+            let to_read = (within as usize).min(run_len);
+            if to_read > 0 {
+                cached
+                    .read(at, &mut bytes[dst_start..dst_start + to_read])
+                    .await
+                    .map_err(|errno| format!("reading {eid:?} at {at:#x}: {errno:?}"))?;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 impl Drop for Vm {
     /// Its placements ended, and its socket shut, which the reader holds too: the VM process
     /// sees its backend gone, and goes (Firecracker's `MemoryBackendLost`), rather than leave a
     /// vCPU waiting for ever on a fault no one serves.
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        {
-            self.cold_cancelled.store(true, Ordering::Release);
-            if !self.inflight_faults.is_empty() {
-                let count = self.inflight_faults.len() as u64;
-                for (_, pending) in self.inflight_faults.drain() {
-                    pending.handle.abort();
-                }
-                crate::metrics::dec_uffd_faults_in_flight(count);
-                #[cfg(test)]
-                self.sync_vm_inflight_test_hook();
-            }
-            self.deferred_cold_faults.clear();
-        }
+        self.abort_remaining_cold_faults();
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(err) = writer.shutdown(Shutdown::Both)
             && err.kind() != std::io::ErrorKind::NotConnected
@@ -8309,42 +8472,48 @@ mod commit_worker_tests {
         assert_eq!(out, vec![0..6 * ps, 8 * ps..10 * ps]);
     }
 
-    /// board 15559 + review 380 finding 2303: `DiskLookahead` doubles `1 -> 2 -> 4 -> 8` on
-    /// sequential logical node faults, only advances `warmed_end` when committed (so rejected or
-    /// suppressed triggers are retried when capacity returns), clamps to `max_nodes`, and resets
-    /// on random jumps.
+    /// board 15559 + review 380 finding 2303 + review 387 finding 2337: `DiskLookahead` doubles
+    /// `1 -> 2 -> 4 -> 8` on sequential logical node faults, only advances `warmed_end` when
+    /// admitted (and supports rolling back an unprocessed tail), clamps to `max_nodes`, and
+    /// resets on random jumps.
     #[test]
     fn disk_lookahead_ramps_dedups_clamps_and_resets() {
         let mut la = DiskLookahead::default();
         assert_eq!(la.plan_fault(0, 20), 0..0);
         let r1 = la.plan_fault(1, 20);
         assert_eq!(r1, 2..3); // window=1
-        la.commit_warmed(r1.end);
+        let _ = la.admit_window(r1.end);
 
-        // Simulated suppression / task-cap rejection at node 2: do NOT call commit_warmed.
+        // Simulated suppression / task-cap rejection at node 2: do NOT call admit_window.
         let r2_rejected = la.plan_fault(2, 20);
         assert_eq!(r2_rejected, 3..5); // window=2
-        // When capacity returns at node 3, node 4 (not yet committed) must still be included.
+        // When capacity returns at node 3, node 4 (not yet admitted) must still be included.
         let r3 = la.plan_fault(3, 20);
         assert_eq!(r3, 4..8); // window=4 (start=max(4, warmed_end=3)=4, end=3+1+4=8)
-        la.commit_warmed(r3.end);
+        let gen3 = la.admit_window(r3.end);
+        // Simulate worker hitting budget after node 5 (rolling back tail 6..8; finding 2337).
+        {
+            let mut progress = la.progress.lock().unwrap();
+            assert_eq!(progress.generation, gen3);
+            progress.warmed_end = 6;
+        }
 
         let r4 = la.plan_fault(4, 20);
-        assert_eq!(r4, 8..13); // window=8 (up to 4+1+8=13)
-        la.commit_warmed(r4.end);
+        assert_eq!(r4, 6..13); // includes rolled-back 6..8 plus window=8 up to 13
+        let _ = la.admit_window(r4.end);
         let r5 = la.plan_fault(5, 20);
         assert_eq!(r5, 13..14); // window=8 (up to 5+1+8=14)
-        la.commit_warmed(r5.end);
+        let _ = la.admit_window(r5.end);
 
         // Non-sequential jump resets window and warmed_end.
         assert_eq!(la.plan_fault(15, 20), 0..0);
         let r16 = la.plan_fault(16, 20);
         assert_eq!(r16, 17..18);
-        la.commit_warmed(r16.end);
+        let _ = la.admit_window(r16.end);
         // Clamped to max_nodes = 20.
         let r17 = la.plan_fault(17, 20);
         assert_eq!(r17, 18..20);
-        la.commit_warmed(r17.end);
+        let _ = la.admit_window(r17.end);
         assert_eq!(la.plan_fault(18, 20), 0..0);
         la.reset();
         assert_eq!(la.plan_fault(19, 20), 0..0);
