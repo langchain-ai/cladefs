@@ -2341,7 +2341,11 @@ impl Connection {
                     disk.failed = true;
                     return Err(Errno::EIO);
                 }
-                Self::flush_dax_disk_with_capacity(disk, open_cell, Some(capacity))?;
+                Self::flush_dax_disk_with_capacity(
+                    disk,
+                    open_cell,
+                    growth.as_ref().map(|_| capacity),
+                )?;
                 Ok(())
             }
             .await;

@@ -6097,3 +6097,106 @@ fn disk_hot_sequential_batching_and_attach_tree_warm() {
     drop(vmm2);
     joined_within(serving2, Duration::from_secs(30)).unwrap();
 }
+
+/// board 15747: if a `GUEST_STREAM` (`F_DISK`) connection releases its `Arc<OpenCell>` before the
+/// VM's memory backend detaches or tears down (e.g. concurrent stream close and VMM exit), `Vm` /
+/// `Disk` / `CommitWorker` teardown must drop `BlockDevice` first and close the final `OpenCell`
+/// asynchronously on the Tokio runtime rather than running `OpenCell::drop` synchronously on
+/// `thread 'cladefsd memory'`.
+#[test]
+fn attached_disk_releases_final_open_cell_asynchronously_on_vm_teardown() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x52, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 1 << 20;
+    let disk_path = versions.dir.path().join("fdisk-async-release");
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+
+    let disk_cell = std::sync::Arc::new(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                &disk_path,
+                disk_size,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
+            .unwrap(),
+    );
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    disk_cell.on_close(move || {
+        let name = std::thread::current().name().map(str::to_owned);
+        let in_tokio = tokio::runtime::Handle::try_current().is_ok();
+        let _ = closed_tx.send((name, in_tokio));
+    });
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "fdisk-async-release-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Write page 0 and enqueue an async ordered commit so `CommitWorker` is also active.
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves UFFD faults.
+    unsafe { std::ptr::write_bytes(base, 0x5B, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![0..ps])),
+        Ok(())
+    );
+
+    // Release the caller's `Arc<OpenCell>` BEFORE detaching or stopping the VM, reproducing the
+    // board 15747 race where `Connection` calls `open_cell::release` while `Vm` still holds refs.
+    runtime.block_on(cladefs_core::open_cell::release(disk_cell));
+    assert!(
+        closed_rx.try_recv().is_err(),
+        "OpenCell must still be held open by the attached F_DISK before Vm tears down"
+    );
+
+    // Tear down the VMM without `detach_disk`: `Vm` / `Disk` / `CommitWorker` drop the final
+    // `Arc<OpenCell>` and must close it asynchronously on the Tokio runtime (zero sync drop panic).
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+
+    let (close_thread, closed_in_tokio) = closed_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("attached F_DISK OpenCell must close asynchronously after Vm teardown");
+    assert!(
+        closed_in_tokio,
+        "OpenCell closed synchronously outside Tokio on thread {close_thread:?}"
+    );
+    assert_ne!(
+        close_thread.as_deref(),
+        Some("cladefsd memory"),
+        "OpenCell must not close synchronously on thread 'cladefsd memory'"
+    );
+    assert!(
+        close_thread.as_deref().is_none_or(|n| !n.starts_with("cladefsd disk ")),
+        "OpenCell must not close synchronously on a disk commit pool thread ({close_thread:?})"
+    );
+
+    // Reopen the cell immediately to confirm clean close and durability of the async commit.
+    let reopened_cell = std::sync::Arc::new(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().open(&disk_path))
+            .expect("reopen F_DISK cell after asynchronous close"),
+    );
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(reopened_cell.clone(), None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    assert_eq!(reopened.read(0, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0x5Bu8; ps as usize]);
+    drop(reopened);
+    runtime.block_on(cladefs_core::open_cell::release(reopened_cell));
+}
