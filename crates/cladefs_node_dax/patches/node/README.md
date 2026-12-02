@@ -7,7 +7,9 @@ bounds-check instrumentation and the native `node_wasm_dax_*` C/N-API ABI consum
 safepoints).
 
 - **Upstream base commit**: see [`BASE`](./BASE) (`f8b79a13bbc0b9b446e1f0f2ef93a97246db5c1b`)
-- **Patch**: [`0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch`](./0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch)
+- **Patches** (applied in sorted order):
+  - [`0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch`](./0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch)
+  - [`0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch`](./0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch)
 
 ## In-Tree Clone, Patch & Build (Recommended)
 
@@ -28,17 +30,31 @@ scripts/build-node-wasm-dax.sh --patch-only
 Once built, `libmachine::unkernel::UnkernelRuntime::from_env()` automatically discovers
 `target/node-wasm-dax/out/node` (no `CLADEFS_NODE_BIN` required).
 
-## Manual Apply & Build
+## Editing the Patch Series (Never Edit `.patch` Files by Hand)
+
+Use `scripts/node-wasm-dax-patch.sh` to edit Node/V8 in a normal git checkout under gitignored
+`target/node-wasm-dax/src`, rebuild incrementally, and export clean patches back to this directory:
 
 ```sh
-BASE=$(cat BASE)
-git clone https://github.com/nodejs/node.git node-wasm-dax
-cd node-wasm-dax
-git checkout -b feat/v8-wasm-dax-bounds-check "$BASE"
-git am /path/to/cladefs/crates/cladefs_node_dax/patches/node/*.patch
+# 1. Prepare target/node-wasm-dax/src at cladefs-base + current *.patch commits
+scripts/node-wasm-dax-patch.sh init
 
-./configure --ninja
-ninja -C out/Release node
+# 2. Edit files normally under target/node-wasm-dax/src (deps/v8/..., src/..., test/wasm-dax/...)
+
+# 3. Incrementally rebuild with Ninja and run Node's V8 DAX test suite (does not reset git HEAD)
+scripts/node-wasm-dax-patch.sh build --test
+
+# 4. Commit (or amend) inside target/node-wasm-dax/src
+git -C target/node-wasm-dax/src add -p
+git -C target/node-wasm-dax/src commit --amend --no-edit   # or `git commit` for a second patch
+
+# 5. Export BASE..HEAD back to crates/cladefs_node_dax/patches/node/*.patch
+#    (adds BSD license headers and verifies tree-identical re-application onto BASE)
+scripts/node-wasm-dax-patch.sh export
+
+# Check status or verify patches are in sync with target/node-wasm-dax/src
+scripts/node-wasm-dax-patch.sh status
+scripts/node-wasm-dax-patch.sh export --check
 ```
 
 ## Verify

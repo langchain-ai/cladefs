@@ -13,9 +13,9 @@ use crate::dax::{
     reserve_external_memory64,
 };
 use crate::dax_ffi::{
-    NapiEnv, NapiValue, NodeWasmMemorySpan, node_wasm_dax_attach,
-    node_wasm_dax_create_external_memory64, node_wasm_dax_detach, node_wasm_dax_get_span,
-    node_wasm_dax_rearm_dirty,
+    NapiEnv, NapiValue, NodeWasmMemorySpan, node_wasm_dax_attach, node_wasm_dax_begin_commit,
+    node_wasm_dax_create_external_memory64, node_wasm_dax_detach, node_wasm_dax_end_commit,
+    node_wasm_dax_get_span,
 };
 use crate::napi::{
     Env, NAPI_VERSION, NapiCallbackInfo, NapiRef, NapiStatus, NapiTypeTag, napi_create_reference,
@@ -80,17 +80,29 @@ impl DiskHandle {
             let status = unsafe { napi_get_reference_value(env.0, attached.memory_ref, &mut mem) };
             Env::check(status, "napi_get_reference_value(memory)")?;
             ensure!(!mem.is_null(), "attached WebAssembly.Memory reference is empty");
-            attached.dax.commit_with_rearm(|out_pfns| {
-                // SAFETY: `env.0` and `mem` are valid; `out_pfns` has capacity `out_pfns.len()`.
-                unsafe {
-                    node_wasm_dax_rearm_dirty(
-                        env.0,
-                        mem,
-                        if out_pfns.is_empty() { ptr::null_mut() } else { out_pfns.as_mut_ptr() },
-                        out_pfns.len(),
-                    )
-                }
-            })
+            attached.dax.commit_with_snapshot(
+                |out_pfns| {
+                    // SAFETY: `env.0` and `mem` are valid; `out_pfns` has capacity `out_pfns.len()`.
+                    unsafe {
+                        node_wasm_dax_begin_commit(
+                            env.0,
+                            mem,
+                            if out_pfns.is_empty() {
+                                ptr::null_mut()
+                            } else {
+                                out_pfns.as_mut_ptr()
+                            },
+                            out_pfns.len(),
+                        )
+                    }
+                },
+                || {
+                    // SAFETY: Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
+                    unsafe {
+                        node_wasm_dax_end_commit(env.0, mem);
+                    }
+                },
+            )
         } else {
             let backend = self.backend.as_ref().context("disk handle is closed")?;
             backend.blocks().flush().context("flushing unattached BlockDevice")?;
@@ -316,13 +328,16 @@ unsafe extern "C" fn js_create_external_memory64(
 
         let base = reserve_external_memory64(ram_bytes, total_bytes)?;
         let mut out_mem = ptr::null_mut();
-        // SAFETY: `base` was reserved with `mmap(total_bytes)` and `external_memory_deleter`
-        // will `munmap(base, total_bytes)` on GC. If V8 creation fails, we `munmap` immediately.
+        // SAFETY: `base` was reserved with `mmap(total_bytes)` with `[0, ram_bytes)` RW and
+        // `[ram_bytes, total_bytes)` `PROT_NONE`. Expose only `ram_bytes` as the ArrayBuffer's
+        // ordinary `byte_length` (while `max_byte_length = total_bytes` reserves capacity for the
+        // DAX window) so JS TypedArray/DataView views cannot fault on `PROT_NONE` or mutate DAX
+        // pages without dirty tracking. `external_memory_deleter` `munmap`s `total_bytes` on GC.
         let ok = unsafe {
             node_wasm_dax_create_external_memory64(
                 env.0,
                 base.cast::<c_void>(),
-                total_bytes,
+                ram_bytes,
                 total_bytes,
                 shared,
                 Some(external_memory_deleter),
@@ -619,7 +634,12 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
             (Some(req), None) => req,
             (None, None) => phys_base,
         };
-        let total_bytes = requested_total_bytes.unwrap_or(span.byte_length as u64);
+        let default_total = if registered_ram.is_some() {
+            span.byte_capacity as u64
+        } else {
+            span.byte_length as u64
+        };
+        let total_bytes = requested_total_bytes.unwrap_or(default_total);
         ensure!(
             total_bytes <= span.byte_capacity as u64,
             "totalBytes ({total_bytes}) exceeds WebAssembly.Memory capacity ({})",

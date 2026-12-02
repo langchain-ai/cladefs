@@ -246,15 +246,7 @@ export class CladefsDaxDisk {
   }
 
   /**
-   * `unkernel` `DaxDevice.attach(window)` hook: demand-paged lazily by native `fault_cb`,
-   * so do NOT touch `window` eagerly here.
-   */
-  attach(_window) {
-    // Intentionally a no-op: demand paging populates the window on first Wasm access.
-  }
-
-  /**
-   * Persist ONLY dirty 4 KiB pages (O(dirty) via `node_wasm_dax_rearm_dirty`) to `BlockDevice`
+   * Persist ONLY dirty 4 KiB pages (O(dirty) via `node_wasm_dax_begin_commit`) to `BlockDevice`
    * and commit the cell. Accepts either `commit()` or `DaxDevice.commit(window, diskSize)`.
    */
   commit(_window, _diskSize) {

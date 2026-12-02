@@ -173,10 +173,11 @@ async function main() {
     const INITIAL_DISK_SIZE = 1 * 1024 * 1024; // 1 MiB initial sparse disk
     const CELL_CAPACITY = 16 * 1024 * 1024;
     const TOTAL_BYTES = PHYS_BASE + WINDOW_LEN;
+    const RAM_WASM_PAGES = RAM_BYTES / 65536;
     const TOTAL_WASM_PAGES = TOTAL_BYTES / 65536;
 
     const wasmModule = new WebAssembly.Module(
-      buildMem64TestModule(TOTAL_WASM_PAGES, TOTAL_WASM_PAGES)
+      buildMem64TestModule(RAM_WASM_PAGES, TOTAL_WASM_PAGES)
     );
 
     // 1b. Create & seed sparse base disk cell:
@@ -726,7 +727,10 @@ async function main() {
       assert.equal(readBack[0], 0x5c);
 
       // 5b. ramLimit exceeding actual allocated ramBytes must be rejected (#2543)
+      //     and ordinary ArrayBuffer views must be bounded to RAM_BYTES (#2531).
       const guardMem = CladefsDaxDisk.createMemory(RAM_BYTES, PHYS_BASE + WINDOW_LEN);
+      assert.equal(guardMem.buffer.byteLength, RAM_BYTES);
+      assert.throws(() => new Uint8Array(guardMem.buffer, RAM_BYTES, 4096), RangeError);
       assert.throws(
         () => checkUnatt.attachMemory(guardMem, { ramLimit: PHYS_BASE, physBase: PHYS_BASE, windowLen: WINDOW_LEN }),
         /exceeds WebAssembly\.Memory RW prefix/i
@@ -738,7 +742,14 @@ async function main() {
       // 5c. Direct disk.read / disk.write rejected while attached (#2544)
       assert.throws(() => checkUnatt.read(0, readBack), /while attached/i);
 
-      // 5d. Duplicate attachment of a second disk onto the same WebAssembly.Memory rejected (#2534)
+      // 5d. Read-only DAX traps Wasm writes even after page is mapped clean (#2529)
+      const roInst = new WebAssembly.Instance(wasmModule, { env: { mem: guardMem } });
+      assert.equal(roInst.exports.load32(baseAddr), 0x5c5c5c5c);
+      assert.throws(() => roInst.exports.store32(baseAddr, 0x12345678), WebAssembly.RuntimeError);
+      assert.throws(() => roInst.exports.store64(baseAddr, 0x1122334455667788n), WebAssembly.RuntimeError);
+      assert.equal(roInst.exports.load32(baseAddr), 0x5c5c5c5c);
+
+      // 5e. Duplicate attachment of a second disk onto the same WebAssembly.Memory rejected (#2534)
       const dupDisk = CladefsDaxDisk.fork({
         from: v1,
         capacity: CELL_CAPACITY,
@@ -751,7 +762,10 @@ async function main() {
       );
       dupDisk.close();
       checkUnatt.close();
-      console.log('[test] 5 PASS: review-412 safety/boundary checks (unattached flush, SAB, ramLimit, attached I/O, dup attach)');
+
+      // 5f. After detach/close, accessing the detached DAX window traps cleanly as OOB (#2521)
+      assert.throws(() => roInst.exports.load32(baseAddr), WebAssembly.RuntimeError);
+      console.log('[test] 5 PASS: review-412 safety/boundary checks (unattached flush, SAB, ramLimit, buffer limit, RO trap, attached I/O, dup attach, post-detach OOB)');
     }
 
     // Trigger GC if exposed, then drain & stop daemon cleanly.

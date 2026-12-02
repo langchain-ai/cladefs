@@ -478,9 +478,12 @@ impl V8CustomStage {
                     }
                     state.mapped_hps.remove(&hp_idx);
                     state.private_hps.remove(&hp_idx);
-                    if let Err(err) = att.map_prot_none(hp, host_ps) {
+                    // Detach from `arena_fd` onto an anonymous zero page rather than `PROT_NONE`
+                    // while the window is live so a racing Wasm access that passed `state >= 1`
+                    // before our store cannot SIGSEGV the host process.
+                    if let Err(err) = att.map_anon_zero(hp, host_ps) {
                         log::error!(
-                            "cladefs_node_dax: STAGE_UNMAP(End) PROT_NONE at {hp:#x}: {err:#}"
+                            "cladefs_node_dax: STAGE_UNMAP(End) anon zero at {hp:#x}: {err:#}"
                         );
                     }
                 }
@@ -785,6 +788,7 @@ impl DaxAttachment {
             fault_cb: Some(dax_fault_trampoline),
             fault_ctx: (self as *const Self).cast::<c_void>().cast_mut(),
             fast_wp_dirty_list: true,
+            read_only: self.read_only,
         }
     }
 
@@ -1467,31 +1471,51 @@ impl DaxAttachment {
         Ok(unsafe { self.base_ptr.add(linear as usize) })
     }
 
-    /// Re-arms dirty pages via `rearm_fn` (wrapping `node_wasm_dax_rearm_dirty`), coalesces
-    /// contiguous dirty 4 KiB PFNs into runs, snapshots those dirty runs into owned buffers,
-    /// writes them to `BlockDevice`, flushes the cell, and optionally reclaims clean private pages
-    /// if over budget.
-    ///
-    /// Lock ordering: acquires `commit_lock` (never acquired by `handle_fault`) while running
-    /// `rearm_fn` so V8's cross-isolate quiesce barrier cannot deadlock with a peer isolate
-    /// currently blocked inside `handle_fault`. Failed writes/flushes retain the snapshotted batch
-    /// in `pending_commit_runs` so retrying `commit` never loses already-rearmed dirty pages.
-    ///
-    /// Returns the number of 4 KiB dirty pages committed.
+    /// Re-arms dirty pages via `rearm_fn`, snapshots them into owned buffers, writes them to
+    /// `BlockDevice`, and flushes the cell. Delegates to [`Self::commit_with_snapshot`].
     pub fn commit_with_rearm<F>(&self, rearm_fn: F) -> Result<u64>
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
+        self.commit_with_snapshot(rearm_fn, || ())
+    }
+
+    /// Re-arms dirty pages via `begin_commit_fn` (wrapping `node_wasm_dax_begin_commit`, which
+    /// also pauses shared-memory clean->dirty promotions until `end_commit_fn` runs), coalesces
+    /// contiguous dirty 4 KiB PFNs into runs, snapshots those dirty runs into owned buffers,
+    /// invokes `end_commit_fn` via an RAII guard before any block IO, writes them to `BlockDevice`,
+    /// flushes the cell, and optionally reclaims clean private pages if over budget.
+    ///
+    /// Lock ordering: acquires `commit_lock` (never acquired by `handle_fault`) while running
+    /// `begin_commit_fn` so V8's cross-isolate quiesce barrier cannot deadlock with a peer isolate
+    /// currently blocked inside `handle_fault`. Failed writes/flushes retain the snapshotted batch
+    /// in `pending_commit_runs` so retrying `commit` never loses already-rearmed dirty pages.
+    ///
+    /// Returns the number of 4 KiB dirty pages committed.
+    pub fn commit_with_snapshot<B, E>(&self, begin_commit_fn: B, end_commit_fn: E) -> Result<u64>
+    where
+        B: FnOnce(&mut [u32]) -> usize,
+        E: FnOnce(),
+    {
+        struct EndCommitGuard<E: FnOnce()>(Option<E>);
+        impl<E: FnOnce()> Drop for EndCommitGuard<E> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+
         ensure!(!self.read_only, "cannot commit a read-only DAX disk");
 
-        // Serialize concurrent commits without holding `self.inner` across `rearm_fn`.
+        // Serialize concurrent commits without holding `self.inner` across `begin_commit_fn`.
         let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let pfn_base = self.pfn_base();
         let host_ps = self.host_ps;
 
         // Snapshot current disk_size and mark already-dirty host pages as private BEFORE rearming
-        // so an external `STAGE_UNMAP(Private::Keep)` cannot evict a page between `rearm_fn`
-        // (state 2 -> 1) and copying its bytes.
+        // so an external `STAGE_UNMAP(Private::Keep)` cannot evict a page between
+        // `begin_commit_fn` (state 2 -> 1) and copying its bytes.
         let (pre_pfn_end, pre_approx, pre_overflow_pfns) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let disk_pages = (inner.disk_size / DAX_PAGE_SIZE) as u32;
@@ -1520,10 +1544,11 @@ impl DaxAttachment {
             (pfn_end, approx, pre_overflow)
         };
 
-        // Always allocate the guaranteed worst-case output capacity (`dirty_cap`) so `rearm_fn`
-        // can never drop dirty PFNs due to a racy pre-lock count.
+        // Always allocate the guaranteed worst-case output capacity (`dirty_cap`) so
+        // `begin_commit_fn` can never drop dirty PFNs due to a racy pre-lock count.
         let mut buf = vec![0u32; self.dirty_cap as usize];
-        let observed = rearm_fn(&mut buf);
+        let observed = begin_commit_fn(&mut buf);
+        let end_guard = EndCommitGuard(Some(end_commit_fn));
         let copied = observed.min(buf.len());
         buf.truncate(copied);
 
@@ -1567,7 +1592,8 @@ impl DaxAttachment {
             }
         }
 
-        // Mark all dirty host pages private (covering any late writes captured by `rearm_fn`).
+        // Mark all dirty host pages private (covering any late writes captured by
+        // `begin_commit_fn`).
         if let Some(stage) = self.custom_stage.get() {
             for &pfn in &dirty_pfns {
                 if pfn >= pfn_base && pfn < pfn_end {
@@ -1587,17 +1613,17 @@ impl DaxAttachment {
 
         let (runs, unique_pages) = coalesce_dirty_runs(&mut dirty_pfns, pfn_base, inner.disk_size);
 
-        // Snapshot dirty runs into owned byte buffers using atomic-safe reads (so concurrent
-        // Wasm writers after quiesce cannot cause Rust aliasing UB), and retain them in
-        // `inner.pending_commit_runs` until `BlockDevice::flush()` succeeds.
+        // Snapshot dirty runs into owned byte buffers while shared-memory clean->dirty promotions
+        // are paused by `begin_commit_fn`, and retain them in `inner.pending_commit_runs` until
+        // `BlockDevice::flush()` succeeds.
         for run in runs {
             let ptr = self.window_ptr(run.start)?;
             let len = (run.end - run.start) as usize;
             let mut bytes = vec![0u8; len];
             // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation and
             // protected from external `STAGE_UNMAP(Keep)` by `private_hps`. Using relaxed atomic
-            // byte loads avoids Rust `&[u8]` data-race UB if a resumed Wasm worker writes after
-            // `rearm_fn`.
+            // byte loads avoids Rust `&[u8]` data-race UB even if `commit_with_rearm` is called
+            // without a shared-memory write freeze.
             unsafe {
                 let src = ptr.cast::<AtomicU8>();
                 for (i, dst) in bytes.iter_mut().enumerate() {
@@ -1606,6 +1632,10 @@ impl DaxAttachment {
             }
             inner.pending_commit_runs.push((run, bytes));
         }
+
+        // Snapshot copy is complete; immediately resume any paused shared-memory writers BEFORE
+        // performing disk/RPC writeback and flush.
+        drop(end_guard);
 
         for (run, bytes) in &inner.pending_commit_runs {
             self.backend.blocks().write(run.start, bytes).with_context(|| {

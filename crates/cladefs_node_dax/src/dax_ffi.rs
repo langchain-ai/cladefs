@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Exact `#[repr(C)]` FFI declarations matching `/Users/ramon/src/node/src/node_wasm_dax.h`.
+//! Exact `#[repr(C)]` FFI declarations matching Node's `node_wasm_dax.h` from the Node/V8 DAX patch.
 
 use std::ffi::c_void;
 
@@ -44,6 +44,7 @@ pub struct NodeWasmDaxOptions {
     pub fault_cb: NodeWasmDaxFaultCb,
     pub fault_ctx: *mut c_void,
     pub fast_wp_dirty_list: bool,
+    pub read_only: bool,
 }
 
 /// Mirrors `struct node_wasm_memory_span` in `node_wasm_dax.h`.
@@ -109,6 +110,19 @@ unsafe extern "C" {
         out_pfns: *mut u32,
         out_cap: usize,
     ) -> usize;
+
+    /// Like `node_wasm_dax_rearm_dirty`, and on shared memories pauses clean->dirty (`1 -> 2`)
+    /// write promotions until `node_wasm_dax_end_commit` is called so the caller can snapshot
+    /// dirty pages without concurrent writers tearing them.
+    pub fn node_wasm_dax_begin_commit(
+        env: NapiEnv,
+        memory: NapiValue,
+        out_pfns: *mut u32,
+        out_cap: usize,
+    ) -> usize;
+
+    /// Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
+    pub fn node_wasm_dax_end_commit(env: NapiEnv, memory: NapiValue);
 }
 
 #[cfg(test)]
@@ -130,6 +144,7 @@ mod tests {
         assert_eq!(offset_of!(NodeWasmDaxOptions, fault_cb), 56);
         assert_eq!(offset_of!(NodeWasmDaxOptions, fault_ctx), 64);
         assert_eq!(offset_of!(NodeWasmDaxOptions, fast_wp_dirty_list), 72);
+        assert_eq!(offset_of!(NodeWasmDaxOptions, read_only), 73);
         assert_eq!(size_of::<NodeWasmDaxOptions>(), 80);
 
         assert_eq!(align_of::<NodeWasmMemorySpan>(), 8);
