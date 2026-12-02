@@ -149,7 +149,6 @@ fn guest_ram_follows_its_host_mapping_once_mapped_anew() {
 /// `GuestRam::rebind` nor wedge the vCPU in an infinite `ExitKind::AccessRetried` loop when
 /// accessed by the guest.
 #[test]
-#[ignore = "board 15102: GuestRam::map(Backing::None) maps PROT_NONE as RWX in HVF"]
 fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
     let size = 64 << 20;
     let page_size = crate::sys::page_size() as u64;

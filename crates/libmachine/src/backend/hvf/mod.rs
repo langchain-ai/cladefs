@@ -955,12 +955,21 @@ impl Vcpu {
         let syndrome = e.syndrome;
         let class = (syndrome >> 26) & 0x3f;
         match class {
-            // An access to given RAM as it was being mapped anew: retried once it is.
+            // An access to given RAM: retry if a transient rebind just completed (`Mapped`), or
+            // fault cleanly if the range is intentionally unmapped (`Backing::None`; board 15102).
             EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER
-                if self.shared.ram.as_ref().is_some_and(|ram| ram.holds(e.physical_address)) =>
+                if self.shared.ram.as_ref().is_some_and(|ram| {
+                    ram.state_at(e.physical_address) != ram::RamAccess::Outside
+                }) =>
             {
-                self.shared.ram.as_ref().expect("given RAM").wait();
-                Ok(Exit::Handled(ExitKind::AccessRetried))
+                match self.shared.ram.as_ref().expect("given RAM").state_at(e.physical_address) {
+                    ram::RamAccess::Mapped => Ok(Exit::Handled(ExitKind::AccessRetried)),
+                    ram::RamAccess::Unmapped => Err(Error::AccessRefused(format!(
+                        "guest accessed unmapped RAM at {:#x}",
+                        e.physical_address
+                    ))),
+                    ram::RamAccess::Outside => unreachable!(),
+                }
             }
             EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER => {
                 // A cache maintenance instruction's abort (CM) says it writes (WnR), which it
