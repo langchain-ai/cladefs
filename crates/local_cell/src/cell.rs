@@ -5439,7 +5439,14 @@ impl<D: Dir> LocalCell<D> {
         buf: &mut [u8],
         reader: Reader,
     ) -> Result<(), Error> {
+        #[cfg(any(test, feature = "testing"))]
+        let _active_read = test_hooks::ActiveReadGuard::enter();
         let parts = self.locate_entry(extent, offset, buf.len() as u64, reader)?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((started_tx, release_rx)) = test_hooks::take_read_gate(extent) {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }
         self.read_parts(parts, buf)
     }
 
@@ -5802,6 +5809,57 @@ fn write_encrypted_zeros<F: File>(file: &RawFile<F>, start: u64, end: u64) -> io
         pos += chunk as u64;
     }
     Ok(())
+}
+
+/// Test-only gates observing in-progress backing reads inside [`LocalCell::read_into_entry`]
+/// (after `locate_entry` submission and before `read_parts` completion; review 393 finding 2376).
+#[cfg(any(test, feature = "testing"))]
+pub mod test_hooks {
+    use super::ExtentId;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex, mpsc};
+
+    type ReadGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    static READ_GATES: LazyLock<Mutex<HashMap<ExtentId, ReadGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ACTIVE_READS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ActiveReadGuard;
+    impl ActiveReadGuard {
+        pub(super) fn enter() -> Self {
+            ACTIVE_READS.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+    impl Drop for ActiveReadGuard {
+        fn drop(&mut self) {
+            ACTIVE_READS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn active_reads() -> usize {
+        ACTIVE_READS.load(Ordering::Acquire)
+    }
+
+    pub struct ClearReadGate(ExtentId);
+    impl Drop for ClearReadGate {
+        fn drop(&mut self) {
+            READ_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub fn on_read(extent: ExtentId) -> (mpsc::Receiver<()>, mpsc::Sender<()>, ClearReadGate) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        READ_GATES.lock().unwrap().insert(extent, (started_tx, release_rx));
+        (started_rx, release_tx, ClearReadGate(extent))
+    }
+
+    pub(super) fn take_read_gate(extent: ExtentId) -> Option<ReadGate> {
+        READ_GATES.lock().unwrap().remove(&extent)
+    }
 }
 
 #[cfg(test)]

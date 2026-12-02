@@ -1567,19 +1567,6 @@ impl Contents for StoredExtent {
         slab: &'a PartSlab,
     ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
         Box::pin(async move {
-            // Gate at entry to the backing-store `Contents::fill` interface BEFORE `self.look` or
-            // `fetched.await` completes so overlap tests cannot pass on serialized backing reads
-            // (review 389 finding 2364).
-            #[cfg(any(test, feature = "testing"))]
-            {
-                let part = ((offset + self.phase) / extent_frame::PART) as usize;
-                if let Some((started_tx, release_rx)) =
-                    test_hooks::take_read_part_gate(self.extent, part)
-                {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.await;
-                }
-            }
             let mut buffer = buffers::Buffer::take(slab.len() as usize);
             let (data, past) = buffer.split_at_mut(len as usize);
             past.fill(0);
@@ -2195,13 +2182,14 @@ impl CachedExtent {
     }
 
     /// Phase-aware, budget-capped variant of [`CachedExtent::read_ahead`] (board 15559, review 387
-    /// #2334/#2336, review 389 #2359/#2361): atomically deducts each unpopulated part's slot from
-    /// `budget_parts` and actual slab size from `budget_bytes` under `self.parts` lock as it
-    /// transitions the slot to `PartSlot::Filling`, and holds `credit` inside each dispatched pager
-    /// task until `read_part` completes even if the caller's future is aborted. Returns
-    /// `(newly_filled_parts, fully_warmed)` where `fully_warmed` is `true` only if every part in
-    /// the range was already present/filling or admitted within both budgets and finished present
-    /// (never `true` after skipping `PartSlot::Evicting` or after a fill failed/evicted).
+    /// #2334/#2336, review 389 #2359/#2361, review 393 #2375): atomically deducts each unpopulated
+    /// part's slot from `budget_parts` and actual slab size from `budget_bytes` under `self.parts`
+    /// lock as it transitions the slot to `PartSlot::Filling`, holds `credit` inside each
+    /// dispatched pager task until `read_part` completes, and awaits BOTH newly admitted AND
+    /// already-`Filling` slots in the range. Returns `(newly_filled_parts, fully_warmed)` where
+    /// `fully_warmed` is `true` only if every part covering `offset..offset + len` was admitted
+    /// within budget and is `PartSlot::Present` at completion (never `true` if an already-filling
+    /// part failed or a previously present part was evicted while awaiting).
     pub async fn read_ahead_budgeted(
         self: &Arc<Self>,
         offset: u64,
@@ -2217,17 +2205,23 @@ impl CachedExtent {
         self.used();
         let ps = page_size();
         let pages = offset / ps..offset.saturating_add(clamped).div_ceil(ps);
-        let (parts, fully_admitted) = {
+        let range_parts: Vec<usize> = self.parts_of(pages).collect();
+        let (admitted, wait_parts, fully_admitted) = {
             let mut table = self.parts.with(Mutex::lock);
             if table.revoked {
                 return (0, false);
             }
             let mut admitted = Vec::new();
+            let mut wait_parts = Vec::new();
             let mut full = true;
-            for part in self.parts_of(pages) {
+            for &part in &range_parts {
                 let slot = &mut table.slots[part];
                 match slot {
-                    PartSlot::Present(_) | PartSlot::Filling => continue,
+                    PartSlot::Present(_) => continue,
+                    PartSlot::Filling => {
+                        wait_parts.push(part);
+                        continue;
+                    }
                     PartSlot::Evicting(_) => {
                         full = false;
                         break;
@@ -2244,10 +2238,11 @@ impl CachedExtent {
                 *budget_bytes -= part_bytes;
                 *slot = PartSlot::Filling;
                 admitted.push(part);
+                wait_parts.push(part);
             }
-            (admitted, full)
+            (admitted, wait_parts, full)
         };
-        for &part in &parts {
+        for &part in &admitted {
             let span = self.page_in_span(part);
             let hold = credit.clone();
             let this = self.clone();
@@ -2256,20 +2251,23 @@ impl CachedExtent {
                 this.read_part(part, span, None).await;
             });
         }
-        if parts.is_empty() {
+        if wait_parts.is_empty() {
             return (0, fully_admitted);
         }
         loop {
             let listener = {
                 let table = self.parts.with(Mutex::lock);
                 let filling = |part: &usize| matches!(table.slots[*part], PartSlot::Filling);
-                if !parts.iter().any(filling) {
-                    let filled = parts
+                if !wait_parts.iter().any(filling) {
+                    let newly_filled = admitted
                         .iter()
                         .filter(|&&part| matches!(table.slots[part], PartSlot::Present(_)))
                         .count() as u64;
-                    let all_present = filled as usize == parts.len();
-                    return (filled, fully_admitted && all_present);
+                    let all_present = !table.revoked
+                        && range_parts
+                            .iter()
+                            .all(|&part| matches!(table.slots[part], PartSlot::Present(_)));
+                    return (newly_filled, fully_admitted && all_present);
                 }
                 self.changed.listen()
             };
@@ -3702,40 +3700,6 @@ mod placement {
             // Storage failure: read_ahead must return 0 (never count Failed parts as warmed).
             assert_eq!(fail_ext.read_ahead(0, ps).await, 0);
         });
-    }
-}
-
-/// Deterministic test hooks for gating real [`CachedExtent::read_part`] storage fills on the
-/// pager pool (board 15558, review 380 finding 2308).
-#[cfg(any(test, feature = "testing"))]
-pub mod test_hooks {
-    use super::*;
-    use futures::channel::oneshot;
-    use std::sync::LazyLock;
-
-    type ReadPartGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
-    static READ_PART_GATES: LazyLock<Mutex<HashMap<(ExtentId, usize), ReadPartGate>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    pub struct ClearReadPartGate((ExtentId, usize));
-    impl Drop for ClearReadPartGate {
-        fn drop(&mut self) {
-            READ_PART_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
-        }
-    }
-
-    pub fn on_read_part(
-        extent: ExtentId,
-        part: usize,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>, ClearReadPartGate) {
-        let (started_tx, started_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        READ_PART_GATES.lock().unwrap().insert((extent, part), (started_tx, release_rx));
-        (started_rx, release_tx, ClearReadPartGate((extent, part)))
-    }
-
-    pub(super) fn take_read_part_gate(extent: ExtentId, part: usize) -> Option<ReadPartGate> {
-        READ_PART_GATES.lock().unwrap().remove(&(extent, part))
     }
 }
 

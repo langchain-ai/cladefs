@@ -43,11 +43,13 @@ use crate::pages::{Failure, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
 use futures::executor::block_on;
-use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::ops::{Deref, DerefMut, Range};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use storage_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 
 /// The most sequence numbers an opening frees from either end of what a crash may have left
@@ -231,6 +233,130 @@ fn remove_coalesced(ranges: &mut Vec<Range<u64>>, cut: Range<u64>) {
     *ranges = out;
 }
 
+/// Safe hybrid sync/async mutex (zero `unsafe`, zero `futures::executor::block_on` re-entry):
+/// synchronous callers (`size`, `check`, `flush`, `read`, `write`) wait via `std::sync::Condvar`
+/// so they never panic inside a running `futures::executor::block_on` or `LocalPool`, while async
+/// callers (`runs_async*`) register a `Waker` and yield cleanly without blocking runtime worker
+/// threads and remain 100% cancel-safe on `Drop` (review 389 #2352, review 393 #2378).
+struct HybridState<T> {
+    value: Option<T>,
+    next_waiter: u64,
+    waiters: Vec<(u64, Waker)>,
+}
+
+struct HybridMutex<T> {
+    state: Mutex<HybridState<T>>,
+    cv: Condvar,
+}
+
+impl<T> HybridMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            state: Mutex::new(HybridState {
+                value: Some(value),
+                next_waiter: 1,
+                waiters: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn try_lock(&self) -> Option<HybridGuard<'_, T>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.value.take().map(|value| HybridGuard { mutex: self, value: Some(value) })
+    }
+
+    fn lock_sync(&self) -> HybridGuard<'_, T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(value) = state.value.take() {
+                return HybridGuard { mutex: self, value: Some(value) };
+            }
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn lock_async(&self) -> HybridLockFuture<'_, T> {
+        HybridLockFuture { mutex: self, waiter_id: None }
+    }
+}
+
+struct HybridGuard<'a, T> {
+    mutex: &'a HybridMutex<T>,
+    value: Option<T>,
+}
+
+impl<T> Deref for HybridGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("HybridGuard holds value until Drop")
+    }
+}
+
+impl<T> DerefMut for HybridGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("HybridGuard holds value until Drop")
+    }
+}
+
+impl<T> Drop for HybridGuard<'_, T> {
+    fn drop(&mut self) {
+        let wakers = {
+            let mut state = self.mutex.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.value = self.value.take();
+            std::mem::take(&mut state.waiters)
+        };
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+        self.mutex.cv.notify_all();
+    }
+}
+
+struct HybridLockFuture<'a, T> {
+    mutex: &'a HybridMutex<T>,
+    waiter_id: Option<u64>,
+}
+
+impl<'a, T> Future for HybridLockFuture<'a, T> {
+    type Output = HybridGuard<'a, T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut state = self.mutex.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = state.value.take() {
+            if let Some(id) = self.waiter_id.take() {
+                state.waiters.retain(|(wid, _)| *wid != id);
+            }
+            return Poll::Ready(HybridGuard { mutex: self.mutex, value: Some(value) });
+        }
+        match self.waiter_id {
+            Some(id) => {
+                if let Some((_, waker)) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
+                    waker.clone_from(cx.waker());
+                } else {
+                    state.waiters.push((id, cx.waker().clone()));
+                }
+            }
+            None => {
+                let id = state.next_waiter;
+                state.next_waiter = state.next_waiter.wrapping_add(1).max(1);
+                state.waiters.push((id, cx.waker().clone()));
+                self.waiter_id = Some(id);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for HybridLockFuture<'_, T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut state = self.mutex.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.waiters.retain(|(wid, _)| *wid != id);
+        }
+    }
+}
+
 /// A block device on an extent device. See the module docs.
 pub struct BlockDevice {
     /// Dropped before the window, as [`Window`] promises its windows.
@@ -239,15 +365,19 @@ pub struct BlockDevice {
     /// When `true`, opened over the committed root only without running orphan recovery or
     /// permitting mutations (review 300 finding 1752).
     read_only: bool,
-    /// Async mutex so `runs_async*` callers yield without blocking runtime worker threads when a
-    /// concurrent flush or read holds the device lock (review 389 finding 2352).
-    inner: AsyncMutex<Inner>,
+    /// Hybrid sync/async mutex so `runs_async*` callers yield without blocking runtime threads
+    /// while sync callers (`size`, `check`, `flush`, `read`) never re-enter `block_on`
+    /// (review 389 #2352, review 393 #2378).
+    inner: HybridMutex<Inner>,
     /// Never-held-across-I/O lock guarding `active_runs`, `dying`, and `freeing_batches`.
     reclaim: Mutex<ReclaimState>,
-    /// Never-reused monotonic epoch incremented on every tree apply, stage, or rollback
-    /// (`abort_staged`), readable lock-free so callers can validate snapshot freshness
-    /// (review 387 finding 2327, review 389 finding 2355).
+    /// Never-reused monotonic epoch incremented on every tree apply, stage, rollback, or terminal
+    /// root-commit failure, readable lock-free so callers can validate snapshot freshness
+    /// (review 387 #2327, review 389 #2355, review 393 #2382).
     tree_epoch: AtomicU64,
+    /// Mirrors `inner.failed.is_some()` lock-free so async completions observe uncertain root
+    /// commit failures before publishing prepared results (review 393 finding 2382).
+    failed: AtomicBool,
     /// The window, if any, and the bytes of it the contents are mapped into: whole blocks.
     window: Option<(Box<dyn Window>, u64)>,
     /// How many times pages were fetched to read in place.
@@ -256,34 +386,20 @@ pub struct BlockDevice {
     map_failures: AtomicU64,
 }
 
-/// Lease keeping `ReclaimState::active_runs > 0` while an async caller opens and reads extents
-/// returned by [`BlockDevice::runs_async_pinned`], preventing concurrent flushes from freeing
-/// those extents mid-read (review 389 finding 2353). Call [`PinnedRuns::release`] on the normal
-/// async exit path to reclaim any deferred dying batch; dropping early (e.g. on task cancel)
-/// releases the lease immediately without blocking.
+/// Lease keeping `ReclaimState::active_runs > 0` while a caller opens, maps, or reads extents
+/// returned by [`BlockDevice::runs_async_pinned`] or [`BlockDevice::try_runs_cached_pinned`],
+/// preventing concurrent flushes from freeing those extents mid-read (review 389 #2353, review 393
+/// #2373, #2377, #2381). Dropping releases the lease in O(1) without blocking demand workers on
+/// reclamation; callers trigger [`BlockDevice::reclaim_deferred_dying`] off the critical path when
+/// [`BlockDevice::has_deferred_dying`] is `true`.
 pub struct PinnedRuns {
     blocks: Arc<BlockDevice>,
-    armed: bool,
-}
-
-impl PinnedRuns {
-    /// Releases the lease and asynchronously frees any deferred dying-extent batch if this was
-    /// the last active snapshot.
-    pub async fn release(mut self) {
-        if self.armed {
-            self.armed = false;
-            self.blocks.exit_active_run_and_reclaim().await;
-        }
-    }
 }
 
 impl Drop for PinnedRuns {
     fn drop(&mut self) {
-        if self.armed {
-            self.armed = false;
-            let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
-        }
+        let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
     }
 }
 
@@ -337,9 +453,10 @@ impl BlockDevice {
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
         let (fetched, map_failures) = (AtomicU64::new(0), AtomicU64::new(0));
-        let inner = AsyncMutex::new(inner);
+        let inner = HybridMutex::new(inner);
         let reclaim = Mutex::new(reclaim);
         let tree_epoch = AtomicU64::new(1);
+        let failed = AtomicBool::new(false);
         Arc::new(Self {
             device,
             options,
@@ -347,6 +464,7 @@ impl BlockDevice {
             inner,
             reclaim,
             tree_epoch,
+            failed,
             window,
             fetched,
             map_failures,
@@ -540,23 +658,29 @@ impl BlockDevice {
         self.device.block_size() as u64
     }
 
-    /// Current monotonic committed-tree epoch (lock-free; incremented on every apply, stage, or
-    /// rollback so async callers can validate snapshot freshness without blocking on `self.inner`;
-    /// review 389 finding 2355).
+    /// Current monotonic committed-tree epoch (lock-free; incremented on every apply, stage,
+    /// rollback, or terminal root-commit failure so async callers can validate snapshot freshness
+    /// without blocking on `self.inner`; review 389 #2355, review 393 #2382).
     pub fn tree_epoch(&self) -> u64 {
         self.tree_epoch.load(Ordering::Acquire)
     }
 
-    fn lock(&self) -> Result<AsyncMutexGuard<'_, Inner>, Error> {
-        let inner = block_on(self.inner.lock());
+    /// Returns `true` if a root commit failed with uncertain durability (lock-free; review 393
+    /// finding 2382).
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn lock(&self) -> Result<HybridGuard<'_, Inner>, Error> {
+        let inner = self.inner.lock_sync();
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
         }
         Ok(inner)
     }
 
-    async fn lock_async(&self) -> Result<AsyncMutexGuard<'_, Inner>, Error> {
-        let inner = self.inner.lock().await;
+    async fn lock_async(&self) -> Result<HybridGuard<'_, Inner>, Error> {
+        let inner = self.inner.lock_async().await;
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
         }
@@ -735,7 +859,7 @@ impl BlockDevice {
 
     /// Gives back a page fetched ([`BlockDevice::fetch`]).
     pub fn unfetch(&self) {
-        let mut inner = block_on(self.inner.lock());
+        let mut inner = self.inner.lock_sync();
         inner.fetches = inner.fetches.checked_sub(1).expect("a page fetched");
         // Once the last fetched pointer is released on a mapped device, refresh any stale window
         // chunks and free deferred dying extents that were held back while `fetches > 0`
@@ -807,33 +931,65 @@ impl BlockDevice {
         Ok(Some(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect()))
     }
 
-    /// Decrements `ReclaimState::active_runs` on snapshot/lease exit and asynchronously frees any
-    /// deferred dying batch if this was the final active reader (O(log B) batch tracking; never
-    /// acquires `self.inner`; review 387 #2328, review 389 #2352 & #2366).
-    async fn exit_active_run_and_reclaim(&self) {
-        let reclaim_batch = {
+    /// Non-blocking pinned variant of [`BlockDevice::try_runs_cached`]: returns `Ok(Some((extents,
+    /// lease)))` holding `active_runs += 1` so concurrent flushes cannot free any returned extent
+    /// before the caller opens and places it (review 393 finding 2381).
+    pub fn try_runs_cached_pinned(
+        self: &Arc<Self>,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Extents, PinnedRuns)>, Error> {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
+        let Some(mut inner) = self.inner.try_lock() else {
+            return Ok(None);
+        };
+        if let Some(failed) = &inner.failed {
+            bail!(Failed(failed.clone()));
+        }
+        let chunks = offset / block_size..end / block_size;
+        let Some(runs) = inner.pages.try_runs_cached(chunks) else {
+            return Ok(None);
+        };
+        {
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
-            if reclaim.active_runs == 0
-                && self.window.is_none()
-                && !reclaim.failed
-                && !reclaim.dying.is_empty()
-                && (reclaim.list_present || reclaim.dying.len() >= DYING_KEPT)
-            {
-                let batch_id = reclaim.next_free_batch;
-                reclaim.next_free_batch = reclaim.next_free_batch.wrapping_add(1);
-                let batch = std::mem::take(&mut reclaim.dying);
-                reclaim.freeing_batches.insert(batch_id, batch.clone());
-                Some((batch_id, batch))
-            } else {
-                None
-            }
-        };
-        let Some((batch_id, batch)) = reclaim_batch else {
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+        }
+        let lease = PinnedRuns { blocks: Arc::clone(self) };
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        let extents =
+            runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect();
+        Ok(Some((extents, lease)))
+    }
+
+    /// Returns `true` when deferred dying extents are ready to reclaim off the demand critical
+    /// path (`active_runs == 0` and dying count reached the free threshold; review 393 #2377).
+    pub fn has_deferred_dying(&self) -> bool {
+        if self.window.is_some() {
+            return false;
+        }
+        let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim.active_runs == 0
+            && !reclaim.failed
+            && !reclaim.dying.is_empty()
+            && (reclaim.list_present || reclaim.dying.len() >= DYING_KEPT)
+    }
+
+    /// Reclaims deferred dying extents in bounded 256-extent chunks while checking `cancel`
+    /// between chunks, using O(log B) `freeing_batches` tracking so concurrent `commit_root`
+    /// always includes in-flight batches and cancellation restores un-freed extents cleanly.
+    /// Intended for background blocking threads off the latency-sensitive demand fault path
+    /// (review 387 #2328, review 389 #2366, review 393 #2377).
+    pub fn reclaim_deferred_dying(&self, cancel: &AtomicBool) {
+        const CHUNK: usize = 256;
+        if self.window.is_some() {
             return;
-        };
-        // Cancel-safe guard: if this future is dropped mid-free, remove `batch_id` from
-        // `freeing_batches` in O(log B) and restore its extents to `dying` so none are ever lost.
+        }
         struct FreeingGuard<'a> {
             blocks: &'a BlockDevice,
             batch_id: u64,
@@ -849,16 +1005,39 @@ impl BlockDevice {
                 }
             }
         }
-        let mut free_guard = FreeingGuard { blocks: self, batch_id, armed: true };
-        let t_free = std::time::Instant::now();
-        let failed = free(&**self.device, &batch).await;
-        let free_ns = t_free.elapsed().as_nanos() as u64;
-        {
-            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.freeing_batches.remove(&batch_id);
-            reclaim.dying.extend(failed);
-            reclaim.async_free_ns = reclaim.async_free_ns.saturating_add(free_ns);
-            free_guard.armed = false;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let next_batch = {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                if reclaim.active_runs > 0 || reclaim.failed || reclaim.dying.is_empty() {
+                    return;
+                }
+                let take_n = reclaim.dying.len().min(CHUNK);
+                let split_at = reclaim.dying.len() - take_n;
+                let batch = reclaim.dying.split_off(split_at);
+                let batch_id = reclaim.next_free_batch;
+                reclaim.next_free_batch = reclaim.next_free_batch.wrapping_add(1);
+                reclaim.freeing_batches.insert(batch_id, batch.clone());
+                (batch_id, batch)
+            };
+            let (batch_id, batch) = next_batch;
+            let mut free_guard = FreeingGuard { blocks: self, batch_id, armed: true };
+            let t_free = std::time::Instant::now();
+            let failed = block_on(free(&**self.device, &batch));
+            let free_ns = t_free.elapsed().as_nanos() as u64;
+            let had_failure = !failed.is_empty();
+            {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.freeing_batches.remove(&batch_id);
+                reclaim.dying.extend(failed);
+                reclaim.async_free_ns = reclaim.async_free_ns.saturating_add(free_ns);
+                free_guard.armed = false;
+            }
+            if had_failure {
+                return;
+            }
         }
     }
 
@@ -875,9 +1054,9 @@ impl BlockDevice {
     }
 
     /// Async, unlocked variant of [`BlockDevice::runs`]: awaits `self.inner` without blocking
-    /// runtime threads, snapshots the committed tree root, releases `self.inner` before reading
-    /// missing radix-tree nodes, and reclaims any deferred dying batch on exit (board 15559,
-    /// review 380 #2297/#2300, review 387 #2326–2328, review 389 #2352/#2366).
+    /// runtime threads, snapshots the committed tree root, and releases `self.inner` before
+    /// reading missing radix-tree nodes (board 15559, review 380 #2297/#2300, review 387
+    /// #2326–2328, review 389 #2352, review 393 #2377).
     pub async fn runs_async(&self, offset: u64, len: u64) -> Result<Extents, Error> {
         Ok(self
             .runs_async_checked(offset, len, || true)
@@ -888,8 +1067,8 @@ impl BlockDevice {
 
     /// Variant of [`BlockDevice::runs_async`] that also returns the snapshot's `tree_epoch` and an
     /// owned [`PinnedRuns`] lease keeping `active_runs > 0` (even on cached-tree hits) until the
-    /// caller finishes opening/reading the returned extents, so concurrent flushes cannot reclaim
-    /// them mid-read (review 389 findings 2352, 2353, 2355).
+    /// caller finishes opening/reading/mapping the returned extents, so concurrent flushes cannot
+    /// reclaim them mid-read (review 389 #2352/#2353/#2355, review 393 #2373/#2377).
     pub async fn runs_async_pinned(
         self: &Arc<Self>,
         offset: u64,
@@ -911,7 +1090,7 @@ impl BlockDevice {
                 let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
                 reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             }
-            let lease = PinnedRuns { blocks: Arc::clone(self), armed: true };
+            let lease = PinnedRuns { blocks: Arc::clone(self) };
             if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
                 (Ok(runs), epoch, lease)
             } else {
@@ -966,21 +1145,16 @@ impl BlockDevice {
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
         };
-        struct ActiveRunsGuard<'a> {
-            blocks: &'a BlockDevice,
-            armed: bool,
-        }
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
         impl Drop for ActiveRunsGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
-                }
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
             }
         }
-        let mut guard = ActiveRunsGuard { blocks: self, armed: true };
+        let _guard = ActiveRunsGuard(self);
         let res = snapshot.runs_checked(&**self.device, chunks, should_continue).await;
-        let out_res = match res {
+        match res {
             Ok(Some((runs, loaded, blocks_read))) => {
                 self.try_merge_loaded(loaded);
                 Ok(Some((
@@ -990,10 +1164,7 @@ impl BlockDevice {
             }
             Ok(None) => Ok(None),
             Err(err) => Err(err),
-        };
-        guard.armed = false;
-        self.exit_active_run_and_reclaim().await;
-        out_res
+        }
     }
 
     /// Variant of [`BlockDevice::runs_async`] that delegates each cold radix-tree node-block read
@@ -1032,21 +1203,16 @@ impl BlockDevice {
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
         };
-        struct ActiveRunsGuard<'a> {
-            blocks: &'a BlockDevice,
-            armed: bool,
-        }
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
         impl Drop for ActiveRunsGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
-                }
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
             }
         }
-        let mut guard = ActiveRunsGuard { blocks: self, armed: true };
+        let _guard = ActiveRunsGuard(self);
         let res = snapshot.runs_with(chunks, read_node).await;
-        let out_res = match res {
+        match res {
             Ok(Some((runs, loaded))) => {
                 self.try_merge_loaded(loaded);
                 Ok(Some(
@@ -1055,10 +1221,7 @@ impl BlockDevice {
             }
             Ok(None) => Ok(None),
             Err(err) => Err(err),
-        };
-        guard.armed = false;
-        self.exit_active_run_and_reclaim().await;
-        out_res
+        }
     }
 
     /// Coarse populated/hole summary of `offset..offset + len` (whole blocks), reading at most
@@ -1114,7 +1277,7 @@ impl BlockDevice {
 
     /// Cumulative timing breakdown of [`BlockDevice::flush`] calls.
     pub fn flush_stats(&self) -> FlushStats {
-        let mut stats = block_on(self.inner.lock()).flush_stats;
+        let mut stats = self.inner.lock_sync().flush_stats;
         let async_free_ns = self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).async_free_ns;
         stats.free_ns = stats.free_ns.saturating_add(async_free_ns);
         stats
@@ -1124,7 +1287,7 @@ impl BlockDevice {
     /// next commit when `live * denom < blocks` (default 2 = < 50% live; F_DISK raises this to 8 =
     /// < 12.5% live to cut compaction read-back churn, board 15418).
     pub fn set_sparse_denom(&self, denom: u64) {
-        let mut inner = block_on(self.inner.lock());
+        let mut inner = self.inner.lock_sync();
         let denom = denom.max(2);
         inner.sparse_denom = denom;
         inner.pages.set_sparse_denom(denom);
@@ -1429,6 +1592,8 @@ impl BlockDevice {
             Err(Failure::Committing(error)) => {
                 let error = error.context("committing the block device's root");
                 inner.failed = Some(format!("{error:#}"));
+                self.failed.store(true, Ordering::Release);
+                self.tree_epoch.fetch_add(1, Ordering::Release);
                 self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
                 return Err(error);
             }
@@ -1471,12 +1636,15 @@ impl BlockDevice {
 
 impl std::fmt::Debug for BlockDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.try_lock().ok_or(std::fmt::Error)?;
-        f.debug_struct("BlockDevice")
-            .field("size", &inner.pages.size())
-            .field("mint", &inner.mint)
-            .field("failed", &inner.failed)
-            .finish()
+        let mut dbg = f.debug_struct("BlockDevice");
+        match self.inner.try_lock() {
+            Some(inner) => dbg
+                .field("size", &inner.pages.size())
+                .field("mint", &inner.mint)
+                .field("failed", &inner.failed),
+            None => dbg.field("state", &"<locked>"),
+        }
+        .finish()
     }
 }
 
@@ -1858,7 +2026,7 @@ mod tests {
             blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
             blocks.flush().unwrap();
             if first_list.is_none() {
-                first_list = block_on(blocks.inner.lock()).list;
+                first_list = blocks.inner.lock_sync().list;
             }
         }
         let first_list = first_list.expect("expected flushes past DYING_KEPT to mint a dying list");
@@ -1950,7 +2118,7 @@ mod tests {
             assert_eq!(blocks.read(0, &mut buf).unwrap(), BLOCK);
         }
         assert_eq!(
-            block_on(blocks.inner.lock()).stale_phys.len(),
+            blocks.inner.lock_sync().stale_phys.len(),
             1,
             "repeated remap/unmap failures must coalesce stale_phys ranges"
         );
@@ -2135,7 +2303,7 @@ mod tests {
         // compaction if sparse_denom=8 was preserved (default denom=2 would compact immediately).
         blocks.write(0, &vec![3u8; BLOCK * 14]).unwrap();
         blocks.flush().unwrap();
-        assert_eq!(block_on(blocks.inner.lock()).pages.root().sparse, Vec::new());
+        assert_eq!(blocks.inner.lock_sync().pages.root().sparse, Vec::new());
 
         // Branch 2: abort a staged batch (reopen rollback); sparse_denom must also stay 8.
         let off = (BLOCK * 16) as u64;
@@ -2146,7 +2314,7 @@ mod tests {
         blocks.abort_staged().unwrap();
         blocks.write(off, &vec![6u8; BLOCK * 14]).unwrap();
         blocks.flush().unwrap();
-        assert_eq!(block_on(blocks.inner.lock()).pages.root().sparse, Vec::new());
+        assert_eq!(blocks.inner.lock_sync().pages.root().sparse, Vec::new());
     }
 
     /// Review 380 findings 2297 & 2300: `try_runs_cached` returns `None` on cold tree nodes and
@@ -2179,5 +2347,13 @@ mod tests {
         );
         // Active runs counter must return to 0 after runs_async completes.
         assert_eq!(reopened.reclaim.lock().unwrap().active_runs, 0);
+        // Review 393 #2378 & #2379: sync accessors never panic inside futures::executor::block_on,
+        // and Debug formatting never panics when inner is locked.
+        block_on(async {
+            assert_eq!(reopened.size().unwrap(), blocks.size().unwrap());
+            reopened.check().unwrap();
+            let _held = reopened.inner.lock_async().await;
+            assert!(format!("{reopened:?}").contains("<locked>"));
+        });
     }
 }

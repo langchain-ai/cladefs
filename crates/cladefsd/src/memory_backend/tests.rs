@@ -4795,29 +4795,29 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
     // `ExtentCache`, while node 1 itself remains unmapped (`Entry::Lazy`).
     assert_eq!(vmm.read_window(0, 0, ps), vec![0xA0u8; ps as usize]);
 
-    // Gate BOTH real storage `CachedExtent::read_part` pager fills for cold nodes 2 & 3 so the
-    // test proves true concurrent storage I/O overlap after `bring_in` admission (review 380
-    // finding 2308).
-    let (started2_rx, release2_tx, _clear2) =
-        cladefs_core::cache::test_hooks::on_read_part(eid2, 0);
-    let (started3_rx, release3_tx, _clear3) =
-        cladefs_core::cache::test_hooks::on_read_part(eid3, 0);
+    // Gate BOTH real backing-store `LocalCell::read_into_entry` calls (after `locate_entry`
+    // submission and before `read_parts` completion) so the test proves true overlapping storage
+    // reads inside the backing service (review 380 #2308, review 393 #2376).
+    let (started2_rx, release2_tx, _clear2) = local_cell::test_hooks::on_read(eid2);
+    let (started3_rx, release3_tx, _clear3) = local_cell::test_hooks::on_read(eid3);
 
     let vmm2 = std::sync::Arc::clone(&vmm);
     let reader2 = std::thread::spawn(move || vmm2.read_window(0, 2 * nb, 2 * nb + ps));
     let vmm3 = std::sync::Arc::clone(&vmm);
     let reader3 = std::thread::spawn(move || vmm3.read_window(0, 3 * nb, 3 * nb + ps));
 
-    // AC #2: BOTH cold faults must enter `CachedExtent::read_part` on the pager pool concurrently
-    // BEFORE either gate is released (impossible under any serial fetch implementation).
-    runtime
-        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started2_rx).await })
-        .expect("node 2 cold read_part did not start in parallel")
-        .unwrap();
-    runtime
-        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started3_rx).await })
-        .expect("node 3 cold read_part did not start in parallel")
-        .unwrap();
+    // AC #2: BOTH cold faults must be actively inside `LocalCell::read_into_entry` concurrently
+    // BEFORE either gate is released (impossible if either Vm::run or the backing store serializes).
+    started2_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("node 2 backing read did not start in parallel");
+    started3_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("node 3 backing read did not start in parallel");
+    assert!(
+        local_cell::test_hooks::active_reads() >= 2,
+        "expected >= 2 overlapping LocalCell backing reads in progress"
+    );
 
     assert_eq!(super::handler::test_hooks::vm_inflight_faults(win_base), 2);
     let mid_metrics = crate::metrics::render_on(daemon);
@@ -4900,8 +4900,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         .expect("node 0 extent must be cached before eviction");
     assert!(cached0.evict() > 0, "expected node 0 part eviction before commit_dirty");
     drop(cached0);
-    let (copy_fill_rx, copy_release_tx, _clear0) =
-        cladefs_core::cache::test_hooks::on_read_part(eid0, 0);
+    let (copy_fill_rx, copy_release_tx, _clear0) = local_cell::test_hooks::on_read(eid0);
     let rt_commit = runtime.clone();
     let win_commit = window.clone();
     let cell_commit = disk_cell.clone();
@@ -4910,10 +4909,9 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         let res = rt_commit.block_on(win_commit.commit_dirty("root", cell_commit, vec![0..ps]));
         let _ = commit_tx.send(res);
     });
-    runtime
-        .block_on(async { tokio::time::timeout(Duration::from_secs(10), copy_fill_rx).await })
-        .expect("commit_dirty did not trigger expected cold refill on evicted page 0")
-        .unwrap();
+    copy_fill_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("commit_dirty did not trigger expected cold refill on evicted page 0");
     copy_release_tx.send(()).unwrap();
     let commit_res = commit_rx
         .recv_timeout(Duration::from_secs(10))
@@ -5052,31 +5050,47 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     );
     drop(_reset);
 
-    // Review 380 #2299 + review 387 #2339 + review 389 #2365: gate the lookahead worker right
-    // inside its `blocks.upgrade()` tree-lookup scope where it actively owns `Arc<BlockDevice>`
-    // (transitively owning `Arc<OpenCell>`), prove `strong_count` is elevated while gated, run
-    // `detach_disk` with a bounded timeout WITHOUT releasing the gate, and assert exact equality
-    // with `baseline_refs` immediately after `detach_disk` returns.
+    // Review 380 #2299 + review 387 #2339 + review 389 #2365 + review 393 #2383: gate the
+    // lookahead worker inside `blocks.upgrade()` (owning `Arc<BlockDevice>` -> `Arc<OpenCell>`),
+    // install a controlled cleanup acknowledgement in `Drop` that runs BEFORE `blocks` drops and
+    // BEFORE `leave_task()`, verify `detach_disk` remains pending while cleanup is paused (so
+    // `abort_all` without waiting fails deterministically), then release cleanup, bound `detach_disk`
+    // completion, and assert exact equality with `baseline_refs`.
     let win_base = vmm.window_addr(0, 0) as u64;
-    let (lookup_started_rx, lookup_release_tx, _clear_lookup) =
+    let (lookup_started_rx, lookup_release_tx, cancelling_rx, finish_tx, _clear_lookup) =
         super::handler::test_hooks::on_lookahead_lookup(win_base);
     assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
     runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(10), lookup_started_rx).await })
         .expect("sequential fault on node 8 did not enter lookahead tree lookup")
         .unwrap();
-    // Keep `lookup_release_tx` open across `detach_disk`: the worker stays parked inside
-    // `blocks.upgrade()` owning `Arc<BlockDevice>` -> `OpenCellDevice` -> `Arc<OpenCell>` unless
-    // `detach_disk`'s lookahead fence aborts and joins it before returning.
-    let detach_res = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                window.detach_disk("root", disk_cell.clone()),
-            )
-            .await
-        })
-        .expect("detach_disk hung waiting for gated lookahead worker to cancel");
+    let detach_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let detach_flag = std::sync::Arc::clone(&detach_done);
+    let rt_detach = runtime.clone();
+    let win_detach = window.clone();
+    let cell_detach = disk_cell.clone();
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    let detach_thread = std::thread::spawn(move || {
+        let res = rt_detach.block_on(win_detach.detach_disk("root", cell_detach));
+        detach_flag.store(true, std::sync::atomic::Ordering::Release);
+        let _ = detach_tx.send(res);
+    });
+    // Wait for `detach_disk` to abort the lookahead task and hit `LookupCleanupGate::drop`.
+    cancelling_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk did not cancel the gated lookahead worker");
+    // While cleanup is paused (holding `blocks` before `leave_task()`), `detach_disk` MUST stay
+    // blocked rather than replying early (fails deterministically if `abort_and_wait` is removed).
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        !detach_done.load(std::sync::atomic::Ordering::Acquire),
+        "detach_disk replied before the cancelled lookahead worker finished dropping its device ref"
+    );
+    finish_tx.send(()).unwrap();
+    let detach_res = detach_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk hung after lookahead cleanup was released");
+    detach_thread.join().unwrap();
     assert_eq!(detach_res, Ok(()));
     drop(disk_cell);
     assert_eq!(

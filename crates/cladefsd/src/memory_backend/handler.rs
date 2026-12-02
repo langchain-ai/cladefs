@@ -768,6 +768,13 @@ impl LookaheadTracker {
         state.credits = state.credits.saturating_sub(1);
     }
 
+    /// Reserves a background task slot (counted in `tasks` so `abort_and_wait` joins it before
+    /// `detach_disk` closes `BlockDevice`, without consuming lookahead `credits`; review 393 #2377).
+    fn enter_background_task(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.tasks = state.tasks.saturating_add(1);
+    }
+
     fn abort_all(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for handle in state.handles.drain(..) {
@@ -1386,7 +1393,7 @@ enum ColdWork {
 #[cfg(target_os = "linux")]
 enum ColdOutcome {
     BroughtIn,
-    PreparedListing { listing: Listing, tree_epoch: u64 },
+    PreparedListing { listing: Listing, tree_epoch: u64, lease: block_device::PinnedRuns },
     PreparedMaterialized { bytes: Vec<u8>, tree_epoch: u64 },
     BackingPage { bytes: Vec<u8>, tree_epoch: u64 },
 }
@@ -1409,17 +1416,18 @@ struct DeferredColdFault {
 }
 
 /// Explicit resolution outcome of [`Vm::fault_inner`] so deferred replay records latency without
-/// inferring status from unrelated queue lengths (review 389 finding 2363).
+/// inferring status from unrelated queue lengths and wakes any portion of the original deferred
+/// wake range not covered by a replacement task (review 389 #2363, review 393 #2372).
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FaultOutcome {
     /// Synchronously resolved and woken (`Some(range)` is the range woken, `None` when no range
     /// needed waking such as a WP unprotect).
     Resolved(Option<Range<u64>>),
-    /// Handed off to a newly spawned async cold task or deferred queue (which owns `admitted_at`).
-    Pending,
-    /// Coalesced onto an already in-flight or deferred cold fault covering this address.
-    Coalesced,
+    /// Handed off to a newly spawned async cold task or deferred queue covering `Range<u64>`.
+    Pending(Range<u64>),
+    /// Coalesced onto an already in-flight or deferred cold fault covering `Range<u64>`.
+    Coalesced(Range<u64>),
     /// Aborted because the VM disconnected (`self.gone`).
     Disconnected,
 }
@@ -2605,7 +2613,7 @@ impl Vm {
         }
         loop {
             while let Some(fault) = self.pending_faults.pop_front() {
-                self.fault(fault)?;
+                self.fault_sync(fault)?;
             }
             let recv = match self.committer.as_ref() {
                 Some(worker) => worker.try_recv_copy(),
@@ -2618,9 +2626,6 @@ impl Vm {
                     return Ok(None);
                 }
                 Err(TryRecvError::Empty) => {}
-            }
-            while let Some(fault) = self.pending_faults.pop_front() {
-                self.fault_sync(fault)?;
             }
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
@@ -4060,20 +4065,7 @@ impl Vm {
                     DeferredWork::Fault { fault, lookahead_observed } => {
                         match self.fault_inner(fault, true, admitted_at, lookahead_observed) {
                             Ok(FaultOutcome::Resolved(woken)) => {
-                                // If any sibling page was coalesced under `wake` while deferred
-                                // and sync resolution woke a narrower range, wake `wake` so no
-                                // coalesced waiter can ever be stranded (review 389 #2351).
-                                let needs_wider_wake = match woken {
-                                    Some(ref w) => wake.start < w.start || wake.end > w.end,
-                                    None => wake.end > wake.start,
-                                };
-                                let wake_res = if needs_wider_wake {
-                                    self.uffd()
-                                        .wake(wake.start, wake.end - wake.start)
-                                        .map_err(|err| format!("waking deferred faults: {err}"))
-                                } else {
-                                    Ok(())
-                                };
+                                let wake_res = self.wake_uncovered(&wake, woken.as_ref());
                                 crate::metrics::record_uffd_fault_queue(
                                     admitted_at.elapsed(),
                                     wake_res.is_err(),
@@ -4081,10 +4073,14 @@ impl Vm {
                                 wake_res?;
                             }
                             Ok(
-                                FaultOutcome::Pending
-                                | FaultOutcome::Coalesced
-                                | FaultOutcome::Disconnected,
-                            ) => {}
+                                FaultOutcome::Pending(covered) | FaultOutcome::Coalesced(covered),
+                            ) => {
+                                // Wake any sibling range inside `wake` not covered by the
+                                // replacement task (e.g. a node mapped synchronously while
+                                // deferred now spawning a single-page refill; review 393 #2372).
+                                self.wake_uncovered(&wake, Some(&covered))?;
+                            }
+                            Ok(FaultOutcome::Disconnected) => {}
                             Err(err) => {
                                 crate::metrics::record_uffd_fault_queue(
                                     admitted_at.elapsed(),
@@ -4114,8 +4110,8 @@ impl Vm {
                                 wake_res?;
                             }
                             Ok(
-                                FaultOutcome::Pending
-                                | FaultOutcome::Coalesced
+                                FaultOutcome::Pending(_)
+                                | FaultOutcome::Coalesced(_)
                                 | FaultOutcome::Disconnected,
                             ) => {}
                             Err(err) => {
@@ -4604,8 +4600,8 @@ impl Vm {
             // One a change remapped since the fault finds its new mapping, woken.
             if allow_async {
                 let wake = address..address + ps;
-                if self.inflight_covers(index, address) || self.deferred_covers(address) {
-                    return Ok(FaultOutcome::Coalesced);
+                if let Some(covered) = self.existing_cover_range(index, address) {
+                    return Ok(FaultOutcome::Coalesced(covered));
                 }
                 let fetches = self.missing_piece_fetches(index, &[(offset, ps)]);
                 if !fetches.is_empty() {
@@ -4636,10 +4632,8 @@ impl Vm {
         }
         let node = self.node_of(index, offset);
         let woken = if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
-            if allow_async
-                && (self.inflight_covers(index, address) || self.deferred_covers(address))
-            {
-                return Ok(FaultOutcome::Coalesced);
+            if allow_async && let Some(covered) = self.existing_cover_range(index, address) {
+                return Ok(FaultOutcome::Coalesced(covered));
             }
             let has_piece = self.regions[index]
                 .pieces
@@ -4711,8 +4705,8 @@ impl Vm {
             }
             address..address + ps
         } else if allow_async {
-            if self.inflight_covers(index, address) || self.deferred_covers(address) {
-                return Ok(FaultOutcome::Coalesced);
+            if let Some(covered) = self.existing_cover_range(index, address) {
+                return Ok(FaultOutcome::Coalesced(covered));
             }
             // Fast hot path: if every tree leaf, extent cache entry, and cache part covering this
             // node is already resident in memory, map, install, and wake synchronously in
@@ -4728,6 +4722,7 @@ impl Vm {
         };
         let (start, len) = (woken.start, woken.end - woken.start);
         self.uffd().wake(start, len).map_err(|err| format!("waking faults: {err}"))?;
+        self.maybe_spawn_deferred_reclaim(index);
         Ok(FaultOutcome::Resolved(Some(woken)))
     }
 
@@ -5761,17 +5756,53 @@ impl Vm {
         fetches
     }
 
-    /// Returns `true` if any in-flight asynchronous cold fault's effective `wake` range already
-    /// covers `(index, address)`, so duplicate vCPU faults coalesce onto its `UFFDIO_WAKE` without
-    /// consuming another slot or swallowing sibling pages (review 380 #2296, review 387 #2324).
+    /// Returns the effective `wake` range of any existing in-flight or deferred cold fault
+    /// covering `(index, address)`, so duplicate vCPU faults coalesce without consuming another
+    /// slot and deferred replays know the exact covered sub-range (review 380 #2296, review 387
+    /// #2324, review 393 #2372).
     #[cfg(target_os = "linux")]
-    fn inflight_covers(&self, index: usize, address: u64) -> bool {
-        self.inflight_faults.values().any(|p| p.covers(index, address))
+    fn existing_cover_range(&self, index: usize, address: u64) -> Option<Range<u64>> {
+        if let Some(p) = self.inflight_faults.values().find(|p| p.covers(index, address)) {
+            return Some(p.wake.clone());
+        }
+        self.deferred_cold_faults.iter().find(|d| d.wake.contains(&address)).map(|d| d.wake.clone())
     }
 
+    /// Wakes every sub-range of `original` not covered by `covered` (zero syscalls when `covered`
+    /// already spans all of `original`), ensuring a narrower replacement wake can never strand a
+    /// sibling waiter that coalesced under `original` (review 389 #2351, review 393 #2372).
     #[cfg(target_os = "linux")]
-    fn deferred_covers(&self, address: u64) -> bool {
-        self.deferred_cold_faults.iter().any(|d| d.wake.contains(&address))
+    fn wake_uncovered(
+        &self,
+        original: &Range<u64>,
+        covered: Option<&Range<u64>>,
+    ) -> Result<(), String> {
+        if original.is_empty() {
+            return Ok(());
+        }
+        let Some(covered) = covered else {
+            return self
+                .uffd()
+                .wake(original.start, original.end - original.start)
+                .map_err(|err| format!("waking deferred faults: {err}"));
+        };
+        if covered.end <= original.start || covered.start >= original.end {
+            return self
+                .uffd()
+                .wake(original.start, original.end - original.start)
+                .map_err(|err| format!("waking deferred faults: {err}"));
+        }
+        if original.start < covered.start {
+            self.uffd()
+                .wake(original.start, covered.start - original.start)
+                .map_err(|err| format!("waking deferred faults: {err}"))?;
+        }
+        if covered.end < original.end {
+            self.uffd()
+                .wake(covered.end, original.end - covered.end)
+                .map_err(|err| format!("waking deferred faults: {err}"))?;
+        }
+        Ok(())
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -5786,22 +5817,27 @@ impl Vm {
         self.sync_vm_inflight_test_hook_count(self.inflight_faults.len());
     }
 
-    /// Non-blocking hot-path image listing: succeeds with `Ok(Some(listing))` only when every
-    /// radix-tree node, `ExtentCache` entry, and cache part covering `range` is already resident
-    /// in memory (zero I/O, zero `home_of` wait; board 15558, review 380 finding 2297).
+    /// Non-blocking hot-path image listing: succeeds with `Ok(Some((listing, lease)))` only when
+    /// no async `Ordered` disk flush is pending and every radix-tree node, `ExtentCache` entry,
+    /// and cache part covering `range` is already resident in memory (zero I/O, zero `home_of`
+    /// wait, pinned via `PinnedRuns` so extents cannot be freed mid-open; board 15558, review 380
+    /// #2297, review 393 #2381).
     #[cfg(target_os = "linux")]
     fn try_list_image_hot(
         &self,
         index: usize,
         range: Range<u64>,
-    ) -> Result<Option<Listing>, String> {
+    ) -> Result<Option<(Listing, block_device::PinnedRuns)>, String> {
+        if self.has_pending_disk_commits(index) {
+            return Ok(None);
+        }
         let ps = page_size();
         let (cell, blocks, from) = self.image_of(index);
         let record_reads = self.regions[index].disk().is_some() && cell.records_reads();
         let began = record_reads.then(Instant::now);
         let start = from + range.start;
-        let Some(runs) = blocks
-            .try_runs_cached(start, range.end - range.start)
+        let Some((runs, lease)) = blocks
+            .try_runs_cached_pinned(start, range.end - range.start)
             .map_err(|err| format!("{err:#}"))?
         else {
             return Ok(None);
@@ -5900,7 +5936,7 @@ impl Vm {
                 }
             }
         }
-        Ok(Some(listing))
+        Ok(Some((listing, lease)))
     }
 
     /// Maps an unmapped image node synchronously if every tree leaf, extent, and cache part is
@@ -5944,11 +5980,12 @@ impl Vm {
             lookahead_observed
         };
 
-        if let Some(listing) = self.try_list_image_hot(index, from..to)? {
+        if let Some((listing, lease)) = self.try_list_image_hot(index, from..to)? {
             let steps = self.lay_out(index, &listing.entries);
             if self.mappings(windows) > budget {
                 self.regions[index].layout.undo(steps);
                 drop(listing);
+                drop(lease);
                 if self.regions[index].disk().is_some() {
                     return self.admit_or_defer_prepare_node(
                         Some((fault, observed)),
@@ -5973,15 +6010,10 @@ impl Vm {
                 return Ok(FaultOutcome::Resolved(Some(self.map_node(index, node)?)));
             }
             drop(steps);
-            return self.apply_node_listing(
-                index,
-                node,
-                from..to,
-                wake,
-                listing,
-                admitted_at,
-                true,
-            );
+            let outcome =
+                self.apply_node_listing(index, node, from..to, wake, listing, admitted_at, true);
+            drop(lease);
+            return outcome;
         }
 
         self.admit_or_defer_prepare_node(
@@ -6088,8 +6120,9 @@ impl Vm {
                     }
                     // Called from `finish_cold_fault` or `Vm::run` replay when
                     // `inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS`.
+                    let pending_wake = wake.clone();
                     self.spawn_cold_bring_in(index, remaining, wake, fetches, admitted_at);
-                    return Ok(FaultOutcome::Pending);
+                    return Ok(FaultOutcome::Pending(pending_wake));
                 }
                 // Piece disappeared concurrently (e.g. unmapped): nothing left to install here.
                 break;
@@ -6102,9 +6135,7 @@ impl Vm {
     /// at [`MAX_INFLIGHT_COLD_FAULTS`], defers `defer_work` (alongside its effective `wake` range)
     /// into `deferred_cold_faults` (up to [`MAX_DEFERRED_COLD_FAULTS`]) without blocking `Vm::run`
     /// so unrelated hot faults proceed immediately (review 380 #2293 & #2296, review 387 #2324,
-    /// review 389 #2351 & #2363). Returns `Ok(SlotOutcome::Spawn)` if the caller should spawn now,
-    /// `Ok(SlotOutcome::Deferred)` if pushed to `deferred_cold_faults`, or
-    /// `Ok(SlotOutcome::Disconnected)` if the VM disconnected (`self.gone`).
+    /// review 389 #2351 & #2363, review 393 #2372).
     #[cfg(target_os = "linux")]
     fn ensure_cold_slot_or_defer(
         &mut self,
@@ -6123,7 +6154,7 @@ impl Vm {
                 admitted_at,
                 work,
             });
-            return Ok(FaultOutcome::Pending);
+            return Ok(FaultOutcome::Pending(wake.clone()));
         }
         while self.inflight_faults.len() >= MAX_INFLIGHT_COLD_FAULTS {
             if !self.wait_one_cold_fault()? {
@@ -6217,8 +6248,9 @@ impl Vm {
             allow_defer.then(|| DeferredWork::BringIn { index, installs: installs.clone() });
         match self.ensure_cold_slot_or_defer(defer, &wake, admitted_at)? {
             FaultOutcome::Resolved(_) => {
+                let pending_wake = wake.clone();
                 self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at);
-                Ok(FaultOutcome::Pending)
+                Ok(FaultOutcome::Pending(pending_wake))
             }
             other => Ok(other),
         }
@@ -6284,6 +6316,7 @@ impl Vm {
             .unwrap_or_default();
         let tenant = Arc::clone(&self.tenant);
         let task_range = range.clone();
+        let pending_wake = wake.clone();
         self.insert_cold_task(
             index,
             wake,
@@ -6300,7 +6333,7 @@ impl Vm {
                                 .await?;
                         return Ok(ColdOutcome::PreparedMaterialized { bytes, tree_epoch });
                     }
-                    let (listing, tree_epoch) = prepare_node_listing(
+                    let (listing, tree_epoch, lease) = prepare_node_listing(
                         tenant,
                         cell,
                         blocks,
@@ -6310,11 +6343,11 @@ impl Vm {
                         record_reads,
                     )
                     .await?;
-                    Ok(ColdOutcome::PreparedListing { listing, tree_epoch })
+                    Ok(ColdOutcome::PreparedListing { listing, tree_epoch, lease })
                 })
             },
         );
-        Ok(FaultOutcome::Pending)
+        Ok(FaultOutcome::Pending(pending_wake))
     }
 
     #[cfg(target_os = "linux")]
@@ -6345,6 +6378,7 @@ impl Vm {
                     .collect()
             })
             .unwrap_or_default();
+        let pending_wake = wake.clone();
         self.insert_cold_task(
             index,
             wake,
@@ -6358,14 +6392,44 @@ impl Vm {
                 })
             },
         );
-        Ok(FaultOutcome::Pending)
+        Ok(FaultOutcome::Pending(pending_wake))
     }
 
-    /// Completes one finished asynchronous cold fault: validates mapping state, `tree_epoch`, and
-    /// extent retirement, applies any prepared mapping or materialized bytes, installs present
-    /// pages (re-enqueuing on eviction race without blocking), wakes parked vCPUs, and records the
-    /// full admission-to-wake latency for both success and error outcomes (board 15558, review 380
-    /// #2297/#2298/#2306, review 389 #2355/#2356).
+    /// Schedules deferred dying-extent reclamation off the demand-fault critical path on a
+    /// blocking thread tracked by `Disk::lookahead_tracker` (cancelled and joined before
+    /// `detach_disk` closes `BlockDevice`; review 393 finding 2377).
+    #[cfg(target_os = "linux")]
+    fn maybe_spawn_deferred_reclaim(&self, index: usize) {
+        let Some(disk) = self.regions[index].disk() else {
+            return;
+        };
+        if !disk.blocks.has_deferred_dying() {
+            return;
+        }
+        let tracker = Arc::clone(&disk.lookahead_tracker);
+        let blocks = Arc::clone(&disk.blocks);
+        let cancel = Arc::clone(&disk.lookahead_cancel);
+        struct ReclaimTaskGuard(Arc<LookaheadTracker>);
+        impl Drop for ReclaimTaskGuard {
+            fn drop(&mut self) {
+                self.0.leave_task();
+            }
+        }
+        tracker.enter_background_task();
+        let guard = ReclaimTaskGuard(Arc::clone(&tracker));
+        let handle = self.runtime.spawn_blocking(move || {
+            let _guard = guard;
+            blocks.reclaim_deferred_dying(&cancel);
+        });
+        tracker.register_handle(handle);
+    }
+
+    /// Completes one finished asynchronous cold fault: validates mapping state, `tree_epoch`,
+    /// device failure, cell halt, and extent retirement, applies any prepared mapping or
+    /// materialized bytes, installs present pages (re-enqueuing on eviction race without
+    /// blocking), wakes parked vCPUs, triggers off-path deferred reclamation if needed, and
+    /// records the full admission-to-wake latency (board 15558, review 380 #2297/#2298/#2306,
+    /// review 389 #2355/#2356, review 393 #2373/#2374/#2377/#2382).
     #[cfg(target_os = "linux")]
     fn finish_cold_fault(&mut self, done: ColdFaultDone) -> Result<ColdFinishOutcome, String> {
         let Some(pending) = self.inflight_faults.remove(&done.id) else {
@@ -6378,6 +6442,7 @@ impl Vm {
         crate::metrics::dec_uffd_faults_in_flight(1);
         #[cfg(test)]
         self.sync_vm_inflight_test_hook();
+        let index = pending.index;
         let admitted_at = pending.admitted_at;
         let wake = pending.wake.clone();
         match self.finish_cold_fault_inner(pending, done.result) {
@@ -6387,6 +6452,7 @@ impl Vm {
                     self.uffd().wake(start, len).map_err(|err| format!("waking faults: {err}"));
                 crate::metrics::record_uffd_fault_queue(admitted_at.elapsed(), wake_res.is_err());
                 wake_res?;
+                self.maybe_spawn_deferred_reclaim(index);
                 Ok(ColdFinishOutcome::Done)
             }
             Ok(ColdFinishOutcome::Requeued) => {
@@ -6421,7 +6487,7 @@ impl Vm {
                     false,
                 )? {
                     FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
-                    FaultOutcome::Pending | FaultOutcome::Coalesced => {
+                    FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
                         Ok(ColdFinishOutcome::Requeued)
                     }
                     FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
@@ -6429,29 +6495,114 @@ impl Vm {
             }
             (
                 ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
-                ColdOutcome::PreparedListing { listing, tree_epoch },
+                ColdOutcome::PreparedListing { listing, tree_epoch, mut lease },
             ) => {
-                // Validate mapping state before applying: if the disk was detached/reattached or
-                // the node was already mapped synchronously, drop `listing` (unplacing parts) and
-                // wake parked waiters so they re-evaluate cleanly.
-                let disk_matches = match disk_id {
-                    Some(expected) => self.regions[index].disk().is_some_and(|d| d.id == expected),
-                    None => self.regions[index].disk().is_none(),
+                // If an async `Ordered` disk flush is queued/running on this disk, drain it
+                // before validating and publishing the mapping so no concurrent sparse compaction
+                // can retire an extent between our epoch check and `send_map` (review 393 #2373).
+                let disk_matches = |this: &Self| match disk_id {
+                    Some(expected) => this.regions[index].disk().is_some_and(|d| d.id == expected),
+                    None => this.regions[index].disk().is_none(),
                 };
-                if !disk_matches
+                if disk_matches(self) && self.has_pending_disk_commits(index) {
+                    // Drop `lease` before draining so the flush can reclaim dying extents if
+                    // needed, then re-validate `tree_epoch`, `is_failed()`, and `is_retired()`
+                    // once the flush worker is idle.
+                    drop(lease);
+                    self.drain_disk(index)?;
+                    if !disk_matches(self)
+                        || self.regions[index]
+                            .nodes()
+                            .is_some_and(|nodes| nodes.contains_key(&node))
+                    {
+                        drop(listing);
+                        return Ok(ColdFinishOutcome::Done);
+                    }
+                    let blocks = self.image_of(index).1;
+                    if blocks.is_failed() {
+                        drop(listing);
+                        return Err(format!("block device failed before mapping node {node}"));
+                    }
+                    if tree_epoch != blocks.tree_epoch()
+                        || listing.pieces.iter().any(|(_, piece)| piece.cached.is_retired())
+                    {
+                        drop(listing);
+                        return match self.admit_or_defer_prepare_node(
+                            None,
+                            index,
+                            node,
+                            range,
+                            from_to,
+                            pending.wake,
+                            node_bytes,
+                            false,
+                            pending.admitted_at,
+                        )? {
+                            FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
+                            _ => Ok(ColdFinishOutcome::Requeued),
+                        };
+                    }
+                    // No async disk flush is running now; re-pin if still cached or proceed
+                    // directly since only `Vm::run` can trigger flushes while idle.
+                    let windows = self.regions[index].is_window();
+                    let budget = if windows { self.budget.windows } else { self.budget.memory };
+                    let steps = self.lay_out(index, &listing.entries);
+                    if self.mappings(windows) > budget {
+                        self.regions[index].layout.undo(steps);
+                        drop(listing);
+                        return match self.admit_or_defer_prepare_node(
+                            None,
+                            index,
+                            node,
+                            range,
+                            from_to,
+                            pending.wake,
+                            node_bytes,
+                            true,
+                            pending.admitted_at,
+                        )? {
+                            FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
+                            _ => Ok(ColdFinishOutcome::Requeued),
+                        };
+                    }
+                    drop(steps);
+                    return match self.apply_node_listing(
+                        index,
+                        node,
+                        from_to,
+                        pending.wake,
+                        listing,
+                        pending.admitted_at,
+                        false,
+                    )? {
+                        FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
+                        FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
+                            Ok(ColdFinishOutcome::Requeued)
+                        }
+                        FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
+                    };
+                }
+                if !disk_matches(self)
                     || self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node))
                 {
                     drop(listing);
+                    drop(lease);
                     return Ok(ColdFinishOutcome::Done);
                 }
-                // Validate that no concurrent `rewrite()` or `Ordered` flush replaced the
-                // committed tree or retired any prepared extent while this task ran (review 389
-                // findings 2353 & 2355).
-                let current_epoch = self.image_of(index).1.tree_epoch();
-                if tree_epoch != current_epoch
+                // Validate that no terminal root-commit failure, `rewrite()`, or `Ordered` flush
+                // invalidated this snapshot while the task ran (review 389 #2353/#2355, review 393
+                // #2373/#2382).
+                let blocks = self.image_of(index).1;
+                if blocks.is_failed() {
+                    drop(listing);
+                    drop(lease);
+                    return Err(format!("block device failed before mapping node {node}"));
+                }
+                if tree_epoch != blocks.tree_epoch()
                     || listing.pieces.iter().any(|(_, piece)| piece.cached.is_retired())
                 {
                     drop(listing);
+                    drop(lease);
                     return match self.admit_or_defer_prepare_node(
                         None,
                         index,
@@ -6473,6 +6624,7 @@ impl Vm {
                 if self.mappings(windows) > budget {
                     self.regions[index].layout.undo(steps);
                     drop(listing);
+                    drop(lease);
                     if self.regions[index].disk().is_some() {
                         return match self.admit_or_defer_prepare_node(
                             None,
@@ -6502,7 +6654,9 @@ impl Vm {
                     return Ok(ColdFinishOutcome::Done);
                 }
                 drop(steps);
-                match self.apply_node_listing(
+                // Keep `lease` alive through `apply_node_listing` (`send_map` + install) so no
+                // concurrent flush can free any prepared extent before installation completes.
+                let outcome = self.apply_node_listing(
                     index,
                     node,
                     from_to,
@@ -6510,9 +6664,12 @@ impl Vm {
                     listing,
                     pending.admitted_at,
                     false,
-                )? {
+                )?;
+                let _ = &mut lease;
+                drop(lease);
+                match outcome {
                     FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
-                    FaultOutcome::Pending | FaultOutcome::Coalesced => {
+                    FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
                         Ok(ColdFinishOutcome::Requeued)
                     }
                     FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
@@ -6531,7 +6688,14 @@ impl Vm {
                 {
                     return Ok(ColdFinishOutcome::Done);
                 }
-                if tree_epoch != self.image_of(index).1.tree_epoch() {
+                let (cell, blocks, _) = self.image_of(index);
+                if blocks.is_failed() {
+                    return Err(format!("block device failed before materializing node {node}"));
+                }
+                if let Some(errno) = cell.halted() {
+                    return Err(format!("cell halted before materializing node {node}: {errno:?}"));
+                }
+                if tree_epoch != blocks.tree_epoch() {
                     return match self.admit_or_defer_prepare_node(
                         None,
                         index,
@@ -6561,10 +6725,21 @@ impl Vm {
                 if !disk_matches || self.regions[index].layout.is_unmapped(offset) {
                     return Ok(ColdFinishOutcome::Done);
                 }
+                let (cell, blocks, _) = self.image_of(index);
+                if blocks.is_failed() {
+                    return Err(format!(
+                        "block device failed before installing backing page at {offset:#x}"
+                    ));
+                }
+                if let Some(errno) = cell.halted() {
+                    return Err(format!(
+                        "cell halted before installing backing page at {offset:#x}: {errno:?}"
+                    ));
+                }
                 // If an `Ordered` flush committed a new tree epoch while we were reading, wake
                 // without installing stale bytes so the guest re-faults cleanly against the new
                 // root (and checks `has_pending_disk_commits`).
-                if tree_epoch != self.image_of(index).1.tree_epoch() {
+                if tree_epoch != blocks.tree_epoch() {
                     return Ok(ColdFinishOutcome::Done);
                 }
                 let address = self.regions[index].described.base_host_virt_addr + offset;
@@ -6652,17 +6827,7 @@ impl Vm {
                 DeferredWork::Fault { fault, .. } => {
                     match self.fault_inner(fault, false, admitted_at, true) {
                         Ok(FaultOutcome::Resolved(woken)) => {
-                            let needs_wider_wake = match woken {
-                                Some(ref w) => wake.start < w.start || wake.end > w.end,
-                                None => wake.end > wake.start,
-                            };
-                            if needs_wider_wake {
-                                self.uffd()
-                                    .wake(wake.start, wake.end - wake.start)
-                                    .map_err(|err| format!("waking deferred faults: {err}"))
-                            } else {
-                                Ok(())
-                            }
+                            self.wake_uncovered(&wake, woken.as_ref())
                         }
                         Ok(_) => Ok(()),
                         Err(err) => Err(err),
@@ -6828,12 +6993,30 @@ impl Vm {
             let runs = {
                 let Some(blocks) = blocks.upgrade() else { return };
                 #[cfg(test)]
-                if let Some((started_tx, release_rx)) =
-                    test_hooks::take_lookahead_lookup_gate(win_base)
-                {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.await;
+                struct LookupCleanupGate(
+                    Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+                );
+                #[cfg(test)]
+                impl Drop for LookupCleanupGate {
+                    fn drop(&mut self) {
+                        if let Some((cancelling_tx, finish_rx)) = self.0.take() {
+                            let _ = cancelling_tx.send(());
+                            let _ = finish_rx.recv();
+                        }
+                    }
                 }
+                #[cfg(test)]
+                let _cleanup_gate =
+                    if let Some((started_tx, release_rx, cancelling_tx, finish_rx)) =
+                        test_hooks::take_lookahead_lookup_gate(win_base)
+                    {
+                        let gate = LookupCleanupGate(Some((cancelling_tx, finish_rx)));
+                        let _ = started_tx.send(());
+                        let _ = release_rx.await;
+                        Some(gate)
+                    } else {
+                        None
+                    };
                 let cancel_ref = &cancel;
                 let daemon_ref = &daemon;
                 let cell_ref = &cell;
@@ -7218,7 +7401,7 @@ async fn prepare_node_listing(
     image_start: u64,
     pending_discards: Vec<Range<u64>>,
     record_reads: bool,
-) -> Result<(Listing, u64), String> {
+) -> Result<(Listing, u64, block_device::PinnedRuns), String> {
     let ps = page_size();
     let began = record_reads.then(Instant::now);
     let (runs, tree_epoch, lease) = blocks
@@ -7335,15 +7518,14 @@ async fn prepare_node_listing(
             .await
             .map_err(|errno| format!("paging in: {errno:?}"))?;
     }
-    lease.release().await;
-    Ok((listing, tree_epoch))
+    Ok((listing, tree_epoch, lease))
 }
 
 /// Pure async unlocked image range reader for off-thread over-budget disk node materialization and
 /// evicted backing-page refills: holds a [`block_device::PinnedRuns`] lease so concurrent
 /// `Ordered` flushes cannot reclaim extents before they are read, and reads through
 /// [`OpenCell::read`] so all pre- and post-read halt checks are preserved (review 387 #2329/#2331,
-/// review 389 #2352, #2353, #2354). Returns `(bytes, tree_epoch)`.
+/// review 389 #2352, #2353, #2354, review 393 #2377). Returns `(bytes, tree_epoch)`.
 #[cfg(target_os = "linux")]
 async fn read_image_bytes_async(
     cell: Arc<OpenCell>,
@@ -7353,7 +7535,7 @@ async fn read_image_bytes_async(
 ) -> Result<(Vec<u8>, u64), String> {
     let len = (range.end - range.start) as usize;
     let mut bytes = vec![0u8; len];
-    let (runs, tree_epoch, lease) = blocks
+    let (runs, tree_epoch, _lease) = blocks
         .runs_async_pinned(range.start, range.end - range.start)
         .await
         .map_err(|err| format!("reading image runs at {:#x}: {err:#}", range.start))?;
@@ -7379,7 +7561,6 @@ async fn read_image_bytes_async(
             .map_err(|errno| format!("reading {eid:?} at {at:#x}: {errno:?}"))?;
         }
     }
-    lease.release().await;
     Ok((bytes, tree_epoch))
 }
 
@@ -10107,7 +10288,12 @@ pub(super) mod test_hooks {
         }
     }
 
-    type LookupGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+    type LookupGate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
     static LOOKAHEAD_LOOKUP_GATES: LazyLock<Mutex<HashMap<u64, LookupGate>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -10123,12 +10309,19 @@ pub(super) mod test_hooks {
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
         ClearLookaheadLookupGate,
     ) {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        LOOKAHEAD_LOOKUP_GATES.lock().unwrap().insert(window_base, (started_tx, release_rx));
-        (started_rx, release_tx, ClearLookaheadLookupGate(window_base))
+        let (cancelling_tx, cancelling_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        LOOKAHEAD_LOOKUP_GATES
+            .lock()
+            .unwrap()
+            .insert(window_base, (started_tx, release_rx, cancelling_tx, finish_rx));
+        (started_rx, release_tx, cancelling_rx, finish_tx, ClearLookaheadLookupGate(window_base))
     }
 
     pub(super) fn take_lookahead_lookup_gate(window_base: u64) -> Option<LookupGate> {

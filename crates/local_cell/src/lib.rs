@@ -215,6 +215,8 @@ pub use bucket_cell::cell::Kind;
 pub use cached::{CachedDir, CachedFile};
 #[cfg(any(test, feature = "unkept"))]
 pub use cell::UNKEPT_DEK;
+#[cfg(any(test, feature = "testing"))]
+pub use cell::test_hooks;
 pub use cell::{
     BucketData, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence, LocalCell,
     LocalCheckpoint, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
