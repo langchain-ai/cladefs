@@ -12,7 +12,10 @@ exports_files(["Cargo.toml"])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "build.rs", "index.mjs", "src/**/*", "test/**/*"], allow_empty = True),
+    srcs = glob(
+        ["Cargo.toml", "build.rs", "index.mjs", "patches/**/*", "src/**/*", "test/**/*"],
+        allow_empty = True,
+    ),
 )
 
 _LIB_SRCS = glob(["src/**/*.rs"])
