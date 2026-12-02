@@ -3023,7 +3023,7 @@ mod imp {
             if let Ok(mut ring) = VqRing::new(Arc::clone(&abrupt.vmm), ps)
                 && ring.attach(&abrupt_cq_rx).is_ok()
             {
-                let _ = ring.kick_without_wait(&[0..ps]);
+                let _ = ring.kick_without_wait(std::slice::from_ref(&(0..ps)));
             }
             // Drop session immediately without SyncCommitQueue/DetachCommitQueue.
             abrupt.close();

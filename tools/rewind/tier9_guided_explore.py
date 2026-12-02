@@ -24,17 +24,41 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
 from rewind import Cluster, DiskFaults
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-REWIND_REPO = Path("/Users/ramon/.t3/worktrees/rewindvm/t3-20624bcf-e9d25a5933b75efa")
+DEFAULT_REWIND_WORKTREE = Path(
+    "/Users/ramon/.t3/worktrees/rewindvm/t3-20624bcf-e9d25a5933b75efa"
+)
+
+
+def resolve_rewind_repo() -> Path:
+    env_repo = os.environ.get("REWIND_REPO")
+    if env_repo:
+        return Path(env_repo).expanduser()
+    for candidate in (DEFAULT_REWIND_WORKTREE, Path.home() / "rewindvm"):
+        if candidate.exists():
+            return candidate
+    return Path.home() / "rewindvm"
+
+
+REWIND_REPO = resolve_rewind_repo()
 REWIND_BIN_RELEASE = REWIND_REPO / "target" / "release" / "rewind"
 REWIND_BIN_DEBUG = REWIND_REPO / "target" / "debug" / "rewind"
-KERNEL = REWIND_REPO / "target" / "hvf-test-artifacts" / "Image"
-INITRD = REWIND_REPO / "target" / "hvf-test-artifacts" / "initrd"
+KERNEL = (
+    Path(os.environ["REWIND_KERNEL"]).expanduser()
+    if os.environ.get("REWIND_KERNEL")
+    else REWIND_REPO / "target" / "hvf-test-artifacts" / "Image"
+)
+INITRD = (
+    Path(os.environ["REWIND_INITRD"]).expanduser()
+    if os.environ.get("REWIND_INITRD")
+    else REWIND_REPO / "target" / "hvf-test-artifacts" / "initrd"
+)
 ROOTFS_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rootfs-sancov.erofs"
 CLADEFSD_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefsd-sancov"
 DRIVER_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rewind-driver-sancov"
@@ -42,10 +66,32 @@ DRIVER_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rewind-driv
 
 def select_rewind_bin(override: str | None) -> Path:
     if override:
-        return Path(override)
+        return Path(override).expanduser()
+    env_bin = os.environ.get("REWIND_BIN")
+    if env_bin:
+        return Path(env_bin).expanduser()
     if REWIND_BIN_RELEASE.exists():
         return REWIND_BIN_RELEASE
+    if REWIND_BIN_DEBUG.exists():
+        return REWIND_BIN_DEBUG
+    which_bin = shutil.which("rewind")
+    if which_bin:
+        return Path(which_bin)
     return REWIND_BIN_DEBUG
+
+
+def parse_sancov_selection(raw: str) -> tuple[str, list[str] | None]:
+    spec = raw.strip()
+    lower = spec.lower()
+    if lower in ("all", "services", "service", "none"):
+        return ("services" if lower == "service" else lower, None)
+    nodes = [part.strip() for part in spec.split(",") if part.strip()]
+    if not nodes:
+        raise ValueError(
+            f"invalid --sancov-nodes {raw!r}: expected comma-separated node names or 'all'|'services'|'none'"
+        )
+    return ("all", nodes)
+
 
 GUEST_DIR = REPO_ROOT / "tools" / "rewind" / "guest"
 PEER_TLS_DIR = REPO_ROOT / "crates" / "cladefs" / "tests" / "peer-tls"
@@ -61,6 +107,7 @@ FAST_DEFAULT_SUITES = frozenset({
     "discard_resize",
     "uffd_commit_vq",
     "full_chaos",
+    "multi_vm_density",
 })
 
 
@@ -125,6 +172,7 @@ async def run_explore(args: argparse.Namespace) -> int:
     run_audit = is_fast_suite if args.audit is None else args.audit
     budget_ms = args.budget_ms if args.budget_ms is not None else (4000 if fast_driver else 3000)
 
+    sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
         f"=== Starting Tier 9 {args.mode} exploration: {cluster_name} "
@@ -133,7 +181,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"jobs={args.jobs}, nemesis={not args.no_nemesis}, buggify={not args.no_buggify}, "
         f"disk_faults={args.disk_faults}, fast_s3={fast_s3}, s3_faults={fast_s3_faults}, "
         f"fast_driver={fast_driver}, workers={args.workers}, budget_ms={budget_ms}, "
-        f"audit={run_audit}) ==="
+        f"audit={run_audit}, edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}) ==="
     )
 
     async with Cluster(
@@ -279,8 +327,9 @@ async def run_explore(args: argparse.Namespace) -> int:
             minimize=args.minimize,
             wall_timeout_ms=args.wall_timeout_s * 1000 if args.wall_timeout_s else None,
             sites_from=sites_from or None,
-            edge_buckets="presence",
-            sancov_nodes=["host-a", "host-b"],
+            edge_buckets=args.edge_buckets,
+            sancov=sancov_filter,
+            sancov_nodes=sancov_nodes,
         )
 
     out_path = REPO_ROOT / "target" / "rewind-artifacts" / f"explore-{args.suite}-report.json"
@@ -360,8 +409,20 @@ def parse_args() -> argparse.Namespace:
             "discard_resize",
             "uffd_commit_vq",
             "full_chaos",
+            "multi_vm_density",
         ],
         default="mixed",
+    )
+    p.add_argument(
+        "--edge-buckets",
+        choices=["presence", "afl"],
+        default="presence",
+        help="SanCov edge counter bucketing mode for Cluster.explore() (default: presence)",
+    )
+    p.add_argument(
+        "--sancov-nodes",
+        default="host-a,host-b",
+        help="Comma-separated node names for SanCov collection, or 'all', 'services', or 'none' (default: host-a,host-b)",
     )
     p.add_argument(
         "--fast-s3",

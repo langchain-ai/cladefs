@@ -181,7 +181,7 @@ run_uffd_commit_vq() {
 }
 
 WORKLOAD_RC=0
-if [ "$FAST_DRIVER" = "1" ]; then
+if [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
     if [ "$CHAOS_SUITE" = "uffd_commit_vq" ]; then
         set +e
         run_uffd_commit_vq
@@ -198,6 +198,9 @@ if [ "$FAST_DRIVER" = "1" ]; then
             --model-out /tmp/chaos-model.json
         WORKLOAD_RC=$?
         set -e
+        if [ "$WORKLOAD_RC" -ne 0 ]; then
+            check_panics || true
+        fi
     fi
 else
     if [ "$RUN_AUDIT" != "1" ]; then

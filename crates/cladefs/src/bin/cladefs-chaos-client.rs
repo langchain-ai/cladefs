@@ -85,6 +85,7 @@ mod linux_main {
         match cmd.as_str() {
             "agent" => run_agent(&rest),
             "orchestrate" => run_orchestrate(&rest),
+            "vm-session" => run_vm_session(&rest),
             "--help" | "-h" | "help" => {
                 println!("{}", usage());
                 Ok(())
@@ -96,7 +97,7 @@ mod linux_main {
     fn usage() -> &'static str {
         "usage:\n  \
          cladefs-chaos-client agent [--listen ADDR] [--control PATH] [--vms PATH] [--data-root PATH]\n  \
-         cladefs-chaos-client orchestrate <host_addr_1> <host_addr_2> [--suite concurrent_control|same_path_crash|discard_resize|full_chaos|mixed] [--workers N] [--budget-ms MS] [--model-out PATH]"
+         cladefs-chaos-client orchestrate <host_addr_1> <host_addr_2> [--suite concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|mixed] [--workers N] [--budget-ms MS] [--model-out PATH]"
     }
 
     // =========================================================================
@@ -704,6 +705,7 @@ mod linux_main {
         control_client: Mutex<Option<CladefsdClient<Channel>>>,
         open_cells: Mutex<HashMap<(u64, u64), Arc<CellClient>>>,
         cell_io_locks: Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>,
+        seeded_eager_cells: Mutex<[Option<(u64, u64, u64)>; 2]>,
         panic_line: Mutex<Option<String>>,
         tmp_seq: AtomicU64,
     }
@@ -717,6 +719,7 @@ mod linux_main {
                 control_client: Mutex::new(None),
                 open_cells: Mutex::new(HashMap::new()),
                 cell_io_locks: Mutex::new(HashMap::new()),
+                seeded_eager_cells: Mutex::new([None, None]),
                 panic_line: Mutex::new(None),
                 tmp_seq: AtomicU64::new(1),
             }
@@ -923,6 +926,7 @@ mod linux_main {
             "MigrateCell" => op_migrate_cell(state, req).await,
             "ResizeCell" => op_resize_cell(state, req).await,
             "BlockDiscardAndResize" => op_block_discard_and_resize(state, req).await,
+            "MultiVmBurst" => op_multi_vm_burst(state, req).await,
             "CancelMidRpc" => op_cancel_mid_rpc(state, req).await,
             other => transient_reply(format!("unknown op {other:?}")),
         }
@@ -2124,6 +2128,7 @@ mod linux_main {
         wp: bool,
         stream: UnixStream,
         send_lock: std::sync::Mutex<()>,
+        saw_file_entry: AtomicBool,
     }
 
     // SAFETY: `regions` point to process-owned mmaps coordinated over `stream` for the lifetime of
@@ -2153,14 +2158,17 @@ mod linux_main {
             let tracked = if self.wp && region > 0 { WP } else { 0 };
             for entry in entries {
                 let (offset, len, fd, file_offset, mode, open) = match *entry {
-                    Entry::File { fd, file_offset, offset, len } => (
-                        offset,
-                        len,
-                        fds[fd].as_raw_fd(),
-                        file_offset,
-                        Some(MISSING | MINOR | tracked),
-                        true,
-                    ),
+                    Entry::File { fd, file_offset, offset, len } => {
+                        self.saw_file_entry.store(true, Ordering::Release);
+                        (
+                            offset,
+                            len,
+                            fds[fd].as_raw_fd(),
+                            file_offset,
+                            Some(MISSING | MINOR | tracked),
+                            true,
+                        )
+                    }
                     Entry::Zeros { offset, len } => (offset, len, -1, 0, None, true),
                     Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                     Entry::Lazy { offset, len } => {
@@ -2487,6 +2495,7 @@ mod linux_main {
                 wp,
                 stream,
                 send_lock: std::sync::Mutex::new(()),
+                saw_file_entry: AtomicBool::new(false),
             });
             if let Err(e) = mem_proto::send(&vmm.stream, &FromVmm::Handshake { regions }, &fds) {
                 return FdiskOutcome::Transient(format!("mem handshake send: {e}"));
@@ -2950,6 +2959,1908 @@ mod linux_main {
     }
 
     // -------------------------------------------------------------------------
+    // MultiVmBurst & out-of-process `vm-session` child runner (high-density stress)
+    // -------------------------------------------------------------------------
+
+    fn run_vm_session(args: &[String]) -> Result<()> {
+        let mut spec_raw: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if let Some(val) = arg.strip_prefix("--spec=") {
+                spec_raw = Some(val.to_owned());
+                i += 1;
+            } else if arg == "--spec" {
+                spec_raw = Some(args.get(i + 1).context("--spec requires JSON")?.clone());
+                i += 2;
+            } else {
+                bail!("unexpected vm-session argument {arg:?}");
+            }
+        }
+        let spec_str = spec_raw.context("vm-session requires --spec JSON")?;
+        let spec: Value = serde_json::from_str(&spec_str).context("parsing vm-session spec")?;
+        let reply = match req_str(&spec, "mode").unwrap_or("") {
+            "eager_seed" => vm_session_eager_seed(&spec),
+            "eager_disconnect" => vm_session_eager_disconnect(&spec),
+            "fdisk_uffd" => vm_session_fdisk_uffd(&spec),
+            "fdisk_verify_post_resize" => vm_session_fdisk_verify_post_resize(&spec),
+            other => transient_reply(format!("unknown vm-session mode {other:?}")),
+        };
+        println!("{}", serde_json::to_string(&reply)?);
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+
+    fn read_mapped_page(base: NonNull<u8>, page: u64, ps: u64) -> Vec<u8> {
+        let off = (page * ps) as usize;
+        let mut out = vec![0u8; ps as usize];
+        for (k, slot) in out.iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `(page + 1) * ps <= region_size` inside `base`.
+            *slot = unsafe { base.as_ptr().add(off + k).read_volatile() };
+        }
+        out
+    }
+
+    fn write_mapped_page(base: NonNull<u8>, page: u64, ps: u64, data: &[u8]) {
+        let off = (page * ps) as usize;
+        for (k, &b) in data.iter().enumerate() {
+            // SAFETY: Caller guarantees `(page + 1) * ps <= region_size` inside `base`.
+            unsafe { base.as_ptr().add(off + k).write_volatile(b) };
+        }
+    }
+
+    fn vm_session_eager_seed(spec: &Value) -> Value {
+        let Some(mem_sock) = req_str(spec, "mem_sock") else {
+            return transient_reply("eager_seed missing mem_sock");
+        };
+        let ps = page_size();
+        let ram_bytes = req_u64(spec, "ram_bytes", 64 * 1024).max(4 * ps).next_multiple_of(ps);
+        let cell = req_u64(spec, "cell", 1);
+        let seed = req_u64(spec, "seed", 1);
+
+        let ram_base = match reserve_memory(ram_bytes) {
+            Ok(b) => b,
+            Err(e) => return transient_reply(format!("eager_seed reserve: {e:#}")),
+        };
+        let stream = match UnixStream::connect(mem_sock) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: `ram_base` was just mapped with `ram_bytes`.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                }
+                return transient_reply(format!("eager_seed connect: {e}"));
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let regions = vec![GuestRegion {
+            base_host_virt_addr: ram_base.as_ptr() as u64,
+            size: ram_bytes as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+            guest_phys_addr: None,
+        }];
+        let vmm = Arc::new(MultiRegionVmm {
+            regions: vec![(ram_base, ram_bytes)],
+            uffd: None,
+            wp: false,
+            stream,
+            send_lock: std::sync::Mutex::new(()),
+            saw_file_entry: AtomicBool::new(false),
+        });
+        if let Err(e) = mem_proto::send(&vmm.stream, &FromVmm::Handshake { regions }, &[]) {
+            return transient_reply(format!("eager_seed handshake send: {e}"));
+        }
+        loop {
+            match mem_proto::recv::<ToVmm>(&vmm.stream) {
+                Ok((ToVmm::Map { id, region, entries }, fds)) => {
+                    if let Err(e) = vmm.apply(id, region, &entries, &fds) {
+                        return transient_reply(format!("eager_seed apply: {e:#}"));
+                    }
+                }
+                Ok((ToVmm::Ready, _)) => break,
+                Ok((ToVmm::Persisted { .. }, _)) => {
+                    return transient_reply("eager_seed unexpected Persisted before Ready");
+                }
+                Ok((
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. },
+                    _,
+                )) => {}
+                Err(e) => return transient_reply(format!("eager_seed handshake recv: {e}")),
+            }
+        }
+
+        let (persisted_tx, persisted_rx) = std::sync::mpsc::channel::<Value>();
+        let vmm_reader = Arc::clone(&vmm);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok((msg, fds)) = mem_proto::recv::<ToVmm>(&vmm_reader.stream) {
+                match msg {
+                    ToVmm::Map { id, region, entries } => {
+                        if vmm_reader.apply(id, region, &entries, &fds).is_err() {
+                            break;
+                        }
+                    }
+                    ToVmm::Persisted { result } => {
+                        let _ = persisted_tx.send(result);
+                    }
+                    ToVmm::Ready
+                    | ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {}
+                }
+            }
+        });
+
+        let seed_pages = (ram_bytes / ps).min(4);
+        let mut page_buf = vec![0u8; ps as usize];
+        for p in 0..seed_pages {
+            fill_fdisk_page(&mut page_buf, cell, p, seed.wrapping_add(p));
+            write_mapped_page(ram_base, p, ps, &page_buf);
+        }
+
+        let priv_path = format!("/tmp/chaos-priv-{}-{cell}-{seed}.bin", std::process::id());
+        let priv_file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&priv_path)
+        {
+            Ok(f) => {
+                let _ = std::fs::remove_file(&priv_path);
+                f
+            }
+            Err(e) => {
+                let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                let _ = reader_thread.join();
+                return transient_reply(format!("eager_seed open priv file: {e}"));
+            }
+        };
+        let run = 0u64..(seed_pages * ps);
+        let pages = match mem_proto::write_private(&priv_file, std::slice::from_ref(&run), ps, |run| {
+            // SAFETY: `run` lies inside `0..ram_bytes` of our exclusively owned `ram_base`.
+            unsafe {
+                std::slice::from_raw_parts(
+                    ram_base.as_ptr().add(run.start as usize),
+                    (run.end - run.start) as usize,
+                )
+            }
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                let _ = reader_thread.join();
+                return transient_reply(format!("eager_seed write_private: {e}"));
+            }
+        };
+
+        let send_res = {
+            let _guard = vmm.send_lock.lock().expect("send_lock");
+            mem_proto::send(
+                &vmm.stream,
+                &FromVmm::Persist { private: Some(pages) },
+                &[priv_file.as_raw_fd()],
+            )
+        };
+        let reply = if let Err(e) = send_res {
+            transient_reply(format!("eager_seed persist send: {e}"))
+        } else {
+            match persisted_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(res) => {
+                    if let Some(err) = res.get("error").and_then(Value::as_str) {
+                        if is_fatal_message(err) {
+                            fatal_reply("extent_corrupt", format!("eager_seed persist: {err}"))
+                        } else {
+                            transient_reply(format!("eager_seed persist error: {err}"))
+                        }
+                    } else {
+                        json!({ "ok": true, "seeded": true })
+                    }
+                }
+                Err(_) => transient_reply("eager_seed persist timeout"),
+            }
+        };
+
+        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader_thread.join();
+        reply
+    }
+
+    fn vm_session_eager_disconnect(spec: &Value) -> Value {
+        let Some(mem_sock) = req_str(spec, "mem_sock") else {
+            return transient_reply("eager_disconnect missing mem_sock");
+        };
+        let ps = page_size();
+        let ram_bytes = req_u64(spec, "ram_bytes", 64 * 1024).max(4 * ps).next_multiple_of(ps);
+        let cell = req_u64(spec, "cell", 1);
+        let seed = req_u64(spec, "seed", 1);
+        let hold_ms = req_u64(spec, "hold_ms", 30).min(200);
+
+        let ram_base = match reserve_memory(ram_bytes) {
+            Ok(b) => b,
+            Err(e) => return transient_reply(format!("eager_disconnect reserve: {e:#}")),
+        };
+        let stream = match UnixStream::connect(mem_sock) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: `ram_base` was just mapped with `ram_bytes`.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                }
+                return transient_reply(format!("eager_disconnect connect: {e}"));
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let regions = vec![GuestRegion {
+            base_host_virt_addr: ram_base.as_ptr() as u64,
+            size: ram_bytes as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+            guest_phys_addr: None,
+        }];
+        let vmm = Arc::new(MultiRegionVmm {
+            regions: vec![(ram_base, ram_bytes)],
+            uffd: None,
+            wp: false,
+            stream,
+            send_lock: std::sync::Mutex::new(()),
+            saw_file_entry: AtomicBool::new(false),
+        });
+        if let Err(e) = mem_proto::send(&vmm.stream, &FromVmm::Handshake { regions }, &[]) {
+            return transient_reply(format!("eager_disconnect handshake send: {e}"));
+        }
+        loop {
+            match mem_proto::recv::<ToVmm>(&vmm.stream) {
+                Ok((ToVmm::Map { id, region, entries }, fds)) => {
+                    if let Err(e) = vmm.apply(id, region, &entries, &fds) {
+                        return transient_reply(format!("eager_disconnect apply: {e:#}"));
+                    }
+                }
+                Ok((ToVmm::Ready, _)) => break,
+                Ok((ToVmm::Persisted { .. }, _)) => {
+                    return transient_reply("eager_disconnect unexpected Persisted before Ready");
+                }
+                Ok((
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. },
+                    _,
+                )) => {}
+                Err(e) => return transient_reply(format!("eager_disconnect handshake recv: {e}")),
+            }
+        }
+
+        // Verify page 0 before disconnect, leaving page 1 unfaulted so it minor-faults from the
+        // pinned arena memfd only AFTER we disconnect and ShrinkMemory(0) fires concurrently!
+        let got0 = read_mapped_page(ram_base, 0, ps);
+        if let Err(e) = verify_fdisk_page(&got0, cell, 0, seed) {
+            return fatal_reply(
+                "extent_corrupt",
+                format!("eager_disconnect pre-disconnect page 0 cell={cell}: {e:#}"),
+            );
+        }
+
+        // Abruptly disconnect `mem_sock` while retaining our `MAP_PRIVATE` arena mapping.
+        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        std::thread::sleep(Duration::from_millis(hold_ms));
+
+        let got0_after = read_mapped_page(ram_base, 0, ps);
+        if let Err(e) = verify_fdisk_page(&got0_after, cell, 0, seed) {
+            return fatal_reply(
+                "extent_corrupt",
+                format!("eager_disconnect post-fence page 0 cell={cell}: {e:#}"),
+            );
+        }
+        let got1_after = read_mapped_page(ram_base, 1, ps);
+        if let Err(e) = verify_fdisk_page(&got1_after, cell, 1, seed.wrapping_add(1)) {
+            return fatal_reply(
+                "extent_corrupt",
+                format!("eager_disconnect post-fence unfaulted page 1 cell={cell}: {e:#}"),
+            );
+        }
+        let saw_file = vmm.saw_file_entry.load(Ordering::Acquire);
+        json!({
+            "ok": true,
+            "disconnected": true,
+            "saw_file_entry": saw_file,
+        })
+    }
+
+    fn do_child_grpc_resize(
+        control_sock: &str,
+        tenant: u64,
+        cell: u64,
+        capacity: u64,
+    ) -> std::result::Result<(), Value> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| transient_reply(format!("resize rt: {e}")))?;
+        rt.block_on(async move {
+            let mut client = tokio::time::timeout(
+                Duration::from_millis(600),
+                control::connect(Path::new(control_sock)),
+            )
+            .await
+            .map_err(|_| transient_reply("resize control connect timeout"))?
+            .map_err(|e| transient_reply(format!("resize control connect: {e}")))?;
+            match tokio::time::timeout(
+                Duration::from_millis(2000),
+                client.resize_cell(proto::ResizeCellRequest { capacity, tenant, cell }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(status)) => Err(classify_tonic_status("MultiVmBurst.ResizeCell", &status)),
+                Err(_) => Err(transient_reply("MultiVmBurst.ResizeCell timeout")),
+            }
+        })
+    }
+
+    fn vm_session_fdisk_uffd(spec: &Value) -> Value {
+        let Some(control_sock) = req_str(spec, "control_sock") else {
+            return transient_reply("fdisk_uffd missing control_sock");
+        };
+        let Some(vms_sock) = req_str(spec, "vms_sock") else {
+            return transient_reply("fdisk_uffd missing vms_sock");
+        };
+        let Some(mem_sock) = req_str(spec, "mem_sock") else {
+            return transient_reply("fdisk_uffd missing mem_sock");
+        };
+        let Some(stream_sock) = req_str(spec, "stream_sock") else {
+            return transient_reply("fdisk_uffd missing stream_sock");
+        };
+        let tenant = req_u64(spec, "tenant", 0);
+        let cell = req_u64(spec, "cell", 0);
+        if cell == 0 {
+            return transient_reply("fdisk_uffd requires non-zero cell");
+        }
+        let ps = page_size();
+        let ram_bytes = req_u64(spec, "ram_bytes", 64 * 1024).max(4 * ps).next_multiple_of(ps);
+        let window_bytes = req_u64(spec, "window_bytes", DEFAULT_FDISK_CAPACITY)
+            .max(DEFAULT_FDISK_CAPACITY)
+            .next_multiple_of(ps);
+        let target_size = req_u64(spec, "target_size", DEFAULT_FDISK_CAPACITY).next_multiple_of(ps);
+        let expected_min_size = req_u64(spec, "expected_min_size", 0);
+        let strict_min = req_bool(spec, "strict_min", false);
+        let seed = req_u64(spec, "seed", 1);
+        let discard_page = req_u64(spec, "discard_page", 1);
+        let disconnect_stage = req_str(spec, "disconnect_stage").unwrap_or("none");
+
+        let (uffd, wp) = match open_userfaultfd(true) {
+            Ok(fd) => (fd, true),
+            Err(_) => match open_userfaultfd(false) {
+                Ok(fd) => (fd, false),
+                Err(e) => return transient_reply(format!("fdisk_uffd open_userfaultfd: {e:#}")),
+            },
+        };
+        let ram_base = match reserve_memory(ram_bytes) {
+            Ok(b) => b,
+            Err(e) => return transient_reply(format!("fdisk_uffd reserve ram: {e:#}")),
+        };
+        let disk_base = match reserve_memory(window_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `ram_base` was just mapped with `ram_bytes`.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                }
+                return transient_reply(format!("fdisk_uffd reserve disk: {e:#}"));
+            }
+        };
+        let stream = match UnixStream::connect(mem_sock) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Both `ram_base` and `disk_base` were mapped above.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                    let _ = libc::munmap(disk_base.as_ptr().cast(), window_bytes as usize);
+                }
+                return transient_reply(format!("fdisk_uffd connect mem_sock: {e}"));
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let regions = vec![
+            GuestRegion {
+                base_host_virt_addr: ram_base.as_ptr() as u64,
+                size: ram_bytes as usize,
+                offset: 0,
+                page_size: ps as usize,
+                pmem_id: None,
+                guest_phys_addr: None,
+            },
+            GuestRegion {
+                base_host_virt_addr: disk_base.as_ptr() as u64,
+                size: window_bytes as usize,
+                offset: 0,
+                page_size: ps as usize,
+                pmem_id: Some("disk0".to_owned()),
+                guest_phys_addr: None,
+            },
+        ];
+        let uffd_raw = uffd.as_raw_fd();
+        let vmm = Arc::new(MultiRegionVmm {
+            regions: vec![(ram_base, ram_bytes), (disk_base, window_bytes)],
+            uffd: Some(uffd),
+            wp,
+            stream,
+            send_lock: std::sync::Mutex::new(()),
+            saw_file_entry: AtomicBool::new(false),
+        });
+        if let Err(e) = mem_proto::send(&vmm.stream, &FromVmm::Handshake { regions }, &[uffd_raw]) {
+            return transient_reply(format!("fdisk_uffd handshake send: {e}"));
+        }
+        loop {
+            match mem_proto::recv::<ToVmm>(&vmm.stream) {
+                Ok((ToVmm::Map { id, region, entries }, fds)) => {
+                    if let Err(e) = vmm.apply(id, region, &entries, &fds) {
+                        return transient_reply(format!("fdisk_uffd handshake apply: {e:#}"));
+                    }
+                }
+                Ok((ToVmm::Ready, _)) => break,
+                Ok((ToVmm::Persisted { .. }, _)) => {
+                    return transient_reply("fdisk_uffd unexpected Persisted before Ready");
+                }
+                Ok((
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. },
+                    _,
+                )) => {}
+                Err(e) => return transient_reply(format!("fdisk_uffd handshake recv: {e}")),
+            }
+        }
+        let vmm_reader = Arc::clone(&vmm);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok((msg, fds)) = mem_proto::recv::<ToVmm>(&vmm_reader.stream) {
+                if let ToVmm::Map { id, region, entries } = msg
+                    && vmm_reader.apply(id, region, &entries, &fds).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let reply = (|| -> Value {
+            let cid = CellId { tenant, id: cell };
+            let cell_client = match CellClient::connect_cell(Path::new(vms_sock), cid) {
+                Ok(c) => c,
+                Err(e) => return transient_reply(format!("fdisk_uffd connect_cell: {e:#}")),
+            };
+            let listener = match UnixListener::bind(stream_sock) {
+                Ok(l) => l,
+                Err(e) => return transient_reply(format!("fdisk_uffd bind stream_sock: {e}")),
+            };
+            let mut token = [0u8; doc4::STREAM_TOKEN_LEN];
+            for (idx, b) in token.iter_mut().enumerate() {
+                *b = ((seed.wrapping_add(idx as u64 * 31)) & 0xff) as u8;
+            }
+            if let Err(errno) = cell_client.guest_stream(
+                false,
+                false,
+                token,
+                Some("disk0"),
+                true,
+                false,
+                listener.as_fd(),
+            ) {
+                return classify_errno("fdisk_uffd.guest_stream", errno);
+            }
+            drop(listener);
+
+            let mut gs = match UnixStream::connect(stream_sock) {
+                Ok(s) => s,
+                Err(e) => return transient_reply(format!("fdisk_uffd connect stream_sock: {e}")),
+            };
+            let _ = gs.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = gs.set_write_timeout(Some(Duration::from_secs(3)));
+            if let Err(e) = gs.write_all(&token) {
+                return transient_reply(format!("fdisk_uffd write token: {e}"));
+            }
+
+            // 1. INFO -> verify attached disk size.
+            let info_req = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_INFO, 0, 1, &[], &[]);
+            if let Err(e) = fdisk_send(&mut gs, 1, &info_req, 48 + 8) {
+                return transient_reply(format!("fdisk_uffd INFO send: {e:#}"));
+            }
+            let (_, body, status) = match fdisk_recv(&mut gs) {
+                Ok(r) => r,
+                Err(e) => return transient_reply(format!("fdisk_uffd INFO recv: {e:#}")),
+            };
+            if status != 0 || body.len() != 48 {
+                let errno = Errno::from_raw(status as i32);
+                if is_fatal_errno(errno) {
+                    return fatal_reply(
+                        "extent_corrupt",
+                        format!("CORRUPT fdisk_uffd INFO status={status} len={}", body.len()),
+                    );
+                }
+                return transient_reply(format!(
+                    "fdisk_uffd INFO status={status} len={}",
+                    body.len()
+                ));
+            }
+            let disk_size = u64::from_le_bytes(body[0..8].try_into().expect("8 bytes"));
+            if disk_size == 0 || disk_size > window_bytes {
+                return fatal_reply(
+                    "size_regression",
+                    format!("CORRUPT fdisk_uffd attached size={disk_size} window={window_bytes}"),
+                );
+            }
+            if strict_min && disk_size < expected_min_size {
+                return fatal_reply(
+                    "size_regression",
+                    format!(
+                        "DATA_LOSS fdisk_uffd size regression cell {tenant}/{cell}: attached {disk_size} < expected_min {expected_min_size}"
+                    ),
+                );
+            }
+
+            let cargs = [0u8; 8];
+            let total_pages = (disk_size / ps).max(1);
+            let base_pages = total_pages.min(4);
+
+            // 2a. Spread page writes across the disk to stress `block_device` radix-tree `node_pool`.
+            let mut spread_pages: Vec<u64> = (0..base_pages).collect();
+            if total_pages > base_pages {
+                spread_pages.push(total_pages / 2);
+                spread_pages.push(total_pages - 1);
+            }
+            spread_pages.sort_unstable();
+            spread_pages.dedup();
+            let mut spread_runs = Vec::with_capacity(spread_pages.len() * 16);
+            let mut scratch = vec![0u8; ps as usize];
+            for &p in &spread_pages {
+                fill_fdisk_page(&mut scratch, cell, p, seed.wrapping_add(p).wrapping_add(0x1000));
+                write_mapped_page(disk_base, p, ps, &scratch);
+                spread_runs.extend_from_slice(&(p * ps).to_le_bytes());
+                spread_runs.extend_from_slice(&ps.to_le_bytes());
+            }
+            let c_spread = fdisk_doc4_req(
+                doc4::VIRTIO_EXTENT_T_COMMIT,
+                doc4::VIRTIO_EXTENT_COMMIT_DIRTY,
+                2,
+                &cargs,
+                &spread_runs,
+            );
+            if let Err(e) = fdisk_send(&mut gs, 2, &c_spread, 8) {
+                return transient_reply(format!("fdisk_uffd spread COMMIT_DIRTY send: {e:#}"));
+            }
+            let (_, _, st) = match fdisk_recv(&mut gs) {
+                Ok(r) => r,
+                Err(e) => {
+                    return transient_reply(format!("fdisk_uffd spread COMMIT_DIRTY recv: {e:#}"));
+                }
+            };
+            if st != 0 {
+                return classify_errno("fdisk_uffd.spread_commit", Errno::from_raw(st as i32));
+            }
+
+            // 2b. Overwrite base pages 0..base_pages with `seed + p` and commit.
+            let mut shadow = vec![0u8; (base_pages * ps) as usize];
+            for p in 0..base_pages {
+                fill_fdisk_page(&mut scratch, cell, p, seed.wrapping_add(p));
+                write_mapped_page(disk_base, p, ps, &scratch);
+                shadow[(p * ps) as usize..((p + 1) * ps) as usize].copy_from_slice(&scratch);
+            }
+            if disconnect_stage == "after_resize" {
+                // Durably commit `0..base_pages` before issuing the uncommitted `UNMAP` + online
+                // `ResizeCell` so post-disconnect reopen can verify atomic non-leaking discard.
+                let c_base = fdisk_doc4_req(
+                    doc4::VIRTIO_EXTENT_T_COMMIT,
+                    doc4::VIRTIO_EXTENT_COMMIT_UPLOADED,
+                    3,
+                    &cargs,
+                    &[],
+                );
+                if let Err(e) = fdisk_send(&mut gs, 3, &c_base, 8) {
+                    return transient_reply(format!("fdisk_uffd base COMMIT_UPLOADED send: {e:#}"));
+                }
+                let (_, _, st) = match fdisk_recv(&mut gs) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return transient_reply(format!(
+                            "fdisk_uffd base COMMIT_UPLOADED recv: {e:#}"
+                        ));
+                    }
+                };
+                if st != 0 {
+                    return classify_errno("fdisk_uffd.base_commit", Errno::from_raw(st as i32));
+                }
+            } else {
+                let mut base_runs = Vec::with_capacity(16);
+                base_runs.extend_from_slice(&0u64.to_le_bytes());
+                base_runs.extend_from_slice(&(base_pages * ps).to_le_bytes());
+                let c_base = fdisk_doc4_req(
+                    doc4::VIRTIO_EXTENT_T_COMMIT,
+                    doc4::VIRTIO_EXTENT_COMMIT_DIRTY,
+                    3,
+                    &cargs,
+                    &base_runs,
+                );
+                if let Err(e) = fdisk_send(&mut gs, 3, &c_base, 8) {
+                    return transient_reply(format!("fdisk_uffd base COMMIT_DIRTY send: {e:#}"));
+                }
+                let (_, _, st) = match fdisk_recv(&mut gs) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return transient_reply(format!("fdisk_uffd base COMMIT_DIRTY recv: {e:#}"));
+                    }
+                };
+                if st != 0 {
+                    return classify_errno("fdisk_uffd.base_commit", Errno::from_raw(st as i32));
+                }
+            }
+
+            // 3. UNMAP (discard_disk) on page `dp` and verify immediate zeros in the window.
+            let dp = discard_page % base_pages;
+            let mut uargs = [0u8; 16];
+            uargs[0..8].copy_from_slice(&(dp * ps).to_le_bytes());
+            uargs[8..16].copy_from_slice(&ps.to_le_bytes());
+            let ureq = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_UNMAP, 0, 4, &uargs, &[]);
+            if let Err(e) = fdisk_send(&mut gs, 4, &ureq, 8) {
+                return transient_reply(format!("fdisk_uffd UNMAP send: {e:#}"));
+            }
+            let (_, _, st) = match fdisk_recv(&mut gs) {
+                Ok(r) => r,
+                Err(e) => return transient_reply(format!("fdisk_uffd UNMAP recv: {e:#}")),
+            };
+            if st != 0 {
+                return classify_errno("fdisk_uffd.unmap", Errno::from_raw(st as i32));
+            }
+            let got_dp = read_mapped_page(disk_base, dp, ps);
+            if got_dp.iter().any(|&b| b != 0) {
+                return fatal_reply(
+                    "discard_corrupt",
+                    format!(
+                        "DISCARD_CORRUPT fdisk_uffd page {dp} of cell {tenant}/{cell} not zero after UNMAP"
+                    ),
+                );
+            }
+
+            // 4. Branch by disconnect stage.
+            if disconnect_stage == "after_commit_dirty" {
+                // Fire COMMIT_UPLOADED onto the wire and abruptly drop both sockets mid-flight!
+                let c_full = fdisk_doc4_req(
+                    doc4::VIRTIO_EXTENT_T_COMMIT,
+                    doc4::VIRTIO_EXTENT_COMMIT_UPLOADED,
+                    5,
+                    &cargs,
+                    &[],
+                );
+                let _ = fdisk_send(&mut gs, 5, &c_full, 8);
+                let _ = gs.shutdown(std::net::Shutdown::Both);
+                let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                return json!({
+                    "ok": true,
+                    "size": disk_size,
+                    "resized": false,
+                    "disconnected": true,
+                    "disconnected_after_resize": false,
+                    "uploaded": false,
+                    "discard_page": dp,
+                    "seed": seed,
+                });
+            }
+
+            if disconnect_stage == "after_resize" && target_size > disk_size {
+                // Dirty a neighbor page in guest RAM (uncommitted) alongside the uncommitted UNMAP,
+                // run online `ResizeCell`, and abruptly disconnect WITHOUT `COMMIT_UPLOADED`.
+                let live_page = if base_pages >= 2 {
+                    let lp = (dp + 1) % base_pages;
+                    fill_fdisk_page(&mut scratch, cell, lp, seed.wrapping_add(0x5555));
+                    write_mapped_page(disk_base, lp, ps, &scratch);
+                    Some(lp)
+                } else {
+                    None
+                };
+                match do_child_grpc_resize(control_sock, tenant, cell, target_size) {
+                    Ok(()) => {
+                        let _ = gs.shutdown(std::net::Shutdown::Both);
+                        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                        return json!({
+                            "ok": true,
+                            "size": target_size,
+                            "resized": true,
+                            "disconnected": true,
+                            "disconnected_after_resize": true,
+                            "uploaded": false,
+                            "discard_page": dp,
+                            "live_page": live_page,
+                            "seed": seed,
+                        });
+                    }
+                    Err(err_val) => {
+                        if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            return err_val;
+                        }
+                        let _ = gs.shutdown(std::net::Shutdown::Both);
+                        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                        return json!({
+                            "ok": true,
+                            "size": disk_size,
+                            "resized": false,
+                            "disconnected": true,
+                            "disconnected_after_resize": false,
+                            "uploaded": false,
+                            "discard_page": dp,
+                            "seed": seed,
+                        });
+                    }
+                }
+            }
+
+            // Clean full path: online ResizeCell + tail write + COMMIT_UPLOADED + byte-exact verify.
+            shadow[(dp * ps) as usize..((dp + 1) * ps) as usize].fill(0);
+            let mut final_size = disk_size;
+            let mut resized = false;
+            let mut tail_expected: Option<(u64, u64, Vec<u8>)> = None;
+            if target_size > disk_size {
+                match do_child_grpc_resize(control_sock, tenant, cell, target_size) {
+                    Ok(()) => {
+                        final_size = target_size;
+                        resized = true;
+                        let tail_page = (final_size / ps) - 1;
+                        let tail_seed = seed.wrapping_add(99);
+                        let mut tail_data = vec![0u8; ps as usize];
+                        fill_fdisk_page(&mut tail_data, cell, tail_page, tail_seed);
+                        write_mapped_page(disk_base, tail_page, ps, &tail_data);
+                        let mut tdirty = Vec::with_capacity(16);
+                        tdirty.extend_from_slice(&(tail_page * ps).to_le_bytes());
+                        tdirty.extend_from_slice(&ps.to_le_bytes());
+                        let c_tail = fdisk_doc4_req(
+                            doc4::VIRTIO_EXTENT_T_COMMIT,
+                            doc4::VIRTIO_EXTENT_COMMIT_DIRTY,
+                            5,
+                            &cargs,
+                            &tdirty,
+                        );
+                        if let Err(e) = fdisk_send(&mut gs, 5, &c_tail, 8) {
+                            return transient_reply(format!("fdisk_uffd tail COMMIT send: {e:#}"));
+                        }
+                        let (_, _, st) = match fdisk_recv(&mut gs) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return transient_reply(format!(
+                                    "fdisk_uffd tail COMMIT recv: {e:#}"
+                                ));
+                            }
+                        };
+                        if st != 0 {
+                            return classify_errno(
+                                "fdisk_uffd.tail_commit",
+                                Errno::from_raw(st as i32),
+                            );
+                        }
+                        tail_expected = Some((tail_page, tail_seed, tail_data));
+                    }
+                    Err(err_val) => {
+                        if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            return err_val;
+                        }
+                    }
+                }
+            }
+
+            let c_full = fdisk_doc4_req(
+                doc4::VIRTIO_EXTENT_T_COMMIT,
+                doc4::VIRTIO_EXTENT_COMMIT_UPLOADED,
+                6,
+                &cargs,
+                &[],
+            );
+            if let Err(e) = fdisk_send(&mut gs, 6, &c_full, 8) {
+                return transient_reply(format!("fdisk_uffd full COMMIT send: {e:#}"));
+            }
+            let (_, _, st) = match fdisk_recv(&mut gs) {
+                Ok(r) => r,
+                Err(e) => return transient_reply(format!("fdisk_uffd full COMMIT recv: {e:#}")),
+            };
+            if st != 0 {
+                return classify_errno("fdisk_uffd.full_commit", Errno::from_raw(st as i32));
+            }
+
+            for p in 0..base_pages {
+                let got = read_mapped_page(disk_base, p, ps);
+                let exp = &shadow[(p * ps) as usize..((p + 1) * ps) as usize];
+                if got.as_slice() != exp {
+                    return fatal_reply(
+                        "extent_corrupt",
+                        format!(
+                            "CORRUPT fdisk_uffd cell {tenant}/{cell} page {p} mismatch after commit"
+                        ),
+                    );
+                }
+            }
+            if let Some((tail_page, _, ref exp_tail)) = tail_expected {
+                let got_tail = read_mapped_page(disk_base, tail_page, ps);
+                if got_tail.as_slice() != exp_tail.as_slice() {
+                    return fatal_reply(
+                        "extent_corrupt",
+                        format!(
+                            "CORRUPT fdisk_uffd cell {tenant}/{cell} tail page {tail_page} mismatch after resize+commit"
+                        ),
+                    );
+                }
+            }
+
+            json!({
+                "ok": true,
+                "size": final_size,
+                "resized": resized,
+                "disconnected": false,
+                "disconnected_after_resize": false,
+                "uploaded": true,
+                "discard_page": dp,
+                "seed": seed,
+                "tail_page": tail_expected.as_ref().map(|(p, _, _)| *p),
+                "tail_seed": tail_expected.as_ref().map(|(_, s, _)| *s),
+            })
+        })();
+
+        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader_thread.join();
+        reply
+    }
+
+    fn vm_session_fdisk_verify_post_resize(spec: &Value) -> Value {
+        let Some(vms_sock) = req_str(spec, "vms_sock") else {
+            return transient_reply("verify_post_resize missing vms_sock");
+        };
+        let Some(mem_sock) = req_str(spec, "mem_sock") else {
+            return transient_reply("verify_post_resize missing mem_sock");
+        };
+        let Some(stream_sock) = req_str(spec, "stream_sock") else {
+            return transient_reply("verify_post_resize missing stream_sock");
+        };
+        let tenant = req_u64(spec, "tenant", 0);
+        let cell = req_u64(spec, "cell", 0);
+        let ps = page_size();
+        let ram_bytes = req_u64(spec, "ram_bytes", 64 * 1024).max(4 * ps).next_multiple_of(ps);
+        let expected_min_size = req_u64(spec, "expected_min_size", DEFAULT_FDISK_CAPACITY);
+        let window_bytes = expected_min_size.max(DEFAULT_FDISK_CAPACITY).next_multiple_of(ps);
+        let dp = req_u64(spec, "discard_page", 0);
+        let live_page = req_opt_u64(spec, "live_page");
+        let seed = req_u64(spec, "seed", 1);
+
+        let (uffd, wp) = match open_userfaultfd(true) {
+            Ok(fd) => (fd, true),
+            Err(_) => match open_userfaultfd(false) {
+                Ok(fd) => (fd, false),
+                Err(e) => return transient_reply(format!("verify_post_resize uffd: {e:#}")),
+            },
+        };
+        let ram_base = match reserve_memory(ram_bytes) {
+            Ok(b) => b,
+            Err(e) => return transient_reply(format!("verify_post_resize reserve ram: {e:#}")),
+        };
+        let disk_base = match reserve_memory(window_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `ram_base` was just mapped with `ram_bytes`.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                }
+                return transient_reply(format!("verify_post_resize reserve disk: {e:#}"));
+            }
+        };
+        let stream = match UnixStream::connect(mem_sock) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Both `ram_base` and `disk_base` were mapped above.
+                unsafe {
+                    let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                    let _ = libc::munmap(disk_base.as_ptr().cast(), window_bytes as usize);
+                }
+                return transient_reply(format!("verify_post_resize connect mem_sock: {e}"));
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let regions = vec![
+            GuestRegion {
+                base_host_virt_addr: ram_base.as_ptr() as u64,
+                size: ram_bytes as usize,
+                offset: 0,
+                page_size: ps as usize,
+                pmem_id: None,
+                guest_phys_addr: None,
+            },
+            GuestRegion {
+                base_host_virt_addr: disk_base.as_ptr() as u64,
+                size: window_bytes as usize,
+                offset: 0,
+                page_size: ps as usize,
+                pmem_id: Some("disk0".to_owned()),
+                guest_phys_addr: None,
+            },
+        ];
+        let uffd_raw = uffd.as_raw_fd();
+        let vmm = Arc::new(MultiRegionVmm {
+            regions: vec![(ram_base, ram_bytes), (disk_base, window_bytes)],
+            uffd: Some(uffd),
+            wp,
+            stream,
+            send_lock: std::sync::Mutex::new(()),
+            saw_file_entry: AtomicBool::new(false),
+        });
+        if let Err(e) = mem_proto::send(&vmm.stream, &FromVmm::Handshake { regions }, &[uffd_raw]) {
+            return transient_reply(format!("verify_post_resize handshake send: {e}"));
+        }
+        loop {
+            match mem_proto::recv::<ToVmm>(&vmm.stream) {
+                Ok((ToVmm::Map { id, region, entries }, fds)) => {
+                    if let Err(e) = vmm.apply(id, region, &entries, &fds) {
+                        return transient_reply(format!("verify_post_resize apply: {e:#}"));
+                    }
+                }
+                Ok((ToVmm::Ready, _)) => break,
+                Ok((ToVmm::Persisted { .. }, _)) => {
+                    return transient_reply("verify_post_resize unexpected Persisted");
+                }
+                Ok((
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. },
+                    _,
+                )) => {}
+                Err(e) => return transient_reply(format!("verify_post_resize handshake recv: {e}")),
+            }
+        }
+        let vmm_reader = Arc::clone(&vmm);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok((msg, fds)) = mem_proto::recv::<ToVmm>(&vmm_reader.stream) {
+                if let ToVmm::Map { id, region, entries } = msg
+                    && vmm_reader.apply(id, region, &entries, &fds).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let reply = (|| -> Value {
+            let cid = CellId { tenant, id: cell };
+            let cell_client = match CellClient::connect_cell(Path::new(vms_sock), cid) {
+                Ok(c) => c,
+                Err(e) => return transient_reply(format!("verify_post_resize connect_cell: {e:#}")),
+            };
+            let listener = match UnixListener::bind(stream_sock) {
+                Ok(l) => l,
+                Err(e) => return transient_reply(format!("verify_post_resize bind: {e}")),
+            };
+            let mut token = [0u8; doc4::STREAM_TOKEN_LEN];
+            for (idx, b) in token.iter_mut().enumerate() {
+                *b = ((seed.wrapping_add(idx as u64 * 37)) & 0xff) as u8;
+            }
+            if let Err(errno) = cell_client.guest_stream(
+                false,
+                false,
+                token,
+                Some("disk0"),
+                true,
+                false,
+                listener.as_fd(),
+            ) {
+                return classify_errno("verify_post_resize.guest_stream", errno);
+            }
+            drop(listener);
+
+            let mut gs = match UnixStream::connect(stream_sock) {
+                Ok(s) => s,
+                Err(e) => return transient_reply(format!("verify_post_resize connect gs: {e}")),
+            };
+            let _ = gs.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = gs.set_write_timeout(Some(Duration::from_secs(3)));
+            if let Err(e) = gs.write_all(&token) {
+                return transient_reply(format!("verify_post_resize token: {e}"));
+            }
+
+            let info_req = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_INFO, 0, 1, &[], &[]);
+            if let Err(e) = fdisk_send(&mut gs, 1, &info_req, 48 + 8) {
+                return transient_reply(format!("verify_post_resize INFO send: {e:#}"));
+            }
+            let (_, body, status) = match fdisk_recv(&mut gs) {
+                Ok(r) => r,
+                Err(e) => return transient_reply(format!("verify_post_resize INFO recv: {e:#}")),
+            };
+            if status != 0 || body.len() != 48 {
+                return classify_errno("verify_post_resize.info", Errno::from_raw(status as i32));
+            }
+            let disk_size = u64::from_le_bytes(body[0..8].try_into().expect("8 bytes"));
+            if disk_size < expected_min_size {
+                return fatal_reply(
+                    "resize_lost_on_reopen",
+                    format!(
+                        "DATA_LOSS resize lost after abrupt disconnect on cell {tenant}/{cell}: got {disk_size} < expected_min {expected_min_size}"
+                    ),
+                );
+            }
+
+            // Uncommitted UNMAP on `dp` MUST NOT have been committed by `resize_disk`.
+            if (dp + 1).saturating_mul(ps) <= disk_size {
+                let got_dp = read_mapped_page(disk_base, dp, ps);
+                if let Err(e) = verify_fdisk_page(&got_dp, cell, dp, seed.wrapping_add(dp)) {
+                    return fatal_reply(
+                        "discard_corrupt",
+                        format!(
+                            "DISCARD_CORRUPT uncommitted UNMAP leaked across resize_disk on cell {tenant}/{cell} page {dp}: {e:#}"
+                        ),
+                    );
+                }
+            }
+            // Uncommitted dirty neighbor `lp` must hold either its pre-dirty committed bytes or its
+            // post-dirty bytes — never zeros or torn garbage.
+            if let Some(lp) = live_page
+                && (lp + 1).saturating_mul(ps) <= disk_size
+            {
+                let got_lp = read_mapped_page(disk_base, lp, ps);
+                let ok_old = verify_fdisk_page(&got_lp, cell, lp, seed.wrapping_add(lp)).is_ok();
+                let ok_new =
+                    verify_fdisk_page(&got_lp, cell, lp, seed.wrapping_add(0x5555)).is_ok();
+                if !ok_old && !ok_new {
+                    return fatal_reply(
+                        "extent_corrupt",
+                        format!(
+                            "CORRUPT cell {tenant}/{cell} neighbor page {lp} corrupted after resize_disk + abrupt disconnect"
+                        ),
+                    );
+                }
+            }
+            json!({ "ok": true, "size": disk_size })
+        })();
+
+        let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader_thread.join();
+        reply
+    }
+
+    fn spawn_vm_session_child(spec: Value, timeout: Duration) -> Value {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => return transient_reply(format!("current_exe: {e}")),
+        };
+        let spec_str = match serde_json::to_string(&spec) {
+            Ok(s) => s,
+            Err(e) => return transient_reply(format!("serialize vm-session spec: {e}")),
+        };
+        let mut child = match std::process::Command::new(exe)
+            .arg("vm-session")
+            .arg("--spec")
+            .arg(&spec_str)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return transient_reply(format!("spawn vm-session: {e}")),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return transient_reply("vm-session timeout");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return transient_reply(format!("vm-session try_wait: {e}"));
+                }
+            }
+        }
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        for line in out.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                return val;
+            }
+        }
+        if is_fatal_message(&out) {
+            return fatal_reply("extent_corrupt", format!("vm-session fatal output: {out}"));
+        }
+        transient_reply("vm-session exited without JSON reply")
+    }
+
+    async fn serve_memory_with_retry(
+        state: &AgentState,
+        control: &mut CladefsdClient<Channel>,
+        tenant: u64,
+        cell: u64,
+        mem_sock: &Path,
+    ) -> std::result::Result<(), (bool, Value)> {
+        let mut last_not_found = false;
+        for attempt in 0..5 {
+            let res = tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                control.serve_memory(proto::ServeMemoryRequest {
+                    tenant,
+                    cell,
+                    socket: mem_sock.to_string_lossy().into_owned(),
+                    persist_deadline_ms: 15_000,
+                    uid: None,
+                    gid: None,
+                    connect_deadline_ms: 15_000,
+                    diff_files: Vec::new(),
+                }),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(status)) => {
+                    if is_transport_status(&status) {
+                        state.invalidate_control().await;
+                    }
+                    let errno = control::errno(&status);
+                    if matches!(errno, Some(Errno::EBUSY)) && attempt < 4 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    if matches!(errno, Some(Errno::ENOENT)) || status.code() == Code::NotFound {
+                        last_not_found = true;
+                    }
+                    return Err((
+                        last_not_found,
+                        classify_tonic_status("MultiVmBurst.serve_memory", &status),
+                    ));
+                }
+                Err(_) => {
+                    state.invalidate_control().await;
+                    return Err((false, transient_reply("MultiVmBurst.serve_memory timeout")));
+                }
+            }
+        }
+        Err((last_not_found, transient_reply("MultiVmBurst.serve_memory busy")))
+    }
+
+    async fn ensure_seeded_eager_cell(
+        state: &Arc<AgentState>,
+        slot: usize,
+        seed: u64,
+    ) -> std::result::Result<(u64, u64, u64), Value> {
+        if let Some(existing) = state.seeded_eager_cells.lock().await[slot] {
+            return Ok(existing);
+        }
+        let ps = page_size();
+        let ram_bytes = (64 * 1024u64).max(4 * ps).next_multiple_of(ps);
+        let mut control = state.control_client().await.map_err(transient_reply)?;
+        let created = match tokio::time::timeout(
+            DEFAULT_RPC_TIMEOUT,
+            control.create_cell(proto::CreateCellRequest {
+                capacity: ram_bytes,
+                token: None,
+                tenant: 0,
+                cell: 0,
+                kind: proto::CellKind::Memory as i32,
+                fsync: proto::FsyncLevel::Ordered as i32,
+                upload_interval_ms: None,
+                fast_wal: None,
+                ephemeral: true,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r.into_inner(),
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                return Err(classify_tonic_status("MultiVmBurst.create_eager_mem", &status));
+            }
+            Err(_) => {
+                state.invalidate_control().await;
+                return Err(transient_reply("MultiVmBurst.create_eager_mem timeout"));
+            }
+        };
+        let (tenant, cell) = (created.tenant, created.cell);
+        let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let mem_sock =
+            PathBuf::from(format!("/tmp/chaos-eseed-{}-{uniq}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&mem_sock);
+        if let Err((_, err_val)) =
+            serve_memory_with_retry(state, &mut control, tenant, cell, &mem_sock).await
+        {
+            let _ = std::fs::remove_file(&mem_sock);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                control.delete_cell(proto::DeleteCellRequest { tenant, cell }),
+            )
+            .await;
+            return Err(err_val);
+        }
+        let spec = json!({
+            "mode": "eager_seed",
+            "mem_sock": mem_sock.to_string_lossy(),
+            "ram_bytes": ram_bytes,
+            "cell": cell,
+            "seed": seed,
+        });
+        let res = tokio::task::spawn_blocking(move || {
+            spawn_vm_session_child(spec, Duration::from_secs(5))
+        })
+        .await
+        .unwrap_or_else(|e| transient_reply(format!("eager_seed join: {e}")));
+        let _ = std::fs::remove_file(&mem_sock);
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                control.delete_cell(proto::DeleteCellRequest { tenant, cell }),
+            )
+            .await;
+            return Err(res);
+        }
+        state.seeded_eager_cells.lock().await[slot] = Some((tenant, cell, seed));
+        Ok((tenant, cell, seed))
+    }
+
+    async fn op_multi_vm_burst(state: &Arc<AgentState>, req: &Value) -> Value {
+        let seed = req_u64(req, "seed", 1);
+        let shrink_rounds = req_u64(req, "shrink_rounds", 3).clamp(1, 6);
+        let ps = page_size();
+        let ram_bytes = (64 * 1024u64).max(4 * ps).next_multiple_of(ps);
+
+        #[derive(Clone)]
+        struct BurstCellReq {
+            tenant: u64,
+            cell: u64,
+            new_size: u64,
+            expected_min_size: u64,
+            strict_min: bool,
+            discard_page: u64,
+            tracked: bool,
+        }
+
+        let mut requested_cells: Vec<BurstCellReq> = Vec::new();
+        if let Some(arr) = req.get("cells").and_then(Value::as_array) {
+            for item in arr.iter().take(4) {
+                let tenant = req_u64(item, "tenant", 0);
+                let cell = req_u64(item, "cell", 0);
+                if cell != 0 {
+                    requested_cells.push(BurstCellReq {
+                        tenant,
+                        cell,
+                        new_size: req_u64(item, "new_size", 0),
+                        expected_min_size: req_u64(item, "expected_min_size", 0),
+                        strict_min: req_bool(item, "strict_min", false),
+                        discard_page: req_u64(item, "discard_page", 1),
+                        tracked: true,
+                    });
+                }
+            }
+        }
+        requested_cells.sort_by_key(|c| (c.tenant, c.cell));
+        requested_cells.dedup_by_key(|c| (c.tenant, c.cell));
+
+        // Lock tracked cells in canonical `(tenant, cell)` order and drop any cached `CellClient`.
+        let mut _io_guards = Vec::with_capacity(requested_cells.len());
+        for c in &requested_cells {
+            let lock = state.cell_io_lock((c.tenant, c.cell)).await;
+            _io_guards.push(lock.lock_owned().await);
+            let _ = state.close_cell_now((c.tenant, c.cell)).await;
+        }
+
+        let mut control = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+
+        // Always aim for 4 concurrent UFFD F_DISK sessions + 2 concurrent Eager ServeMemory sessions
+        // (= 6 simultaneous VM sessions on this host!).
+        let mut temp_cells: Vec<(u64, u64)> = Vec::new();
+        let mut temp_socks: Vec<PathBuf> = Vec::new();
+
+        struct PreparedUffd {
+            req: BurstCellReq,
+            spec: Value,
+        }
+        struct PreparedEager {
+            spec: Value,
+        }
+
+        let mut uffd_sessions: Vec<PreparedUffd> = Vec::new();
+        let mut eager_sessions: Vec<PreparedEager> = Vec::new();
+
+        // Fill up to 4 F_DISK slots using temporary ephemeral disk cells if fewer tracked cells
+        // currently reside on this host.
+        let mut fdisk_candidates = requested_cells;
+        while fdisk_candidates.len() < 4 {
+            match tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                control.create_cell(proto::CreateCellRequest {
+                    capacity: DEFAULT_FDISK_CAPACITY,
+                    token: None,
+                    tenant: 0,
+                    cell: 0,
+                    kind: proto::CellKind::Disk as i32,
+                    fsync: proto::FsyncLevel::Ordered as i32,
+                    upload_interval_ms: None,
+                    fast_wal: None,
+                    ephemeral: true,
+                }),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    let r = resp.into_inner();
+                    temp_cells.push((r.tenant, r.cell));
+                    fdisk_candidates.push(BurstCellReq {
+                        tenant: r.tenant,
+                        cell: r.cell,
+                        new_size: DEFAULT_FDISK_CAPACITY + (256 * 1024),
+                        expected_min_size: DEFAULT_FDISK_CAPACITY,
+                        strict_min: false,
+                        discard_page: (fdisk_candidates.len() as u64) % 4,
+                        tracked: false,
+                    });
+                }
+                Ok(Err(status)) => {
+                    if is_transport_status(&status) {
+                        state.invalidate_control().await;
+                    }
+                    let v = classify_tonic_status("MultiVmBurst.create_temp_disk", &status);
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return v;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    state.invalidate_control().await;
+                    break;
+                }
+            }
+        }
+
+        // Prepare ServeMemory sockets for all 4 UFFD F_DISK sessions before launching children so
+        // all 6 VMs connect and hammer `cladefsd` simultaneously!
+        for (idx, cand) in fdisk_candidates.into_iter().enumerate() {
+            let stat = match tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                control.stat_cell(proto::StatCellRequest { tenant: cand.tenant, cell: cand.cell }),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r.into_inner(),
+                Ok(Err(status)) => {
+                    if is_transport_status(&status) {
+                        state.invalidate_control().await;
+                    }
+                    let v = classify_tonic_status("MultiVmBurst.stat", &status);
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return v;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    state.invalidate_control().await;
+                    continue;
+                }
+            };
+            if cand.strict_min && stat.capacity < cand.expected_min_size {
+                return fatal_reply(
+                    "size_regression",
+                    format!(
+                        "DATA_LOSS size regression on density fdisk cell {}/{}: stat={} < expected_min={}",
+                        cand.tenant, cand.cell, stat.capacity, cand.expected_min_size
+                    ),
+                );
+            }
+            let cur_cap = stat.capacity.max(ps).next_multiple_of(ps);
+            let target_size = if cand.new_size > cur_cap {
+                cand.new_size.min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
+            } else if cur_cap < MAX_FDISK_CAPACITY {
+                (cur_cap + (256 * 1024u64).max(ps)).min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
+            } else {
+                cur_cap
+            };
+            let window_bytes =
+                target_size.max(cur_cap).max(DEFAULT_FDISK_CAPACITY).next_multiple_of(ps);
+
+            let mem_resp = match tokio::time::timeout(
+                DEFAULT_RPC_TIMEOUT,
+                control.create_cell(proto::CreateCellRequest {
+                    capacity: ram_bytes,
+                    token: None,
+                    tenant: 0,
+                    cell: 0,
+                    kind: proto::CellKind::Memory as i32,
+                    fsync: proto::FsyncLevel::Ordered as i32,
+                    upload_interval_ms: None,
+                    fast_wal: None,
+                    ephemeral: true,
+                }),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r.into_inner(),
+                Ok(Err(status)) => {
+                    if is_transport_status(&status) {
+                        state.invalidate_control().await;
+                    }
+                    let v = classify_tonic_status("MultiVmBurst.create_mem", &status);
+                    if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return v;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    state.invalidate_control().await;
+                    continue;
+                }
+            };
+            let mem_cid = (mem_resp.tenant, mem_resp.cell);
+            temp_cells.push(mem_cid);
+
+            let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let mem_sock = PathBuf::from(format!("/tmp/chaos-dmem-{pid}-{uniq}.sock"));
+            let stream_sock = PathBuf::from(format!("/tmp/chaos-dfdisk-{pid}-{uniq}.sock"));
+            let _ = std::fs::remove_file(&mem_sock);
+            let _ = std::fs::remove_file(&stream_sock);
+            temp_socks.push(mem_sock.clone());
+            temp_socks.push(stream_sock.clone());
+
+            if let Err((_, err_val)) =
+                serve_memory_with_retry(state, &mut control, mem_cid.0, mem_cid.1, &mem_sock).await
+            {
+                if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
+                    return err_val;
+                }
+                continue;
+            }
+
+            let disconnect_stage = match idx {
+                0 => "none",
+                1 => "after_resize",
+                2 => {
+                    if seed.is_multiple_of(2) {
+                        "after_commit_dirty"
+                    } else {
+                        "none"
+                    }
+                }
+                _ => {
+                    if seed.is_multiple_of(3) {
+                        "after_resize"
+                    } else {
+                        "none"
+                    }
+                }
+            };
+            let cell_seed = seed.wrapping_add((idx as u64 + 1) * 0x10001).max(1);
+            let spec = json!({
+                "mode": "fdisk_uffd",
+                "control_sock": state.control_sock.to_string_lossy(),
+                "vms_sock": state.vms_sock.to_string_lossy(),
+                "mem_sock": mem_sock.to_string_lossy(),
+                "stream_sock": stream_sock.to_string_lossy(),
+                "tenant": cand.tenant,
+                "cell": cand.cell,
+                "ram_bytes": ram_bytes,
+                "window_bytes": window_bytes,
+                "target_size": target_size,
+                "expected_min_size": cand.expected_min_size,
+                "strict_min": cand.strict_min,
+                "seed": cell_seed,
+                "discard_page": cand.discard_page,
+                "disconnect_stage": disconnect_stage,
+            });
+            uffd_sessions.push(PreparedUffd { req: cand, spec });
+        }
+
+        // Prepare 2 concurrent Eager ServeMemory sessions to hammer `16cce816b` eager-VM exit
+        // fencing under concurrent `ShrinkMemory(0)` governor pressure!
+        for slot in 0..2 {
+            let eager_seed = seed.wrapping_add((slot as u64 + 1) * 997).max(1);
+            let (e_tenant, e_cell, e_seed) =
+                match ensure_seeded_eager_cell(state, slot, eager_seed).await {
+                    Ok(triple) => triple,
+                    Err(err_val) => {
+                        if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            return err_val;
+                        }
+                        continue;
+                    }
+                };
+            let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let mem_sock =
+                PathBuf::from(format!("/tmp/chaos-deager-{}-{uniq}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&mem_sock);
+            temp_socks.push(mem_sock.clone());
+            match serve_memory_with_retry(state, &mut control, e_tenant, e_cell, &mem_sock).await {
+                Ok(()) => {}
+                Err((not_found, err_val)) => {
+                    if not_found {
+                        state.seeded_eager_cells.lock().await[slot] = None;
+                    }
+                    if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return err_val;
+                    }
+                    continue;
+                }
+            }
+            let spec = json!({
+                "mode": "eager_disconnect",
+                "mem_sock": mem_sock.to_string_lossy(),
+                "ram_bytes": ram_bytes,
+                "cell": e_cell,
+                "seed": e_seed,
+                "hold_ms": 25 + ((seed + slot as u64 * 17) % 35),
+            });
+            eager_sessions.push(PreparedEager { spec });
+        }
+
+        let uffd_count = uffd_sessions.len() as u64;
+        let eager_count = eager_sessions.len() as u64;
+        let vms_started = uffd_count + eager_count;
+
+        // Launch all UFFD + Eager child VM sessions simultaneously alongside ShrinkMemory(0) pressure!
+        let mut uffd_handles = Vec::with_capacity(uffd_sessions.len());
+        for s in uffd_sessions {
+            let req_meta = s.req;
+            let spec = s.spec;
+            uffd_handles.push(tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    spawn_vm_session_child(spec, Duration::from_secs(6))
+                })
+                .await
+                .unwrap_or_else(|e| transient_reply(format!("uffd child join: {e}")));
+                (req_meta, res)
+            }));
+        }
+
+        let mut eager_handles = Vec::with_capacity(eager_sessions.len());
+        for s in eager_sessions {
+            let spec = s.spec;
+            eager_handles.push(tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    spawn_vm_session_child(spec, Duration::from_secs(5))
+                })
+                .await
+                .unwrap_or_else(|e| transient_reply(format!("eager child join: {e}")))
+            }));
+        }
+
+        // Concurrent governor pressure task firing ShrinkMemory(0) while all 6 VMs are active!
+        let shrink_state = Arc::clone(state);
+        let shrink_handle = tokio::spawn(async move {
+            let mut completed = 0u64;
+            let mut fatal_err: Option<Value> = None;
+            for r in 0..shrink_rounds {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                let Ok(mut c) = shrink_state.control_client().await else {
+                    continue;
+                };
+                let target_bytes = if r.is_multiple_of(2) { 0 } else { 4 * 1024 * 1024 };
+                match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    c.shrink_memory(proto::ShrinkMemoryRequest { tenant: None, target_bytes }),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => completed += 1,
+                    Ok(Err(status)) => {
+                        if is_transport_status(&status) {
+                            shrink_state.invalidate_control().await;
+                        }
+                        let v = classify_tonic_status("MultiVmBurst.ShrinkMemory", &status);
+                        if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            fatal_err = Some(v);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        shrink_state.invalidate_control().await;
+                    }
+                }
+            }
+            (completed, fatal_err)
+        });
+
+        let mut uffd_results = Vec::with_capacity(uffd_handles.len());
+        for h in uffd_handles {
+            if let Ok(pair) = h.await {
+                uffd_results.push(pair);
+            }
+        }
+        let mut eager_results = Vec::with_capacity(eager_handles.len());
+        for h in eager_handles {
+            if let Ok(res) = h.await {
+                eager_results.push(res);
+            }
+        }
+        let (shrinks_done, shrink_fatal) = shrink_handle.await.unwrap_or((0, None));
+
+        // Clean up temp sockets right away; keep temp cells until post-burst reopen checks finish.
+        for sock in &temp_socks {
+            let _ = std::fs::remove_file(sock);
+        }
+
+        // Propagate any fatal error from children or ShrinkMemory immediately.
+        if let Some(f) = shrink_fatal {
+            for &(t, c) in &temp_cells {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
+                )
+                .await;
+            }
+            return f;
+        }
+        for res in &eager_results {
+            if res.get("fatal").and_then(Value::as_bool) == Some(true) {
+                for &(t, c) in &temp_cells {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(400),
+                        control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
+                    )
+                    .await;
+                }
+                return res.clone();
+            }
+        }
+        for (_, res) in &uffd_results {
+            if res.get("fatal").and_then(Value::as_bool) == Some(true) {
+                for &(t, c) in &temp_cells {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(400),
+                        control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
+                    )
+                    .await;
+                }
+                return res.clone();
+            }
+        }
+
+        let mut disconnects = 0u64;
+        let mut resizes = 0u64;
+        for res in &eager_results {
+            if res.get("ok").and_then(Value::as_bool) == Some(true)
+                && req_bool(res, "disconnected", false)
+            {
+                disconnects += 1;
+            }
+        }
+
+        let mut cell_summaries: Vec<Value> = Vec::new();
+        for (req_meta, res) in uffd_results {
+            if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let final_size = req_u64(&res, "size", req_meta.expected_min_size);
+            let resized = req_bool(&res, "resized", false);
+            let disconnected = req_bool(&res, "disconnected", false);
+            let disconnected_after_resize = req_bool(&res, "disconnected_after_resize", false);
+            let mut uploaded = req_bool(&res, "uploaded", false);
+            let dp = req_u64(&res, "discard_page", req_meta.discard_page);
+            let cell_seed = req_u64(&res, "seed", seed);
+            let live_page = req_opt_u64(&res, "live_page");
+            if disconnected {
+                disconnects += 1;
+            }
+            if resized {
+                resizes += 1;
+            }
+
+            // Immediate reopen durability + atomicity verification after online `ResizeCell`
+            // (including across abrupt mid-flight disconnect without `COMMIT_UPLOADED`!).
+            if resized {
+                match tokio::time::timeout(
+                    DEFAULT_RPC_TIMEOUT,
+                    control.stat_cell(proto::StatCellRequest {
+                        tenant: req_meta.tenant,
+                        cell: req_meta.cell,
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => {
+                        let got_cap = r.into_inner().capacity;
+                        if got_cap < final_size {
+                            return fatal_reply(
+                                "resize_lost_on_reopen",
+                                format!(
+                                    "DATA_LOSS density resize lost on reopen (StatCell) cell {}/{}: got {got_cap} < committed {final_size}",
+                                    req_meta.tenant, req_meta.cell
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Err(status)) => {
+                        if is_transport_status(&status) {
+                            state.invalidate_control().await;
+                        }
+                        let v = classify_tonic_status("MultiVmBurst.reopen_stat", &status);
+                        if v.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            return v;
+                        }
+                    }
+                    Err(_) => {}
+                }
+
+                let vms_sock2 = state.vms_sock.clone();
+                let cid = CellId { tenant: req_meta.tenant, id: req_meta.cell };
+                let reopen = tokio::task::spawn_blocking(move || {
+                    let c = CellClient::connect_cell(&vms_sock2, cid)?;
+                    let info = c.info().map_err(cladefs::Error::new)?;
+                    Ok::<u64, cladefs::Error>(info.capacity)
+                })
+                .await;
+                if let Ok(Ok(reopen_cap)) = reopen
+                    && reopen_cap < final_size
+                {
+                    return fatal_reply(
+                        "resize_lost_on_reopen",
+                        format!(
+                            "DATA_LOSS density resize lost on reopen (CellClient.info) cell {}/{}: got {reopen_cap} < committed {final_size}",
+                            req_meta.tenant, req_meta.cell
+                        ),
+                    );
+                }
+
+                if disconnected_after_resize && req_meta.tracked {
+                    // Verify via fresh UFFD F_DISK reopen that uncommitted UNMAP did not leak
+                    // across `resize_disk` and grown size persisted atomically.
+                    if let Ok(Ok(vmem)) = tokio::time::timeout(
+                        DEFAULT_RPC_TIMEOUT,
+                        control.create_cell(proto::CreateCellRequest {
+                            capacity: ram_bytes,
+                            token: None,
+                            tenant: 0,
+                            cell: 0,
+                            kind: proto::CellKind::Memory as i32,
+                            fsync: proto::FsyncLevel::Ordered as i32,
+                            upload_interval_ms: None,
+                            fast_wal: None,
+                            ephemeral: true,
+                        }),
+                    )
+                    .await
+                    {
+                        let vr = vmem.into_inner();
+                        let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
+                        let pid = std::process::id();
+                        let v_msock = PathBuf::from(format!("/tmp/chaos-dvmem-{pid}-{uniq}.sock"));
+                        let v_ssock = PathBuf::from(format!("/tmp/chaos-dvstr-{pid}-{uniq}.sock"));
+                        let _ = std::fs::remove_file(&v_msock);
+                        let _ = std::fs::remove_file(&v_ssock);
+                        if serve_memory_with_retry(state, &mut control, vr.tenant, vr.cell, &v_msock)
+                            .await
+                            .is_ok()
+                        {
+                            let vspec = json!({
+                                "mode": "fdisk_verify_post_resize",
+                                "vms_sock": state.vms_sock.to_string_lossy(),
+                                "mem_sock": v_msock.to_string_lossy(),
+                                "stream_sock": v_ssock.to_string_lossy(),
+                                "tenant": req_meta.tenant,
+                                "cell": req_meta.cell,
+                                "ram_bytes": ram_bytes,
+                                "expected_min_size": final_size,
+                                "discard_page": dp,
+                                "live_page": live_page,
+                                "seed": cell_seed,
+                            });
+                            let vres = tokio::task::spawn_blocking(move || {
+                                spawn_vm_session_child(vspec, Duration::from_secs(5))
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                transient_reply(format!("verify_post_resize join: {e}"))
+                            });
+                            let _ = std::fs::remove_file(&v_msock);
+                            let _ = std::fs::remove_file(&v_ssock);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                control.delete_cell(proto::DeleteCellRequest {
+                                    tenant: vr.tenant,
+                                    cell: vr.cell,
+                                }),
+                            )
+                            .await;
+                            if vres.get("fatal").and_then(Value::as_bool) == Some(true) {
+                                return vres;
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&v_msock);
+                            let _ = std::fs::remove_file(&v_ssock);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                control.delete_cell(proto::DeleteCellRequest {
+                                    tenant: vr.tenant,
+                                    cell: vr.cell,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+
+                    // Upload resized root + capacity to S3 so cross-host failover & audit see it!
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        DEFAULT_RPC_TIMEOUT,
+                        control.sync_cell(proto::SyncCellRequest {
+                            tenant: req_meta.tenant,
+                            cell: req_meta.cell,
+                        }),
+                    )
+                    .await
+                    {
+                        uploaded = true;
+                    }
+                }
+            }
+
+            if req_meta.tracked {
+                cell_summaries.push(json!({
+                    "tenant": req_meta.tenant,
+                    "cell": req_meta.cell,
+                    "ok": true,
+                    "size": final_size,
+                    "resized": resized,
+                    "disconnected": disconnected,
+                    "uploaded": uploaded,
+                    "discard_page": dp,
+                    "seed": cell_seed,
+                    "tail_page": req_opt_u64(&res, "tail_page"),
+                    "tail_seed": req_opt_u64(&res, "tail_seed"),
+                }));
+            }
+        }
+
+        // Delete all temporary ephemeral memory and disk cells created for this burst.
+        for (t, c) in temp_cells {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
+            )
+            .await;
+        }
+
+        // Catch any `OpenCell::drop` or daemon panics immediately after the burst tears down!
+        if let Some(panic_line) = state.check_panic().await {
+            return json!({
+                "ok": false,
+                "fatal": true,
+                "kind": "cladefsd_panic",
+                "status": "panic",
+                "error": panic_line,
+            });
+        }
+
+        json!({
+            "ok": true,
+            "vms_started": vms_started,
+            "uffd_vms": uffd_count,
+            "eager_vms": eager_count,
+            "disconnects": disconnects,
+            "resizes": resizes,
+            "shrinks": shrinks_done,
+            "cells": cell_summaries,
+        })
+    }
+
+    // -------------------------------------------------------------------------
     // CancelMidRpc: mid-flight future drop / Unix socket close cancellation
     // -------------------------------------------------------------------------
 
@@ -3144,6 +5055,7 @@ mod linux_main {
         ConcurrentControl,
         SamePathCrash,
         DiscardResize,
+        MultiVmDensity,
         FullChaos,
     }
 
@@ -3153,9 +5065,10 @@ mod linux_main {
                 "concurrent_control" => Self::ConcurrentControl,
                 "same_path_crash" => Self::SamePathCrash,
                 "discard_resize" => Self::DiscardResize,
+                "multi_vm_density" => Self::MultiVmDensity,
                 "full_chaos" | "mixed" => Self::FullChaos,
                 other => bail!(
-                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|full_chaos|mixed)"
+                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|mixed)"
                 ),
             };
             Ok((suite, s.to_owned()))
@@ -3260,6 +5173,8 @@ mod linux_main {
         place_races: AtomicU64,
         resizes: AtomicU64,
         verifies: AtomicU64,
+        density_vms: AtomicU64,
+        density_disconnects: AtomicU64,
     }
 
     impl Probes {
@@ -3304,7 +5219,14 @@ mod linux_main {
         }
 
         fn inc_resizes(&self) {
-            let v = self.resizes.fetch_add(1, Ordering::Relaxed) + 1;
+            self.add_resizes(1);
+        }
+
+        fn add_resizes(&self, n: u64) {
+            if n == 0 {
+                return;
+            }
+            let v = self.resizes.fetch_add(n, Ordering::Relaxed) + n;
             bucket_cell::buggify::probe("chaos_resizes");
             bucket_cell::buggify::probe_max("chaos_resizes", v);
         }
@@ -3313,6 +5235,24 @@ mod linux_main {
             let v = self.verifies.fetch_add(1, Ordering::Relaxed) + 1;
             bucket_cell::buggify::probe("chaos_verifies");
             bucket_cell::buggify::probe_max("chaos_verifies", v);
+        }
+
+        fn add_density_vms(&self, n: u64) {
+            if n == 0 {
+                return;
+            }
+            let v = self.density_vms.fetch_add(n, Ordering::Relaxed) + n;
+            bucket_cell::buggify::probe("chaos_density_vms");
+            bucket_cell::buggify::probe_max("chaos_density_vms", v);
+        }
+
+        fn add_density_disconnects(&self, n: u64) {
+            if n == 0 {
+                return;
+            }
+            let v = self.density_disconnects.fetch_add(n, Ordering::Relaxed) + n;
+            bucket_cell::buggify::probe("chaos_density_disconnects");
+            bucket_cell::buggify::probe_max("chaos_density_disconnects", v);
         }
     }
 
@@ -3363,11 +5303,12 @@ mod linux_main {
 
     impl SharedModel {
         fn new(suite: Suite, suite_name: String, hosts: [String; 2]) -> Self {
-            let modes = match suite {
-                Suite::DiscardResize => [CellMode::Fdisk, CellMode::Fdisk, CellMode::Fdisk],
-                Suite::FullChaos => [CellMode::Extent, CellMode::Extent, CellMode::Fdisk],
+            let modes: Vec<CellMode> = match suite {
+                Suite::DiscardResize => vec![CellMode::Fdisk, CellMode::Fdisk, CellMode::Fdisk],
+                Suite::MultiVmDensity => vec![CellMode::Fdisk; 6],
+                Suite::FullChaos => vec![CellMode::Extent, CellMode::Extent, CellMode::Fdisk],
                 Suite::ConcurrentControl | Suite::SamePathCrash => {
-                    [CellMode::Extent, CellMode::Extent, CellMode::Extent]
+                    vec![CellMode::Extent, CellMode::Extent, CellMode::Extent]
                 }
             };
             let cells = modes
@@ -3435,6 +5376,7 @@ mod linux_main {
         probes: Arc<Probes>,
         fatal_flag: Arc<AtomicBool>,
         fatal_msg: Arc<Mutex<Option<String>>>,
+        density_burst_locks: [Arc<Mutex<()>>; 2],
         deadline: Instant,
     }
 
@@ -3542,6 +5484,7 @@ mod linux_main {
             probes,
             fatal_flag,
             fatal_msg,
+            density_burst_locks: [Arc::new(Mutex::new(())), Arc::new(Mutex::new(()))],
             deadline: Instant::now() + Duration::from_secs(3600),
         });
 
@@ -3598,6 +5541,10 @@ mod linux_main {
             probes: Arc::clone(&tmp_ctx.probes),
             fatal_flag: Arc::clone(&tmp_ctx.fatal_flag),
             fatal_msg: Arc::clone(&tmp_ctx.fatal_msg),
+            density_burst_locks: [
+                Arc::clone(&tmp_ctx.density_burst_locks[0]),
+                Arc::clone(&tmp_ctx.density_burst_locks[1]),
+            ],
             deadline: Instant::now() + Duration::from_millis(budget_ms),
         });
 
@@ -3662,7 +5609,7 @@ mod linux_main {
 
         bucket_cell::buggify::probe("chaos_oracle_done");
         println!(
-            "CHAOS_ORCHESTRATE_OK suite={} workers={} ops={} commits={} verifies={} cancels={} migrations={} warm_races={} place_races={} resizes={} model={}",
+            "CHAOS_ORCHESTRATE_OK suite={} workers={} ops={} commits={} verifies={} cancels={} migrations={} warm_races={} place_races={} resizes={} density_vms={} density_disconnects={} model={}",
             ctx.cfg.suite_name,
             ctx.cfg.workers,
             ops_completed,
@@ -3673,6 +5620,8 @@ mod linux_main {
             ctx.probes.warm_races.load(Ordering::Relaxed),
             ctx.probes.place_races.load(Ordering::Relaxed),
             ctx.probes.resizes.load(Ordering::Relaxed),
+            ctx.probes.density_vms.load(Ordering::Relaxed),
+            ctx.probes.density_disconnects.load(Ordering::Relaxed),
             ctx.cfg.model_out.display(),
         );
         Ok(())
@@ -3747,6 +5696,9 @@ mod linux_main {
                 }
                 Suite::DiscardResize => {
                     step_discard_resize(&ctx, &mut clients, &mut rng).await;
+                }
+                Suite::MultiVmDensity => {
+                    step_multi_vm_density(&ctx, &mut clients, &mut rng).await;
                 }
                 Suite::FullChaos => {
                     step_full_chaos(&ctx, &mut clients, &mut rng).await;
@@ -4746,6 +6698,229 @@ mod linux_main {
                 &["resize", "upload", "place_cell", "shrink_memory"],
             )
             .await;
+        } else {
+            do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+        }
+    }
+
+    async fn do_multi_vm_density_burst(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        // At most one 6-VM burst per host at a time so peak RAM & FD usage stay bounded while
+        // other workers concurrently pile ShrinkMemory(0), ResizeCell, PlaceCell, and CancelMidRpc
+        // onto the active burst!
+        let preferred = rng.range(2);
+        let (host_idx, _burst_guard) =
+            if let Ok(g) = ctx.density_burst_locks[preferred].clone().try_lock_owned() {
+                (preferred, g)
+            } else if let Ok(g) = ctx.density_burst_locks[1 - preferred].clone().try_lock_owned() {
+                (1 - preferred, g)
+            } else {
+                let _ = clients
+                    .call(
+                        ctx,
+                        preferred,
+                        &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                return;
+            };
+
+        let slot_count = ctx.model.lock().await.cells.len();
+        for idx in 0..slot_count {
+            let needs_create = {
+                let m = ctx.model.lock().await;
+                m.cells[idx].cladefs_id.is_none() || m.cells[idx].deleted
+            };
+            if needs_create {
+                let _ = ensure_slot_created(ctx, clients, rng, idx).await;
+            }
+        }
+
+        // Gather up to 4 live `CellMode::Fdisk` slots owned by `host_idx` in canonical order.
+        let candidates: Vec<(usize, Arc<tokio::sync::Mutex<()>>)> = {
+            let m = ctx.model.lock().await;
+            m.cells
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    !c.deleted
+                        && c.mode == CellMode::Fdisk
+                        && c.cladefs_id.is_some()
+                        && c.owner_host_idx == host_idx
+                })
+                .take(4)
+                .map(|(idx, c)| (idx, Arc::clone(&c.fdisk_lock)))
+                .collect()
+        };
+
+        let mut locked_slots: Vec<(usize, TrackedCell, tokio::sync::OwnedMutexGuard<()>)> =
+            Vec::with_capacity(candidates.len());
+        for (idx, lock) in candidates {
+            if let Ok(guard) = lock.try_lock_owned() {
+                let snap = {
+                    let m = ctx.model.lock().await;
+                    m.cells[idx].clone()
+                };
+                if !snap.deleted
+                    && snap.mode == CellMode::Fdisk
+                    && snap.cladefs_id.is_some()
+                    && snap.owner_host_idx == host_idx
+                {
+                    locked_slots.push((idx, snap, guard));
+                }
+            }
+        }
+
+        let ps = page_size();
+        let mut cell_reqs: Vec<Value> = Vec::with_capacity(locked_slots.len());
+        {
+            let mut m = ctx.model.lock().await;
+            for (slot_idx, snap, _) in &locked_slots {
+                let Some((tenant, cell)) = snap.cladefs_id else {
+                    continue;
+                };
+                let cur_min = snap.expected_min_size.max(DEFAULT_FDISK_CAPACITY);
+                let step = ((1 + (rng.next_u64() % 2)) * 256 * 1024).max(ps);
+                let new_size = if rng.chance(85) && cur_min < MAX_FDISK_CAPACITY {
+                    (cur_min + step).min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
+                } else {
+                    cur_min
+                };
+                let discard_page = rng.next_u64() % 4;
+                // Clear exact shadow page expectation before issuing multi-step burst; re-armed
+                // below when a clean full `COMMIT_UPLOADED` completes.
+                let c = &mut m.cells[*slot_idx];
+                if c.cladefs_id == Some((tenant, cell)) {
+                    c.last_fdisk_seed = 0;
+                    c.last_fdisk_tail = None;
+                }
+                cell_reqs.push(json!({
+                    "tenant": tenant,
+                    "cell": cell,
+                    "new_size": new_size,
+                    "expected_min_size": snap.expected_min_size,
+                    "strict_min": true,
+                    "discard_page": discard_page,
+                }));
+            }
+        }
+
+        let seed = rng.next_u64().max(1);
+        let req = json!({
+            "op": "MultiVmBurst",
+            "seed": seed,
+            "shrink_rounds": 3,
+            "cells": cell_reqs,
+        });
+        let Some(resp) = clients.call(ctx, host_idx, &req, Duration::from_secs(8)).await else {
+            return;
+        };
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+
+        ctx.probes.add_density_vms(req_u64(&resp, "vms_started", 0));
+        ctx.probes.add_density_disconnects(req_u64(&resp, "disconnects", 0));
+        ctx.probes.add_resizes(req_u64(&resp, "resizes", 0));
+
+        if let Some(arr) = resp.get("cells").and_then(Value::as_array) {
+            for item in arr {
+                if item.get("ok").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let tenant = req_u64(item, "tenant", 0);
+                let cell = req_u64(item, "cell", 0);
+                let Some((slot_idx, snap, _)) =
+                    locked_slots.iter().find(|(_, s, _)| s.cladefs_id == Some((tenant, cell)))
+                else {
+                    continue;
+                };
+                let final_size = req_u64(item, "size", snap.expected_min_size);
+                let uploaded = req_bool(item, "uploaded", false);
+                let disconnected = req_bool(item, "disconnected", false);
+                let dp = req_u64(item, "discard_page", 1);
+                let cell_seed = req_u64(item, "seed", seed);
+                let tail = match (req_opt_u64(item, "tail_page"), req_opt_u64(item, "tail_seed")) {
+                    (Some(tp), Some(ts)) => Some((tp, ts)),
+                    _ => None,
+                };
+
+                if final_size < snap.expected_min_size {
+                    ctx.record_fatal(
+                        "size_regression",
+                        format!(
+                            "DATA_LOSS density size regression on {} ({tenant}/{cell}): got {final_size} < expected_min {}",
+                            snap.logical_id, snap.expected_min_size
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+
+                if uploaded {
+                    ctx.probes.add_commits(1);
+                    ctx.probes.inc_verifies();
+                    let mut m = ctx.model.lock().await;
+                    let c = &mut m.cells[*slot_idx];
+                    if c.cladefs_id == Some((tenant, cell))
+                        && !c.deleted
+                        && c.owner_gen == snap.owner_gen
+                    {
+                        c.expected_min_size = c.expected_min_size.max(final_size);
+                        c.expected_min_commits += 1;
+                        if !disconnected {
+                            c.last_fdisk_seed = cell_seed;
+                            c.last_fdisk_discard_page = dp;
+                            c.last_fdisk_tail = tail;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn step_multi_vm_density(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        let slot_count = ctx.model.lock().await.cells.len();
+        let slot_idx = rng.range(slot_count);
+        let roll = rng.range(100);
+        if roll < 55 {
+            do_multi_vm_density_burst(ctx, clients, rng).await;
+        } else if roll < 72 {
+            let fdisk_lock = {
+                let m = ctx.model.lock().await;
+                Arc::clone(&m.cells[slot_idx].fdisk_lock)
+            };
+            let _guard = fdisk_lock.lock().await;
+            do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+        } else if roll < 82 {
+            do_block_discard_resize(ctx, clients, rng, slot_idx).await;
+        } else if roll < 90 {
+            do_cancel_mid_rpc(
+                ctx,
+                clients,
+                rng,
+                slot_idx,
+                &["resize", "upload", "place_cell", "shrink_memory"],
+            )
+            .await;
+        } else if roll < 96 {
+            let host_idx = rng.range(2);
+            let _ = clients
+                .call(
+                    ctx,
+                    host_idx,
+                    &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                    Duration::from_secs(2),
+                )
+                .await;
         } else {
             do_upload_or_sync(ctx, clients, rng, slot_idx).await;
         }
