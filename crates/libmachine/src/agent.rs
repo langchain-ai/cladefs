@@ -2431,11 +2431,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         stream.set_write_timeout(Some(Duration::from_millis(40))).unwrap();
         let res1 = rx1.recv_timeout(Duration::from_secs(2));
-        if res1.is_err() {
+        let Ok(write1) = res1 else {
             stream.cancel();
-        }
-        let _ = writer.join();
-        let err = res1.expect("blocked write timed out waiting for set_write_timeout").unwrap_err();
+            panic!("blocked write timed out waiting for set_write_timeout");
+        };
+        writer.join().unwrap();
+        let err = write1.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // 2. In-flight write with no timeout wakes immediately on Link::cancel (shutdown).
@@ -2447,9 +2448,11 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(20));
         stream.cancel();
-        let res2 = rx2.recv_timeout(Duration::from_secs(2));
-        let _ = writer2.join();
-        let err2 = res2.expect("blocked write timed out waiting for cancel").unwrap_err();
+        let Ok(write2) = rx2.recv_timeout(Duration::from_secs(2)) else {
+            panic!("blocked write timed out waiting for cancel");
+        };
+        writer2.join().unwrap();
+        let err2 = write2.unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
     }
 
@@ -2562,9 +2565,9 @@ mod tests {
         let dropped_in_time = done_rx.recv_timeout(Duration::from_millis(1600)).is_ok();
         if !dropped_in_time {
             quiet.cancel();
+            panic!("Process::drop blocked indefinitely in release reconnect");
         }
-        let _ = dropper.join();
-        assert!(dropped_in_time, "Process::drop blocked indefinitely in release reconnect");
+        dropper.join().unwrap();
     }
 
     /// A `Link` that trickles one byte every `delay` (unless the active per-op timeout
@@ -2692,8 +2695,8 @@ mod tests {
         let dropped_in_time = done_rx.recv_timeout(Duration::from_millis(1600)).is_ok();
         if !dropped_in_time {
             trickle.cancel();
+            panic!("trickling handshake renewed Process::drop budget past 1s");
         }
-        let _ = dropper.join();
-        assert!(dropped_in_time, "trickling handshake renewed Process::drop budget past 1s");
+        dropper.join().unwrap();
     }
 }

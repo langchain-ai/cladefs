@@ -11,7 +11,7 @@ use crate::exits::ExitKind;
 use crate::machine::ExitReason;
 
 pub(crate) mod hvf;
-pub use hvf::ram::{Backing, GuestRam};
+pub use hvf::ram::{Backing, GuestRam, LockedRam};
 pub(crate) use hvf::{Conduit, GuestMem, Ram, Vcpu, VcpuState, Vm, VmState, el2_supported, kick};
 
 /// Which machine the backend builds.

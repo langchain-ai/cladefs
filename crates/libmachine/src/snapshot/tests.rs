@@ -40,7 +40,7 @@ fn header(mem_size: u64) -> MachineHeader {
         network: false,
         disks: Vec::new(),
         extent_stores: Vec::new(),
-        caller_data: Vec::new(),
+        caller_data: CallerData::default(),
     }
 }
 
@@ -382,13 +382,100 @@ fn genuine_legacy_v6_snapshot_over_max_state_len_stays_readable() {
     let dir = Dir::new("legacy-large-v6");
     let path = dir.0.join("legacy.snap");
     let mut hdr = header(4 << 20);
-    hdr.caller_data = vec![0x42u8; (MAX_STATE_LEN as usize) + 4096];
+    hdr.caller_data = CallerData::Owned(vec![0x42u8; (MAX_STATE_LEN as usize) + 4096]);
     write_crafted_snapshot(&path, &hdr, b"tail", 0);
 
     let opened = Snapshot::open_without_ram(&path).unwrap();
     assert_eq!(opened.caller_data().len(), (MAX_STATE_LEN as usize) + 4096);
     assert!(opened.caller_data().iter().all(|&b| b == 0x42));
     assert_eq!(opened.state.as_slice(), b"tail");
+}
+
+/// A checksum-consistent 256 MiB sparse file with invalid state must be rejected without
+/// allocating or faulting the full buffer into host RAM (review 370 #2193).
+#[test]
+fn checksum_valid_sparse_state_is_rejected_without_allocating() {
+    const CLAIMED_STATE: u64 = 256 << 20;
+    let dir = Dir::new("valid-sha-sparse");
+    let path = dir.0.join("sparse-valid-sha.snap");
+
+    // Compute the real SHA-256 of 256 MiB of zeros in a tiny 64 KiB buffer.
+    let mut hasher = Sha256::new();
+    let zeros = [0u8; 64 * 1024];
+    let mut left = CLAIMED_STATE;
+    while left > 0 {
+        let n = (left as usize).min(zeros.len());
+        hasher.update(&zeros[..n]);
+        left -= n as u64;
+    }
+    let digest = hasher.finalize();
+
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(&MAGIC);
+    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&CLAIMED_STATE.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&digest);
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(HEADER_LEN as u64 + CLAIMED_STATE).unwrap();
+    drop(file);
+
+    let before = peak_resident();
+    let res = Snapshot::open_without_ram(&path);
+    let grew_mib = peak_resident().saturating_sub(before) >> 20;
+    assert!(matches!(res, Err(Error::Snapshot(_))), "expected refusal, got {res:?}");
+    assert!(grew_mib < 16, "checksum-valid invalid sparse state grew RSS by {grew_mib} MiB");
+}
+
+/// An extent store whose DAX mapping table alone exceeds `MAX_STATE_LEN` must be refused by
+/// `encode_bounded` preflight before allocating an oversized serialized buffer (review 370 #2194).
+#[test]
+fn oversized_extent_store_mappings_are_refused_before_allocating() {
+    let dir = Dir::new("huge-extent-state");
+    let path = dir.0.join("snap");
+    let mem = ram(4 << 20);
+    let mut hdr = header(4 << 20);
+    // Each `MappingStateV2` serializes to 44 bytes (u64 + u64 + u32 tag + 3*u64);
+    // 450_000 mappings is ~19.8 MiB > MAX_STATE_LEN (16 MiB).
+    let mappings = vec![
+        virtio_extent::persist::MappingState {
+            window_offset: 0,
+            len: 4096,
+            contents: virtio_extent::persist::MappingContentsState::Extent {
+                cell: 1,
+                sequence: 1,
+                offset: 0,
+            },
+        };
+        450_000
+    ];
+    hdr.extent_stores.push(virtio_extent::persist::State {
+        config: virtio_extent::persist::ConfigState {
+            id: "dev0".into(),
+            tag: "root".into(),
+            path_on_host: "cell:1:1".into(),
+            capacity: 1 << 30,
+            dax_window_size: Some(1 << 30),
+            dax_private_max_bytes: None,
+            cladefsd_socket: "/tmp/cladefsd.sock".into(),
+            cache_type: virtio_extent::CacheType::Writeback,
+            stream: None,
+            disk: false,
+        },
+        window_addr: Some(0x1_0000_0000),
+        target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+            tenant: 1,
+            cell: 1,
+            version: 1,
+        }),
+        mappings,
+        frozen: true,
+    });
+    let err = write(&path, &hdr, b"", b"", &mem, SnapshotRam::Kept).unwrap_err();
+    assert!(matches!(err, Error::Snapshot(_)), "expected Snapshot error, got {err:?}");
+    assert!(!path.exists(), "refused snapshot must not create target file");
 }
 
 /// `Encoder::count` refuses lengths past `u32::MAX` cleanly via `finish_checked` instead of

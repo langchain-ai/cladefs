@@ -39,6 +39,21 @@ impl Encoder {
         Ok(self.buf)
     }
 
+    pub(crate) fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// Remaining bytes allowed before hitting this encoder's cap, if any (review 370 #2194).
+    pub(crate) fn remaining_budget(&self) -> Option<u64> {
+        self.limit.map(|limit| limit.saturating_sub(self.buf.len()) as u64)
+    }
+
+    pub(crate) fn fail(&mut self, err: Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+    }
+
     fn push_bytes(&mut self, b: &[u8]) {
         if self.error.is_some() {
             return;

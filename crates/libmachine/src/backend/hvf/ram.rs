@@ -23,8 +23,57 @@ use crate::arch::aarch64::layout;
 use crate::error::{Error, Result};
 
 /// What the RAM's owner does with pages the guest gives back (the balloon's): `len` bytes at
-/// `offset` in the RAM, whole host pages.
-type GivenBack = Box<dyn Fn(u64, u64) -> std::result::Result<(), String> + Send + Sync>;
+/// `offset` in the RAM, whole host pages. Returns the number of bytes actually discarded
+/// (excluding any `Backing::None` holes skipped under the RAM lock; review 370 #2198).
+type GivenBack = Box<dyn Fn(u64, u64) -> std::result::Result<u64, String> + Send + Sync>;
+
+/// Proof that guest RAM is held under its read lock with no `Backing::None` (`PROT_NONE`) holes,
+/// allowing callers to inspect raw host bytes and private page runs without racing remaps or
+/// recursively re-acquiring the RAM lock (review 367 #2165, review 370 #2192).
+pub struct LockedRam<'a> {
+    host: NonNull<u8>,
+    size: usize,
+    _guard: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> LockedRam<'a> {
+    /// # Safety
+    ///
+    /// `host..host + size` is mapped RW with no `PROT_NONE` holes for the entire lifetime `'a`,
+    /// and no concurrent remap can invalidate it during `'a`.
+    pub(crate) unsafe fn new(host: NonNull<u8>, size: usize) -> Self {
+        Self { host, size, _guard: std::marker::PhantomData }
+    }
+
+    /// The host pointer of the locked guest RAM.
+    pub fn host(&self) -> NonNull<u8> {
+        self.host
+    }
+
+    /// The size in bytes of the locked guest RAM.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Computes private page runs via `mincore` over the locked RAM merged with `extra`, without
+    /// re-acquiring `GuestRam`'s lock (review 370 #2192).
+    pub fn private_runs(&self, extra: &[Range<u64>]) -> Vec<Range<u64>> {
+        let mut runs = mincore_runs(self.host, std::iter::once(0..self.size as u64));
+        runs.extend(extra.iter().cloned());
+        runs.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
+        for r in runs {
+            if r.start >= r.end {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
+    }
+}
 
 /// What a range of guest RAM is mapped from ([`GuestRam::map`]).
 #[derive(Debug, Clone, Copy)]
@@ -281,7 +330,7 @@ impl GuestRam {
     /// stops.
     pub fn on_given_back(
         &self,
-        taken: impl Fn(u64, u64) -> std::result::Result<(), String> + Send + Sync + 'static,
+        taken: impl Fn(u64, u64) -> std::result::Result<u64, String> + Send + Sync + 'static,
     ) {
         let _ = self.given_back.set(Box::new(taken));
     }
@@ -528,11 +577,12 @@ impl GuestRam {
         Ok(f(self.host, self.size))
     }
 
-    /// Runs `f` with both the mapped `GuestMemoryMmap` view and raw host `(ptr, size)` under a
-    /// single lock, refusing if any `Backing::None` hole is mapped (review 367 #2165).
-    pub(crate) fn with_mapped_and_raw_host<R>(
+    /// Runs `f` with both the mapped `GuestMemoryMmap` view and a [`LockedRam`] proof token under
+    /// a single lock, refusing if any `Backing::None` hole is mapped (review 367 #2165, review
+    /// 370 #2192).
+    pub(crate) fn with_mapped_and_locked_ram<R>(
         &self,
-        f: impl FnOnce(&GuestMemoryMmap, NonNull<u8>, usize) -> R,
+        f: impl FnOnce(&GuestMemoryMmap, &LockedRam<'_>) -> R,
     ) -> Result<R> {
         self.with_mapped_mem_and_holes(|mem, has_holes| {
             if has_holes {
@@ -541,7 +591,9 @@ impl GuestRam {
                         .into(),
                 ));
             }
-            Ok(f(mem, self.host, self.size))
+            // SAFETY: `with_mapped_mem_and_holes` holds `self.bound` and `has_holes == false`.
+            let locked = unsafe { LockedRam::new(self.host, self.size) };
+            Ok(f(mem, &locked))
         })?
     }
 
@@ -651,44 +703,7 @@ impl GuestRam {
     }
 
     fn private_runs_locked(&self, bound: &Bound) -> Vec<Range<u64>> {
-        const MINCORE_INCORE: u8 = 0x1;
-        const MINCORE_PAGED_OUT: u8 = 0x20;
-        const MINCORE_ANONYMOUS: u8 = 0x80;
-        // A chunk's bits at a time: a byte a page.
-        const CHUNK: u64 = 1 << 30;
-        let page = crate::sys::page_size() as u64;
-        let size = self.size as u64;
-        let mut runs: Vec<Range<u64>> = Vec::new();
-        for mapped in bound.no_access.complement_in(0..size) {
-            let mut start = mapped.start;
-            while start < mapped.end {
-                let end = (start + CHUNK).min(mapped.end);
-                let mut bits = vec![0u8; ((end - start) / page) as usize];
-                // SAFETY: Whole pages of the RAM's reservation, currently mapped RW; a byte each.
-                let ret = unsafe {
-                    libc::mincore(
-                        self.host.as_ptr().add(start as usize).cast(),
-                        (end - start) as usize,
-                        bits.as_mut_ptr().cast(),
-                    )
-                };
-                assert_eq!(ret, 0, "mincore of the RAM: {}", std::io::Error::last_os_error());
-                for (i, bits) in bits.into_iter().enumerate() {
-                    let written = bits & MINCORE_ANONYMOUS != 0
-                        && bits & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0;
-                    if !written {
-                        continue;
-                    }
-                    let at = start + i as u64 * page;
-                    match runs.last_mut() {
-                        Some(run) if run.end == at => run.end += page,
-                        _ => runs.push(at..at + page),
-                    }
-                }
-                start = end;
-            }
-        }
-        runs
+        mincore_runs(self.host, bound.no_access.complement_in(0..self.size as u64).into_iter())
     }
 
     /// What takes the pages the guest gives back, if anything does.
@@ -756,17 +771,8 @@ impl GuestRam {
     }
 }
 
-impl cladefs::GuestRam for GuestRam {
-    fn host(&self) -> NonNull<u8> {
-        self.host
-    }
-
-    fn size(&self) -> u64 {
-        self.size as u64
-    }
-
-    fn rebind(&self, offset: u64, len: u64) {
-        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+impl GuestRam {
+    fn rebind_locked(&self, bound: &mut Bound, offset: u64, len: u64) {
         let range = offset..offset + len;
         assert!(offset + len <= self.size as u64, "{len:#x} bytes at {offset:#x} past the RAM");
         if let Some(start) = bound.guest_addr {
@@ -798,6 +804,71 @@ impl cladefs::GuestRam for GuestRam {
             bound.mapped_mem_dirty = true;
         }
         bound.stage2_unmapped.remove(range);
+    }
+}
+
+fn mincore_runs(host: NonNull<u8>, mapped: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
+    const MINCORE_INCORE: u8 = 0x1;
+    const MINCORE_PAGED_OUT: u8 = 0x20;
+    const MINCORE_ANONYMOUS: u8 = 0x80;
+    // A chunk's bits at a time: a byte a page.
+    const CHUNK: u64 = 1 << 30;
+    let page = crate::sys::page_size() as u64;
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for range in mapped {
+        let mut start = range.start;
+        while start < range.end {
+            let end = (start + CHUNK).min(range.end);
+            let mut bits = vec![0u8; ((end - start) / page) as usize];
+            // SAFETY: Whole pages of the RAM's reservation, currently mapped RW; a byte each.
+            let ret = unsafe {
+                libc::mincore(
+                    host.as_ptr().add(start as usize).cast(),
+                    (end - start) as usize,
+                    bits.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(ret, 0, "mincore of the RAM: {}", std::io::Error::last_os_error());
+            for (i, bits) in bits.into_iter().enumerate() {
+                let written = bits & MINCORE_ANONYMOUS != 0
+                    && bits & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0;
+                if !written {
+                    continue;
+                }
+                let at = start + i as u64 * page;
+                match runs.last_mut() {
+                    Some(run) if run.end == at => run.end += page,
+                    _ => runs.push(at..at + page),
+                }
+            }
+            start = end;
+        }
+    }
+    runs
+}
+
+impl cladefs::GuestRam for GuestRam {
+    fn host(&self) -> NonNull<u8> {
+        self.host
+    }
+
+    fn size(&self) -> u64 {
+        self.size as u64
+    }
+
+    fn rebind(&self, offset: u64, len: u64) {
+        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+        self.rebind_locked(&mut bound, offset, len);
+    }
+
+    fn remap_and_rebind(&self, apply: &mut dyn FnMut() -> Vec<Range<u64>>) {
+        // Hold `bound.write()` across BOTH host mapping replacement (`apply`) and stage-2 rebind
+        // so an in-process window remap cannot race snapshot scanners (review 370 #2195).
+        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
+        let changed = apply();
+        for range in changed {
+            self.rebind_locked(&mut bound, range.start, range.end - range.start);
+        }
     }
 }
 

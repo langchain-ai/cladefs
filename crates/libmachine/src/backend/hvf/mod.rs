@@ -135,9 +135,9 @@ impl GuestMem {
         }
     }
 
-    pub(crate) fn with_mapped_and_raw_host<R>(
+    pub(crate) fn with_mapped_and_locked_ram<R>(
         &self,
-        f: impl FnOnce(&GuestMemoryMmap, std::ptr::NonNull<u8>, usize) -> R,
+        f: impl FnOnce(&GuestMemoryMmap, &ram::LockedRam<'_>) -> R,
     ) -> Result<R> {
         match self {
             Self::Fixed(m) => {
@@ -145,9 +145,11 @@ impl GuestMem {
                 let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
                 let host = m.get_host_address(region.start_addr())?;
                 let host = std::ptr::NonNull::new(host).expect("RAM's host address");
-                Ok(f(m, host, region.len() as usize))
+                // SAFETY: Fixed anonymous/snapshot RAM is mapped RW with no holes for the VM's life.
+                let locked = unsafe { ram::LockedRam::new(host, region.len() as usize) };
+                Ok(f(m, &locked))
             }
-            Self::Dynamic(ram) => ram.with_mapped_and_raw_host(f),
+            Self::Dynamic(ram) => ram.with_mapped_and_locked_ram(f),
         }
     }
 
@@ -159,19 +161,27 @@ impl GuestMem {
     }
 
     /// Collects up to `limit` whole-host-page mapped subranges of `addr..end` using range-local
-    /// lookup and returns the guest address to resume from (`end` when complete; review 367 #2170).
+    /// lookup and returns the guest address to resume from (`end` when complete; review 367 #2170,
+    /// review 370 #2197).
     pub(crate) fn collect_discards_batch(
         &self,
         addr: u64,
         end: u64,
         page: u64,
         limit: usize,
+        region_cursor: &mut usize,
         out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
     ) -> u64 {
         match self {
             Self::Dynamic(ram) => ram.collect_discards_batch(addr, end, page, limit, out),
             Self::Fixed(mem) => crate::devices::virtio::balloon::collect_discards_batch_mmap(
-                mem, addr, end, page, limit, out,
+                mem,
+                addr,
+                end,
+                page,
+                limit,
+                region_cursor,
+                out,
             ),
         }
     }
@@ -269,27 +279,29 @@ impl Shared {
         guest_addr: u64,
         host: std::ptr::NonNull<u8>,
         len: u64,
-    ) {
+    ) -> u64 {
         let live = self.live.read().unwrap_or_else(|e| e.into_inner());
         if !*live {
-            return;
+            return 0;
         }
         // RAM its caller gave: delegate to `on_given_back` if set, otherwise discard only
-        // currently-mapped subranges so `Backing::None` holes stay revoked (review 366 #2154).
+        // currently-mapped subranges so `Backing::None` holes stay revoked (review 366 #2154,
+        // review 370 #2198).
         if let Some(ram) = &self.ram {
             let offset = guest_addr - layout::RAM_ADDR;
-            if let Some(taken) = ram.given_back() {
+            return if let Some(taken) = ram.given_back() {
                 taken(offset, len).unwrap_or_else(|why| {
                     panic!("the RAM's {len:#x} bytes at {offset:#x}, given back: {why}")
-                });
+                })
             } else {
                 // SAFETY: The guest gave back these whole host pages via the balloon.
-                unsafe { ram.discard_mapped(offset, len) }.unwrap_or_else(|err| {
+                let discarded = unsafe { ram.discard_mapped(offset, len) }.unwrap_or_else(|err| {
                     panic!("discarding {len:#x} bytes of given RAM at {offset:#x}: {err}")
                 });
-            }
-            return;
+                discarded.iter().map(|r| r.end - r.start).sum()
+            };
         }
+        let byte_len = len;
         let len = len as usize;
         // SAFETY: As the caller promises; the VM exists while `live` is held.
         check("unmap guest RAM given back", unsafe { hv_vm_unmap(guest_addr, len) })
@@ -317,6 +329,7 @@ impl Shared {
             hv_vm_map(host.as_ptr().cast(), guest_addr, len, flags)
         })
         .unwrap_or_else(|err| panic!("{len:#x} bytes at {guest_addr:#x}: {err}"));
+        byte_len
     }
 
     /// Wakes every vCPU waiting for an interrupt: one was just sent to the GIC.

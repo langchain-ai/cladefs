@@ -545,16 +545,45 @@ impl Vmm {
             SnapshotOptions { ram, for_migration: create.for_migration, caller_data: &kept };
         let backend = &mut self.backend;
         // The memory as of the state's moment, the devices held meanwhile: none writes it.
-        // Each backend operation manages its own scoped `GuestRam` read lock (review 367 #2165/#2166).
-        let made = self.machine.snapshot_quiesced(&create.snapshot, &options, || {
-            match (&create.memory, backend) {
-                (MemoryTo::Backend, Some(backend)) => backend.persist().map(Some),
-                (MemoryTo::File(_), Some(backend)) => backend.snapshotted().map(|()| None),
-                (MemoryTo::File(_), None) => Ok(None),
-                (MemoryTo::Diff(path), Some(backend)) => backend.write_diff(path).map(|()| None),
-                (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
+        // - `Backend` runs hole-aware `persist` before publishing the state file (`snapshot_quiesced`).
+        // - `File` + backend writes Full RAM and hashes the diff baseline under ONE continuous
+        //   `GuestRam` read lock (`snapshot_with_locked_ram`; review 370 #2192).
+        // - `Diff` writes the diff file under the `GuestRam` read lock before publishing the state
+        //   file so a hole or I/O refusal never overwrites an existing state file (review 370 #2191).
+        let made = match (&create.memory, backend) {
+            (MemoryTo::Backend, Some(backend)) => {
+                self.machine
+                    .snapshot_quiesced(&create.snapshot, &options, || backend.persist().map(Some))
             }
-        });
+            (MemoryTo::File(_), None) => {
+                self.machine.snapshot_with(&create.snapshot, &options).map(|()| None)
+            }
+            (MemoryTo::File(_), Some(backend)) => {
+                let digests = self.machine.snapshot_with_locked_ram(
+                    &create.snapshot,
+                    &options,
+                    || backend.given_back(),
+                    |locked, given_back| Ok(backend.snapshotted_locked(locked, &given_back)),
+                );
+                digests.map(|d| {
+                    backend.commit_digests(d);
+                    None
+                })
+            }
+            (MemoryTo::Diff(path), Some(backend)) => {
+                let digests = self.machine.snapshot_with_locked_ram(
+                    &create.snapshot,
+                    &options,
+                    || backend.given_back(),
+                    |locked, given_back| backend.write_diff_locked(locked, &given_back, path),
+                );
+                digests.map(|d| {
+                    backend.commit_digests(d);
+                    None
+                })
+            }
+            (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
+        };
         let made = made.map_err(|e| format!("creating the snapshot: {e}"))?;
         // As Firecracker's: the vsock's connections reset, its host ends closed at once, the
         // guest told as it runs again (a transport reset), as a restore of the snapshot is.

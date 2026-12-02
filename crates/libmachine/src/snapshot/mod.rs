@@ -48,10 +48,12 @@ pub(crate) mod codec;
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -74,6 +76,114 @@ const HEADER_LEN: usize = 64;
 const RAM_ALIGN: u64 = 2 << 20;
 const PAGE: usize = 4096;
 
+/// Read-only `MAP_PRIVATE` mapping of a legacy v6 snapshot's `caller_data` slice so large
+/// integrity-verified caller data stays file-backed without allocating anonymous heap
+/// (review 370 #2193).
+pub(crate) struct MappedBytes {
+    base: NonNull<u8>,
+    map_len: usize,
+    offset: usize,
+    len: usize,
+}
+
+// SAFETY: The mapping is immutable (`PROT_READ | MAP_PRIVATE`) and owned exclusively by this
+// struct until `Drop` unmaps it.
+unsafe impl Send for MappedBytes {}
+// SAFETY: As above; only shared immutable `&[u8]` views are ever exposed.
+unsafe impl Sync for MappedBytes {}
+
+impl MappedBytes {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `offset + len <= map_len` was validated when creating the mapping.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(self.offset), self.len) }
+    }
+}
+
+impl Drop for MappedBytes {
+    fn drop(&mut self) {
+        // SAFETY: `base..base + map_len` is the mapping created by `CallerData::map_file`.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), self.map_len);
+        }
+    }
+}
+
+/// Snapshot caller metadata: owned `Vec<u8>` for bounded snapshots, or a read-only file mapping
+/// for genuine legacy v6 snapshots exceeding `MAX_STATE_LEN` (review 370 #2193).
+#[derive(Clone)]
+pub(crate) enum CallerData {
+    Owned(Vec<u8>),
+    Mapped(Arc<MappedBytes>),
+}
+
+impl CallerData {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(m) => m.as_slice(),
+        }
+    }
+
+    fn map_file(file: &File, path: &Path, file_offset: u64, len: usize) -> Result<Self> {
+        if len == 0 {
+            return Ok(Self::Owned(Vec::new()));
+        }
+        let page = crate::sys::page_size() as u64;
+        let map_off = file_offset & !(page - 1);
+        let delta = (file_offset - map_off) as usize;
+        let map_len = delta
+            .checked_add(len)
+            .ok_or_else(|| not_a_snapshot(path, "caller_data mapping overflows"))?;
+        let off = libc::off_t::try_from(map_off)
+            .map_err(|_| not_a_snapshot(path, "caller_data offset overflows off_t"))?;
+        // SAFETY: `file` is open and `file_offset + len <= file_len` was verified by the caller.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                off,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::Io {
+                path: path.to_owned(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let base = NonNull::new(ptr.cast::<u8>()).expect("mmap returned non-null");
+        Ok(Self::Mapped(Arc::new(MappedBytes { base, map_len, offset: delta, len })))
+    }
+}
+
+impl Default for CallerData {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for CallerData {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+impl std::fmt::Debug for CallerData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice().iter().take(16)).finish()
+    }
+}
+
+impl PartialEq for CallerData {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for CallerData {}
+
 /// What a snapshot's machine is, at the head of its state: what a restore
 /// builds again before it puts the state back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +202,7 @@ pub(crate) struct MachineHeader {
     /// is taken: its configuration, its cell's version (or a migration's), its window's mappings.
     pub(crate) extent_stores: Vec<virtio_extent::persist::State>,
     /// What the caller keeps with the snapshot ([`Snapshot::caller_data`]).
-    pub(crate) caller_data: Vec<u8>,
+    pub(crate) caller_data: CallerData,
 }
 
 fn kind_code(kind: RegionKind) -> u8 {
@@ -119,7 +229,7 @@ fn kind_of(code: u8) -> Result<RegionKind> {
 impl MachineHeader {
     #[cfg(test)]
     pub(crate) fn encode(&self, e: &mut Encoder) {
-        self.encode_with_caller_data(e, &self.caller_data);
+        self.encode_with_caller_data(e, self.caller_data.as_slice());
     }
 
     pub(crate) fn encode_with_caller_data(&self, e: &mut Encoder, caller_data: &[u8]) {
@@ -143,8 +253,23 @@ impl MachineHeader {
         }
         e.count(self.extent_stores.len());
         for store in &self.extent_stores {
-            e.bytes(&store.encode());
-            e.bool(store.config.disk);
+            if e.has_error() {
+                return;
+            }
+            // Preflight nested serialization against the remaining writer budget (reserving
+            // 4 bytes for the byte-slice length prefix + 1 byte for `disk`; review 370 #2194).
+            let max_store =
+                e.remaining_budget().map(|rem| rem.saturating_sub(5)).unwrap_or(u64::MAX);
+            match store.encode_bounded(max_store) {
+                Ok(bytes) => {
+                    e.bytes(&bytes);
+                    e.bool(store.config.disk);
+                }
+                Err(err) => {
+                    e.fail(Error::Snapshot(format!("the snapshot's extent store device: {err}")));
+                    return;
+                }
+            }
         }
         e.bytes(caller_data);
     }
@@ -181,7 +306,7 @@ impl MachineHeader {
                 Ok(state)
             })
             .collect::<Result<_>>()?;
-        let caller_data = d.bytes()?.to_vec();
+        let caller_data = CallerData::Owned(d.bytes()?.to_vec());
         let layout = MemoryLayout { regions };
         validate_layout(&layout)?;
         Ok(Self {
@@ -275,9 +400,79 @@ pub enum SnapshotRam<'a> {
     Kept,
 }
 
+/// Encoded, checksummed snapshot state ready to publish to disk, allowing callers to complete
+/// RAM/diff/persist work before atomically publishing the state file (review 370 #2191/#2192).
+pub(crate) struct Prepared {
+    header: [u8; HEADER_LEN],
+    all: Vec<u8>,
+    regions: Vec<(MemoryRegion, u64)>,
+}
+
+impl Prepared {
+    pub(crate) fn new(
+        machine: &MachineHeader,
+        caller_data: &[u8],
+        state: &[u8],
+        ram: SnapshotRam<'_>,
+    ) -> Result<Self> {
+        validate_layout(&machine.layout)?;
+        let preflight = (caller_data.len() as u64).checked_add(state.len() as u64);
+        if preflight.is_none_or(|n| n > MAX_STATE_LEN) {
+            return Err(Error::Snapshot(format!(
+                "snapshot state exceeds limit of {MAX_STATE_LEN} bytes"
+            )));
+        }
+        let mut enc = Encoder::capped(MAX_STATE_LEN as usize);
+        machine.encode_with_caller_data(&mut enc, caller_data);
+        enc.raw_tail(state);
+        let all = enc.finish_checked()?;
+        let (ram_offset, regions) = match ram {
+            SnapshotRam::Inline => {
+                let at = (HEADER_LEN as u64)
+                    .checked_add(all.len() as u64)
+                    .and_then(|end| end.checked_next_multiple_of(RAM_ALIGN))
+                    .ok_or_else(|| Error::Snapshot("snapshot state length overflows".into()))?;
+                (at, ram_offsets(&machine.layout, at)?)
+            }
+            SnapshotRam::File(_) | SnapshotRam::Kept => (0, flat_offsets(&machine.layout)?),
+        };
+
+        let mut header = [0u8; HEADER_LEN];
+        header[0..8].copy_from_slice(&MAGIC);
+        header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&0u32.to_le_bytes());
+        header[16..24].copy_from_slice(&(all.len() as u64).to_le_bytes());
+        header[24..32].copy_from_slice(&ram_offset.to_le_bytes());
+        header[32..64].copy_from_slice(&Sha256::digest(&all));
+        Ok(Self { header, all, regions })
+    }
+
+    pub(crate) fn write_state_file(&self, path: &Path) -> Result<()> {
+        replace(path, |file| {
+            let mut file = file;
+            file.write_all(&self.header)?;
+            file.write_all(&self.all)
+        })
+    }
+
+    pub(crate) fn write_ram_file(&self, ram_path: &Path, mem: &GuestMemoryMmap) -> Result<()> {
+        replace(ram_path, |file| write_ram(file, mem, &self.regions))
+    }
+
+    pub(crate) fn write_inline(&self, path: &Path, mem: &GuestMemoryMmap) -> Result<()> {
+        replace(path, |file| {
+            let mut file = file;
+            file.write_all(&self.header)?;
+            file.write_all(&self.all)?;
+            write_ram(file, mem, &self.regions)
+        })
+    }
+}
+
 /// Writes a snapshot of a machine: `machine`, `caller_data`, and `state` (encoded by the
 /// machine), and the guest's RAM from `mem`, where `ram` says. Every vCPU is
 /// stopped and nothing writes guest memory while this runs.
+#[cfg(test)]
 pub(crate) fn write(
     path: &Path,
     machine: &MachineHeader,
@@ -286,53 +481,15 @@ pub(crate) fn write(
     mem: &GuestMemoryMmap,
     ram: SnapshotRam<'_>,
 ) -> Result<()> {
-    validate_layout(&machine.layout)?;
-    let preflight = (caller_data.len() as u64).checked_add(state.len() as u64);
-    if preflight.is_none_or(|n| n > MAX_STATE_LEN) {
-        return Err(Error::Snapshot(format!(
-            "snapshot state exceeds limit of {MAX_STATE_LEN} bytes"
-        )));
-    }
-    let mut enc = Encoder::capped(MAX_STATE_LEN as usize);
-    machine.encode_with_caller_data(&mut enc, caller_data);
-    enc.raw_tail(state);
-    let all = enc.finish_checked()?;
-    let (ram_offset, regions) = match ram {
-        SnapshotRam::Inline => {
-            let at = (HEADER_LEN as u64)
-                .checked_add(all.len() as u64)
-                .and_then(|end| end.checked_next_multiple_of(RAM_ALIGN))
-                .ok_or_else(|| Error::Snapshot("snapshot state length overflows".into()))?;
-            (at, ram_offsets(&machine.layout, at)?)
-        }
-        SnapshotRam::File(_) | SnapshotRam::Kept => (0, flat_offsets(&machine.layout)?),
-    };
-
-    let mut header = Vec::with_capacity(HEADER_LEN);
-    header.extend_from_slice(&MAGIC);
-    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&(all.len() as u64).to_le_bytes());
-    header.extend_from_slice(&ram_offset.to_le_bytes());
-    header.extend_from_slice(&Sha256::digest(&all));
-    debug_assert_eq!(header.len(), HEADER_LEN);
-
-    let write_state = |file: &File| -> std::io::Result<()> {
-        let mut file = file;
-        file.write_all(&header)?;
-        file.write_all(&all)
-    };
+    let prepared = Prepared::new(machine, caller_data, state, ram)?;
     match ram {
-        SnapshotRam::Inline => replace(path, |file| {
-            write_state(file)?;
-            write_ram(file, mem, &regions)
-        }),
+        SnapshotRam::Inline => prepared.write_inline(path, mem),
         // The RAM first: a state file names RAM that is there.
         SnapshotRam::File(ram_path) => {
-            replace(ram_path, |file| write_ram(file, mem, &regions))?;
-            replace(path, write_state)
+            prepared.write_ram_file(ram_path, mem)?;
+            prepared.write_state_file(path)
         }
-        SnapshotRam::Kept => replace(path, write_state),
+        SnapshotRam::Kept => prepared.write_state_file(path),
     }
 }
 
@@ -510,41 +667,26 @@ impl Snapshot {
         if state_end.is_none_or(|end| end > file_len || (inline && end > ram_offset)) {
             return Err(not_a_snapshot(path, "its header is damaged"));
         }
-        let mut state = if state_len <= MAX_STATE_LEN {
+        let (machine, rest) = if state_len <= MAX_STATE_LEN {
             let mut state = vec![0; state_len as usize];
             file.read_exact(&mut state)
                 .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
             if Sha256::digest(&state)[..] != header[32..64] {
                 return Err(not_a_snapshot(path, "its state's checksum does not match"));
             }
-            state
+            let mut d = Decoder::new(&state);
+            let machine = MachineHeader::decode(&mut d)?;
+            let machine_len = state.len() - d.remaining();
+            let rest = state.split_off(machine_len);
+            (machine, rest)
         } else {
-            // Retain readability for genuine older v6 snapshots whose state exceeded
-            // `MAX_STATE_LEN`, while verifying the SHA-256 in bounded 64 KiB chunks before
-            // allocating so untrusted/sparse headers cannot exhaust memory (board 15100,
-            // review 367 #2164).
-            verify_state_hash(&mut file, path, state_len, &header[32..64])?;
-            let len = usize::try_from(state_len)
-                .map_err(|_| not_a_snapshot(path, "its header is damaged"))?;
-            file.seek(SeekFrom::Start(HEADER_LEN as u64)).map_err(io)?;
-            let mut state = Vec::new();
-            state.try_reserve_exact(len).map_err(|_| {
-                Error::Snapshot(format!(
-                    "{}: state of {len} bytes exceeds available memory",
-                    path.display()
-                ))
-            })?;
-            state.resize(len, 0);
-            file.read_exact(&mut state)
-                .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
-            if Sha256::digest(&state)[..] != header[32..64] {
-                return Err(not_a_snapshot(path, "its state's checksum does not match"));
-            }
-            state
+            // Retain readability for genuine older v6 snapshots whose `caller_data` exceeded
+            // `MAX_STATE_LEN`: stream-decode header fields and bounded device state under an
+            // explicit memory budget while verifying SHA-256, keeping large `caller_data`
+            // file-backed so even checksum-consistent invalid files cannot exhaust host memory
+            // (board 15100, review 367 #2164, review 370 #2193).
+            open_legacy_state(&mut file, path, state_len, &header[32..64])?
         };
-        let mut d = Decoder::new(&state);
-        let machine = MachineHeader::decode(&mut d)?;
-        let machine_len = state.len() - d.remaining();
         let (ram, ram_path, regions) = match (inline, ram_path) {
             (true, RamPart::Inline) => (file, path, ram_offsets(&machine.layout, ram_offset)?),
             (false, RamPart::File(ram_path)) => {
@@ -553,7 +695,6 @@ impl Snapshot {
                 (ram, ram_path, flat_offsets(&machine.layout)?)
             }
             (_, RamPart::Without) => {
-                let rest = state.split_off(machine_len);
                 return Ok(Self {
                     path: path.to_owned(),
                     ram: None,
@@ -605,7 +746,6 @@ impl Snapshot {
             ));
         }
         let ram_offsets = regions.iter().map(|&(_, offset)| offset).collect();
-        let rest = state.split_off(machine_len);
         Ok(Self {
             path: path.to_owned(),
             ram: Some(Arc::new(ram)),
@@ -651,7 +791,7 @@ impl Snapshot {
     /// What the caller kept with the snapshot as it took it
     /// ([`Machine::snapshot_with`](crate::Machine::snapshot_with)): empty if nothing.
     pub fn caller_data(&self) -> &[u8] {
-        &self.machine.caller_data
+        self.machine.caller_data.as_slice()
     }
 
     /// The fingerprint of the CPU the guest saw
@@ -792,29 +932,214 @@ fn extent_store(state: &virtio_extent::persist::State) -> ExtentStore {
     }
 }
 
-fn verify_state_hash(
+/// Streaming decoder over a snapshot file's state section that hashes every byte into `Sha256`
+/// while enforcing an explicit memory budget (`MAX_STATE_LEN`) on non-`caller_data` fields
+/// (review 370 #2193).
+struct HashingFileDecoder<'a> {
+    file: &'a mut File,
+    path: &'a Path,
+    remaining: u64,
+    read_total: u64,
+    budget_left: u64,
+    hasher: Sha256,
+}
+
+impl<'a> HashingFileDecoder<'a> {
+    fn new(file: &'a mut File, path: &'a Path, state_len: u64, budget: u64) -> Self {
+        Self {
+            file,
+            path,
+            remaining: state_len,
+            read_total: 0,
+            budget_left: budget,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn read_exact_budgeted(&mut self, buf: &mut [u8]) -> Result<()> {
+        let len = buf.len() as u64;
+        if len > self.remaining {
+            return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
+        }
+        if len > self.budget_left {
+            return Err(not_a_snapshot(
+                self.path,
+                "its header metadata exceeds the maximum allowed size",
+            ));
+        }
+        self.file
+            .read_exact(buf)
+            .map_err(|_| not_a_snapshot(self.path, "it ends inside its state"))?;
+        self.hasher.update(&*buf);
+        self.remaining -= len;
+        self.read_total += len;
+        self.budget_left -= len;
+        Ok(())
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut buf = [0u8; N];
+        self.read_exact_budgeted(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(Error::Snapshot(format!(
+                "the snapshot's state is damaged: {v} is not a boolean"
+            ))),
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn count(&mut self, min_item: usize) -> Result<usize> {
+        let n = self.u32()? as usize;
+        let bound = self.budget_left.min(self.remaining);
+        if (n as u64).saturating_mul(min_item.max(1) as u64) > bound {
+            return Err(Error::Snapshot(
+                "the snapshot's state is damaged: a list is longer than the state".into(),
+            ));
+        }
+        Ok(n)
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        let len = n as u64;
+        if len > self.remaining {
+            return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
+        }
+        if len > self.budget_left {
+            return Err(not_a_snapshot(
+                self.path,
+                "its header metadata exceeds the maximum allowed size",
+            ));
+        }
+        let mut buf = vec![0u8; n];
+        self.read_exact_budgeted(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn str(&mut self) -> Result<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| {
+            Error::Snapshot("the snapshot's state is damaged: a string is not UTF-8".into())
+        })
+    }
+
+    /// Streams `len` bytes from `file` into `hasher` in 64 KiB chunks without heap allocation.
+    fn skip_and_hash(&mut self, mut len: u64) -> Result<()> {
+        if len > self.remaining {
+            return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
+        }
+        let mut buf = [0u8; 64 * 1024];
+        while len > 0 {
+            let want = (len as usize).min(buf.len());
+            let n = match self.file.read(&mut buf[..want]) {
+                Ok(0) => return Err(not_a_snapshot(self.path, "it ends inside its state")),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(Error::Io { path: self.path.to_owned(), source }),
+            };
+            self.hasher.update(&buf[..n]);
+            let n64 = n as u64;
+            len -= n64;
+            self.remaining -= n64;
+            self.read_total += n64;
+        }
+        Ok(())
+    }
+}
+
+/// Decodes and verifies a legacy v6 snapshot whose `state_len > MAX_STATE_LEN` in a single
+/// streaming pass: all non-`caller_data` fields and trailing device state are bounded by
+/// `MAX_STATE_LEN`, while `caller_data` is verified in 64 KiB chunks and kept file-backed via
+/// read-only `MAP_PRIVATE` (review 370 #2193).
+fn open_legacy_state(
     file: &mut File,
     path: &Path,
-    mut remaining: u64,
-    expected: &[u8],
-) -> Result<()> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        let n = match file.read(&mut buf[..want]) {
-            Ok(0) => return Err(not_a_snapshot(path, "it ends inside its state")),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(source) => return Err(Error::Io { path: path.to_owned(), source }),
-        };
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
+    state_len: u64,
+    expected_hash: &[u8],
+) -> Result<(MachineHeader, Vec<u8>)> {
+    let mut d = HashingFileDecoder::new(file, path, state_len, MAX_STATE_LEN);
+    let cpu_fingerprint = d.str()?;
+    let vcpus = d.u32()?;
+    let mem_size = d.u64()?;
+    let n = d.count(17)?;
+    let regions = (0..n)
+        .map(|_| Ok(MemoryRegion::new(d.u64()?, d.u64()?, kind_of(d.u8()?)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let layout = MemoryLayout { regions };
+    validate_layout(&layout)?;
+    let balloon = d.bool()?;
+    let network = d.bool()?;
+    let n = d.count(10)?;
+    let disks = (0..n)
+        .map(|_| {
+            let path_bytes = d.bytes()?;
+            let path = PathBuf::from(OsStr::from_bytes(&path_bytes));
+            Ok(crate::Disk { path, read_only: d.bool()?, unsafe_flushes: d.bool()?, id: d.str()? })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let n = d.count(4)?;
+    let extent_stores = (0..n)
+        .map(|_| {
+            let raw = d.bytes()?;
+            let mut state = virtio_extent::persist::State::decode(&raw)
+                .map_err(|e| Error::Snapshot(format!("the snapshot's extent store device: {e}")))?;
+            state.config.disk = d.bool()?;
+            Ok(state)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let caller_len = d.u32()? as u64;
+    if caller_len > d.remaining {
+        return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
     }
-    if hasher.finalize()[..] != *expected {
+    let rest_len = d.remaining - caller_len;
+    if rest_len > MAX_STATE_LEN {
+        return Err(not_a_snapshot(path, "its device state exceeds the maximum allowed size"));
+    }
+    let caller_file_offset = (HEADER_LEN as u64)
+        .checked_add(d.read_total)
+        .ok_or_else(|| not_a_snapshot(path, "its header is damaged"))?;
+    d.skip_and_hash(caller_len)?;
+    let mut rest = vec![0u8; rest_len as usize];
+    if !rest.is_empty() {
+        d.budget_left = rest_len;
+        d.read_exact_budgeted(&mut rest)?;
+    }
+    if d.hasher.finalize()[..] != *expected_hash {
         return Err(not_a_snapshot(path, "its state's checksum does not match"));
     }
-    Ok(())
+    let caller_len_usize =
+        usize::try_from(caller_len).map_err(|_| not_a_snapshot(path, "its header is damaged"))?;
+    let caller_data = CallerData::map_file(file, path, caller_file_offset, caller_len_usize)?;
+    Ok((
+        MachineHeader {
+            cpu_fingerprint,
+            vcpus,
+            mem_size,
+            layout,
+            balloon,
+            network,
+            disks,
+            extent_stores,
+            caller_data,
+        },
+        rest,
+    ))
 }
 
 fn not_a_snapshot(path: &Path, why: &str) -> Error {

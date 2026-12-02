@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use cladefs::memory_backend::{
     self as protocol, Entry, FromVmm, GuestRegion, ToVmm, write_private,
 };
-use libmachine::{Backing, GuestRam};
+use libmachine::{Backing, GuestRam, LockedRam};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -246,17 +246,19 @@ impl BackendMemory {
         let given_tracked = Arc::clone(&tracked);
         ram.on_given_back(move |offset, len| {
             let Some(ram) = given_ram.upgrade() else {
-                return Ok(());
+                return Ok(0);
             };
             let mut state = given_tracked.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: The guest gave these whole host pages back via the balloon; discard ONLY
             // currently-accessible subranges so `Entry::None` holes stay revoked (review 367 #2168).
             let discarded =
                 unsafe { ram.discard_mapped(offset, len) }.map_err(|e| e.to_string())?;
+            let mut bytes = 0u64;
             for r in discarded {
+                bytes += r.end - r.start;
                 state.give_back(r);
             }
-            Ok(())
+            Ok(bytes)
         });
 
         let writer = Arc::new(Mutex::new(
@@ -376,11 +378,51 @@ impl BackendMemory {
         Ok(result)
     }
 
+    /// Returns the currently tracked balloon-given-back file ranges so callers can pass them into
+    /// locked snapshot scans without taking `tracked` inside `GuestRam`'s read lock (review 370 #2192).
+    pub(crate) fn given_back(&self) -> Vec<Range<u64>> {
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec()
+    }
+
+    /// Commits a newly computed diff baseline after the snapshot state file has been published.
+    pub(crate) fn commit_digests(&mut self, digests: HashMap<u64, [u8; 16]>) {
+        self.diffs.digests = digests;
+    }
+
+    /// Computes private/ballooned page digests under an already-held [`LockedRam`] proof token
+    /// (same lock that wrote a `Full` RAM file, preventing any intervening remap; review 370 #2192).
+    pub(crate) fn snapshotted_locked(
+        &self,
+        locked: &LockedRam<'_>,
+        given_back: &[Range<u64>],
+    ) -> HashMap<u64, [u8; 16]> {
+        let runs = locked.private_runs(given_back);
+        // SAFETY: `locked` proves `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let (_, digests) = unsafe { self.diffs.dirty(&runs, locked.host()) };
+        digests
+    }
+
+    /// Writes what the guest wrote since the last snapshot to a sparse file at `path` under an
+    /// already-held [`LockedRam`] proof token, staging beside `path` and renaming atomically so a
+    /// failure never corrupts an existing diff (review 370 #2191). Returns the new digest table
+    /// to commit once the snapshot state file is published.
+    pub(crate) fn write_diff_locked(
+        &self,
+        locked: &LockedRam<'_>,
+        given_back: &[Range<u64>],
+        path: &Path,
+    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        let runs = locked.private_runs(given_back);
+        // SAFETY: `locked` proves `GuestRam`'s read lock is held with no `Backing::None` holes.
+        unsafe { self.write_diff_with_runs(locked.host(), &runs, path) }
+    }
+
     /// Records the current private/ballooned page digests after a `Full` file snapshot so later
     /// `Diff` snapshots contain only pages modified afterwards. Holds `GuestRam`'s read lock
     /// across the scan and refuses if any `Entry::None` hole is mapped (review 367 #2165).
+    #[cfg(test)]
     pub(crate) fn snapshotted(&mut self) -> Result<(), String> {
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
+        let given_back = self.given_back();
         let (_, digests) = self
             .ram
             .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
@@ -397,39 +439,66 @@ impl BackendMemory {
     /// memory's size, at its offsets, as Firecracker's `Diff` snapshot writes it. Holds
     /// `GuestRam`'s read lock across hashing and file writes so a concurrent `Entry::None` remap
     /// cannot invalidate memory mid-scan (review 367 #2165).
+    #[cfg(test)]
     pub(crate) fn write_diff(&mut self, path: &Path) -> Result<(), String> {
-        use std::os::unix::fs::FileExt as _;
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
-        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
-        let size = self.ram.size() as u64;
+        let given_back = self.given_back();
         let digests = self
             .ram
             .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
                 // SAFETY: The microVM is paused, its devices held, and `GuestRam`'s read lock is
                 // held with no `Backing::None` holes.
-                let (dirty, digests) = unsafe { self.diffs.dirty(runs, base) };
-                let file = File::create(path).map_err(io)?;
-                file.set_len(size).map_err(io)?;
-                let mut written = 0;
-                for run in dirty {
-                    // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            base.as_ptr().add(run.start as usize),
-                            (run.end - run.start) as usize,
-                        )
-                    };
-                    file.write_all_at(bytes, run.start).map_err(io)?;
-                    punch_hole(&file, written, run.start - written).map_err(io)?;
-                    written = run.end;
-                }
-                punch_hole(&file, written, size - written).map_err(io)?;
-                file.sync_all().map_err(io)?;
-                Ok::<_, String>(digests)
+                unsafe { self.write_diff_with_runs(base, runs, path) }
             })
             .map_err(|e| e.to_string())??;
         self.diffs.digests = digests;
         Ok(())
+    }
+
+    unsafe fn write_diff_with_runs(
+        &self,
+        base: NonNull<u8>,
+        runs: &[Range<u64>],
+        path: &Path,
+    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        use std::os::unix::fs::FileExt as _;
+        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
+        let temp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id(),));
+        let size = self.ram.size() as u64;
+        // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let (dirty, digests) = unsafe { self.diffs.dirty(runs, base) };
+        let written = (|| -> std::io::Result<()> {
+            let file = File::create(&temp)?;
+            file.set_len(size)?;
+            let mut written = 0;
+            for run in dirty {
+                // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        base.as_ptr().add(run.start as usize),
+                        (run.end - run.start) as usize,
+                    )
+                };
+                file.write_all_at(bytes, run.start)?;
+                punch_hole(&file, written, run.start - written)?;
+                written = run.end;
+            }
+            punch_hole(&file, written, size - written)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, path)?;
+            File::open(dir)?.sync_all()
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(io(e));
+        }
+        Ok(digests)
     }
 }
 

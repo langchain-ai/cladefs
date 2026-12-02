@@ -406,6 +406,21 @@ impl State {
         bincode_options().serialize(self).expect("snapshot extent state serializes")
     }
 
+    /// Like [`encode`](Self::encode), but preflights the exact serialized length and refuses to
+    /// allocate or serialize if it would exceed `max_bytes` (review 370 #2194).
+    pub fn encode_bounded(&self, max_bytes: u64) -> Result<Vec<u8>, DecodeError> {
+        let len = bincode_options().serialized_size(self).expect("snapshot extent state size");
+        if len > max_bytes {
+            return Err(DecodeError::TooLarge {
+                len: usize::try_from(len).unwrap_or(usize::MAX),
+                max: max_bytes,
+            });
+        }
+        let mut buf = Vec::with_capacity(len as usize);
+        bincode_options().serialize_into(&mut buf, self).expect("snapshot extent state serializes");
+        Ok(buf)
+    }
+
     /// Decodes a version-prefixed device state, bounding the input size and checking [`FORMAT`]
     /// before decoding its payload and refusing trailing bytes (doc-28, board 10058; hotbed review
     /// 89 finding 326).

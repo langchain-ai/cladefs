@@ -420,8 +420,7 @@ fn balloon_device(
         let shared = vm.shared().clone();
         Box::new(move |guest_addr, host, len| {
             // SAFETY: the balloon gives whole host pages of this VM's guest RAM, given up.
-            unsafe { shared.discard_ram(guest_addr, host, len) };
-            Ok(())
+            Ok(unsafe { shared.discard_ram(guest_addr, host, len) })
         })
     };
     let (device, balloon) = crate::devices::virtio::balloon::Device::new(free)?;
@@ -580,7 +579,10 @@ fn extent_devices(
 
 enum SnapshotAfter<'a, T> {
     Quiesced(&'a mut dyn FnMut() -> std::result::Result<T, String>),
-    WithRam(&'a mut dyn FnMut(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>),
+    WithRam {
+        before_lock: &'a mut dyn FnMut(),
+        ram: &'a mut dyn FnMut(&crate::LockedRam<'_>) -> std::result::Result<T, String>,
+    },
 }
 
 impl Machine {
@@ -820,20 +822,51 @@ impl Machine {
 
     /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
     /// and size while holding `GuestRam`'s read lock (no `Backing::None` holes permitted and no
-    /// concurrent remaps until `ram` returns; review 367 #2165), once the state is written, before
-    /// any device goes on. Callers that remap RAM or wait for a memory backend persist should use
-    /// [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
+    /// concurrent remaps until `ram` returns; review 367 #2165). The snapshot state file is
+    /// published only after `ram` succeeds so a failed diff or scan never overwrites an existing
+    /// snapshot (review 370 #2191). Callers that remap RAM or wait for a memory backend persist
+    /// should use [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
     pub fn snapshot_with_ram<T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
         ram: impl FnOnce(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>,
     ) -> Result<T> {
+        self.snapshot_with_locked_ram(
+            path,
+            options,
+            || (),
+            |locked, ()| ram(locked.host(), locked.size()),
+        )
+    }
+
+    /// Like [`snapshot_with_ram`](Machine::snapshot_with_ram), passing a [`LockedRam`](crate::LockedRam)
+    /// proof token so callers can inspect private page runs and raw RAM bytes under the exact same
+    /// RAM lock that wrote any Full RAM file without recursively re-acquiring `GuestRam`'s lock
+    /// (review 370 #2191/#2192). `before_lock` runs after devices are quiesced and before
+    /// acquiring `GuestRam`'s lock so callers can read higher-order mutexes without lock-order
+    /// inversion.
+    pub fn snapshot_with_locked_ram<P, T>(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        options: &SnapshotOptions<'_>,
+        before_lock: impl FnOnce() -> P,
+        ram: impl FnOnce(&crate::LockedRam<'_>, P) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        let mut before_lock = Some(before_lock);
+        let prepared: std::cell::RefCell<Option<P>> = std::cell::RefCell::new(None);
         let mut ram = Some(ram);
+        let mut run_before = || {
+            *prepared.borrow_mut() = Some(before_lock.take().expect("called once")());
+        };
+        let mut run_ram = |locked: &crate::LockedRam<'_>| {
+            let p = prepared.borrow_mut().take().expect("before_lock ran");
+            ram.take().expect("called once")(locked, p)
+        };
         self.snapshot_inner(
             path.as_ref(),
             options,
-            SnapshotAfter::WithRam(&mut |host, size| ram.take().expect("called once")(host, size)),
+            SnapshotAfter::WithRam { before_lock: &mut run_before, ram: &mut run_ram },
         )
     }
 
@@ -870,9 +903,9 @@ impl Machine {
         let taken = (|| {
             let mem = live.vm.guest_memory();
             let needs_full_ram = !matches!(options.ram, crate::SnapshotRam::Kept)
-                || matches!(after, SnapshotAfter::WithRam(_));
+                || matches!(after, SnapshotAfter::WithRam { .. });
             if needs_full_ram && mem.has_no_access() {
-                return Err(if matches!(after, SnapshotAfter::WithRam(_)) {
+                return Err(if matches!(after, SnapshotAfter::WithRam { .. }) {
                     Error::AccessRefused(
                         "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
                             .into(),
@@ -893,38 +926,73 @@ impl Machine {
             let mut header = self.header(live.vm.memory_layout());
             header.extent_stores = extent_stores;
             let state = e.finish_checked()?;
+            let prepared =
+                crate::snapshot::Prepared::new(&header, options.caller_data, &state, options.ram)?;
             match after {
                 SnapshotAfter::Quiesced(finish) => {
-                    mem.with_mapped_and_holes(|m, has_holes| {
-                        if !matches!(options.ram, crate::SnapshotRam::Kept) && has_holes {
-                            return Err(Error::Snapshot(
-                                "cannot write inline or split snapshot RAM while GuestRam has \
-                                 Backing::None holes"
-                                    .into(),
-                            ));
+                    match options.ram {
+                        crate::SnapshotRam::Inline => {
+                            mem.with_mapped_and_holes(|m, has_holes| {
+                                if has_holes {
+                                    return Err(Error::Snapshot(
+                                        "cannot write inline or split snapshot RAM while GuestRam \
+                                         has Backing::None holes"
+                                            .into(),
+                                    ));
+                                }
+                                prepared.write_inline(path, m)
+                            })??;
+                            finish().map_err(Error::Snapshot)
                         }
-                        crate::snapshot::write(
-                            path,
-                            &header,
-                            options.caller_data,
-                            &state,
-                            m,
-                            options.ram,
-                        )
-                    })??;
-                    finish().map_err(Error::Snapshot)
+                        crate::SnapshotRam::File(ram_path) => {
+                            mem.with_mapped_and_holes(|m, has_holes| {
+                                if has_holes {
+                                    return Err(Error::Snapshot(
+                                        "cannot write inline or split snapshot RAM while GuestRam \
+                                         has Backing::None holes"
+                                            .into(),
+                                    ));
+                                }
+                                prepared.write_ram_file(ram_path, m)
+                            })??;
+                            let out = finish().map_err(Error::Snapshot)?;
+                            prepared.write_state_file(path)?;
+                            Ok(out)
+                        }
+                        crate::SnapshotRam::Kept => {
+                            // Run persist/finish before publishing the state file so a failure
+                            // leaves any previous snapshot intact (review 370 #2191).
+                            let out = finish().map_err(Error::Snapshot)?;
+                            prepared.write_state_file(path)?;
+                            Ok(out)
+                        }
+                    }
                 }
-                SnapshotAfter::WithRam(ram) => mem.with_mapped_and_raw_host(|m, host, size| {
-                    crate::snapshot::write(
-                        path,
-                        &header,
-                        options.caller_data,
-                        &state,
-                        m,
-                        options.ram,
-                    )?;
-                    ram(host, size).map_err(Error::Snapshot)
-                })?,
+                SnapshotAfter::WithRam { before_lock, ram } => {
+                    before_lock();
+                    mem.with_mapped_and_locked_ram(|m, locked| match options.ram {
+                        crate::SnapshotRam::Inline => {
+                            let out = ram(locked).map_err(Error::Snapshot)?;
+                            prepared.write_inline(path, m)?;
+                            Ok(out)
+                        }
+                        crate::SnapshotRam::File(ram_path) => {
+                            // Write Full RAM and compute caller baseline under the exact same RAM
+                            // lock before publishing the state file (review 370 #2192).
+                            prepared.write_ram_file(ram_path, m)?;
+                            let out = ram(locked).map_err(Error::Snapshot)?;
+                            prepared.write_state_file(path)?;
+                            Ok(out)
+                        }
+                        crate::SnapshotRam::Kept => {
+                            // Run Diff/scan under the RAM lock before publishing the state file
+                            // so a failure never overwrites an existing state file (review 370 #2191).
+                            let out = ram(locked).map_err(Error::Snapshot)?;
+                            prepared.write_state_file(path)?;
+                            Ok(out)
+                        }
+                    })?
+                }
             }
         })();
         quiesced.snapshots_done(taken.is_ok());
@@ -992,7 +1060,7 @@ impl Machine {
             network: self.network.is_some(),
             disks: self.disks.clone(),
             extent_stores: Vec::new(),
-            caller_data: Vec::new(),
+            caller_data: Default::default(),
         }
     }
 

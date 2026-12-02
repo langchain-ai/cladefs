@@ -29,7 +29,7 @@ fn peak_resident() -> u64 {
 #[test]
 #[ignore = "board 14777: balloon holds inflated pfns outside guest memory, unbounded"]
 fn inflated_pages_outside_guest_memory_are_not_held() {
-    let (mut device, _balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     let pfns: Vec<u8> = (0..1024u32).flat_map(|i| ((1 << 20) + 4 * i).to_le_bytes()).collect();
     d.post(INFLATE, &[(pfns, false)]);
@@ -48,7 +48,7 @@ fn an_inflate_chain_is_not_gathered_whole() {
     const DESC_F_NEXT: u16 = 1;
     const DATA: u64 = 1 << 20;
     const LEN: u32 = 7 << 20;
-    let (mut device, _balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     // The guest's memory resident before measuring: page number 0 throughout.
     d.mem.write_slice(&vec![0u8; LEN as usize], GuestAddress(DATA)).unwrap();
@@ -79,7 +79,7 @@ fn an_inflate_chain_is_not_gathered_whole() {
 #[test]
 fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
     const DESC_F_WRITE: u16 = 2;
-    let (mut device, balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     let table = Driver::ring_base(REPORTING);
     let mut desc = Vec::new();
