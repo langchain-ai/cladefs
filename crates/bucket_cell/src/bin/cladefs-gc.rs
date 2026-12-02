@@ -1418,8 +1418,20 @@ fn main() -> Result<(), String> {
     let resolve = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(&cfg));
     let kms_vars = extent_keys::kms::vars::Vars::from_config_and_env(&cfg)?;
     let bucket = Arc::new(resolve.open_url(&url)?.routed(resolve.clone()));
-    // Of a thread a core: a sweep's passes run on them at once (TASK-395.15).
+    // Of a thread a core, capped by what this invocation runs at once (TASK-395.15, board 14553):
+    // Tokio's default 512 blocking threads let `LocalFileSystem` file-bucket reads spawn dozens of
+    // short-lived threads, each committing its own mimalloc thread heap (~4-5 MiB each).
+    let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+    let workers = match &command {
+        Command::Collect { cell: Some(_), .. } => 1,
+        Command::Collect { run, .. } => cores.min(run.at_once.max(1)),
+        _ => cores.min(4),
+    }
+    .max(1);
+    let blocking = workers.clamp(4, 16);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(blocking)
         .enable_all()
         .build()
         .map_err(|err| format!("a runtime: {err}"))?;

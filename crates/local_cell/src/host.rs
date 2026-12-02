@@ -176,8 +176,8 @@ pub fn create_host_with_on(
 }
 
 /// Like [`create_host_with_on`], writing [`UNMADE_OWNED_MARKER`] into `UNMADE` through `HostDir`
-/// (honoring [`crate::deferral`] with zero extra syncs; board 15718, review 437 #2765) for newly
-/// created or newly forked bucket children.
+/// (honoring [`crate::deferral`] with zero extra syncs; board 15718, review 437 #2765, review 439
+/// #2793) for newly created bucket roots (`epoch == 0` untaken).
 pub fn create_host_owned_with_on(
     host: &Arc<Host>,
     path: &Path,
@@ -186,12 +186,35 @@ pub fn create_host_owned_with_on(
     kind: Kind,
     extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    LocalCell::make_with_owned(
+    LocalCell::make_with_unmade_marker(
         &HostDir::new_on(host, path)?,
         description,
         Some(bucket),
         Some(kind),
         None,
+        UNMADE_OWNED_MARKER,
+        extra,
+    )
+}
+
+/// Like [`create_host_with_on`], writing [`UNMADE_OWNED_FORK_MARKER`] into `UNMADE` through
+/// `HostDir` (honoring [`crate::deferral`] with zero extra syncs; board 15718, review 437 #2765,
+/// review 439 #2793) for newly forked bucket children.
+pub fn create_host_owned_fork_with_on(
+    host: &Arc<Host>,
+    path: &Path,
+    description: Description,
+    bucket: &str,
+    kind: Kind,
+    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    LocalCell::make_with_unmade_marker(
+        &HostDir::new_on(host, path)?,
+        description,
+        Some(bucket),
+        Some(kind),
+        None,
+        UNMADE_OWNED_FORK_MARKER,
         extra,
     )
 }
@@ -260,28 +283,73 @@ pub fn made_host(path: &Path) -> Result<(), Error> {
     made_host_on(Host::process(), path)
 }
 
-/// Marker payload written into `UNMADE` ONLY for newly minted or newly forked bucket child
-/// directories (never for `Taken` / existing-cell attaches), so abandoned unmade cleanup knows
-/// positively whether the directory owns a newly published bucket child (board 15718).
+/// Marker payload written into `UNMADE` for newly minted untaken bucket roots (`New`/`Named` that
+/// won `keys::make`, `epoch == 0`; board 15718, review 439 #2793).
 pub(crate) const UNMADE_OWNED_MARKER: &[u8] = b"owned\n";
+/// Marker payload written into `UNMADE` for newly forked bucket children (`make_child_on`; board
+/// 15718, review 439 #2793).
+pub(crate) const UNMADE_OWNED_FORK_MARKER: &[u8] = b"owned-fork\n";
+/// Prefix for an owned newly minted root that was already taken by `holder` (`epoch == 1`).
+const UNMADE_OWNED_HOLDER_PREFIX: &str = "owned-holder:";
+/// Maximum valid `UNMADE` marker payload size in bytes (`owned-holder:` + 16 hex digits + `\n`).
+const MAX_UNMADE_MARKER_BYTES: usize = 64;
 
 /// Ownership state encoded in a cell directory's `UNMADE` marker file (board 15718, review 437
-/// #2764).
+/// #2764, review 439 #2793).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmadeOwnership {
     /// No `UNMADE` file exists at `path`.
     Absent,
     /// `UNMADE` exists and is 0 bytes (interrupted `Taken` attach or legacy unmarked `unmade`).
     Unmarked,
-    /// `UNMADE` exists and carries [`UNMADE_OWNED_MARKER`] (newly created or forked bucket child).
-    Owned,
+    /// `UNMADE` exists and carries [`UNMADE_OWNED_MARKER`] (newly minted untaken bucket root).
+    OwnedUntaken,
+    /// `UNMADE` exists and carries [`UNMADE_OWNED_FORK_MARKER`] (newly forked bucket child).
+    OwnedFork,
+    /// `UNMADE` exists and carries `owned-holder:<hex>\n` (newly minted root taken by `holder`).
+    OwnedHolder(u64),
+}
+
+impl UnmadeOwnership {
+    /// Whether this `UNMADE` state positively identifies an owned bucket child created/forked by
+    /// this directory.
+    pub fn is_owned(self) -> bool {
+        matches!(self, Self::OwnedUntaken | Self::OwnedFork | Self::OwnedHolder(_))
+    }
+
+    /// Maps an owned `UNMADE` state to the exact [`bucket_cell::lifecycle::UnmadeHead`] CAS
+    /// precondition permitted for retirement, or `None` for non-owned states.
+    pub fn unmade_head(self) -> Option<bucket_cell::lifecycle::UnmadeHead> {
+        match self {
+            Self::Absent | Self::Unmarked => None,
+            Self::OwnedUntaken => Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+            Self::OwnedFork => Some(bucket_cell::lifecycle::UnmadeHead::Fork),
+            Self::OwnedHolder(holder) => {
+                Some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
+            }
+        }
+    }
+}
+
+fn encode_unmade_marker(head: bucket_cell::lifecycle::UnmadeHead) -> Vec<u8> {
+    match head {
+        bucket_cell::lifecycle::UnmadeHead::Untaken => UNMADE_OWNED_MARKER.to_vec(),
+        bucket_cell::lifecycle::UnmadeHead::Fork => UNMADE_OWNED_FORK_MARKER.to_vec(),
+        bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder } => {
+            format!("{UNMADE_OWNED_HOLDER_PREFIX}{holder:016x}\n").into_bytes()
+        }
+    }
 }
 
 /// Marks `path`'s `UNMADE` file as owning a newly created/forked bucket child without following
-/// symlinks or blocking on special files (board 15718, review 437 #2764).
-pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
+/// symlinks or blocking on special files (board 15718, review 437 #2764, review 439 #2793).
+pub fn mark_unmade_owned_head_on(
+    path: &Path,
+    head: bucket_cell::lifecycle::UnmadeHead,
+) -> std::io::Result<()> {
     use host_fs::OpenOptionsExt as _;
     use std::io::Write as _;
+    let payload = encode_unmade_marker(head);
     let unmade_path = path.join(UNMADE);
     let mut file = host_fs::OpenOptions::new()
         .write(true)
@@ -295,15 +363,21 @@ pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
             format!("{} is not a regular file", unmade_path.display()),
         ));
     }
-    file.write_all(UNMADE_OWNED_MARKER)?;
-    file.set_len(UNMADE_OWNED_MARKER.len() as u64)?;
+    file.write_all(&payload)?;
+    file.set_len(payload.len() as u64)?;
     file.sync_all()?;
     host_fs::sync_dir(path)
 }
 
+/// Convenience helper marking `path`'s `UNMADE` file as [`bucket_cell::lifecycle::UnmadeHead::Fork`].
+pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
+    mark_unmade_owned_head_on(path, bucket_cell::lifecycle::UnmadeHead::Fork)
+}
+
 /// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
-/// file check) and classifies it as absent, empty/unmarked, or owned, returning `InvalidData` on
-/// non-regular files or unrecognized non-empty payloads (board 15718, review 437 #2764).
+/// file check) and classifies it as absent, empty/unmarked, or one of the owned marker variants,
+/// returning `InvalidData` on non-regular files or unrecognized non-empty payloads (board 15718,
+/// review 437 #2764, review 439 #2793).
 pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
     use host_fs::OpenOptionsExt as _;
     use std::io::Read as _;
@@ -326,11 +400,20 @@ pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
         ));
     }
     let mut buf = Vec::new();
-    file.take((UNMADE_OWNED_MARKER.len() + 1) as u64).read_to_end(&mut buf)?;
+    file.take((MAX_UNMADE_MARKER_BYTES + 1) as u64).read_to_end(&mut buf)?;
     if buf.is_empty() {
         Ok(UnmadeOwnership::Unmarked)
     } else if buf == UNMADE_OWNED_MARKER {
-        Ok(UnmadeOwnership::Owned)
+        Ok(UnmadeOwnership::OwnedUntaken)
+    } else if buf == UNMADE_OWNED_FORK_MARKER {
+        Ok(UnmadeOwnership::OwnedFork)
+    } else if let Ok(text) = std::str::from_utf8(&buf)
+        && let Some(rest) = text.strip_prefix(UNMADE_OWNED_HOLDER_PREFIX)
+        && let Some(hex) = rest.strip_suffix('\n')
+        && hex.len() == 16
+        && let Ok(holder) = u64::from_str_radix(hex, 16)
+    {
+        Ok(UnmadeOwnership::OwnedHolder(holder))
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -346,9 +429,13 @@ pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
 /// cladefs: and marked unmade on its disk again, durably, its `UNMADE` file written back, so that a
 /// restart, which forgets what this host knew, finds it unmade too (board 14798): memory alone
 /// where even that fails, its disk failing. Opens without following symlinks or truncating so any
-/// existing [`UNMADE_OWNED_MARKER`] is preserved, and when `owned` is `true` restores
-/// [`UNMADE_OWNED_MARKER`] (board 15718, review 437 #2762/#2764).
-pub fn left_unmade_with_ownership_on(host: &Host, path: &Path, owned: bool) {
+/// existing owned marker is preserved, and when `owned_head` is `Some(head)` writes that exact
+/// ownership marker (board 15718, review 437 #2762/#2764, review 439 #2793).
+pub fn left_unmade_with_ownership_on(
+    host: &Host,
+    path: &Path,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+) {
     use host_fs::OpenOptionsExt as _;
     use std::io::Write as _;
     host.left_unmade.lock().unwrap().insert(crate::deferral::key(path));
@@ -366,9 +453,10 @@ pub fn left_unmade_with_ownership_on(host: &Host, path: &Path, owned: bool) {
                 format!("{} is not a regular file", unmade_path.display()),
             ));
         }
-        if owned {
-            file.write_all(UNMADE_OWNED_MARKER)?;
-            file.set_len(UNMADE_OWNED_MARKER.len() as u64)?;
+        if let Some(head) = owned_head {
+            let payload = encode_unmade_marker(head);
+            file.write_all(&payload)?;
+            file.set_len(payload.len() as u64)?;
         }
         file.sync_all()?;
         host_fs::sync_dir(path)
@@ -378,10 +466,10 @@ pub fn left_unmade_with_ownership_on(host: &Host, path: &Path, owned: bool) {
     }
 }
 
-/// [`left_unmade_with_ownership_on`] preserving any existing `UNMADE` contents without forcing
-/// [`UNMADE_OWNED_MARKER`].
+/// [`left_unmade_with_ownership_on`] preserving any existing `UNMADE` contents without forcing an
+/// owned marker.
 pub fn left_unmade_on(host: &Host, path: &Path) {
-    left_unmade_with_ownership_on(host, path, false);
+    left_unmade_with_ownership_on(host, path, None);
 }
 
 /// [`left_unmade_on`] on the process's default host outside `madsim`.
@@ -1946,21 +2034,26 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
 }
 
 /// Removes a local-only unmade directory without creating `store.deleted`, unlinking `store`
-/// directly and retaining `unmade` until all other contents are gone (review 437 #2763).
+/// directly and retaining `unmade` until all other contents are gone (review 437 #2763, review
+/// 439 #2796). Refuses owned markers only when `store` exists (so an owned marker written before
+/// `store` on a crashed creation is still cleanly removable).
 fn remove_unmade_local_only(cell_dir: &Path) -> Result<(), Error> {
     let removing = || -> Result<(), Error> {
         if host_fs::exists(cell_dir.join(DELETED))? {
             anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
         }
-        if unmade_ownership_host(cell_dir)? == UnmadeOwnership::Owned {
-            anyhow::bail!("{} is marked as an owned unmade child", cell_dir.display());
+        let has_store = host_fs::exists(cell_dir.join(DESCRIPTION))?;
+        if has_store && unmade_ownership_host(cell_dir)?.is_owned() {
+            anyhow::bail!("{} is marked as an owned unmade child with store", cell_dir.display());
         }
         // Unlink `DESCRIPTION` directly rather than renaming to `DELETED` so interruption never
         // leaves a bucket-deletion tombstone naming a live production cell.
-        match removals::remove_file(&cell_dir.join(DESCRIPTION)) {
-            Ok(()) => removals::sync_dir(cell_dir)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        if has_store {
+            match removals::remove_file(&cell_dir.join(DESCRIPTION)) {
+                Ok(()) => removals::sync_dir(cell_dir)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let entries = match host_fs::read_dir(cell_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -2682,20 +2775,40 @@ mod tests {
         mark_unmade_owned_on(&dir).unwrap();
         assert_eq!(
             unmade_ownership_host(&dir).unwrap(),
-            UnmadeOwnership::Owned,
-            "marked unmade file must report Owned"
+            UnmadeOwnership::OwnedFork,
+            "marked unmade file must report OwnedFork"
         );
 
         left_unmade_on(&host, &dir);
         assert_eq!(
             unmade_ownership_host(&dir).unwrap(),
-            UnmadeOwnership::Owned,
+            UnmadeOwnership::OwnedFork,
             "left_unmade_on must preserve an existing owned marker"
         );
 
-        // `remove_unmade_local_only_on` must refuse an Owned unmade directory.
+        // Owned unmade dir WITH `store` must be refused by `remove_unmade_local_only_on`.
+        host_fs::write(dir.join(DESCRIPTION), b"cell=1").unwrap();
         assert!(remove_unmade_local_only_on(&host, &dir).is_err());
         assert!(dir.exists());
+
+        // Review 439 #2796: owned unmade dir WITHOUT `store` (crash between UNMADE and store)
+        // must be cleanly removed by `remove_unmade_local_only_on`.
+        host_fs::remove_file(dir.join(DESCRIPTION)).unwrap();
+        remove_unmade_local_only_on(&host, &dir).unwrap();
+        assert!(!dir.exists());
+
+        // OwnedHolder round-trip.
+        let holder_dir = temp.path().join("holder");
+        create_cell_dir(&holder_dir).unwrap();
+        mark_unmade_owned_head_on(
+            &holder_dir,
+            bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: 0x0123_4567_89ab_cdef },
+        )
+        .unwrap();
+        assert_eq!(
+            unmade_ownership_host(&holder_dir).unwrap(),
+            UnmadeOwnership::OwnedHolder(0x0123_4567_89ab_cdef)
+        );
 
         // For an unmarked unmade directory, `remove_unmade_local_only_on` removes it cleanly
         // without creating `store.deleted`.

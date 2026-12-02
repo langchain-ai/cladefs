@@ -548,7 +548,12 @@ impl OpenCell {
         // (`EEXIST`, board 5668); and the making's last step failing may leave the store looking
         // made.
         let expected_cell = opened.local.description().cell;
-        let owned = opened.owned_bucket_child;
+        let expected_inode = opened.created_dir_inode;
+        let bucket = Arc::clone(&opened.bucket);
+        let owned_head = opened
+            .owned_bucket_child
+            .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
+        let retire_token = token.unwrap_or(opened.token);
         let placed = local_cell::upload::blocking(|| {
             if let Some(token) = token {
                 Self::place_on(host, path, token)?;
@@ -557,9 +562,16 @@ impl OpenCell {
         });
         if let Err(err) = placed {
             opened.close().await;
-            local_cell::upload::blocking(|| {
-                host_cell::discard_created_on(host, path, Some(expected_cell), owned);
-            });
+            host_cell::retire_and_discard_created_on(
+                host,
+                path,
+                Some(&bucket),
+                Some(expected_cell),
+                retire_token,
+                expected_inode,
+                owned_head,
+            )
+            .await;
             return Err(err);
         }
         Ok(opened)

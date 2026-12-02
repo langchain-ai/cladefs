@@ -1797,22 +1797,30 @@ impl<D: Dir> LocalCell<D> {
         version: Option<u64>,
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (version, false, false), extra)
+        Self::make_described(dir, description, bucket, kind, (version, false, None), extra)
     }
 
-    /// Like [`LocalCell::make_with`], writing [`crate::host::UNMADE_OWNED_MARKER`] into `UNMADE`
-    /// through `dir` before syncing it (respecting [`crate::deferral`] with zero extra syncs;
-    /// board 15718, review 437 #2765) so abandoned unmade cleanup knows this directory owns a
-    /// newly created/forked bucket child.
-    pub fn make_with_owned(
+    /// Like [`LocalCell::make_with`], writing `unmade_marker` into `UNMADE` through `dir` before
+    /// syncing it (respecting [`crate::deferral`] with zero extra syncs; board 15718, review 437
+    /// #2765, review 439 #2793) so abandoned unmade cleanup knows both that this directory owns a
+    /// newly created/forked bucket child and which bucket head state it may retire.
+    pub fn make_with_unmade_marker(
         dir: &D,
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
         version: Option<u64>,
+        unmade_marker: &'static [u8],
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (version, false, true), extra)
+        Self::make_described(
+            dir,
+            description,
+            bucket,
+            kind,
+            (version, false, Some(unmade_marker)),
+            extra,
+        )
     }
 
     /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make_copy`] does, its
@@ -1824,7 +1832,7 @@ impl<D: Dir> LocalCell<D> {
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
-        (version, ephemeral, owned_unmade): (Option<u64>, bool, bool),
+        (version, ephemeral, unmade_marker): (Option<u64>, bool, Option<&'static [u8]>),
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;
@@ -1840,8 +1848,8 @@ impl<D: Dir> LocalCell<D> {
         let made = || -> Result<(), Error> {
             create_cell_dirs(dir, cell.id)?;
             let unmade = dir.create(UNMADE, false)?;
-            if owned_unmade {
-                unmade.write_at(crate::host::UNMADE_OWNED_MARKER, 0)?;
+            if let Some(marker) = unmade_marker {
+                unmade.write_at(marker, 0)?;
             }
             unmade.sync()?;
             // Unmade from here on, durably: what follows is synced at once, its description too.

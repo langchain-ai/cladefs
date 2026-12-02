@@ -103,6 +103,14 @@ impl Vm {
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
+        // Prepare and register the parent end of the socket pair BEFORE spawning the helper so no
+        // fallible socket setup can return early and drop `child` before reaping it (review 439
+        // #2799).
+        ours.set_nonblocking(true)
+            .map_err(|e| Status::internal(format!("a helper's socket: {e}")))?;
+        let (mut from, to) = tokio::net::UnixStream::from_std(ours)
+            .map_err(|e| Status::internal(format!("a helper's socket: {e}")))?
+            .into_split();
         let mut child = tokio::process::Command::new(helper)
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::null())
@@ -113,11 +121,6 @@ impl Vm {
                 Status::internal(format!("starting the helper {}: {e}", helper.display()))
             })?;
         let pid = child.id().unwrap_or(0);
-        ours.set_nonblocking(true)
-            .map_err(|e| Status::internal(format!("a helper's socket: {e}")))?;
-        let (mut from, to) = tokio::net::UnixStream::from_std(ours)
-            .map_err(|e| Status::internal(format!("a helper's socket: {e}")))?
-            .into_split();
         let shared = Arc::new(Shared {
             to: tokio::sync::Mutex::new(Some(to)),
             pending: Mutex::new(HashMap::new()),

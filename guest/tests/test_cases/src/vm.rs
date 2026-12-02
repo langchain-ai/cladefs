@@ -810,14 +810,51 @@ impl Vm {
 
 /// A Firecracker process a test drives through its API (TASK-39.1): its console in
 /// `<name>.console.txt` and its log in `<name>.log`, in the test's directory.
+/// Exclusive in-process reservation of a Firecracker API socket pathname so two concurrent spawns
+/// on the same caller-supplied path cannot both pass stale-socket cleanup or adopt each other's
+/// socket (board 14649, review 439 #2800).
+struct ApiSocketGuard(PathBuf);
+
+impl ApiSocketGuard {
+    fn acquire(api: &Path) -> anyhow::Result<Self> {
+        let key = api.to_path_buf();
+        let mut guard =
+            active_api_sockets().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure!(
+            guard.insert(key.clone()),
+            "Firecracker API socket {} is already reserved by an active handle in this process",
+            api.display()
+        );
+        Ok(Self(key))
+    }
+}
+
+impl Drop for ApiSocketGuard {
+    fn drop(&mut self) {
+        active_api_sockets()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+fn active_api_sockets() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 pub struct Firecracker {
     child: std::process::Child,
     api: PathBuf,
     /// `(dev, ino)` of the Unix domain socket confirmed bound by this Firecracker instance once
-    /// `UnixStream::connect(api)` succeeds, so teardown unlinks only the socket we owned and
-    /// never a replacement path or an unbound path after spawn failure (board 14649, review 437
-    /// #2769).
+    /// `UnixStream::connect(api)` succeeds while `self.child` is still alive, so teardown unlinks
+    /// only the socket we owned and never a replacement path or an unbound path after spawn
+    /// failure (board 14649, review 437 #2769, review 439 #2800).
     api_inode: Option<(u64, u64)>,
+    /// Held until after `remove_owned_api_socket` completes in `wait`/`kill`/`Drop`.
+    api_guard: Option<ApiSocketGuard>,
     console: PathBuf,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
@@ -841,6 +878,7 @@ impl Firecracker {
         config: Option<&Path>,
         cpus: &[usize],
     ) -> anyhow::Result<Self> {
+        let api_guard = ApiSocketGuard::acquire(api)?;
         clean_stale_api_socket(api)?;
         let mut args: Vec<std::ffi::OsString> = vec!["--api-sock".into(), api.into()];
         let mut written = Vec::new();
@@ -857,6 +895,7 @@ impl Firecracker {
             child,
             api: api.to_owned(),
             api_inode: None,
+            api_guard: Some(api_guard),
             console,
             loops: Vec::new(),
             memory: None,
@@ -876,6 +915,14 @@ impl Firecracker {
                 api.display()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Verify our child is still running before adopting `api`'s inode so a child that failed
+        // to bind never adopts a competing external listener's socket (review 439 #2800).
+        if let Some(status) = this.child.try_wait()? {
+            anyhow::bail!(
+                "Firecracker exited {status} while another listener answered at {}",
+                api.display()
+            );
         }
         this.api_inode = socket_inode(api)?;
         Ok(this)
@@ -1074,9 +1121,10 @@ impl Firecracker {
     }
 
     /// Removes `self.api` at most once and ONLY if it still refers to the same `(dev, ino)` Unix
-    /// domain socket confirmed owned by this `Firecracker` instance (board 14649, review 437
-    /// #2769).
+    /// domain socket confirmed owned by this `Firecracker` instance, then releases any in-process
+    /// path reservation guard (board 14649, review 437 #2769, review 439 #2800).
     fn remove_owned_api_socket(&mut self) -> std::io::Result<()> {
+        let _guard = self.api_guard.take();
         let Some(owned) = self.api_inode.take() else {
             return Ok(());
         };
@@ -1709,6 +1757,7 @@ mod tests {
             child,
             api: dir.join("api"),
             api_inode: None,
+            api_guard: None,
             console,
             loops: Vec::new(),
             memory: None,

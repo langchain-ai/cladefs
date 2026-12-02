@@ -1302,22 +1302,67 @@ pub async fn force_delete(bucket: &impl Bucket, cell: CellId, holder: u64) -> Re
     Ok(())
 }
 
-/// cladefs: ends an unmade newly-minted/forked bucket child's head if it currently exists and is
-/// live, returning `true` if this call transitioned it to deleted (`Head::FINAL`). Never creates a
-/// head for a missing cell and — unlike [`delete_existing`] (which is used for tenant reaping) —
-/// refuses heads with `promoting.is_some()` with [`Error::Stale`] just like [`delete`] (board
-/// 15718).
+/// Expected bucket head state an abandoned unmade directory is permitted to retire via
+/// [`delete_unmade_child`] (board 15718, review 439 #2793).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmadeHead {
+    /// Newly minted root (`New`/`Named`) whose creator won `keys::make` (`epoch == 0`) and never
+    /// took the head: refuses any head taken by a later writer (`epoch > 0`), committed to
+    /// (`end > 0`), checkpointed, versioned, or using Fast WAL.
+    Untaken,
+    /// Newly created head that is either still untaken (`epoch == 0, end == 0`) or taken solely by
+    /// this creator's `holder` (`epoch == 1, head.holder == holder`), refusing any head taken by
+    /// another writer even under the same host fencing token (review 439 #2793).
+    OwnedBy { holder: u64 },
+    /// Newly forked child (`make_child_on`) whose freshly generated `CellId` has never been
+    /// returned to a caller: allows `epoch <= 1` with an origin and no checkpoints/versions/Fast
+    /// WAL, refusing any later writer (`epoch > 1`) or promoting head.
+    Fork,
+}
+
+fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
+    let untaken = found.epoch == 0
+        && found.end == 0
+        && found.checkpoint.is_none()
+        && found.versions.is_empty()
+        && found.fast_wal.is_none();
+    match expected {
+        UnmadeHead::Untaken => untaken,
+        UnmadeHead::OwnedBy { holder } => {
+            untaken
+                || (found.epoch == 1
+                    && found.holder == holder
+                    && found.versions.is_empty()
+                    && found.fast_wal.is_none())
+        }
+        UnmadeHead::Fork => {
+            found.origin().is_some()
+                && found.epoch <= 1
+                && found.checkpoint.is_none()
+                && found.versions.is_empty()
+                && found.fast_wal.is_none()
+        }
+    }
+}
+
+/// cladefs: ends an unmade newly-minted/forked bucket child's head if it currently exists, is live,
+/// and still matches `expected`, returning `true` if this call transitioned it to deleted
+/// (`Head::FINAL`). Never creates a head for a missing cell and — unlike [`delete_existing`]
+/// (which is used for tenant reaping) — refuses heads with `promoting.is_some()` or heads taken by
+/// another writer (`!unmade_head_matches`) with [`Error::Stale`] (board 15718, review 439 #2793).
 pub async fn delete_unmade_child(
     bucket: &impl Bucket,
     cell: CellId,
     holder: u64,
     token: u64,
+    expected: UnmadeHead,
 ) -> Result<bool, Error> {
     let deleted = change(bucket, cell, Start::Read, |found| match found {
         None => Ok(Step::Stop(false)),
         Some(found) if found.deleted() => Ok(Step::Stop(false)),
         Some(found) if found.promoting.is_some() => Err(Error::Stale),
         Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
+        Some(found) if !unmade_head_matches(&found, expected) => Err(Error::Stale),
         Some(found) => Ok(Step::Write(ended(found, holder), true)),
     })
     .await?;
@@ -2917,8 +2962,53 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                matches!(delete_unmade_child(&*bucket, c75, 99, u64::MAX).await, Err(Error::Stale)),
+                matches!(
+                    delete_unmade_child(&*bucket, c75, 99, u64::MAX, UnmadeHead::Fork).await,
+                    Err(Error::Stale)
+                ),
                 "delete_unmade_child must refuse promoting heads with Error::Stale (board 15718)"
+            );
+            // Review 439 #2793: Untaken / mismatched OwnedBy must refuse a head already taken by
+            // another writer even under the same host fencing token.
+            let c93 = test_cell(2793);
+            assert!(crate::keys::make(&*bucket, &kms, c93, 1).await.unwrap());
+            let read93 = head::read(&*bucket, c93).await.unwrap();
+            let _ = head::take(
+                &*bucket,
+                c93,
+                read93,
+                &head::Taking {
+                    holder: 777,
+                    token: 50,
+                    kind: None,
+                    keys: None,
+                    fast_wal: None,
+                    fast_wal_allowed: None,
+                    for_promotion: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    delete_unmade_child(&*bucket, c93, 99, 50, UnmadeHead::Untaken).await,
+                    Err(Error::Stale)
+                ),
+                "Untaken must refuse a head already taken by another writer with the same token"
+            );
+            assert!(
+                matches!(
+                    delete_unmade_child(&*bucket, c93, 99, 50, UnmadeHead::OwnedBy { holder: 888 })
+                        .await,
+                    Err(Error::Stale)
+                ),
+                "OwnedBy must refuse a head held by a different holder with the same token"
+            );
+            assert!(
+                delete_unmade_child(&*bucket, c93, 99, 50, UnmadeHead::OwnedBy { holder: 777 })
+                    .await
+                    .unwrap(),
+                "OwnedBy with matching holder and epoch 1 must retire the abandoned head"
             );
             assert!(delete_existing(&*bucket, c75, 99, u64::MAX).await.unwrap());
             let h75 = head::get(&*bucket, c75).await.unwrap().unwrap();

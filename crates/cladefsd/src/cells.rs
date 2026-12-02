@@ -775,6 +775,7 @@ pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
                         cell,
                         bucket.random_u64(),
                         token,
+                        bucket_cell::lifecycle::UnmadeHead::Fork,
                     )
                     .await
                     {
@@ -837,7 +838,12 @@ pub(super) async fn remove_unmade_bucket_cell(
     enum UnmadeBucket {
         Skip,
         LocalOnly,
-        Retire { cell: CellId, token: Option<u64>, bucket_url: Option<String> },
+        Retire {
+            cell: CellId,
+            token: Option<u64>,
+            bucket_url: Option<String>,
+            expected: bucket_cell::lifecycle::UnmadeHead,
+        },
     }
     let host = daemon.host.clone();
     let inspected_path = path.to_owned();
@@ -850,24 +856,48 @@ pub(super) async fn remove_unmade_bucket_cell(
         if !unmade_on(&host, &inspected_path)? {
             return Ok(UnmadeBucket::Skip);
         }
-        // Only retire a bucket head if `unmade` explicitly carries the owned-child marker written
+        let not_found = |err: &anyhow::Error| {
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            })
+        };
+        // Only retire a bucket head if `unmade` explicitly carries an owned-child marker written
         // for newly created/forked children. An interrupted `Taken`/`Named` attach (or an
         // ambiguous pre-upgrade 0-byte `unmade` file) is cleaned up strictly locally without
         // touching the existing bucket cell or creating `store.deleted`, avoiding both `ESTALE`
-        // wedges and live production cell deletion (board 15718, review 437 #2763/#2764/#2772).
-        match local_cell::unmade_ownership_host(&inspected_path) {
-            Ok(local_cell::UnmadeOwnership::Owned) => {}
-            Ok(local_cell::UnmadeOwnership::Absent) => return Ok(UnmadeBucket::LocalOnly),
-            Ok(local_cell::UnmadeOwnership::Unmarked) => {
-                if let Ok(cell) = local_cell::host_cell(&inspected_path) {
-                    log::warn!(
-                        "cladefsd: cleaning unmarked unmade directory at {} locally without \
-                         retiring bucket cell {cell} (interrupted Taken attach or legacy unmade)",
-                        inspected_path.display()
-                    );
+        // wedges and live production cell deletion; non-`NotFound` errors reading `store` are
+        // propagated so transient I/O errors never silently drop reconciliation identity (board
+        // 15718, review 437 #2763/#2764/#2772, review 439 #2793/#2798).
+        let expected = match local_cell::unmade_ownership_host(&inspected_path) {
+            Ok(ownership) => match ownership.unmade_head() {
+                Some(expected) => expected,
+                None if ownership == local_cell::UnmadeOwnership::Absent => {
+                    return Ok(UnmadeBucket::LocalOnly);
                 }
-                return Ok(UnmadeBucket::LocalOnly);
-            }
+                None => {
+                    match local_cell::host_cell(&inspected_path) {
+                        Ok(cell) => {
+                            log::warn!(
+                                "cladefsd: cleaning unmarked unmade directory at {} locally \
+                                 without retiring bucket cell {cell} (interrupted Taken attach or \
+                                 legacy unmade)",
+                                inspected_path.display()
+                            );
+                        }
+                        Err(err) if not_found(&err) => {}
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: reading unmarked unmade cell id at {}: {err:#}",
+                                inspected_path.display()
+                            );
+                            return Err(Errno::EIO);
+                        }
+                    }
+                    return Ok(UnmadeBucket::LocalOnly);
+                }
+            },
             Err(err) => {
                 log::warn!(
                     "cladefsd: reading unmade marker at {}: {err}",
@@ -875,13 +905,6 @@ pub(super) async fn remove_unmade_bucket_cell(
                 );
                 return Err(Errno::EIO);
             }
-        }
-        let not_found = |err: &anyhow::Error| {
-            err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            })
         };
         let ephemeral = match local_cell::host_ephemeral(&inspected_path) {
             Ok(ephemeral) => ephemeral,
@@ -944,7 +967,7 @@ pub(super) async fn remove_unmade_bucket_cell(
                 return Err(Errno::EIO);
             }
         };
-        Ok(UnmadeBucket::Retire { cell, token, bucket_url })
+        Ok(UnmadeBucket::Retire { cell, token, bucket_url, expected })
     })
     .await?;
 
@@ -967,7 +990,7 @@ pub(super) async fn remove_unmade_bucket_cell(
             })
             .await;
         }
-        UnmadeBucket::Retire { cell, token: placed_token, bucket_url } => {
+        UnmadeBucket::Retire { cell, token: placed_token, bucket_url, expected } => {
             let bucket = match bucket_url {
                 Some(_) => Some(bucket_of(daemon, path).await?),
                 None => match daemon_bucket_on(daemon) {
@@ -995,6 +1018,7 @@ pub(super) async fn remove_unmade_bucket_cell(
                     cell,
                     bucket.random_u64(),
                     token,
+                    expected,
                 )
                 .await
                 .map_err(|err| {
@@ -1333,9 +1357,9 @@ pub(super) async fn create(
         if cell.id != 0 && unmade_on(&host, &checked)? {
             // Interrupted `Taken` attach cleanup must not create a `store.deleted` tombstone
             // naming an existing production bucket cell (review 437 #2763).
-            if local_cell::unmade_ownership_host(&checked)
+            if !local_cell::unmade_ownership_host(&checked)
                 .map_err(|err| stat_failed(&checked, err))?
-                != local_cell::UnmadeOwnership::Owned
+                .is_owned()
             {
                 local_cell::remove_unmade_local_only_on(host.local(), &checked).map_err(|err| {
                     log::warn!(
@@ -1565,7 +1589,19 @@ pub(super) fn removed_if_unmade_marked_on(
     {
         return Ok(());
     }
-    local_cell::remove_cell_dir_on(host.local(), path).map_err(|err| {
+    // Managed explicit-ID `CreateCell` retries must use local-only removal (no `store.deleted`
+    // tombstone) for unmarked `unmade` directories left by an interrupted `Taken` attach (review
+    // 439 #2795).
+    let ownership = local_cell::unmade_ownership_host(path).map_err(|err| {
+        log::warn!("cladefsd: reading unmade marker at {}: {err}", path.display());
+        Errno::EIO
+    })?;
+    let removed = if ownership.is_owned() {
+        local_cell::remove_cell_dir_on(host.local(), path)
+    } else {
+        local_cell::remove_unmade_local_only_on(host.local(), path)
+    };
+    removed.map_err(|err| {
         log::warn!("cladefsd: removing {}, a cell unmade: {err:#}", path.display());
         Errno::EIO
     })
