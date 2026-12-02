@@ -2321,7 +2321,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
     let disk_dst = dir.path().join("disk-restored");
     let daemon = crate::Daemon::process();
     let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
-    let disk_version = control(async {
+    let (disk_version, first_disk_extent) = control(async {
         use std::sync::Arc;
         let cell_id = cladefs_core::OpenCell::create_placed_on(
             &daemon.host,
@@ -2354,14 +2354,19 @@ fn restores_are_of_the_capacity_they_ask_for() {
         })
         .await
         .unwrap();
+        let info = src.info().unwrap();
+        let seq_start = info.sequence_floor.min(info.next_sequence);
+        let first_extent = (seq_start..info.next_sequence)
+            .map(|sequence| ExtentId { cell: cell_id.id, sequence })
+            .find(|&id| src.stored_extent(id).unwrap().is_some())
+            .expect("BlockDevice must have written at least one live extent");
         let ver = src.make_version(None).await.unwrap();
         src.wait_uploaded().await.unwrap();
         cladefs_core::open_cell::release(src).await;
-        Ok::<_, Errno>(cladefs_core::CellVersion {
-            tenant: cell_id.tenant,
-            cell: cell_id.id,
-            version: ver,
-        })
+        Ok::<_, Errno>((
+            cladefs_core::CellVersion { tenant: cell_id.tenant, cell: cell_id.id, version: ver },
+            first_extent,
+        ))
     })
     .unwrap();
     let restored_disk =
@@ -2466,6 +2471,32 @@ fn restores_are_of_the_capacity_they_ask_for() {
         after_guest_write.err().and_then(|e| e.errno()),
         Some(Errno::EEXIST),
         "guest write into grown disk must cause restore retry to fail with EEXIST"
+    );
+
+    // Review 423 #2629: freeing an inherited extent on a grown disk child without touching its
+    // `CLADEBLK` root must still cause a restore retry to fail with `EEXIST`.
+    let freed_dst = dir.path().join("disk-restored-freed");
+    let grown_for_free =
+        CellClient::connect_forked(&socket, &freed_dst, disk_version, 1 << 25).unwrap();
+    grown_for_free.free(first_disk_extent).unwrap();
+    grown_for_free.commit(None).unwrap();
+    drop(grown_for_free);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&freed_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let after_free = CellClient::connect_forked(&socket, &freed_dst, disk_version, 1 << 25);
+    assert_eq!(
+        after_free.err().and_then(|e| e.errno()),
+        Some(Errno::EEXIST),
+        "freeing an inherited extent on a grown disk must cause restore retry to fail with EEXIST"
     );
 
     // Review 421 #2618: a 32 MiB cell whose disk image was initialized to a smaller 16 MiB window

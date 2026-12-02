@@ -720,16 +720,46 @@ pub(super) async fn ensure_capacity(
 }
 
 /// Ownership-aware bucket + local deletion for a freshly forked cell whose post-fork setup (such
-/// as `OPEN_FORK` capacity growth) failed while the caller already holds `path` (review 421
-/// #2620). Tombstones and deletes the child head/reference in the bucket BEFORE removing `path`;
-/// if bucket resolution or deletion fails, leaves the local/tombstoned directory intact so a later
-/// retry or `DeleteCell` can finish retiring the bucket child rather than orphaning it.
+/// as `OPEN_FORK` capacity growth) failed while the caller already holds `path` (review 421 #2620,
+/// review 423 #2630).
+///
+/// Durably tombstones `store -> store.deleted` BEFORE attempting bucket deletion (and even if
+/// bucket resolution fails), so `local_cell::deleting_host(path)` is immediately true and
+/// `removed_if_unmade_on` can never blindly wipe the directory on retry/restart even if an earlier
+/// `close()` failed to remove the `unmade` marker.
 pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
-    let bucket = match bucket_of(daemon, path).await {
+    let bucket_res = bucket_of(daemon, path).await;
+    let tombstone_path = path.to_owned();
+    if let Err(err) = blocking(move || {
+        local_cell::commit_delete_host(&tombstone_path).map_err(|io| {
+            log::warn!("cladefsd: tombstoning failed fork at {}: {io:#}", tombstone_path.display());
+            // Best-effort clear of `unmade` if tombstoning failed so a restart does not erase the
+            // directory without bucket retirement (review 423 #2630).
+            if let Err(unmade_err) = host_fs::remove_file(tombstone_path.join("unmade"))
+                && unmade_err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "cladefsd: clearing unmade marker at {}: {unmade_err}",
+                    tombstone_path.display()
+                );
+            }
+            Errno::EIO
+        })
+    })
+    .await
+    {
+        log::warn!(
+            "cladefsd: leaving failed fork at {} intact after tombstone failure ({err})",
+            path.display()
+        );
+        return;
+    }
+    let bucket = match bucket_res {
         Ok(bucket) => bucket,
         Err(err) => {
             log::warn!(
-                "cladefsd: leaving failed fork at {} intact (resolving bucket failed: {err})",
+                "cladefsd: leaving tombstoned failed fork at {} for later bucket retirement \
+                 (resolving bucket failed: {err})",
                 path.display()
             );
             return;
@@ -739,8 +769,7 @@ pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
         cladefs_core::OpenCell::delete_on_outcome(&daemon.host, path, Some(&bucket)).await
     {
         log::warn!(
-            "cladefsd: deleting failed fork at {} (preserving local/tombstoned state for retry): \
-             {err:#}",
+            "cladefsd: deleting failed fork at {} (preserving tombstoned state for retry): {err:#}",
             path.display()
         );
     }
@@ -1673,6 +1702,16 @@ pub(super) async fn at_version(
         && open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
         && kept.open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
     {
+        // Only allow the O(1) equal-`Ref` subtree shortcut if `open_cell` still holds every
+        // extent in `kept.open_cell` at the same length; otherwise force full leaf verification
+        // so a raw `FREE` of an inherited extent is always caught (review 423 #2629).
+        let prune_equal_refs = match open_cell.holds_extents_of(&kept.open_cell) {
+            Ok(all_present) => all_present,
+            Err(errno) => {
+                release_held(kept).await;
+                return Err(errno);
+            }
+        };
         let src_cell = Arc::clone(&kept.open_cell);
         let dst_cell = Arc::clone(open_cell);
         let grown = blocking(move || {
@@ -1707,7 +1746,7 @@ pub(super) async fn at_version(
             if dst_size > capacity {
                 return Ok(false);
             }
-            dst_blocks.is_grown_from(&src_blocks).map_err(|err| {
+            dst_blocks.is_grown_from(&src_blocks, prune_equal_refs).map_err(|err| {
                 log::warn!("cladefsd: comparing grown disk image for retry check: {err:#}");
                 Errno::EIO
             })

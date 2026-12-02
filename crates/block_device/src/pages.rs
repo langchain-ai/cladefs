@@ -834,14 +834,17 @@ impl Pages {
     /// `self.size > source.size > 0`, every byte in `0..source.size` matches `source`, and every
     /// byte in `source.size..self.size` is zero (board 14805, review 421 #2619).
     ///
-    /// Identical `Ref` subtrees wholly inside `0..source.size` match in O(1) without reading data
-    /// blocks; rewritten nodes or chunks (from height growth or sparse compaction during resize)
-    /// are compared block-by-block.
+    /// When `prune_equal_refs` is true (caller already verified `dst` still holds every extent in
+    /// `source` at the same length, review 423 #2629), identical `Ref` subtrees wholly inside
+    /// `0..source.size` match in O(1) without reading data blocks. When false, every referenced
+    /// node and leaf block in `dst` is read and verified, mapping a missing/freed `dst` extent
+    /// (`NoExtent`) to `Ok(false)`.
     pub async fn is_grown_from(
         &self,
         dst_device: &dyn Device,
         source: &Pages,
         src_device: &dyn Device,
+        prune_equal_refs: bool,
     ) -> Result<bool, Error> {
         let bs = self.block_size();
         if bs != source.block_size() || source.size == 0 || self.size <= source.size {
@@ -855,6 +858,10 @@ impl Pages {
         if dst_height < src_height {
             return Ok(false);
         }
+
+        let is_no_extent = |err: &Error| {
+            err.chain().any(|cause| cause.downcast_ref::<storage_device::NoExtent>().is_some())
+        };
 
         async fn read_children(
             device: &dyn Device,
@@ -883,7 +890,11 @@ impl Pages {
                 break;
             };
             let count = child_count(&self.tree.counts, level, 0);
-            let children = read_children(dst_device, r, level, 0, count, bs).await?;
+            let children = match read_children(dst_device, r, level, 0, count, bs).await {
+                Ok(children) => children,
+                Err(err) if is_no_extent(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            };
             cur_dst = children.first().copied().flatten();
             for (slot, &child) in children.iter().enumerate().skip(1) {
                 if child.is_some() {
@@ -899,7 +910,8 @@ impl Pages {
             if src_ref.is_none() && dst_ref.is_none() {
                 continue;
             }
-            if src_ref == dst_ref
+            if prune_equal_refs
+                && src_ref == dst_ref
                 && let Some(span) = fanout.checked_pow(level)
                 && let Some(start_chunk) = index.checked_mul(span)
                 && let Some(end_chunk) = start_chunk.checked_add(span)
@@ -914,7 +926,11 @@ impl Pages {
                     src_buf.fill(0);
                 }
                 if let Some(r) = dst_ref {
-                    read_block(dst_device, r.extent, r.block, &mut dst_buf).await?;
+                    match read_block(dst_device, r.extent, r.block, &mut dst_buf).await {
+                        Ok(()) => {}
+                        Err(err) if is_no_extent(&err) => return Ok(false),
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     dst_buf.fill(0);
                 }
@@ -952,7 +968,11 @@ impl Pages {
             };
             let dst_children = match dst_ref {
                 Some(r) if dst_count > 0 => {
-                    read_children(dst_device, r, level, index, dst_count, bs).await?
+                    match read_children(dst_device, r, level, index, dst_count, bs).await {
+                        Ok(children) => children,
+                        Err(err) if is_no_extent(&err) => return Ok(false),
+                        Err(err) => return Err(err),
+                    }
                 }
                 _ => Vec::new(),
             };

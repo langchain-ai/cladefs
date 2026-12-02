@@ -2343,6 +2343,16 @@ impl OpenCell {
         Ok(held(&self.local).map_err(errno)? == held(&other.local).map_err(errno)?)
     }
 
+    /// Whether `self` still holds every extent `other` holds, at the same lengths (review 423
+    /// #2629): required before an O(1) equal-`Ref` subtree comparison may skip reading leaf
+    /// extents in `self`.
+    pub fn holds_extents_of(&self, other: &OpenCell) -> Result<bool> {
+        let mine: std::collections::HashSet<(ExtentId, u64)> =
+            self.local.extents().map_err(errno)?.into_iter().collect();
+        let theirs = other.local.extents().map_err(errno)?;
+        Ok(theirs.iter().all(|entry| mine.contains(entry)))
+    }
+
     /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free
     /// uncommitted, which a fork of the open cell as of that commit would not hold; as with its
     /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).
