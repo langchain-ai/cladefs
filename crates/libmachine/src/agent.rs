@@ -151,6 +151,46 @@ impl Write for Io<'_> {
     }
 }
 
+/// `Read` and `Write` over a link that re-checks an absolute `deadline` before
+/// every underlying read or write so a trickling peer making partial progress
+/// cannot renew its timeout budget (review 367 #2162).
+struct DeadlineIo<'a> {
+    link: &'a dyn Link,
+    default_timeout: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl DeadlineIo<'_> {
+    fn enforce(&self) -> io::Result<()> {
+        if let Some(dl) = self.deadline {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            }
+            let timeout = Some(self.default_timeout.map_or(left, |t| t.min(left)));
+            self.link.set_timeout(timeout)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for DeadlineIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.enforce()?;
+        self.link.read(buf)
+    }
+}
+
+impl Write for DeadlineIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.enforce()?;
+        self.link.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A request ID for a command: random, so that no two hosts or runs of one
 /// (a machine restored from a snapshot in another process) pick the same.
 fn request_id() -> u64 {
@@ -366,15 +406,45 @@ impl Session {
         write_frame(Io(&*self.link), frame).map_err(failure(what))
     }
 
+    fn send_with_deadline(
+        &self,
+        what: &str,
+        frame: &Frame,
+        default_timeout: Option<Duration>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<(), Failure> {
+        let io = DeadlineIo { link: &*self.link, default_timeout, deadline };
+        write_frame(io, frame).map_err(failure(what))
+    }
+
     /// The agent's next frame; the connection ending is a reset (the answer
     /// is not all in).
     fn recv(&self, what: &str) -> std::result::Result<Frame, Failure> {
         recv(&*self.link, what)
     }
+
+    fn recv_with_deadline(
+        &self,
+        what: &str,
+        default_timeout: Option<Duration>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Frame, Failure> {
+        recv_with_deadline(&*self.link, what, default_timeout, deadline)
+    }
 }
 
 fn recv(link: &dyn Link, what: &str) -> std::result::Result<Frame, Failure> {
-    match read_frame(Io(link)) {
+    recv_with_deadline(link, what, None, None)
+}
+
+fn recv_with_deadline(
+    link: &dyn Link,
+    what: &str,
+    default_timeout: Option<Duration>,
+    deadline: Option<Instant>,
+) -> std::result::Result<Frame, Failure> {
+    let io = DeadlineIo { link, default_timeout, deadline };
+    match read_frame(io) {
         Ok(Some(f)) => Ok(f),
         Ok(None) => Err(failure(what)(io::ErrorKind::UnexpectedEof.into())),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -419,19 +489,6 @@ fn remaining_until(
         return Err(Failure::Fatal(Error::TimedOut(format!("{what}: timed out"))));
     }
     Ok(Some(left))
-}
-
-fn apply_deadline(
-    link: &dyn Link,
-    what: &str,
-    default_timeout: Option<Duration>,
-    deadline: Option<Instant>,
-) -> std::result::Result<(), Failure> {
-    let timeout = match remaining_until(what, deadline)? {
-        Some(left) => Some(default_timeout.map_or(left, |t| t.min(left))),
-        None => default_timeout,
-    };
-    link.set_timeout(timeout).map_err(failure(what))
 }
 
 impl Agent {
@@ -505,10 +562,8 @@ impl Agent {
         let mut entropy = vec![0; RESEED_BYTES];
         crate::sys::getrandom(&mut entropy);
         let reseed = Frame::Reseed { generation, entropy };
-        apply_deadline(&*session.link, what, self.timeout, deadline)?;
-        session.send(what, &reseed)?;
-        apply_deadline(&*session.link, what, self.timeout, deadline)?;
-        match session.recv(what)? {
+        session.send_with_deadline(what, &reseed, self.timeout, deadline)?;
+        match session.recv_with_deadline(what, self.timeout, deadline)? {
             Frame::Done => {}
             Frame::Error { errno, message } => {
                 return Err(Failure::Fatal(Error::Agent(format!(
@@ -540,19 +595,20 @@ impl Agent {
             None => self.timeout.unwrap_or(CONNECT_TIMEOUT),
         };
         let link = self.dial.dial(self.port, connect_timeout).map_err(failure(what))?;
-        apply_deadline(&*link, what, self.timeout, deadline)?;
-        Io(&*link).write_all(&preamble()).map_err(failure(what))?;
-        apply_deadline(&*link, what, self.timeout, deadline)?;
+        if deadline.is_none() {
+            link.set_timeout(self.timeout).map_err(failure(what))?;
+        }
+        let mut io = DeadlineIo { link: &*link, default_timeout: self.timeout, deadline };
+        io.write_all(&preamble()).map_err(failure(what))?;
         let mut theirs = [0; 8];
-        Io(&*link).read_exact(&mut theirs).map_err(failure(what))?;
+        io.read_exact(&mut theirs).map_err(failure(what))?;
         check_preamble(&theirs).map_err(|e| {
             Failure::Fatal(Error::Agent(format!(
                 "{what}: the agent on vsock port {}: {e}",
                 self.port
             )))
         })?;
-        apply_deadline(&*link, what, self.timeout, deadline)?;
-        match recv(&*link, what)? {
+        match recv_with_deadline(&*link, what, self.timeout, deadline)? {
             Frame::Hello { instance, generation } => Ok(Session { link, instance, generation }),
             other => Err(unexpected(what, &other)),
         }
@@ -1131,10 +1187,13 @@ impl Process {
                     "{what}: the agent restarted, and with it the command's result is lost"
                 ))));
             }
-            apply_deadline(&*s.link, what, self.agent.timeout, deadline)?;
-            s.send(what, &Frame::Attach { id: self.id, stdout, stderr })?;
-            apply_deadline(&*s.link, what, self.agent.timeout, deadline)?;
-            let replay = match s.recv(what)? {
+            s.send_with_deadline(
+                what,
+                &Frame::Attach { id: self.id, stdout, stderr },
+                self.agent.timeout,
+                deadline,
+            )?;
+            let replay = match s.recv_with_deadline(what, self.agent.timeout, deadline)? {
                 Frame::Attached { stdin, signals } => {
                     if send_replay {
                         w.replay(stdin, signals).ok_or_else(|| {
@@ -1370,13 +1429,10 @@ impl Process {
         let send_release = match replay_result {
             Ok(()) => {
                 // A short wait for room: the agent reads its connection all along.
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    Err(io::ErrorKind::TimedOut.into())
-                } else {
-                    let _ = link.set_timeout(Some(left));
-                    write_frame(Io(&*link), &Frame::Release)
-                }
+                write_frame(
+                    DeadlineIo { link: &*link, default_timeout: None, deadline: Some(deadline) },
+                    &Frame::Release,
+                )
             }
             Err(e) => Err(e),
         };
@@ -1385,12 +1441,15 @@ impl Process {
             Err(e) if is_reset(&e) && !finished => {
                 self.reconnect_inner(&mut w, generation, e, false, Some(deadline))?;
                 if let Some((link, _)) = self.link()? {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(Error::TimedOut(format!("{}: release timed out", self.what)));
-                    }
-                    let _ = link.set_timeout(Some(left));
-                    write_frame(Io(&*link), &Frame::Release).map_err(|e| self.lost(e))?;
+                    write_frame(
+                        DeadlineIo {
+                            link: &*link,
+                            default_timeout: None,
+                            deadline: Some(deadline),
+                        },
+                        &Frame::Release,
+                    )
+                    .map_err(|e| self.lost(e))?;
                 }
                 Ok(())
             }
@@ -2364,20 +2423,33 @@ mod tests {
         }
 
         // 1. In-flight write without a timeout wakes and times out when set_write_timeout is set.
+        let (tx1, rx1) = std::sync::mpsc::channel();
         let s1 = stream.clone();
-        let writer = std::thread::spawn(move || (&*s1).write(&[1u8; 16]));
+        let writer = std::thread::spawn(move || {
+            let _ = tx1.send((&*s1).write(&[1u8; 16]));
+        });
         std::thread::sleep(Duration::from_millis(20));
         stream.set_write_timeout(Some(Duration::from_millis(40))).unwrap();
-        let err = writer.join().unwrap().unwrap_err();
+        let res1 = rx1.recv_timeout(Duration::from_secs(2));
+        if res1.is_err() {
+            stream.cancel();
+        }
+        let _ = writer.join();
+        let err = res1.expect("blocked write timed out waiting for set_write_timeout").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // 2. In-flight write with no timeout wakes immediately on Link::cancel (shutdown).
         stream.set_write_timeout(None).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
         let s2 = stream.clone();
-        let writer2 = std::thread::spawn(move || (&*s2).write(&[2u8; 16]));
+        let writer2 = std::thread::spawn(move || {
+            let _ = tx2.send((&*s2).write(&[2u8; 16]));
+        });
         std::thread::sleep(Duration::from_millis(20));
         stream.cancel();
-        let err2 = writer2.join().unwrap().unwrap_err();
+        let res2 = rx2.recv_timeout(Duration::from_secs(2));
+        let _ = writer2.join();
+        let err2 = res2.expect("blocked write timed out waiting for cancel").unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
     }
 
@@ -2493,5 +2565,135 @@ mod tests {
         }
         let _ = dropper.join();
         assert!(dropped_in_time, "Process::drop blocked indefinitely in release reconnect");
+    }
+
+    /// A `Link` that trickles one byte every `delay` (unless the active per-op timeout
+    /// expires sooner or `cancel` is called), modeling a slow peer that makes partial
+    /// progress during handshake (review 367 #2162).
+    struct TrickleHandshakeLink {
+        bytes: Vec<u8>,
+        delay: Duration,
+        state: Mutex<(usize, Option<Duration>, bool)>,
+        changed: Condvar,
+    }
+
+    impl Link for TrickleHandshakeLink {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            let timeout = st.1;
+            let start = Instant::now();
+            loop {
+                if st.2 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let elapsed = start.elapsed();
+                if let Some(t) = timeout
+                    && elapsed >= t
+                {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if elapsed >= self.delay {
+                    if st.0 >= self.bytes.len() {
+                        return Ok(0);
+                    }
+                    buf[0] = self.bytes[st.0];
+                    st.0 += 1;
+                    return Ok(1);
+                }
+                let until_byte = self.delay.saturating_sub(elapsed);
+                let wait = match timeout {
+                    Some(t) => until_byte.min(t.saturating_sub(elapsed)),
+                    None => until_byte,
+                };
+                st = self.changed.wait_timeout(st, wait).unwrap().0;
+            }
+        }
+
+        fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.state.lock().unwrap().1 = timeout;
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn cancel(&self) {
+            self.state.lock().unwrap().2 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct TrickleArcLink(Arc<TrickleHandshakeLink>);
+
+    impl Link for TrickleArcLink {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+        fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_timeout(timeout)
+        }
+        fn cancel(&self) {
+            self.0.cancel();
+        }
+    }
+
+    struct TrickleReconnectDial {
+        first: Mutex<Option<Box<dyn Link>>>,
+        second: Arc<TrickleHandshakeLink>,
+    }
+
+    impl Dial for TrickleReconnectDial {
+        fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+            if let Some(first) = self.first.lock().unwrap().take() {
+                return Ok(first);
+            }
+            Ok(Box::new(TrickleArcLink(self.second.clone())))
+        }
+    }
+
+    /// A replacement connection trickling 1 byte every 200ms (8 preamble + hello > 3s total)
+    /// must not renew the release budget on partial reads (review 367 #2162).
+    #[test]
+    fn release_reconnect_trickling_handshake_is_bounded() {
+        let exec_len =
+            8 + Frame::Exec { id: 0, request: Command::new("cat").request(true) }.encode().len();
+        let conn0 = FakeLink {
+            bytes: says(&[Frame::Started { pid: 9 }]),
+            pos: Mutex::new(0),
+            then: None,
+            writable: Some(exec_len),
+            written: Arc::new(Mutex::new(Vec::new())),
+            gate: None,
+            was_read: Condvar::new(),
+        };
+        let trickle = Arc::new(TrickleHandshakeLink {
+            bytes: says(&[Frame::Attached { stdin: 0, signals: 0 }]),
+            delay: Duration::from_millis(200),
+            state: Mutex::new((0, None, false)),
+            changed: Condvar::new(),
+        });
+        let dial = Arc::new(TrickleReconnectDial {
+            first: Mutex::new(Some(Box::new(conn0))),
+            second: trickle.clone(),
+        });
+        let a = Agent::with_dial(dial);
+        let p = a.spawn(&Command::new("cat")).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(p);
+            let _ = done_tx.send(());
+        });
+        let dropped_in_time = done_rx.recv_timeout(Duration::from_millis(1600)).is_ok();
+        if !dropped_in_time {
+            trickle.cancel();
+        }
+        let _ = dropper.join();
+        assert!(dropped_in_time, "trickling handshake renewed Process::drop budget past 1s");
     }
 }

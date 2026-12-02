@@ -578,28 +578,9 @@ fn extent_devices(
         .collect()
 }
 
-/// The host memory of the one region of RAM `mem` is, and its size. Refuses if `mem` is a
-/// `GuestRam` with `Backing::None` (`PROT_NONE`) holes so callers never dereference revoked pages
-/// (review 366 #2153).
-fn ram_host_of(mem: &backend::GuestMem) -> Result<(std::ptr::NonNull<u8>, usize)> {
-    match mem {
-        backend::GuestMem::Fixed(m) => {
-            use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
-            let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
-            let host = m.get_host_address(region.start_addr())?;
-            let host = std::ptr::NonNull::new(host).expect("RAM's host address");
-            Ok((host, region.len() as usize))
-        }
-        backend::GuestMem::Dynamic(ram) => {
-            if ram.has_no_access() {
-                return Err(Error::AccessRefused(
-                    "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
-                        .into(),
-                ));
-            }
-            Ok((ram.host(), ram.size()))
-        }
-    }
+enum SnapshotAfter<'a, T> {
+    Quiesced(&'a mut dyn FnMut() -> std::result::Result<T, String>),
+    WithRam(&'a mut dyn FnMut(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>),
 }
 
 impl Machine {
@@ -814,32 +795,53 @@ impl Machine {
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
     ) -> Result<()> {
-        self.snapshot_inner(path.as_ref(), options, false, |_| Ok(()))
+        self.snapshot_quiesced(path, options, || Ok(()))
+    }
+
+    /// [`snapshot_with`](Machine::snapshot_with), running `finish` once the snapshot state is
+    /// written while all devices remain quiesced, without exposing a raw host RAM pointer or
+    /// holding `GuestRam`'s lock across `finish`: for hole-aware persistence such as
+    /// [`MemoryBackend::persist`](crate::MemoryBackend::persist) that must wait for backend
+    /// remaps (review 367 #2166). Its failure fails the snapshot, dropping any extent snapshots
+    /// taken for it.
+    pub fn snapshot_quiesced<T>(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        options: &SnapshotOptions<'_>,
+        finish: impl FnOnce() -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        let mut finish = Some(finish);
+        self.snapshot_inner(
+            path.as_ref(),
+            options,
+            SnapshotAfter::Quiesced(&mut || finish.take().expect("called once")()),
+        )
     }
 
     /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
-    /// and size, once the state is written, before any device goes on: what its caller keeps of
-    /// RAM the snapshot holds none of ([`SnapshotRam::Kept`](crate::SnapshotRam::Kept)), a memory
-    /// cell's version or a diff, as of the state's moment. Its failure fails the snapshot, as one
-    /// of the state's would: what the extent store devices took for it dropped.
+    /// and size while holding `GuestRam`'s read lock (no `Backing::None` holes permitted and no
+    /// concurrent remaps until `ram` returns; review 367 #2165), once the state is written, before
+    /// any device goes on. Callers that remap RAM or wait for a memory backend persist should use
+    /// [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
     pub fn snapshot_with_ram<T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
         ram: impl FnOnce(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>,
     ) -> Result<T> {
-        self.snapshot_inner(path.as_ref(), options, true, |raw| {
-            let (host, size) = raw.expect("raw host RAM");
-            ram(host, size).map_err(Error::Snapshot)
-        })
+        let mut ram = Some(ram);
+        self.snapshot_inner(
+            path.as_ref(),
+            options,
+            SnapshotAfter::WithRam(&mut |host, size| ram.take().expect("called once")(host, size)),
+        )
     }
 
     fn snapshot_inner<T>(
         &mut self,
         path: &std::path::Path,
         options: &SnapshotOptions<'_>,
-        expose_ram: bool,
-        finish: impl FnOnce(Option<(std::ptr::NonNull<u8>, usize)>) -> Result<T>,
+        after: SnapshotAfter<'_, T>,
     ) -> Result<T> {
         if self.platform != Platform::Board {
             return Err(Error::Snapshot(
@@ -853,29 +855,77 @@ impl Machine {
                     .into(),
             ));
         }
+        // Preflight caller_data size before cloning or taking extent snapshots (review 367 #2171).
+        if options.caller_data.len() as u64 > crate::snapshot::MAX_STATE_LEN {
+            return Err(Error::Snapshot(format!(
+                "snapshot caller_data of {} bytes exceeds limit of {} bytes",
+                options.caller_data.len(),
+                crate::snapshot::MAX_STATE_LEN
+            )));
+        }
         let live = &self.live;
         let pci = live.pci.as_ref().expect("a board machine has a PCI bus");
         // The device thread waits until the state and RAM are written.
         let mut quiesced = pci.quiesce();
         let taken = (|| {
-            if expose_ram && live.vm.guest_memory().has_no_access() {
-                return Err(Error::Snapshot(
-                    "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
-                        .into(),
-                ));
+            let mem = live.vm.guest_memory();
+            let needs_full_ram = !matches!(options.ram, crate::SnapshotRam::Kept)
+                || matches!(after, SnapshotAfter::WithRam(_));
+            if needs_full_ram && mem.has_no_access() {
+                return Err(if matches!(after, SnapshotAfter::WithRam(_)) {
+                    Error::AccessRefused(
+                        "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
+                            .into(),
+                    )
+                } else {
+                    Error::Snapshot(
+                        "cannot write inline or split snapshot RAM while GuestRam has \
+                         Backing::None holes"
+                            .into(),
+                    )
+                });
             }
             let extent_stores = quiesced.take_snapshots(snapshot_mode(options))?;
-            let mut e = crate::snapshot::codec::Encoder::default();
+            let mut e =
+                crate::snapshot::codec::Encoder::capped(crate::snapshot::MAX_STATE_LEN as usize);
             self.encode_cpus(live, &mut e)?;
             quiesced.save(&mut e)?;
             let mut header = self.header(live.vm.memory_layout());
             header.extent_stores = extent_stores;
-            header.caller_data = options.caller_data.to_vec();
-            let state = e.finish();
-            let mem = live.vm.guest_memory();
-            mem.with_mapped(|m| crate::snapshot::write(path, &header, &state, m, options.ram))??;
-            let raw = if expose_ram { Some(ram_host_of(mem)?) } else { None };
-            finish(raw)
+            let state = e.finish_checked()?;
+            match after {
+                SnapshotAfter::Quiesced(finish) => {
+                    mem.with_mapped_and_holes(|m, has_holes| {
+                        if !matches!(options.ram, crate::SnapshotRam::Kept) && has_holes {
+                            return Err(Error::Snapshot(
+                                "cannot write inline or split snapshot RAM while GuestRam has \
+                                 Backing::None holes"
+                                    .into(),
+                            ));
+                        }
+                        crate::snapshot::write(
+                            path,
+                            &header,
+                            options.caller_data,
+                            &state,
+                            m,
+                            options.ram,
+                        )
+                    })??;
+                    finish().map_err(Error::Snapshot)
+                }
+                SnapshotAfter::WithRam(ram) => mem.with_mapped_and_raw_host(|m, host, size| {
+                    crate::snapshot::write(
+                        path,
+                        &header,
+                        options.caller_data,
+                        &state,
+                        m,
+                        options.ram,
+                    )?;
+                    ram(host, size).map_err(Error::Snapshot)
+                })?,
+            }
         })();
         quiesced.snapshots_done(taken.is_ok());
         taken
@@ -1113,11 +1163,11 @@ impl Machine {
         self.live.vm.memory_layout()
     }
 
-    /// The guest's RAM as this process maps it: its one region's host memory, which its guest
-    /// and devices change as the machine runs, a memory cell's snapshot reads (cladefs's
-    /// `MemoryCell::write_resident`) while it doesn't.
-    pub fn ram_host(&self) -> Result<(std::ptr::NonNull<u8>, usize)> {
-        ram_host_of(self.live.vm.guest_memory())
+    /// Runs `f` with the guest RAM's host pointer and size while holding `GuestRam`'s read lock
+    /// (refusing if any `Backing::None` hole is mapped), so callers cannot dereference revoked
+    /// pages across a concurrent remap (review 367 #2165).
+    pub fn with_ram_host<T>(&self, f: impl FnOnce(std::ptr::NonNull<u8>, usize) -> T) -> Result<T> {
+        self.live.vm.guest_memory().with_raw_host(f)
     }
 
     /// Copies `bytes` into guest RAM at guest physical address `addr`.

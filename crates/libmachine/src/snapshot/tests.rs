@@ -64,7 +64,7 @@ fn a_snapshot_reads_back_what_was_written() {
     let dir = Dir::new("reads-back");
     let path = dir.0.join("s");
     let mem_size = 8 << 20;
-    write(&path, &header(mem_size), b"the rest", &ram(mem_size), SnapshotRam::Inline).unwrap();
+    write(&path, &header(mem_size), b"", b"the rest", &ram(mem_size), SnapshotRam::Inline).unwrap();
     let s = Snapshot::open(&path).unwrap();
     assert_eq!(s.machine, header(mem_size));
     assert_eq!(s.config().vcpus, 2);
@@ -109,10 +109,10 @@ fn a_new_snapshot_replaces_the_old_file() {
     let dir = Dir::new("replaces");
     let path = dir.0.join("s");
     let mem_size = 4 << 20;
-    write(&path, &header(mem_size), b"", &ram(mem_size), SnapshotRam::Inline).unwrap();
+    write(&path, &header(mem_size), b"", b"", &ram(mem_size), SnapshotRam::Inline).unwrap();
     let old = std::fs::metadata(&path).unwrap().ino();
     let held = std::fs::File::open(&path).unwrap();
-    write(&path, &header(mem_size), b"again", &ram(mem_size), SnapshotRam::Inline).unwrap();
+    write(&path, &header(mem_size), b"", b"again", &ram(mem_size), SnapshotRam::Inline).unwrap();
     assert_ne!(std::fs::metadata(&path).unwrap().ino(), old);
     assert_eq!(held.metadata().unwrap().ino(), old);
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "no temporary file left");
@@ -130,7 +130,7 @@ fn other_versions_and_damaged_files_are_refused() {
     let dir = Dir::new("refused");
     let path = dir.0.join("s");
     let mem_size = 4 << 20;
-    write(&path, &header(mem_size), b"state", &ram(mem_size), SnapshotRam::Inline).unwrap();
+    write(&path, &header(mem_size), b"", b"state", &ram(mem_size), SnapshotRam::Inline).unwrap();
     let good = std::fs::read(&path).unwrap();
     let put = |bytes: &[u8]| {
         let p = dir.0.join("bad");
@@ -169,7 +169,7 @@ fn a_restore_for_another_machine_is_refused() {
     let dir = Dir::new("mismatch");
     let path = dir.0.join("s");
     let mem_size = 4 << 20;
-    write(&path, &header(mem_size), b"", &ram(mem_size), SnapshotRam::Inline).unwrap();
+    write(&path, &header(mem_size), b"", b"", &ram(mem_size), SnapshotRam::Inline).unwrap();
     let s = Snapshot::open(&path).unwrap();
     let config = s.config();
     let layout = |c: &MachineConfig| memory_layout(c.mem_size as u64);
@@ -342,7 +342,7 @@ fn snapshot_write_enforces_state_len_cap_without_clobbering_existing_files() {
 
     // Write a valid initial split snapshot.
     let initial = header(4 << 20);
-    write(&path, &initial, b"good", &mem, SnapshotRam::File(&ram_path)).unwrap();
+    write(&path, &initial, b"", b"good", &mem, SnapshotRam::File(&ram_path)).unwrap();
     let opened = Snapshot::open_split(&path, &ram_path).unwrap();
     assert_eq!(opened.state.as_slice(), b"good");
 
@@ -353,16 +353,49 @@ fn snapshot_write_enforces_state_len_cap_without_clobbering_existing_files() {
     let head_len = enc.finish().len();
     let max_state = vec![0x55u8; (MAX_STATE_LEN as usize) - head_len];
     let exact_path = dir.0.join("exact.snap");
-    write(&exact_path, &initial, &max_state, &mem, SnapshotRam::Kept).unwrap();
+    write(&exact_path, &initial, b"", &max_state, &mem, SnapshotRam::Kept).unwrap();
     let exact_opened = Snapshot::open_without_ram(&exact_path).unwrap();
     assert_eq!(exact_opened.state.len(), max_state.len());
 
     // One byte over MAX_STATE_LEN must fail before touching either existing file.
     let too_big = vec![0x55u8; (MAX_STATE_LEN as usize) - head_len + 1];
-    let err = write(&path, &initial, &too_big, &mem, SnapshotRam::File(&ram_path)).unwrap_err();
+    let err =
+        write(&path, &initial, b"", &too_big, &mem, SnapshotRam::File(&ram_path)).unwrap_err();
+    assert!(matches!(err, Error::Snapshot(_)), "expected Snapshot error, got {err:?}");
+
+    // Oversized caller_data is refused before encoding or copying (review 367 #2171).
+    let huge_caller = vec![0x77u8; (MAX_STATE_LEN as usize) + 1];
+    let err =
+        write(&path, &initial, &huge_caller, b"", &mem, SnapshotRam::File(&ram_path)).unwrap_err();
     assert!(matches!(err, Error::Snapshot(_)), "expected Snapshot error, got {err:?}");
 
     // Existing split snapshot remains intact and readable.
     let still_good = Snapshot::open_split(&path, &ram_path).unwrap();
     assert_eq!(still_good.state.as_slice(), b"good");
+}
+
+/// Genuine older version 6 snapshots whose checksummed state exceeded `MAX_STATE_LEN`
+/// (for instance via large `caller_data`) remain readable via bounded SHA-256 verification
+/// (review 367 #2164).
+#[test]
+fn genuine_legacy_v6_snapshot_over_max_state_len_stays_readable() {
+    let dir = Dir::new("legacy-large-v6");
+    let path = dir.0.join("legacy.snap");
+    let mut hdr = header(4 << 20);
+    hdr.caller_data = vec![0x42u8; (MAX_STATE_LEN as usize) + 4096];
+    write_crafted_snapshot(&path, &hdr, b"tail", 0);
+
+    let opened = Snapshot::open_without_ram(&path).unwrap();
+    assert_eq!(opened.caller_data().len(), (MAX_STATE_LEN as usize) + 4096);
+    assert!(opened.caller_data().iter().all(|&b| b == 0x42));
+    assert_eq!(opened.state.as_slice(), b"tail");
+}
+
+/// `Encoder::count` refuses lengths past `u32::MAX` cleanly via `finish_checked` instead of
+/// panicking (review 367 #2171).
+#[test]
+fn encoder_count_overflow_returns_snapshot_error_instead_of_panicking() {
+    let mut enc = Encoder::capped(1024);
+    enc.count((u32::MAX as usize) + 1);
+    assert!(matches!(enc.finish_checked(), Err(Error::Snapshot(_))));
 }

@@ -346,7 +346,11 @@ impl VsockStream {
     /// How long a read waits before failing with `TimedOut` (`None`:
     /// forever). Zero is refused, as for a `TcpStream`.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.read_timeout.store(to_nanos(timeout)?, Ordering::Relaxed);
+        let nanos = to_nanos(timeout)?;
+        // Hold `shared.state` across store + notify so a concurrent waiter in `wait_dynamic`
+        // cannot miss the notification after reading the old timeout (review 367 #2161).
+        let _state = self.shared.lock();
+        self.read_timeout.store(nanos, Ordering::Relaxed);
         self.shared.notify();
         Ok(())
     }
@@ -354,7 +358,11 @@ impl VsockStream {
     /// How long a write (or flush) waits for the guest's credit before
     /// failing with `TimedOut` (`None`: forever).
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.write_timeout.store(to_nanos(timeout)?, Ordering::Relaxed);
+        let nanos = to_nanos(timeout)?;
+        // Hold `shared.state` across store + notify so a concurrent waiter in `wait_dynamic`
+        // cannot miss the notification after reading the old timeout (review 367 #2161).
+        let _state = self.shared.lock();
+        self.write_timeout.store(nanos, Ordering::Relaxed);
         self.shared.notify();
         Ok(())
     }

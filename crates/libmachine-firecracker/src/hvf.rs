@@ -545,19 +545,13 @@ impl Vmm {
             SnapshotOptions { ram, for_migration: create.for_migration, caller_data: &kept };
         let backend = &mut self.backend;
         // The memory as of the state's moment, the devices held meanwhile: none writes it.
-        let made = self.machine.snapshot_with_ram(&create.snapshot, &options, |base, _size| {
+        // Each backend operation manages its own scoped `GuestRam` read lock (review 367 #2165/#2166).
+        let made = self.machine.snapshot_quiesced(&create.snapshot, &options, || {
             match (&create.memory, backend) {
                 (MemoryTo::Backend, Some(backend)) => backend.persist().map(Some),
-                (MemoryTo::File(_), Some(backend)) => {
-                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
-                    unsafe { backend.snapshotted(base) };
-                    Ok(None)
-                }
+                (MemoryTo::File(_), Some(backend)) => backend.snapshotted().map(|()| None),
                 (MemoryTo::File(_), None) => Ok(None),
-                (MemoryTo::Diff(path), Some(backend)) => {
-                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
-                    unsafe { backend.write_diff(base, path) }.map(|()| None)
-                }
+                (MemoryTo::Diff(path), Some(backend)) => backend.write_diff(path).map(|()| None),
                 (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
             }
         });

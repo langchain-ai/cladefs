@@ -563,6 +563,7 @@ impl<H: HostNet> Stack<H> {
                     || tcp.rst()
                     || tcp.fin()
                     || tcp_repr.src_port == 0
+                    || tcp_repr.max_seg_size == Some(0)
                 {
                     return Disposition::Drop;
                 }
@@ -2229,6 +2230,23 @@ mod tests {
             tcp.fill_checksum(&src, &dst);
         }
         s.guest_frame(bad_tcp_opt);
+
+        // Zero-MSS TCP option (kind=2, len=4, value=0): TcpRepr::parse accepts it, but smoltcp's
+        // listening socket rejects max_seg_size == Some(0) in Socket::process (review 367 #2163).
+        let mut zero_mss = syn(40001, GATEWAY_ADDR, port);
+        zero_mss[14 + 20 + 20] = 2;
+        zero_mss[14 + 20 + 21] = 4;
+        zero_mss[14 + 20 + 22] = 0;
+        zero_mss[14 + 20 + 23] = 0;
+        {
+            let mut eth = EthernetFrame::new_checked(&mut zero_mss).unwrap();
+            let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).unwrap();
+            let src = ip.src_addr().into();
+            let dst = ip.dst_addr().into();
+            let mut tcp = TcpPacket::new_checked(ip.payload_mut()).unwrap();
+            tcp.fill_checksum(&src, &dst);
+        }
+        s.guest_frame(zero_mss);
 
         s.poll(g.tick());
         assert!(s.connection_ids().is_empty(), "malformed SYNs must not open host connections");

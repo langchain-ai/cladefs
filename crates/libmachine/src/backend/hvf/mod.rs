@@ -109,10 +109,70 @@ impl GuestMem {
         }
     }
 
+    pub(crate) fn with_mapped_and_holes<R>(
+        &self,
+        f: impl FnOnce(&GuestMemoryMmap, bool) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(mem) => Ok(f(mem, false)),
+            Self::Dynamic(ram) => ram.with_mapped_mem_and_holes(f),
+        }
+    }
+
+    pub(crate) fn with_raw_host<R>(
+        &self,
+        f: impl FnOnce(std::ptr::NonNull<u8>, usize) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(m) => {
+                use vm_memory::GuestMemoryRegion as _;
+                let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
+                let host = m.get_host_address(region.start_addr())?;
+                let host = std::ptr::NonNull::new(host).expect("RAM's host address");
+                Ok(f(host, region.len() as usize))
+            }
+            Self::Dynamic(ram) => ram.with_raw_host(f),
+        }
+    }
+
+    pub(crate) fn with_mapped_and_raw_host<R>(
+        &self,
+        f: impl FnOnce(&GuestMemoryMmap, std::ptr::NonNull<u8>, usize) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(m) => {
+                use vm_memory::GuestMemoryRegion as _;
+                let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
+                let host = m.get_host_address(region.start_addr())?;
+                let host = std::ptr::NonNull::new(host).expect("RAM's host address");
+                Ok(f(m, host, region.len() as usize))
+            }
+            Self::Dynamic(ram) => ram.with_mapped_and_raw_host(f),
+        }
+    }
+
     pub(crate) fn has_no_access(&self) -> bool {
         match self {
             Self::Fixed(_) => false,
             Self::Dynamic(ram) => ram.has_no_access(),
+        }
+    }
+
+    /// Collects up to `limit` whole-host-page mapped subranges of `addr..end` using range-local
+    /// lookup and returns the guest address to resume from (`end` when complete; review 367 #2170).
+    pub(crate) fn collect_discards_batch(
+        &self,
+        addr: u64,
+        end: u64,
+        page: u64,
+        limit: usize,
+        out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
+    ) -> u64 {
+        match self {
+            Self::Dynamic(ram) => ram.collect_discards_batch(addr, end, page, limit, out),
+            Self::Fixed(mem) => crate::devices::virtio::balloon::collect_discards_batch_mmap(
+                mem, addr, end, page, limit, out,
+            ),
         }
     }
 }

@@ -48,7 +48,7 @@ pub(crate) mod codec;
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -117,7 +117,12 @@ fn kind_of(code: u8) -> Result<RegionKind> {
 }
 
 impl MachineHeader {
+    #[cfg(test)]
     pub(crate) fn encode(&self, e: &mut Encoder) {
+        self.encode_with_caller_data(e, &self.caller_data);
+    }
+
+    pub(crate) fn encode_with_caller_data(&self, e: &mut Encoder, caller_data: &[u8]) {
         e.str(&self.cpu_fingerprint);
         e.u32(self.vcpus);
         e.u64(self.mem_size);
@@ -141,7 +146,7 @@ impl MachineHeader {
             e.bytes(&store.encode());
             e.bool(store.config.disk);
         }
-        e.bytes(&self.caller_data);
+        e.bytes(caller_data);
     }
 
     pub(crate) fn decode(d: &mut Decoder<'_>) -> Result<Self> {
@@ -210,9 +215,10 @@ fn validate_layout(layout: &MemoryLayout) -> Result<()> {
     Ok(())
 }
 
-/// Upper bound on encoded snapshot state size (`state_len`) enforced by both writer and reader
-/// before allocating or replacing snapshot files (board 15100).
-const MAX_STATE_LEN: u64 = 16 << 20;
+/// Upper bound on newly written encoded snapshot state size (`state_len`), and the fast-path
+/// threshold below which `Snapshot::open_parts` reads state in a single pass before verifying
+/// its SHA-256 (board 15100, review 367 #2164/#2171).
+pub(crate) const MAX_STATE_LEN: u64 = 16 << 20;
 
 /// Where each RAM region of `layout` goes in the file, from `ram_offset`.
 pub(crate) fn ram_offsets(
@@ -269,27 +275,28 @@ pub enum SnapshotRam<'a> {
     Kept,
 }
 
-/// Writes a snapshot of a machine: `machine` and `state` (encoded by the
+/// Writes a snapshot of a machine: `machine`, `caller_data`, and `state` (encoded by the
 /// machine), and the guest's RAM from `mem`, where `ram` says. Every vCPU is
 /// stopped and nothing writes guest memory while this runs.
 pub(crate) fn write(
     path: &Path,
     machine: &MachineHeader,
+    caller_data: &[u8],
     state: &[u8],
     mem: &GuestMemoryMmap,
     ram: SnapshotRam<'_>,
 ) -> Result<()> {
     validate_layout(&machine.layout)?;
-    let mut head = Encoder::default();
-    machine.encode(&mut head);
-    let mut all = head.finish();
-    all.extend_from_slice(state);
-    if all.len() as u64 > MAX_STATE_LEN {
+    let preflight = (caller_data.len() as u64).checked_add(state.len() as u64);
+    if preflight.is_none_or(|n| n > MAX_STATE_LEN) {
         return Err(Error::Snapshot(format!(
-            "snapshot state of {} bytes exceeds limit of {MAX_STATE_LEN} bytes",
-            all.len()
+            "snapshot state exceeds limit of {MAX_STATE_LEN} bytes"
         )));
     }
+    let mut enc = Encoder::capped(MAX_STATE_LEN as usize);
+    machine.encode_with_caller_data(&mut enc, caller_data);
+    enc.raw_tail(state);
+    let all = enc.finish_checked()?;
     let (ram_offset, regions) = match ram {
         SnapshotRam::Inline => {
             let at = (HEADER_LEN as u64)
@@ -330,7 +337,8 @@ pub(crate) fn write(
 }
 
 /// Writes guest RAM from `mem` into `file` where `regions` say, and sizes the file to their end.
-/// Regions absent from `mem` (such as `Backing::None` holes) are left sparse.
+/// Callers guarantee `mem` has no `Backing::None` holes before writing inline or split RAM
+/// (review 367 #2167).
 fn write_ram(
     file: &File,
     mem: &GuestMemoryMmap,
@@ -499,17 +507,41 @@ impl Snapshot {
         let file_len = file.metadata().map_err(io)?.len();
         let inline = ram_offset != 0;
         let state_end = (HEADER_LEN as u64).checked_add(state_len);
-        if state_len > MAX_STATE_LEN
-            || state_end.is_none_or(|end| end > file_len || (inline && end > ram_offset))
-        {
+        if state_end.is_none_or(|end| end > file_len || (inline && end > ram_offset)) {
             return Err(not_a_snapshot(path, "its header is damaged"));
         }
-        let mut state = vec![0; state_len as usize];
-        file.read_exact(&mut state)
-            .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
-        if Sha256::digest(&state)[..] != header[32..64] {
-            return Err(not_a_snapshot(path, "its state's checksum does not match"));
-        }
+        let mut state = if state_len <= MAX_STATE_LEN {
+            let mut state = vec![0; state_len as usize];
+            file.read_exact(&mut state)
+                .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
+            if Sha256::digest(&state)[..] != header[32..64] {
+                return Err(not_a_snapshot(path, "its state's checksum does not match"));
+            }
+            state
+        } else {
+            // Retain readability for genuine older v6 snapshots whose state exceeded
+            // `MAX_STATE_LEN`, while verifying the SHA-256 in bounded 64 KiB chunks before
+            // allocating so untrusted/sparse headers cannot exhaust memory (board 15100,
+            // review 367 #2164).
+            verify_state_hash(&mut file, path, state_len, &header[32..64])?;
+            let len = usize::try_from(state_len)
+                .map_err(|_| not_a_snapshot(path, "its header is damaged"))?;
+            file.seek(SeekFrom::Start(HEADER_LEN as u64)).map_err(io)?;
+            let mut state = Vec::new();
+            state.try_reserve_exact(len).map_err(|_| {
+                Error::Snapshot(format!(
+                    "{}: state of {len} bytes exceeds available memory",
+                    path.display()
+                ))
+            })?;
+            state.resize(len, 0);
+            file.read_exact(&mut state)
+                .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
+            if Sha256::digest(&state)[..] != header[32..64] {
+                return Err(not_a_snapshot(path, "its state's checksum does not match"));
+            }
+            state
+        };
         let mut d = Decoder::new(&state);
         let machine = MachineHeader::decode(&mut d)?;
         let machine_len = state.len() - d.remaining();
@@ -758,6 +790,31 @@ fn extent_store(state: &virtio_extent::persist::State) -> ExtentStore {
         stream_port: config.stream.as_ref().map(|stream| stream.port),
         disk: config.disk,
     }
+}
+
+fn verify_state_hash(
+    file: &mut File,
+    path: &Path,
+    mut remaining: u64,
+    expected: &[u8],
+) -> Result<()> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = match file.read(&mut buf[..want]) {
+            Ok(0) => return Err(not_a_snapshot(path, "it ends inside its state")),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => return Err(Error::Io { path: path.to_owned(), source }),
+        };
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    if hasher.finalize()[..] != *expected {
+        return Err(not_a_snapshot(path, "its state's checksum does not match"));
+    }
+    Ok(())
 }
 
 fn not_a_snapshot(path: &Path, why: &str) -> Error {
