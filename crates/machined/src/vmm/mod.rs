@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use crate::proto;
 
 #[cfg(target_os = "linux")]
-mod cgroup;
+pub(crate) mod cgroup;
 #[cfg(target_os = "linux")]
 mod fc_http;
 #[cfg(target_os = "linux")]
@@ -82,12 +82,15 @@ pub(crate) struct StartContext {
     pub(crate) images: PathBuf,
     #[cfg(target_os = "linux")]
     pub(crate) state: PathBuf,
+    #[cfg(not(target_os = "linux"))]
     pub(crate) cladefs_socket: PathBuf,
     pub(crate) vsock_socket: PathBuf,
     #[cfg(target_os = "linux")]
     pub(crate) cladefs: libcladefs::Daemon,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub(crate) allow_ungoverned_cgroup: bool,
 }
 
 #[cfg(target_os = "linux")]

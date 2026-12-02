@@ -36,6 +36,11 @@ pub struct Config {
     /// `/sys/fs/cgroup/machined-vms`). Ignored on macOS.
     #[cfg(target_os = "linux")]
     pub cgroup_base: Option<PathBuf>,
+    /// Explicitly allow starting Linux Firecracker VMs without per-VM cgroup v2 placement (e.g.
+    /// unprivileged dev/test runs). Default `false`: cgroup placement fails hard so VMs never
+    /// silently run outside `cladefsd`'s TMO+zram governor.
+    #[cfg(target_os = "linux")]
+    pub allow_ungoverned_cgroup: bool,
 }
 
 /// cladefs's daemon's configuration: cladefsd's TOML (`cladefsd --config`), or built.

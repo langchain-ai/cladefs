@@ -60,7 +60,13 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   beside `machined`, `PATH`, or `/usr/local/bin/firecracker`; `machined-vm` beside `machined` on
   macOS).
 - `--cgroup-base PATH` (Linux only): base directory under `/sys/fs/cgroup` for per-VM cgroup v2
-  leaves (defaults to `/sys/fs/cgroup/machined-vms`).
+  leaves (defaults to `/sys/fs/cgroup/machined-vms`). Placement fails hard by default so VMs never
+  silently run outside `cladefsd`'s TMO+zram governor; pass `--allow-ungoverned-cgroup` to opt out
+  in unprivileged dev/test environments.
+- Linux snapshots with backend-served `pmem` DAX require a caller-owned `memory_backend_socket`
+  (`ServeMemory`); `SnapshotMachine` writes `<snapshot_path>.machined-meta.json` beside
+  `snapshot_path` so `RestoreMachine` enforces matching `cpu_fingerprint` and network contracts
+  before resuming any vCPU.
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`):
   its disks, bucket, KMS and memory budget. Unless given, one local disk in `<state>/cladefs`
   with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made
@@ -134,7 +140,7 @@ suspensions and balloon targets, which hotbed never called.
 | `src/checks.rs` | Every request's checks, once, where it enters |
 | `src/service.rs` | The gRPC service |
 | `src/machines.rs` | Machines by name: their lifecycle, state and console |
-| `src/vmm.rs` | The one seam over a machine's VM: its helper process, started and spoken to |
+| `src/vmm/` | The one seam over a machine's VM: Linux Firecracker (`firecracker.rs`, `fc_http.rs`, `cgroup.rs`, `net_linux.rs`) and macOS `machined-vm` helper (`hvf.rs`) |
 | `src/helper/` | The helper process (`src/bin/machined-vm.rs`): a machine's VM, its run thread, its vsock socket |
 | `src/vsock.rs` | The vsock socket, Firecracker's protocol |
 | `src/console.rs` | The console kept with offsets |

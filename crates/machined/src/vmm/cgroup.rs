@@ -8,7 +8,10 @@
 //!
 //! Each VM is placed in a leaf directory outside `machined`'s own cgroup (because `cladefsd`'s
 //! governor intentionally skips its own cgroup and ancestors) with `+memory` enabled and
-//! `memory.swap.max` left unrestricted. On VM teardown the empty leaf directory is removed.
+//! `memory.swap.max` left unrestricted. Placement fails hard by default unless the operator
+//! explicitly opted into `allow_ungoverned_cgroup` (`--allow-ungoverned-cgroup`). On VM teardown
+//! the empty leaf directory is removed, and stale empty leaves from a previous crash are swept on
+//! `machined` startup.
 
 use std::fs;
 use std::io;
@@ -28,15 +31,34 @@ pub(crate) struct VmCgroup {
 }
 
 impl VmCgroup {
+    /// Sweeps stale empty per-VM leaf directories left under `base_override` (or
+    /// `/sys/fs/cgroup/machined-vms`) by an earlier crashed `machined` instance. Non-empty leaves
+    /// (still holding live processes) are untouched (`rmdir` fails with `EBUSY`).
+    pub(crate) fn sweep_stale_leaves(base_override: Option<&Path>) {
+        let base = match base_override {
+            Some(p) => p.to_path_buf(),
+            None => Path::new(CGROUP_ROOT).join(DEFAULT_BASE_NAME),
+        };
+        let Ok(entries) = fs::read_dir(&base) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+
     /// Places `pid` into its own cgroup v2 leaf under `base_override` (or
     /// `/sys/fs/cgroup/machined-vms` by default).
     ///
-    /// Returns `Ok(Some(VmCgroup))` when placement succeeded with an active memory controller,
-    /// `Ok(None)` when the host environment does not permit cgroup v2 creation (e.g. unprivileged
-    /// unit tests) after logging a warning, and `Err` only if an explicit `base_override` was
-    /// configured and failed.
+    /// Fails hard whenever placement or `+memory` / PSI verification fails, unless
+    /// `allow_ungoverned` is explicitly `true` (and no explicit `base_override` was requested), in
+    /// which case it logs a warning and returns `Ok(None)`.
     pub(crate) fn attach(
         base_override: Option<&Path>,
+        allow_ungoverned: bool,
         machine_name: &str,
         pid: u32,
     ) -> Result<Option<Self>, String> {
@@ -47,25 +69,26 @@ impl VmCgroup {
         };
         match attach_inner(&base, machine_name, pid) {
             Ok(cg) => Ok(Some(cg)),
-            Err(err) if explicit => Err(format!(
-                "placing VM {machine_name:?} (pid {pid}) into cgroup {}: {err}",
-                base.display()
-            )),
-            Err(err) => {
+            Err(err) if allow_ungoverned && !explicit => {
                 log::warn!(
                     "machined: could not place VM {machine_name:?} (pid {pid}) into per-VM cgroup \
-                     v2 leaf under {} (TMO+zram proactive reclaim inactive for this VM): {err}",
+                     v2 leaf under {} (running ungoverned per --allow-ungoverned-cgroup): {err}",
                     base.display()
                 );
                 Ok(None)
             }
+            Err(err) => Err(format!(
+                "placing VM {machine_name:?} (pid {pid}) into cgroup {}: {err} \
+                 (pass --allow-ungoverned-cgroup to run without TMO+zram per-VM reclaim)",
+                base.display()
+            )),
         }
     }
 
     /// Removes the leaf cgroup directory (best effort; retries briefly while the kernel reaps the
     /// exiting task from `cgroup.procs`).
     pub(crate) fn cleanup(&self) {
-        for _ in 0..10 {
+        for _ in 0..20 {
             match fs::remove_dir(&self.path) {
                 Ok(()) => return,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return,
@@ -139,12 +162,8 @@ fn attach_inner(base: &Path, machine_name: &str, pid: u32) -> io::Result<VmCgrou
         }
     }
     fs::create_dir_all(&leaf)?;
-    // Move Firecracker into the leaf cgroup.
-    if let Err(e) = fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")) {
-        let _ = fs::remove_dir(&leaf);
-        return Err(e);
-    }
-    // Verify the memory controller and PSI are active on this leaf.
+    // Verify the memory controller and PSI are active BEFORE migrating `pid` into the leaf, so on
+    // failure the empty leaf can be removed immediately without stranding an occupied directory.
     if !leaf.join("memory.current").exists() || !leaf.join("memory.pressure").exists() {
         let _ = fs::remove_dir(&leaf);
         return Err(io::Error::new(
@@ -154,6 +173,11 @@ fn attach_inner(base: &Path, machine_name: &str, pid: u32) -> io::Result<VmCgrou
                 leaf.display()
             ),
         ));
+    }
+    // Move Firecracker into the verified leaf cgroup.
+    if let Err(e) = fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")) {
+        let _ = fs::remove_dir(&leaf);
+        return Err(e);
     }
     Ok(VmCgroup { path: leaf })
 }

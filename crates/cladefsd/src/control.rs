@@ -625,15 +625,52 @@ struct MemoryServed {
     diff_files: Vec<PathBuf>,
 }
 
+/// Handle to an active `ServeMemory` listener/session started by [`Daemon::serve_memory_cell`].
+/// Allows an embedder (such as `machined`) to cancel an unconnected listener on startup failure or
+/// wait for the serving thread to drop its open cell reference before deleting an ephemeral cell.
+pub struct ServedMemory {
+    socket: PathBuf,
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl ServedMemory {
+    /// Cancels an unconnected `ServeMemory` listener (by briefly connecting and closing the socket
+    /// to wake `accept`), joins its serving thread so the open cell reference is dropped, and
+    /// unlinks the socket path if still present.
+    pub fn abort_and_join(&mut self) {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        {
+            if self.handle.is_some() {
+                let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    /// Waits for the `ServeMemory` serving thread to finish (once the connected VM process has
+    /// exited) so its open cell reference is guaranteed dropped before deleting the cell.
+    pub fn join(&mut self) {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
 /// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
 /// connects as `served` says (`ServeMemory`, board 14698): held as its writer, then listened for.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-async fn serve_memory(
+async fn serve_memory_handle(
     daemon: &Arc<Daemon>,
     tenant: u64,
     cell_dir: &Path,
     served: MemoryServed,
-) -> Result<ServeMemoryResponse, Errno> {
+) -> Result<ServedMemory, Errno> {
     let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline, diff_files } =
         served;
     let owner = match tenant {
@@ -669,9 +706,32 @@ async fn serve_memory(
         ..defaults
     };
     // It serves until the VM process goes, and says how that went.
+    let socket_copy = socket.clone();
     let listening = crate::memory_backend::Listening { listener, socket };
-    drop(crate::memory_backend::serve_with_diffs(listening, owner, embedded, limits, diffs));
+    let handle = crate::memory_backend::serve_with_diffs(listening, owner, embedded, limits, diffs);
+    Ok(ServedMemory { socket: socket_copy, handle: Some(handle) })
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+async fn serve_memory(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    cell_dir: &Path,
+    served: MemoryServed,
+) -> Result<ServeMemoryResponse, Errno> {
+    drop(serve_memory_handle(daemon, tenant, cell_dir, served).await?);
     Ok(ServeMemoryResponse {})
+}
+
+/// cladefs: no VM's memory is served outside Linux and macOS, nor in the simulation.
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+async fn serve_memory_handle(
+    _: &Arc<Daemon>,
+    _: u64,
+    _: &std::path::Path,
+    _: MemoryServed,
+) -> Result<ServedMemory, Errno> {
+    Err(Errno::ENOTSUP)
 }
 
 /// cladefs: no VM's memory is served outside Linux and macOS, nor in the simulation.
@@ -957,14 +1017,16 @@ impl Daemon {
     }
 
     /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
-    /// `tenant` on the daemon's managed disk pool (zero bucket uploads).
+    /// `tenant` on the daemon's managed disk pool (zero bucket uploads), preserving the exact
+    /// underlying [`Errno`] on failure.
     pub async fn create_ephemeral_memory_cell(
         self: &Arc<Self>,
         tenant: u64,
         capacity: u64,
     ) -> Result<cladefs_core::CellId, Errno> {
-        room_for_a_cell(self).map_err(|_| Errno::ENOSPC)?;
-        let (disk, staging) = stage_for(self, tenant).await.map_err(|_| Errno::EIO)?;
+        room_for_a_cell(self).map_err(|s| errno(&s).unwrap_or(Errno::ENOMEM))?;
+        let (disk, staging) =
+            stage_for(self, tenant).await.map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
         let made = match cells::create(
             self,
             staging.clone(),
@@ -980,19 +1042,23 @@ impl Daemon {
                 return Err(err);
             }
         };
-        commit_staged(self, disk, made, staging).await.map_err(|_| Errno::EIO)?;
+        commit_staged(self, disk, made, staging)
+            .await
+            .map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
         Ok(made)
     }
 
     /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
-    /// at `socket`, accessible to `(uid, gid)`.
+    /// at `socket`, accessible to `(uid, gid)`, returning a [`ServedMemory`] handle that lets the
+    /// caller cancel an unconnected listener or wait for its open cell reference to drop before
+    /// deleting an ephemeral cell.
     pub async fn serve_memory_cell(
         self: &Arc<Self>,
         cell: cladefs_core::CellId,
         socket: PathBuf,
         uid: u32,
         gid: u32,
-    ) -> Result<(), Errno> {
+    ) -> Result<ServedMemory, Errno> {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
@@ -1005,7 +1071,7 @@ impl Daemon {
             persist_deadline: None,
             diff_files: Vec::new(),
         };
-        serve_memory(self, cell.tenant, &cell_dir, served).await.map(|_| ())
+        serve_memory_handle(self, cell.tenant, &cell_dir, served).await
     }
 
     /// Deletes the managed cell `cell` from this host (and its bucket if persistent).

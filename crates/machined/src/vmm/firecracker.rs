@@ -4,183 +4,347 @@
 
 //! Linux Firecracker VMM backend for `machined`.
 //!
-//! Spawns `firecracker --api-sock <sock> --enable-pci` directly (zero wrapper helper process per
-//! VM), places the Firecracker child in its own cgroup v2 leaf so `machined`'s embedded `cladefsd`
-//! TMO+zram governor automatically reclaims cold pages, configures `F_DISK` XFS-DAX (`cladefs` +
+//! Spawns `firecracker` directly (`--api-sock`, `--enable-pci`), places each VM into its own
+//! cgroup v2 leaf ([`super::cgroup`]) for `cladefsd`'s TMO+zram governor, isolates each VM in an
+//! anonymous `CLONE_NEWNET` network namespace with a cell-scoped `cladefsd` Unix socket, enforces
+//! `vsock_listen_ports` via private allowlist symlinks, configures `F_DISK` XFS-DAX (`cladefs` +
 //! backend-served `pmem` + `Mappings` memory backend), optional `virtio-balloon`
-//! (`free_page_reporting: true`, `deflate_on_oom: true`), and optional TAP + `machine_net`
-//! userspace egress-policy networking.
+//! (`free_page_reporting: true`), optional userspace TAP networking ([`super::net_linux`]), and
+//! full `PauseMachine` / `ResumeMachine` / `SnapshotMachine` / `ReleaseCells` / `ReopenCells` /
+//! `RestoreMachine` over Firecracker's HTTP/Unix API ([`super::fc_http`]).
 
+use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use libcladefs::CellId;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
+use tokio::process::Child;
 use tokio::sync::{Mutex, watch};
-use tonic::Status;
+use tonic::{Code, Status};
 
-use crate::checks::{self, CLADEFS_STREAM_PORT, DAX_ALIGN, ROOT_TAG};
+use crate::checks;
 use crate::proto;
 use crate::vmm::cgroup::VmCgroup;
 use crate::vmm::fc_http;
 use crate::vmm::net_linux::LinuxNetwork;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
 
-/// Default timeout for Firecracker control-plane HTTP calls (config, pause, resume).
+/// Default Firecracker vsock guest CID (Firecracker isolates each VM's vsock to its own UDS).
+const GUEST_VSOCK_CID: u32 = 3;
+/// Default `F_DISK` stream port used by cladefs Firecracker `cladefs` devices.
+const CLADEFS_VSOCK_PORT: u32 = 0x4658_0000;
+/// Alignment for backend-served `pmem` DAX windows (2 MiB).
+const DAX_ALIGN: u64 = 2 << 20;
+/// Timeout waiting for Firecracker to create its API Unix socket after spawn.
+const SOCKET_WAIT: Duration = Duration::from_secs(10);
+/// Timeout for ordinary Firecracker REST calls.
 const API_TIMEOUT: Duration = Duration::from_secs(30);
-/// Timeout for Firecracker snapshot create/load calls (may persist or load guest memory).
+/// Timeout for snapshot create/load (persisting/mapping guest RAM).
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
-/// Maximum time to wait for Firecracker to bind its Unix API socket after spawn.
-const API_SOCK_WAIT: Duration = Duration::from_secs(10);
+/// Grace window after `SIGTERM` before `SIGKILL` when stopping a VM.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Firecracker exit codes defined by cladefs's Firecracker build.
-const EXIT_CLADEFSD_LOST: i32 = 158;
-const EXIT_DAX_FAULT: i32 = 159;
+static NEXT_VM_SEQ: AtomicU64 = AtomicU64::new(1);
 
-static NEXT_FC_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Resolves the default `firecracker` binary on Linux:
-/// 1. `firecracker` beside `machined`,
-/// 2. `firecracker` on `PATH`,
-/// 3. `/usr/local/bin/firecracker`.
+/// Default VMM binary on Linux: `firecracker` beside `machined`, on `PATH`, or
+/// `/usr/local/bin/firecracker`.
 pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("firecracker");
-        if sibling.is_file() {
-            return Ok(sibling);
+        let beside = exe.with_file_name("firecracker");
+        if beside.is_file() {
+            return Ok(beside);
         }
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("firecracker");
-            if cand.is_file() {
-                return Ok(cand);
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("firecracker");
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }
     Ok(PathBuf::from("/usr/local/bin/firecracker"))
 }
 
-/// Computes the host Linux KVM CPU fingerprint (`sha256("kvm-<arch>:<model>")`).
+/// Stable host CPU fingerprint on Linux (architecture + CPU vendor/family/model/stepping or
+/// implementer/part on arm64) used for snapshot restore compatibility checks.
 fn host_cpu_fingerprint() -> String {
     let arch = std::env::consts::ARCH;
-    let model = read_cpu_model().unwrap_or_else(|| "unknown".into());
-    let mut h = Sha256::new();
-    h.update(format!("kvm-{arch}:{model}").as_bytes());
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
-fn read_cpu_model() -> Option<String> {
-    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-        for line in cpuinfo.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                let k = k.trim();
-                if k == "model name" || k == "CPU part" {
-                    let v = v.trim();
-                    if !v.is_empty() {
-                        return Some(v.to_owned());
-                    }
-                }
-            }
+    let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return format!("linux-{arch}");
+    };
+    let mut parts = vec![format!("linux-{arch}")];
+    let wanted: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["vendor_id", "cpu family", "model", "stepping"]
+    } else {
+        &["CPU implementer", "CPU architecture", "CPU variant", "CPU part", "CPU revision"]
+    };
+    for key in wanted {
+        if let Some(val) = cpuinfo.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == *key).then(|| v.trim().to_owned())
+        }) {
+            parts.push(format!("{}={val}", key.replace(' ', "_")));
         }
     }
-    std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    parts.join(":")
 }
 
-/// Resources tied to one Firecracker VM process, dropped once the child has exited.
-struct VmResources {
+/// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`] without conflating distinct
+/// failure causes (e.g. host memory pressure `ENOMEM` vs disk I/O `EIO`).
+fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
+    let code = match err {
+        libcladefs::Errno::ENOMEM | libcladefs::Errno::ENOSPC => Code::ResourceExhausted,
+        libcladefs::Errno::EINVAL => Code::InvalidArgument,
+        libcladefs::Errno::ENOENT => Code::NotFound,
+        libcladefs::Errno::EPERM | libcladefs::Errno::EACCES => Code::PermissionDenied,
+        libcladefs::Errno::EBUSY | libcladefs::Errno::EEXIST => Code::FailedPrecondition,
+        libcladefs::Errno::ENOTSUP => Code::Unimplemented,
+        _ => Code::Internal,
+    };
+    Status::new(code, format!("{what}: {err:?}"))
+}
+
+/// Sidecar metadata written atomically beside `snapshot_path` during `SnapshotMachine` and
+/// verified before spawning Firecracker on `RestoreMachine`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotMeta {
+    cpu_fingerprint: String,
+    root_tenant: u64,
+    root_cell: u64,
+    has_network: bool,
+}
+
+fn snapshot_meta_path(snapshot_path: &Path) -> PathBuf {
+    let mut os = OsString::from(snapshot_path.as_os_str());
+    os.push(".machined-meta.json");
+    PathBuf::from(os)
+}
+
+fn write_snapshot_meta(snapshot_path: &Path, meta: &SnapshotMeta) -> Result<(), Status> {
+    let path = snapshot_meta_path(snapshot_path);
+    let tmp = {
+        let mut os = OsString::from(path.as_os_str());
+        os.push(format!(".tmp.{}", NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed)));
+        PathBuf::from(os)
+    };
+    let bytes = serde_json::to_vec(meta)
+        .map_err(|e| Status::internal(format!("serializing snapshot metadata: {e}")))?;
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(
+            |e| {
+                Status::failed_precondition(format!(
+                    "creating snapshot metadata {}: {e}",
+                    path.display()
+                ))
+            },
+        )?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Status::internal(format!("writing snapshot metadata {}: {e}", path.display())));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Status::internal(format!(
+            "committing snapshot metadata {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_snapshot_meta(snapshot_path: &Path) -> Result<SnapshotMeta, Status> {
+    let path = snapshot_meta_path(snapshot_path);
+    let bytes = std::fs::read(&path).map_err(|e| {
+        Status::failed_precondition(format!(
+            "reading snapshot metadata {} (required to verify CPU fingerprint and device contract): {e}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        Status::failed_precondition(format!("parsing snapshot metadata {}: {e}", path.display()))
+    })
+}
+
+/// Owned auto-created ephemeral `Kind::Memory` cell and its `ServeMemory` listener handle.
+struct AutoMemCell {
+    cladefs: libcladefs::Daemon,
+    cell: libcladefs::CellId,
+    served: libcladefs::ServedMemory,
+    sock: PathBuf,
+}
+
+impl AutoMemCell {
+    /// Cancels an unconnected `ServeMemory` listener, waits for its open cell reference to drop,
+    /// and deletes the ephemeral memory cell on startup failure.
+    async fn abort_and_delete(self) {
+        let mut served = self.served;
+        let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
+        let _ = std::fs::remove_file(&self.sock);
+        if let Err(err) = self.cladefs.delete_cell(self.cell).await {
+            log::warn!("machined: deleting auto-ephemeral memory cell {}: {err:?}", self.cell);
+        }
+    }
+
+    /// Waits for the `ServeMemory` serving thread to finish after Firecracker exits, then deletes
+    /// the ephemeral memory cell.
+    async fn join_and_delete(self) {
+        let mut served = self.served;
+        let _ = tokio::task::spawn_blocking(move || served.join()).await;
+        let _ = std::fs::remove_file(&self.sock);
+        if let Err(err) = self.cladefs.delete_cell(self.cell).await {
+            log::warn!("machined: deleting auto-ephemeral memory cell {}: {err:?}", self.cell);
+        }
+    }
+}
+
+/// Manages Firecracker's private vsock UDS (`<fc_dir>/<seq>.v`) and the symlinks that enforce
+/// `vsock_listen_ports`:
+/// - `public_vsock` (`<vsock_dir>/<n>`) -> `private_vsock` (host-to-guest `CONNECT <port>\n`)
+/// - `<private_vsock>_<port>` -> `<public_vsock>_<port>` ONLY for ports declared in
+///   `vsock_listen_ports`. Any undeclared port has no entry in `0700` `fc_dir` and is refused by
+///   Firecracker with `ENOENT` -> vsock RST even if a host listener exists at
+///   `<public_vsock>_<port>`.
+struct VsockLinks {
+    public_vsock: PathBuf,
+    private_vsock: PathBuf,
+    port_links: Vec<PathBuf>,
+}
+
+impl VsockLinks {
+    fn create(
+        public_vsock: PathBuf,
+        private_vsock: PathBuf,
+        listen_ports: &[u32],
+    ) -> Result<Self, Status> {
+        let _ = std::fs::remove_file(&public_vsock);
+        let _ = std::fs::remove_file(&private_vsock);
+        symlink(&private_vsock, &public_vsock).map_err(|e| {
+            Status::internal(format!(
+                "creating vsock symlink {} -> {}: {e}",
+                public_vsock.display(),
+                private_vsock.display()
+            ))
+        })?;
+        let mut links = Self { public_vsock, private_vsock, port_links: Vec::new() };
+        for &port in listen_ports {
+            let mut target_os = OsString::from(links.public_vsock.as_os_str());
+            target_os.push(format!("_{port}"));
+            let target = PathBuf::from(target_os);
+
+            let mut link_os = OsString::from(links.private_vsock.as_os_str());
+            link_os.push(format!("_{port}"));
+            let link_path = PathBuf::from(link_os);
+
+            let _ = std::fs::remove_file(&link_path);
+            symlink(&target, &link_path).map_err(|e| {
+                Status::internal(format!(
+                    "creating vsock allowlist symlink {} -> {}: {e}",
+                    link_path.display(),
+                    target.display()
+                ))
+            })?;
+            links.port_links.push(link_path);
+        }
+        Ok(links)
+    }
+
+    fn private_path(&self) -> &Path {
+        &self.private_vsock
+    }
+}
+
+impl Drop for VsockLinks {
+    fn drop(&mut self) {
+        for link in &self.port_links {
+            let _ = std::fs::remove_file(link);
+        }
+        let mut stream_os = OsString::from(self.private_vsock.as_os_str());
+        stream_os.push(format!("_{CLADEFS_VSOCK_PORT}"));
+        let _ = std::fs::remove_file(PathBuf::from(stream_os));
+        let _ = std::fs::remove_file(&self.public_vsock);
+        let _ = std::fs::remove_file(&self.private_vsock);
+    }
+}
+
+/// Bundles all per-VM resources cleaned up together once Firecracker exits (or if startup fails).
+struct VmCleanup {
     api_sock: PathBuf,
     fc_log: PathBuf,
-    vsock_socket: PathBuf,
-    mem_sock: Option<PathBuf>,
-    auto_mem_cell: Option<CellId>,
-    cladefs: libcladefs::Daemon,
-    _network: Option<LinuxNetwork>,
-    _cgroup: Option<VmCgroup>,
+    vsock_links: Option<VsockLinks>,
+    cgroup: Option<VmCgroup>,
+    network: Option<LinuxNetwork>,
+    vm_cladefs_guard: Option<libcladefs::VmSocketGuard>,
+    auto_mem: Option<AutoMemCell>,
 }
 
-impl VmResources {
-    async fn cleanup(mut self) {
-        // Drop network & cgroup after child exit so the kernel can remove the empty leaf and TAP.
-        drop(self._network.take());
-        drop(self._cgroup.take());
-        let _ = std::fs::remove_file(&self.api_sock);
-        let _ = std::fs::remove_file(&self.fc_log);
-        let _ = std::fs::remove_file(&self.vsock_socket);
-        let stream_sock =
-            PathBuf::from(format!("{}_{}", self.vsock_socket.display(), CLADEFS_STREAM_PORT));
-        let _ = std::fs::remove_file(&stream_sock);
-        if let Some(mem_sock) = &self.mem_sock {
-            let _ = std::fs::remove_file(mem_sock);
+impl VmCleanup {
+    async fn finish(mut self, aborted_before_connect: bool) {
+        // Drop network, vsock links, cell-scoped cladefs listener, and cgroup first.
+        drop(self.network.take());
+        drop(self.vsock_links.take());
+        drop(self.vm_cladefs_guard.take());
+        if let Some(cg) = self.cgroup.take() {
+            let _ = tokio::task::spawn_blocking(move || cg.cleanup()).await;
         }
-        if let Some(cell) = self.auto_mem_cell.take() {
-            // Briefly retry on EBUSY while cladefsd finishes closing the disconnected memory
-            // backend session.
-            for attempt in 0..20 {
-                match self.cladefs.delete_cell(cell).await {
-                    Ok(()) => break,
-                    Err(err) => {
-                        if attempt == 19 {
-                            log::warn!("machined: deleting auto memory cell {cell}: {err:#}");
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                    }
-                }
+        if let Some(auto_mem) = self.auto_mem.take() {
+            if aborted_before_connect {
+                auto_mem.abort_and_delete().await;
+            } else {
+                auto_mem.join_and_delete().await;
             }
         }
+        let _ = std::fs::remove_file(&self.api_sock);
+        let _ = std::fs::remove_file(&self.fc_log);
     }
 }
 
-/// A running (or suspended) Firecracker VM on Linux. Dropping it stops and reaps Firecracker.
+/// A running (or suspended) Linux Firecracker VM. Dropping stops it and cleans up its cgroup,
+/// isolated-netns TAP, cell-scoped `cladefsd` socket, vsock symlinks, API socket, and any
+/// auto-managed ephemeral memory cell.
 pub(crate) struct Vm {
     pid: u32,
     api_sock: PathBuf,
     vsock_socket: PathBuf,
     cpu_fingerprint: String,
-    /// True if the caller explicitly passed `memory_backend_socket` (so `SnapshotMachine` with
-    /// empty `memory_path` persists into the caller's memory cell).
+    /// Root cell attached to this VM (recorded in snapshot metadata).
+    root_cell: libcladefs::CellId,
+    /// Whether this VM has a virtio-net interface (`eth0`).
+    has_network: bool,
+    /// True if the caller supplied `memory_backend_socket` (persistent/cold-park); false if
+    /// `machined` created an auto-ephemeral memory cell for this VM.
     caller_memory_backend: bool,
+    /// True while extent-store cells are released (`ReleaseMachineCells`); blocks `ResumeMachine`
+    /// until `ReopenMachineCells` succeeds.
     released: AtomicBool,
     stop_requested: Arc<AtomicBool>,
-    child_kill: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    child: Arc<Mutex<Option<Child>>>,
     ended: watch::Receiver<Option<Ended>>,
 }
 
 impl Vm {
-    /// Spawns Firecracker, configures it for `spec`, and starts the VM (`InstanceStart`).
+    /// Boots a Firecracker VM of `spec` (its kernel/initramfs resolved inside `ctx.images`).
     pub(crate) async fn start(
         ctx: StartContext,
         spec: proto::MachineSpec,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
         let plan = checks::plan(&ctx.images, &spec)?;
-        let cell_cap =
-            ctx.cladefs.cell_capacity(plan.root).await.map_err(|e| {
-                Status::failed_precondition(format!("root cell {}: {e:#}", plan.root))
-            })?;
-        if cell_cap == 0 {
-            return Err(Status::failed_precondition(format!(
-                "root cell {} has zero capacity",
-                plan.root
-            )));
-        }
+        let root_cell = plan.root;
+        let cell_cap = ctx
+            .cladefs
+            .cell_capacity(root_cell)
+            .await
+            .map_err(|e| errno_status(&format!("inspecting root cell {root_cell}"), e))?;
         let dax_bytes = match plan.root_dax_window_bytes {
             Some(explicit) => {
                 if explicit < cell_cap {
@@ -191,92 +355,188 @@ impl Vm {
                 }
                 explicit
             }
-            None => cell_cap.next_multiple_of(DAX_ALIGN).max(DAX_ALIGN),
+            None => cell_cap
+                .checked_next_multiple_of(DAX_ALIGN)
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "root cell capacity ({cell_cap}) overflows 2 MiB DAX alignment"
+                    ))
+                })?
+                .max(DAX_ALIGN),
         };
+        if dax_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "root DAX window ({dax_bytes} bytes, inferred from cell capacity {cell_cap}) \
+                 exceeds maximum {} bytes",
+                checks::MAX_ROOT_DAX_WINDOW_BYTES
+            )));
+        }
         let pmem_size_mib = dax_bytes >> 20;
+        let mem_mib = u64::from(plan.mem_size_mib);
+        let memory_bytes = mem_mib.saturating_mul(1 << 20);
 
+        let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let fc_dir = ctx.state.join("fc");
         std::fs::create_dir_all(&fc_dir)
             .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
-        let seq = NEXT_FC_ID.fetch_add(1, Ordering::Relaxed);
         let api_sock = fc_dir.join(format!("{seq}.api.sock"));
-        let fc_log = fc_dir.join(format!("{seq}.log"));
+        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
+        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
+        let private_vsock = fc_dir.join(format!("{seq}.v"));
+        let _ = std::fs::remove_file(&api_sock);
+        let _ = std::fs::remove_file(&fc_log);
+        let _ = std::fs::remove_file(&vm_cladefs_sock);
 
-        // Ensure a `Mappings` memory backend exists (required by Firecracker's backend-served
-        // pmem DAX window). If the caller didn't supply one, auto-create an ephemeral memory cell
-        // in machined's embedded cladefsd and delete it when this VM exits.
+        let mut cleanup = VmCleanup {
+            api_sock: api_sock.clone(),
+            fc_log: fc_log.clone(),
+            vsock_links: None,
+            cgroup: None,
+            network: None,
+            vm_cladefs_guard: None,
+            auto_mem: None,
+        };
+
+        // Scope Firecracker's cladefsd VM socket exclusively to this VM's authorized root cell
+        // (sharing the cell's owning tenant arena & DAX windows).
+        let vm_cladefs_guard = match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock).await {
+            Ok(g) => g,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(errno_status(
+                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                    e,
+                ));
+            }
+        };
+        cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
+
+        // Set up private vsock UDS + allowlist symlinks for `vsock_listen_ports`.
+        let vsock_links = match VsockLinks::create(
+            ctx.vsock_socket.clone(),
+            private_vsock,
+            &spec.vsock_listen_ports,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
+        let fc_vsock_path = vsock_links.private_path().to_owned();
+        cleanup.vsock_links = Some(vsock_links);
+
+        // Prepare memory backend: either caller-provided ServeMemory socket, or an auto-managed
+        // ephemeral Kind::Memory cell deleted automatically on VM exit or startup failure.
         let caller_memory_backend = plan.memory_backend_socket.is_some();
-        let (mem_backend_path, auto_mem_cell, auto_mem_sock) = match plan.memory_backend_socket {
-            Some(sock) => (sock, None, None),
+        let mem_sock = match plan.memory_backend_socket {
+            Some(sock) => sock,
             None => {
-                let mem_bytes = u64::from(plan.mem_size_mib) << 20;
-                // Default tenant 0 is always open without requiring Grant().
-                let mem_cell =
-                    ctx.cladefs.create_ephemeral_memory_cell(0, mem_bytes).await.map_err(|e| {
-                        Status::resource_exhausted(format!("creating ephemeral memory cell: {e:#}"))
-                    })?;
+                let mem_cell = match ctx
+                    .cladefs
+                    .create_ephemeral_memory_cell(root_cell.tenant, memory_bytes)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        cleanup.finish(true).await;
+                        return Err(errno_status("creating ephemeral memory cell", e));
+                    }
+                };
                 let mem_sock = fc_dir.join(format!("{seq}.mem.sock"));
                 let _ = std::fs::remove_file(&mem_sock);
-                if let Err(e) = ctx.cladefs.serve_memory(mem_cell, &mem_sock).await {
-                    let _ = ctx.cladefs.delete_cell(mem_cell).await;
-                    return Err(Status::internal(format!("serving ephemeral memory cell: {e:#}")));
-                }
-                (mem_sock.clone(), Some(mem_cell), Some(mem_sock))
+                let served = match ctx.cladefs.serve_memory(mem_cell, &mem_sock).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        cleanup.finish(true).await;
+                        return Err(errno_status("serving ephemeral memory cell", e));
+                    }
+                };
+                cleanup.auto_mem = Some(AutoMemCell {
+                    cladefs: ctx.cladefs.clone(),
+                    cell: mem_cell,
+                    served,
+                    sock: mem_sock.clone(),
+                });
+                mem_sock
             }
         };
 
-        let network = match plan.network {
-            Some(net_cfg) => Some(LinuxNetwork::start(net_cfg).map_err(|e| {
-                Status::internal(format!("setting up Linux TAP network for {}: {e}", ctx.name))
-            })?),
-            None => None,
+        let has_network = plan.network.is_some();
+        let (tap_info, netns_fd) = match plan.network {
+            Some(net_cfg) => match LinuxNetwork::start(net_cfg) {
+                Ok(net) => {
+                    let info = (net.tap_name().to_owned(), net.guest_mac().to_owned());
+                    let fd = net.netns_fd();
+                    cleanup.network = Some(net);
+                    (Some(info), Some(fd))
+                }
+                Err(e) => {
+                    cleanup.finish(true).await;
+                    return Err(Status::internal(format!(
+                        "setting up isolated Linux TAP network for {}: {e}",
+                        ctx.name
+                    )));
+                }
+            },
+            None => (None, None),
         };
 
-        let spawned = spawn_firecracker(&ctx.helper, &ctx.name, &api_sock, &fc_log, console).await;
-        let (mut child, stderr_buf, console_task) = match spawned {
-            Ok(s) => s,
-            Err(status) => {
-                drop(network);
-                cleanup_early(
-                    &ctx.cladefs,
-                    auto_mem_cell,
-                    auto_mem_sock.as_deref(),
-                    &api_sock,
-                    &fc_log,
-                )
-                .await;
-                return Err(status);
+        let fc_id = format!("vm-{seq}");
+        let mut child = match spawn_firecracker(
+            &ctx.helper,
+            &fc_id,
+            &api_sock,
+            &fc_log,
+            netns_fd,
+            ctx.allow_ungoverned_cgroup,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
             }
         };
         let pid = child.id().unwrap_or(0);
-        let cgroup = match VmCgroup::attach(ctx.cgroup_base.as_deref(), &ctx.name, pid) {
+
+        // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
+        let cgroup = match VmCgroup::attach(
+            ctx.cgroup_base.as_deref(),
+            ctx.allow_ungoverned_cgroup,
+            &ctx.name,
+            pid,
+        ) {
             Ok(cg) => cg,
             Err(msg) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                console_task.abort();
-                drop(network);
-                cleanup_early(
-                    &ctx.cladefs,
-                    auto_mem_cell,
-                    auto_mem_sock.as_deref(),
-                    &api_sock,
-                    &fc_log,
-                )
-                .await;
+                cleanup.finish(true).await;
                 return Err(Status::failed_precondition(msg));
             }
         };
+        cleanup.cgroup = cgroup;
 
-        // Configure Firecracker devices over its Unix API socket.
-        let configured = async {
+        // Wire stdout/stderr into the console ring buffer immediately so early boot errors appear.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let console = Arc::new(std::sync::Mutex::new(console));
+        spawn_console_pump(stdout, console.clone());
+        spawn_console_pump(stderr, console);
+
+        let mut mem_connected = false;
+        let setup_res: Result<(), Status> = async {
+            wait_for_socket(&api_sock, &mut child).await?;
+
             fc_http::request(
                 &api_sock,
                 "PUT",
                 "/machine-config",
                 Some(&json!({
                     "vcpu_count": plan.vcpus,
-                    "mem_size_mib": plan.mem_size_mib,
+                    "mem_size_mib": mem_mib,
+                    "smt": false,
+                    "track_dirty_pages": false,
                 })),
                 API_TIMEOUT,
             )
@@ -297,8 +557,8 @@ impl Vm {
                 "PUT",
                 "/vsock",
                 Some(&json!({
-                    "guest_cid": 3,
-                    "uds_path": ctx.vsock_socket.to_string_lossy(),
+                    "guest_cid": GUEST_VSOCK_CID,
+                    "uds_path": fc_vsock_path.to_string_lossy(),
                 })),
                 API_TIMEOUT,
             )
@@ -310,26 +570,26 @@ impl Vm {
                 "/memory-backend",
                 Some(&json!({
                     "backend_type": "Mappings",
-                    "backend_path": mem_backend_path.to_string_lossy(),
+                    "backend_path": mem_sock.to_string_lossy(),
                 })),
                 API_TIMEOUT,
             )
             .await?;
 
-            let stream_listener = format!("{}_{}", ctx.vsock_socket.display(), CLADEFS_STREAM_PORT);
+            let stream_listener = format!("{}_{}", fc_vsock_path.display(), CLADEFS_VSOCK_PORT);
             fc_http::request(
                 &api_sock,
                 "PUT",
-                &format!("/cladefs/{ROOT_TAG}"),
+                "/cladefs/root",
                 Some(&json!({
-                    "id": ROOT_TAG,
-                    "tag": ROOT_TAG,
-                    "path_on_host": plan.root.to_string(),
+                    "id": checks::ROOT_TAG,
+                    "cladefsd_socket": vm_cladefs_sock.to_string_lossy(),
+                    "path_on_host": root_cell.to_string(),
                     "capacity": cell_cap,
-                    "cladefsd_socket": ctx.cladefs_socket.to_string_lossy(),
+                    "tag": checks::ROOT_TAG,
                     "disk": true,
                     "stream": {
-                        "port": CLADEFS_STREAM_PORT,
+                        "port": CLADEFS_VSOCK_PORT,
                         "listener": stream_listener,
                     },
                 })),
@@ -340,9 +600,9 @@ impl Vm {
             fc_http::request(
                 &api_sock,
                 "PUT",
-                &format!("/pmem/{ROOT_TAG}"),
+                "/pmem/root",
                 Some(&json!({
-                    "id": ROOT_TAG,
+                    "id": checks::ROOT_TAG,
                     "size_mib": pmem_size_mib,
                 })),
                 API_TIMEOUT,
@@ -365,21 +625,23 @@ impl Vm {
                 .await?;
             }
 
-            if let Some(net) = &network {
+            if let Some((tap_name, guest_mac)) = &tap_info {
                 fc_http::request(
                     &api_sock,
                     "PUT",
                     "/network-interfaces/eth0",
                     Some(&json!({
                         "iface_id": "eth0",
-                        "guest_mac": net.guest_mac(),
-                        "host_dev_name": net.tap_name(),
+                        "host_dev_name": tap_name,
+                        "guest_mac": guest_mac,
                     })),
                     API_TIMEOUT,
                 )
                 .await?;
             }
 
+            // InstanceStart connects to `mem_sock` during guest memory setup.
+            mem_connected = true;
             fc_http::request(
                 &api_sock,
                 "PUT",
@@ -388,153 +650,227 @@ impl Vm {
                 API_TIMEOUT,
             )
             .await?;
-            Ok::<(), Status>(())
+
+            Ok(())
         }
         .await;
 
-        if let Err(err) = configured {
+        if let Err(err) = setup_res {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            console_task.abort();
-            let resources = VmResources {
-                api_sock,
-                fc_log,
-                vsock_socket: ctx.vsock_socket,
-                mem_sock: auto_mem_sock,
-                auto_mem_cell,
-                cladefs: ctx.cladefs,
-                _network: network,
-                _cgroup: cgroup,
-            };
-            resources.cleanup().await;
-            let tail = stderr_buf.lock().await.clone();
-            let msg = if tail.is_empty() {
-                err.message().to_owned()
-            } else {
-                format!("{} (stderr: {})", err.message(), tail.trim())
-            };
-            return Err(Status::new(err.code(), msg));
+            cleanup.finish(!mem_connected).await;
+            return Err(err);
         }
 
-        let resources = VmResources {
-            api_sock: api_sock.clone(),
-            fc_log,
-            vsock_socket: ctx.vsock_socket.clone(),
-            mem_sock: auto_mem_sock,
-            auto_mem_cell,
-            cladefs: ctx.cladefs,
-            _network: network,
-            _cgroup: cgroup,
-        };
         Ok(Self::finish_spawn(
             pid,
             api_sock,
             ctx.vsock_socket,
+            root_cell,
+            has_network,
             caller_memory_backend,
             child,
-            console_task,
-            resources,
+            cleanup,
         ))
     }
 
-    /// Spawns Firecracker and restores a VM from a snapshot (`PUT /snapshot/load`).
+    /// Restores a Firecracker VM from a snapshot (`PUT /snapshot/load`), returning
+    /// `(Vm, restored_spec)`.
     pub(crate) async fn restore(
         ctx: StartContext,
         restore: RestoreSpec,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, proto::MachineSpec), Status> {
-        let snapshot_path = checks::host_path("snapshot_path", &restore.snapshot_path)?;
-        let memory_path = checks::optional_host_path("memory_path", &restore.memory_path)?;
-        let backend_sock =
-            checks::optional_host_path("memory_backend_socket", &restore.memory_backend_socket)?;
-        let (mem_backend_json, caller_memory_backend) = match (&memory_path, &backend_sock) {
-            (Some(mem), None) => (
-                json!({
-                    "backend_type": "File",
-                    "backend_path": mem.to_string_lossy(),
-                }),
-                false,
-            ),
-            (None, Some(sock)) => (
-                json!({
-                    "backend_type": "Mappings",
-                    "backend_path": sock.to_string_lossy(),
-                }),
-                true,
-            ),
-            _ => {
-                return Err(Status::invalid_argument(
-                    "RestoreMachine requires exactly one of memory_path or memory_backend_socket",
-                ));
-            }
+        // Linux Firecracker snapshots with backend-served pmem DAX require a ServeMemory
+        // `Mappings` socket; flat `memory_path` files cannot be loaded by Firecracker.
+        if !restore.memory_path.is_empty() {
+            return Err(Status::unimplemented(
+                "Linux Firecracker snapshots with backend-served pmem DAX require \
+                 memory_backend_socket (ServeMemory); flat memory_path split files are not \
+                 supported",
+            ));
+        }
+        if restore.memory_backend_socket.is_empty() {
+            return Err(Status::invalid_argument(
+                "RestoreMachine on Linux requires memory_backend_socket",
+            ));
+        }
+
+        let snapshot_path = PathBuf::from(&restore.snapshot_path);
+        if !snapshot_path.is_file() {
+            return Err(Status::not_found(format!(
+                "snapshot file {} not found",
+                snapshot_path.display()
+            )));
+        }
+
+        // Verify CPU fingerprint and device contract from snapshot metadata BEFORE spawning.
+        let meta = read_snapshot_meta(&snapshot_path)?;
+        let host_fp = host_cpu_fingerprint();
+        if meta.cpu_fingerprint != host_fp {
+            return Err(Status::failed_precondition(format!(
+                "snapshot cpu_fingerprint {:?} does not match this host {:?}",
+                meta.cpu_fingerprint, host_fp
+            )));
+        }
+        let has_network = restore.network.is_some();
+        if meta.has_network != has_network {
+            return Err(Status::invalid_argument(if meta.has_network {
+                "snapshot has a network interface; RestoreMachine must supply a network policy"
+            } else {
+                "snapshot has no network interface; RestoreMachine must omit network"
+            }));
+        }
+
+        let root_cell = match &restore.root {
+            Some(c) => libcladefs::CellId { tenant: c.tenant, id: c.cell },
+            None => libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell },
         };
 
-        let network = match &restore.network {
-            Some(net_proto) => {
-                let net_cfg = checks::network(net_proto)?;
-                Some(LinuxNetwork::start(net_cfg).map_err(|e| {
-                    Status::internal(format!("setting up Linux TAP network for {}: {e}", ctx.name))
-                })?)
-            }
-            None => None,
-        };
+        let net_cfg = restore.network.as_ref().map(checks::network).transpose()?;
+        let mem_sock = PathBuf::from(&restore.memory_backend_socket);
 
+        let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let fc_dir = ctx.state.join("fc");
         std::fs::create_dir_all(&fc_dir)
             .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
-        let seq = NEXT_FC_ID.fetch_add(1, Ordering::Relaxed);
         let api_sock = fc_dir.join(format!("{seq}.api.sock"));
-        let fc_log = fc_dir.join(format!("{seq}.log"));
+        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
+        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
+        let private_vsock = fc_dir.join(format!("{seq}.v"));
+        let _ = std::fs::remove_file(&api_sock);
+        let _ = std::fs::remove_file(&fc_log);
+        let _ = std::fs::remove_file(&vm_cladefs_sock);
 
-        let spawned = spawn_firecracker(&ctx.helper, &ctx.name, &api_sock, &fc_log, console).await;
-        let (mut child, stderr_buf, console_task) = match spawned {
-            Ok(s) => s,
-            Err(status) => {
-                drop(network);
-                cleanup_early(&ctx.cladefs, None, None, &api_sock, &fc_log).await;
-                return Err(status);
+        let mut cleanup = VmCleanup {
+            api_sock: api_sock.clone(),
+            fc_log: fc_log.clone(),
+            vsock_links: None,
+            cgroup: None,
+            network: None,
+            vm_cladefs_guard: None,
+            auto_mem: None,
+        };
+
+        // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
+        let vm_cladefs_guard = match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock).await {
+            Ok(g) => g,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(errno_status(
+                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                    e,
+                ));
+            }
+        };
+        cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
+
+        let vsock_links = match VsockLinks::create(
+            ctx.vsock_socket.clone(),
+            private_vsock,
+            &restore.vsock_listen_ports,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
+        let fc_vsock_path = vsock_links.private_path().to_owned();
+        cleanup.vsock_links = Some(vsock_links);
+
+        let (tap_name, netns_fd) = match net_cfg {
+            Some(cfg) => match LinuxNetwork::start(cfg) {
+                Ok(net) => {
+                    let name = net.tap_name().to_owned();
+                    let fd = net.netns_fd();
+                    cleanup.network = Some(net);
+                    (Some(name), Some(fd))
+                }
+                Err(e) => {
+                    cleanup.finish(true).await;
+                    return Err(Status::internal(format!(
+                        "setting up isolated Linux TAP network for restore of {}: {e}",
+                        ctx.name
+                    )));
+                }
+            },
+            None => (None, None),
+        };
+
+        let fc_id = format!("vm-{seq}");
+        let mut child = match spawn_firecracker(
+            &ctx.helper,
+            &fc_id,
+            &api_sock,
+            &fc_log,
+            netns_fd,
+            ctx.allow_ungoverned_cgroup,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
             }
         };
         let pid = child.id().unwrap_or(0);
-        let cgroup = match VmCgroup::attach(ctx.cgroup_base.as_deref(), &ctx.name, pid) {
+
+        let cgroup = match VmCgroup::attach(
+            ctx.cgroup_base.as_deref(),
+            ctx.allow_ungoverned_cgroup,
+            &ctx.name,
+            pid,
+        ) {
             Ok(cg) => cg,
             Err(msg) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                console_task.abort();
-                drop(network);
-                cleanup_early(&ctx.cladefs, None, None, &api_sock, &fc_log).await;
+                cleanup.finish(true).await;
                 return Err(Status::failed_precondition(msg));
             }
         };
+        cleanup.cgroup = cgroup;
 
-        let loaded = async {
-            let stream_listener = format!("{}_{}", ctx.vsock_socket.display(), CLADEFS_STREAM_PORT);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let console = Arc::new(std::sync::Mutex::new(console));
+        spawn_console_pump(stdout, console.clone());
+        spawn_console_pump(stderr, console);
+
+        let load_res: Result<proto::MachineSpec, Status> = async {
+            wait_for_socket(&api_sock, &mut child).await?;
+
+            let stream_listener = format!("{}_{}", fc_vsock_path.display(), CLADEFS_VSOCK_PORT);
             let mut cladefs_override = json!({
-                "id": ROOT_TAG,
-                "cladefsd_socket": ctx.cladefs_socket.to_string_lossy(),
+                "id": checks::ROOT_TAG,
+                "cladefsd_socket": vm_cladefs_sock.to_string_lossy(),
                 "stream": {
-                    "port": CLADEFS_STREAM_PORT,
+                    "port": CLADEFS_VSOCK_PORT,
                     "listener": stream_listener,
                 },
             });
             if let Some(root) = &restore.root {
-                let id = CellId { tenant: root.tenant, id: root.cell };
-                cladefs_override["path_on_host"] = json!(id.to_string());
+                let override_cell = libcladefs::CellId { tenant: root.tenant, id: root.cell };
+                cladefs_override["path_on_host"] = json!(override_cell.to_string());
             }
-            let network_overrides = match &network {
-                Some(net) => json!([{
+            let network_overrides = match &tap_name {
+                Some(name) => json!([{
                     "iface_id": "eth0",
-                    "host_dev_name": net.tap_name(),
+                    "host_dev_name": name,
                 }]),
                 None => json!([]),
             };
+            // Always load paused (`resume_vm: false`) so we validate `/vm/config` (network
+            // presence, root cell, hardware config) before any vCPU runs.
             let mut body = json!({
                 "snapshot_path": snapshot_path.to_string_lossy(),
-                "mem_backend": mem_backend_json,
-                "resume_vm": restore.resume,
+                "mem_backend": {
+                    "backend_type": "Mappings",
+                    "backend_path": mem_sock.to_string_lossy(),
+                },
+                "resume_vm": false,
                 "vsock_override": {
-                    "uds_path": ctx.vsock_socket.to_string_lossy(),
+                    "uds_path": fc_vsock_path.to_string_lossy(),
                 },
                 "network_overrides": network_overrides,
                 "cladefs_overrides": [cladefs_override],
@@ -545,142 +881,173 @@ impl Vm {
             fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
                 .await?;
 
-            // Reconstruct the MachineSpec from Firecracker's live VM config.
+            // Require live `/vm/config` so we report the actual restored hardware and root cell
+            // (never invented defaults) and cross-check the network interface presence.
             let vm_cfg = fc_http::request::<()>(&api_sock, "GET", "/vm/config", None, API_TIMEOUT)
-                .await
-                .ok()
-                .flatten();
-            let vcpus = vm_cfg
-                .as_ref()
-                .and_then(|c| c.pointer("/machine-config/vcpu_count"))
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as u32;
-            let mem_mib = vm_cfg
-                .as_ref()
-                .and_then(|c| c.pointer("/machine-config/mem_size_mib"))
-                .and_then(Value::as_u64)
-                .unwrap_or(256);
-            let balloon =
-                vm_cfg.as_ref().and_then(|c| c.get("balloon")).is_some_and(|v| !v.is_null());
-            let pmem_bytes = vm_cfg
-                .as_ref()
-                .and_then(|c| c.get("pmem"))
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|p| p.get("size_mib"))
-                .and_then(Value::as_u64)
-                .map_or(0, |mib| mib << 20);
+                .await?
+                .ok_or_else(|| {
+                    Status::internal("Firecracker GET /vm/config returned an empty response")
+                })?;
 
-            Ok::<proto::MachineSpec, Status>(proto::MachineSpec {
+            let actual_has_net = vm_cfg
+                .get("network-interfaces")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if actual_has_net != has_network {
+                return Err(Status::invalid_argument(if actual_has_net {
+                    "restored snapshot contains a network interface, but no network policy was \
+                     supplied"
+                } else {
+                    "restored snapshot has no network interface, but a network policy was supplied"
+                }));
+            }
+
+            let vcpus = vm_cfg
+                .pointer("/machine-config/vcpu_count")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    Status::internal("Firecracker /vm/config missing valid vcpu_count")
+                })?;
+            let mem_mib = vm_cfg
+                .pointer("/machine-config/mem_size_mib")
+                .and_then(Value::as_u64)
+                .filter(|&m| m > 0)
+                .ok_or_else(|| {
+                    Status::internal("Firecracker /vm/config missing valid mem_size_mib")
+                })?;
+            let balloon = vm_cfg.get("balloon").is_some_and(|v| !v.is_null());
+            let root_dax_window_bytes = vm_cfg
+                .pointer("/pmem/0/size_mib")
+                .and_then(Value::as_u64)
+                .map(|m| m.saturating_mul(1 << 20))
+                .unwrap_or(0);
+            let live_root = parse_cladefs_root_from_config(&vm_cfg)?
+                .unwrap_or(proto::Cell { tenant: root_cell.tenant, cell: root_cell.id });
+
+            if restore.resume {
+                fc_http::request(
+                    &api_sock,
+                    "PATCH",
+                    "/vm",
+                    Some(&json!({ "state": "Resumed" })),
+                    API_TIMEOUT,
+                )
+                .await?;
+            }
+
+            Ok(proto::MachineSpec {
                 vcpus,
-                memory_bytes: mem_mib << 20,
+                memory_bytes: mem_mib.saturating_mul(1 << 20),
                 boot: None,
-                network: restore.network.clone(),
-                root: restore.root,
-                vsock_listen_ports: restore.vsock_listen_ports.clone(),
+                network: restore.network,
+                root: Some(live_root),
+                vsock_listen_ports: restore.vsock_listen_ports,
                 labels: Default::default(),
-                root_dax_window_bytes: pmem_bytes,
+                root_dax_window_bytes,
                 balloon,
                 nested_virtualization: false,
-                memory_backend_socket: restore.memory_backend_socket.clone(),
+                memory_backend_socket: restore.memory_backend_socket,
             })
         }
         .await;
 
-        let restored_spec = match loaded {
+        let restored_spec = match load_res {
             Ok(spec) => spec,
             Err(err) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                console_task.abort();
-                let resources = VmResources {
-                    api_sock,
-                    fc_log,
-                    vsock_socket: ctx.vsock_socket,
-                    mem_sock: None,
-                    auto_mem_cell: None,
-                    cladefs: ctx.cladefs,
-                    _network: network,
-                    _cgroup: cgroup,
-                };
-                resources.cleanup().await;
-                let tail = stderr_buf.lock().await.clone();
-                let msg = if tail.is_empty() {
-                    err.message().to_owned()
-                } else {
-                    format!("{} (stderr: {})", err.message(), tail.trim())
-                };
-                return Err(Status::new(err.code(), msg));
+                cleanup.finish(false).await;
+                return Err(err);
             }
         };
 
-        let resources = VmResources {
-            api_sock: api_sock.clone(),
-            fc_log,
-            vsock_socket: ctx.vsock_socket.clone(),
-            mem_sock: None,
-            auto_mem_cell: None,
-            cladefs: ctx.cladefs,
-            _network: network,
-            _cgroup: cgroup,
-        };
         let vm = Self::finish_spawn(
             pid,
             api_sock,
             ctx.vsock_socket,
-            caller_memory_backend,
+            root_cell,
+            has_network,
+            true,
             child,
-            console_task,
-            resources,
+            cleanup,
         );
         Ok((vm, restored_spec))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_spawn(
         pid: u32,
         api_sock: PathBuf,
         vsock_socket: PathBuf,
+        root_cell: libcladefs::CellId,
+        has_network: bool,
         caller_memory_backend: bool,
-        mut child: tokio::process::Child,
-        console_task: tokio::task::JoinHandle<()>,
-        resources: VmResources,
+        child: Child,
+        cleanup: VmCleanup,
     ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let child_slot = Arc::new(Mutex::new(Some(child)));
         let (ended_tx, ended) = watch::channel(None);
-        let stop_flag = stop_requested.clone();
+
+        let waiter_child = child_slot.clone();
+        let waiter_stop = stop_requested.clone();
+        let waiter_log = cleanup.fc_log.clone();
         tokio::spawn(async move {
-            let status = tokio::select! {
-                res = child.wait() => res,
-                _ = kill_rx => {
-                    // Graceful SIGTERM first, then SIGKILL if Firecracker doesn't exit quickly.
-                    if let Some(pid) = child.id() {
-                        // SAFETY: sending SIGTERM to our own child PID.
-                        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            let status = loop {
+                let maybe_exit = {
+                    let mut guard = waiter_child.lock().await;
+                    match guard.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(Some(st)) => {
+                                guard.take();
+                                Some(Ok(st))
+                            }
+                            Ok(None) => None,
+                            Err(e) => {
+                                guard.take();
+                                Some(Err(e))
+                            }
+                        },
+                        None => break None,
                     }
-                    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            let _ = child.kill().await;
-                            child.wait().await
-                        }
+                };
+                if let Some(res) = maybe_exit {
+                    break Some(res);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+
+            let how = if waiter_stop.load(Ordering::Acquire) {
+                Ended::Stopped
+            } else {
+                match status {
+                    Some(Ok(st)) if st.success() => Ended::Poweroff,
+                    Some(Ok(st)) => {
+                        let tail = read_fc_log_tail(&waiter_log);
+                        Ended::Failed(format!("firecracker exited with {st}{tail}"))
                     }
+                    Some(Err(e)) => Ended::Failed(format!("waiting for firecracker: {e}")),
+                    None => Ended::Stopped,
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(2), console_task).await;
-            resources.cleanup().await;
-            let how = classify_exit(status, stop_flag.load(Ordering::SeqCst));
+
+            cleanup.finish(false).await;
             ended_tx.send_replace(Some(how));
         });
+
         Self {
             pid,
             api_sock,
             vsock_socket,
             cpu_fingerprint: host_cpu_fingerprint(),
+            root_cell,
+            has_network,
             caller_memory_backend,
             released: AtomicBool::new(false),
             stop_requested,
-            child_kill: Arc::new(Mutex::new(Some(kill_tx))),
+            child: child_slot,
             ended,
         }
     }
@@ -697,12 +1064,35 @@ impl Vm {
         &self.cpu_fingerprint
     }
 
+    /// Stops Firecracker (SIGTERM, then SIGKILL after [`STOP_GRACE`]): [`wait`](Self::wait) says
+    /// when the process and all per-VM resources are gone.
     pub(crate) fn stop(&self) {
-        self.stop_requested.store(true, Ordering::SeqCst);
-        let kill = self.child_kill.clone();
+        self.stop_requested.store(true, Ordering::Release);
+        let child_slot = self.child.clone();
+        let pid = self.pid;
         tokio::spawn(async move {
-            if let Some(tx) = kill.lock().await.take() {
-                let _ = tx.send(());
+            if pid != 0 {
+                // SAFETY: sending SIGTERM to our direct child process PID.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + STOP_GRACE;
+            loop {
+                {
+                    let guard = child_slot.lock().await;
+                    if guard.is_none() {
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let mut guard = child_slot.lock().await;
+            if let Some(c) = guard.as_mut() {
+                let _ = c.start_kill();
             }
         });
     }
@@ -715,14 +1105,14 @@ impl Vm {
             Some(&json!({ "state": "Paused" })),
             API_TIMEOUT,
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn resume(&self) -> Result<(), Status> {
         if self.released.load(Ordering::SeqCst) {
             return Err(Status::failed_precondition(
-                "machine cells are released: call ReopenMachineCells before ResumeMachine",
+                "extent-store cells are released; call ReopenMachineCells before ResumeMachine",
             ));
         }
         fc_http::request(
@@ -732,35 +1122,29 @@ impl Vm {
             Some(&json!({ "state": "Resumed" })),
             API_TIMEOUT,
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn snapshot(&self, cmd: SnapshotCmd) -> Result<SnapshotReply, Status> {
-        let snapshot_path = checks::host_path("snapshot_path", &cmd.snapshot_path)?;
-        let memory_path = checks::optional_host_path("memory_path", &cmd.memory_path)?;
-        match (&memory_path, self.caller_memory_backend) {
-            (Some(_), true) => {
-                return Err(Status::invalid_argument(
-                    "machine uses memory_backend_socket; omit memory_path to persist into the \
-                     memory cell",
-                ));
-            }
-            (None, false) => {
-                return Err(Status::invalid_argument(
-                    "machine has no memory_backend_socket; set memory_path for a split snapshot",
-                ));
-            }
-            _ => {}
+        if !cmd.memory_path.is_empty() {
+            return Err(Status::unimplemented(
+                "Linux Firecracker VMs with backend-served pmem DAX require a ServeMemory \
+                 memory_backend_socket; flat memory_path split snapshots are not supported",
+            ));
         }
-        let mut body = json!({
+        if !self.caller_memory_backend {
+            return Err(Status::failed_precondition(
+                "machine uses an auto-managed ephemeral memory cell; start it with a caller-owned \
+                 memory_backend_socket (ServeMemory) to take a restorable snapshot",
+            ));
+        }
+
+        let body = json!({
             "snapshot_type": "Full",
-            "snapshot_path": snapshot_path.to_string_lossy(),
+            "snapshot_path": cmd.snapshot_path,
             "for_migration": cmd.for_migration,
         });
-        if let Some(mem) = &memory_path {
-            body["mem_file_path"] = json!(mem.to_string_lossy());
-        }
         let resp = fc_http::request(
             &self.api_sock,
             "PUT",
@@ -769,17 +1153,42 @@ impl Vm {
             SNAPSHOT_TIMEOUT,
         )
         .await?;
-        let (mut memory_tenant, mut memory_cell, mut memory_version, mut memory_ephemeral) =
-            (0, 0, 0, false);
-        if let Some(val) = resp {
-            if let Some(err) = val.get("error").and_then(Value::as_str) {
-                return Err(Status::internal(format!("cladefsd memory persist failed: {err}")));
-            }
-            memory_tenant = val.get("tenant").and_then(Value::as_u64).unwrap_or(0);
-            memory_cell = val.get("cell").and_then(Value::as_u64).unwrap_or(0);
-            memory_version = val.get("version").and_then(Value::as_u64).unwrap_or(0);
-            memory_ephemeral = val.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
+
+        let val = resp.ok_or_else(|| {
+            Status::internal(
+                "Firecracker PUT /snapshot/create returned an empty response without memory \
+                 persistence details",
+            )
+        })?;
+        if let Some(err) = val.get("error").and_then(Value::as_str) {
+            return Err(Status::internal(format!("cladefsd memory persist failed: {err}")));
         }
+        let memory_tenant = val.get("tenant").and_then(Value::as_u64).ok_or_else(|| {
+            Status::internal(format!("snapshot persist response missing integer tenant: {val}"))
+        })?;
+        let memory_cell = val.get("cell").and_then(Value::as_u64).ok_or_else(|| {
+            Status::internal(format!("snapshot persist response missing integer cell: {val}"))
+        })?;
+        let memory_version = val.get("version").and_then(Value::as_u64).ok_or_else(|| {
+            Status::internal(format!("snapshot persist response missing integer version: {val}"))
+        })?;
+        let memory_ephemeral = val.get("ephemeral").and_then(Value::as_bool).ok_or_else(|| {
+            Status::internal(format!("snapshot persist response missing bool ephemeral: {val}"))
+        })?;
+        if memory_cell == 0 || (!memory_ephemeral && memory_version == 0) {
+            return Err(Status::internal(format!(
+                "snapshot persist response reported unusable memory cell/version: {val}"
+            )));
+        }
+
+        let meta = SnapshotMeta {
+            cpu_fingerprint: self.cpu_fingerprint.clone(),
+            root_tenant: self.root_cell.tenant,
+            root_cell: self.root_cell.id,
+            has_network: self.has_network,
+        };
+        write_snapshot_meta(Path::new(&cmd.snapshot_path), &meta)?;
+
         Ok(SnapshotReply {
             memory_tenant,
             memory_cell,
@@ -793,7 +1202,7 @@ impl Vm {
         fc_http::request(
             &self.api_sock,
             "PATCH",
-            &format!("/cladefs/{ROOT_TAG}"),
+            "/cladefs/root",
             Some(&json!({ "state": "Released" })),
             API_TIMEOUT,
         )
@@ -806,7 +1215,7 @@ impl Vm {
         fc_http::request(
             &self.api_sock,
             "PATCH",
-            &format!("/cladefs/{ROOT_TAG}"),
+            "/cladefs/root",
             Some(&json!({ "state": "Open" })),
             API_TIMEOUT,
         )
@@ -818,7 +1227,7 @@ impl Vm {
     pub(crate) async fn wait(&self) -> Ended {
         let mut ended = self.ended.clone();
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
-        how.unwrap_or_else(|| Ended::Failed("firecracker monitor ended unexpectedly".into()))
+        how.unwrap_or_else(|| Ended::Failed("firecracker waiter ended unexpectedly".into()))
     }
 }
 
@@ -828,128 +1237,169 @@ impl Drop for Vm {
     }
 }
 
-async fn spawn_firecracker(
+fn parse_cladefs_root_from_config(vm_cfg: &Value) -> Result<Option<proto::Cell>, Status> {
+    let Some(devices) = vm_cfg.get("cladefs").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(root_dev) =
+        devices.iter().find(|d| d.get("id").and_then(Value::as_str) == Some("root"))
+    else {
+        return Ok(None);
+    };
+    let Some(cell_path) = root_dev.get("path_on_host").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let parsed: libcladefs::CellId = cell_path.parse().map_err(|e| {
+        Status::internal(format!("unexpected Firecracker cladefs path_on_host {cell_path:?}: {e}"))
+    })?;
+    Ok(Some(proto::Cell { tenant: parsed.tenant, cell: parsed.id }))
+}
+
+fn spawn_firecracker(
     binary: &Path,
-    name: &str,
+    fc_id: &str,
     api_sock: &Path,
     fc_log: &Path,
-    mut console: impl Write + Send + 'static,
-) -> Result<(tokio::process::Child, Arc<Mutex<String>>, tokio::task::JoinHandle<()>), Status> {
-    let _ = std::fs::remove_file(api_sock);
+    netns_fd: Option<Arc<OwnedFd>>,
+    allow_ungoverned: bool,
+) -> Result<Child, Status> {
+    // Ensure log file exists so Firecracker's `--log-path` opens it cleanly.
     let _ = std::fs::File::create(fc_log);
-    let mut child = tokio::process::Command::new(binary)
-        .args([
-            "--id",
-            name,
-            "--api-sock",
-            &api_sock.to_string_lossy(),
-            "--enable-pci",
-            "--log-path",
-            &fc_log.to_string_lossy(),
-            "--level",
-            "Warning",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| Status::internal(format!("starting Firecracker {}: {e}", binary.display())))?;
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args([
+        "--id",
+        fc_id,
+        "--api-sock",
+        &api_sock.to_string_lossy(),
+        "--enable-pci",
+        "--log-path",
+        &fc_log.to_string_lossy(),
+        "--level",
+        "Warning",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
-    let mut stdout = child.stdout.take().ok_or_else(|| Status::internal("Firecracker stdout"))?;
-    let mut stderr = child.stderr.take().ok_or_else(|| Status::internal("Firecracker stderr"))?;
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    let stderr_cap = stderr_buf.clone();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut guard = stderr_cap.lock().await;
-                    if guard.len() < 8192 {
-                        guard.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    }
+    // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`setns` / `unshare`) in the child
+    // right before `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some(ref ns_fd) = netns_fd {
+                if libc::setns(ns_fd.as_raw_fd(), libc::CLONE_NEWNET) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if libc::unshare(libc::CLONE_NEWNET) < 0 {
+                let err = std::io::Error::last_os_error();
+                if !allow_ungoverned || err.raw_os_error() != Some(libc::EPERM) {
+                    return Err(err);
                 }
             }
-        }
-    });
-    let console_task = tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let _ = console.write_all(&buf[..n]);
-                }
-            }
-        }
-    });
+            Ok(())
+        });
+    }
 
-    // Wait for Firecracker to create its API Unix socket.
-    let deadline = Instant::now() + API_SOCK_WAIT;
-    loop {
+    cmd.spawn()
+        .map_err(|e| Status::internal(format!("spawning Firecracker {}: {e}", binary.display())))
+}
+
+async fn wait_for_socket(api_sock: &Path, child: &mut Child) -> Result<(), Status> {
+    let deadline = Instant::now() + SOCKET_WAIT;
+    while Instant::now() < deadline {
         if api_sock.exists() {
-            return Ok((child, stderr_buf, console_task));
+            return Ok(());
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            console_task.abort();
-            let err_text = stderr_buf.lock().await.clone();
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| Status::internal(format!("polling Firecracker process: {e}")))?
+        {
             return Err(Status::failed_precondition(format!(
-                "Firecracker exited before binding API socket ({status}): {}",
-                err_text.trim()
-            )));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            console_task.abort();
-            return Err(Status::deadline_exceeded(format!(
-                "Firecracker did not bind API socket {} within {}s",
-                api_sock.display(),
-                API_SOCK_WAIT.as_secs()
+                "firecracker exited before binding API socket ({st})"
             )));
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    Err(Status::deadline_exceeded(format!(
+        "firecracker did not create API socket {} within {}s",
+        api_sock.display(),
+        SOCKET_WAIT.as_secs()
+    )))
 }
 
-async fn cleanup_early(
-    cladefs: &libcladefs::Daemon,
-    auto_mem_cell: Option<CellId>,
-    mem_sock: Option<&Path>,
-    api_sock: &Path,
-    fc_log: &Path,
-) {
-    let _ = std::fs::remove_file(api_sock);
-    let _ = std::fs::remove_file(fc_log);
-    if let Some(sock) = mem_sock {
-        let _ = std::fs::remove_file(sock);
-    }
-    if let Some(cell) = auto_mem_cell {
-        let _ = cladefs.delete_cell(cell).await;
-    }
+fn spawn_console_pump<R>(
+    pipe: Option<R>,
+    console: Arc<std::sync::Mutex<impl Write + Send + 'static>>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    let mut guard = console.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.write_all(&buf[..n]);
+                }
+            }
+        }
+    });
 }
 
-fn classify_exit(status: std::io::Result<std::process::ExitStatus>, stop_requested: bool) -> Ended {
-    if stop_requested {
-        return Ended::Stopped;
+fn read_fc_log_tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let tail: Vec<&str> = text.lines().rev().take(6).collect();
+    if tail.is_empty() {
+        return String::new();
     }
-    match status {
-        Ok(st) if st.success() => Ended::Poweroff,
-        Ok(st) => match st.code() {
-            Some(EXIT_CLADEFSD_LOST) => {
-                Ended::Failed("Firecracker lost connection to cladefsd (exit 158)".into())
-            }
-            Some(EXIT_DAX_FAULT) => {
-                Ended::Failed("Firecracker cladefs DAX fault (exit 159)".into())
-            }
-            Some(code) => Ended::Failed(format!("Firecracker exited with code {code}")),
-            None => match st.signal() {
-                Some(sig) => Ended::Failed(format!("Firecracker killed by signal {sig}")),
-                None => Ended::Failed(format!("Firecracker ended ({st})")),
-            },
-        },
-        Err(e) => Ended::Failed(format!("waiting for Firecracker failed: {e}")),
+    let ordered: Vec<&str> = tail.into_iter().rev().collect();
+    format!("; firecracker log: {}", ordered.join(" | "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_fingerprint_is_nonempty_and_stable() {
+        let a = host_cpu_fingerprint();
+        let b = host_cpu_fingerprint();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn snapshot_meta_roundtrip_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("vm.state");
+        let meta = SnapshotMeta {
+            cpu_fingerprint: "linux-x86_64:vendor_id=AuthenticAMD".into(),
+            root_tenant: 7,
+            root_cell: 42,
+            has_network: true,
+        };
+        write_snapshot_meta(&snap, &meta).unwrap();
+        let loaded = read_snapshot_meta(&snap).unwrap();
+        assert_eq!(loaded.cpu_fingerprint, meta.cpu_fingerprint);
+        assert_eq!(loaded.root_tenant, 7);
+        assert_eq!(loaded.root_cell, 42);
+        assert!(loaded.has_network);
+    }
+
+    #[test]
+    fn parses_cladefs_root_from_vm_config() {
+        let cell = libcladefs::CellId { tenant: 3, id: 99 };
+        let cfg = json!({
+            "cladefs": [{"id": "root", "path_on_host": cell.to_string()}]
+        });
+        let root = parse_cladefs_root_from_config(&cfg).unwrap().unwrap();
+        assert_eq!(root.tenant, 3);
+        assert_eq!(root.cell, 99);
     }
 }

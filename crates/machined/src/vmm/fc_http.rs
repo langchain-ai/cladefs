@@ -7,6 +7,7 @@
 //! Firecracker's `micro_http` server uses HTTP/1.1 keep-alive even when `Connection: close` is
 //! sent, so [`send_raw`] frames each response by its status code (`204 No Content`),
 //! `Content-Length`, or `Transfer-Encoding: chunked` rather than waiting for EOF.
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use std::io;
 use std::path::Path;
@@ -102,7 +103,10 @@ fn parse_headers(raw: &[u8]) -> io::Result<Option<ParsedHeaders>> {
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
     };
-    let header_str = std::str::from_utf8(&raw[..header_end])
+    let header_bytes = raw
+        .get(..header_end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header slice out of bounds"))?;
+    let header_str = std::str::from_utf8(header_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut lines = header_str.split("\r\n");
     let status_line = lines
@@ -129,7 +133,16 @@ fn parse_headers(raw: &[u8]) -> io::Result<Option<ParsedHeaders>> {
             {
                 chunked = true;
             } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse::<usize>().ok();
+                let parsed = v.parse::<usize>().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Length: {e}"))
+                })?;
+                if parsed > MAX_RESPONSE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Content-Length {parsed} exceeds limit {MAX_RESPONSE_BYTES}"),
+                    ));
+                }
+                content_length = Some(parsed);
             }
         }
     }
@@ -143,7 +156,13 @@ fn try_decode_chunked(mut input: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
             return Ok(None);
         };
-        let len_str = std::str::from_utf8(&input[..crlf])
+        let (len_bytes, after_len) = input
+            .split_at_checked(crlf)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk header split"))?;
+        let (_, rest) = after_len
+            .split_at_checked(2)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk CRLF split"))?;
+        let len_str = std::str::from_utf8(len_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             .split(';')
             .next()
@@ -151,18 +170,50 @@ fn try_decode_chunked(mut input: &[u8]) -> io::Result<Option<Vec<u8>>> {
             .trim();
         let len = usize::from_str_radix(len_str, 16)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        input = &input[crlf + 2..];
+        if len > MAX_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP chunk length {len} exceeds limit {MAX_RESPONSE_BYTES}"),
+            ));
+        }
+        let next_total =
+            out.len().checked_add(len).filter(|&n| n <= MAX_RESPONSE_BYTES).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP chunked response exceeds maximum body size",
+                )
+            })?;
+        input = rest;
         if len == 0 {
-            if input.len() < 2 {
+            let Some((trailer_term, _)) = input.split_at_checked(2) else {
                 return Ok(None);
+            };
+            if trailer_term != b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed HTTP chunked terminator (missing CRLF)",
+                ));
             }
             return Ok(Some(out));
         }
-        if input.len() < len + 2 {
+        let Some(need) = len.checked_add(2) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk length overflow"));
+        };
+        let Some((chunk_and_crlf, remaining)) = input.split_at_checked(need) else {
             return Ok(None);
+        };
+        let Some((data, delim)) = chunk_and_crlf.split_at_checked(len) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk slice mismatch"));
+        };
+        if delim != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP chunk delimiter (missing CRLF)",
+            ));
         }
-        out.extend_from_slice(&input[..len]);
-        input = &input[len + 2..];
+        out.reserve(next_total.saturating_sub(out.len()));
+        out.extend_from_slice(data);
+        input = remaining;
     }
 }
 
@@ -173,7 +224,13 @@ fn try_finish_response(raw: &[u8], eof: bool) -> io::Result<Option<Response>> {
         }
         return Ok(None);
     };
-    let rest = &raw[hdrs.header_end + 4..];
+    let body_start = hdrs
+        .header_end
+        .checked_add(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header offset overflow"))?;
+    let rest = raw
+        .get(body_start..)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP header end"))?;
     if hdrs.status == 204 || hdrs.status == 304 || (100..200).contains(&hdrs.status) {
         return Ok(Some(Response { status: hdrs.status, body: Vec::new() }));
     }
@@ -187,8 +244,8 @@ fn try_finish_response(raw: &[u8], eof: bool) -> io::Result<Option<Response>> {
         return Ok(None);
     }
     if let Some(len) = hdrs.content_length {
-        if rest.len() >= len {
-            return Ok(Some(Response { status: hdrs.status, body: rest[..len].to_vec() }));
+        if let Some(body) = rest.get(..len) {
+            return Ok(Some(Response { status: hdrs.status, body: body.to_vec() }));
         }
         if eof {
             return Err(io::Error::new(
@@ -206,7 +263,7 @@ fn try_finish_response(raw: &[u8], eof: bool) -> io::Result<Option<Response>> {
 
 async fn send_raw(socket: &Path, method: &str, path: &str, body: &[u8]) -> io::Result<Response> {
     let mut stream = UnixStream::connect(socket).await?;
-    let mut req = Vec::with_capacity(256 + body.len());
+    let mut req = Vec::with_capacity(body.len().saturating_add(256));
     req.extend_from_slice(
         format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n"
@@ -239,7 +296,10 @@ async fn send_raw(socket: &Path, method: &str, path: &str, body: &[u8]) -> io::R
                 "Firecracker HTTP response exceeded limit",
             ));
         }
-        raw.extend_from_slice(&chunk[..n]);
+        let read_slice = chunk
+            .get(..n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short read slice"))?;
+        raw.extend_from_slice(read_slice);
         if let Some(resp) = try_finish_response(&raw, false)? {
             return Ok(resp);
         }
@@ -267,6 +327,29 @@ mod tests {
         let r = try_finish_response(chunked, false).unwrap().unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.body, br#"{"a":1}"#);
+    }
+
+    #[test]
+    fn rejects_malformed_and_overflowing_chunks() {
+        // Chunk length that would overflow `len + 2`.
+        let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(try_finish_response(overflow, false).is_err());
+
+        // Chunk length past MAX_RESPONSE_BYTES.
+        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n500000\r\n";
+        assert!(try_finish_response(huge, false).is_err());
+
+        // Bad chunk delimiter (missing CRLF after chunk payload).
+        let bad_delim = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n";
+        assert!(try_finish_response(bad_delim, false).is_err());
+
+        // Bad zero-chunk terminator.
+        let bad_term = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nXX";
+        assert!(try_finish_response(bad_term, false).is_err());
+
+        // Oversized Content-Length.
+        let huge_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n";
+        assert!(try_finish_response(huge_cl, false).is_err());
     }
 
     #[tokio::test]

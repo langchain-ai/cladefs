@@ -422,7 +422,7 @@ pub struct Tenant {
     /// [`DEFAULT_TENANT`](crate::host_cell::DEFAULT_TENANT).
     id: u64,
     policy: Policy,
-    memory: Memory,
+    memory: Arc<Memory>,
     /// cladefs: the host's disk its directory takes, a granted tenant's (TASK-94).
     disk: Option<Arc<crate::disk::Disk>>,
 }
@@ -431,6 +431,9 @@ pub struct Tenant {
 struct Policy {
     /// Where they name cells.
     cell_dirs: CellDirs,
+    /// When set, connections on this tenant view may only open this single managed cell
+    /// (`EACCES` for any other cell ID or cell creation).
+    allowed_cell: Option<cladefs_core::CellId>,
 }
 
 /// cladefs: where a tenant's VM processes name cells ([`Policy`]).
@@ -447,12 +450,17 @@ enum CellDirs {
 impl Policy {
     /// A granted tenant's, whose cells are in `dirs`, canonical, sorted and deduplicated.
     fn granted(dirs: Vec<PathBuf>) -> Self {
-        Self { cell_dirs: CellDirs::Dirs(dirs.into()) }
+        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cell: None }
     }
 
     /// The default tenant's ([`default_tenant_on`]).
     fn default_tenant(daemon: &Daemon) -> Self {
-        Self { cell_dirs: CellDirs::Roots(roots(daemon)) }
+        Self { cell_dirs: CellDirs::Roots(roots(daemon)), allowed_cell: None }
+    }
+
+    /// Scoped to a single managed cell and its canonical local directory.
+    fn single_cell(cell: cladefs_core::CellId, cell_dir: PathBuf) -> Self {
+        Self { cell_dirs: CellDirs::Dirs(Arc::from([cell_dir])), allowed_cell: Some(cell) }
     }
 }
 
@@ -649,10 +657,10 @@ pub(super) fn default_tenant_on(daemon: &Arc<Daemon>) -> Result<Arc<Tenant>, Err
     if let Some(tenant) = daemon.default_tenant.get() {
         return Ok(tenant.clone());
     }
-    let memory = Memory::new(daemon).map_err(|err| {
+    let memory = Arc::new(Memory::new(daemon).map_err(|err| {
         log::error!("cladefsd: the default tenant's memory: {err}");
         Errno::EIO
-    })?;
+    })?);
     let (policy, disk) = (Policy::default_tenant(daemon), None);
     let id = cladefs_core::host_cell::DEFAULT_TENANT;
     let tenant = Tenant { daemon: Arc::clone(daemon), id, policy, memory, disk };
@@ -704,11 +712,33 @@ impl Tenant {
             daemon: Arc::clone(daemon),
             id,
             policy,
-            memory: Memory::new(daemon)?,
+            memory: Arc::new(Memory::new(daemon)?),
             disk,
         });
         crate::memory::register_on(daemon, &tenant);
         Ok(tenant)
+    }
+
+    /// Returns a view of this tenant sharing its arena, DAX windows, and disk accounting, while
+    /// restricting VM connections to opening `cell` (at `cell_dir`) alone.
+    #[cfg(not(madsim))]
+    pub(super) fn scoped_to_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        cell_dir: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            daemon: Arc::clone(&self.daemon),
+            id: self.id,
+            policy: Policy::single_cell(cell, cell_dir),
+            memory: Arc::clone(&self.memory),
+            disk: self.disk.clone(),
+        })
+    }
+
+    /// The single managed cell this tenant view is restricted to, if any.
+    fn allowed_cell(&self) -> Option<cladefs_core::CellId> {
+        self.policy.allowed_cell
     }
 
     /// A new tenant on the process's default daemon ([`Self::new_on`]).
@@ -2381,6 +2411,12 @@ impl Connection {
     fn named(&self, path: &Path) -> Result<cladefs_core::CellId, Errno> {
         let cell: cladefs_core::CellId =
             path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
+        if let Some(allowed) = self.tenant.allowed_cell() {
+            if cell != allowed {
+                return Err(Errno::EACCES);
+            }
+            return Ok(cell);
+        }
         match self.tenant.granted() {
             Some(granted) if cell == (cladefs_core::CellId { tenant: 0, id: 0 }) => {
                 Ok(cladefs_core::CellId { tenant: granted, id: 0 })

@@ -194,13 +194,17 @@ pub(crate) struct Machines {
     helper: PathBuf,
     #[cfg(target_os = "linux")]
     state: PathBuf,
-    /// Where the daemon serves VM processes (its VM-process wire).
+    /// Where the daemon serves VM processes (macOS helper VM-process wire; Linux creates one
+    /// cell-scoped socket per VM via `libcladefs::Daemon::serve_vm_cell`).
+    #[cfg(not(target_os = "linux"))]
     cladefs_socket: PathBuf,
     vsock_dir: PathBuf,
     #[cfg(target_os = "linux")]
     cladefs: Option<libcladefs::Daemon>,
     #[cfg(target_os = "linux")]
     cgroup_base: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    allow_ungoverned_cgroup: bool,
     entries: Mutex<Entries>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
@@ -225,6 +229,7 @@ impl Machines {
         state: &Path,
         cladefs: libcladefs::Daemon,
         #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
+        #[cfg(target_os = "linux")] allow_ungoverned_cgroup: bool,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         if !images.is_dir() {
@@ -268,23 +273,33 @@ impl Machines {
         }
         fresh(&vsock_dir)?;
         #[cfg(target_os = "linux")]
-        fresh(&state.join("fc"))?;
+        {
+            fresh(&state.join("fc"))?;
+            crate::vmm::cgroup::VmCgroup::sweep_stale_leaves(cgroup_base.as_deref());
+        }
         // Beside the vsock sockets, in a directory only machined's user may enter, made afresh.
-        let cladefs_socket = vsock_dir.join("cladefs");
-        cladefs.serve_vm_processes(&cladefs_socket).map_err(|e| {
-            io::Error::other(format!("serving VM processes at {}: {e:#}", cladefs_socket.display()))
-        })?;
+        #[cfg(not(target_os = "linux"))]
+        let cladefs_socket = {
+            let sock = vsock_dir.join("cladefs");
+            cladefs.serve_vm_processes(&sock).map_err(|e| {
+                io::Error::other(format!("serving VM processes at {}: {e:#}", sock.display()))
+            })?;
+            sock
+        };
         Ok(Self {
             images: images.to_owned(),
             helper: helper.to_owned(),
             #[cfg(target_os = "linux")]
             state: state.to_owned(),
+            #[cfg(not(target_os = "linux"))]
             cladefs_socket,
             vsock_dir,
             #[cfg(target_os = "linux")]
             cladefs: Some(cladefs),
             #[cfg(target_os = "linux")]
             cgroup_base,
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         })
@@ -299,6 +314,7 @@ impl Machines {
             images: self.images.clone(),
             #[cfg(target_os = "linux")]
             state: self.state.clone(),
+            #[cfg(not(target_os = "linux"))]
             cladefs_socket: self.cladefs_socket.clone(),
             vsock_socket,
             #[cfg(target_os = "linux")]
@@ -308,6 +324,8 @@ impl Machines {
                 .ok_or_else(|| Status::internal("embedded cladefs daemon unavailable"))?,
             #[cfg(target_os = "linux")]
             cgroup_base: self.cgroup_base.clone(),
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
         })
     }
 
@@ -698,24 +716,32 @@ impl Machines {
 mod tests {
     use super::*;
 
+    fn test_machines(dir: &Path) -> Machines {
+        Machines {
+            images: dir.to_owned(),
+            helper: dir.join("machined-vm"),
+            #[cfg(target_os = "linux")]
+            state: dir.to_owned(),
+            #[cfg(not(target_os = "linux"))]
+            cladefs_socket: dir.join("cladefs"),
+            vsock_dir: dir.join("vsock"),
+            #[cfg(target_os = "linux")]
+            cladefs: None,
+            #[cfg(target_os = "linux")]
+            cgroup_base: None,
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup: false,
+            entries: Mutex::default(),
+            next_socket: AtomicU32::new(1),
+        }
+    }
+
     /// Once `Machines::close` starts shutting down the server, new machines must not be accepted
     /// by `insert` / `create` / `start` / `restore` (board 15108).
     #[tokio::test]
     async fn close_rejects_subsequent_machine_insertion() {
         let dir = tempfile::tempdir().unwrap();
-        let machines = Machines {
-            images: dir.path().to_owned(),
-            helper: dir.path().join("machined-vm"),
-            state: dir.path().to_owned(),
-            cladefs_socket: dir.path().join("cladefs"),
-            vsock_dir: dir.path().join("vsock"),
-            #[cfg(target_os = "linux")]
-            cladefs: None,
-            #[cfg(target_os = "linux")]
-            cgroup_base: None,
-            entries: Mutex::default(),
-            next_socket: AtomicU32::new(1),
-        };
+        let machines = test_machines(dir.path());
         let pre = machines.insert("before-close", proto::MachineSpec::default()).unwrap();
         machines.close().await;
 
@@ -764,19 +790,7 @@ mod tests {
     #[tokio::test]
     async fn restore_reservation_blocks_concurrent_name_and_respects_max_machines() {
         let dir = tempfile::tempdir().unwrap();
-        let machines = Machines {
-            images: dir.path().to_owned(),
-            helper: dir.path().join("machined-vm"),
-            state: dir.path().to_owned(),
-            cladefs_socket: dir.path().join("cladefs"),
-            vsock_dir: dir.path().join("vsock"),
-            #[cfg(target_os = "linux")]
-            cladefs: None,
-            #[cfg(target_os = "linux")]
-            cgroup_base: None,
-            entries: Mutex::default(),
-            next_socket: AtomicU32::new(1),
-        };
+        let machines = test_machines(dir.path());
 
         let r1 = machines.reserve_restore("vm-a").unwrap();
         assert_eq!(
@@ -836,19 +850,7 @@ mod tests {
     #[tokio::test]
     async fn close_waits_for_inflight_restore_before_returning() {
         let dir = tempfile::tempdir().unwrap();
-        let machines = Arc::new(Machines {
-            images: dir.path().to_owned(),
-            helper: dir.path().join("machined-vm"),
-            state: dir.path().to_owned(),
-            cladefs_socket: dir.path().join("cladefs"),
-            vsock_dir: dir.path().join("vsock"),
-            #[cfg(target_os = "linux")]
-            cladefs: None,
-            #[cfg(target_os = "linux")]
-            cgroup_base: None,
-            entries: Mutex::default(),
-            next_socket: AtomicU32::new(1),
-        });
+        let machines = Arc::new(test_machines(dir.path()));
 
         let reservation = machines.reserve_restore("in-flight").unwrap();
         let closing = tokio::spawn({

@@ -54,6 +54,7 @@ async fn linux_api_validation_mtls_and_drain() {
         helper,
         state: state.clone(),
         cgroup_base: None,
+        allow_ungoverned_cgroup: false,
     };
     let server = machined::start(config).await.unwrap();
     let socket = server.socket().unwrap().to_owned();
@@ -250,12 +251,26 @@ async fn linux_api_validation_mtls_and_drain() {
             .code(),
         Code::InvalidArgument,
     );
+    // Flat `memory_path` split snapshots are explicitly refused on Linux Firecracker (backend pmem
+    // requires a ServeMemory `memory_backend_socket`).
+    assert_eq!(
+        client
+            .restore_machine(proto::RestoreMachineRequest {
+                name: "r-flat".into(),
+                snapshot_path: dir.path().join("s.snap").to_string_lossy().into_owned(),
+                memory_path: dir.path().join("s.mem").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented,
+    );
 
-    // 5. Shutdown still drains embedded cladefsd even if machined's Unix socket was already
-    // unlinked (board 15191).
-    let cladefs_vm_socket = state.join("vsock/cladefs");
-    assert!(std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_ok());
+    // 5. Linux does not expose a shared wildcard default-tenant VM socket (each VM receives a
+    // cell-scoped socket), and shutdown still drains embedded cladefsd even if machined's Unix
+    // socket was already unlinked (board 15191).
+    assert!(!state.join("vsock/cladefs").exists());
     std::fs::remove_file(&socket).unwrap();
     server.shutdown().await.unwrap();
-    assert!(std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_err());
 }
