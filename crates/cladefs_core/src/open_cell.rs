@@ -1654,6 +1654,40 @@ impl OpenCell {
         Ok((cached, within - offset))
     }
 
+    /// Non-blocking fast path of [`OpenCell::extent_for_list`]: returns `Ok(Some((cached, within)))`
+    /// only when `extent` is already present in `ExtentCache` at its target arena, or `Ok(None)`
+    /// when creating or promoting the cache entry would need async work (board 15558, review 380
+    /// finding 2297).
+    pub fn try_extent_for_list_hot(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
+        self.halt.check()?;
+        let extent_len = match self.local.extent(extent).map_err(errno)? {
+            Some((_, true)) => return Err(refuse_open_map(extent)),
+            Some((len, false)) => len,
+            None => return Err(Errno::ENOENT),
+        };
+        let unit = crate::dax::map_unit();
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let cached_in = match self.arenas.public_reach(&self.local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(self.arenas.of(extent)),
+        };
+        let Some(cached) =
+            self.host.cache().try_cached_sync(&self.local, cached_in, Some(self.fetcher()), extent)
+        else {
+            return Ok(None);
+        };
+        let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
+        Ok(Some((cached, within - offset)))
+    }
+
     /// cladefs: maps each of `mappings`, in order, as [`OpenCell::map`] or
     /// [`OpenCell::map_zeros_at`] would, in one change of the window (`MAP_MANY`): the first
     /// that fails fails the call, those before it mapped. A snapshot's window's mappings

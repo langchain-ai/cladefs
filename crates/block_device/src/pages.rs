@@ -268,6 +268,9 @@ struct Tree {
     tick: u64,
     /// Maximum cached nodes retained after a lookup/visit/apply completes.
     max_nodes: usize,
+    /// Monotonic generation bumped on every committed root replacement ([`Pages::apply`]) so
+    /// unlocked snapshot reads can merge newly loaded nodes back only if the tree is unchanged.
+    generation: u64,
 }
 
 impl Tree {
@@ -699,6 +702,7 @@ impl Pages {
             node_pool: Vec::new(),
             tick: 0,
             max_nodes: MAX_CACHED_NODES,
+            generation: 0,
         };
         Ok(Self {
             committed: root.clone(),
@@ -814,6 +818,7 @@ impl Pages {
             node_pool: Vec::new(),
             tick: 0,
             max_nodes: self.tree.max_nodes,
+            generation: self.tree.generation,
         };
         let mut extents = BTreeSet::new();
         tree.visit(device, 0..u64::MAX, |_, at| {
@@ -1000,37 +1005,93 @@ impl Pages {
             self.tree.load(device, nodes.map(|index| (1, index))).await?;
         }
         let block_size = self.block_size() as u64;
-        let contents = |index: u64| match (index < committed, self.tree.at((0, index))) {
-            (false, _) => None,
-            (true, None) => Some(Contents::Zeros),
-            (true, Some(at)) => {
-                Some(Contents::Extent { extent: at.extent, offset: at.block as u64 * block_size })
-            }
-        };
-        let mut runs: Extents = Vec::new();
-        for index in chunks {
-            let next = contents(index);
-            if let Some((run, last)) = runs.last_mut() {
-                let follows = match (last, next) {
-                    (None, None) | (Some(Contents::Zeros), Some(Contents::Zeros)) => true,
-                    (
-                        Some(Contents::Extent { extent, offset }),
-                        Some(Contents::Extent { extent: next_extent, offset: next_offset }),
-                    ) => {
-                        *extent == next_extent
-                            && *offset + (run.end - run.start) * block_size == next_offset
-                    }
-                    _ => false,
-                };
-                if follows {
-                    run.end = index + 1;
-                    continue;
-                }
-            }
-            runs.push((index..index + 1, next));
-        }
+        let _ = block_size;
+        let runs = runs_from_tree(&self.tree, chunks);
         self.tree.trim();
         Ok(runs)
+    }
+
+    /// Fast non-blocking variant of [`Pages::runs`]: returns `Some(runs)` if every radix-tree node
+    /// needed to resolve `chunks` is already cached in memory (updating LRU recency), or `None` if
+    /// any node would require device I/O (board 15558, review 380).
+    pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {
+        let committed = self.tree.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        let fanout = self.tree.fanout;
+        if !known.is_empty() {
+            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+            let now = self.tree.next_tick();
+            for index in nodes {
+                let mut place = (1, index);
+                while place.0 >= 1 && self.tree.has(place) {
+                    let Some((used, _)) = self.tree.nodes.get_mut(&place) else {
+                        return None;
+                    };
+                    if *used == now {
+                        break;
+                    }
+                    *used = now;
+                    place = self.tree.parent(place);
+                }
+            }
+        }
+        Some(runs_from_tree(&self.tree, chunks))
+    }
+
+    /// Snapshots the committed tree root plus any already-cached nodes along the paths to `chunks`
+    /// so [`TreeSnapshot::runs`] can load missing tree nodes without holding `BlockDevice`'s mutex
+    /// across device I/O (board 15559, review 380 finding 2300).
+    pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>) -> TreeSnapshot {
+        let committed = self.tree.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        let fanout = self.tree.fanout;
+        let mut nodes = HashMap::new();
+        let mut preloaded = BTreeSet::new();
+        let mut pool = Vec::new();
+        if !known.is_empty() {
+            let leaves = known.start / fanout..(known.end - 1) / fanout + 1;
+            for index in leaves {
+                let mut place = (1, index);
+                while place.0 >= 1 && self.tree.has(place) {
+                    if !preloaded.contains(&place)
+                        && let Some((_, node)) = self.tree.nodes.get(&place)
+                    {
+                        nodes.insert(place, (0, node.clone_pooled(&mut pool)));
+                        preloaded.insert(place);
+                    }
+                    place = self.tree.parent(place);
+                }
+            }
+        }
+        TreeSnapshot {
+            tree: Tree {
+                block_size: self.tree.block_size,
+                fanout: self.tree.fanout,
+                top: self.tree.top,
+                counts: self.tree.counts.clone(),
+                nodes,
+                node_pool: Vec::new(),
+                tick: 0,
+                max_nodes: usize::MAX,
+                generation: self.tree.generation,
+            },
+            preloaded,
+        }
+    }
+
+    /// Merges tree nodes loaded by an unlocked [`TreeSnapshot::runs`] back into `self.tree` if the
+    /// committed root generation has not changed since the snapshot was taken.
+    pub(crate) fn merge_loaded_nodes(&mut self, loaded: LoadedNodes) {
+        if self.tree.generation != loaded.generation || loaded.nodes.is_empty() {
+            return;
+        }
+        let now = self.tree.next_tick();
+        for (place, node) in loaded.nodes {
+            if self.tree.has(place) {
+                self.tree.nodes.entry(place).or_insert((now, node));
+            }
+        }
+        self.tree.trim();
     }
 
     /// Coarse populated/hole summary of `chunks`, inspecting at most the tree's single top node
@@ -1875,6 +1936,7 @@ impl Pages {
             }
         }
         (tree.top, tree.counts) = (root.top, counts);
+        tree.generation = tree.generation.wrapping_add(1);
         tree.trim();
         self.committed = root;
         self.cut = n;
@@ -1914,6 +1976,84 @@ impl Pages {
         if self.dirty_buf.capacity() > 16 << 20 {
             self.dirty_buf.shrink_to(16 << 20);
         }
+    }
+}
+
+/// Computes contiguous committed runs for `chunks` from a tree whose needed nodes are already
+/// loaded.
+fn runs_from_tree(tree: &Tree, chunks: Range<u64>) -> Extents {
+    let committed = tree.counts[0];
+    let block_size = tree.block_size as u64;
+    let contents = |index: u64| match (index < committed, tree.at((0, index))) {
+        (false, _) => None,
+        (true, None) => Some(Contents::Zeros),
+        (true, Some(at)) => {
+            Some(Contents::Extent { extent: at.extent, offset: at.block as u64 * block_size })
+        }
+    };
+    let mut runs: Extents = Vec::new();
+    for index in chunks {
+        let next = contents(index);
+        if let Some((run, last)) = runs.last_mut() {
+            let follows = match (last, next) {
+                (None, None) | (Some(Contents::Zeros), Some(Contents::Zeros)) => true,
+                (
+                    Some(Contents::Extent { extent, offset }),
+                    Some(Contents::Extent { extent: next_extent, offset: next_offset }),
+                ) => {
+                    *extent == next_extent
+                        && *offset + (run.end - run.start) * block_size == next_offset
+                }
+                _ => false,
+            };
+            if follows {
+                run.end = index + 1;
+                continue;
+            }
+        }
+        runs.push((index..index + 1, next));
+    }
+    runs
+}
+
+/// Point-in-time snapshot of a committed tree's root and cached ancestor nodes so missing nodes
+/// can be loaded from `device` without holding `BlockDevice`'s mutex (review 380 finding 2300).
+pub(crate) struct TreeSnapshot {
+    tree: Tree,
+    preloaded: BTreeSet<Place>,
+}
+
+/// Tree nodes loaded during an unlocked [`TreeSnapshot::runs`] call, tagged with the committed
+/// root generation so they can be merged back into [`Pages::tree`] if no commit replaced it.
+pub(crate) struct LoadedNodes {
+    generation: u64,
+    nodes: HashMap<Place, Node>,
+}
+
+impl TreeSnapshot {
+    pub(crate) async fn runs(
+        mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+    ) -> Result<(Extents, LoadedNodes), Error> {
+        let committed = self.tree.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        let fanout = self.tree.fanout;
+        if !known.is_empty() {
+            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+            self.tree.load(device, nodes.map(|index| (1, index))).await?;
+        }
+        let runs = runs_from_tree(&self.tree, chunks);
+        let generation = self.tree.generation;
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok((runs, LoadedNodes { generation, nodes }))
     }
 }
 

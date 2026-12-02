@@ -979,6 +979,25 @@ impl ExtentCache {
         extents.get(&(arena, extent)).map(|cached| cached.extent.clone())
     }
 
+    /// Non-blocking fast path of [`ExtentCache::cached`]: returns `Some(extent)` when `extent` is
+    /// already cached at its target key (registering `local` and `fetcher` as holders and marking
+    /// it used), or `None` when it is absent (so creating or promoting it can run asynchronously;
+    /// board 15558, review 380 finding 2297).
+    pub fn try_cached_sync(
+        self: &Arc<Self>,
+        local: &Arc<LocalCell<HostDir>>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+    ) -> Option<Arc<CachedExtent>> {
+        let mut extents = self.extents.with(Mutex::lock);
+        let key = held_key(&extents, cached_in.arena(), extent);
+        let cached = extents.get_mut(&key)?;
+        cached.extent.used();
+        cached.holders.add(local, fetcher.as_ref());
+        Some(cached.extent.clone())
+    }
+
     /// Lets go of the cached `extent` of `arena`, which `local` frees, unless another cell that
     /// asked for it holds it still: retired then ([`Source::is_retired`]), before the caller maps
     /// zeros over the windows' mappings of it, so that no `MAP` in flight installs it after.
@@ -2078,14 +2097,41 @@ impl CachedExtent {
                 let table = self.parts.with(Mutex::lock);
                 let filling = |part: &usize| matches!(table.slots[*part], PartSlot::Filling);
                 if !parts.iter().any(filling) {
-                    break;
+                    return parts
+                        .iter()
+                        .filter(|&&part| matches!(table.slots[part], PartSlot::Present(_)))
+                        .count() as u64;
                 }
                 // Listened for under the lock, which what changes a part takes.
                 self.changed.listen()
             };
             listener.await;
         }
-        parts.len() as u64
+    }
+
+    /// Exact bytes that [`CachedExtent::read_ahead`] would fill across currently unpopulated parts
+    /// spanning `offset..offset + len` (0 for parts already `Present` or `Filling`), using each
+    /// part's actual slab size (board 15559, review 380 finding 2301).
+    pub fn pending_part_bytes(&self, offset: u64, len: u64) -> u64 {
+        let clamped = self.len.saturating_sub(offset).min(len);
+        if clamped == 0 {
+            return 0;
+        }
+        let ps = page_size();
+        let pages = offset / ps..offset.saturating_add(clamped).div_ceil(ps);
+        let table = self.parts.with(Mutex::lock);
+        self.parts_of(pages)
+            .filter(|&part| {
+                matches!(
+                    table.slots[part],
+                    PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_)
+                )
+            })
+            .map(|part| {
+                let p = self.part_pages(part);
+                (p.end - p.start) * ps
+            })
+            .sum()
     }
 
     /// cladefs: brings the parts holding `len` bytes at `offset` into memory in parallel through
@@ -2454,6 +2500,11 @@ impl CachedExtent {
         span: trace::Span,
         landed: Option<Arc<Landed>>,
     ) {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((started_tx, release_rx)) = test_hooks::take_read_part_gate(self.extent, part) {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        }
         let (read, source) = span.around(trace::sourced(self.fill(part))).await;
         span.set(trace::SOURCE, source.map_or("local", trace::Source::name));
         if let Some(landed) = landed {
@@ -2748,6 +2799,33 @@ impl CachedExtent {
     /// an [`CachedExtent::unplace_pinned`] of the same pages.
     pub async fn place_pinned(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
         self.place_parts(pages, true).await
+    }
+
+    /// cladefs: non-blocking fast path of [`CachedExtent::place`]: places `pages` only when every
+    /// part covering `pages` is already `PartSlot::Present(_)`, returning `Ok(None)` without
+    /// waiting on `Filling`/`Evicting` or allocating homes otherwise (board 15558, review 380
+    /// finding 2297). Each `Ok(Some(_))` must be matched by [`CachedExtent::unplace`].
+    pub fn try_place_if_present(
+        self: &Arc<Self>,
+        pages: Range<u64>,
+    ) -> Result<Option<Vec<Placement>>> {
+        let parts = self.parts_of(pages);
+        let mut table = self.parts.with(Mutex::lock);
+        if table.revoked {
+            return Err(Errno::EACCES);
+        }
+        if !parts.clone().all(|part| matches!(table.slots[part], PartSlot::Present(_))) {
+            return Ok(None);
+        }
+        let mut placed = Vec::with_capacity(parts.len());
+        for part in parts {
+            table.placements[part] += 1;
+            let PartSlot::Present(slab) = &table.slots[part] else {
+                unreachable!("verified present under parts lock");
+            };
+            placed.push(Placement { pages: self.part_pages(part), at: slab.location() });
+        }
+        Ok(Some(placed))
     }
 
     /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
@@ -3407,6 +3485,94 @@ mod placement {
                 page[0]
             );
         });
+    }
+
+    /// Review 380 finding 2305: `read_ahead` returns the count of newly-initiated parts that
+    /// actually reached `PartSlot::Present` (0 when already present, and 0 when storage fails).
+    #[test]
+    fn read_ahead_counts_only_newly_present_parts() {
+        struct OkFill(u8);
+        impl Contents for OkFill {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async move {
+                    buf.fill(self.0);
+                    Ok(())
+                })
+            }
+        }
+        struct Failing;
+        impl Contents for Failing {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                _buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async { Err(anyhow::anyhow!("injected read_ahead failure")) })
+            }
+        }
+
+        let ps = page_size();
+        let arena = slabs::create_arena().unwrap();
+        let ok_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9001, sequence: 1 },
+            Box::new(OkFill(0x5Au8)),
+            extent_frame::PART,
+        ));
+        let fail_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9001, sequence: 2 },
+            Box::new(Failing),
+            extent_frame::PART,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            assert_eq!(ok_ext.pending_part_bytes(0, ps), extent_frame::PART);
+            assert_eq!(ok_ext.read_ahead(0, ps).await, 1);
+            // Already resident: second read_ahead must return 0 and pending_part_bytes must be 0.
+            assert_eq!(ok_ext.pending_part_bytes(0, ps), 0);
+            assert_eq!(ok_ext.read_ahead(0, ps).await, 0);
+            // Storage failure: read_ahead must return 0 (never count Failed parts as warmed).
+            assert_eq!(fail_ext.read_ahead(0, ps).await, 0);
+        });
+    }
+}
+
+/// Deterministic test hooks for gating real [`CachedExtent::read_part`] storage fills on the
+/// pager pool (board 15558, review 380 finding 2308).
+#[cfg(any(test, feature = "testing"))]
+pub mod test_hooks {
+    use super::*;
+    use futures::channel::oneshot;
+    use std::sync::LazyLock;
+
+    type ReadPartGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static READ_PART_GATES: LazyLock<Mutex<HashMap<(ExtentId, usize), ReadPartGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub struct ClearReadPartGate((ExtentId, usize));
+    impl Drop for ClearReadPartGate {
+        fn drop(&mut self) {
+            READ_PART_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub fn on_read_part(
+        extent: ExtentId,
+        part: usize,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>, ClearReadPartGate) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        READ_PART_GATES.lock().unwrap().insert((extent, part), (started_tx, release_rx));
+        (started_rx, release_tx, ClearReadPartGate((extent, part)))
+    }
+
+    pub(super) fn take_read_part_gate(extent: ExtentId, part: usize) -> Option<ReadPartGate> {
+        READ_PART_GATES.lock().unwrap().remove(&(extent, part))
     }
 }
 

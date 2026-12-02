@@ -147,6 +147,10 @@ struct Inner {
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
+    /// Number of unlocked [`BlockDevice::runs_async`] snapshots currently reading committed tree
+    /// nodes without holding `self.inner`: defers freeing `dying` extents until zero so concurrent
+    /// flushes cannot reclaim a snapshotted tree node mid-read (review 380 finding 2300).
+    active_runs: u32,
     /// Coalesced sorted non-overlapping chunk ranges whose logical `mapped` bits were cleared
     /// after a failed `remap()` AND whose fallback `window.unmap()` also failed, so old extents
     /// may still be physically mapped in the window and must not be freed until either a
@@ -325,6 +329,7 @@ impl BlockDevice {
             staged: None,
             failed: None,
             fetches: 0,
+            active_runs: 0,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
@@ -348,6 +353,7 @@ impl BlockDevice {
             staged: None,
             failed: None,
             fetches: 0,
+            active_runs: 0,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
@@ -424,7 +430,9 @@ impl BlockDevice {
         // device's closing seals the frees frees them again; not the list it names, which the
         // next opening reads. If physical window unmapping still failed, leave `inner.dying` for
         // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
-        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
+        if inner.active_runs == 0
+            && (self.window.is_none()
+                || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty()))
         {
             let dying = std::mem::take(&mut inner.dying);
             inner.dying = block_on(free(&**self.device, &dying));
@@ -656,14 +664,71 @@ impl BlockDevice {
     /// of its own, as a VM's memory window does (TASK-456.3), not through the block device's
     /// window.
     pub fn runs(&self, offset: u64, len: u64) -> Result<Extents, Error> {
+        block_on(self.runs_async(offset, len))
+    }
+
+    /// Non-blocking fast path of [`BlockDevice::runs`]: returns `Ok(Some(extents))` when every
+    /// radix-tree node needed for `offset..offset + len` is already cached in memory, or
+    /// `Ok(None)` if resolving the range would require device I/O (board 15558, review 380).
+    pub fn try_runs_cached(&self, offset: u64, len: u64) -> Result<Option<Extents>, Error> {
         let block_size = self.block_size();
         if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
             bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
         }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
         let mut inner = self.lock()?;
-        let chunks = offset / block_size..(offset + len) / block_size;
-        let runs = block_on(inner.pages.runs(&**self.device, chunks))?;
+        let chunks = offset / block_size..end / block_size;
+        let Some(runs) = inner.pages.try_runs_cached(chunks) else {
+            return Ok(None);
+        };
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        Ok(Some(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect()))
+    }
+
+    /// Async, unlocked variant of [`BlockDevice::runs`]: snapshots the committed tree root under a
+    /// brief lock, releases `self.inner` before reading any missing radix-tree nodes from
+    /// `self.device`, and merges newly loaded nodes back into the tree cache if the committed root
+    /// has not changed (board 15559, review 380 findings 2297 & 2300).
+    pub async fn runs_async(&self, offset: u64, len: u64) -> Result<Extents, Error> {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
+        let chunks = offset / block_size..end / block_size;
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        let snapshot = {
+            let mut inner = self.lock()?;
+            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+                return Ok(runs
+                    .into_iter()
+                    .map(|(chunks, contents)| (bytes(chunks), contents))
+                    .collect());
+            }
+            let snapshot = inner.pages.snapshot_tree_for(chunks.clone());
+            inner.active_runs = inner.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.active_runs = inner.active_runs.saturating_sub(1);
+            }
+        }
+        let guard = ActiveRunsGuard(self);
+        let (runs, loaded) = snapshot.runs(&**self.device, chunks).await?;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.failed.is_none() {
+                inner.pages.merge_loaded_nodes(loaded);
+            }
+        }
+        drop(guard);
         Ok(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect())
     }
 
@@ -896,7 +961,7 @@ impl BlockDevice {
     /// window can still map those extents or hold active `fetch()` pointers into them
     /// (board 15081, review 306 finding 1786).
     fn maybe_free_dying(&self, inner: &mut Inner) {
-        if inner.failed.is_some() || inner.dying.is_empty() {
+        if inner.failed.is_some() || inner.dying.is_empty() || inner.active_runs > 0 {
             return;
         }
         if self.window.is_some()
@@ -1690,5 +1755,37 @@ mod tests {
         blocks.write(off, &vec![6u8; BLOCK * 14]).unwrap();
         blocks.flush().unwrap();
         assert_eq!(blocks.inner.lock().unwrap().pages.root().sparse, Vec::new());
+    }
+
+    /// Review 380 findings 2297 & 2300: `try_runs_cached` returns `None` on cold tree nodes and
+    /// `Some` once warm; `runs_async` releases `BlockDevice`'s mutex before reading missing tree
+    /// nodes and populates the cache for subsequent `try_runs_cached` calls.
+    #[test]
+    fn runs_async_populates_cache_and_try_runs_cached_hits() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        let nb = blocks.node_bytes();
+        blocks.write(0, &vec![0x11; BLOCK * 4]).unwrap();
+        blocks.write(nb, &vec![0x22; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+
+        // Reopen on the same underlying device snapshot with an empty in-memory tree cache.
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert!(
+            reopened.try_runs_cached(0, BLOCK as u64 * 4).unwrap().is_none(),
+            "cold tree leaf must return None from try_runs_cached"
+        );
+        let expected = blocks.runs(0, BLOCK as u64 * 4).unwrap();
+        let loaded = block_on(reopened.runs_async(0, BLOCK as u64 * 4)).unwrap();
+        assert_eq!(loaded, expected);
+        // Second node is still cold, first node is now warm in the tree cache.
+        assert_eq!(reopened.try_runs_cached(0, BLOCK as u64 * 4).unwrap(), Some(expected));
+        assert!(
+            reopened.try_runs_cached(nb, BLOCK as u64 * 4).unwrap().is_none(),
+            "untouched sibling leaf must still be cold"
+        );
+        // Active runs counter must return to 0 after runs_async completes.
+        assert_eq!(reopened.inner.lock().unwrap().active_runs, 0);
     }
 }
