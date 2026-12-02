@@ -34,7 +34,7 @@ upload_memory = "512MiB"
 # Optional per-bucket overrides (non-secret routing/options; secrets stay in CLADEFSD_BUCKET_<N>_*):
 # [buckets.2]
 # AWS_REGION = "eu-west-1"
-# CLADEFS_KMS = "aws-kms://eu-west-1"
+# CLADEFS_KMS = "aws-kms://eu-west-1?key=alias/cladefs-tenant-{tenant}"
 
 # Optional appendable zonal Fast WAL object store (doc-29; S3 Express One Zone directory bucket):
 # [fast_wal]
@@ -44,7 +44,7 @@ upload_memory = "512MiB"
 
 [kms]
 # Must match the home bucket's pinned `kms` recorded at `format-bucket` / `add-bucket` time.
-url = "aws-kms://us-east-1"
+url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
 # Or bucket KMS with a master key file (never inline secret keys in TOML; or use
 # systemd LoadCredential + CLADEFS_MASTER_KEY_FILE=%d/master-key):
 # master_key_file = "/etc/cladefs/master.key"

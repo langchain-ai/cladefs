@@ -19,7 +19,10 @@ pub mod env;
 
 /// An `i32` configuration slot that is process-wide outside `--cfg madsim` and scoped per
 /// simulated node incarnation under `--cfg madsim` so co-located simulated hosts never overwrite
-/// each other's settings (review 424 #2646).
+/// each other's settings (review 424 #2646, review 427 #2670).
+///
+/// Retains at most one slot per `(ThreadId, Option<NodeId>)`, updating in place and treating
+/// mismatched generations as reset to `default` so repeated node restarts never leak entries.
 pub struct NodeAtomicI32 {
     #[cfg(not(madsim))]
     value: std::sync::atomic::AtomicI32,
@@ -27,7 +30,7 @@ pub struct NodeAtomicI32 {
     default: i32,
     #[cfg(madsim)]
     by_node:
-        std::sync::Mutex<Vec<((std::thread::ThreadId, Option<madsim::task::NodeId>, u64), i32)>>,
+        std::sync::Mutex<Vec<((std::thread::ThreadId, Option<madsim::task::NodeId>), u64, i32)>>,
 }
 
 impl NodeAtomicI32 {
@@ -50,12 +53,14 @@ impl NodeAtomicI32 {
         #[cfg(madsim)]
         {
             let key = Self::key();
+            let epoch = generation();
             self.by_node
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(k, _)| *k == key)
-                .map_or(self.default, |(_, v)| *v)
+                .find(|(k, _, _)| *k == key)
+                .filter(|(_, g, _)| *g == epoch)
+                .map_or(self.default, |(_, _, v)| *v)
         }
     }
 
@@ -67,18 +72,26 @@ impl NodeAtomicI32 {
         #[cfg(madsim)]
         {
             let key = Self::key();
+            let epoch = generation();
             let mut map = self.by_node.lock().unwrap();
-            match map.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, slot)) => *slot = value,
-                None => map.push((key, value)),
+            if value == self.default {
+                map.retain(|(k, _, _)| *k != key);
+                return;
+            }
+            match map.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, slot_gen, slot_val)) => {
+                    *slot_gen = epoch;
+                    *slot_val = value;
+                }
+                None => map.push((key, epoch, value)),
             }
         }
     }
 
     #[cfg(madsim)]
-    fn key() -> (std::thread::ThreadId, Option<madsim::task::NodeId>, u64) {
+    fn key() -> (std::thread::ThreadId, Option<madsim::task::NodeId>) {
         let node = madsim::runtime::Handle::try_current().ok().map(|_| madsim::plugin::node());
-        (std::thread::current().id(), node, generation())
+        (std::thread::current().id(), node)
     }
 }
 

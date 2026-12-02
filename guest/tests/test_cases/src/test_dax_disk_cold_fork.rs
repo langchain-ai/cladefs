@@ -198,9 +198,13 @@ RUN apk add --no-cache xfsprogs util-linux
             let metrics = crate::measure::metrics_address()?;
             let metrics_str = metrics.to_string();
             std::fs::create_dir_all(disk_root)?;
+            let part_cache = disk_root.join("part-cache");
             let env = [
                 ("CLADEFSD_BUCKET", OsStr::new(bucket_url)),
                 ("CLADEFSD_ROOTS", disk_root.as_os_str()),
+                // Explicitly enable `<disk_root>/part-cache` so warm-cache phases cannot be
+                // silently disabled by an ambient `CLADEFSD_PART_CACHE=""` (review 427 #2668).
+                ("CLADEFSD_PART_CACHE", part_cache.as_os_str()),
                 ("CLADEFS_BUCKET_LATENCY_MS", OsStr::new(latency_ms)),
                 ("CLADEFSD_METRICS", OsStr::new(&metrics_str)),
             ];

@@ -197,6 +197,65 @@ pub struct BucketConfig {
     pub threads: Option<usize>,
 }
 
+/// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.
+/// Kept in lockstep with `bucket_cell::object_bucket` (`object_store`) and `extent_keys::kms::vars`
+/// (cross-checked by unit test in `bucket_cell`; review 427 #2667).
+pub const ALLOWED_BUCKET_OVERRIDE_KEYS: &[&str] = &[
+    // KMS per-bucket non-secret overrides
+    "CLADEFS_KMS",
+    "CLADEFS_MASTER_KEY_FILE",
+    "CLADEFS_KMS_OPENBAO_TOKEN_FILE",
+    // S3 non-secret routing / credential-source options
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_ALLOW_HTTP",
+    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
+    "AWS_CHECKSUM_ALGORITHM",
+    "AWS_CONDITIONAL_PUT",
+    "AWS_COPY_IF_NOT_EXISTS",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_METADATA_ENDPOINT",
+    "AWS_SKIP_SIGNATURE",
+    "AWS_UNSIGNED_PAYLOAD",
+    "AWS_S3_EXPRESS",
+    "AWS_REQUEST_PAYER",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    // GCS non-secret routing / credential-source options
+    "GOOGLE_SERVICE_ACCOUNT",
+    "GOOGLE_SERVICE_ACCOUNT_PATH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_SKIP_SIGNATURE",
+    // Azure non-secret routing / credential-source options
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "AZURE_STORAGE_ENDPOINT",
+    "AZURE_STORAGE_USE_EMULATOR",
+    "AZURE_AUTHORITY_HOST",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_STORAGE_TENANT_ID",
+    "AZURE_STORAGE_CLIENT_ID",
+    "AZURE_STORAGE_AUTHORITY_HOST",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_USE_AZURE_CLI",
+    "AZURE_MSI_ENDPOINT",
+    "AZURE_MSI_RESOURCE_ID",
+    "AZURE_OBJECT_ID",
+    "AZURE_SKIP_SIGNATURE",
+];
+
 /// `[buckets.<N>]` per-bucket non-secret option and KMS overrides (e.g. `AWS_REGION`,
 /// `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`). Secret credentials may still be injected via
 /// `CLADEFSD_BUCKET_<N>_<CRED>` environment variables.
@@ -783,63 +842,6 @@ impl Config {
             "AZURE_STORAGE_CONNECTION_STRING",
             "CONNECTION_STRING",
         ];
-        const ALLOWED_NON_SECRET: &[&str] = &[
-            // KMS per-bucket non-secret overrides
-            "CLADEFS_KMS",
-            "CLADEFS_MASTER_KEY_FILE",
-            "CLADEFS_KMS_OPENBAO_TOKEN_FILE",
-            // S3 non-secret routing / credential-source options
-            "AWS_REGION",
-            "AWS_DEFAULT_REGION",
-            "AWS_ENDPOINT",
-            "AWS_ENDPOINT_URL",
-            "AWS_ENDPOINT_URL_S3",
-            "AWS_ALLOW_HTTP",
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
-            "AWS_S3_ADDRESSING_STYLE",
-            "AWS_CHECKSUM_ALGORITHM",
-            "AWS_CONDITIONAL_PUT",
-            "AWS_COPY_IF_NOT_EXISTS",
-            "AWS_PROFILE",
-            "AWS_DEFAULT_PROFILE",
-            "AWS_ROLE_ARN",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
-            "AWS_ROLE_SESSION_NAME",
-            "AWS_SHARED_CREDENTIALS_FILE",
-            "AWS_CONFIG_FILE",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_METADATA_ENDPOINT",
-            "AWS_SKIP_SIGNATURE",
-            "AWS_UNSIGNED_PAYLOAD",
-            "AWS_S3_EXPRESS",
-            "AWS_REQUEST_PAYER",
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-            // GCS non-secret routing / credential-source options
-            "GOOGLE_SERVICE_ACCOUNT",
-            "GOOGLE_SERVICE_ACCOUNT_PATH",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_BUCKET_ENDPOINT",
-            "GOOGLE_SKIP_SIGNATURE",
-            // Azure non-secret routing / credential-source options
-            "AZURE_STORAGE_ACCOUNT_NAME",
-            "AZURE_STORAGE_ENDPOINT",
-            "AZURE_STORAGE_USE_EMULATOR",
-            "AZURE_STORAGE_ALLOW_HTTP",
-            "AZURE_TENANT_ID",
-            "AZURE_CLIENT_ID",
-            "AZURE_STORAGE_TENANT_ID",
-            "AZURE_STORAGE_CLIENT_ID",
-            "AZURE_STORAGE_AUTHORITY_HOST",
-            "AZURE_FEDERATED_TOKEN_FILE",
-            "AZURE_USE_WORKLOAD_IDENTITY",
-            "AZURE_USE_AZURE_CLI",
-            "AZURE_MSI_ENDPOINT",
-            "AZURE_MSI_RESOURCE_ID",
-            "AZURE_OBJECT_ID",
-            "AZURE_SKIP_SIGNATURE",
-        ];
         for (&num, ov) in &self.buckets {
             for key in ov.env.keys() {
                 let upper = key.to_ascii_uppercase();
@@ -849,7 +851,7 @@ impl Config {
                          CLADEFSD_BUCKET_{num}_{upper} environment variable or a *_FILE path"
                     ));
                 }
-                if !ALLOWED_NON_SECRET.contains(&upper.as_str()) {
+                if !ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&upper.as_str()) {
                     return Err(format!(
                         "[buckets.{num}].{key}: unknown or unsupported per-bucket TOML override"
                     ));
@@ -1088,11 +1090,17 @@ part_cache = false
             r#"
 [buckets.2]
 AWS_REGION = "eu-west-1"
-CLADEFS_KMS = "aws-kms://eu-west-1"
+AWS_ENDPOINT_URL_STS = "https://sts.eu-west-1.amazonaws.com"
+GOOGLE_CLOUD_QUOTA_PROJECT = "my-quota-proj"
+AZURE_AUTHORITY_HOST = "https://login.microsoftonline.com/"
+CLADEFS_KMS = "aws-kms://eu-west-1?key=alias/cladefs-tenant-{tenant}"
 "#,
         )
         .unwrap();
         assert_eq!(ok.buckets[&2].env["AWS_REGION"], "eu-west-1");
+        assert!(
+            Config::from_toml_str("[buckets.2]\nAWS_S3_ADDRESSING_STYLE = \"path\"\n").is_err()
+        );
 
         // Raw secrets are refused with guidance pointing to CLADEFSD_BUCKET_<N>_*.
         for secret in [

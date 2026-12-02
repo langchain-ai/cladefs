@@ -5519,4 +5519,24 @@ pub(crate) mod tests {
             Ok(true)
         );
     }
+
+    /// Review 427 #2667: every key allowed under `[buckets.<N>]` in `cladefs_config` must actually
+    /// be consumed by either `object_store` (`is_bucket_option`) or `extent_keys::kms::vars`.
+    #[test]
+    fn allowed_bucket_override_keys_match_consumers() {
+        let unsupported: Vec<&str> = cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS
+            .iter()
+            .copied()
+            .filter(|&key| !is_bucket_option(key) && !extent_keys::kms::vars::is_known_var(key))
+            .collect();
+        assert!(
+            unsupported.is_empty(),
+            "cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS contains unsupported keys: {unsupported:?}"
+        );
+        assert!(cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"AWS_ENDPOINT_URL_STS"));
+        assert!(
+            cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"GOOGLE_CLOUD_QUOTA_PROJECT")
+        );
+        assert!(cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"AZURE_AUTHORITY_HOST"));
+    }
 }

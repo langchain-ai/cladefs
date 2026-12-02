@@ -68,17 +68,23 @@ pub struct Details {
 }
 
 impl Details {
-    /// These, each missing one taken from `others`.
+    /// These, each missing one taken from `others`. Preserves an existing KMS choice atomically
+    /// (`kms` and `master_key_id` are mutually exclusive; review 427 #2654).
     #[cfg(feature = "full")]
     fn or(self, others: &Self) -> Self {
         let or = |mine: Option<String>, theirs: &Option<String>| mine.or_else(|| theirs.clone());
+        let (kms, master_key_id) = if self.kms.is_some() || self.master_key_id.is_some() {
+            (self.kms, self.master_key_id)
+        } else {
+            (others.kms.clone(), others.master_key_id.clone())
+        };
         Self {
             provider: or(self.provider, &others.provider),
             region: or(self.region, &others.region),
             url: or(self.url, &others.url),
             endpoint: or(self.endpoint, &others.endpoint),
-            kms: or(self.kms, &others.kms),
-            master_key_id: or(self.master_key_id, &others.master_key_id),
+            kms,
+            master_key_id,
         }
     }
 }

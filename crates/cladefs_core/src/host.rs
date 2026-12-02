@@ -87,7 +87,11 @@ impl Host {
         let registered = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(cfg));
         self.host_cells.set_registered(registered);
         let vars = extent_keys::kms::Vars::from_config_and_env(cfg)?.shared();
-        let _ = self.kms_vars.set(vars);
+        if self.kms_vars.set(vars).is_err() {
+            return Err(
+                "Host::configure called after KMS variables were already initialized".to_owned()
+            );
+        }
         Ok(())
     }
 

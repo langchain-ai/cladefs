@@ -428,7 +428,17 @@ fn select_named_kms<'a>(
                     entry.number
                 ));
             }
-            (Some(url), None) => return Ok(Some((url, true))),
+            (Some(recorded_url), None) => {
+                // If this host locally configured a KMS URL whose portable identity matches the
+                // recorded pin, prefer the host's URL (`Origin::Host`) so host-local `ca=`/`keys=`
+                // options remain active and share the cached client (review 427 #2659).
+                if let Some(host_url) = vars.get(KMS_VAR)
+                    && kms::portable_url(host_url) == kms::portable_url(recorded_url)
+                {
+                    return Ok(Some((host_url, false)));
+                }
+                return Ok(Some((recorded_url, true)));
+            }
             (None, Some(_)) => return Ok(None),
             (None, None) => {}
         }
@@ -963,6 +973,18 @@ impl ByBucket {
     /// The KMSes of the buckets `home`, the host's routed bucket, reaches, its own `own`, the
     /// others' chosen from the registry and `vars`, the host's environment ([`Vars::from_env`]).
     pub fn new(home: Arc<RoutedBucket>, own: HostKms<ObjectBucket>, vars: Arc<Vars>) -> Self {
+        Self::with_home_number(home, own, vars, None)
+    }
+
+    /// Like [`Self::new`], knowing the home bucket's allocated number so a numbered
+    /// `CLADEFSD_BUCKET_<N>_CLADEFS_MASTER_KEY_FILE` is registered for live reload (review 427
+    /// #2656).
+    pub fn with_home_number(
+        home: Arc<RoutedBucket>,
+        own: HostKms<ObjectBucket>,
+        vars: Arc<Vars>,
+        home_number: Option<u16>,
+    ) -> Self {
         let override_files = kms::OverrideFiles::default();
         let mut master_key_files = HashMap::new();
         let named = match &own {
@@ -976,7 +998,9 @@ impl ByBucket {
                 )])
             }
             HostKms::Bucket(kms) => {
-                if let Some(path) = vars.get(MASTER_KEY_FILE_VAR) {
+                let home_vars = home_number.map(|n| vars.numbered(n));
+                let effective = home_vars.as_ref().unwrap_or(&vars);
+                if let Some(path) = effective.get(MASTER_KEY_FILE_VAR) {
                     master_key_files
                         .insert(PathBuf::from(path), Arc::downgrade(&kms.shared_keys()));
                 }
@@ -987,7 +1011,7 @@ impl ByBucket {
             home,
             own,
             vars,
-            own_number: Mutex::default(),
+            own_number: Mutex::new(home_number),
             chosen: Mutex::default(),
             named: Mutex::new(named),
             override_files,
@@ -3140,13 +3164,15 @@ mod tests {
         let host_bucket_kms = for_home_bucket(Some(&unpinned), &vars, open_bucket).unwrap();
         assert!(matches!(host_bucket_kms, HostKms::Bucket(_)));
 
-        // 11. Host URL with host-local `keys=` option matches portable pin (review 424 #2639),
-        //     and `verify_home_entry` enforces matching/mismatched pins on an already-opened HostKms (#2635).
-        let keys_file = dir.path().join("override-keys.txt");
-        std::fs::write(&keys_file, "").unwrap();
-        let kms_a_with_local_opt = format!("{kms_a_url}?keys={}", keys_file.display());
-        let vars_local_opt = vars_of(&[(KMS_VAR.to_owned(), kms_a_with_local_opt)]);
-        let opened = for_home_bucket(Some(&pinned_kms), &vars_local_opt, open_bucket).unwrap();
+        // 11. `verify_home_entry` enforces matching/mismatched pins on an already-opened HostKms
+        //     (#2635), and `select_named_kms` keeps host-local `ca=`/`keys=` when a peer's local
+        //     URL matches the recorded portable pin (#2659).
+        let opened = for_home_bucket(
+            Some(&pinned_kms),
+            &vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]),
+            open_bucket,
+        )
+        .unwrap();
         assert!(matches!(opened, HostKms::Named(_, _)));
         opened.verify_home_entry(&pinned_kms).unwrap();
         assert!(opened.verify_home_entry(&entry_with(Some(&kms_b_url), None)).is_err());
@@ -3155,5 +3181,20 @@ mod tests {
         let id_b = MasterKeys::parse(&key_b, "test").unwrap().newest().id().to_string();
         assert!(host_bucket_kms.verify_home_entry(&entry_with(None, Some(&id_b))).is_err());
         assert!(host_bucket_kms.verify_home_entry(&pinned_kms).is_err());
+
+        let portable_bao = "openbaos://vault.internal:8200/transit?key=t-{tenant}";
+        let local_bao =
+            "openbaos://vault.internal:8200/transit?key=t-{tenant}&ca=/etc/cladefs/ca.pem";
+        let bao_entry = entry_with(Some(portable_bao), None);
+        let matching_vars = vars_of(&[(KMS_VAR.to_owned(), local_bao.to_owned())]);
+        assert_eq!(
+            select_named_kms(Some(&bao_entry), &matching_vars).unwrap(),
+            Some((local_bao, false))
+        );
+        let other_vars = vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]);
+        assert_eq!(
+            select_named_kms(Some(&bao_entry), &other_vars).unwrap(),
+            Some((portable_bao, true))
+        );
     }
 }

@@ -156,22 +156,23 @@ fn own(root: &std::path::Path) -> Result<host_fs::Flock, String> {
     })
 }
 
-/// A configured multi-disk JBOD entry whose root returned `EIO` at boot, retained so cell lookups
-/// never mistake a cell on the offline disk for absent (`ENOENT`) and can lazily lock, index, and
-/// recover the disk once `EIO` clears (board 15027, review 424 #2633).
-struct DegradedDisk {
-    id: String,
-    path: PathBuf,
-    policy: DiskPolicy,
-    enable_part_cache: bool,
-    recovered: Mutex<Option<Arc<ManagedDisk>>>,
+/// A configured multi-disk JBOD entry whose root returned `EIO` at boot, retained offline for the
+/// lifetime of this daemon process (board 15027, review 424 #2633, review 427 #2663-#2666):
+/// - `find_cell` returns `EIO` on any miss across healthy disks so a cell living on the offline
+///   disk is never mistaken for absent (`ENOENT`) and no duplicate cell ID can be created.
+/// - `ListDisks` reports it as `DiskHealthOffline` so operators see the degraded disk.
+/// - We intentionally never attempt lazy in-place recovery via `create_dir_all` on an unmounted
+///   mountpoint; bringing a failed cell disk back online requires repairing/remounting the disk
+///   and restarting the daemon.
+pub(crate) struct DegradedDisk {
+    pub id: String,
+    pub policy: DiskPolicy,
 }
 
 /// The daemon's managed pool of local disks and cell-ID-to-path index.
 pub(crate) struct DiskPool {
-    host: Arc<bucket_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
-    /// Configured disks that failed to open with `EIO` at boot and are probed lazily for recovery.
+    /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
     /// Ordered `<disk>/part-cache` directories for every configured disk, including disks that
     /// failed to open with `EIO` during degraded multi-disk boot so the part cache keeps their
@@ -265,13 +266,7 @@ impl DiskPool {
                         "cladefsd: retaining failed disk offline at boot (degraded JBOD): {msg}"
                     );
                     part_cache_dirs.push(entry.path.join(PART_CACHE_SUBDIR));
-                    degraded.push(DegradedDisk {
-                        id,
-                        path: entry.path.clone(),
-                        policy,
-                        enable_part_cache,
-                        recovered: Mutex::new(None),
-                    });
+                    degraded.push(DegradedDisk { id, policy });
                     last_eio = Some(msg);
                 }
                 Err((_, msg)) => return Err(msg),
@@ -301,7 +296,6 @@ impl DiskPool {
             }));
         }
         let pool = Self {
-            host: Arc::clone(host),
             disks,
             degraded,
             part_cache_dirs,
@@ -384,27 +378,20 @@ impl DiskPool {
         }
     }
 
-    /// All managed disks in configuration order.
+    /// All healthy managed disks in configuration order.
     pub(crate) fn disks(&self) -> &[Arc<ManagedDisk>] {
         &self.disks
     }
 
-    /// All managed disks that are currently online (boot-time disks plus any degraded disks that
-    /// have recovered since boot).
-    fn all_online_disks(&self) -> Vec<Arc<ManagedDisk>> {
-        let mut out: Vec<Arc<ManagedDisk>> = self.disks.clone();
-        for degraded in &self.degraded {
-            if let Some(disk) = degraded.recovered.lock().unwrap().as_ref() {
-                out.push(Arc::clone(disk));
-            }
-        }
-        out
+    /// Configured disks that booted offline due to `EIO` (reported by `ListDisks` as
+    /// `DiskHealthOffline`; review 427 #2664).
+    pub(crate) fn degraded(&self) -> &[DegradedDisk] {
+        &self.degraded
     }
 
-    /// All `<disk>/cells` root directories for currently online disks (including recovered degraded
-    /// disks).
+    /// All `<disk>/cells` root directories.
     pub(crate) fn cell_roots(&self) -> Vec<PathBuf> {
-        self.all_online_disks().into_iter().map(|d| d.cells_dir.clone()).collect()
+        self.disks.iter().map(|d| d.cells_dir.clone()).collect()
     }
 
     /// All `<disk>/part-cache` directories (including offline disks during degraded boot).
@@ -460,12 +447,8 @@ impl DiskPool {
     /// (for `Grant` per-disk allotments). Stable across `Drain`/`ReadOnly` placement changes so
     /// re-granting remains idempotent.
     pub(crate) fn ensure_tenant_dirs(&self, tenant: u64) -> Result<Vec<PathBuf>, Errno> {
-        for degraded in &self.degraded {
-            let _ = self.try_recover_degraded(degraded);
-        }
-        let online = self.all_online_disks();
-        let mut dirs = Vec::with_capacity(online.len());
-        for disk in &online {
+        let mut dirs = Vec::with_capacity(self.disks.len());
+        for disk in &self.disks {
             let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
             if host_fs::is_dir(&dir).is_ok_and(|dir| dir) {
                 dirs.push(dir);
@@ -526,52 +509,11 @@ impl DiskPool {
         Ok(CellReservation { pool: Arc::clone(self), cell })
     }
 
-    /// Attempts to lazily open, lock, and index a degraded disk whose root returned `EIO` at boot
-    /// (review 424 #2633). Returns `Some(disk)` once available, or `None` while still offline.
-    fn try_recover_degraded(&self, degraded: &DegradedDisk) -> Option<Arc<ManagedDisk>> {
-        let mut slot = degraded.recovered.lock().unwrap();
-        if let Some(disk) = slot.as_ref() {
-            return Some(Arc::clone(disk));
-        }
-        let Ok(()) = host_fs::create_dir_all(&degraded.path) else { return None };
-        let Ok(root) = host_fs::canonicalize(&degraded.path) else { return None };
-        let Ok(owned) = own(&root) else { return None };
-        let cells_dir = root.join(CELLS_SUBDIR);
-        let part_cache_dir = root.join(PART_CACHE_SUBDIR);
-        let Ok(()) = host_fs::create_dir_all(&cells_dir) else { return None };
-        if degraded.enable_part_cache && host_fs::create_dir_all(&part_cache_dir).is_err() {
-            return None;
-        }
-        let Ok(host_disk) = HostDisk::of_on(&self.host, &cells_dir) else { return None };
-        let shared_fs = host_disk
-            .dev()
-            .is_some_and(|dev| self.disks.iter().any(|d| d.host_disk.dev() == Some(dev)));
-        if !shared_fs {
-            host_disk.set_policy(degraded.policy.clone());
-        }
-        let disk = Arc::new(ManagedDisk {
-            id: degraded.id.clone(),
-            cells_dir,
-            part_cache_dir,
-            host_disk,
-            policy: Mutex::new(degraded.policy.clone()),
-            shared_fs,
-            owned,
-        });
-        log::info!(
-            "cladefsd: degraded disk {} ({}) recovered online",
-            disk.id,
-            disk.cells_dir.display()
-        );
-        *slot = Some(Arc::clone(&disk));
-        Some(disk)
-    }
-
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first
     /// and falling back to probing `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
     /// A `stat` that fails is `EIO`, never taken for no cell there: a cell taken for absent would
-    /// be made anew on another disk (board 14795). If any disk booted degraded and remains
-    /// unavailable, an inconclusive miss also returns `EIO` (review 424 #2633).
+    /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
+    /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
     pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
@@ -588,22 +530,7 @@ impl DiskPool {
             }
         }
         if !self.degraded.is_empty() {
-            let mut any_offline = false;
-            for degraded in &self.degraded {
-                match self.try_recover_degraded(degraded) {
-                    Some(disk) => {
-                        let candidate = Self::cell_path(&disk, cell);
-                        if crate::cells::exists(&candidate)? {
-                            self.index.lock().unwrap().insert(cell, candidate.clone());
-                            return Ok(Some(candidate));
-                        }
-                    }
-                    None => any_offline = true,
-                }
-            }
-            if any_offline {
-                return Err(Errno::EIO);
-            }
+            return Err(Errno::EIO);
         }
         Ok(None)
     }
@@ -628,34 +555,12 @@ impl DiskPool {
 
     /// Returns the managed disk ID whose `cells_dir` contains `path`, if any.
     pub(crate) fn disk_id_for_path(&self, path: &Path) -> Option<String> {
-        if let Some(id) =
-            self.disks.iter().find(|d| path.starts_with(&d.cells_dir)).map(|d| d.id.clone())
-        {
-            return Some(id);
-        }
-        for degraded in &self.degraded {
-            if let Some(disk) = degraded.recovered.lock().unwrap().as_ref()
-                && path.starts_with(&disk.cells_dir)
-            {
-                return Some(disk.id.clone());
-            }
-        }
-        None
+        self.disks.iter().find(|d| path.starts_with(&d.cells_dir)).map(|d| d.id.clone())
     }
 
     /// Looks up a managed disk by its configured ID.
     pub(crate) fn by_id(&self, id: &str) -> Option<Arc<ManagedDisk>> {
-        if let Some(disk) = self.disks.iter().find(|d| d.id == id) {
-            return Some(Arc::clone(disk));
-        }
-        for degraded in &self.degraded {
-            if degraded.id == id
-                && let Some(disk) = degraded.recovered.lock().unwrap().as_ref()
-            {
-                return Some(Arc::clone(disk));
-            }
-        }
-        None
+        self.disks.iter().find(|d| d.id == id).map(Arc::clone)
     }
 
     /// Applies a live runtime governance update to the disk identified by `disk_id`.
@@ -727,9 +632,8 @@ impl DiskPool {
     /// - `placement`: `ReadOnly` iff all siblings are `ReadOnly`, else `Drain` iff all are
     ///   `Drain`/`ReadOnly`, else `ReadWrite`.
     fn sync_shared_host_disk(&self, dev: u64) {
-        let online = self.all_online_disks();
         let siblings: Vec<&Arc<ManagedDisk>> =
-            online.iter().filter(|d| d.host_disk.dev() == Some(dev)).collect();
+            self.disks.iter().filter(|d| d.host_disk.dev() == Some(dev)).collect();
         let Some(first) = siblings.first() else { return };
         // Sample disk size once to compare mixed Bytes/Percent headroom overrides consistently;
         // falls back to 0 when statvfs is unavailable.
@@ -953,22 +857,13 @@ mod tests {
     }
 
     #[test]
-    fn degraded_disk_returns_eio_on_miss_and_lazily_recovers() {
+    fn degraded_disk_returns_eio_on_miss_and_stays_offline() {
         let dir = tempfile::tempdir().unwrap();
         let host = bucket_cell::Host::new();
         let disk0 = dir.path().join("disk0");
-        let disk1_blocked = dir.path().join("disk1-blocker");
-        // Put a regular file where disk1's directory will live so recovery fails until cleared.
-        std::fs::write(&disk1_blocked, b"offline").unwrap();
 
         let mut pool = DiskPool::from_roots(&host, std::slice::from_ref(&disk0)).unwrap();
-        pool.degraded.push(DegradedDisk {
-            id: "disk-1".to_owned(),
-            path: disk1_blocked.clone(),
-            policy: DiskPolicy::default(),
-            enable_part_cache: false,
-            recovered: Mutex::new(None),
-        });
+        pool.degraded.push(DegradedDisk { id: "disk-1".to_owned(), policy: DiskPolicy::default() });
         let cell_on_1 = CellId { tenant: 7, id: 99 };
         let cell_on_0 = CellId { tenant: 7, id: 100 };
         let path_on_0 = DiskPool::cell_path(&pool.disks()[0], cell_on_0);
@@ -976,24 +871,11 @@ mod tests {
 
         // Cell on healthy disk 0 is still found immediately.
         assert_eq!(pool.find_cell(cell_on_0), Ok(Some(path_on_0)));
-        // Missing cell while disk-1 is still offline must return EIO, never Ok(None).
+        // Missing cell while disk-1 booted degraded must return EIO, never Ok(None), so an
+        // unmounted/missing disk can never cause false ENOENT or duplicate cell IDs (#2633/#2663).
         assert_eq!(pool.find_cell(cell_on_1), Err(Errno::EIO));
-
-        // Bring disk-1 online with cell_on_1 present.
-        std::fs::remove_file(&disk1_blocked).unwrap();
-        let cell1_dir = disk1_blocked
-            .join(CELLS_SUBDIR)
-            .join(base32_id::Padded(cell_on_1.tenant).to_string())
-            .join(base32_id::Padded(cell_on_1.id).to_string());
-        std::fs::create_dir_all(&cell1_dir).unwrap();
-
-        let found = pool.find_cell(cell_on_1).unwrap().expect("recovered cell on disk-1");
-        assert_eq!(found, cell1_dir.canonicalize().unwrap());
-        assert_eq!(pool.disk_id_for_path(&found).as_deref(), Some("disk-1"));
-        assert!(
-            pool.cell_roots().contains(&disk1_blocked.canonicalize().unwrap().join(CELLS_SUBDIR))
-        );
-        // Once all degraded disks have recovered, genuine misses return Ok(None).
-        assert_eq!(pool.find_cell(CellId { tenant: 7, id: 999 }), Ok(None));
+        // Degraded disk is exposed to ListDisks as offline (#2664).
+        assert_eq!(pool.degraded().len(), 1);
+        assert_eq!(pool.degraded()[0].id, "disk-1");
     }
 }

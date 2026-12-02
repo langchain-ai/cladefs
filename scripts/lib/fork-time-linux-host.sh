@@ -120,14 +120,16 @@ EOF
         daemon=$!
         ctl=("$bin/cladefsctl" --config "$dir/cladefs.toml")
     else
-        # Pre-cutover baseline binary (env-var daemon and CLADEFSD_GRPC cladefsctl).
-        CLADEFSD_BUCKET="file://$dir/bucket/" CLADEFSD_TOKEN=1 \
+        # Pre-cutover baseline binary (env-var daemon and CLADEFSD_GRPC cladefsctl). Clear any
+        # inherited CLADEFS_CONFIG so the baseline CLI cannot be redirected elsewhere (#2669).
+        env -u CLADEFS_CONFIG \
+            CLADEFSD_BUCKET="file://$dir/bucket/" CLADEFSD_TOKEN=1 \
             CLADEFSD_ROOTS="$dir/stores" \
             CLADEFSD_PART_CACHE="$dir/cache" CLADEFSD_GRPC="$dir/cladefsd.control" \
             CLADEFSD_STATS="$results/$label-stats.txt" \
             "$bin/cladefsd" "$dir/cladefsd.sock" $(( 8 << 30 )) > "$results/$label-cladefsd.log" 2>&1 &
         daemon=$!
-        ctl=(env "CLADEFSD_GRPC=$dir/cladefsd.control" "$bin/cladefsctl")
+        ctl=(env -u CLADEFS_CONFIG "CLADEFSD_GRPC=$dir/cladefsd.control" "$bin/cladefsctl")
     fi
     for _ in {1..600}; do
         [[ -S $dir/cladefsd.control ]] && break

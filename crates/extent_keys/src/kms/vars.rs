@@ -194,6 +194,11 @@ impl std::fmt::Debug for Vars {
 }
 
 /// Whether the process's variable `name` is one a KMS reads, its own or a numbered bucket's.
+pub fn is_known_var(name: &str) -> bool {
+    kept(name)
+}
+
+/// Whether the process's variable `name` is one a KMS reads, its own or a numbered bucket's.
 fn kept(name: &str) -> bool {
     let name = unnumbered(name);
     GROUPS.iter().any(|group| group.contains(&name)) || OTHERS.contains(&name)

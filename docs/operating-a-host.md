@@ -322,16 +322,17 @@ Design doc-16 is the design. Every cell is encrypted, always:
 the bucket, the cell directories and the part cache hold its data encrypted,
 under its cell's KEK, which its tenant's KEK wraps. Every process that opens
 cells (cladefsd) refuses to start
-unless `CLADEFS_KMS` names the host's KMS or `CLADEFS_MASTER_KEY` gives a master key
+unless `[kms].url` in `cladefs.toml` names the host's KMS or `CLADEFS_MASTER_KEY` /
+`CLADEFS_MASTER_KEY_FILE` (or `[kms].master_key_file`) gives a master key
 for the bucket KMS (below); a tenant the KMS has no KEK of gets no cell,
-refused as destroyed (`EACCES`). The KMS `CLADEFS_KMS` names is `local:///DIR`, a
+refused as destroyed (`EACCES`). The KMS `[kms].url` names is `local:///DIR`, a
 fake for tests and development, AWS KMS or Google Cloud KMS (below), or
 OpenBao's Transit engine:
 `openbao://HOST[:PORT]/MOUNT?key=cladefs-tenant-{tenant}` (`openbaos://` over TLS,
 `&ca=FILE` for a private CA; `&namespace=NS`; `&keys=FILE` naming tenants' own
 keys), each tenant's KEK the Transit key the template names, `{tenant}` its ID
 in base 32. Its token is `CLADEFS_KMS_OPENBAO_TOKEN`'s, or in the file
-`CLADEFS_KMS_OPENBAO_TOKEN_FILE` names (read again when refused, as OpenBao Agent
+`CLADEFS_KMS_OPENBAO_TOKEN_FILE` (or `[kms].openbao_token_file`) names (read again when refused, as OpenBao Agent
 renews it), its policy `update` on `MOUNT/encrypt/*` and `MOUNT/decrypt/*` and
 `read` on `MOUNT/keys/*`, and not `create`, which would make a key for every
 tenant (doc-16, Real KMSes: OpenBao). To shred a **tenant**, destroy its KEK in
@@ -351,9 +352,9 @@ nothing. A host told either halts the cells of the tenant or cell it has open
 (`EACCES`) and drops their keys and cached pages; a halted cell's own keys stay
 in memory until its VM process closes it.
 
-**The bucket KMS** (doc-16, The bucket KMS), the default. With no `CLADEFS_KMS`, a
+**The bucket KMS** (doc-16, The bucket KMS), the default. With `[kms].url` unset, a
 host given a master key, `CLADEFS_MASTER_KEY` (64 hex digits: `openssl rand -hex
-32`) or `CLADEFS_MASTER_KEY_FILE` (a file of 32 raw bytes, or of the same text),
+32`) or `CLADEFS_MASTER_KEY_FILE` / `[kms].master_key_file` (a file of 32 raw bytes, or of the same text),
 keeps each tenant's KEK in its bucket, at `tenants/<tenant>/kek`, wrapped by the
 master key and made on the tenant's first use: every tenant's cells are encrypted,
 with no setup per tenant. Every process that opens cells (cladefsd, cladefsctl,
@@ -377,7 +378,7 @@ the rule above. It is not BYOK: a tenant holding its own key uses a real KMS.
 
 **Reloading the KMS** (doc-16, What reloads). `cladefsctl kms reload` (`ReloadKms`),
 against every host's daemon, reads its `&keys=FILE` overrides and its
-`CLADEFS_MASTER_KEY_FILE` again, no restart: a tenant onboarded with its own key,
+`CLADEFS_MASTER_KEY_FILE` / `[kms].master_key_file` again, no restart: a tenant onboarded with its own key,
 or a master key added for a rotation (or dropped after it), takes effect at once.
 It applies all or nothing: a line that is no override fails it naming the line
 (`EINVAL`); renaming the key of a tenant with cells, or dropping a master key a
@@ -385,8 +386,8 @@ KEK object or the registry still holds, fails it (`EBUSY`). The KMS's URL, its
 credentials, `CLADEFS_MASTER_KEY` itself and which KMS each bucket is under change
 only by a restart.
 
-**AWS KMS** (doc-16, Real KMSes: AWS KMS). `CLADEFS_KMS=aws-kms://REGION?key=TEMPLATE`,
-say `aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}`: each tenant's KEK is a
+**AWS KMS** (doc-16, Real KMSes: AWS KMS). Set `[kms].url = "aws-kms://REGION?key=TEMPLATE"` in
+`cladefs.toml`, say `aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}`: each tenant's KEK is a
 symmetric KMS key, named by the template with `{tenant}` in base 32 (a key
 ID, key ARN, alias name or alias ARN), and `&keys=FILE` names a file of
 overrides, lines `TENANT NAME` (the tenant in base 32), for tenants that bring their own key, in
@@ -408,7 +409,7 @@ of cladefs: what its older versions wrapped still unwraps. The tests run against
 local-kms, an emulator (`scripts/test-local-kms.sh`, Go to install it).
 
 **Google Cloud KMS** (backlog doc-16, Real KMSes). With
-`CLADEFS_KMS=gcp-kms://projects/P/locations/L/keyRings/R?key=cladefs-tenant-{tenant}`,
+`[kms].url = "gcp-kms://projects/P/locations/L/keyRings/R?key=cladefs-tenant-{tenant}"` in `cladefs.toml`,
 each tenant's KEK is the key `cladefs-tenant-<tenant in base 32>` in that key ring
 (symmetric, purpose `ENCRYPT_DECRYPT`), a wrap its `:encrypt`, bound to the
 tenant as associated data. A tenant bringing its own key, in a project of its
@@ -423,7 +424,7 @@ A tenant that rotates its key keeps its old versions enabled: cells made
 before stay wrapped under them (TASK-411.21).
 
 **Azure Key Vault** (TASK-633.6). With
-`CLADEFS_KMS=azure-kv://myvault.vault.azure.net?key=cladefs-tenant-{tenant}`,
+`[kms].url = "azure-kv://myvault.vault.azure.net?key=cladefs-tenant-{tenant}"` in `cladefs.toml`,
 each tenant's KEK is the key `cladefs-tenant-<tenant in base 32>` in that vault
 (RSA, wrapped with `RSA-OAEP-256`; `&alg=A256KW` for a Managed HSM's AES keys), a
 wrap its `wrapkey` of the tenant's ID and the key, so that no other tenant's
