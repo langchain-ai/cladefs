@@ -390,6 +390,7 @@ impl OpenCell {
                 bucket.clone(),
                 cache,
                 origin,
+                Some(local.description().cell.id),
             )?;
             Ok((public, forked_from, fetcher))
         });

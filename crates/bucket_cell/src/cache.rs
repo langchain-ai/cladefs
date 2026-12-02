@@ -1472,28 +1472,47 @@ impl Shard {
         Ok(true)
     }
 
-    fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Keeps `bytes` as part `part` of `key`, returning `Ok(true)` iff the part was newly written
+    /// and settled on disk, or `Ok(false)` if already present, busy, mismatched with the cached
+    /// tail generation (checked in both debug and release builds, review 372 #2212/#2219), or
+    /// unable to fit.
+    fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
         let stored = {
             let kept = self.kept.lock().unwrap();
             let stored =
                 kept.objects.get(key).and_then(|object| object.parts.stored.get(part as usize));
-            let Some(&stored) = stored else { return Ok(()) };
+            let Some(&stored) = stored else { return Ok(false) };
             stored
         };
-        debug_assert!(stored.check(bytes).is_ok(), "part {part} of {key}, kept unchecked");
+        let len_usize = usize::try_from(stored.len).unwrap_or(usize::MAX);
+        if bytes.len() != len_usize {
+            log::warn!(
+                "cladefs: skipping part {part} of {key}: buffer len {} != cached tail stored len {}",
+                bytes.len(),
+                stored.len
+            );
+            return Ok(false);
+        }
+        let slice = bytes;
+        if stored.check(slice).is_err() {
+            log::warn!(
+                "cladefs: skipping part {part} of {key}: CRC/length mismatch with cached tail"
+            );
+            return Ok(false);
+        }
         let len = stored.len;
         if len > self.capacity() {
-            return Ok(());
+            return Ok(false);
         }
         let (fits, evicted) = {
             let mut kept = self.kept.lock().unwrap();
-            let Some(object) = kept.objects.get_mut(key) else { return Ok(()) };
+            let Some(object) = kept.objects.get_mut(key) else { return Ok(false) };
             if !object.readable()
                 || object.parts.stored.get(part as usize) != Some(&stored)
                 || object.kept.contains_key(&part)
                 || object.busy.contains_key(&part)
             {
-                return Ok(());
+                return Ok(false);
             }
             object.busy.insert(part, Busy::Writing);
             let (fits, mut evicted) = kept.make_room(self.capacity(), len);
@@ -1507,11 +1526,12 @@ impl Shard {
         };
         let evicting = self.evict(evicted);
         if !fits {
-            return evicting;
+            evicting?;
+            return Ok(false);
         }
-        let written =
-            evicting.and_then(|()| self.files.write(key, stored.offset, &bytes[..len as usize]));
-        self.record_io(self.settle(key, part, written))
+        let written = evicting.and_then(|()| self.files.write(key, stored.offset, slice));
+        self.record_io(self.settle(key, part, written))?;
+        Ok(true)
     }
 
     fn settle(&self, key: &str, part: u64, written: io::Result<()>) -> io::Result<()> {
@@ -2440,9 +2460,16 @@ impl Cache {
     /// Keeps `bytes`, the stored bytes of part `part` of the object at `key`, on the shard that
     /// holds its tail.
     pub fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
+        let _ = self.keep_part_checked(key, part, bytes)?;
+        Ok(())
+    }
+
+    /// Like [`Cache::keep_part`], returning `Ok(true)` only when the part was newly written and
+    /// settled on disk (review 372 #2212/#2219).
+    pub fn keep_part_checked(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
         if self.shards.len() == 1 {
             if !self.shards[0].allows_fills() {
-                return Ok(());
+                return Ok(false);
             }
             return self.shards[0].keep_part(key, part, bytes);
         }
@@ -2451,7 +2478,44 @@ impl Cache {
                 return shard.keep_part(key, part, bytes);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Returns whether both the aggregate cache and the destination shard for `key` (or all
+    /// writable shards when `key` is `None`) remain strictly below `max_pct`% of capacity even
+    /// after adding `extra_bytes` of speculative hydration writes (review 372 #2216).
+    pub fn has_headroom(&self, key: Option<&str>, max_pct: u64, extra_bytes: u64) -> bool {
+        let cap = self.capacity();
+        if cap == 0 {
+            return false;
+        }
+        if self.bytes().saturating_add(extra_bytes).saturating_mul(100)
+            >= cap.saturating_mul(max_pct)
+        {
+            return false;
+        }
+        if let Some(key) = key
+            && self.shards.len() > 1
+        {
+            let target =
+                self.shards.iter().find(|s| s.allows_fills() && s.has_key(key)).or_else(|| {
+                    self.ranked_shards(key, true)
+                        .into_iter()
+                        .map(|idx| &self.shards[idx])
+                        .find(|s| s.allows_fills())
+                });
+            let Some(shard) = target else {
+                return false;
+            };
+            let sc = shard.capacity();
+            if sc == 0
+                || shard.bytes().saturating_add(extra_bytes).saturating_mul(100)
+                    >= sc.saturating_mul(max_pct)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Takes the object framed whole in the file at `from`, on one of the cache's filesystems, as

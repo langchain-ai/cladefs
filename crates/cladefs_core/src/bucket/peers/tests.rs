@@ -87,10 +87,15 @@ impl Link for InProcess {
         }
         let (serving, corrupt) = (self.serving.clone(), self.corrupt.load(Ordering::Relaxed));
         async move {
-            let Asked { key, part } = asked;
-            let served = serving.stored_part(&key, part).await;
-            let served = served.map(|bytes| {
-                bytes.map(|bytes| {
+            let Asked { key, part, ahead } = asked;
+            let priority = if ahead {
+                bucket_cell::fetch::Priority::Ahead
+            } else {
+                bucket_cell::fetch::Priority::Demand
+            };
+            let served = serving.stored_part_sourced_with(&key, part, priority, !ahead).await;
+            let served = served.map(|res| {
+                res.map(|(bytes, _)| {
                     let mut bytes = bytes.to_vec();
                     if corrupt {
                         bytes[0] ^= 1;

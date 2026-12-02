@@ -31,6 +31,19 @@ pub trait Peer: Send + Sync {
     /// failed to give it, in time.
     fn part(&self, key: &str, part: u64) -> BoxFuture<'static, Option<Vec<u8>>>;
 
+    /// Like [`Peer::part`], propagating whether this ask is background read-ahead/hydration
+    /// (`ahead == true`) so a cold peer owner schedules it under `Priority::Ahead` QoS headroom
+    /// and skips `PartMemory` insertion (review 372 #2215).
+    fn part_with_priority(
+        &self,
+        key: &str,
+        part: u64,
+        ahead: bool,
+    ) -> BoxFuture<'static, Option<Vec<u8>>> {
+        let _ = ahead;
+        self.part(key, part)
+    }
+
     /// cladefs: a part it gave, of `bytes` stored bytes, passed the CRC the asker's tail gives it:
     /// a GET of the bucket's saved.
     fn gave(&self, bytes: u64);

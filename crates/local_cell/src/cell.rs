@@ -1937,13 +1937,19 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
-    /// Returns the unique bucket segment object keys referenced by this cell's in-memory extents,
-    /// paired with the sum of uncompressed extent bytes each key holds, ordered by each key's
-    /// earliest [`ExtentId`] (board 15562). Performs zero disk I/O and zero bucket `LIST`s.
-    pub fn bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+    /// Returns the unique bucket segment object keys referenced by this cell's inherited
+    /// (non-own-cell) in-memory extents, paired with the sum of uncompressed extent bytes each key
+    /// holds, ordered by each key's earliest [`ExtentId`] (board 15562, review 372 #2225).
+    /// Excludes private extents written by this child cell itself, performs zero disk I/O, and
+    /// issues zero bucket `LIST`s.
+    pub fn inherited_bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        let own_cell_id = self.description().cell.id;
         let state = self.state()?;
         let mut by_key: HashMap<String, (ExtentId, u64)> = HashMap::new();
         for (extent, entry) in state.extents.iter() {
+            if extent.cell == own_cell_id {
+                continue;
+            }
             if let Place::Bucket(location) = place_of(entry) {
                 let len = entry.len();
                 by_key

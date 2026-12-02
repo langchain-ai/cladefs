@@ -843,7 +843,7 @@ impl proto::peer_server::Peer for Server {
         &self,
         request: Request<GetPartRequest>,
     ) -> Result<Response<GetPartResponse>, Status> {
-        let GetPartRequest { bucket, key, part, home, root } = request.into_inner();
+        let GetPartRequest { bucket, key, part, home, root, ahead } = request.into_inner();
         // A home is a u16 (`Region`): one past it means nothing, refused as it comes in (board
         // 14354), never taken for no region's, which the bucket's URL alone would admit.
         let home = u16::try_from(home)
@@ -855,7 +855,7 @@ impl proto::peer_server::Peer for Server {
         if !bucket_cell::peer::served(&key) {
             return Err(Status::invalid_argument(format!("{key}: no parts served")));
         }
-        let asked = Asked { key, part };
+        let asked = Asked { key, part, ahead };
         match self.serving.part_sourced(asked).await {
             Ok((Some(bytes), source)) => {
                 let served = &self.daemon.peers_served;
@@ -1040,10 +1040,10 @@ struct Grpc {
 
 impl Link for Grpc {
     fn get(&self, asked: Asked) -> BoxFuture<'static, Result<Option<Vec<u8>>, Refusal>> {
-        let Asked { key, part } = asked;
+        let Asked { key, part, ahead } = asked;
         let (home, root) =
             self.region.map_or((0, 0), |region| (u32::from(region.home), region.root));
-        let request = GetPartRequest { bucket: self.bucket.clone(), key, part, home, root };
+        let request = GetPartRequest { bucket: self.bucket.clone(), key, part, home, root, ahead };
         let mut client = client(&self.channel);
         async move {
             match tokio::time::timeout(DEADLINE, client.get_part(request)).await {

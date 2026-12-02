@@ -562,6 +562,7 @@ fn on_kms_revoked_on(
     );
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
+    host.hydrator().forget(matches.clone());
     let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
     let (bytes, extents) = host.cache().forget(matches);
     if stores > 0 || bytes > 0 || rings > 0 || kept > 0 {
@@ -1105,8 +1106,9 @@ pub struct HostFetcher {
     runtime: tokio::runtime::Handle,
     parts: Arc<fetch::Fetcher<RoutedBucket>>,
     /// Optional parent-base hydrator observer notified on `Priority::Demand` `Source::Bucket`
-    /// misses (board 15562).
-    hydrator: Option<(Arc<crate::hydrate::HostHydrator>, bucket_cell::layout::Origin)>,
+    /// misses of inherited parent extents (excluding the fork's `own_cell`; board 15562, review
+    /// 372 finding 2225).
+    hydrator: Option<(Arc<crate::hydrate::HostHydrator>, bucket_cell::layout::Origin, Option<u64>)>,
 }
 
 /// cladefs: polls `future` outside tokio's cooperative budget so awaiting a `bucket_runtime`
@@ -1131,16 +1133,18 @@ impl HostFetcher {
         bucket: Arc<RoutedBucket>,
         cache: Option<Arc<Cache>>,
     ) -> Result<Arc<Self>, Failure> {
-        Self::new_for_origin_on(host, bucket, cache, None)
+        Self::new_for_origin_on(host, bucket, cache, None, None)
     }
 
     /// Like [`HostFetcher::new_on`], also wiring foreground `Priority::Demand` `Source::Bucket`
-    /// misses into `host.hydrator()` for `origin` (board 15562).
+    /// misses of inherited parent extents (excluding `own_cell`) into `host.hydrator()` for
+    /// `origin` (board 15562, review 372 finding 2225).
     pub fn new_for_origin_on(
         host: &crate::Host,
         bucket: Arc<RoutedBucket>,
         cache: Option<Arc<Cache>>,
         origin: Option<bucket_cell::layout::Origin>,
+        own_cell: Option<u64>,
     ) -> Result<Arc<Self>, Failure> {
         let runtime = bucket_runtime_on(host)?;
         let runs = runtime.clone();
@@ -1155,7 +1159,7 @@ impl HostFetcher {
             Some((_, peers)) => parts.asking(peers.clone()),
             None => parts,
         };
-        let hydrator = origin.map(|origin| (host.hydrator().clone(), origin));
+        let hydrator = origin.map(|origin| (host.hydrator().clone(), origin, own_cell));
         Ok(Arc::new(Self { runtime, parts: Arc::new(parts.reading_ahead(spawn)), hydrator }))
     }
 
@@ -1183,7 +1187,8 @@ impl HostFetcher {
         let reading = parent.around(async move {
             let read = parts.read_sourced(extent, &location, offset, len, Priority::Demand).await?;
             if read.bucket_bytes > 0
-                && let Some((hydrator, origin)) = hydrator
+                && let Some((hydrator, origin, own_cell)) = hydrator
+                && own_cell != Some(extent.cell)
             {
                 hydrator.record_bucket_miss(origin, &location.key, read.bucket_bytes);
             }
@@ -1374,8 +1379,9 @@ impl Serving {
         // requests' spans (board 8569, hotbed review 80).
         let mut serving = AbortOnDrop(self.runtime.spawn(
             bucket_cell::trace::Parent::current().around(async move {
-                let peers::Asked { key, part } = asked;
-                match parts.stored_part_sourced(&key, part).await? {
+                let peers::Asked { key, part, ahead } = asked;
+                let priority = if ahead { Priority::Ahead } else { Priority::Demand };
+                match parts.stored_part_sourced_with(&key, part, priority, !ahead).await? {
                     Some((bytes, source)) => Ok((Some(bytes), Some(source))),
                     None => Ok((None, None)),
                 }

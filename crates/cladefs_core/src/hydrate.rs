@@ -8,9 +8,10 @@
 //! all concurrent and back-to-back forks of the same base version share one hydrator and never
 //! duplicate work.
 //!
-//! Escalation is driven strictly by foreground `Priority::Demand` misses that actually hit
-//! `Source::Bucket` (reported unconditionally by `Fetcher::read_sourced`, never depending on OTel
-//! tracing, and never counting `Source::Peer`, `Source::PartCache`, or `Source::Memory` hits):
+//! Escalation is driven strictly by foreground `Priority::Demand` misses of inherited parent
+//! extents that actually hit `Source::Bucket` (reported unconditionally by `Fetcher::read_sourced`,
+//! never depending on OTel tracing, never counting child-owned extents, and never counting
+//! `Source::Peer`, `Source::PartCache`, or `Source::Memory` hits):
 //! - **Stage 0 (`Cold`):** Zero speculative R2 work. Short-lived ephemeral forks and warm-peer
 //!   cluster hits stay here.
 //! - **Stage 1 (`Ramp`):** Triggered once sustained `Source::Bucket` demand misses cross
@@ -19,25 +20,27 @@
 //!   at exponentially ramping concurrency (`2 -> 4 -> 8 -> 16` every `ramp_interval`).
 //! - **Stage 2 (`Full`):** Triggered once sustained `Source::Bucket` demand misses cross
 //!   `stage2_bytes` across `stage2_segments` within `stage2_window` AND the remaining base fits
-//!   within safe `PartCache` capacity (`<= 75%` of `cache.capacity()`). Snapshots unique bucket
-//!   object keys from `LocalCell`'s in-memory extents (zero bucket `LIST`s), skips keys already
-//!   complete in `PartCache` (`Cache::holds_all`), orders by proximity to recently missed
-//!   segments, and streams whole segments into `PartCache` only (via `HostFetcher::hydrate_object`
-//!   in peerless mode, or peer-aware `HostFetcher::fetch_ahead_range` when `CLADEFSD_PEERS` is
-//!   configured).
+//!   within safe `PartCache` capacity (`<= 75%` of `cache.capacity()`). Snapshots unique inherited
+//!   bucket object keys from `LocalCell`'s in-memory extents (zero bucket `LIST`s, excluding
+//!   child-written extents), skips keys already complete in `PartCache` (`Cache::holds_all`),
+//!   orders by proximity to recently missed segments, and streams whole segments into `PartCache`
+//!   only (via `HostFetcher::hydrate_object` in peerless mode, or peer-aware
+//!   `HostFetcher::fetch_ahead_range` when `CLADEFSD_PEERS` is configured).
 //!
 //! All hydration writes strictly to disk `PartCache` (`PartCacheOnly`), never `ExtentCache` RAM or
-//! `PartMemory`, and yields to foreground `Demand` via `Budget`'s `AheadLimits` (board 15557).
+//! `PartMemory`, reserves in-flight byte headroom against destination `PartCache` shards, interrupts
+//! active batches immediately on fork close or key revocation (`forget`), and yields to foreground
+//! `Demand` via `Budget`'s `AheadLimits` (board 15557).
 
 use crate::bucket::HostFetcher;
 use bucket_cell::cache::Cache;
-use bucket_cell::layout::{CellId, Origin};
+use bucket_cell::layout::{CellId, Origin, PART};
 use local_cell::{HostDir, LocalCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 /// Adaptive hydration stage of a parent base [`Origin`].
@@ -59,7 +62,7 @@ pub enum StopReason {
     ForksClosed = 1,
     DiskPressure = 2,
     Capacity = 3,
-    WarmPeers = 4,
+    Failed = 4,
     Idle = 5,
     Forgotten = 6,
 }
@@ -70,7 +73,7 @@ impl StopReason {
         Self::ForksClosed,
         Self::DiskPressure,
         Self::Capacity,
-        Self::WarmPeers,
+        Self::Failed,
         Self::Idle,
         Self::Forgotten,
     ];
@@ -81,7 +84,7 @@ impl StopReason {
             Self::ForksClosed => "forks_closed",
             Self::DiskPressure => "disk_pressure",
             Self::Capacity => "capacity",
-            Self::WarmPeers => "warm_peers",
+            Self::Failed => "failed",
             Self::Idle => "idle",
             Self::Forgotten => "forgotten",
         }
@@ -132,17 +135,17 @@ pub struct HydratorConfig {
     /// Stage 2 batch concurrency (still bounded by `Budget` `AheadLimits`).
     pub stage2_concurrency: usize,
     /// Grace period after the last active fork closes before tearing down an idle worker.
-    /// New segment dispatches pause immediately once `active_forks == 0`.
+    /// Active batches are interrupted immediately once `active_forks == 0`.
     pub close_grace: Duration,
     /// Idle timeout with no demand misses while active forks remain in Stage 1.
     pub idle_timeout: Duration,
-    /// Half-life for retaining decayed per-`Origin` miss history across back-to-back short forks.
+    /// Half-life for retaining decayed per-`Origin` carry-over across back-to-back short forks.
     pub history_ttl: Duration,
-    /// Pause/stop hydrating whenever `cache.bytes() >= capacity * max_cache_pct / 100`.
+    /// Pause/stop hydrating whenever `cache.bytes() + inflight >= capacity * max_cache_pct / 100`.
     pub max_cache_pct: u64,
     /// Refuse Stage 2 if estimated remaining base exceeds `capacity * max_stage2_base_pct / 100`.
     pub max_stage2_base_pct: u64,
-    /// Upper bound on tracked `Origin` entries retained in host memory.
+    /// Strict upper bound on tracked `Origin` entries retained in host memory.
     pub max_origins: usize,
 }
 
@@ -234,29 +237,78 @@ impl HydratorStats {
     }
 }
 
-struct MissEvent {
-    at: Instant,
-    key: String,
+/// O(1)-amortized sliding window tracking cumulative bytes and distinct segment count without
+/// scanning the full event queue on every miss (review 372 finding 2223).
+#[derive(Default)]
+struct SlidingWindow {
+    events: VecDeque<(Instant, String, u64)>,
     bytes: u64,
+    seg_counts: HashMap<String, usize>,
 }
+
+impl SlidingWindow {
+    fn push(&mut self, at: Instant, key: &str, bytes: u64, window: Duration) {
+        self.evict_expired(at, window);
+        self.bytes = self.bytes.saturating_add(bytes);
+        *self.seg_counts.entry(key.to_owned()).or_insert(0) += 1;
+        self.events.push_back((at, key.to_owned(), bytes));
+    }
+
+    fn evict_expired(&mut self, now: Instant, window: Duration) {
+        while let Some((at, _, _)) = self.events.front() {
+            if now.saturating_duration_since(*at) > window {
+                let (_, key, bytes) = self.events.pop_front().unwrap();
+                self.bytes = self.bytes.saturating_sub(bytes);
+                if let Some(count) = self.seg_counts.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.seg_counts.remove(&key);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.bytes = 0;
+        self.seg_counts.clear();
+    }
+}
+
+/// Live fork handle paired with its own `LocalCell` and `HostFetcher` so closing a newer fork
+/// never strands older live forks of the same `Origin` (review 372 finding 2220).
+struct LiveFork {
+    id: u64,
+    local: Weak<LocalCell<HostDir>>,
+    fetcher: Weak<HostFetcher>,
+}
+
+/// Conservative fallback size estimate per segment when an exact inherited-byte estimate is
+/// unavailable (e.g. Stage 1 before Stage 2 snapshots `inherited_bucket_segments`).
+const DEFAULT_SEGMENT_ESTIMATE: u64 = 8 << 20;
 
 const MAX_RECENT_SEGMENTS: usize = 32;
 const MAX_TOUCHED_QUEUE: usize = 256;
 const MAX_DECAYED_SEGMENTS: usize = 64;
+const MAX_SCHEDULED: usize = 512;
 
 struct OriginState {
     stage: Stage,
     active_forks: usize,
-    /// Weak refs to live forks' `LocalCell`s so Stage 2 can snapshot unique bucket segment keys
-    /// directly from in-memory extents with zero bucket LISTs without extending cell lifetimes.
-    locals: Vec<Weak<LocalCell<HostDir>>>,
-    /// Weak ref to the most recently registered `HostFetcher` for this origin.
-    fetcher: Option<Weak<HostFetcher>>,
-    /// Sliding window of demand `Source::Bucket` misses.
-    misses: VecDeque<MissEvent>,
-    /// Decayed miss history carried across back-to-back short forks of the same `Origin`.
-    decayed_bytes: u64,
-    decayed_segments: HashSet<String>,
+    /// Live forks paired with their `(LocalCell, HostFetcher)` weak handles (review 372 #2220).
+    forks: Vec<LiveFork>,
+    /// O(1) sliding windows for Stage 1 and Stage 2 escalation (review 372 #2223).
+    stage1_win: SlidingWindow,
+    stage2_win: SlidingWindow,
+    /// Frozen carry-over captured when the previous fork closed (`active_forks == 0`). Never
+    /// refreshed on open-fork misses, so a slow drip cannot defeat `history_ttl` decay (review
+    /// 372 finding 2222).
+    carry_bytes: u64,
+    carry_segments: HashSet<String>,
+    carry_at: Option<Instant>,
     last_miss_at: Option<Instant>,
     /// When `active_forks` dropped to 0 (used for `close_grace`).
     closed_at: Option<Instant>,
@@ -264,8 +316,9 @@ struct OriginState {
     stage1_started: Option<Instant>,
     /// Recently missed segment keys queued for Stage 1 completion.
     touched_queue: VecDeque<String>,
-    /// Segment keys already scheduled or hydrated in this run.
+    /// Bounded FIFO set of segment keys already scheduled in Stage 1 (review 372 #2224).
     scheduled: HashSet<String>,
+    scheduled_order: VecDeque<String>,
     /// Most recently missed segment keys (anchors for Stage 2 proximity ordering).
     recent_segments: VecDeque<String>,
     /// Whether Stage 2 has been requested (by sustained misses or `warm_origin` hint).
@@ -274,87 +327,163 @@ struct OriginState {
     stage2_denied_capacity: bool,
     /// Ordered remaining segment keys for Stage 2 full hydration.
     stage2_plan: Option<VecDeque<String>>,
+    /// All segment keys included in the current Stage 2 plan (verified for disk coverage before
+    /// recording `StopReason::Complete`, review 372 finding 2217).
+    stage2_all_keys: Vec<String>,
+    /// Per-segment byte size estimates from `inherited_bucket_segments()` for Stage 2 headroom
+    /// reservation (review 372 finding 2216).
+    segment_sizes: HashMap<String, u64>,
+    /// Set when any Stage 2 key fails or finishes without full disk coverage (review 372 #2217).
+    stage2_incomplete: bool,
     /// Whether a background worker task is currently spawned for this `Origin`.
     worker_running: bool,
     /// Wakes a paused/waiting worker on new misses, fork open/close, warm hint, or forget.
     notify: Arc<Notify>,
+    /// Monotonic cancellation token bumped on `active_forks == 0` or `forget` to interrupt
+    /// in-flight `RunBatch` futures immediately (review 372 finding 2213).
+    cancel_tx: watch::Sender<u64>,
     /// Set by `forget` (shredding/revocation) to abort active hydration immediately.
     cancelled: bool,
     /// Explicit warm hint (`warm_origin`) bypassing demand-miss thresholds.
     warm_hint: bool,
-    /// Tracks whether this Stage 2 run saw any bucket GETs (used to classify `WarmPeers`).
-    stage2_bucket_gets: u64,
-    stage2_peer_parts: u64,
 }
 
 impl OriginState {
     fn new() -> Self {
+        let (cancel_tx, _) = watch::channel(0u64);
         Self {
             stage: Stage::Cold,
             active_forks: 0,
-            locals: Vec::new(),
-            fetcher: None,
-            misses: VecDeque::new(),
-            decayed_bytes: 0,
-            decayed_segments: HashSet::new(),
+            forks: Vec::new(),
+            stage1_win: SlidingWindow::default(),
+            stage2_win: SlidingWindow::default(),
+            carry_bytes: 0,
+            carry_segments: HashSet::new(),
+            carry_at: None,
             last_miss_at: None,
             closed_at: None,
             stage1_started: None,
             touched_queue: VecDeque::new(),
             scheduled: HashSet::new(),
+            scheduled_order: VecDeque::new(),
             recent_segments: VecDeque::new(),
             stage2_requested: false,
             stage2_denied_capacity: false,
             stage2_plan: None,
+            stage2_all_keys: Vec::new(),
+            segment_sizes: HashMap::new(),
+            stage2_incomplete: false,
             worker_running: false,
             notify: Arc::new(Notify::new()),
+            cancel_tx,
             cancelled: false,
             warm_hint: false,
-            stage2_bucket_gets: 0,
-            stage2_peer_parts: 0,
         }
     }
 
-    /// Decays carry-over miss history across idle intervals so back-to-back short forks of the
-    /// same base accumulate heat while old unused bases cool back down to zero.
-    fn decay_history(&mut self, now: Instant, ttl: Duration) {
-        let Some(last) = self.last_miss_at else { return };
-        if ttl.is_zero() {
-            self.decayed_bytes = 0;
-            self.decayed_segments.clear();
-            return;
+    fn bump_cancel(&self) {
+        self.cancel_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Prunes dead weak entries and returns the first live `(LocalCell, HostFetcher)` pair
+    /// (review 372 finding 2220).
+    fn live_fork(&mut self) -> Option<(Arc<LocalCell<HostDir>>, Arc<HostFetcher>)> {
+        let mut found = None;
+        self.forks.retain(|f| {
+            let local = f.local.upgrade();
+            let fetcher = f.fetcher.upgrade();
+            match (local, fetcher) {
+                (Some(local), Some(fetcher)) => {
+                    if found.is_none() {
+                        found = Some((local, fetcher));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+        found
+    }
+
+    fn live_fetcher(&mut self) -> Option<Arc<HostFetcher>> {
+        self.live_fork().map(|(_, fetcher)| fetcher)
+    }
+
+    /// Returns decayed carry-over `(bytes, segments)` from previously closed forks without
+    /// mutating `carry_at`, so a slow trickle while a fork is open cannot keep stale carry-over
+    /// alive indefinitely (review 372 finding 2222).
+    fn decayed_carry(&self, now: Instant, ttl: Duration) -> (u64, &HashSet<String>) {
+        let Some(at) = self.carry_at else {
+            return (0, &self.carry_segments);
+        };
+        if self.carry_bytes == 0 || ttl.is_zero() {
+            return (0, &self.carry_segments);
         }
-        let elapsed = now.saturating_duration_since(last);
+        let elapsed = now.saturating_duration_since(at);
         let halvings = elapsed.as_millis() / ttl.as_millis().max(1);
         if halvings >= 8 {
-            self.decayed_bytes = 0;
-            self.decayed_segments.clear();
-        } else if halvings > 0 {
-            self.decayed_bytes >>= halvings as u32;
-            if self.decayed_bytes == 0 {
-                self.decayed_segments.clear();
-            }
+            (0, &self.carry_segments)
+        } else {
+            (self.carry_bytes >> (halvings as u32), &self.carry_segments)
         }
     }
 
-    fn window_totals(&self, now: Instant, window: Duration) -> (u64, usize) {
-        let mut bytes = 0u64;
-        let mut segments: HashSet<&str> = HashSet::new();
-        for ev in &self.misses {
-            if now.saturating_duration_since(ev.at) <= window {
-                bytes = bytes.saturating_add(ev.bytes);
-                segments.insert(ev.key.as_str());
+    /// Combines an active sliding window with frozen decayed carry-over from prior closed forks.
+    fn effective_totals(&self, win: &SlidingWindow, now: Instant, ttl: Duration) -> (u64, usize) {
+        if win.bytes == 0 {
+            return (0, 0);
+        }
+        let (carry_bytes, carry_segs) = self.decayed_carry(now, ttl);
+        if carry_bytes == 0 {
+            return (win.bytes, win.seg_counts.len());
+        }
+        let total_bytes = win.bytes.saturating_add(carry_bytes);
+        let extra_segs =
+            carry_segs.iter().filter(|seg| !win.seg_counts.contains_key(seg.as_str())).count();
+        (total_bytes, win.seg_counts.len().saturating_add(extra_segs))
+    }
+
+    /// Snapshots current sliding-window heat into frozen carry-over when the last active fork
+    /// closes so back-to-back short forks of the same `Origin` can accumulate heat across opens.
+    fn snapshot_carry_on_close(&mut self, now: Instant, config: HydratorConfig) {
+        self.stage1_win.evict_expired(now, config.stage1_window);
+        self.stage2_win.evict_expired(now, config.stage2_window);
+        let (prior_bytes, _) = self.decayed_carry(now, config.history_ttl);
+        let combined_bytes = prior_bytes.saturating_add(self.stage2_win.bytes);
+        if combined_bytes == 0 {
+            self.carry_bytes = 0;
+            self.carry_segments.clear();
+            self.carry_at = None;
+        } else {
+            if prior_bytes == 0 {
+                self.carry_segments.clear();
+            }
+            for seg in self.stage2_win.seg_counts.keys() {
+                if self.carry_segments.len() >= MAX_DECAYED_SEGMENTS {
+                    break;
+                }
+                self.carry_segments.insert(seg.clone());
+            }
+            self.carry_bytes = combined_bytes;
+            self.carry_at = Some(now);
+        }
+        // Clear active windows so those bytes are not double-counted if a fork immediately
+        // reopens and adds new misses on top of `carry_bytes`.
+        self.stage1_win.clear();
+        self.stage2_win.clear();
+    }
+
+    fn insert_scheduled(&mut self, key: String) -> bool {
+        if !self.scheduled.insert(key.clone()) {
+            return false;
+        }
+        self.scheduled_order.push_back(key);
+        while self.scheduled_order.len() > MAX_SCHEDULED {
+            if let Some(evicted) = self.scheduled_order.pop_front() {
+                self.scheduled.remove(&evicted);
             }
         }
-        // Include decayed carry-over from back-to-back short forks of the same `Origin` when
-        // active misses are occurring so repeated ephemeral-length runs still warm the base once.
-        if bytes > 0 && self.decayed_bytes > bytes {
-            bytes = self.decayed_bytes;
-            for seg in &self.decayed_segments {
-                segments.insert(seg.as_str());
-            }
-        }
-        (bytes, segments.len())
+        true
     }
 
     fn record_recent_segment(&mut self, key: &str) {
@@ -372,23 +501,26 @@ impl OriginState {
         self.stage1_started = None;
         self.touched_queue.clear();
         self.scheduled.clear();
+        self.scheduled_order.clear();
         self.stage2_requested = false;
         self.stage2_denied_capacity = false;
         self.stage2_plan = None;
+        self.stage2_all_keys.clear();
+        self.stage2_incomplete = false;
         self.warm_hint = false;
-        self.stage2_bucket_gets = 0;
-        self.stage2_peer_parts = 0;
     }
 
     /// Resets the run AND clears accumulated miss history after completing hydration or hitting a
-    /// resource guardrail (`Complete`, `WarmPeers`, `Capacity`, `DiskPressure`, `Forgotten`) so
+    /// resource guardrail (`Complete`, `Failed`, `Capacity`, `DiskPressure`, `Forgotten`) so
     /// in-flight misses from the just-finished wave cannot immediately re-promote the same origin
     /// in a tight loop.
     fn finish_cycle(&mut self) {
         self.reset_run();
-        self.misses.clear();
-        self.decayed_bytes = 0;
-        self.decayed_segments.clear();
+        self.stage1_win.clear();
+        self.stage2_win.clear();
+        self.carry_bytes = 0;
+        self.carry_segments.clear();
+        self.carry_at = None;
     }
 }
 
@@ -401,14 +533,20 @@ struct State {
 pub struct HostHydrator {
     state: Mutex<State>,
     metrics: Metrics,
+    next_fork_id: AtomicU64,
+    /// Total estimated bytes currently in flight across all concurrent speculative hydration
+    /// fetches on this host, checked against `Cache::has_headroom` before starting each segment
+    /// (review 372 finding 2216).
+    inflight_bytes: Arc<AtomicU64>,
 }
 
-/// RAII fork membership guard stored on [`crate::OpenCell`]: decrements the `Origin`'s active
-/// fork count when the fork closes or drops, immediately pausing new background hydration GETs
-/// once the last fork of that `Origin` leaves.
+/// RAII fork membership guard stored on [`crate::OpenCell`]: removes its registered fork and
+/// decrements the `Origin`'s active fork count when the fork closes or drops, immediately
+/// interrupting active hydration batches once the last fork of that `Origin` leaves.
 pub struct ForkGuard {
     hydrator: Weak<HostHydrator>,
     origin: Origin,
+    fork_id: u64,
 }
 
 impl ForkGuard {
@@ -420,8 +558,27 @@ impl ForkGuard {
 impl Drop for ForkGuard {
     fn drop(&mut self) {
         if let Some(hydrator) = self.hydrator.upgrade() {
-            hydrator.close_fork(self.origin);
+            hydrator.close_fork(self.origin, self.fork_id);
         }
+    }
+}
+
+/// RAII guard releasing reserved in-flight hydration bytes on completion or cancellation.
+struct InflightBytesGuard {
+    counter: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl InflightBytesGuard {
+    fn reserve(counter: &Arc<AtomicU64>, bytes: u64) -> (Self, u64) {
+        let prev = counter.fetch_add(bytes, Ordering::Relaxed);
+        (Self { counter: Arc::clone(counter), bytes }, prev.saturating_add(bytes))
+    }
+}
+
+impl Drop for InflightBytesGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -434,6 +591,8 @@ impl HostHydrator {
         Arc::new(Self {
             state: Mutex::new(State { config, origins: HashMap::new() }),
             metrics: Metrics::default(),
+            next_fork_id: AtomicU64::new(1),
+            inflight_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -458,7 +617,9 @@ impl HostHydrator {
     }
 
     /// Registers a live fork of `origin` backed by `local` and `fetcher`. Returns an RAII
-    /// [`ForkGuard`] that decrements `active_forks` on close/drop.
+    /// [`ForkGuard`] that removes this fork on close/drop. If the host's `max_origins` cap is
+    /// completely occupied by active origins, returns a no-op guard rather than growing unboundedly
+    /// (review 372 finding 2224).
     pub fn open_fork(
         self: &Arc<Self>,
         origin: Origin,
@@ -466,40 +627,54 @@ impl HostHydrator {
         fetcher: &Arc<HostFetcher>,
     ) -> ForkGuard {
         let now = Instant::now();
+        let fork_id = self.next_fork_id.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().unwrap();
         let max_origins = state.config.max_origins;
         let history_ttl = state.config.history_ttl;
-        if state.origins.len() >= max_origins && !state.origins.contains_key(&origin) {
-            prune_inactive_origins(&mut state.origins, now, history_ttl, max_origins);
+        if !state.origins.contains_key(&origin) {
+            if state.origins.len() >= max_origins {
+                prune_inactive_origins(&mut state.origins, now, history_ttl, max_origins);
+            }
+            if state.origins.len() >= max_origins {
+                return ForkGuard { hydrator: Weak::new(), origin, fork_id: 0 };
+            }
         }
         let entry = state.origins.entry(origin).or_insert_with(OriginState::new);
         entry.cancelled = false;
         entry.active_forks = entry.active_forks.saturating_add(1);
         entry.closed_at = None;
-        entry.locals.retain(|w| w.strong_count() > 0);
-        entry.locals.push(Arc::downgrade(local));
-        entry.fetcher = Some(Arc::downgrade(fetcher));
+        entry.forks.retain(|f| f.local.strong_count() > 0 && f.fetcher.strong_count() > 0);
+        entry.forks.push(LiveFork {
+            id: fork_id,
+            local: Arc::downgrade(local),
+            fetcher: Arc::downgrade(fetcher),
+        });
         entry.notify.notify_one();
-        ForkGuard { hydrator: Arc::downgrade(self), origin }
+        ForkGuard { hydrator: Arc::downgrade(self), origin, fork_id }
     }
 
-    fn close_fork(&self, origin: Origin) {
+    fn close_fork(&self, origin: Origin, fork_id: u64) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
+        let config = state.config;
         if let Some(entry) = state.origins.get_mut(&origin) {
+            if fork_id != 0 {
+                entry.forks.retain(|f| f.id != fork_id);
+            }
             entry.active_forks = entry.active_forks.saturating_sub(1);
-            entry.locals.retain(|w| w.strong_count() > 0);
             if entry.active_forks == 0 {
                 entry.closed_at = Some(now);
+                entry.snapshot_carry_on_close(now, config);
+                entry.bump_cancel();
                 entry.notify.notify_one();
             }
         }
     }
 
-    /// Records a foreground `Priority::Demand` miss that actually went to `Source::Bucket`
-    /// (never `Source::Peer`, `Source::PartCache`, or `Source::Memory`), updating the sliding
-    /// window and escalating Stage 0 -> Stage 1 -> Stage 2 when sustained cold misses cross the
-    /// configured thresholds.
+    /// Records a foreground `Priority::Demand` miss on an inherited parent extent that actually
+    /// went to `Source::Bucket` (never `Source::Peer`, `Source::PartCache`, or `Source::Memory`),
+    /// updating the O(1) sliding windows and escalating Stage 0 -> Stage 1 -> Stage 2 when
+    /// sustained cold misses cross the configured thresholds.
     pub fn record_bucket_miss(self: &Arc<Self>, origin: Origin, segment_key: &str, bytes: u64) {
         if bytes == 0 {
             return;
@@ -514,53 +689,44 @@ impl HostHydrator {
             if entry.cancelled || entry.active_forks == 0 {
                 return;
             }
-            entry.decay_history(now, config.history_ttl);
-            entry.misses.push_back(MissEvent { at: now, key: segment_key.to_owned(), bytes });
-            let max_window = config.stage1_window.max(config.stage2_window);
-            while let Some(front) = entry.misses.front() {
-                if now.saturating_duration_since(front.at) > max_window {
-                    entry.misses.pop_front();
-                } else {
-                    break;
-                }
-            }
-            entry.decayed_bytes = entry.decayed_bytes.saturating_add(bytes);
-            if entry.decayed_segments.len() < MAX_DECAYED_SEGMENTS {
-                entry.decayed_segments.insert(segment_key.to_owned());
-            }
             entry.last_miss_at = Some(now);
             entry.record_recent_segment(segment_key);
-            if !entry.scheduled.contains(segment_key)
+            if entry.stage < Stage::Full
+                && !entry.scheduled.contains(segment_key)
                 && entry.touched_queue.len() < MAX_TOUCHED_QUEUE
                 && !entry.touched_queue.iter().any(|k| k == segment_key)
             {
                 entry.touched_queue.push_back(segment_key.to_owned());
             }
 
-            let (s1_bytes, s1_segs) = entry.window_totals(now, config.stage1_window);
-            let (s2_bytes, s2_segs) = entry.window_totals(now, config.stage2_window);
+            // Skip sliding-window maintenance once Stage 2 is already active or requested
+            // (review 372 finding 2223).
+            if entry.stage < Stage::Full && !entry.stage2_requested {
+                entry.stage1_win.push(now, segment_key, bytes, config.stage1_window);
+                entry.stage2_win.push(now, segment_key, bytes, config.stage2_window);
 
-            if entry.stage == Stage::Cold
-                && s1_bytes >= config.stage1_bytes
-                && s1_segs >= config.stage1_segments
-            {
-                entry.stage = Stage::Ramp;
-                entry.stage1_started = Some(now);
-                self.metrics.promotions_stage1.fetch_add(1, Ordering::Relaxed);
-            }
-            if entry.stage >= Stage::Ramp
-                && !entry.stage2_requested
-                && !entry.stage2_denied_capacity
-                && s2_bytes >= config.stage2_bytes
-                && s2_segs >= config.stage2_segments
-            {
-                entry.stage2_requested = true;
+                if entry.stage == Stage::Cold {
+                    let (s1_bytes, s1_segs) =
+                        entry.effective_totals(&entry.stage1_win, now, config.history_ttl);
+                    if s1_bytes >= config.stage1_bytes && s1_segs >= config.stage1_segments {
+                        entry.stage = Stage::Ramp;
+                        entry.stage1_started = Some(now);
+                        self.metrics.promotions_stage1.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if entry.stage >= Stage::Ramp && !entry.stage2_denied_capacity {
+                    let (s2_bytes, s2_segs) =
+                        entry.effective_totals(&entry.stage2_win, now, config.history_ttl);
+                    if s2_bytes >= config.stage2_bytes && s2_segs >= config.stage2_segments {
+                        entry.stage2_requested = true;
+                    }
+                }
             }
 
             entry.notify.notify_one();
 
             if entry.stage >= Stage::Ramp && !entry.worker_running {
-                if let Some(fetcher) = entry.fetcher.as_ref().and_then(Weak::upgrade)
+                if let Some(fetcher) = entry.live_fetcher()
                     && fetcher.keeps_parts()
                 {
                     entry.worker_running = true;
@@ -594,7 +760,7 @@ impl HostHydrator {
             if entry.cancelled || entry.active_forks == 0 {
                 return false;
             }
-            let Some(fetcher) = entry.fetcher.as_ref().and_then(Weak::upgrade) else {
+            let Some(fetcher) = entry.live_fetcher() else {
                 return false;
             };
             if !fetcher.keeps_parts() {
@@ -626,15 +792,33 @@ impl HostHydrator {
     }
 
     /// Immediately cancels any active hydration for parent cells matching `scope` (called on key
-    /// shredding / tenant revocation in `crate::bucket::forget_on`).
+    /// shredding / tenant revocation in `crate::bucket::forget_on` and `on_kms_revoked_on`).
     pub fn forget(&self, scope: impl Fn(CellId) -> bool) {
         let mut state = self.state.lock().unwrap();
         for (origin, entry) in state.origins.iter_mut() {
             if scope(origin.parent) {
                 entry.cancelled = true;
+                entry.bump_cancel();
                 entry.notify.notify_one();
             }
         }
+    }
+
+    /// Atomically stops the worker under `self.state` lock and clears `worker_running = false` so
+    /// no concurrent miss/fork can ever observe a stale `worker_running == true` after exit
+    /// (review 372 finding 2221).
+    fn finish_worker_locked(
+        entry: &mut OriginState,
+        active_guard: &mut WorkerActiveGuard<'_>,
+        clear_history: bool,
+    ) {
+        if clear_history {
+            entry.finish_cycle();
+        } else {
+            entry.reset_run();
+        }
+        entry.worker_running = false;
+        active_guard.disarm_worker_flag();
     }
 
     async fn run_origin_worker(self: Arc<Self>, origin: Origin) {
@@ -648,12 +832,19 @@ impl HostHydrator {
                     fetcher: Arc<HostFetcher>,
                     recent: Vec<String>,
                     max_stage2_base_pct: u64,
+                    max_cache_pct: u64,
                 },
                 RunBatch {
                     stage: Stage,
                     fetcher: Arc<HostFetcher>,
-                    keys: Vec<String>,
+                    items: Vec<(String, u64)>,
                     max_cache_pct: u64,
+                    cancel_rx: watch::Receiver<u64>,
+                },
+                VerifyStage2Complete {
+                    fetcher: Arc<HostFetcher>,
+                    all_keys: Vec<String>,
+                    incomplete: bool,
                 },
                 Stop(StopReason),
                 ExitSilent,
@@ -663,79 +854,77 @@ impl HostHydrator {
                 let mut state = self.state.lock().unwrap();
                 let config = state.config;
                 let Some(entry) = state.origins.get_mut(&origin) else {
+                    active_guard.disarm_worker_flag();
                     break;
                 };
                 if entry.cancelled {
-                    entry.finish_cycle();
+                    Self::finish_worker_locked(entry, &mut active_guard, true);
                     Action::Stop(StopReason::Forgotten)
                 } else if entry.active_forks == 0 {
                     let now = Instant::now();
                     let closed_at = entry.closed_at.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(*closed_at);
                     if elapsed >= config.close_grace {
-                        entry.reset_run();
+                        Self::finish_worker_locked(entry, &mut active_guard, false);
                         Action::Stop(StopReason::ForksClosed)
                     } else {
                         Action::SleepFor(config.close_grace - elapsed, entry.notify.clone())
                     }
                 } else {
-                    match entry.fetcher.as_ref().and_then(Weak::upgrade) {
+                    match entry.live_fork() {
                         None => {
-                            entry.reset_run();
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
                             Action::ExitSilent
                         }
-                        Some(fetcher) if !fetcher.keeps_parts() => {
-                            entry.reset_run();
+                        Some((_, fetcher)) if !fetcher.keeps_parts() => {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
                             Action::ExitSilent
                         }
-                        Some(fetcher)
+                        Some((local, fetcher))
                             if entry.stage2_requested
                                 && !entry.stage2_denied_capacity
                                 && entry.stage2_plan.is_none() =>
                         {
-                            let local = entry.locals.iter().find_map(Weak::upgrade);
-                            if let Some(local) = local {
-                                let recent = entry.recent_segments.iter().cloned().collect();
-                                Action::BuildStage2Plan {
-                                    local,
-                                    fetcher,
-                                    recent,
-                                    max_stage2_base_pct: config.max_stage2_base_pct,
-                                }
-                            } else {
-                                entry.reset_run();
-                                Action::ExitSilent
+                            let recent = entry.recent_segments.iter().cloned().collect();
+                            Action::BuildStage2Plan {
+                                local,
+                                fetcher,
+                                recent,
+                                max_stage2_base_pct: config.max_stage2_base_pct,
+                                max_cache_pct: config.max_cache_pct,
                             }
                         }
-                        Some(fetcher) if entry.stage == Stage::Full => {
-                            let plan = entry.stage2_plan.as_mut();
-                            let mut keys = Vec::new();
-                            if let Some(plan) = plan {
-                                while keys.len() < config.stage2_concurrency {
+                        Some((_, fetcher)) if entry.stage == Stage::Full => {
+                            let mut items = Vec::new();
+                            if let Some(plan) = entry.stage2_plan.as_mut() {
+                                while items.len() < config.stage2_concurrency {
                                     let Some(key) = plan.pop_front() else { break };
-                                    keys.push(key);
+                                    let est = entry
+                                        .segment_sizes
+                                        .get(&key)
+                                        .copied()
+                                        .unwrap_or(DEFAULT_SEGMENT_ESTIMATE)
+                                        .max(PART);
+                                    items.push((key, est));
                                 }
                             }
-                            if keys.is_empty() {
-                                let reason = if entry.stage2_bucket_gets == 0
-                                    && entry.stage2_peer_parts > 0
-                                {
-                                    StopReason::WarmPeers
-                                } else {
-                                    StopReason::Complete
-                                };
-                                entry.finish_cycle();
-                                Action::Stop(reason)
+                            if items.is_empty() {
+                                let all_keys = entry.stage2_all_keys.clone();
+                                let incomplete = entry.stage2_incomplete;
+                                Action::VerifyStage2Complete { fetcher, all_keys, incomplete }
                             } else {
+                                let mut cancel_rx = entry.cancel_tx.subscribe();
+                                cancel_rx.borrow_and_update();
                                 Action::RunBatch {
                                     stage: Stage::Full,
                                     fetcher,
-                                    keys,
+                                    items,
                                     max_cache_pct: config.max_cache_pct,
+                                    cancel_rx,
                                 }
                             }
                         }
-                        Some(fetcher) => {
+                        Some((_, fetcher)) => {
                             // Stage 1: exponential concurrency ramp over recently touched segments.
                             let now = Instant::now();
                             let started = entry.stage1_started.get_or_insert(now);
@@ -745,26 +934,35 @@ impl HostHydrator {
                                 config.stage1_min_concurrency,
                                 config.stage1_max_concurrency,
                             );
-                            let mut keys = Vec::new();
-                            while keys.len() < concurrency {
+                            let mut items = Vec::new();
+                            while items.len() < concurrency {
                                 let Some(key) = entry.touched_queue.pop_front() else { break };
-                                if entry.scheduled.insert(key.clone()) {
-                                    keys.push(key);
+                                if entry.insert_scheduled(key.clone()) {
+                                    let est = entry
+                                        .segment_sizes
+                                        .get(&key)
+                                        .copied()
+                                        .unwrap_or(DEFAULT_SEGMENT_ESTIMATE)
+                                        .max(PART);
+                                    items.push((key, est));
                                 }
                             }
-                            if !keys.is_empty() {
+                            if !items.is_empty() {
+                                let mut cancel_rx = entry.cancel_tx.subscribe();
+                                cancel_rx.borrow_and_update();
                                 Action::RunBatch {
                                     stage: Stage::Ramp,
                                     fetcher,
-                                    keys,
+                                    items,
                                     max_cache_pct: config.max_cache_pct,
+                                    cancel_rx,
                                 }
                             } else if !entry.warm_hint {
                                 let idle_elapsed = entry
                                     .last_miss_at
                                     .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
                                 if idle_elapsed >= config.idle_timeout {
-                                    entry.reset_run();
+                                    Self::finish_worker_locked(entry, &mut active_guard, false);
                                     Action::Stop(StopReason::Idle)
                                 } else {
                                     Action::WaitNotify(
@@ -774,7 +972,7 @@ impl HostHydrator {
                                 }
                             } else {
                                 // `warm_hint` asked for Stage 2, which was denied by capacity.
-                                entry.reset_run();
+                                Self::finish_worker_locked(entry, &mut active_guard, false);
                                 Action::ExitSilent
                             }
                         }
@@ -803,31 +1001,64 @@ impl HostHydrator {
                     }
                     None => notify.notified().await,
                 },
-                Action::BuildStage2Plan { local, fetcher, recent, max_stage2_base_pct } => {
+                Action::VerifyStage2Complete { fetcher, all_keys, incomplete } => {
+                    let covered = !incomplete
+                        && fetcher
+                            .cache()
+                            .is_some_and(|cache| all_keys.iter().all(|k| cache.holds_all(k)));
+                    let reason = if covered { StopReason::Complete } else { StopReason::Failed };
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(entry) = state.origins.get_mut(&origin) {
+                        Self::finish_worker_locked(entry, &mut active_guard, true);
+                    } else {
+                        active_guard.disarm_worker_flag();
+                    }
+                    drop(state);
+                    self.metrics.record_stop(reason);
+                    break;
+                }
+                Action::BuildStage2Plan {
+                    local,
+                    fetcher,
+                    recent,
+                    max_stage2_base_pct,
+                    max_cache_pct,
+                } => {
                     let Some(cache) = fetcher.cache() else {
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
                         break;
                     };
-                    if let Some(reason) = check_cache_guardrails(cache, self.config().max_cache_pct)
+                    let inflight = self.inflight_bytes.load(Ordering::Relaxed);
+                    if let Some(reason) =
+                        check_cache_guardrails(cache, None, max_cache_pct, inflight)
                     {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .origins
-                            .get_mut(&origin)
-                            .map(OriginState::finish_cycle);
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, true);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
+                        drop(state);
                         self.metrics.record_stop(reason);
                         break;
                     }
-                    let segments = match local.bucket_segments() {
+                    let segments = match local.inherited_bucket_segments() {
                         Ok(segments) => segments,
                         Err(err) => {
-                            log::debug!("cladefs: hydrator snapshot bucket_segments: {err}");
-                            self.state
-                                .lock()
-                                .unwrap()
-                                .origins
-                                .get_mut(&origin)
-                                .map(OriginState::reset_run);
+                            log::debug!(
+                                "cladefs: hydrator snapshot inherited_bucket_segments: {err}"
+                            );
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(entry) = state.origins.get_mut(&origin) {
+                                Self::finish_worker_locked(entry, &mut active_guard, false);
+                            } else {
+                                active_guard.disarm_worker_flag();
+                            }
                             break;
                         }
                     };
@@ -838,32 +1069,34 @@ impl HostHydrator {
                         .map(|(key, _)| key.clone())
                         .collect();
                     if remaining_set.is_empty() {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .origins
-                            .get_mut(&origin)
-                            .map(OriginState::finish_cycle);
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, true);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
+                        drop(state);
                         self.metrics.record_stop(StopReason::Complete);
                         break;
                     }
-                    let remaining_uncompressed: u64 = segments
+                    // Conservative un-discounted byte estimate (live inherited extent bytes,
+                    // floored at 1 part per remaining segment object; review 372 finding 2216).
+                    let remaining_bytes: u64 = segments
                         .iter()
                         .filter(|(key, _)| remaining_set.contains(key))
-                        .fold(0u64, |acc, (_, b)| acc.saturating_add(*b));
-                    // Estimate compressed storage at ~60% of uncompressed (matching ~50% build
-                    // bases with safety margin); per-segment live `cache.bytes() < 85% * capacity`
-                    // guards incompressible bases from evicting hot entries.
-                    let estimated_compressed = remaining_uncompressed.saturating_mul(6) / 10;
+                        .fold(0u64, |acc, (_, b)| acc.saturating_add((*b).max(PART)));
                     let capacity = cache.capacity();
                     let fits = capacity > 0
-                        && estimated_compressed.saturating_mul(100)
+                        && remaining_bytes.saturating_mul(100)
                             <= capacity.saturating_mul(max_stage2_base_pct);
 
                     let mut state = self.state.lock().unwrap();
-                    let Some(entry) = state.origins.get_mut(&origin) else { break };
+                    let Some(entry) = state.origins.get_mut(&origin) else {
+                        active_guard.disarm_worker_flag();
+                        break;
+                    };
                     if entry.cancelled {
-                        entry.finish_cycle();
+                        Self::finish_worker_locked(entry, &mut active_guard, true);
                         drop(state);
                         self.metrics.record_stop(StopReason::Forgotten);
                         break;
@@ -875,81 +1108,146 @@ impl HostHydrator {
                         self.metrics.record_stop(StopReason::Capacity);
                         continue;
                     }
+                    entry.segment_sizes.clear();
+                    for (k, b) in &segments {
+                        entry.segment_sizes.insert(k.clone(), (*b).max(PART));
+                    }
                     let ordered: Vec<String> = order_by_proximity(&all_keys, &recent)
                         .into_iter()
                         .filter(|k| remaining_set.contains(k))
                         .collect();
+                    entry.stage2_all_keys = all_keys;
+                    entry.stage2_incomplete = false;
                     entry.stage2_plan = Some(ordered.into_iter().collect());
                     entry.stage = Stage::Full;
                     self.metrics.promotions_stage2.fetch_add(1, Ordering::Relaxed);
                     active_guard.set_stage(Stage::Full);
                 }
-                Action::RunBatch { stage, fetcher, keys, max_cache_pct } => {
+                Action::RunBatch { stage, fetcher, items, max_cache_pct, mut cancel_rx } => {
                     let Some(cache) = fetcher.cache() else {
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
                         break;
                     };
-                    if let Some(reason) = check_cache_guardrails(cache, max_cache_pct) {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .origins
-                            .get_mut(&origin)
-                            .map(OriginState::finish_cycle);
+                    let inflight = self.inflight_bytes.load(Ordering::Relaxed);
+                    if let Some(reason) =
+                        check_cache_guardrails(cache, None, max_cache_pct, inflight)
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, true);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
+                        drop(state);
                         self.metrics.record_stop(reason);
                         break;
                     }
+                    let batch_keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
                     let has_peers = fetcher.has_peers();
-                    let futs = keys.into_iter().map(|key| {
+                    enum ItemOutcome {
+                        AlreadyHeld,
+                        Hydrated(HydrationMode, bucket_cell::fetch::Hydrated),
+                        Failed,
+                        Guardrail(StopReason),
+                    }
+                    let futs = items.into_iter().map(|(key, est_bytes)| {
                         let fetcher = fetcher.clone();
                         let cache = cache.clone();
                         let this = Arc::clone(&self);
                         async move {
                             if cache.holds_all(&key) {
-                                return Ok::<
-                                    Option<(HydrationMode, bucket_cell::fetch::Hydrated)>,
-                                    StopReason,
-                                >(None);
-                            }
-                            if let Some(reason) = check_cache_guardrails(&cache, max_cache_pct) {
-                                return Err(reason);
+                                return ItemOutcome::AlreadyHeld;
                             }
                             if !this.should_continue_origin(origin) {
-                                return Ok(None);
+                                return ItemOutcome::Failed;
                             }
-                            if stage == Stage::Full && !has_peers {
-                                match fetcher.hydrate_object(&key).await {
-                                    Ok(h) => Ok(Some((HydrationMode::Whole, h))),
-                                    Err(err) => {
-                                        log::debug!("cladefs: base hydrator whole {key}: {err}");
-                                        Ok(None)
-                                    }
-                                }
+                            let (_reserve, reserved_total) =
+                                InflightBytesGuard::reserve(&this.inflight_bytes, est_bytes);
+                            if let Some(reason) = check_cache_guardrails(
+                                &cache,
+                                Some(&key),
+                                max_cache_pct,
+                                reserved_total,
+                            ) {
+                                return ItemOutcome::Guardrail(reason);
+                            }
+                            let res = if stage == Stage::Full && !has_peers {
+                                fetcher
+                                    .hydrate_object(&key)
+                                    .await
+                                    .map(|h| (HydrationMode::Whole, h))
                             } else {
-                                match fetcher.fetch_ahead_range(&key, 0..u64::MAX).await {
-                                    Ok(h) => Ok(Some((HydrationMode::Coalesced, h))),
-                                    Err(err) => {
-                                        log::debug!("cladefs: base hydrator range {key}: {err}");
-                                        Ok(None)
+                                fetcher
+                                    .fetch_ahead_range(&key, 0..u64::MAX)
+                                    .await
+                                    .map(|h| (HydrationMode::Coalesced, h))
+                            };
+                            match res {
+                                Ok((mode, h)) => {
+                                    if !cache.holds_all(&key) {
+                                        log::debug!(
+                                            "cladefs: base hydrator {key} finished without full \
+                                             disk coverage"
+                                        );
+                                        return ItemOutcome::Failed;
                                     }
+                                    ItemOutcome::Hydrated(mode, h)
+                                }
+                                Err(err) => {
+                                    log::debug!("cladefs: base hydrator {key}: {err}");
+                                    ItemOutcome::Failed
                                 }
                             }
                         }
                     });
-                    let results = futures::future::join_all(futs).await;
+
+                    // Interrupt in-flight hydration fetches immediately on fork close or `forget`
+                    // (review 372 finding 2213), dropping futures and cancelling queued `Budget`
+                    // waiters (finding 2230).
+                    let results = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => None,
+                        results = futures::future::join_all(futs) => Some(results),
+                    };
+
+                    let Some(results) = results else {
+                        // Interrupted by fork close or `forget`. Re-queue un-held Stage 2 keys so
+                        // a fork reopening within `close_grace` resumes where it left off; if
+                        // `cancelled` or `close_grace` expires, the next loop iteration clears the
+                        // plan and stops immediately.
+                        if stage == Stage::Full {
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(entry) = state.origins.get_mut(&origin)
+                                && !entry.cancelled
+                                && let Some(plan) = entry.stage2_plan.as_mut()
+                            {
+                                for key in batch_keys.into_iter().rev() {
+                                    if !cache.holds_all(&key) {
+                                        plan.push_front(key);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    };
+
                     let mut stop_reason: Option<StopReason> = None;
-                    let mut batch_bucket_gets = 0u64;
-                    let mut batch_peer_parts = 0u64;
+                    let mut had_failure = false;
                     for res in results {
                         match res {
-                            Ok(Some((HydrationMode::Whole, h))) => {
+                            ItemOutcome::Hydrated(HydrationMode::Whole, h) => {
                                 self.metrics.record_hydrated(
                                     HydrationMode::Whole,
                                     h.parts,
                                     h.bytes,
                                 );
-                                batch_bucket_gets = batch_bucket_gets.saturating_add(h.gets);
                             }
-                            Ok(Some((HydrationMode::Coalesced, h))) => {
+                            ItemOutcome::Hydrated(HydrationMode::Coalesced, h) => {
                                 let local_parts = h.parts.saturating_sub(h.peer_parts);
                                 let local_bytes = h.bytes.saturating_sub(h.peer_bytes);
                                 self.metrics.record_hydrated(
@@ -962,36 +1260,34 @@ impl HostHydrator {
                                     h.peer_parts,
                                     h.peer_bytes,
                                 );
-                                batch_bucket_gets = batch_bucket_gets.saturating_add(h.gets);
-                                batch_peer_parts = batch_peer_parts.saturating_add(h.peer_parts);
                             }
-                            Ok(Some((HydrationMode::Peer, h))) => {
+                            ItemOutcome::Hydrated(HydrationMode::Peer, h) => {
                                 self.metrics.record_hydrated(HydrationMode::Peer, h.parts, h.bytes);
-                                batch_peer_parts = batch_peer_parts.saturating_add(h.parts);
                             }
-                            Ok(None) => {}
-                            Err(reason) => {
+                            ItemOutcome::AlreadyHeld => {}
+                            ItemOutcome::Failed => {
+                                had_failure = true;
+                            }
+                            ItemOutcome::Guardrail(reason) => {
                                 if stop_reason.is_none() {
                                     stop_reason = Some(reason);
                                 }
                             }
                         }
                     }
-                    if stage == Stage::Full
-                        && let Some(entry) = self.state.lock().unwrap().origins.get_mut(&origin)
-                    {
-                        entry.stage2_bucket_gets =
-                            entry.stage2_bucket_gets.saturating_add(batch_bucket_gets);
-                        entry.stage2_peer_parts =
-                            entry.stage2_peer_parts.saturating_add(batch_peer_parts);
+                    if stage == Stage::Full && had_failure {
+                        if let Some(entry) = self.state.lock().unwrap().origins.get_mut(&origin) {
+                            entry.stage2_incomplete = true;
+                        }
                     }
                     if let Some(reason) = stop_reason {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .origins
-                            .get_mut(&origin)
-                            .map(OriginState::finish_cycle);
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(entry) = state.origins.get_mut(&origin) {
+                            Self::finish_worker_locked(entry, &mut active_guard, true);
+                        } else {
+                            active_guard.disarm_worker_flag();
+                        }
+                        drop(state);
                         self.metrics.record_stop(reason);
                         break;
                     }
@@ -1012,11 +1308,13 @@ impl HostHydrator {
 }
 
 /// Ensures `worker_running` and active-stage Prometheus gauges are always restored even if the
-/// worker task exits early or is aborted on shutdown.
+/// worker task is aborted or panics. Normal exits clear `worker_running` inside the `state` lock
+/// and call `disarm_worker_flag()` to eliminate the exit/respawn race (review 372 finding 2221).
 struct WorkerActiveGuard<'a> {
     hydrator: &'a HostHydrator,
     origin: Origin,
     stage: Stage,
+    owns_worker_flag: bool,
 }
 
 impl<'a> WorkerActiveGuard<'a> {
@@ -1030,7 +1328,11 @@ impl<'a> WorkerActiveGuard<'a> {
             }
             Stage::Cold => {}
         }
-        Self { hydrator, origin, stage }
+        Self { hydrator, origin, stage, owns_worker_flag: true }
+    }
+
+    fn disarm_worker_flag(&mut self) {
+        self.owns_worker_flag = false;
     }
 
     fn set_stage(&mut self, next: Stage) {
@@ -1070,7 +1372,8 @@ impl Drop for WorkerActiveGuard<'_> {
             }
             Stage::Cold => {}
         }
-        if let Ok(mut state) = self.hydrator.state.lock()
+        if self.owns_worker_flag
+            && let Ok(mut state) = self.hydrator.state.lock()
             && let Some(entry) = state.origins.get_mut(&self.origin)
         {
             entry.worker_running = false;
@@ -1078,13 +1381,16 @@ impl Drop for WorkerActiveGuard<'_> {
     }
 }
 
-fn check_cache_guardrails(cache: &Cache, max_cache_pct: u64) -> Option<StopReason> {
+fn check_cache_guardrails(
+    cache: &Cache,
+    key: Option<&str>,
+    max_cache_pct: u64,
+    extra_bytes: u64,
+) -> Option<StopReason> {
     if cache.disks().iter().any(|disk| disk.under_pressure()) {
         return Some(StopReason::DiskPressure);
     }
-    let capacity = cache.capacity();
-    if capacity == 0 || cache.bytes().saturating_mul(100) >= capacity.saturating_mul(max_cache_pct)
-    {
+    if !cache.has_headroom(key, max_cache_pct, extra_bytes) {
         return Some(StopReason::Capacity);
     }
     None
@@ -1201,7 +1507,6 @@ mod tests {
             ..HydratorConfig::default()
         });
         let origin = Origin { parent: CellId { tenant: 0, id: 42 }, at: 1, epoch: 1 };
-        // Register an origin entry directly without a fetcher to exercise pure state transitions.
         {
             let mut state = hydrator.state.lock().unwrap();
             let entry = state.origins.entry(origin).or_insert_with(OriginState::new);
@@ -1237,18 +1542,63 @@ mod tests {
             let entry = state.origins.entry(origin).or_insert_with(OriginState::new);
             entry.active_forks = 1;
         }
-        // First short fork reads 2 MiB from seg-0 and closes -> stays Stage 0.
+        // First short fork reads 2 MiB from seg-0 and closes -> stays Stage 0, snapshots carry-over.
         hydrator.record_bucket_miss(origin, "seg-0", 2 << 20);
         assert_eq!(hydrator.stage_of(origin), Stage::Cold);
-        hydrator.close_fork(origin);
+        hydrator.close_fork(origin, 0);
 
         // Second short fork opens immediately and reads 2 MiB from seg-1 -> combined decayed
-        // history reaches 4 MiB across 2 segments and promotes to Stage 1.
+        // carry-over + active window reaches 4 MiB across 2 segments and promotes to Stage 1.
         {
             let mut state = hydrator.state.lock().unwrap();
             state.origins.get_mut(&origin).unwrap().active_forks = 1;
         }
         hydrator.record_bucket_miss(origin, "seg-1", 2 << 20);
         assert_eq!(hydrator.stage_of(origin), Stage::Ramp);
+    }
+
+    /// Review 372 finding 2222: a slow trickle of small misses spaced longer than `stage1_window`
+    /// inside an open fork must NOT accumulate into a Stage 1 promotion.
+    #[tokio::test(start_paused = true)]
+    async fn slow_drip_misses_do_not_accumulate_past_window() {
+        let hydrator = HostHydrator::with_config(HydratorConfig {
+            stage1_window: Duration::from_secs(5),
+            stage1_bytes: 4 << 20,
+            stage1_segments: 2,
+            stage2_window: Duration::from_secs(10),
+            stage2_bytes: 8 << 20,
+            stage2_segments: 4,
+            history_ttl: Duration::from_secs(60),
+            ..HydratorConfig::default()
+        });
+        let origin = Origin { parent: CellId { tenant: 0, id: 101 }, at: 1, epoch: 1 };
+        {
+            let mut state = hydrator.state.lock().unwrap();
+            let entry = state.origins.entry(origin).or_insert_with(OriginState::new);
+            entry.active_forks = 1;
+        }
+        // Drip 1 MiB every 6 s (> stage1_window = 5 s) across 10 different segments.
+        for i in 0..10 {
+            hydrator.record_bucket_miss(origin, &format!("seg-{i}"), 1 << 20);
+            assert_eq!(
+                hydrator.stage_of(origin),
+                Stage::Cold,
+                "slow drip at step {i} must not promote to Stage 1"
+            );
+            tokio::time::advance(Duration::from_secs(6)).await;
+        }
+    }
+
+    /// Review 372 finding 2224: `scheduled` stays strictly bounded via FIFO eviction.
+    #[test]
+    fn scheduled_set_stays_bounded() {
+        let mut entry = OriginState::new();
+        for i in 0..(MAX_SCHEDULED + 100) {
+            assert!(entry.insert_scheduled(format!("seg-{i}")));
+        }
+        assert_eq!(entry.scheduled.len(), MAX_SCHEDULED);
+        assert_eq!(entry.scheduled_order.len(), MAX_SCHEDULED);
+        assert!(!entry.scheduled.contains("seg-0"));
+        assert!(entry.scheduled.contains(&format!("seg-{}", MAX_SCHEDULED + 99)));
     }
 }

@@ -206,10 +206,15 @@ impl EvictionIndex {
 pub struct ExtentCache {
     /// Physical memory slabs this cache allocates parts in.
     slabs: Arc<slabs::HostSlabs>,
-    /// Dedicated pager runtime (`"cladefs pager"`, [`PAGER_THREADS`] workers), kept separate from
+    /// Worker thread count chosen for this host's `cladefs pager` runtime at construction time
+    /// (board 15560, review 372 finding 2231). Stored per-host rather than in a process-wide
+    /// `OnceLock` so multi-node `madsim` hosts with distinct `node_local::env` overrides stay
+    /// isolated.
+    pager_threads: usize,
+    /// Dedicated pager runtime (`"cladefs pager"`, `pager_threads` workers), kept separate from
     /// `cladefsd::Daemon`'s consolidated runtime for DAX page-in latency isolation (board 10774):
     /// page-ins execute synchronous disk reads, zstd decompression, and `slab.write` directly on
-    /// pager workers and size `buffers` to `PAGER_THREADS`. Lazily initialized on first page-in;
+    /// pager workers and size `buffers` to `pager_threads`. Lazily initialized on first page-in;
     /// under Shuttle, never initialized (`spawn_page_in` uses Shuttle's tasks).
     #[cfg_attr(feature = "shuttle", allow(dead_code))]
     pager: OnceLock<tokio::runtime::Runtime>,
@@ -270,8 +275,11 @@ pub struct ExtentCache {
 
 impl ExtentCache {
     pub fn new(slabs: Arc<slabs::HostSlabs>) -> Arc<Self> {
+        let pager_threads = pager_threads();
+        buffers::note_pager_threads(pager_threads);
         Arc::new(Self {
             slabs,
+            pager_threads,
             pager: OnceLock::new(),
             extents: SharedLock::new("extent cache", Mutex::default()),
             eviction: SharedLock::new("extent cache eviction", Mutex::default()),
@@ -328,11 +336,16 @@ impl ExtentCache {
         windows.iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// Worker thread count chosen for this host's `cladefs pager` runtime (board 15560).
+    pub fn pager_threads(&self) -> usize {
+        self.pager_threads
+    }
+
     #[cfg(not(feature = "shuttle"))]
     fn pager(&self) -> &tokio::runtime::Runtime {
         self.pager.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(pager_threads())
+                .worker_threads(self.pager_threads)
                 .thread_name("cladefs pager")
                 // cladefs: for page-ins waiting for memory (`CachedExtent::read_pages`, board 5662).
                 .enable_all()
@@ -577,16 +590,15 @@ pub fn pager_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
     (cpus / 2).clamp(PAGER_THREADS, PAGER_THREADS_MAX)
 }
 
-/// Worker thread count chosen for the `cladefs pager` Tokio runtime on this host, cached once for
-/// fast lookup in `buffers::Buffer::drop` and `cladefsd::process::page_ins_budget` (board 15560).
+/// Worker thread count chosen for the `cladefs pager` Tokio runtime for the current host
+/// environment (board 15560, review 372 finding 2231). Not cached in a process-wide `OnceLock` so
+/// per-node `node_local::env` overrides stay isolated across simulated hosts; each [`ExtentCache`]
+/// caches its own count at construction time.
 pub fn pager_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| {
-        let cpus =
-            std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
-        let override_val = node_local::env::var("CLADEFSD_PAGER_THREADS").ok();
-        pager_threads_for(cpus, override_val.as_deref())
-    })
+    let cpus =
+        std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
+    let override_val = node_local::env::var("CLADEFSD_PAGER_THREADS").ok();
+    pager_threads_for(cpus, override_val.as_deref())
 }
 
 /// cladefs: how long a page-in that found no page, the host's memory full, waits before it tries
@@ -1349,9 +1361,24 @@ pub trait Contents: Send + Sync {
 /// one in memory (`cladefsd::process::PAGE_INS`).
 mod buffers {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // The process's pool of spare buffers: what it holds is no host's.
     static KEPT_BUFFERS: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+    // High-water cap for spare buffers across hosts initialized in this process (review 372
+    // finding 2231): updated on `ExtentCache::new` so `Buffer::drop` stays lock-free on env vars.
+    static MAX_KEPT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn note_pager_threads(threads: usize) {
+        MAX_KEPT.fetch_max(threads, Ordering::Relaxed);
+    }
+
+    fn kept_cap() -> usize {
+        match MAX_KEPT.load(Ordering::Relaxed) {
+            0 => super::PAGER_THREADS,
+            n => n,
+        }
+    }
 
     /// A buffer of a part at most, given back as it is dropped.
     pub(super) struct Buffer {
@@ -1386,7 +1413,7 @@ mod buffers {
     impl Drop for Buffer {
         fn drop(&mut self) {
             let mut kept = KEPT_BUFFERS.lock().unwrap();
-            if kept.len() < super::pager_threads() {
+            if kept.len() < kept_cap() {
                 kept.extend(self.bytes.take());
             }
         }

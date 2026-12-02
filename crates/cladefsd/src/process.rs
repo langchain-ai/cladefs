@@ -125,7 +125,14 @@ const FETCHES_FIXED: u64 = 2 * (64 << 20);
 /// a page-in fetching from object storage holds none while it waits.
 pub const PAGE_INS: u64 = 2 * cladefs_core::cache::PAGER_THREADS as u64 * cladefs_core::slabs::SLAB;
 
-/// Runtime-scaled page-in buffer budget for this host's CPU-scaled pager thread pool (board 15560).
+/// Runtime-scaled page-in buffer budget for `daemon`'s CPU-scaled pager thread pool (board 15560,
+/// review 372 finding 2231).
+pub fn page_ins_budget_on(daemon: &Daemon) -> u64 {
+    2 * daemon.host.cache().pager_threads() as u64 * cladefs_core::slabs::SLAB
+}
+
+/// Runtime-scaled page-in buffer budget for the current host's CPU-scaled pager thread pool (board
+/// 15560).
 pub fn page_ins_budget() -> u64 {
     2 * cladefs_core::cache::pager_threads() as u64 * cladefs_core::slabs::SLAB
 }
@@ -183,7 +190,7 @@ fn budget(daemon: &Daemon, state: &mut State) -> AnonBudget {
         held: crate::memory::held_parts_on(daemon).counts().peak,
         pages: daemon.host.local().pages().usage().peak,
         extents: state.extents,
-        page_ins: page_ins_budget(),
+        page_ins: page_ins_budget_on(daemon),
         own: OWN,
     }
 }
