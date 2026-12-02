@@ -43,10 +43,11 @@ use crate::pages::{Failure, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
 use futures::executor::block_on;
-use std::collections::BTreeSet;
+use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use storage_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 
 /// The most sequence numbers an opening frees from either end of what a crash may have left
@@ -127,17 +128,11 @@ impl FlushStats {
     }
 }
 
-/// What a block device holds, under its lock.
+/// What a block device holds, under its async mutex.
 struct Inner {
     pages: Pages,
     /// The sequence number the next extent minted gets.
     mint: u64,
-    /// Extents left unreferenced whose frees failed, or have not been made yet.
-    dying: Vec<ExtentId>,
-    /// Dying extents currently being freed asynchronously by the exiting final `runs_async`
-    /// snapshot: kept visible to `commit_root` so a concurrent `flush()` never omits them from a
-    /// durable root before their free completes (review 387 finding 2328).
-    freeing_dying: Vec<ExtentId>,
     /// Superseded dying-list metadata extents whose immediate free failed on a mapped device,
     /// kept separate from `dying` so subsequent commits retry freeing them independently of
     /// outstanding `fetch()` pointers (review 308 finding 1803).
@@ -151,15 +146,6 @@ struct Inner {
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
-    /// Number of unlocked [`BlockDevice::runs_async`] snapshots currently reading committed tree
-    /// nodes without holding `self.inner`: defers freeing `dying`/staged extents until zero so
-    /// concurrent flushes, stages, or rollbacks cannot reclaim a snapshotted tree node mid-read
-    /// (review 380 finding 2300, review 387 finding 2326).
-    active_runs: u32,
-    /// Never-reused monotonic epoch incremented on every tree apply, stage, or rollback
-    /// (`abort_staged`), so unlocked snapshots never merge obsolete leaves after rollback
-    /// (review 387 finding 2327).
-    tree_epoch: u64,
     /// Coalesced sorted non-overlapping chunk ranges whose logical `mapped` bits were cleared
     /// after a failed `remap()` AND whose fallback `window.unmap()` also failed, so old extents
     /// may still be physically mapped in the window and must not be freed until either a
@@ -169,6 +155,32 @@ struct Inner {
     /// Configured sparse-extent compaction denominator, restored across `abort_staged` rollbacks
     /// (review 299).
     sparse_denom: u64,
+}
+
+/// Fast-only bookkeeping for unlocked `runs_async*` snapshots and deferred dying-extent reclamation
+/// (never held across any I/O; lock ordering is always `inner` before `reclaim`, never reverse;
+/// review 389 findings 2352, 2353, 2366).
+#[derive(Default)]
+struct ReclaimState {
+    /// Number of active unlocked `runs_async*` snapshots / [`PinnedRuns`] leases currently
+    /// reading committed tree nodes or extents without holding `self.inner`: defers freeing
+    /// `dying`/staged extents until zero.
+    active_runs: u32,
+    /// Extents left unreferenced whose frees failed, or have not been made yet.
+    dying: Vec<ExtentId>,
+    /// Monotonic batch ID for in-flight async frees so completion and cancellation remove a batch
+    /// in O(log B) instead of scanning element-by-element (review 389 finding 2366).
+    next_free_batch: u64,
+    /// Dying-extent batches currently being freed asynchronously by an exiting final snapshot:
+    /// kept visible to `commit_root` so a concurrent `flush()` never omits them from a durable
+    /// root before their free completes (review 387 finding 2328).
+    freeing_batches: BTreeMap<u64, Vec<ExtentId>>,
+    /// Mirrors `inner.list.is_some()` for lock-free threshold checks on snapshot exit.
+    list_present: bool,
+    /// Mirrors `inner.failed.is_some()` so snapshot exit never frees after an uncertain root commit.
+    failed: bool,
+    /// Cumulative nanoseconds spent in async dying-extent reclamation.
+    async_free_ns: u64,
 }
 
 /// Inserts `range` into a sorted, non-overlapping coalesced range list (review 308 finding 1802).
@@ -227,13 +239,52 @@ pub struct BlockDevice {
     /// When `true`, opened over the committed root only without running orphan recovery or
     /// permitting mutations (review 300 finding 1752).
     read_only: bool,
-    inner: Mutex<Inner>,
+    /// Async mutex so `runs_async*` callers yield without blocking runtime worker threads when a
+    /// concurrent flush or read holds the device lock (review 389 finding 2352).
+    inner: AsyncMutex<Inner>,
+    /// Never-held-across-I/O lock guarding `active_runs`, `dying`, and `freeing_batches`.
+    reclaim: Mutex<ReclaimState>,
+    /// Never-reused monotonic epoch incremented on every tree apply, stage, or rollback
+    /// (`abort_staged`), readable lock-free so callers can validate snapshot freshness
+    /// (review 387 finding 2327, review 389 finding 2355).
+    tree_epoch: AtomicU64,
     /// The window, if any, and the bytes of it the contents are mapped into: whole blocks.
     window: Option<(Box<dyn Window>, u64)>,
     /// How many times pages were fetched to read in place.
     fetched: AtomicU64,
     /// How many times mapping the window failed.
     map_failures: AtomicU64,
+}
+
+/// Lease keeping `ReclaimState::active_runs > 0` while an async caller opens and reads extents
+/// returned by [`BlockDevice::runs_async_pinned`], preventing concurrent flushes from freeing
+/// those extents mid-read (review 389 finding 2353). Call [`PinnedRuns::release`] on the normal
+/// async exit path to reclaim any deferred dying batch; dropping early (e.g. on task cancel)
+/// releases the lease immediately without blocking.
+pub struct PinnedRuns {
+    blocks: Arc<BlockDevice>,
+    armed: bool,
+}
+
+impl PinnedRuns {
+    /// Releases the lease and asynchronously frees any deferred dying-extent batch if this was
+    /// the last active snapshot.
+    pub async fn release(mut self) {
+        if self.armed {
+            self.armed = false;
+            self.blocks.exit_active_run_and_reclaim().await;
+        }
+    }
+}
+
+impl Drop for PinnedRuns {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+        }
+    }
 }
 
 /// Frees `extents` on `device`, a request at most per [`FREES_AT_ONCE`]: those it failed to free.
@@ -263,8 +314,8 @@ impl BlockDevice {
     /// The block device on `device`, made, of no bytes, if the device's root is empty.
     pub fn open(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
         assert!(options.max_extent_blocks > 0, "extents of no blocks");
-        let inner = block_on(Self::recover(&**device))?;
-        Ok(Self::made(device, options, false, inner, None))
+        let (inner, reclaim) = block_on(Self::recover(&**device))?;
+        Ok(Self::made(device, options, false, inner, reclaim, None))
     }
 
     /// Opens a read-only view of the last committed root on `device` without creating a root,
@@ -274,7 +325,7 @@ impl BlockDevice {
     pub fn open_read_only(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
         assert!(options.max_extent_blocks > 0, "extents of no blocks");
         let inner = block_on(Self::open_committed(&**device))?;
-        Ok(Self::made(device, options, true, inner, None))
+        Ok(Self::made(device, options, true, inner, ReclaimState::default(), None))
     }
 
     fn made(
@@ -282,11 +333,24 @@ impl BlockDevice {
         options: Options,
         read_only: bool,
         inner: Inner,
+        reclaim: ReclaimState,
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
         let (fetched, map_failures) = (AtomicU64::new(0), AtomicU64::new(0));
-        let inner = Mutex::new(inner);
-        Arc::new(Self { device, options, read_only, inner, window, fetched, map_failures })
+        let inner = AsyncMutex::new(inner);
+        let reclaim = Mutex::new(reclaim);
+        let tree_epoch = AtomicU64::new(1);
+        Arc::new(Self {
+            device,
+            options,
+            read_only,
+            inner,
+            reclaim,
+            tree_epoch,
+            window,
+            fetched,
+            map_failures,
+        })
     }
 
     /// The block device on `device`, as [`BlockDevice::open`] opens it, its contents mapped into
@@ -301,14 +365,14 @@ impl BlockDevice {
         let block_size = device.block_size() as u64;
         let (base, size) = window.memory();
         let bytes = size / block_size * block_size;
-        let inner = match (base.as_ptr() as u64).is_multiple_of(block_size) && bytes > 0 {
+        let recovered = match (base.as_ptr() as u64).is_multiple_of(block_size) && bytes > 0 {
             true => block_on(Self::recover(&**device)),
             false => {
                 Err(anyhow::anyhow!("a window of {size} bytes at {base:?} holds no aligned block"))
             }
         };
-        let mut inner = match inner {
-            Ok(inner) => inner,
+        let (mut inner, reclaim) = match recovered {
+            Ok(pair) => pair,
             Err(error) => {
                 drop(device);
                 drop(window);
@@ -316,7 +380,7 @@ impl BlockDevice {
             }
         };
         inner.pages.set_region(Some((base, bytes)));
-        Ok(Self::made(device, options, false, inner, Some((window, bytes))))
+        Ok(Self::made(device, options, false, inner, reclaim, Some((window, bytes))))
     }
 
     /// Opens the last committed root on `device` for reading without mutating `device` or freeing
@@ -332,15 +396,11 @@ impl BlockDevice {
         Ok(Inner {
             pages,
             mint: 0,
-            dying: Vec::new(),
-            freeing_dying: Vec::new(),
             dying_lists: Vec::new(),
             list: None,
             staged: None,
             failed: None,
             fetches: 0,
-            active_runs: 0,
-            tree_epoch: 1,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
@@ -349,7 +409,7 @@ impl BlockDevice {
 
     /// What `device` holds, its root's dying extents and what a crash left freed, and the root
     /// made if it was empty.
-    async fn recover(device: &dyn Device) -> Result<Inner, Error> {
+    async fn recover(device: &dyn Device) -> Result<(Inner, ReclaimState), Error> {
         let block_size = device.block_size() as usize;
         format::check_block_size(block_size)?;
         let root = Root::decode(&device.root().await.context("reading the root")?)?;
@@ -358,23 +418,20 @@ impl BlockDevice {
         let mut inner = Inner {
             pages: Pages::new(block_size),
             mint: next.max(floor),
-            dying: Vec::new(),
-            freeing_dying: Vec::new(),
             dying_lists: Vec::new(),
             list: None,
             staged: None,
             failed: None,
             fetches: 0,
-            active_runs: 0,
-            tree_epoch: 1,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
         };
+        let mut reclaim = ReclaimState::default();
         let Some(root) = root else {
             let made = Root { minted: inner.mint, ..Root::default() };
             device.commit_root(&made.encode()).await.context("making the block device")?;
-            return Ok(inner);
+            return Ok((inner, reclaim));
         };
         inner.mint = inner.mint.max(root.minted);
         ensure!(inner.mint < u64::MAX, "extent sequence space exhausted");
@@ -392,12 +449,13 @@ impl BlockDevice {
             freeing.extend(format::decode_list(&buffer.as_ref().to_vec(), count)?);
         }
         if !freeing.is_empty() {
-            inner.dying = free(device, &freeing).await;
+            reclaim.dying = free(device, &freeing).await;
             // Sealed before anything is written past them.
             device.flush().await.context("sealing the frees of what a crash left")?;
         }
         inner.list = root.dying_list.map(|(list, _)| list);
-        Ok(inner)
+        reclaim.list_present = inner.list.is_some();
+        Ok((inner, reclaim))
     }
 
     /// Closes the extent device: every flush is durable already, and the extent device may keep
@@ -416,11 +474,14 @@ impl BlockDevice {
             "closing block device while {} fetched page(s) remain held",
             inner.fetches
         );
-        ensure!(
-            inner.active_runs == 0 && inner.freeing_dying.is_empty(),
-            "closing block device while {} active runs snapshot(s) remain held",
-            inner.active_runs
-        );
+        {
+            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                reclaim.active_runs == 0 && reclaim.freeing_batches.is_empty(),
+                "closing block device while {} active runs snapshot(s) remain held",
+                reclaim.active_runs
+            );
+        }
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
@@ -447,14 +508,24 @@ impl BlockDevice {
         }
         // What waits to be freed, which the last root names, so that a crash before the extent
         // device's closing seals the frees frees them again; not the list it names, which the
-        // next opening reads. If physical window unmapping still failed, leave `inner.dying` for
+        // next opening reads. If physical window unmapping still failed, leave `reclaim.dying` for
         // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
-        if inner.active_runs == 0
-            && (self.window.is_none()
-                || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty()))
+        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
         {
-            let dying = std::mem::take(&mut inner.dying);
-            inner.dying = block_on(free(&**self.device, &dying));
+            let dying = {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                if reclaim.active_runs == 0 {
+                    std::mem::take(&mut reclaim.dying)
+                } else {
+                    Vec::new()
+                }
+            };
+            if !dying.is_empty() {
+                let failed = block_on(free(&**self.device, &dying));
+                if !failed.is_empty() {
+                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
+                }
+            }
         }
         block_on(self.device.close()).context("closing the device")
     }
@@ -469,8 +540,23 @@ impl BlockDevice {
         self.device.block_size() as u64
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Inner>, Error> {
-        let inner = self.inner.lock().unwrap();
+    /// Current monotonic committed-tree epoch (lock-free; incremented on every apply, stage, or
+    /// rollback so async callers can validate snapshot freshness without blocking on `self.inner`;
+    /// review 389 finding 2355).
+    pub fn tree_epoch(&self) -> u64 {
+        self.tree_epoch.load(Ordering::Acquire)
+    }
+
+    fn lock(&self) -> Result<AsyncMutexGuard<'_, Inner>, Error> {
+        let inner = block_on(self.inner.lock());
+        if let Some(failed) = &inner.failed {
+            bail!(Failed(failed.clone()));
+        }
+        Ok(inner)
+    }
+
+    async fn lock_async(&self) -> Result<AsyncMutexGuard<'_, Inner>, Error> {
+        let inner = self.inner.lock().await;
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
         }
@@ -481,14 +567,17 @@ impl BlockDevice {
     /// it, and those it has yet to free.
     pub fn extents(&self) -> Result<Vec<ExtentId>, Error> {
         let inner = self.lock()?;
-        let mut extents: Vec<_> = inner
-            .dying
-            .iter()
-            .chain(&inner.freeing_dying)
-            .chain(&inner.dying_lists)
-            .chain(&inner.list)
-            .copied()
-            .collect();
+        let mut extents: Vec<_> = {
+            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim
+                .dying
+                .iter()
+                .chain(reclaim.freeing_batches.values().flat_map(|batch| batch.iter()))
+                .chain(&inner.dying_lists)
+                .chain(&inner.list)
+                .copied()
+                .collect()
+        };
         extents.extend(block_on(inner.pages.extents(&**self.device))?);
         extents.sort();
         Ok(extents)
@@ -646,16 +735,16 @@ impl BlockDevice {
 
     /// Gives back a page fetched ([`BlockDevice::fetch`]).
     pub fn unfetch(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = block_on(self.inner.lock());
         inner.fetches = inner.fetches.checked_sub(1).expect("a page fetched");
         // Once the last fetched pointer is released on a mapped device, refresh any stale window
         // chunks and free deferred dying extents that were held back while `fetches > 0`
         // (board 15081).
-        if inner.fetches == 0
-            && self.window.is_some()
-            && inner.failed.is_none()
-            && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
-        {
+        let ready = {
+            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.list_present || reclaim.dying.len() >= DYING_KEPT
+        };
+        if inner.fetches == 0 && self.window.is_some() && inner.failed.is_none() && ready {
             self.refresh(&mut inner);
             self.maybe_free_dying(&mut inner);
         }
@@ -704,12 +793,8 @@ impl BlockDevice {
         let Some(end) = offset.checked_add(len) else {
             bail!("the runs of {len} bytes at {offset}, past u64::MAX");
         };
-        let mut inner = match self.inner.try_lock() {
-            Ok(inner) => inner,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::sync::TryLockError::Poisoned(err)) => {
-                panic!("block device lock poisoned: {err}");
-            }
+        let Some(mut inner) = self.inner.try_lock() else {
+            return Ok(None);
         };
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
@@ -722,11 +807,77 @@ impl BlockDevice {
         Ok(Some(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect()))
     }
 
-    /// Async, unlocked variant of [`BlockDevice::runs`]: snapshots the committed tree root under a
-    /// brief lock, releases `self.inner` before reading any missing radix-tree nodes from
-    /// `self.device`, merges newly loaded nodes back into the tree cache only if `Inner::tree_epoch`
-    /// has not changed, and reclaims any deferred dying batch once the final snapshot exits
-    /// (board 15559, review 380 findings 2297 & 2300, review 387 findings 2326–2328).
+    /// Decrements `ReclaimState::active_runs` on snapshot/lease exit and asynchronously frees any
+    /// deferred dying batch if this was the final active reader (O(log B) batch tracking; never
+    /// acquires `self.inner`; review 387 #2328, review 389 #2352 & #2366).
+    async fn exit_active_run_and_reclaim(&self) {
+        let reclaim_batch = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            if reclaim.active_runs == 0
+                && self.window.is_none()
+                && !reclaim.failed
+                && !reclaim.dying.is_empty()
+                && (reclaim.list_present || reclaim.dying.len() >= DYING_KEPT)
+            {
+                let batch_id = reclaim.next_free_batch;
+                reclaim.next_free_batch = reclaim.next_free_batch.wrapping_add(1);
+                let batch = std::mem::take(&mut reclaim.dying);
+                reclaim.freeing_batches.insert(batch_id, batch.clone());
+                Some((batch_id, batch))
+            } else {
+                None
+            }
+        };
+        let Some((batch_id, batch)) = reclaim_batch else {
+            return;
+        };
+        // Cancel-safe guard: if this future is dropped mid-free, remove `batch_id` from
+        // `freeing_batches` in O(log B) and restore its extents to `dying` so none are ever lost.
+        struct FreeingGuard<'a> {
+            blocks: &'a BlockDevice,
+            batch_id: u64,
+            armed: bool,
+        }
+        impl Drop for FreeingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(batch) = reclaim.freeing_batches.remove(&self.batch_id) {
+                        reclaim.dying.extend(batch);
+                    }
+                }
+            }
+        }
+        let mut free_guard = FreeingGuard { blocks: self, batch_id, armed: true };
+        let t_free = std::time::Instant::now();
+        let failed = free(&**self.device, &batch).await;
+        let free_ns = t_free.elapsed().as_nanos() as u64;
+        {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.freeing_batches.remove(&batch_id);
+            reclaim.dying.extend(failed);
+            reclaim.async_free_ns = reclaim.async_free_ns.saturating_add(free_ns);
+            free_guard.armed = false;
+        }
+    }
+
+    /// Merges tree nodes loaded by an unlocked snapshot back into `self.inner` if `self.inner` is
+    /// uncontended and `self.tree_epoch` has not changed (never blocks a runtime thread behind a
+    /// slow concurrent flush; review 387 #2327, review 389 #2352).
+    fn try_merge_loaded(&self, loaded: crate::pages::LoadedNodes) {
+        if let Some(mut inner) = self.inner.try_lock()
+            && inner.failed.is_none()
+            && self.tree_epoch.load(Ordering::Acquire) == loaded.epoch
+        {
+            inner.pages.merge_loaded_nodes(loaded);
+        }
+    }
+
+    /// Async, unlocked variant of [`BlockDevice::runs`]: awaits `self.inner` without blocking
+    /// runtime threads, snapshots the committed tree root, releases `self.inner` before reading
+    /// missing radix-tree nodes, and reclaims any deferred dying batch on exit (board 15559,
+    /// review 380 #2297/#2300, review 387 #2326–2328, review 389 #2352/#2366).
     pub async fn runs_async(&self, offset: u64, len: u64) -> Result<Extents, Error> {
         Ok(self
             .runs_async_checked(offset, len, || true)
@@ -735,10 +886,57 @@ impl BlockDevice {
             .0)
     }
 
+    /// Variant of [`BlockDevice::runs_async`] that also returns the snapshot's `tree_epoch` and an
+    /// owned [`PinnedRuns`] lease keeping `active_runs > 0` (even on cached-tree hits) until the
+    /// caller finishes opening/reading the returned extents, so concurrent flushes cannot reclaim
+    /// them mid-read (review 389 findings 2352, 2353, 2355).
+    pub async fn runs_async_pinned(
+        self: &Arc<Self>,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Extents, u64, PinnedRuns), Error> {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
+        let chunks = offset / block_size..end / block_size;
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        let (cached_or_snapshot, epoch, lease) = {
+            let mut inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            }
+            let lease = PinnedRuns { blocks: Arc::clone(self), armed: true };
+            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+                (Ok(runs), epoch, lease)
+            } else {
+                let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+                (Err(snapshot), epoch, lease)
+            }
+        };
+        let runs = match cached_or_snapshot {
+            Ok(runs) => runs,
+            Err(snapshot) => {
+                let (runs, loaded, _) = snapshot
+                    .runs_checked(&**self.device, chunks, || true)
+                    .await?
+                    .expect("unconditional runs_checked never cancels");
+                self.try_merge_loaded(loaded);
+                runs
+            }
+        };
+        let extents =
+            runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect();
+        Ok((extents, epoch, lease))
+    }
+
     /// Variant of [`BlockDevice::runs_async`] that checks `should_continue` before each radix-tree
-    /// level read and returns `Ok(None)` if aborted early, or `Ok(Some((extents, tree_blocks_read)))`
-    /// so speculative callers can stop on pressure/cancellation and charge metadata reads against
-    /// their lookahead budget (review 387 finding 2335).
+    /// level read and returns `Ok(None)` if aborted early, or `Ok(Some((extents, tree_blocks_read)))`.
     pub async fn runs_async_checked(
         &self,
         offset: u64,
@@ -755,16 +953,17 @@ impl BlockDevice {
         let chunks = offset / block_size..end / block_size;
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
         let snapshot = {
-            let mut inner = self.lock()?;
+            let mut inner = self.lock_async().await?;
             if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
                 return Ok(Some((
                     runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
                     0,
                 )));
             }
-            let epoch = inner.tree_epoch;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
             let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
-            inner.active_runs = inner.active_runs.saturating_add(1);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
         };
         struct ActiveRunsGuard<'a> {
@@ -774,86 +973,91 @@ impl BlockDevice {
         impl Drop for ActiveRunsGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut inner = self.blocks.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.active_runs = inner.active_runs.saturating_sub(1);
+                    let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                    reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
                 }
             }
         }
         let mut guard = ActiveRunsGuard { blocks: self, armed: true };
         let res = snapshot.runs_checked(&**self.device, chunks, should_continue).await;
-        let (out_res, reclaim_batch) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.active_runs = inner.active_runs.saturating_sub(1);
-            guard.armed = false;
-            let out_res = match res {
-                Ok(Some((runs, loaded, blocks_read))) => {
-                    if inner.failed.is_none() && inner.tree_epoch == loaded.epoch {
-                        inner.pages.merge_loaded_nodes(loaded);
-                    }
-                    Ok(Some((
-                        runs.into_iter()
-                            .map(|(chunks, contents)| (bytes(chunks), contents))
-                            .collect(),
-                        blocks_read,
-                    )))
-                }
-                Ok(None) => Ok(None),
-                Err(err) => Err(err),
-            };
-            // Schedule async reclamation if this was the final active snapshot and a deferred batch
-            // is ready (review 387 finding 2328).
-            let reclaim_batch = if inner.active_runs == 0
-                && self.window.is_none()
-                && inner.failed.is_none()
-                && !inner.dying.is_empty()
-                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
-            {
-                let batch = std::mem::take(&mut inner.dying);
-                inner.freeing_dying.extend(batch.iter().copied());
-                Some(batch)
-            } else {
-                None
-            };
-            (out_res, reclaim_batch)
+        let out_res = match res {
+            Ok(Some((runs, loaded, blocks_read))) => {
+                self.try_merge_loaded(loaded);
+                Ok(Some((
+                    runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
+                    blocks_read,
+                )))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
         };
-        if let Some(batch) = reclaim_batch {
-            // Cancel-safe guard: if this future is dropped mid-free, restore `batch` from
-            // `freeing_dying` back into `dying` so no extent is ever lost.
-            struct FreeingGuard<'a> {
-                blocks: &'a BlockDevice,
-                batch: Vec<ExtentId>,
-                armed: bool,
+        guard.armed = false;
+        self.exit_active_run_and_reclaim().await;
+        out_res
+    }
+
+    /// Variant of [`BlockDevice::runs_async`] that delegates each cold radix-tree node-block read
+    /// to `read_node(extent, offset, block_size)` so speculative callers (lookahead) can enforce
+    /// the exact same byte/part budget, credit guards, halt checks, and no-promotion policy on
+    /// metadata as on data (review 389 finding 2357).
+    pub async fn runs_async_with<F, Fut>(
+        &self,
+        offset: u64,
+        len: u64,
+        read_node: F,
+    ) -> Result<Option<Extents>, Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
+        let chunks = offset / block_size..end / block_size;
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        let snapshot = {
+            let mut inner = self.lock_async().await?;
+            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+                return Ok(Some(
+                    runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
+                ));
             }
-            impl Drop for FreeingGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        let mut inner = self.blocks.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        for extent in &self.batch {
-                            if let Some(pos) = inner.freeing_dying.iter().position(|e| e == extent)
-                            {
-                                inner.freeing_dying.swap_remove(pos);
-                            }
-                        }
-                        inner.dying.extend(self.batch.drain(..));
-                    }
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a> {
+            blocks: &'a BlockDevice,
+            armed: bool,
+        }
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                    reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
                 }
-            }
-            let mut free_guard = FreeingGuard { blocks: self, batch, armed: true };
-            let t_free = std::time::Instant::now();
-            let failed = free(&**self.device, &free_guard.batch).await;
-            let free_ns = t_free.elapsed().as_nanos() as u64;
-            {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                for extent in &free_guard.batch {
-                    if let Some(pos) = inner.freeing_dying.iter().position(|e| e == extent) {
-                        inner.freeing_dying.swap_remove(pos);
-                    }
-                }
-                inner.dying.extend(failed);
-                inner.flush_stats.free_ns += free_ns;
-                free_guard.armed = false;
             }
         }
+        let mut guard = ActiveRunsGuard { blocks: self, armed: true };
+        let res = snapshot.runs_with(chunks, read_node).await;
+        let out_res = match res {
+            Ok(Some((runs, loaded))) => {
+                self.try_merge_loaded(loaded);
+                Ok(Some(
+                    runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
+                ))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
+        guard.armed = false;
+        self.exit_active_run_and_reclaim().await;
         out_res
     }
 
@@ -910,14 +1114,17 @@ impl BlockDevice {
 
     /// Cumulative timing breakdown of [`BlockDevice::flush`] calls.
     pub fn flush_stats(&self) -> FlushStats {
-        self.inner.lock().unwrap().flush_stats
+        let mut stats = block_on(self.inner.lock()).flush_stats;
+        let async_free_ns = self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).async_free_ns;
+        stats.free_ns = stats.free_ns.saturating_add(async_free_ns);
+        stats
     }
 
     /// Sets the sparse-extent compaction denominator: an extent is scheduled for compaction on the
     /// next commit when `live * denom < blocks` (default 2 = < 50% live; F_DISK raises this to 8 =
     /// < 12.5% live to cut compaction read-back churn, board 15418).
     pub fn set_sparse_denom(&self, denom: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = block_on(self.inner.lock());
         let denom = denom.max(2);
         inner.sparse_denom = denom;
         inner.pages.set_sparse_denom(denom);
@@ -963,7 +1170,9 @@ impl BlockDevice {
             if let Some(staged) = &mut inner.staged {
                 staged.extents.extend(failed.iter().copied());
             }
-            inner.dying.extend(failed);
+            if !failed.is_empty() {
+                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
+            }
             return Err(error.context("staging the block device"));
         }
         let staged = inner.staged.get_or_insert_with(|| Staged {
@@ -977,9 +1186,10 @@ impl BlockDevice {
         // and can be freed as soon as a later stage replaces them — unless an unlocked `runs_async`
         // snapshot may still be traversing them, in which case defer them until `flush()` or
         // `abort_staged()` (review 387 finding 2326).
+        let active_runs = self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).active_runs;
         let mut free_now = Vec::new();
         for extent in &plan.dead {
-            if inner.active_runs == 0 && staged.extents.remove(extent) {
+            if active_runs == 0 && staged.extents.remove(extent) {
                 free_now.push(*extent);
             } else {
                 staged.dead.push(*extent);
@@ -991,7 +1201,7 @@ impl BlockDevice {
             staged.dead.extend(failed);
         }
         inner.pages.apply(plan);
-        inner.tree_epoch = inner.tree_epoch.wrapping_add(1);
+        self.tree_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1008,26 +1218,30 @@ impl BlockDevice {
         if let Some(staged) = inner.staged.take() {
             let extents: Vec<_> = staged.extents.into_iter().collect();
             if !extents.is_empty() {
-                if inner.active_runs > 0 {
+                let active_runs =
+                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).active_runs;
+                if active_runs > 0 {
                     // Defer freeing while an unlocked `runs_async` snapshot may still be reading
                     // staged tree nodes (review 387 finding 2326).
-                    inner.dying.extend(extents);
+                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(extents);
                 } else {
                     let failed = block_on(free(device, &extents));
-                    inner.dying.extend(failed);
+                    if !failed.is_empty() {
+                        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
+                    }
                     let _ = block_on(device.flush());
                 }
             }
             inner.pages = Pages::open(block_size, &staged.base_root)
                 .context("restoring the committed tree after aborting staged changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
-            inner.tree_epoch = inner.tree_epoch.wrapping_add(1);
+            self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             inner.pages = Pages::open(block_size, &base_root)
                 .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
-            inner.tree_epoch = inner.tree_epoch.wrapping_add(1);
+            self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -1077,17 +1291,21 @@ impl BlockDevice {
         if changed {
             let t_apply = std::time::Instant::now();
             inner.pages.apply(plan);
-            inner.tree_epoch = inner.tree_epoch.wrapping_add(1);
+            self.tree_epoch.fetch_add(1, Ordering::Release);
             inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
         }
         // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
         // refresh when dying extents reached the free threshold and no fetched pointers are held,
         // so stale window mappings are unmapped before freeing those extents (board 15081,
         // review 306 finding 1786).
+        let dying_ready = {
+            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.list_present || reclaim.dying.len() >= DYING_KEPT
+        };
         if inner.pages.stale_chunks() >= REMAP_BATCH
             || (self.window.is_some()
                 && inner.fetches == 0
-                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
+                && dying_ready
                 && (inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty()))
         {
             self.refresh(inner);
@@ -1096,11 +1314,11 @@ impl BlockDevice {
         Ok(())
     }
 
-    /// Frees `inner.dying` once a full batch (or dying list) has accumulated, provided no DAX
-    /// window can still map those extents or hold active `fetch()` pointers into them
-    /// (board 15081, review 306 finding 1786).
+    /// Frees `reclaim.dying` once a full batch (or dying list) has accumulated, provided no DAX
+    /// window can still map those extents or hold active `fetch()` pointers or unlocked
+    /// `runs_async*` snapshots into them (board 15081, review 306 #1786, review 389 #2352/#2353).
     fn maybe_free_dying(&self, inner: &mut Inner) {
-        if inner.failed.is_some() || inner.dying.is_empty() || inner.active_runs > 0 {
+        if inner.failed.is_some() {
             return;
         }
         if self.window.is_some()
@@ -1108,11 +1326,22 @@ impl BlockDevice {
         {
             return;
         }
-        if inner.list.is_some() || inner.dying.len() >= DYING_KEPT {
-            let dying = std::mem::take(&mut inner.dying);
-            let t_free = std::time::Instant::now();
-            inner.dying = block_on(free(&**self.device, &dying));
-            inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+        let dying = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            if reclaim.failed
+                || reclaim.dying.is_empty()
+                || reclaim.active_runs > 0
+                || (!reclaim.list_present && reclaim.dying.len() < DYING_KEPT)
+            {
+                return;
+            }
+            std::mem::take(&mut reclaim.dying)
+        };
+        let t_free = std::time::Instant::now();
+        let failed = block_on(free(&**self.device, &dying));
+        inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+        if !failed.is_empty() {
+            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
         }
     }
 
@@ -1123,7 +1352,13 @@ impl BlockDevice {
     fn commit_root(&self, inner: &mut Inner, plan: &Plan) -> Result<(), Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
-        let carried = std::mem::take(&mut inner.dying);
+        let (carried, in_flight_freeing) = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            let carried = std::mem::take(&mut reclaim.dying);
+            let freeing: Vec<_> =
+                reclaim.freeing_batches.values().flat_map(|b| b.iter().copied()).collect();
+            (carried, freeing)
+        };
         let carried_lists = std::mem::take(&mut inner.dying_lists);
         let named = inner.list.take();
         let next_dying: Vec<_> = carried
@@ -1134,10 +1369,11 @@ impl BlockDevice {
             .chain(plan.dead.iter().copied())
             .collect();
         let root_dying: Vec<_> =
-            next_dying.iter().copied().chain(inner.freeing_dying.iter().copied()).collect();
+            next_dying.iter().copied().chain(in_flight_freeing.iter().copied()).collect();
         // More than a list holds, which no root read back may name (board 8549): nothing written.
         if root_dying.len() as u64 > MAX_LISTED {
-            (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
+            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
+            (inner.dying_lists, inner.list) = (carried_lists, named);
             bail!("{} extents dying, past the {MAX_LISTED} a list holds", root_dying.len());
         }
         let mut root =
@@ -1148,7 +1384,8 @@ impl BlockDevice {
             let Some(next_mint) = inner.mint.checked_add(1) else {
                 // Restore pending reclamation state before failing on sequence exhaustion
                 // (review 310 finding 1813).
-                (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
+                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
+                (inner.dying_lists, inner.list) = (carried_lists, named);
                 bail!("extent sequence space exhausted");
             };
             let extent = ExtentId::new(device.cell(), inner.mint);
@@ -1180,25 +1417,37 @@ impl BlockDevice {
                 // Nothing names what it wrote: freed, or, failing that, dying.
                 let wrote: Vec<_> =
                     list.iter().map(|(extent, _)| *extent).chain(plan.extents()).collect();
-                (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
-                inner.dying.extend(block_on(free(device, &wrote)));
+                let failed = block_on(free(device, &wrote));
+                {
+                    let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                    reclaim.dying.extend(carried);
+                    reclaim.dying.extend(failed);
+                }
+                (inner.dying_lists, inner.list) = (carried_lists, named);
                 return Err(error);
             }
             Err(Failure::Committing(error)) => {
                 let error = error.context("committing the block device's root");
                 inner.failed = Some(format!("{error:#}"));
+                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
                 return Err(error);
             }
         }
         inner.list = list.map(|(extent, _)| extent);
         if self.window.is_none() {
-            inner.dying = next_dying;
+            {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.list_present = inner.list.is_some();
+                // Extend rather than overwrite so any concurrent async free that finished or
+                // cancelled while `commit_root` ran keeps its returned extents intact.
+                reclaim.dying.extend(next_dying);
+            }
             self.maybe_free_dying(inner);
         } else {
             // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
             // both the previous list and any prior failed list frees as soon as the replacement
             // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` and
-            // rebuilding `inner.dying` directly from `carried` + `plan.dead` in O(D + L) time
+            // rebuilding `reclaim.dying` directly from `carried` + `plan.dead` in O(D + L) time
             // (review 306 #1787, review 308 #1803, review 310 #1812).
             let lists_to_free: Vec<ExtentId> = carried_lists.into_iter().chain(named).collect();
             if !lists_to_free.is_empty() {
@@ -1206,9 +1455,10 @@ impl BlockDevice {
                 inner.dying_lists = block_on(free(device, &lists_to_free));
                 inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
             }
-            let mut data_dying = carried;
-            data_dying.extend(plan.dead.iter().copied());
-            inner.dying = data_dying;
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.list_present = inner.list.is_some();
+            reclaim.dying.extend(carried);
+            reclaim.dying.extend(plan.dead.iter().copied());
         }
         Ok(())
     }
@@ -1221,7 +1471,7 @@ impl BlockDevice {
 
 impl std::fmt::Debug for BlockDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.lock().map_err(|_| std::fmt::Error)?;
+        let inner = self.inner.try_lock().ok_or(std::fmt::Error)?;
         f.debug_struct("BlockDevice")
             .field("size", &inner.pages.size())
             .field("mint", &inner.mint)
@@ -1295,7 +1545,7 @@ mod tests {
         blocks.flush().unwrap();
 
         let before = reads.load(Ordering::Relaxed);
-        let mut inner = block_on(BlockDevice::recover(&***blocks.device())).unwrap();
+        let (mut inner, _reclaim) = block_on(BlockDevice::recover(&***blocks.device())).unwrap();
         // The root, which the fake device counts as a read, alone.
         assert_eq!(reads.load(Ordering::Relaxed) - before, 1, "reads at the opening");
         assert_eq!((inner.pages.root().height, inner.pages.nodes_held()), (3, 0));
@@ -1608,7 +1858,7 @@ mod tests {
             blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
             blocks.flush().unwrap();
             if first_list.is_none() {
-                first_list = blocks.inner.lock().unwrap().list;
+                first_list = block_on(blocks.inner.lock()).list;
             }
         }
         let first_list = first_list.expect("expected flushes past DYING_KEPT to mint a dying list");
@@ -1700,7 +1950,7 @@ mod tests {
             assert_eq!(blocks.read(0, &mut buf).unwrap(), BLOCK);
         }
         assert_eq!(
-            blocks.inner.lock().unwrap().stale_phys.len(),
+            block_on(blocks.inner.lock()).stale_phys.len(),
             1,
             "repeated remap/unmap failures must coalesce stale_phys ranges"
         );
@@ -1885,7 +2135,7 @@ mod tests {
         // compaction if sparse_denom=8 was preserved (default denom=2 would compact immediately).
         blocks.write(0, &vec![3u8; BLOCK * 14]).unwrap();
         blocks.flush().unwrap();
-        assert_eq!(blocks.inner.lock().unwrap().pages.root().sparse, Vec::new());
+        assert_eq!(block_on(blocks.inner.lock()).pages.root().sparse, Vec::new());
 
         // Branch 2: abort a staged batch (reopen rollback); sparse_denom must also stay 8.
         let off = (BLOCK * 16) as u64;
@@ -1896,7 +2146,7 @@ mod tests {
         blocks.abort_staged().unwrap();
         blocks.write(off, &vec![6u8; BLOCK * 14]).unwrap();
         blocks.flush().unwrap();
-        assert_eq!(blocks.inner.lock().unwrap().pages.root().sparse, Vec::new());
+        assert_eq!(block_on(blocks.inner.lock()).pages.root().sparse, Vec::new());
     }
 
     /// Review 380 findings 2297 & 2300: `try_runs_cached` returns `None` on cold tree nodes and
@@ -1928,6 +2178,6 @@ mod tests {
             "untouched sibling leaf must still be cold"
         );
         // Active runs counter must return to 0 after runs_async completes.
-        assert_eq!(reopened.inner.lock().unwrap().active_runs, 0);
+        assert_eq!(reopened.reclaim.lock().unwrap().active_runs, 0);
     }
 }

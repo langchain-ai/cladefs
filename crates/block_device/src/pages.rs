@@ -429,6 +429,79 @@ impl Tree {
         Ok(Some(blocks_read))
     }
 
+    /// Variant of [`Tree::load`] that delegates each cold node-block read to `read_node(extent,
+    /// offset, block_size)`, returning `Ok(false)` if `read_node` aborts early (e.g. speculative
+    /// lookahead budget exhaustion, pressure, or cancellation; review 389 finding 2357).
+    async fn load_with<F, Fut>(
+        &mut self,
+        places: impl IntoIterator<Item = Place>,
+        mut read_node: F,
+    ) -> Result<bool, Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let now = self.next_tick();
+        let mut wanted: Option<BTreeSet<Place>> = None;
+        for place in places {
+            let mut place = place;
+            while place.0 >= 1 && self.has(place) {
+                if let Some((used, _)) = self.nodes.get_mut(&place) {
+                    if *used == now {
+                        break;
+                    }
+                    *used = now;
+                    place = self.parent(place);
+                    continue;
+                }
+                if !wanted.get_or_insert_with(BTreeSet::new).insert(place) {
+                    break;
+                }
+                place = self.parent(place);
+            }
+        }
+        let Some(wanted) = wanted else {
+            return Ok(true);
+        };
+        let (block_size, fanout) = (self.block_size, self.fanout);
+        for level in (1..=self.height()).rev() {
+            let reads: Vec<(u64, Option<Ref>)> = (wanted.range((level, 0)..=(level, u64::MAX)))
+                .map(|&(_, index)| (index, self.at((level, index))))
+                .collect();
+            if reads.is_empty() {
+                continue;
+            }
+            let children = self.counts[level as usize - 1];
+            for (index, at) in reads {
+                let (block, live) = if let Some(at) = at {
+                    let offset = (at.block as u64) * (block_size as u64);
+                    let Some(mut block) = read_node(at.extent, offset, block_size).await? else {
+                        return Ok(false);
+                    };
+                    if block.len() != block_size {
+                        anyhow::bail!(
+                            "tree node reader returned {} bytes, expected {block_size}",
+                            block.len()
+                        );
+                    }
+                    let count = (children - index * fanout).min(fanout) as usize;
+                    let live = format::validate_node_block(&mut block, level, index, count)?;
+                    (block, live)
+                } else {
+                    let mut block = vec![0; block_size].into_boxed_slice();
+                    format::init_node_block(&mut block, level, index);
+                    (block, 0)
+                };
+                if let Some((_, old)) =
+                    self.nodes.insert((level, index), (now, Node { block, live }))
+                {
+                    self.recycle(old);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Visits allocated places on paths to `chunks`, top down, each level in order: reading the
     /// nodes holding any, and no node of holes. Processes each level in bounded chunks and trims
     /// cached nodes so full-tree walks stay within `max_nodes` (board 11677).
@@ -2082,6 +2155,36 @@ impl TreeSnapshot {
             .map(|(place, (_, node))| (place, node))
             .collect();
         Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes }, blocks_read)))
+    }
+
+    pub(crate) async fn runs_with<F, Fut>(
+        mut self,
+        chunks: Range<u64>,
+        read_node: F,
+    ) -> Result<Option<(Extents, LoadedNodes)>, Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let committed = self.tree.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        let fanout = self.tree.fanout;
+        if !known.is_empty() {
+            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+            if !self.tree.load_with(nodes.map(|index| (1, index)), read_node).await? {
+                return Ok(None);
+            }
+        }
+        let runs = runs_from_tree(&self.tree, chunks);
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes })))
     }
 }
 

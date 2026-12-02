@@ -906,27 +906,50 @@ impl ExtentCache {
         extent: ExtentId,
         len: u64,
     ) -> (Arc<CachedExtent>, Option<Arc<CachedExtent>>) {
+        self.cache_now_inner(local, cached_in, fetcher, extent, len, true)
+            .expect("cache_now_inner with allow_promote=true never returns None")
+    }
+
+    /// Atomic single-lock implementation of [`Self::cache_now`] and [`Self::cached_for_lookahead`]:
+    /// when `allow_promote` is `false`, returns `None` under the `self.extents` lock if inserting
+    /// `CachedIn::Public` would need to promote an existing tenant copy (review 389 finding 2358).
+    fn cache_now_inner(
+        self: &Arc<Self>,
+        local: &Arc<LocalCell<HostDir>>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+        len: u64,
+        allow_promote: bool,
+    ) -> Option<(Arc<CachedExtent>, Option<Arc<CachedExtent>>)> {
         let mut extents = self.extents.with(Mutex::lock);
         let key = held_key(&extents, cached_in.arena(), extent);
         let mut moved = None;
         if !extents.contains_key(&key) {
-            let holders = Arc::new(Holders::default());
-            let stored = StoredExtent::new(holders.clone(), local, extent);
-            let mut contents: Box<dyn Contents> = Box::new(stored);
+            let mut promoted_other = None;
             if let CachedIn::Public(reach) = &cached_in {
                 // A tenant's copy, which moves here (TASK-234): of this extent alone.
                 assert_eq!(reach.extent(), extent, "a tenant's copy moved for another extent");
                 let arenas = self.arenas.with(Mutex::lock);
-                let other = arenas.iter().find_map(|of| extents.remove(&(*of, extent)));
-                if let Some(other) = other {
-                    holders.adopt(&other.holders);
-                    moved = Some(other.extent.clone());
-                    let revoke_from = Arc::downgrade(&other.extent);
-                    let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
-                    contents = Box::new(Promoted { from, revoke_from, stored: contents });
+                if !allow_promote {
+                    if arenas.iter().any(|of| extents.contains_key(&(*of, extent))) {
+                        return None;
+                    }
+                } else {
+                    promoted_other = arenas.iter().find_map(|of| extents.remove(&(*of, extent)));
                 }
             } else if key.0 != ArenaId::DEFAULT {
                 self.arenas.with(Mutex::lock).insert(key.0);
+            }
+            let holders = Arc::new(Holders::default());
+            let stored = StoredExtent::new(holders.clone(), local, extent);
+            let mut contents: Box<dyn Contents> = Box::new(stored);
+            if let Some(other) = promoted_other {
+                holders.adopt(&other.holders);
+                moved = Some(other.extent.clone());
+                let revoke_from = Arc::downgrade(&other.extent);
+                let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
+                contents = Box::new(Promoted { from, revoke_from, stored: contents });
             }
             let new = Arc::new(CachedExtent::new_on(self, key.0, extent, contents, len));
             extents.insert(key, Cached { extent: new, holders });
@@ -963,7 +986,7 @@ impl ExtentCache {
                 window.rebind(&from_source, to_source.clone());
             }
         }
-        (found, moved)
+        Some((found, moved))
     }
 
     #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
@@ -998,10 +1021,10 @@ impl ExtentCache {
         Some(cached.extent.clone())
     }
 
-    /// Speculative lookahead lookup/insert: returns `Some(extent)` without ever triggering an
-    /// unbudgeted tenant-to-public promotion copy (`from.present_parts()` bring-ins; review 387
-    /// finding 2335). Returns `None` if inserting `CachedIn::Public` would require promoting an
-    /// existing tenant copy.
+    /// Speculative lookahead lookup/insert: atomically returns `Some(extent)` without ever
+    /// triggering an unbudgeted tenant-to-public promotion copy (`from.present_parts()` bring-ins;
+    /// review 387 #2335, review 389 #2358). Returns `None` if inserting `CachedIn::Public` would
+    /// require promoting an existing tenant copy.
     pub fn cached_for_lookahead(
         self: &Arc<Self>,
         local: &Arc<LocalCell<HostDir>>,
@@ -1010,19 +1033,7 @@ impl ExtentCache {
         extent: ExtentId,
         len: u64,
     ) -> Option<Arc<CachedExtent>> {
-        if matches!(cached_in, CachedIn::Public(_)) {
-            let extents = self.extents.with(Mutex::lock);
-            let key = held_key(&extents, cached_in.arena(), extent);
-            if !extents.contains_key(&key) {
-                let arenas = self.arenas.with(Mutex::lock);
-                if arenas.iter().any(|of| extents.contains_key(&(*of, extent))) {
-                    return None;
-                }
-            }
-        }
-        let (found, moved) = self.cache_now(local, cached_in, fetcher, extent, len);
-        debug_assert!(moved.is_none());
-        Some(found)
+        self.cache_now_inner(local, cached_in, fetcher, extent, len, false).map(|(found, _)| found)
     }
 
     /// Lets go of the cached `extent` of `arena`, which `local` frees, unless another cell that
@@ -1556,32 +1567,29 @@ impl Contents for StoredExtent {
         slab: &'a PartSlab,
     ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
         Box::pin(async move {
+            // Gate at entry to the backing-store `Contents::fill` interface BEFORE `self.look` or
+            // `fetched.await` completes so overlap tests cannot pass on serialized backing reads
+            // (review 389 finding 2364).
             #[cfg(any(test, feature = "testing"))]
-            let part = ((offset + self.phase) / extent_frame::PART) as usize;
+            {
+                let part = ((offset + self.phase) / extent_frame::PART) as usize;
+                if let Some((started_tx, release_rx)) =
+                    test_hooks::take_read_part_gate(self.extent, part)
+                {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                }
+            }
             let mut buffer = buffers::Buffer::take(slab.len() as usize);
             let (data, past) = buffer.split_at_mut(len as usize);
             past.fill(0);
             match self.look(offset, data)? {
                 Found::Read => {
-                    #[cfg(any(test, feature = "testing"))]
-                    if let Some((started_tx, release_rx)) =
-                        test_hooks::take_read_part_gate(self.extent, part)
-                    {
-                        let _ = started_tx.send(());
-                        let _ = release_rx.await;
-                    }
                     slab.write(0, &buffer)?;
                 }
                 Found::Fetch(fetched) => {
                     drop(buffer);
                     let data = fetched.await?;
-                    #[cfg(any(test, feature = "testing"))]
-                    if let Some((started_tx, release_rx)) =
-                        test_hooks::take_read_part_gate(self.extent, part)
-                    {
-                        let _ = started_tx.send(());
-                        let _ = release_rx.await;
-                    }
                     slab.write(0, &data)?;
                     slab.zero(data.len() as u64)?;
                 }
@@ -2154,17 +2162,52 @@ impl CachedExtent {
         }
     }
 
+    /// Non-filling read from already-resident slabs: copies `offset..offset + data.len()` (filling
+    /// past-EOF with zeros) and returns `Ok(true)` if every covering part is currently
+    /// `PartSlot::Present`, or `Ok(false)` if any part is not resident without initiating any
+    /// storage I/O or read-ahead (review 389 finding 2357).
+    pub fn try_read_present(&self, offset: u64, data: &mut [u8]) -> Result<bool> {
+        let ps = page_size();
+        let held = self.len.saturating_sub(offset).min(data.len() as u64) as usize;
+        let (bytes, zeros) = data.split_at_mut(held);
+        let parts = self.parts.with(Mutex::lock);
+        if parts.revoked {
+            return Err(Errno::EACCES);
+        }
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = offset + done as u64;
+            let page = at / ps;
+            let part = self.part_of(page);
+            let Some(PartSlot::Present(slab)) = parts.slots.get(part) else {
+                return Ok(false);
+            };
+            let within = at - self.part_pages(part).start * ps;
+            let len = ((slab.len() - within) as usize).min(bytes.len() - done);
+            if let Err(err) = slab.read(within, &mut bytes[done..done + len]) {
+                log::error!("cladefs: reading {:?} from its slab: {err}", self.extent);
+                return Err(Errno::EIO);
+            }
+            done += len;
+        }
+        zeros.fill(0);
+        Ok(true)
+    }
+
     /// Phase-aware, budget-capped variant of [`CachedExtent::read_ahead`] (board 15559, review 387
-    /// findings 2334 & 2336): atomically deducts each unpopulated part's actual slab size from
-    /// `budget_bytes` under `self.parts` lock as it transitions the slot to `PartSlot::Filling`,
-    /// and holds `credit` inside each dispatched pager task until `read_part` completes even if
-    /// the caller's future is aborted. Returns `(newly_filled_parts, fully_admitted)` where
-    /// `fully_admitted` is `false` if any unpopulated part exceeded `*budget_bytes`.
+    /// #2334/#2336, review 389 #2359/#2361): atomically deducts each unpopulated part's slot from
+    /// `budget_parts` and actual slab size from `budget_bytes` under `self.parts` lock as it
+    /// transitions the slot to `PartSlot::Filling`, and holds `credit` inside each dispatched pager
+    /// task until `read_part` completes even if the caller's future is aborted. Returns
+    /// `(newly_filled_parts, fully_warmed)` where `fully_warmed` is `true` only if every part in
+    /// the range was already present/filling or admitted within both budgets and finished present
+    /// (never `true` after skipping `PartSlot::Evicting` or after a fill failed/evicted).
     pub async fn read_ahead_budgeted(
         self: &Arc<Self>,
         offset: u64,
         len: u64,
         budget_bytes: &mut u64,
+        budget_parts: &mut usize,
         credit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> (u64, bool) {
         let clamped = self.len.saturating_sub(offset).min(len);
@@ -2183,19 +2226,21 @@ impl CachedExtent {
             let mut full = true;
             for part in self.parts_of(pages) {
                 let slot = &mut table.slots[part];
-                let wanted = matches!(
-                    slot,
-                    PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_)
-                );
-                if !wanted {
-                    continue;
+                match slot {
+                    PartSlot::Present(_) | PartSlot::Filling => continue,
+                    PartSlot::Evicting(_) => {
+                        full = false;
+                        break;
+                    }
+                    PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_) => {}
                 }
                 let p = self.part_pages(part);
                 let part_bytes = (p.end - p.start) * ps;
-                if part_bytes > *budget_bytes {
+                if *budget_parts == 0 || part_bytes > *budget_bytes {
                     full = false;
                     break;
                 }
+                *budget_parts -= 1;
                 *budget_bytes -= part_bytes;
                 *slot = PartSlot::Filling;
                 admitted.push(part);
@@ -2223,7 +2268,8 @@ impl CachedExtent {
                         .iter()
                         .filter(|&&part| matches!(table.slots[part], PartSlot::Present(_)))
                         .count() as u64;
-                    return (filled, fully_admitted);
+                    let all_present = filled as usize == parts.len();
+                    return (filled, fully_admitted && all_present);
                 }
                 self.changed.listen()
             };

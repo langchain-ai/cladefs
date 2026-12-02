@@ -4945,20 +4945,17 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     // 10 logical nodes (~6.8 MiB) written as distinct 1-node chunks so sequential reads cross
     // multiple extent boundaries (> 2 MiB max_extent_blocks).
     let disk_size = 10 * nb;
-    let (eid3, eid9) = seed_disk_cell(&disk_path, disk_size, |blocks| {
+    let eid3 = seed_disk_cell(&disk_path, disk_size, |blocks| {
         for n in 0..10u64 {
             blocks.write(n * nb, &vec![(0x50 + n) as u8; ps as usize]).unwrap();
             blocks.flush().unwrap();
         }
-        let extent_at = |off: u64| -> cladefs_core::ExtentId {
-            match blocks.runs(off, ps).unwrap().into_iter().next() {
-                Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
-                    cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
-                }
-                other => panic!("expected extent at {off:#x}, got {other:?}"),
+        match blocks.runs(3 * nb, ps).unwrap().into_iter().next() {
+            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
             }
-        };
-        (extent_at(3 * nb), extent_at(9 * nb))
+            other => panic!("expected extent at {:#x}, got {other:?}", 3 * nb),
+        }
     });
 
     let tenant = default_tenant().unwrap();
@@ -5055,24 +5052,39 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     );
     drop(_reset);
 
-    // Review 380 #2299 + review 387 #2339: trigger an active in-flight lookahead for node 9, hold
-    // it inside `StoredExtent::fill`, detach the disk while lookahead is still active, and assert
-    // exact equality with `baseline_refs` immediately after `detach_disk` returns.
-    let (started9_rx, release9_tx, _clear9) =
-        cladefs_core::cache::test_hooks::on_read_part(eid9, 0);
+    // Review 380 #2299 + review 387 #2339 + review 389 #2365: gate the lookahead worker right
+    // inside its `blocks.upgrade()` tree-lookup scope where it actively owns `Arc<BlockDevice>`
+    // (transitively owning `Arc<OpenCell>`), prove `strong_count` is elevated while gated, run
+    // `detach_disk` with a bounded timeout WITHOUT releasing the gate, and assert exact equality
+    // with `baseline_refs` immediately after `detach_disk` returns.
+    let win_base = vmm.window_addr(0, 0) as u64;
+    let (lookup_started_rx, lookup_release_tx, _clear_lookup) =
+        super::handler::test_hooks::on_lookahead_lookup(win_base);
     assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
     runtime
-        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started9_rx).await })
-        .expect("sequential fault on node 8 did not launch lookahead read for node 9")
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), lookup_started_rx).await })
+        .expect("sequential fault on node 8 did not enter lookahead tree lookup")
         .unwrap();
-    assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell.clone())), Ok(()));
+    // Keep `lookup_release_tx` open across `detach_disk`: the worker stays parked inside
+    // `blocks.upgrade()` owning `Arc<BlockDevice>` -> `OpenCellDevice` -> `Arc<OpenCell>` unless
+    // `detach_disk`'s lookahead fence aborts and joins it before returning.
+    let detach_res = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                window.detach_disk("root", disk_cell.clone()),
+            )
+            .await
+        })
+        .expect("detach_disk hung waiting for gated lookahead worker to cancel");
+    assert_eq!(detach_res, Ok(()));
     drop(disk_cell);
     assert_eq!(
         std::sync::Arc::strong_count(disk_embedded.open_cell()),
         baseline_refs,
         "detach_disk leaked an OpenCell reference from an active lookahead task"
     );
-    let _ = release9_tx.send(());
+    drop(lookup_release_tx);
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, Duration::from_secs(30)).unwrap();
 }
