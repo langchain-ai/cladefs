@@ -1797,7 +1797,22 @@ impl<D: Dir> LocalCell<D> {
         version: Option<u64>,
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (version, false), extra)
+        Self::make_described(dir, description, bucket, kind, (version, false, false), extra)
+    }
+
+    /// Like [`LocalCell::make_with`], writing [`crate::host::UNMADE_OWNED_MARKER`] into `UNMADE`
+    /// through `dir` before syncing it (respecting [`crate::deferral`] with zero extra syncs;
+    /// board 15718, review 437 #2765) so abandoned unmade cleanup knows this directory owns a
+    /// newly created/forked bucket child.
+    pub fn make_with_owned(
+        dir: &D,
+        description: Description,
+        bucket: Option<&str>,
+        kind: Option<Kind>,
+        version: Option<u64>,
+        extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        Self::make_described(dir, description, bucket, kind, (version, false, true), extra)
     }
 
     /// cladefs: makes a new cell's directory in `dir`, as [`LocalCell::make_copy`] does, its
@@ -1809,7 +1824,7 @@ impl<D: Dir> LocalCell<D> {
         description: Description,
         bucket: Option<&str>,
         kind: Option<Kind>,
-        (version, ephemeral): (Option<u64>, bool),
+        (version, ephemeral, owned_unmade): (Option<u64>, bool, bool),
         extra: impl FnOnce(&mut Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let Description { block_size, capacity, cell } = description;
@@ -1824,7 +1839,11 @@ impl<D: Dir> LocalCell<D> {
         dir.take().context("taking the cell directory")?;
         let made = || -> Result<(), Error> {
             create_cell_dirs(dir, cell.id)?;
-            dir.create(UNMADE, false)?.sync()?;
+            let unmade = dir.create(UNMADE, false)?;
+            if owned_unmade {
+                unmade.write_at(crate::host::UNMADE_OWNED_MARKER, 0)?;
+            }
+            unmade.sync()?;
             // Unmade from here on, durably: what follows is synced at once, its description too.
             let mut making = Making::new(dir);
             extra(&mut making)?;

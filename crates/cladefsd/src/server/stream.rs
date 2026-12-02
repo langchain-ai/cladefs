@@ -2010,7 +2010,7 @@ impl Connection {
         // hotbed review 428 #2674/#2676).
         if capacity > current {
             let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
-            window.resize_disk(device, open_cell.clone(), capacity).await?;
+            window.resize_disk_and_capacity(device, open_cell.clone(), capacity).await?;
             self.stream_disk_size.store(capacity, Ordering::Release);
         }
         if open_cell.info()?.capacity != capacity {

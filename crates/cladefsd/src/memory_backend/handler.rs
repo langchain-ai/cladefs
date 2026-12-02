@@ -2667,6 +2667,7 @@ impl Vm {
         device: &str,
         cell: &Arc<OpenCell>,
         new_size: u64,
+        set_cell_capacity: bool,
     ) -> Result<Result<(), Errno>, String> {
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
@@ -2686,7 +2687,7 @@ impl Vm {
                 disk.cancel_and_reset_lookahead();
             }
         }
-        let result = self.resize_disk_inner(index, cell, new_size);
+        let result = self.resize_disk_inner(index, cell, new_size, set_cell_capacity);
         #[cfg(target_os = "linux")]
         self.resume_commit_queue(index);
         result
@@ -2697,6 +2698,7 @@ impl Vm {
         index: usize,
         cell: &Arc<OpenCell>,
         new_size: u64,
+        set_cell_capacity: bool,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
         let disk = self.regions[index].disk_mut().expect("disk verified above");
@@ -2725,12 +2727,12 @@ impl Vm {
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         bucket_cell::buggify::maybe_yield_sync("mem::resize_disk_flush");
         // `disk.blocks` contains only committed state (`pending_discards` are applied only during
-        // `commit_disk`), so flushing `resize` persists `new_size` (and, when `new_size` exceeds
-        // the cell's current capacity, the grown cell capacity) atomically without shrinking a
-        // larger pre-provisioned cell or committing uncommitted discards ahead of uncommitted
-        // guest writes (board 15269, board 15661, hotbed review 429 #2689).
+        // `commit_disk`), so flushing `resize` persists `new_size` and (when requested by
+        // `ResizeCell` or when growing past the current quota) the cell capacity atomically in one
+        // commit without shrinking a larger pre-provisioned cell on internal disk-only resizes
+        // (board 15269, board 15661, hotbed review 429 #2689, review 437 #2770).
         let resized = disk.blocks.resize(new_size).and_then(|()| {
-            if growth.is_some() {
+            if set_cell_capacity || growth.is_some() {
                 disk.blocks.flush_with_capacity(new_size)
             } else {
                 disk.blocks.flush()
@@ -5837,8 +5839,8 @@ impl Vm {
         let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
         let changed = match change {
             window::Change::Disk => self.attach_disk(&device, cell.as_arc()),
-            window::Change::ResizeDisk { new_size } => {
-                unit(self.resize_disk(&device, cell.as_arc(), new_size))
+            window::Change::ResizeDisk { new_size, set_cell_capacity } => {
+                unit(self.resize_disk(&device, cell.as_arc(), new_size, set_cell_capacity))
             }
             window::Change::Commit { runs, sync } => {
                 unit(self.commit_disk(&device, cell.as_arc(), runs, sync))

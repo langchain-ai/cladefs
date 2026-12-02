@@ -1749,13 +1749,19 @@ impl RecoveredKeys {
 }
 
 /// What keys-only recovery keeps of the segments it applies after its base checkpoint, the
-/// [`Places`] of its [`State`]: an interned `u32` key ID for each extent they seal, until one
-/// frees it (avoiding a heap-allocated `String` per extent in memory-constrained collectors such
-/// as Cloudflare Workers isolates, board 14553); and, if `track_shadowed`, every extent they seal
-/// or free, whose place in the base checkpoint is then no longer the cell's.
+/// [`Places`] of its [`State`]: a refcounted interned `u32` key ID for each extent they seal,
+/// reclaimed immediately when its last referencing extent is freed or overwritten (avoiding both
+/// a heap-allocated `String` per extent and unbounded retention of freed own-object keys in
+/// memory-constrained collectors such as Cloudflare Workers isolates; board 14553, review 437
+/// #2767); and, if `track_shadowed`, every extent they seal or free, whose place in the base
+/// checkpoint is then no longer the cell's.
 struct KeyReplay {
-    keys: Vec<Arc<str>>,
+    /// Interned key slots: `Some((key, refcount))` while at least one live extent in `own`
+    /// references the key; `None` once reclaimed into `free_ids`.
+    keys: Vec<Option<(Arc<str>, u32)>>,
+    free_ids: Vec<u32>,
     key_ids: FxHashMap<Arc<str>, u32>,
+    last_key: Option<u32>,
     own: FxHashMap<ExtentId, u32>,
     shadowed: FxHashSet<ExtentId>,
     track_shadowed: bool,
@@ -1765,50 +1771,92 @@ impl KeyReplay {
     fn new(track_shadowed: bool) -> Self {
         Self {
             keys: Vec::new(),
+            free_ids: Vec::new(),
             key_ids: FxHashMap::default(),
+            last_key: None,
             own: FxHashMap::default(),
             shadowed: FxHashSet::default(),
             track_shadowed,
         }
     }
 
-    /// Interns `key` into a compact `u32` ID. Fast-paths the most recently interned key so
-    /// repeated extents from the same segment avoid hashing and allocation.
+    /// Interns `key` into a compact `u32` ID with an initial reference count of `0` (callers must
+    /// immediately retain via [`Self::retain`] or [`Self::insert_extent`]). Fast-paths the most
+    /// recently interned key so repeated extents from the same segment avoid hashing and
+    /// allocation.
     fn intern(&mut self, key: &str) -> u32 {
-        if let Some(last) = self.keys.last()
-            && last.as_ref() == key
+        if let Some(last) = self.last_key
+            && let Some((existing, _)) = self.keys.get(last as usize).and_then(Option::as_ref)
+            && existing.as_ref() == key
         {
-            return (self.keys.len() - 1) as u32;
+            return last;
         }
         if let Some(&id) = self.key_ids.get(key) {
+            self.last_key = Some(id);
             return id;
         }
-        let id =
-            u32::try_from(self.keys.len()).expect("more than u32::MAX distinct keys in replay");
         let interned: Arc<str> = Arc::from(key);
-        self.keys.push(Arc::clone(&interned));
+        let id = if let Some(reused) = self.free_ids.pop() {
+            self.keys[reused as usize] = Some((Arc::clone(&interned), 0));
+            reused
+        } else {
+            let id =
+                u32::try_from(self.keys.len()).expect("more than u32::MAX distinct keys in replay");
+            self.keys.push(Some((Arc::clone(&interned), 0)));
+            id
+        };
         self.key_ids.insert(interned, id);
+        self.last_key = Some(id);
         id
     }
 
-    /// Adds the distinct object keys of currently live extents in `own` to `named`, deduplicating
-    /// by interned ID first so `named` is probed at most once per distinct live key instead of
-    /// once per extent (board 14553, hotbed review 184).
-    fn extend_named(&self, named: &mut FxHashSet<String>) {
-        if self.own.is_empty() {
-            return;
+    fn insert_extent(&mut self, extent: ExtentId, id: u32) {
+        if let Some((_, count)) = self.keys[id as usize].as_mut() {
+            *count = count.checked_add(1).expect("more than u32::MAX extents sharing one key");
         }
-        let mut seen = vec![false; self.keys.len()];
-        for &id in self.own.values() {
-            let idx = id as usize;
-            if !seen[idx] {
-                seen[idx] = true;
-                let key = self.keys[idx].as_ref();
-                if !named.contains(key) {
-                    named.insert(key.to_owned());
-                }
+        if let Some(prev) = self.own.insert(extent, id) {
+            self.release_key(prev);
+        }
+    }
+
+    fn release_key(&mut self, id: u32) {
+        let Some((key, count)) = self.keys[id as usize].as_mut() else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            let dead = Arc::clone(key);
+            self.keys[id as usize] = None;
+            self.key_ids.remove(&dead);
+            if self.last_key == Some(id) {
+                self.last_key = None;
+            }
+            self.free_ids.push(id);
+        }
+    }
+
+    /// Adds the distinct object keys of currently live extents in `own` to `named` in O(live
+    /// distinct keys) without probing `named` per extent (board 14553, hotbed review 184).
+    fn extend_named(&self, named: &mut FxHashSet<String>) {
+        for (key, _) in self.keys.iter().flatten() {
+            if !named.contains(key.as_ref()) {
+                named.insert(key.to_string());
             }
         }
+    }
+
+    /// Emits all currently live keys into `named`, drops the replay maps and interner immediately,
+    /// and returns `shadowed` so checkpoint decoding does not retain the completed replay tables
+    /// in memory at peak (board 14553, review 437 #2768).
+    fn into_named_and_shadowed(self, named: &mut FxHashSet<String>) -> FxHashSet<ExtentId> {
+        self.extend_named(named);
+        self.shadowed
+    }
+
+    /// Consumes `self`, dropping `own`, `keys`, and `key_ids` immediately before returning
+    /// `shadowed` (review 437 #2768).
+    fn into_shadowed(self) -> FxHashSet<ExtentId> {
+        self.shadowed
     }
 }
 
@@ -1820,7 +1868,7 @@ impl Places for KeyReplay {
             self.shadowed.insert(extent);
         }
         let id = self.intern(&location.key);
-        self.own.insert(extent, id);
+        self.insert_extent(extent, id);
     }
 
     fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
@@ -1832,7 +1880,7 @@ impl Places for KeyReplay {
             if self.track_shadowed {
                 self.shadowed.insert(extent);
             }
-            self.own.insert(extent, id);
+            self.insert_extent(extent, id);
         }
     }
 
@@ -1840,7 +1888,9 @@ impl Places for KeyReplay {
         if self.track_shadowed {
             self.shadowed.insert(extent);
         }
-        self.own.remove(&extent);
+        if let Some(prev) = self.own.remove(&extent) {
+            self.release_key(prev);
+        }
     }
 }
 
@@ -2078,8 +2128,10 @@ async fn attempt_keys<B: Bucket>(
     }
 
     let mut named: FxHashSet<String> = FxHashSet::default();
-    replay_state.extents.extend_named(&mut named);
-    let KeyReplay { shadowed, .. } = replay_state.extents;
+    // Consume `replay_state` and drop `own`/`keys`/`key_ids` before decoding the base checkpoint
+    // so peak memory does not hold both the replay map and checkpoint decode buffers (review 437
+    // #2768).
+    let shadowed = replay_state.extents.into_named_and_shadowed(&mut named);
     if let Some((cp_key, cp_tail, cp_footer)) = base {
         let Some(kept) =
             checkpoint_live_keys(bucket, &cp_key, &cp_tail, &cp_footer, &shadowed).await?
@@ -2281,13 +2333,14 @@ async fn walk_keys<B: Bucket>(
         }
     }
     drop(footers);
-    if ats_iter.peek().is_some() {
-        replay_state.extents.extend_named(named);
-    }
+    let shadowed = if ats_iter.peek().is_some() {
+        replay_state.extents.into_named_and_shadowed(named)
+    } else {
+        replay_state.extents.into_shadowed()
+    };
     if let Some((cp_key, cp_tail, cp_footer)) = base {
-        let shadowed = &replay_state.extents.shadowed;
         let Some(kept) =
-            checkpoint_live_keys(bucket, &cp_key, &cp_tail, &cp_footer, shadowed).await?
+            checkpoint_live_keys(bucket, &cp_key, &cp_tail, &cp_footer, &shadowed).await?
         else {
             return Err(Attempt::Restart);
         };
@@ -3448,7 +3501,11 @@ mod tests {
         };
         state.apply(&footer0, 8 * 1024 * 1024);
 
-        assert_eq!(state.extents.keys.len(), 1, "all 2,000 extents share 1 interned segment key");
+        assert_eq!(
+            state.extents.key_ids.len(),
+            1,
+            "all 2,000 extents share 1 interned segment key"
+        );
         assert_eq!(state.extents.own.len(), 2_000);
         assert!(state.lengths.is_empty(), "KeyReplay skips unused State::lengths");
         assert_eq!(state.spent, Spent::default(), "KeyReplay skips unused State::spent");
@@ -3474,17 +3531,60 @@ mod tests {
         };
         state.apply(&footer1, 2 * 1024 * 1024);
 
+        // seg0's key must be reclaimed immediately once all 2,000 of its extents are freed
+        // (review 437 #2767).
         assert_eq!(
-            state.extents.keys.len(),
-            3,
-            "3 distinct keys total: seg0, seg1, and 1 own object"
+            state.extents.key_ids.len(),
+            2,
+            "seg0 key reclaimed on free; only seg1 and 1 live own object remain interned"
         );
         assert_eq!(state.extents.own.len(), 501);
         assert!(state.lengths.is_empty());
         assert_eq!(state.spent, Spent::default());
 
+        // Repeatedly sealing and freeing own objects must reuse slots and keep key_ids bounded by
+        // the live set (review 437 #2767).
+        for round in 0..50u64 {
+            let seq = 20_000 + round;
+            let seal_footer = layout::Footer {
+                cell,
+                segment: 2 + round * 2,
+                epoch: 1,
+                contents: layout::Contents {
+                    own: vec![(seq, 4096)],
+                    next_sequence: seq + 1,
+                    commits: vec![3 + round * 2],
+                    ..layout::Contents::default()
+                },
+            };
+            state.apply(&seal_footer, 4096);
+            let free_footer = layout::Footer {
+                cell,
+                segment: 3 + round * 2,
+                epoch: 1,
+                contents: layout::Contents {
+                    frees: vec![ExtentId { cell: cell.id, sequence: seq }],
+                    next_sequence: seq + 1,
+                    commits: vec![4 + round * 2],
+                    ..layout::Contents::default()
+                },
+            };
+            state.apply(&free_footer, 4096);
+        }
+        assert_eq!(
+            state.extents.key_ids.len(),
+            2,
+            "freed own-object keys must be reclaimed rather than retained across rounds"
+        );
+        assert!(
+            state.extents.keys.len() <= 4,
+            "reclaimed key ID slots must be reused (slots={})",
+            state.extents.keys.len()
+        );
+
         let mut named = FxHashSet::default();
-        state.extents.extend_named(&mut named);
+        let shadowed = state.extents.into_named_and_shadowed(&mut named);
+        assert!(!shadowed.is_empty());
         let expected_seg1 = layout::segment(cell, 1, 1);
         let expected_own = extent_frame::segment::extent_key(
             cell,
@@ -3492,8 +3592,50 @@ mod tests {
             1,
             ExtentId { cell: cell.id, sequence: 9_999 },
         );
-        assert_eq!(named.len(), 2, "seg0 was completely freed; only seg1 and own object remain");
+        assert_eq!(
+            named.len(),
+            2,
+            "seg0 and churned own objects freed; only seg1 and live own remain"
+        );
         assert!(named.contains(&expected_seg1));
         assert!(named.contains(&expected_own));
+    }
+
+    /// Board 14553: replaying a representative 400,000-extent cell across 100 segments stays far
+    /// below the 128 MiB Workers isolate memory cap (interning reduces per-extent storage to
+    /// `(ExtentId, u32)` with zero per-extent heap `String` allocations).
+    #[test]
+    fn key_replay_400k_extents_stays_well_under_128_mib() {
+        let cell = test_cell(43);
+        let mut state = State::of(cell, KeyReplay::new(false));
+        for seg in 0..100u64 {
+            let base = seg * 4_000;
+            let extents: Vec<(ExtentId, u64, u64)> = (0..4_000u64)
+                .map(|i| (ExtentId { cell: cell.id, sequence: base + i }, i * 4096, 4096))
+                .collect();
+            let footer = layout::Footer {
+                cell,
+                segment: seg,
+                epoch: 1,
+                contents: layout::Contents {
+                    extents,
+                    next_sequence: base + 4_000,
+                    commits: vec![seg + 1],
+                    ..layout::Contents::default()
+                },
+            };
+            state.apply(&footer, 16 * 1024 * 1024);
+        }
+        assert_eq!(state.extents.own.len(), 400_000);
+        assert_eq!(state.extents.key_ids.len(), 100);
+        let approx_own_bytes =
+            state.extents.own.capacity() * std::mem::size_of::<(ExtentId, u32)>();
+        assert!(
+            approx_own_bytes < 32 * 1024 * 1024,
+            "400k interned entries must stay well below 32 MiB (got {approx_own_bytes} bytes)"
+        );
+        let mut named = FxHashSet::default();
+        let _ = state.extents.into_named_and_shadowed(&mut named);
+        assert_eq!(named.len(), 100);
     }
 }

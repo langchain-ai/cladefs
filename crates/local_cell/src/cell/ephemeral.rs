@@ -1110,7 +1110,7 @@ impl<D: Dir> LocalCell<D> {
         encrypting: impl bucket_cell::layout::KeyArg,
         extra: impl FnOnce(&mut crate::Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (None, true), |making| {
+        Self::make_described(dir, description, bucket, kind, (None, true, false), |making| {
             extra(making)?;
             let dir = making.dir();
             checkpoint.write(dir, encrypting)?;

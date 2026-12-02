@@ -851,13 +851,30 @@ pub(super) async fn remove_unmade_bucket_cell(
             return Ok(UnmadeBucket::Skip);
         }
         // Only retire a bucket head if `unmade` explicitly carries the owned-child marker written
-        // for newly created/forked children. An interrupted `Taken`/`Named` attach of an existing
-        // bucket cell leaves an unmarked `unmade` file and must ONLY remove the local directory
-        // without touching the existing bucket cell or failing with `ESTALE` (board 15718).
-        if !local_cell::unmade_owned_host(&inspected_path)
-            .map_err(|err| stat_failed(&inspected_path, err))?
-        {
-            return Ok(UnmadeBucket::LocalOnly);
+        // for newly created/forked children. An interrupted `Taken`/`Named` attach (or an
+        // ambiguous pre-upgrade 0-byte `unmade` file) is cleaned up strictly locally without
+        // touching the existing bucket cell or creating `store.deleted`, avoiding both `ESTALE`
+        // wedges and live production cell deletion (board 15718, review 437 #2763/#2764/#2772).
+        match local_cell::unmade_ownership_host(&inspected_path) {
+            Ok(local_cell::UnmadeOwnership::Owned) => {}
+            Ok(local_cell::UnmadeOwnership::Absent) => return Ok(UnmadeBucket::LocalOnly),
+            Ok(local_cell::UnmadeOwnership::Unmarked) => {
+                if let Ok(cell) = local_cell::host_cell(&inspected_path) {
+                    log::warn!(
+                        "cladefsd: cleaning unmarked unmade directory at {} locally without \
+                         retiring bucket cell {cell} (interrupted Taken attach or legacy unmade)",
+                        inspected_path.display()
+                    );
+                }
+                return Ok(UnmadeBucket::LocalOnly);
+            }
+            Err(err) => {
+                log::warn!(
+                    "cladefsd: reading unmade marker at {}: {err}",
+                    inspected_path.display()
+                );
+                return Err(Errno::EIO);
+            }
         }
         let not_found = |err: &anyhow::Error| {
             err.chain().any(|cause| {
@@ -933,7 +950,23 @@ pub(super) async fn remove_unmade_bucket_cell(
 
     match plan {
         UnmadeBucket::Skip => return Ok(()),
-        UnmadeBucket::LocalOnly => {}
+        UnmadeBucket::LocalOnly => {
+            // Remove local-only unmade directories without renaming `store -> store.deleted` so
+            // an interruption mid-cleanup can never leave a bucket-deletion tombstone naming a
+            // live production cell (board 15718, review 437 #2763).
+            let host = daemon.host.clone();
+            let remove_path = path.to_owned();
+            return blocking(move || {
+                local_cell::remove_unmade_local_only_on(host.local(), &remove_path).map_err(|err| {
+                    log::warn!(
+                        "cladefsd: removing local-only unmade cell at {}: {err:#}",
+                        remove_path.display()
+                    );
+                    Errno::EIO
+                })
+            })
+            .await;
+        }
         UnmadeBucket::Retire { cell, token: placed_token, bucket_url } => {
             let bucket = match bucket_url {
                 Some(_) => Some(bucket_of(daemon, path).await?),
@@ -1297,8 +1330,23 @@ pub(super) async fn create(
     let checked = path.clone();
     let host = daemon.host.clone();
     blocking(move || {
-        if cell.id != 0 {
-            removed_if_unmade_on(&host, &checked)?;
+        if cell.id != 0 && unmade_on(&host, &checked)? {
+            // Interrupted `Taken` attach cleanup must not create a `store.deleted` tombstone
+            // naming an existing production bucket cell (review 437 #2763).
+            if local_cell::unmade_ownership_host(&checked)
+                .map_err(|err| stat_failed(&checked, err))?
+                != local_cell::UnmadeOwnership::Owned
+            {
+                local_cell::remove_unmade_local_only_on(host.local(), &checked).map_err(|err| {
+                    log::warn!(
+                        "cladefsd: removing local-only unmade cell at {}: {err:#}",
+                        checked.display()
+                    );
+                    Errno::EIO
+                })?;
+            } else {
+                removed_if_unmade_on(&host, &checked)?;
+            }
         }
         if exists(&checked)? {
             return Err(Errno::EEXIST);

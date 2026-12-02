@@ -2811,9 +2811,15 @@ fn warm_version_closes_evicted_kept_cell() {
         let evicted = hold.take_kept().expect("kept entry should be present in daemon.table");
         drop(evicted.held);
         assert_eq!(Arc::strong_count(&kept), 1, "caller now holds the last Arc<HeldCell>");
+        let unclosed_before = cladefs_core::open_cell::unclosed_drops();
         let _ = crate::cells::warm_and_release_kept(daemon, kept);
         // The background close task notifies `evicted.closed` once the `OpenCell` closes cleanly.
         let _ = evicted.closed.await;
+        assert_eq!(
+            cladefs_core::open_cell::unclosed_drops(),
+            unclosed_before,
+            "warm_version must close via release_held_behind, never OpenCell::drop fallback"
+        );
         drop(hold);
         Ok::<_, Errno>(())
     })

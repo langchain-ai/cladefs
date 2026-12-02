@@ -374,7 +374,7 @@ impl OpenCell {
         opened: host_cell::Opened,
         opening: Opening,
     ) -> Result<Self, Error> {
-        let host_cell::Opened { local, bucket, uploader } = opened;
+        let host_cell::Opened { local, bucket, uploader, .. } = opened;
         let forked = uploader.forked_from();
         Self::assemble(path, (local, bucket, Some(uploader)), forked, opening).await
     }
@@ -547,6 +547,8 @@ impl OpenCell {
         // failing left a store no placement had placed, which every making after refused
         // (`EEXIST`, board 5668); and the making's last step failing may leave the store looking
         // made.
+        let expected_cell = opened.local.description().cell;
+        let owned = opened.owned_bucket_child;
         let placed = local_cell::upload::blocking(|| {
             if let Some(token) = token {
                 Self::place_on(host, path, token)?;
@@ -555,7 +557,9 @@ impl OpenCell {
         });
         if let Err(err) = placed {
             opened.close().await;
-            local_cell::upload::blocking(|| host_cell::discard_on(host, path));
+            local_cell::upload::blocking(|| {
+                host_cell::discard_created_on(host, path, Some(expected_cell), owned);
+            });
             return Err(err);
         }
         Ok(opened)

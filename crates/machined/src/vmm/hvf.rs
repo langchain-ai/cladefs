@@ -126,7 +126,14 @@ impl Vm {
             let mut to = shared.to.lock().await;
             wire::write(to.as_mut().expect("just made"), &start).await
         };
-        sent.await.map_err(|e| Status::internal(format!("starting the helper: {e}")))?;
+        if let Err(e) = sent.await {
+            // Reap the spawned helper before returning an error so restore reservations cannot
+            // release while the child process is still alive (review 437 #2766).
+            shared.to.lock().await.take();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(Status::internal(format!("starting the helper: {e}")));
+        }
         let (started_tx, started) = oneshot::channel();
         let (ended_tx, ended) = watch::channel(None);
         let reading = shared.clone();
@@ -151,7 +158,16 @@ impl Vm {
         });
         let started = match started.await {
             Ok(Ok(started)) => started,
-            Ok(Err(status)) => return Err(status),
+            Ok(Err(status)) => {
+                // Close our write half so the helper cannot block on stdin, and wait until the
+                // reader task finishes reaping `child.wait()` before returning `Err(status)` so
+                // `Machines::restore` never releases its reservation while the helper is still
+                // alive (board 15699, review 437 #2766).
+                shared.to.lock().await.take();
+                let mut ended = ended.clone();
+                let _ = ended.wait_for(Option::is_some).await;
+                return Err(status);
+            }
             Err(_) => {
                 let mut ended = ended.clone();
                 let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());

@@ -522,6 +522,8 @@ impl Drop for OpenCell {
                 self.path.display()
             );
         }
+        #[cfg(any(test, feature = "testing"))]
+        UNCLOSED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // cladefs: its guest's boot, measured and written behind it as its evidence goes; release
         // its adaptive base-hydration fork membership immediately so background GETs pause.
         drop(self.hydration.take());
@@ -539,6 +541,17 @@ impl Drop for OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
     }
+}
+
+/// Counts `OpenCell` values dropped without calling `OpenCell::close` (native fallback path),
+/// letting native tests verify that `release_held_behind` / `open_cell::release` closed a cell
+/// rather than relying on synchronous `Drop` (board 15704, review 437 #2771).
+#[cfg(any(test, feature = "testing"))]
+static UNCLOSED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "testing"))]
+pub fn unclosed_drops() -> usize {
+    UNCLOSED_DROPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl OpenCell {
