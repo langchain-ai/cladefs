@@ -60,8 +60,9 @@ impl DeviceQueue {
         &mut self,
         mem: &'m GuestMemoryMmap,
     ) -> Option<DescriptorChain<&'m GuestMemoryMmap>> {
+        let size = self.queue.size();
         if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
-            return Some(chain);
+            return (chain.head_index() < size).then_some(chain);
         }
         match self.queue.enable_notification(mem) {
             // More arrived meanwhile: drain it quietly again. (Looking only
@@ -69,7 +70,7 @@ impl DeviceQueue {
             // it, must not spin the device.)
             Ok(true) => {
                 self.quiet(mem);
-                self.queue.pop_descriptor_chain(mem)
+                self.queue.pop_descriptor_chain(mem).filter(|c| c.head_index() < size)
             }
             // Empty and asked to notify; or the rings are unreadable, and
             // the driver must reset the device.
@@ -270,15 +271,30 @@ impl WritableBuffer {
         Ok((segments, room as usize))
     }
 
-    /// Builds a `WritableBuffer` from a live descriptor chain, returning `None` if the chain fails
-    /// the structural bounds enforced by [`restore`](Self::restore) (review 381 #2289).
+    /// Builds a `WritableBuffer` from a live descriptor chain, returning `None` if the chain
+    /// terminated prematurely (e.g. `virtio-queue` stopped on aggregate byte-length `u32` overflow,
+    /// unreadable/out-of-range descriptor, or cycle limit) or fails the structural bounds enforced
+    /// by [`restore`](Self::restore) (review 381 #2289, review 382 #2312).
     pub(crate) fn from_chain(chain: DescriptorChain<&GuestMemoryMmap>) -> Option<Self> {
         let head = chain.head_index();
-        let (segments, room) = Self::validate_segments(
-            chain.writable().map(|d| Ok((d.addr().0, u64::from(d.len())))),
-            0,
-        )
-        .ok()?;
+        let mut saw_any = false;
+        let mut last_had_next = false;
+        let mut writable = Vec::new();
+        for desc in chain {
+            saw_any = true;
+            last_had_next = desc.has_next();
+            if desc.is_write_only() {
+                writable.push(Ok((desc.addr().0, u64::from(desc.len()))));
+            }
+        }
+        // A complete chain yields at least one descriptor and clears `VRING_DESC_F_NEXT` on its
+        // final descriptor; if `last_had_next` is still true, `DescriptorChain::next()` aborted
+        // early (e.g. on `yielded_bytes.checked_add` overflow; review 382 #2312).
+        if !saw_any || last_had_next {
+            return None;
+        }
+        let hint = writable.len();
+        let (segments, room) = Self::validate_segments(writable, hint).ok()?;
         Some(Self { head, segments, room })
     }
 

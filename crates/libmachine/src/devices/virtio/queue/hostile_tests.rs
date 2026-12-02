@@ -89,3 +89,41 @@ fn live_chain_with_overflowing_segment_end_is_rejected_at_construction() {
         "overflowing live segment must be refused before holding"
     );
 }
+
+/// A live two-descriptor chain whose aggregate length exceeds `u32::MAX` (`u32::MAX` + `1`) causes
+/// `virtio-queue`'s `DescriptorChain::next()` to stop early before the second descriptor;
+/// `WritableBuffer::from_chain` detects the premature termination (`last_had_next == true`) and
+/// rejects the chain rather than accepting its prefix (review 382 #2312).
+#[test]
+fn live_overlength_chain_is_rejected_instead_of_accepting_prefix() {
+    use vm_memory::Bytes as _;
+
+    use crate::devices::virtio::test_driver::Driver;
+
+    const DESC_F_NEXT: u16 = 1;
+    const DESC_F_WRITE: u16 = 2;
+    let mut d = Driver::new(1, false);
+    let table = Driver::ring_base(0);
+    // Descriptor 0: addr=0x1000, len=u32::MAX, flags=NEXT|WRITE, next=1.
+    let mut d0 = Vec::with_capacity(16);
+    d0.extend_from_slice(&0x1000u64.to_le_bytes());
+    d0.extend_from_slice(&u32::MAX.to_le_bytes());
+    d0.extend_from_slice(&(DESC_F_NEXT | DESC_F_WRITE).to_le_bytes());
+    d0.extend_from_slice(&1u16.to_le_bytes());
+    // Descriptor 1: addr=0x2000, len=1, flags=WRITE, next=0.
+    let mut d1 = Vec::with_capacity(16);
+    d1.extend_from_slice(&0x2000u64.to_le_bytes());
+    d1.extend_from_slice(&1u32.to_le_bytes());
+    d1.extend_from_slice(&DESC_F_WRITE.to_le_bytes());
+    d1.extend_from_slice(&0u16.to_le_bytes());
+    d.mem.write_slice(&d0, GuestAddress(table)).unwrap();
+    d.mem.write_slice(&d1, GuestAddress(table + 16)).unwrap();
+    d.mem.write_obj(0u16, GuestAddress(table + 0x1000 + 4)).unwrap();
+    d.mem.write_obj(1u16, GuestAddress(table + 0x1000 + 2)).unwrap();
+
+    let chain = d.queues[0].pop(&d.mem).unwrap();
+    assert!(
+        WritableBuffer::from_chain(chain).is_none(),
+        "overlength chain must not be accepted as a valid prefix"
+    );
+}

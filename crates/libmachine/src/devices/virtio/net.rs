@@ -164,6 +164,19 @@ impl NetDevice {
     fn place(&mut self, frame: &[u8], queue: &mut DeviceQueue, mem: &GuestMemoryMmap) -> Placed {
         let need = HEADER_LEN + frame.len();
         loop {
+            // Reconcile any zero-capacity buffers (e.g. restored from older snapshots) so they
+            // cannot wedge non-mergeable RX delivery or consume ring slots (review 382 #2313).
+            let mut i = 0;
+            while i < self.held.len() {
+                if self.held[i].room == 0 {
+                    let empty = self.held.remove(i).unwrap();
+                    if !queue.add_used(mem, empty.head, 0) {
+                        return Placed::Dropped;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
             let room: usize = self.held.iter().map(|b| b.room).sum();
             if room >= need || (!self.mrg_rxbuf && !self.held.is_empty()) {
                 break;
@@ -176,19 +189,27 @@ impl NetDevice {
                 return Placed::NoRoom;
             };
             let head = chain.head_index();
-            // Refuse a duplicate descriptor head we already hold so save/restore never sees
-            // duplicates and a head is never completed twice (review 381 #2288).
-            if self.held.iter().any(|b| b.head == head) {
+            // Refuse an out-of-range head (cannot be returned via `add_used` or restored) and
+            // refuse a duplicate head we already hold (review 381 #2288, review 382 #2311).
+            if head >= queue.size() || self.held.iter().any(|b| b.head == head) {
                 return Placed::Dropped;
             }
             let Some(buffer) = WritableBuffer::from_chain(chain) else {
                 // Structurally invalid chain: return empty without holding what restore would
-                // reject (review 381 #2289).
+                // reject (review 381 #2289, review 382 #2312).
                 if !queue.add_used(mem, head, 0) {
                     return Placed::Dropped;
                 }
                 continue;
             };
+            if buffer.room == 0 {
+                // A buffer with zero writable capacity can never carry a frame; return it empty
+                // rather than holding it and wedging non-mergeable RX (review 382 #2313).
+                if !queue.add_used(mem, buffer.head, 0) {
+                    return Placed::Dropped;
+                }
+                continue;
+            }
             self.held.push_back(buffer);
         }
         if !self.mrg_rxbuf && self.held[0].room < need {
@@ -546,5 +567,62 @@ mod tests {
             matches!(&err, crate::error::Error::Snapshot(m) if m.contains("out of range")),
             "got {err:?}"
         );
+    }
+
+    /// Out-of-range RX heads are never retained in `held`, and zero-capacity RX buffers (whether
+    /// posted live or restored from an older snapshot) are returned empty without wedging
+    /// non-mergeable RX delivery (review 382 #2311, #2313).
+    #[test]
+    fn out_of_range_head_and_zero_capacity_buffer_do_not_corrupt_or_wedge_net_rx() {
+        use vm_memory::Bytes as _;
+
+        let (mut dev, link) = NetDevice::detached();
+        dev.activate(0); // non-mergeable mode
+        let mut d = Driver::new(2, false);
+
+        // 1. Hostile avail ring posts an out-of-range head (`Driver::SIZE`).
+        let avail = Driver::ring_base(RX) + 0x1000;
+        d.mem.write_obj(Driver::SIZE, vm_memory::GuestAddress(avail + 4)).unwrap();
+        d.mem.write_obj(1u16, vm_memory::GuestAddress(avail + 2)).unwrap();
+        link.lock().to_guest.push_back(frame(100, 3));
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert!(dev.held.is_empty(), "out-of-range head must never be held");
+        let saved = dev.save().unwrap();
+        let (mut restored, _) = NetDevice::detached();
+        restored.restore_with_queues(&saved, &d.queues).unwrap();
+
+        // 2. Live zero-capacity RX buffer followed by a usable RX buffer in non-mergeable mode:
+        //    the zero-capacity buffer is returned empty and the frame is delivered into the next.
+        let (mut dev2, link2) = NetDevice::detached();
+        dev2.activate(0);
+        let mut d2 = Driver::new(2, false);
+        d2.post(RX, &[(vec![0; 16], false)]); // read-only => 0 writable capacity
+        d2.post(RX, &[(vec![0; 1500], true)]);
+        link2.lock().to_guest.push_back(frame(100, 9));
+        dev2.process_queue(RX, &mut d2.queues, &d2.mem);
+        let used = d2.used(RX);
+        assert_eq!(used.len(), 2);
+        assert_eq!(used[0].1, 0, "zero-capacity buffer returned empty");
+        assert_eq!(used[1].1 as usize, HEADER_LEN + 100, "frame delivered into usable buffer");
+        assert!(dev2.held.is_empty());
+
+        // 3. Restored legacy snapshot containing a zero-capacity held buffer reconciles on receive
+        //    instead of blocking subsequent frames.
+        let mut e = Encoder::default();
+        e.count(1);
+        e.u16(0);
+        e.count(0);
+        let legacy = DeviceState { version: STATE_VERSION, data: e.finish() };
+        let (mut dev3, link3) = NetDevice::detached();
+        let mut d3 = Driver::new(2, false);
+        dev3.restore_with_queues(&legacy, &d3.queues).unwrap();
+        dev3.resume(0, None).unwrap();
+        d3.post(RX, &[(vec![0; 1500], true)]);
+        link3.lock().to_guest.push_back(frame(100, 5));
+        dev3.process_queue(RX, &mut d3.queues, &d3.mem);
+        let used3 = d3.used(RX);
+        assert_eq!(used3.len(), 2);
+        assert_eq!(used3[0], (0, 0), "legacy zero-capacity buffer reconciled empty");
+        assert_eq!(used3[1].1 as usize, HEADER_LEN + 100, "subsequent frame delivered");
     }
 }

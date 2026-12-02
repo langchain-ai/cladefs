@@ -198,9 +198,9 @@ fn fill_rx(
             return;
         };
         let head = chain.head_index();
-        // A broken/hostile driver reusing a descriptor head we still hold must not complete it
-        // (undersized or packet-filled) or retain a duplicate head (review 381 #2287).
-        if held.iter().any(|b| b.head == head) {
+        // An out-of-range head cannot be returned via `add_used` or restored; a duplicate head we
+        // still hold must not be completed or retained (review 381 #2287, review 382 #2311).
+        if head >= queue.size() || held.iter().any(|b| b.head == head) {
             return;
         }
         let Some(buffer) = WritableBuffer::from_chain(chain) else {
