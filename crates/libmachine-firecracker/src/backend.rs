@@ -336,7 +336,7 @@ impl BackendMemory {
         // Hold `GuestRam`'s read lock across private-run discovery and `write_private` so no
         // concurrent `Entry::None` remap can introduce `PROT_NONE` under the read, then release
         // the lock before waiting for `ToVmm::Persisted` (review 367 #2165).
-        let pages = self
+        let (pages, persisted_runs) = self
             .ram
             .with_private_runs(&given_back, |runs| {
                 write_private(&file, runs, page, |run| {
@@ -349,6 +349,7 @@ impl BackendMemory {
                         )
                     }
                 })
+                .map(|pages| (pages, runs.to_vec()))
             })
             .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
         let persist = FromVmm::Persist { private: Some(pages) };
@@ -373,8 +374,11 @@ impl BackendMemory {
             return Err(format!("the memory backend's persist failed: {result}"));
         }
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
-        // All private pages were persisted and remapped shared; reset diff baseline.
-        self.diffs.digests.clear();
+        // `persist` remapped these private pages shared so `mincore` will no longer report them;
+        // preserve both the prior file-snapshot digests and these persisted runs in `extra_scan`
+        // so a subsequent `Diff` (even after a failed state publication) still hashes and emits
+        // every page changed since the last file snapshot (review 371 #2208).
+        self.diffs.record_persisted(persisted_runs);
         Ok(result)
     }
 
@@ -387,6 +391,7 @@ impl BackendMemory {
     /// Commits a newly computed diff baseline after the snapshot state file has been published.
     pub(crate) fn commit_digests(&mut self, digests: HashMap<u64, [u8; 16]>) {
         self.diffs.digests = digests;
+        self.diffs.extra_scan.clear();
     }
 
     /// Computes private/ballooned page digests under an already-held [`LockedRam`] proof token
@@ -431,7 +436,7 @@ impl BackendMemory {
                 unsafe { self.diffs.dirty(runs, base) }
             })
             .map_err(|e| e.to_string())?;
-        self.diffs.digests = digests;
+        self.commit_digests(digests);
         Ok(())
     }
 
@@ -450,7 +455,7 @@ impl BackendMemory {
                 unsafe { self.write_diff_with_runs(base, runs, path) }
             })
             .map_err(|e| e.to_string())??;
-        self.diffs.digests = digests;
+        self.commit_digests(digests);
         Ok(())
     }
 
@@ -469,35 +474,35 @@ impl BackendMemory {
         let name = path
             .file_name()
             .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
-        let temp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id(),));
         let size = self.ram.size() as u64;
         // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
         let (dirty, digests) = unsafe { self.diffs.dirty(runs, base) };
-        let written = (|| -> std::io::Result<()> {
-            let file = File::create(&temp)?;
-            file.set_len(size)?;
-            let mut written = 0;
-            for run in dirty {
-                // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        base.as_ptr().add(run.start as usize),
-                        (run.end - run.start) as usize,
-                    )
-                };
-                file.write_all_at(bytes, run.start)?;
-                punch_hole(&file, written, run.start - written)?;
-                written = run.end;
-            }
-            punch_hole(&file, written, size - written)?;
-            file.sync_all()?;
-            std::fs::rename(&temp, path)?;
-            File::open(dir)?.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            return Err(io(e));
+        // Exclusively create an owner-only (0600) temporary file in `dir` with a random name so
+        // staging cannot clobber unrelated files or broaden guest RAM permissions (review 371 #2209).
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{}.", name.to_string_lossy()))
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .map_err(io)?;
+        let file = temp.as_file();
+        file.set_len(size).map_err(io)?;
+        let mut written = 0;
+        for run in dirty {
+            // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    base.as_ptr().add(run.start as usize),
+                    (run.end - run.start) as usize,
+                )
+            };
+            file.write_all_at(bytes, run.start).map_err(io)?;
+            punch_hole(file, written, run.start - written).map_err(io)?;
+            written = run.end;
         }
+        punch_hole(file, written, size - written).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        temp.persist(path).map_err(|e| io(e.error))?;
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
         Ok(digests)
     }
 }
@@ -522,21 +527,29 @@ fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     }
 }
 
-/// Per-host-page digests of modified RAM as of the last snapshot, used to compute `Diff` runs on
-/// Hypervisor.framework.
+/// Per-host-page digests of modified RAM as of the last file snapshot, plus any ranges persisted
+/// and remapped shared since that file snapshot so subsequent `Diff`s still hash them
+/// (review 371 #2208).
 #[derive(Default)]
 struct Diffs {
     digests: HashMap<u64, [u8; 16]>,
+    extra_scan: Vec<Range<u64>>,
 }
 
 impl Diffs {
+    fn record_persisted(&mut self, runs: Vec<Range<u64>>) {
+        self.extra_scan.extend(runs);
+        coalesce(&mut self.extra_scan);
+    }
+
     /// Returns the page runs whose contents changed since (or were not modified at) the last
     /// snapshot, together with the updated digest table to commit once the snapshot is durable.
     ///
     /// Also re-checks any page present in `self.digests` that disappeared from `runs` (for
     /// example an initially-zero anonymous page that was dirtied, snapshotted, then replaced with
-    /// a fresh zero mapping by the balloon), so the next diff records the cleared zero page
-    /// instead of inheriting stale bytes from an earlier diff (hotbed review 259 finding 1413).
+    /// a fresh zero mapping by the balloon), and any ranges persisted & remapped shared by
+    /// `BackendMemory::persist` since the last file snapshot (review 259 finding 1413, review 371
+    /// #2208).
     ///
     /// # Safety
     ///
@@ -548,7 +561,10 @@ impl Diffs {
     ) -> (Vec<Range<u64>>, HashMap<u64, [u8; 16]>) {
         let page = cladefs::pages::page_size();
         let prev_pages: Vec<Range<u64>> = self.digests.keys().map(|&at| at..at + page).collect();
-        let scan = merge_ranges(runs.to_vec(), prev_pages);
+        let mut scan = merge_ranges(runs.to_vec(), prev_pages);
+        if !self.extra_scan.is_empty() {
+            scan = merge_ranges(scan, self.extra_scan.clone());
+        }
         let mut digests = HashMap::with_capacity(self.digests.len());
         let mut dirty: Vec<Range<u64>> = Vec::new();
         for run in scan {
@@ -896,5 +912,77 @@ mod tests {
         }
         assert!(mem.snapshotted().is_err());
         assert!(mem.write_diff(&dir.path().join("diff.mem")).is_err());
+    }
+
+    /// `write_diff` stages into an exclusive owner-only (`0600`) temporary file so it never
+    /// broadens guest RAM permissions or clobbers unrelated files (review 371 #2209).
+    #[test]
+    fn write_diff_publishes_owner_only_0600_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+        let diff_path = root.join("diff.mem");
+        let stale = root.join(format!(".diff.mem.{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"unrelated").unwrap();
+        mem.write_diff(&diff_path).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated", "must not clobber pid tmp file");
+        let mode = std::fs::metadata(&diff_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "diff file must remain owner-only 0600, got {mode:o}");
+    }
+
+    /// After a backend `persist` remaps modified pages shared, a subsequent `Diff` still scans and
+    /// emits pages changed since the last file snapshot (review 371 #2208).
+    #[test]
+    fn diff_retains_pages_persisted_and_remapped_shared() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+        // Full snapshot baseline with page 0 all zeros.
+        mem.snapshotted().unwrap();
+
+        // Simulate persist writing page 0 (now 0x77) to a backing file and remapping it shared
+        // (so `mincore` no longer reports page 0 as anonymous/private).
+        let mut backing = tempfile::tempfile().unwrap();
+        backing.write_all(&vec![0x77u8; p]).unwrap();
+        // SAFETY: Test-owned pre-bind GuestRam; backing file has length `p`.
+        unsafe {
+            ram.map(0, p as u64, Backing::File { fd: backing.as_fd(), offset: 0 }).unwrap();
+        }
+        mem.diffs.record_persisted(std::iter::once(0..p as u64).collect());
+
+        let diff_path = root.join("after-persist.diff");
+        mem.write_diff(&diff_path).unwrap();
+        let bytes = std::fs::read(&diff_path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            &[0x77u8; 16],
+            "diff must still emit page 0 even after persist remapped it shared"
+        );
     }
 }

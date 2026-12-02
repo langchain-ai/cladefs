@@ -337,8 +337,12 @@ impl HvfRamStage {
         if state.released || len == 0 {
             return;
         }
-        self.unmap_locked(&mut state, offset, len, Private::End);
-        self.ram.rebind(offset, len);
+        // Hold the VMM's exclusive RAM lock across host replacement and stage-2 rebind so a
+        // concurrent snapshot scanner never observes reclaimed pages mid-scan (review 371 #2203).
+        self.ram.remap_and_rebind(&mut || {
+            self.unmap_locked(&mut state, offset, len, Private::End);
+            std::iter::once(offset..offset + len).collect()
+        });
     }
 
     /// The runs of the RAM's private pages, its own, by offset, in order: those written since

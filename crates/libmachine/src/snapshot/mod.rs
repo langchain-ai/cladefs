@@ -124,37 +124,56 @@ impl CallerData {
         }
     }
 
-    fn map_file(file: &File, path: &Path, file_offset: u64, len: usize) -> Result<Self> {
+    /// Copies `len` bytes from `file` at `file_offset` into a private unlinked temporary file,
+    /// verifies their SHA-256 matches `expected_hash`, and maps the private inode read-only so
+    /// verified legacy `caller_data` remains immutable and immune to external truncation or
+    /// modification of the original snapshot file (review 371 #2206).
+    fn copy_verified_private(
+        file: &File,
+        path: &Path,
+        file_offset: u64,
+        len: usize,
+        expected_hash: &[u8; 32],
+    ) -> Result<Self> {
         if len == 0 {
             return Ok(Self::Owned(Vec::new()));
         }
-        let page = crate::sys::page_size() as u64;
-        let map_off = file_offset & !(page - 1);
-        let delta = (file_offset - map_off) as usize;
-        let map_len = delta
-            .checked_add(len)
-            .ok_or_else(|| not_a_snapshot(path, "caller_data mapping overflows"))?;
-        let off = libc::off_t::try_from(map_off)
-            .map_err(|_| not_a_snapshot(path, "caller_data offset overflows off_t"))?;
-        // SAFETY: `file` is open and `file_offset + len <= file_len` was verified by the caller.
+        let io = |source| Error::Io { path: path.to_owned(), source };
+        let mut tmp = tempfile::tempfile().map_err(io)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut pos = file_offset;
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(buf.len());
+            file.read_exact_at(&mut buf[..want], pos)
+                .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
+            hasher.update(&buf[..want]);
+            tmp.write_all(&buf[..want]).map_err(io)?;
+            pos += want as u64;
+            remaining -= want;
+        }
+        if hasher.finalize()[..] != *expected_hash {
+            return Err(not_a_snapshot(path, "its state's checksum does not match"));
+        }
+        // SAFETY: `tmp` is a private unlinked file owned exclusively by this process with length
+        // `len > 0`; after `mmap` succeeds, dropping `tmp` closes the last writable descriptor so
+        // the backing inode is permanently immutable until `MappedBytes::drop` unmaps it.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                map_len,
+                len,
                 libc::PROT_READ,
                 libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                off,
+                tmp.as_raw_fd(),
+                0,
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(Error::Io {
-                path: path.to_owned(),
-                source: std::io::Error::last_os_error(),
-            });
+            return Err(io(std::io::Error::last_os_error()));
         }
         let base = NonNull::new(ptr.cast::<u8>()).expect("mmap returned non-null");
-        Ok(Self::Mapped(Arc::new(MappedBytes { base, map_len, offset: delta, len })))
+        Ok(Self::Mapped(Arc::new(MappedBytes { base, map_len: len, offset: 0, len })))
     }
 }
 
@@ -447,20 +466,24 @@ impl Prepared {
         Ok(Self { header, all, regions })
     }
 
-    pub(crate) fn write_state_file(&self, path: &Path) -> Result<()> {
-        replace(path, |file| {
+    pub(crate) fn stage_state_file(&self, path: &Path) -> Result<StagedFile> {
+        StagedFile::create(path, |file| {
             let mut file = file;
             file.write_all(&self.header)?;
             file.write_all(&self.all)
         })
     }
 
-    pub(crate) fn write_ram_file(&self, ram_path: &Path, mem: &GuestMemoryMmap) -> Result<()> {
-        replace(ram_path, |file| write_ram(file, mem, &self.regions))
+    pub(crate) fn stage_ram_file(
+        &self,
+        ram_path: &Path,
+        mem: &GuestMemoryMmap,
+    ) -> Result<StagedFile> {
+        StagedFile::create(ram_path, |file| write_ram(file, mem, &self.regions))
     }
 
-    pub(crate) fn write_inline(&self, path: &Path, mem: &GuestMemoryMmap) -> Result<()> {
-        replace(path, |file| {
+    pub(crate) fn stage_inline(&self, path: &Path, mem: &GuestMemoryMmap) -> Result<StagedFile> {
+        StagedFile::create(path, |file| {
             let mut file = file;
             file.write_all(&self.header)?;
             file.write_all(&self.all)?;
@@ -483,13 +506,15 @@ pub(crate) fn write(
 ) -> Result<()> {
     let prepared = Prepared::new(machine, caller_data, state, ram)?;
     match ram {
-        SnapshotRam::Inline => prepared.write_inline(path, mem),
-        // The RAM first: a state file names RAM that is there.
+        SnapshotRam::Inline => prepared.stage_inline(path, mem)?.publish(),
+        // Stage both files before renaming so a state-directory error never leaves RAM replaced.
         SnapshotRam::File(ram_path) => {
-            prepared.write_ram_file(ram_path, mem)?;
-            prepared.write_state_file(path)
+            let staged_state = prepared.stage_state_file(path)?;
+            let staged_ram = prepared.stage_ram_file(ram_path, mem)?;
+            staged_ram.publish()?;
+            staged_state.publish()
         }
-        SnapshotRam::Kept => prepared.write_state_file(path),
+        SnapshotRam::Kept => prepared.stage_state_file(path)?.publish(),
     }
 }
 
@@ -524,36 +549,61 @@ fn write_ram(
     Ok(())
 }
 
-/// Makes the file `path` with what `fill` writes, read-only for its owner: written beside it,
-/// synced, and renamed over it, so that no machine mapping an old file at `path` sees it change.
-fn replace(path: &Path, fill: impl FnOnce(&File) -> std::io::Result<()>) -> Result<()> {
-    let io = |source| Error::Io { path: path.to_owned(), source };
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", path.display())))?;
-    let mut nonce = [0u8; 8];
-    crate::sys::getrandom(&mut nonce);
-    let temp =
-        dir.join(format!(".{}.{:016x}.tmp", name.to_string_lossy(), u64::from_le_bytes(nonce)));
-    let written = (|| -> std::io::Result<()> {
-        let file =
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
-        fill(&file)?;
-        file.sync_data()?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        std::fs::rename(&temp, path)?;
-        File::open(dir)?.sync_all()
-    })();
-    if let Err(e) = written {
-        // The write's error is the one to report; a temporary file left behind is only that.
-        let _ = std::fs::remove_file(&temp);
-        return Err(io(e));
+/// A read-only (`0o400`) snapshot file written and synced beside its destination path, ready to
+/// publish atomically via [`publish`](Self::publish). Automatically removed on drop if not
+/// published so failed multi-file snapshots leave previous files intact (review 371 #2207).
+pub(crate) struct StagedFile {
+    temp: PathBuf,
+    dest: PathBuf,
+    dir: PathBuf,
+    published: bool,
+}
+
+impl StagedFile {
+    fn create(dest: &Path, fill: impl FnOnce(&File) -> std::io::Result<()>) -> Result<Self> {
+        let io = |source| Error::Io { path: dest.to_owned(), source };
+        let dir = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let name = dest
+            .file_name()
+            .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", dest.display())))?;
+        let mut nonce = [0u8; 8];
+        crate::sys::getrandom(&mut nonce);
+        let temp =
+            dir.join(format!(".{}.{:016x}.tmp", name.to_string_lossy(), u64::from_le_bytes(nonce)));
+        let staged = (|| -> std::io::Result<()> {
+            let file =
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+            fill(&file)?;
+            file.sync_data()?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+            Ok(())
+        })();
+        if let Err(e) = staged {
+            // The write's error is the one to report; a temporary file left behind is only that.
+            let _ = std::fs::remove_file(&temp);
+            return Err(io(e));
+        }
+        Ok(Self { temp, dest: dest.to_owned(), dir, published: false })
     }
-    Ok(())
+
+    pub(crate) fn publish(mut self) -> Result<()> {
+        let io = |source| Error::Io { path: self.dest.clone(), source };
+        std::fs::rename(&self.temp, &self.dest).map_err(io)?;
+        self.published = true;
+        File::open(&self.dir).and_then(|d| d.sync_all()).map_err(io)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 /// Writes `data` at `offset`, leaving pages of zeroes as holes.
@@ -1039,11 +1089,13 @@ impl<'a> HashingFileDecoder<'a> {
         })
     }
 
-    /// Streams `len` bytes from `file` into `hasher` in 64 KiB chunks without heap allocation.
-    fn skip_and_hash(&mut self, mut len: u64) -> Result<()> {
+    /// Streams `len` bytes from `file` into `hasher` (and a per-field `Sha256`) in 64 KiB chunks
+    /// without heap allocation, returning the field's SHA-256 digest (review 371 #2205/#2206).
+    fn skip_and_hash(&mut self, mut len: u64) -> Result<[u8; 32]> {
         if len > self.remaining {
             return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
         }
+        let mut field_hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         while len > 0 {
             let want = (len as usize).min(buf.len());
@@ -1054,19 +1106,27 @@ impl<'a> HashingFileDecoder<'a> {
                 Err(source) => return Err(Error::Io { path: self.path.to_owned(), source }),
             };
             self.hasher.update(&buf[..n]);
+            field_hasher.update(&buf[..n]);
             let n64 = n as u64;
             len -= n64;
             self.remaining -= n64;
             self.read_total += n64;
         }
-        Ok(())
+        Ok(field_hasher.finalize().into())
     }
 }
 
-/// Decodes and verifies a legacy v6 snapshot whose `state_len > MAX_STATE_LEN` in a single
-/// streaming pass: all non-`caller_data` fields and trailing device state are bounded by
-/// `MAX_STATE_LEN`, while `caller_data` is verified in 64 KiB chunks and kept file-backed via
-/// read-only `MAP_PRIVATE` (review 370 #2193).
+/// Maximum number of extent stores admitted in a legacy v6 snapshot (a PCI bus has 32 slots).
+const MAX_LEGACY_EXTENT_STORES: usize = 64;
+
+/// Decodes and verifies a legacy v6 snapshot whose `state_len > MAX_STATE_LEN`:
+/// 1. Pass 1 streams through the file under an explicit memory budget, validating structure,
+///    extent-store format limits (`virtio_extent::persist::MAX_STATE_BYTES`), trailing device
+///    state (`<= MAX_STATE_LEN`), and the full SHA-256 BEFORE allocating any large buffers.
+/// 2. Pass 2 loads each verified extent store (re-checking its per-store digest) and retains
+///    verified `caller_data` in owned memory (`<= MAX_STATE_LEN`) or a private, immutable,
+///    unlinked file mapping (`> MAX_STATE_LEN`) so external file mutations or truncations cannot
+///    corrupt or SIGBUS readers (review 370 #2193, review 371 #2205/#2206).
 fn open_legacy_state(
     file: &mut File,
     path: &Path,
@@ -1093,16 +1153,33 @@ fn open_legacy_state(
             Ok(crate::Disk { path, read_only: d.bool()?, unsafe_flushes: d.bool()?, id: d.str()? })
         })
         .collect::<Result<Vec<_>>>()?;
-    let n = d.count(4)?;
-    let extent_stores = (0..n)
-        .map(|_| {
-            let raw = d.bytes()?;
-            let mut state = virtio_extent::persist::State::decode(&raw)
-                .map_err(|e| Error::Snapshot(format!("the snapshot's extent store device: {e}")))?;
-            state.config.disk = d.bool()?;
-            Ok(state)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let store_count = d.u32()? as usize;
+    if store_count > MAX_LEGACY_EXTENT_STORES
+        || (store_count as u64).saturating_mul(5) > d.remaining
+    {
+        return Err(Error::Snapshot(
+            "the snapshot's state is damaged: a list is longer than the state".into(),
+        ));
+    }
+    let mut store_spans: Vec<(u64, usize, bool, [u8; 32])> = Vec::with_capacity(store_count);
+    for _ in 0..store_count {
+        let store_len = d.u32()? as u64;
+        if store_len > virtio_extent::persist::MAX_STATE_BYTES {
+            return Err(Error::Snapshot(format!(
+                "the snapshot's extent store device: {store_len} bytes exceeds maximum {}",
+                virtio_extent::persist::MAX_STATE_BYTES
+            )));
+        }
+        if store_len.checked_add(1).is_none_or(|need| need > d.remaining) {
+            return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
+        }
+        let store_off = (HEADER_LEN as u64)
+            .checked_add(d.read_total)
+            .ok_or_else(|| not_a_snapshot(path, "its header is damaged"))?;
+        let store_hash = d.skip_and_hash(store_len)?;
+        let disk = d.bool()?;
+        store_spans.push((store_off, store_len as usize, disk, store_hash));
+    }
     let caller_len = d.u32()? as u64;
     if caller_len > d.remaining {
         return Err(Error::Snapshot("the snapshot's state is damaged: it ends early".into()));
@@ -1114,7 +1191,7 @@ fn open_legacy_state(
     let caller_file_offset = (HEADER_LEN as u64)
         .checked_add(d.read_total)
         .ok_or_else(|| not_a_snapshot(path, "its header is damaged"))?;
-    d.skip_and_hash(caller_len)?;
+    let caller_hash = d.skip_and_hash(caller_len)?;
     let mut rest = vec![0u8; rest_len as usize];
     if !rest.is_empty() {
         d.budget_left = rest_len;
@@ -1123,9 +1200,43 @@ fn open_legacy_state(
     if d.hasher.finalize()[..] != *expected_hash {
         return Err(not_a_snapshot(path, "its state's checksum does not match"));
     }
+
+    // Pass 2: decode each verified extent store and retain verified caller_data privately.
+    let mut extent_stores = Vec::with_capacity(store_spans.len());
+    for (store_off, store_len, disk, store_hash) in store_spans {
+        let mut raw = vec![0u8; store_len];
+        file.read_exact_at(&mut raw, store_off)
+            .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
+        if Sha256::digest(&raw)[..] != store_hash {
+            return Err(not_a_snapshot(path, "its state's checksum does not match"));
+        }
+        let mut state = virtio_extent::persist::State::decode(&raw)
+            .map_err(|e| Error::Snapshot(format!("the snapshot's extent store device: {e}")))?;
+        state.config.disk = disk;
+        extent_stores.push(state);
+    }
+
     let caller_len_usize =
         usize::try_from(caller_len).map_err(|_| not_a_snapshot(path, "its header is damaged"))?;
-    let caller_data = CallerData::map_file(file, path, caller_file_offset, caller_len_usize)?;
+    let caller_data = if caller_len <= MAX_STATE_LEN {
+        let mut buf = vec![0u8; caller_len_usize];
+        if !buf.is_empty() {
+            file.read_exact_at(&mut buf, caller_file_offset)
+                .map_err(|_| not_a_snapshot(path, "it ends inside its state"))?;
+            if Sha256::digest(&buf)[..] != caller_hash {
+                return Err(not_a_snapshot(path, "its state's checksum does not match"));
+            }
+        }
+        CallerData::Owned(buf)
+    } else {
+        CallerData::copy_verified_private(
+            file,
+            path,
+            caller_file_offset,
+            caller_len_usize,
+            &caller_hash,
+        )?
+    };
     Ok((
         MachineHeader {
             cpu_fingerprint,

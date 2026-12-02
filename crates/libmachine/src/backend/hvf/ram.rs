@@ -819,12 +819,17 @@ fn mincore_runs(host: NonNull<u8>, mapped: impl Iterator<Item = Range<u64>>) -> 
         let mut start = range.start;
         while start < range.end {
             let end = (start + CHUNK).min(range.end);
-            let mut bits = vec![0u8; ((end - start) / page) as usize];
-            // SAFETY: Whole pages of the RAM's reservation, currently mapped RW; a byte each.
+            let chunk_len = end - start;
+            // `mincore` writes one byte per touched host page, including any partial trailing
+            // page when fixed RAM is sized in 4 KiB units (review 371 #2202).
+            let pages = chunk_len.div_ceil(page) as usize;
+            let mut bits = vec![0u8; pages];
+            // SAFETY: `start..end` lies within `host`'s RW mapping and `bits` has `ceil(len/page)`
+            // entries as `mincore` requires.
             let ret = unsafe {
                 libc::mincore(
                     host.as_ptr().add(start as usize).cast(),
-                    (end - start) as usize,
+                    chunk_len as usize,
                     bits.as_mut_ptr().cast(),
                 )
             };
@@ -836,9 +841,10 @@ fn mincore_runs(host: NonNull<u8>, mapped: impl Iterator<Item = Range<u64>>) -> 
                     continue;
                 }
                 let at = start + i as u64 * page;
+                let run_end = (at + page).min(end);
                 match runs.last_mut() {
-                    Some(run) if run.end == at => run.end += page,
-                    _ => runs.push(at..at + page),
+                    Some(run) if run.end == at => run.end = run_end,
+                    _ => runs.push(at..run_end),
                 }
             }
             start = end;
@@ -1027,5 +1033,22 @@ mod tests {
         .unwrap();
         assert_eq!(retry_seen, vec![(0x20000, 0x10000), (0x40000, 0x10000)]);
         assert!(unmapped.complement_in(0..0x50000).is_empty());
+    }
+
+    /// `mincore_runs` sizes its result buffer for a partial trailing host page and clips returned
+    /// runs to the logical RAM end (review 371 #2202).
+    #[test]
+    fn mincore_runs_handles_partial_final_host_page() {
+        let page = crate::sys::page_size() as u64;
+        let ram = GuestRam::reserve((page * 2) as usize).unwrap();
+        let logical_len = page + 4096.min(page - 1);
+        // Touch both the first full page and the partial trailing page.
+        // SAFETY: Within the reserved 2-page allocation.
+        unsafe {
+            ram.host().as_ptr().write(0x11);
+            ram.host().as_ptr().add(page as usize).write(0x22);
+        }
+        let runs = mincore_runs(ram.host(), std::iter::once(0..logical_len));
+        assert_eq!(runs, vec![0..logical_len]);
     }
 }

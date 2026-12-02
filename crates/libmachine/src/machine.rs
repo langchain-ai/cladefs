@@ -800,12 +800,25 @@ impl Machine {
         self.snapshot_quiesced(path, options, || Ok(()))
     }
 
-    /// [`snapshot_with`](Machine::snapshot_with), running `finish` once the snapshot state is
-    /// written while all devices remain quiesced, without exposing a raw host RAM pointer or
-    /// holding `GuestRam`'s lock across `finish`: for hole-aware persistence such as
+    /// [`snapshot_with`](Machine::snapshot_with), running `finish` while all devices remain
+    /// quiesced, without exposing a raw host RAM pointer or holding `GuestRam`'s lock across
+    /// `finish`: for hole-aware persistence such as
     /// [`MemoryBackend::persist`](crate::MemoryBackend::persist) that must wait for backend
-    /// remaps (review 367 #2166). Its failure fails the snapshot, dropping any extent snapshots
-    /// taken for it.
+    /// remaps (review 367 #2166).
+    ///
+    /// Staging and publication order (review 371 #2207, #2210):
+    /// - `SnapshotRam::Inline`: the inline file is staged beside `path` under the RAM lock, then
+    ///   `finish` runs, and `path` is published via `rename` only if `finish` succeeds.
+    /// - `SnapshotRam::File(ram_path)`: both `path` and `ram_path` are staged beside their
+    ///   destinations first, then `finish` runs, and both files are published (`ram_path` then
+    ///   `path`) only if `finish` succeeds.
+    /// - `SnapshotRam::Kept`: the state file is staged beside `path` first (failing early on
+    ///   unwritable directories), then `finish` runs without holding `GuestRam`'s lock, and
+    ///   `path` is published via `rename` only if `finish` succeeds.
+    ///
+    /// On callback or staging failure, staged temporary files are removed, existing files at
+    /// `path` (and `ram_path`) remain untouched, and extent snapshots taken for this call are
+    /// dropped.
     pub fn snapshot_quiesced<T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -822,10 +835,11 @@ impl Machine {
 
     /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
     /// and size while holding `GuestRam`'s read lock (no `Backing::None` holes permitted and no
-    /// concurrent remaps until `ram` returns; review 367 #2165). The snapshot state file is
-    /// published only after `ram` succeeds so a failed diff or scan never overwrites an existing
-    /// snapshot (review 370 #2191). Callers that remap RAM or wait for a memory backend persist
-    /// should use [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
+    /// concurrent remaps until `ram` returns; review 367 #2165). In all modes, target snapshot
+    /// files are staged beside their destinations before `ram` runs and published via `rename`
+    /// only after `ram` succeeds so a failure leaves existing files untouched (review 371 #2207,
+    /// #2210). Callers that remap RAM or wait for a memory backend persist should use
+    /// [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
     pub fn snapshot_with_ram<T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -842,10 +856,12 @@ impl Machine {
 
     /// Like [`snapshot_with_ram`](Machine::snapshot_with_ram), passing a [`LockedRam`](crate::LockedRam)
     /// proof token so callers can inspect private page runs and raw RAM bytes under the exact same
-    /// RAM lock that wrote any Full RAM file without recursively re-acquiring `GuestRam`'s lock
-    /// (review 370 #2191/#2192). `before_lock` runs after devices are quiesced and before
-    /// acquiring `GuestRam`'s lock so callers can read higher-order mutexes without lock-order
-    /// inversion.
+    /// RAM lock that staged any `SnapshotRam::File` RAM image without recursively re-acquiring
+    /// `GuestRam`'s lock (review 370 #2191/#2192). `before_lock` runs after devices are quiesced
+    /// and before acquiring `GuestRam`'s lock so callers can read higher-order mutexes without
+    /// lock-order inversion. Staging and publication follow the same two-phase guarantee as
+    /// [`snapshot_with_ram`](Machine::snapshot_with_ram): state (and RAM) files are staged beside
+    /// their destinations before `ram` runs, and published via `rename` only if `ram` succeeds.
     pub fn snapshot_with_locked_ram<P, T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -929,66 +945,74 @@ impl Machine {
             let prepared =
                 crate::snapshot::Prepared::new(&header, options.caller_data, &state, options.ram)?;
             match after {
-                SnapshotAfter::Quiesced(finish) => {
-                    match options.ram {
-                        crate::SnapshotRam::Inline => {
-                            mem.with_mapped_and_holes(|m, has_holes| {
-                                if has_holes {
-                                    return Err(Error::Snapshot(
-                                        "cannot write inline or split snapshot RAM while GuestRam \
-                                         has Backing::None holes"
-                                            .into(),
-                                    ));
-                                }
-                                prepared.write_inline(path, m)
-                            })??;
-                            finish().map_err(Error::Snapshot)
-                        }
-                        crate::SnapshotRam::File(ram_path) => {
-                            mem.with_mapped_and_holes(|m, has_holes| {
-                                if has_holes {
-                                    return Err(Error::Snapshot(
-                                        "cannot write inline or split snapshot RAM while GuestRam \
-                                         has Backing::None holes"
-                                            .into(),
-                                    ));
-                                }
-                                prepared.write_ram_file(ram_path, m)
-                            })??;
-                            let out = finish().map_err(Error::Snapshot)?;
-                            prepared.write_state_file(path)?;
-                            Ok(out)
-                        }
-                        crate::SnapshotRam::Kept => {
-                            // Run persist/finish before publishing the state file so a failure
-                            // leaves any previous snapshot intact (review 370 #2191).
-                            let out = finish().map_err(Error::Snapshot)?;
-                            prepared.write_state_file(path)?;
-                            Ok(out)
-                        }
+                SnapshotAfter::Quiesced(finish) => match options.ram {
+                    crate::SnapshotRam::Inline => {
+                        let staged = mem.with_mapped_and_holes(|m, has_holes| {
+                            if has_holes {
+                                return Err(Error::Snapshot(
+                                    "cannot write inline or split snapshot RAM while GuestRam has \
+                                     Backing::None holes"
+                                        .into(),
+                                ));
+                            }
+                            prepared.stage_inline(path, m)
+                        })??;
+                        let out = finish().map_err(Error::Snapshot)?;
+                        staged.publish()?;
+                        Ok(out)
                     }
-                }
+                    crate::SnapshotRam::File(ram_path) => {
+                        let staged_state = prepared.stage_state_file(path)?;
+                        let staged_ram = mem.with_mapped_and_holes(|m, has_holes| {
+                            if has_holes {
+                                return Err(Error::Snapshot(
+                                    "cannot write inline or split snapshot RAM while GuestRam has \
+                                     Backing::None holes"
+                                        .into(),
+                                ));
+                            }
+                            prepared.stage_ram_file(ram_path, m)
+                        })??;
+                        let out = finish().map_err(Error::Snapshot)?;
+                        staged_ram.publish()?;
+                        staged_state.publish()?;
+                        Ok(out)
+                    }
+                    crate::SnapshotRam::Kept => {
+                        // Stage the state file before invoking persist/finish so unwritable
+                        // state directories fail before mutating backend state, and publish only
+                        // after finish succeeds (review 370 #2191, review 371 #2207/#2208).
+                        let staged_state = prepared.stage_state_file(path)?;
+                        let out = finish().map_err(Error::Snapshot)?;
+                        staged_state.publish()?;
+                        Ok(out)
+                    }
+                },
                 SnapshotAfter::WithRam { before_lock, ram } => {
                     before_lock();
                     mem.with_mapped_and_locked_ram(|m, locked| match options.ram {
                         crate::SnapshotRam::Inline => {
+                            let staged = prepared.stage_inline(path, m)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            prepared.write_inline(path, m)?;
+                            staged.publish()?;
                             Ok(out)
                         }
                         crate::SnapshotRam::File(ram_path) => {
-                            // Write Full RAM and compute caller baseline under the exact same RAM
-                            // lock before publishing the state file (review 370 #2192).
-                            prepared.write_ram_file(ram_path, m)?;
+                            // Stage state + Full RAM and compute caller baseline under ONE
+                            // continuous RAM lock before publishing (review 370 #2192, review 371 #2207).
+                            let staged_state = prepared.stage_state_file(path)?;
+                            let staged_ram = prepared.stage_ram_file(ram_path, m)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            prepared.write_state_file(path)?;
+                            staged_ram.publish()?;
+                            staged_state.publish()?;
                             Ok(out)
                         }
                         crate::SnapshotRam::Kept => {
-                            // Run Diff/scan under the RAM lock before publishing the state file
-                            // so a failure never overwrites an existing state file (review 370 #2191).
+                            // Stage the state file BEFORE running Diff/scan so an unwritable
+                            // state directory fails before any diff file is published (review 371 #2207).
+                            let staged_state = prepared.stage_state_file(path)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            prepared.write_state_file(path)?;
+                            staged_state.publish()?;
                             Ok(out)
                         }
                     })?

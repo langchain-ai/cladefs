@@ -386,8 +386,65 @@ fn genuine_legacy_v6_snapshot_over_max_state_len_stays_readable() {
     write_crafted_snapshot(&path, &hdr, b"tail", 0);
 
     let opened = Snapshot::open_without_ram(&path).unwrap();
+    // Truncating and overwriting the original snapshot file must NOT corrupt or SIGBUS the
+    // opened snapshot's verified legacy `caller_data` (review 371 #2206).
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&path, b"truncated").unwrap();
     assert_eq!(opened.caller_data().len(), (MAX_STATE_LEN as usize) + 4096);
     assert!(opened.caller_data().iter().all(|&b| b == 0x42));
+    assert_eq!(opened.state.as_slice(), b"tail");
+}
+
+/// Genuine older version 6 snapshots whose extent mapping table exceeded `MAX_STATE_LEN` (16 MiB)
+/// while staying within `virtio_extent::persist::MAX_STATE_BYTES` (64 MiB) remain readable even
+/// with empty `caller_data` (review 371 #2205).
+#[test]
+fn genuine_legacy_v6_snapshot_with_large_extent_table_stays_readable() {
+    let dir = Dir::new("legacy-large-extent-v6");
+    let path = dir.0.join("legacy-extent.snap");
+    let mut hdr = header(4 << 20);
+    // ~450_000 mappings -> ~19.8 MiB (> 16 MiB MAX_STATE_LEN, < 64 MiB MAX_STATE_BYTES).
+    let mappings = vec![
+        virtio_extent::persist::MappingState {
+            window_offset: 0,
+            len: 4096,
+            contents: virtio_extent::persist::MappingContentsState::Extent {
+                cell: 1,
+                sequence: 1,
+                offset: 0,
+            },
+        };
+        450_000
+    ];
+    hdr.extent_stores.push(virtio_extent::persist::State {
+        config: virtio_extent::persist::ConfigState {
+            id: "dev0".into(),
+            tag: "root".into(),
+            path_on_host: "cell:1:1".into(),
+            capacity: 1 << 30,
+            dax_window_size: Some(1 << 30),
+            dax_private_max_bytes: None,
+            cladefsd_socket: "/tmp/cladefsd.sock".into(),
+            cache_type: virtio_extent::CacheType::Writeback,
+            stream: None,
+            disk: true,
+        },
+        window_addr: Some(0x1_0000_0000),
+        target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+            tenant: 1,
+            cell: 1,
+            version: 1,
+        }),
+        mappings,
+        frozen: true,
+    });
+    write_crafted_snapshot(&path, &hdr, b"tail", 0);
+
+    let opened = Snapshot::open_without_ram(&path).unwrap();
+    assert_eq!(opened.machine.extent_stores.len(), 1);
+    assert_eq!(opened.machine.extent_stores[0].mappings.len(), 450_000);
+    assert!(opened.machine.extent_stores[0].config.disk);
+    assert!(opened.caller_data().is_empty());
     assert_eq!(opened.state.as_slice(), b"tail");
 }
 
