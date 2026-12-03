@@ -1391,4 +1391,66 @@ async fn open_ephemeral_rejects_corrupt_punch_overlapping_live_extent_or_past_da
     bad.punch = vec![(clean.through.unwrap() + 1, 0, BLOCK as u64)];
     let err = try_reopen(bad).expect_err("punch past checkpoint.through must be rejected");
     assert!(format!("{err:#}").contains("exceeds through"), "{err:#}");
+
+    // 5. Review 469 #2967: a `pending_unlinks` segment (unreferenced, remove failed on reopen)
+    // must NOT be punched during recovery even if `checkpoint.punch` carries an out-of-bounds
+    // range for it; its unlink is retried on the next checkpoint instead.
+    #[derive(Clone)]
+    struct FailRemoveSegDir(MemDir);
+    impl crate::Dir for FailRemoveSegDir {
+        type File = <MemDir as crate::Dir>::File;
+        fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            self.0.create(path, data)
+        }
+        fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            self.0.open(path, data)
+        }
+        fn create_dir(&self, path: &str) -> std::io::Result<()> {
+            self.0.create_dir(path)
+        }
+        fn remove(&self, path: &str) -> std::io::Result<()> {
+            if path == segment_path(SegmentId { cell: CHILD.id, number: 0 }) {
+                return Err(std::io::Error::other("injected segment 0 remove failure"));
+            }
+            self.0.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.0.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.0.link(from, to)
+        }
+        fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+            self.0.list(path)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.replace(path, bytes)
+        }
+        fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+            self.0.sync_dir(path)
+        }
+        fn barrier(&self) -> std::io::Result<()> {
+            self.0.barrier()
+        }
+    }
+
+    let mut pending_ckpt = clean.clone();
+    // Free all extents of segment 0 in the checkpoint so `open_ephemeral` tries to unlink it
+    // (failing under `FailRemoveSegDir`), placing segment 0 into `pending_unlinks`, while keeping
+    // a punch past its data_len in `checkpoint.punch`.
+    pending_ckpt.own.retain(|(id, _)| id.sequence >= 4);
+    pending_ckpt.punch = vec![(0, 4 * BLOCK as u64, BLOCK as u64)];
+    pending_ckpt.write(&dir, bucket_cell::testing::encrypting(CHILD)).unwrap();
+
+    let alloc_pending_before = allocated(&dir, 0);
+    let recovering = LocalCell::recover_unmade(FailRemoveSegDir(dir.clone())).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let reopened = recovering.open_ephemeral(options, opening).unwrap();
+    assert_eq!(
+        allocated(&dir, 0),
+        alloc_pending_before,
+        "pending_unlinks segment must not be punched during recovery"
+    );
+    drop(reopened);
 }

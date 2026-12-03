@@ -883,10 +883,13 @@ impl<D: Dir> Recovering<D> {
         // What its last checkpoint gave back, again: a crash may have cut it short. Coalesce per
         // segment and sync each affected segment before retiring its runs; retain any run whose
         // punch or sync failed so the next checkpoint keeps trying (board 5432, review 460 #2925).
+        // Skip segments not in `tracked_nums` (including `pending_unlinks`, which are already
+        // unreferenced and retried for whole-file unlink at the next checkpoint) so recovery never
+        // punches a segment whose frame `data_len` was not validated above (review 469 #2967).
         let mut unpunched = BTreeSet::new();
         for (number, runs) in coalesce_intervals(checkpoint.punch.iter().copied()) {
             let seg = segment(number);
-            if !tracked_nums.contains(&number) && !pending_unlinks.contains(&number) {
+            if !tracked_nums.contains(&number) {
                 continue;
             }
             let runs: Vec<(u64, u64)> =

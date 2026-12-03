@@ -165,6 +165,23 @@ pub(super) async fn boot_embedded(
         crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
     }
 
+    // Prepare peer routing (`ask_peers_on`, `serving_peers_on`) BEFORE opening control or HTTP
+    // listeners so `SetPeers` / `OpenCell` never race peer initialization and peer startup errors
+    // fail before control is served, while deferring the peer accept loop until after the rest of
+    // boot finishes (board 5390, review 469 #2966).
+    let prepared_peers = match &config.peers.address {
+        Some(address) => {
+            let listening =
+                listen(address).with_context(|| format!("serving peers at {address}"))?;
+            Some(
+                crate::peers::prepare_on(daemon, address, listening, &config.peers.peers)
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            )
+        }
+        None => None,
+    };
+
     if let Some(control) = &config.daemon.control_socket {
         let tenants = match &config.daemon.tenants_dir {
             Some(dir) => dir.clone(),
@@ -178,13 +195,9 @@ pub(super) async fn boot_embedded(
     #[cfg(not(madsim))]
     crate::http::start_on(daemon, &config.telemetry)?;
 
-    // Start serving peer RPCs and polling cluster events only after all host settings, disks,
-    // governor, control socket, and HTTP endpoints are configured (board 5390).
-    if let Some(address) = &config.peers.address {
-        let listening = listen(address).with_context(|| format!("serving peers at {address}"))?;
-        crate::peers::start_on(daemon, address, listening, &config.peers.peers)
-            .await
-            .map_err(anyhow::Error::msg)?;
+    // Start accepting peer RPCs and polling cluster events only after control and HTTP are ready.
+    if let Some(peers) = prepared_peers {
+        peers.serve().map_err(anyhow::Error::msg)?;
     }
 
     crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
@@ -502,6 +515,57 @@ mod tests {
             cladefs_core::bucket::upload_memory_on(&daemon.host).budget,
             256 << 20,
             "configured upload_memory budget must take effect"
+        );
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Review 469 #2966: peer preparation runs before `serve_control` so a peer configuration
+    /// failure aborts `boot_embedded` without leaving a control listener running, and releases
+    /// the bound peer listener cleanly.
+    #[cfg(not(madsim))]
+    #[test]
+    fn boot_fails_before_serving_control_when_peer_prepare_fails() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+        let control_sock = dir.path().join("control.sock");
+
+        let url = "memory:///boot-5390-peer-fail";
+        let daemon = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, bucket);
+
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.daemon.token = Some(1);
+        config.daemon.control_socket = Some(control_sock.clone());
+        config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+        config.disk.part_cache = false;
+        config.peers.address = Some("127.0.0.1:0".to_owned());
+        config.kms.master_key_file = Some(key_path);
+        config.disks.push(cladefs_config::DiskEntryConfig {
+            id: Some("disk-0".to_owned()),
+            path: disk_dir,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_config::PlacementSpec::default(),
+        });
+
+        let err = daemon
+            .block_on(boot_embedded(&daemon, config))
+            .expect_err("peers.address without part_cache/credentials must fail boot");
+        assert!(format!("{err:#}").contains("serving peers"), "unexpected error: {err:#}");
+        assert!(
+            !control_sock.exists(),
+            "control socket must not be bound before peer preparation succeeds"
         );
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }

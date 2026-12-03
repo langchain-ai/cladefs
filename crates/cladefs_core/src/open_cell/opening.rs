@@ -474,6 +474,8 @@ impl OpenCell {
             fetcher,
             closed: false,
             incarnation: node_local::Incarnation::now(),
+            #[cfg(test)]
+            before_made_version: std::sync::Mutex::new(None),
             on_close: Default::default(),
         })
     }

@@ -3066,14 +3066,34 @@ async fn concurrent_make_version_preserves_versions_made_and_writer_fork_respect
     write(&writer, extent, 0, &pattern(11, BLOCK)).await.unwrap();
     writer.commit(None).await.unwrap();
 
-    // Create MAX_VERSIONS - 2 versions, then race two concurrent `make_version(None)` calls:
-    // both succeed and BOTH must remain registered in `VERSIONS_MADE`.
+    // Create MAX_VERSIONS - 2 versions, then race two concurrent `make_version(None)` tasks with
+    // Task 1 paused right between sampling `self.versions()` and calling `made_version_on`
+    // (board 15829, review 469 #2971): because `made_version_on` runs inside `at_rest` under
+    // `opening.write`, Task 2 must stay blocked until Task 1 registers `id1` (if registration
+    // ran outside `opening.write`, Task 2 would complete first and Task 1's stale snapshot would
+    // prune `id2` from `VERSIONS_MADE`).
     for _ in 0..(bucket_cell::layout::MAX_VERSIONS - 2) {
         writer.make_version(None).await.unwrap();
     }
-    let (r1, r2) = tokio::join!(writer.make_version(None), writer.make_version(None));
-    let id1 = r1.unwrap();
-    let id2 = r2.unwrap();
+    let writer = Arc::new(writer);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *writer.before_made_version.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+    let w1 = Arc::clone(&writer);
+    let t1 = tokio::spawn(async move { w1.make_version(None).await });
+    entered_rx.await.unwrap();
+
+    let w2 = Arc::clone(&writer);
+    let mut t2 = tokio::spawn(async move { w2.make_version(None).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut t2).await.is_err(),
+        "second make_version must stay serialized behind the first maker's made_version_on"
+    );
+    let _ = proceed_tx.send(());
+
+    let id1 = t1.await.unwrap().unwrap();
+    let id2 = t2.await.unwrap().unwrap();
     assert_eq!(
         writer.versions().await.len(),
         bucket_cell::layout::MAX_VERSIONS,
@@ -3109,5 +3129,5 @@ async fn concurrent_make_version_preserves_versions_made_and_writer_fork_respect
         bucket_cell::layout::MAX_VERSIONS,
         "refused writer forks must not leave scratch versions behind"
     );
-    writer.close().await;
+    Arc::try_unwrap(writer).ok().expect("only test holds writer").close().await;
 }

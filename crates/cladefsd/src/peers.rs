@@ -215,22 +215,65 @@ pub(super) struct PartsServed {
     from_bucket: AtomicU64,
 }
 
-/// Has `daemon` serve the hosts sharing its bucket, at `address` (`CLADEFSD_PEER_ADDRESS`),
-/// on `listening`, bound there (or, under madsim, its address on the simulated network), and its
-/// cells' fetchers ask them, `peers` at first (`CLADEFSD_PEERS`), for the parts they own: before
-/// any cell opens. It needs the host's part cache, which keeps what it serves.
-pub(super) async fn start_on(
+/// Peer setup prepared by [`prepare_on`] and ready for [`Prepared::serve`] to spawn its accept
+/// loop and abandoned-migration reaper once the rest of daemon boot finishes (board 5390, review
+/// 469 #2966). Dropping a [`Prepared`] before [`Prepared::serve`] closes the bound listener before
+/// releasing its `accepting_work` guard.
+pub(super) struct Prepared(Option<PreparedReady>);
+
+struct PreparedReady {
+    daemon: Arc<Daemon>,
+    server: Server,
+    /// Tuple `(listening, accepting)` drops the listener BEFORE releasing `accepting` on drop.
+    bound: (Listening, crate::drain::Doing),
+    runtime: tokio::runtime::Handle,
+}
+
+impl Prepared {
+    /// Spawns the peer gRPC accept loop and abandoned-migration reaper for a prepared peer server.
+    pub(super) fn serve(self) -> Result<(), String> {
+        let Some(PreparedReady { daemon, server, bound, runtime }) = self.0 else {
+            return Ok(());
+        };
+        let failed = |what: &str| format!("serving peers: {what}");
+        // cladefs: on `daemon`'s consolidated runtime, or under madsim a task (`super::run`,
+        // doc-24 step 12). An accept that fails for good, the listener's, stops the daemon, saying
+        // so (board 8573).
+        let serving = crate::run::service(&daemon, "cladefsd peers", move || async move {
+            let (listening, accepting) = bound;
+            if let Err(err) = serve(listening, server, Some(accepting)).await {
+                log::error!("cladefsd: serving peers: {err}");
+                std::process::exit(1);
+            }
+        });
+        serving.map_err(|err| failed(&err.to_string()))?;
+        // cladefs: the migrations to it their sources abandoned, given up (board 5734, board
+        // 11369): always spawned whenever peers are served, for both ephemeral and bucket-backed
+        // migrations. Supervised: its panic aborts the daemon, which would keep them for ever
+        // (board 9414).
+        let idle = crate::migration::idle_on(&daemon);
+        let reaping = crate::migration::target::reap(Arc::clone(&daemon), idle);
+        drop(runtime.spawn(crate::run::supervising(REAPING, reaping)));
+        Ok(())
+    }
+}
+
+/// Validates peer configuration, resolves the bucket region, and installs peer routing on `daemon`
+/// (`ask_peers_on`, `serving_peers_on`) without starting the peer accept loop yet. Call before
+/// opening control or HTTP listeners so `SetPeers` and `OpenCell` never race peer initialization,
+/// and then call [`Prepared::serve`] once the rest of boot succeeds (board 5390, review 469 #2966).
+pub(super) async fn prepare_on(
     daemon: &Arc<Daemon>,
     address: &str,
     listening: Listening,
     peers: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Result<(), String> {
+) -> Result<Prepared, String> {
     // Register listener ownership synchronously in `accepting_work` before any `.await` so
     // `drain_daemon` cannot observe zero listeners and finish while startup holds the bound port
     // (review 460 #2921, review 463 #2953). Tuple `(listening, accepting)` drops the listener
     // BEFORE releasing `accepting` on every error, cancellation, or early-drain exit.
     let Some((accepting, listening)) = daemon.accepting_work.begin_with(daemon, listening) else {
-        return Ok(());
+        return Ok(Prepared(None));
     };
     let bound = (listening, accepting);
     let peers: Vec<String> = peers.into_iter().map(|peer| peer.as_ref().to_owned()).collect();
@@ -257,7 +300,7 @@ pub(super) async fn start_on(
         biased;
         () = crate::drain::started(daemon) => {
             drop(bound);
-            return Ok(());
+            return Ok(Prepared(None));
         }
         region = cladefs_core::bucket::peers::region(&*bucket) => region,
     };
@@ -274,24 +317,20 @@ pub(super) async fn start_on(
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, serving };
     #[cfg(not(madsim))]
     bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
-    // cladefs: on `daemon`'s consolidated runtime, or under madsim a task (`super::run`, doc-24
-    // step 12). An accept that fails for good, the listener's, stops the daemon, saying so (board
-    // 8573).
-    let serving = crate::run::service(daemon, "cladefsd peers", move || async move {
-        let (listening, accepting) = bound;
-        if let Err(err) = serve(listening, server, Some(accepting)).await {
-            log::error!("cladefsd: serving peers: {err}");
-            std::process::exit(1);
-        }
-    });
-    serving.map_err(|err| failed(&err.to_string()))?;
-    // cladefs: the migrations to it their sources abandoned, given up (board 5734, board 11369):
-    // always spawned whenever peers are served, for both ephemeral and bucket-backed migrations.
-    // Supervised: its panic aborts the daemon, which would keep them for ever (board 9414).
-    let idle = crate::migration::idle_on(daemon);
-    let reaping = crate::migration::target::reap(Arc::clone(daemon), idle);
-    drop(runtime.spawn(crate::run::supervising(REAPING, reaping)));
-    Ok(())
+    Ok(Prepared(Some(PreparedReady { daemon: Arc::clone(daemon), server, bound, runtime })))
+}
+
+/// Has `daemon` serve the hosts sharing its bucket, at `address` (`CLADEFSD_PEER_ADDRESS`),
+/// on `listening`, bound there (or, under madsim, its address on the simulated network), and its
+/// cells' fetchers ask them, `peers` at first (`CLADEFSD_PEERS`), for the parts they own: before
+/// any cell opens. It needs the host's part cache, which keeps what it serves.
+pub(super) async fn start_on(
+    daemon: &Arc<Daemon>,
+    address: &str,
+    listening: Listening,
+    peers: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<(), String> {
+    prepare_on(daemon, address, listening, peers).await?.serve()
 }
 
 /// Has the process's default daemon serve the hosts sharing its bucket ([`start_on`]).

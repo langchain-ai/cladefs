@@ -552,6 +552,23 @@ impl Footprint {
         file.grow(self, len);
     }
 
+    /// Ensures `path` is counted for at least `len` bytes without shrinking any larger charge
+    /// already tracked for it (used when a failed `replace` cannot inspect its temporary file;
+    /// board 5448, review 469 #2969).
+    pub(crate) fn at_least(&self, path: &str, len: u64) {
+        let mut opened = self.opened.lock().unwrap();
+        let file = match opened.files.get(path) {
+            Some(existing) => existing.clone(),
+            None => {
+                let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
+                self.name(&mut opened, path, &file);
+                file
+            }
+        };
+        drop(opened);
+        file.grow(self, len);
+    }
+
     /// The directory at `path` made.
     pub(crate) fn made_dir(&self, path: &str) {
         let mut opened = self.opened.lock().unwrap();
@@ -1876,6 +1893,100 @@ mod tests {
             dir.footprint().bytes(),
             before,
             "failed replace must not drift footprint accounting"
+        );
+
+        // Review 469 #2968: concurrent `DiskDir::replace` calls on the same path serialize cleanly.
+        let raw = Arc::new(crate::dir::DiskDir::new_on(&host, &cell).unwrap());
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let raw = Arc::clone(&raw);
+                std::thread::spawn(move || {
+                    let payload = vec![i as u8; GRANULE as usize];
+                    for _ in 0..32 {
+                        raw.replace("shared", &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(!cell.join("shared.new").exists());
+
+        // Review 469 #2970: `MemDir` does not stage through `{path}.new`, so `Metered::replace`
+        // on `MemDir` must keep counting a surviving `store.new` file.
+        let mem = crate::MemDir::new();
+        let mem_fp = Footprint::new(None, None);
+        let metered_mem = crate::Metered::over(mem, mem_fp).unwrap();
+        let kept_new = metered_mem.create("store.new", false).unwrap();
+        kept_new.write_at(&vec![0xCC; 2 * GRANULE as usize], 0).unwrap();
+        drop(kept_new);
+        assert_eq!(metered_mem.footprint().bytes(), 2 * GRANULE);
+        metered_mem.replace("store", b"fresh").unwrap();
+        assert_eq!(
+            metered_mem.footprint().bytes(),
+            3 * GRANULE,
+            "MemDir replace must preserve a surviving store.new charge"
+        );
+        // Opening `store.new` again must find it still tracked in the footprint (no debug_assert).
+        let reopened = metered_mem.open("store.new", false).unwrap();
+        assert_eq!(reopened.size().unwrap(), 2 * GRANULE);
+
+        // Review 469 #2969: if `replace` fails AND inspecting `{path}.new` also returns an I/O
+        // error, `Metered::replace` keeps a conservative charge of at least `bytes.len()` without
+        // shrinking an already-larger charge.
+        struct FailReplaceAndOpen(crate::MemDir);
+        impl Dir for FailReplaceAndOpen {
+            type File = <crate::MemDir as Dir>::File;
+            fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                self.0.create(path, data)
+            }
+            fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                if path.ends_with(".new") {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                self.0.open(path, data)
+            }
+            fn remove(&self, path: &str) -> io::Result<()> {
+                self.0.remove(path)
+            }
+            fn replace(&self, _path: &str, _bytes: &[u8]) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn replace_temp(&self, path: &str) -> Option<String> {
+                Some(format!("{path}.new"))
+            }
+            fn create_dir(&self, path: &str) -> io::Result<()> {
+                self.0.create_dir(path)
+            }
+            fn list(&self, path: &str) -> io::Result<Vec<String>> {
+                self.0.list(path)
+            }
+            fn entries(&self) -> io::Result<Vec<DirFile>> {
+                self.0.entries()
+            }
+            fn sync_dir(&self, path: &str) -> io::Result<()> {
+                self.0.sync_dir(path)
+            }
+            fn barrier(&self) -> io::Result<()> {
+                self.0.barrier()
+            }
+        }
+        let fail_fp = Footprint::new(None, None);
+        let metered_fail =
+            crate::Metered::over(FailReplaceAndOpen(crate::MemDir::new()), fail_fp).unwrap();
+        assert!(metered_fail.replace("store", &vec![0xDD; 3 * GRANULE as usize]).is_err());
+        assert_eq!(
+            metered_fail.footprint().bytes(),
+            3 * GRANULE,
+            "failed replace with unreadable .new must conservatively charge bytes.len()"
+        );
+        // A subsequent smaller failed replace must not shrink the existing conservative charge.
+        assert!(metered_fail.replace("store", &vec![0xEE; GRANULE as usize]).is_err());
+        assert_eq!(
+            metered_fail.footprint().bytes(),
+            3 * GRANULE,
+            "smaller failed replace must not shrink an existing conservative .new charge"
         );
     }
 }

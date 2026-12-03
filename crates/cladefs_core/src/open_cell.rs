@@ -276,6 +276,13 @@ pub struct OpenCell {
     /// cladefs: what reads its extents whose data is in the bucket: of the bucket its uploader
     /// keeps the cell in, keeping what it fetches in the host's cache, if it has one.
     fetcher: Arc<crate::bucket::HostFetcher>,
+    /// Test hook: if set, the next [`OpenCell::make_version`] call signals `entered` and awaits
+    /// `proceed` right between sampling `self.versions()` and calling `host_cell::made_version_on`
+    /// (board 15829, review 469 #2971).
+    #[cfg(test)]
+    before_made_version: std::sync::Mutex<
+        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    >,
     /// cladefs: invoked once after all other fields of this open cell have dropped (board 8237,
     /// board 11701): last field so its `Drop` runs after `local` and `uploader` are closed.
     on_close: OnClose,
@@ -2238,10 +2245,21 @@ impl OpenCell {
             self.within_versions(keep_last).await?;
             let id = self.commit_version(&admitted, keep_last, true).await?;
             let named = self.versions().await.into_iter().map(|version| version.id).collect();
+            #[cfg(test)]
+            self.pause_before_made_version().await;
             host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
             Ok(id)
         })
         .await
+    }
+
+    #[cfg(test)]
+    async fn pause_before_made_version(&self) {
+        let hook = self.before_made_version.lock().unwrap().take();
+        if let Some((entered, proceed)) = hook {
+            let _ = entered.send(());
+            let _ = proceed.await;
+        }
     }
 
     /// cladefs: `Ok` if a version, keeping the newest `keep_last` if given, leaves the cell within

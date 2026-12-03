@@ -119,6 +119,14 @@ pub trait Dir: Send + Sync + 'static {
     /// files are written by: its description, and cladefs's own, each synced so.
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
 
+    /// cladefs: temporary sibling path that [`Dir::replace`] creates and renames over `path`, if
+    /// this directory stages replacements through a temporary file (`Some("{path}.new")` for
+    /// [`DiskDir`]; `None` for in-memory directories that replace `path` directly without touching
+    /// `{path}.new`; board 5448, review 469 #2970).
+    fn replace_temp(&self, _path: &str) -> Option<String> {
+        None
+    }
+
     /// Creates the directory at `path`.
     fn create_dir(&self, path: &str) -> io::Result<()>;
 
@@ -351,6 +359,9 @@ pub struct DiskDir {
     disk: Arc<bucket_cell::host_disk::HostDisk>,
     /// cladefs: its durability's deferral, if its maker defers it ([`crate::defer_durability`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
+    /// Serializes [`DiskDir::replace`] calls on this handle so two concurrent writers cannot
+    /// collide on `{path}.new` (review 469 #2968).
+    replacing: Mutex<()>,
 }
 
 impl DiskDir {
@@ -362,7 +373,15 @@ impl DiskDir {
         let id = (metadata.dev(), metadata.ino());
         let disk = bucket_cell::host_disk::HostDisk::of_on(host.bucket(), path)?;
         let deferral = crate::deferral::of_on(host, path);
-        Ok(Self { host: Arc::clone(host), path: path.to_owned(), handle, id, disk, deferral })
+        Ok(Self {
+            host: Arc::clone(host),
+            path: path.to_owned(),
+            handle,
+            id,
+            disk,
+            deferral,
+            replacing: Mutex::new(()),
+        })
     }
 
     /// The directory at `path` on the process's default host outside `madsim`
@@ -462,15 +481,22 @@ impl Dir for DiskDir {
         Ok(found)
     }
 
+    fn replace_temp(&self, path: &str) -> Option<String> {
+        Some(format!("{path}.new"))
+    }
+
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let _replacing = self.replacing.lock().unwrap();
         let new = format!("{path}.new");
         // One a write that stopped left.
         match host_fs::remove_file(self.path.join(&new)) {
             Err(err) if !not_found(&err) => return Err(err),
             _ => {}
         }
+        // Only clean up `&new` after `create` succeeds so an `AlreadyExists` error from another
+        // concurrent handle can never unlink that writer's temporary file (review 469 #2968).
+        let file = self.create(&new, false)?;
         let replaced = (|| -> io::Result<()> {
-            let file = self.create(&new, false)?;
             file.write_at(bytes, 0)?;
             file.sync()?;
             let _renaming = self.renaming();
@@ -761,6 +787,10 @@ macro_rules! delegate_dir_passthrough {
 
         fn unclaim(&self) {
             self.shared.dir.unclaim()
+        }
+
+        fn replace_temp(&self, path: &str) -> Option<String> {
+            self.shared.dir.replace_temp(path)
         }
     };
 }
