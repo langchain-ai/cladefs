@@ -10,65 +10,107 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use libmachine_agent::{ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
+use libmachine_agent::{EAGAIN, ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
 
 /// The most out-of-order out-of-band signal sequence numbers kept above the
-/// contiguous watermark per command before advancing the watermark past the
-/// oldest abandoned gap.
+/// contiguous prefix per command before evicting the oldest entry above the
+/// confirmed prefix into the indeterminate window.
 const MAX_PENDING_SIGNALS: usize = 4096;
+
+/// Classification of an incoming out-of-band signal sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignalSeqStatus {
+    /// Confirmed never delivered: caller should deliver the signal and then
+    /// call [`SignalSeqs::record_delivered`].
+    New,
+    /// Confirmed already delivered: caller should reply `Done` without
+    /// re-delivering.
+    Duplicate,
+}
 
 /// Tracks out-of-band signal sequence numbers (`seq >= 1`) delivered to one
 /// command so retries across vsock resets deliver each signal at most once
-/// while concurrent out-of-order signals each deliver once, and an abandoned
-/// request gap can never permanently disable later signals such as `SIGKILL`
-/// (board 13561, review 449 #2866).
+/// while concurrent out-of-order signals each deliver once (board 13561).
+///
+/// Separates the confirmed contiguous prefix (`contiguous`, where every
+/// `1..=contiguous` was actually delivered) from the evicted floor
+/// (`evicted_below >= contiguous`, which advances past abandoned gaps so a lost
+/// request can never permanently block later signals like `SIGKILL`, review 449
+/// #2866). Any sequence in `(contiguous + 1)..=evicted_below` is indeterminate
+/// and returns `Err(EAGAIN)` rather than falsely acknowledging `Done` without
+/// delivery (review 454 #2904).
 #[derive(Debug, Default)]
 pub(crate) struct SignalSeqs {
-    watermark: u64,
+    /// Every sequence `1..=contiguous` was confirmed delivered.
+    contiguous: u64,
+    /// Evicted floor (`>= contiguous`): sequences in
+    /// `(contiguous + 1)..=evicted_below` fell behind the bounded dedup window
+    /// without being confirmed delivered, so they return `EAGAIN` instead of
+    /// `Duplicate`.
+    evicted_below: u64,
+    /// Confirmed delivered sequences strictly greater than `evicted_below`,
+    /// bounded to at most [`MAX_PENDING_SIGNALS`] entries.
     above: BTreeSet<u64>,
 }
 
 impl SignalSeqs {
-    /// Returns `Ok(true)` if `seq` was already delivered (duplicate retry),
-    /// `Ok(false)` if `seq` has not been delivered yet, or `Err(EPROTO)` for
-    /// `seq == 0`.
-    pub(crate) fn seen(&self, seq: u64) -> Result<bool, i32> {
+    /// Classifies `seq`:
+    /// - `Err(EPROTO)` for `seq == 0`,
+    /// - `Ok(Duplicate)` when confirmed delivered (`seq <= contiguous` or in `above`),
+    /// - `Err(EAGAIN)` when indeterminate (`contiguous < seq <= evicted_below`),
+    /// - `Ok(New)` when fresh (`seq > evicted_below` and not in `above`).
+    pub(crate) fn check(&self, seq: u64) -> Result<SignalSeqStatus, i32> {
         if seq == 0 {
             return Err(EPROTO);
         }
-        Ok(seq <= self.watermark || self.above.contains(&seq))
+        if seq <= self.contiguous || self.above.contains(&seq) {
+            return Ok(SignalSeqStatus::Duplicate);
+        }
+        if seq <= self.evicted_below {
+            return Err(EAGAIN);
+        }
+        Ok(SignalSeqStatus::New)
     }
 
-    /// Records `seq` as delivered, keeping `above` bounded to
-    /// `MAX_PENDING_SIGNALS` by advancing `watermark` past the oldest
-    /// abandoned gap when newer signals fill the window (review 449 #2866).
+    /// Records `seq` as confirmed delivered, keeping `above` bounded to
+    /// [`MAX_PENDING_SIGNALS`] by evicting only the single oldest entry into
+    /// `evicted_below` when full so newer signals remain deduplicable and
+    /// unconfirmed gaps never masquerade as delivered (review 449 #2866,
+    /// review 454 #2904).
     pub(crate) fn record_delivered(&mut self, seq: u64) {
-        if seq == 0 || seq <= self.watermark || self.above.contains(&seq) {
+        if seq == 0 || seq <= self.contiguous || self.above.contains(&seq) {
             return;
         }
-        if seq == self.watermark.saturating_add(1) {
-            self.watermark = seq;
-            self.collapse();
+        if seq == self.contiguous.saturating_add(1) && self.evicted_below == self.contiguous {
+            self.contiguous = seq;
+            self.evicted_below = seq;
+            self.collapse_contiguous();
+            return;
+        }
+        if seq <= self.evicted_below {
             return;
         }
         if self.above.len() >= MAX_PENDING_SIGNALS
             && let Some(first) = self.above.pop_first()
         {
-            self.watermark = first;
-            self.collapse();
-            if seq <= self.watermark {
+            self.evicted_below = self.evicted_below.max(first);
+            if seq <= self.evicted_below {
                 return;
             }
         }
         self.above.insert(seq);
-        self.collapse();
+        self.collapse_contiguous();
     }
 
-    fn collapse(&mut self) {
+    fn collapse_contiguous(&mut self) {
+        if self.evicted_below != self.contiguous {
+            return;
+        }
         while let Some(&first) = self.above.first() {
-            if first == self.watermark.saturating_add(1) {
+            if first == self.contiguous.saturating_add(1) {
                 self.above.pop_first();
-                self.watermark = first;
+                self.contiguous = first;
+                self.evicted_below = first;
             } else {
                 break;
             }
@@ -267,57 +309,70 @@ mod tests {
     #[test]
     fn signal_seqs_deduplicate_retries_and_allow_out_of_order() {
         let mut s = SignalSeqs::default();
-        assert_eq!(s.seen(0), Err(EPROTO));
-        assert_eq!(s.seen(1), Ok(false));
+        assert_eq!(s.check(0), Err(EPROTO));
+        assert_eq!(s.check(1), Ok(SignalSeqStatus::New));
         s.record_delivered(1);
-        assert_eq!(s.seen(1), Ok(true), "retry of 1 is deduplicated");
-        // Out-of-order 3 then 2 both deliver once, then advance watermark past 3.
-        assert_eq!(s.seen(3), Ok(false));
+        assert_eq!(s.check(1), Ok(SignalSeqStatus::Duplicate), "retry of 1 is deduplicated");
+        // Out-of-order 3 then 2 both deliver once, then advance contiguous prefix past 3.
+        assert_eq!(s.check(3), Ok(SignalSeqStatus::New));
         s.record_delivered(3);
-        assert_eq!(s.seen(3), Ok(true));
-        assert_eq!(s.seen(2), Ok(false));
+        assert_eq!(s.check(3), Ok(SignalSeqStatus::Duplicate));
+        assert_eq!(s.check(2), Ok(SignalSeqStatus::New));
         s.record_delivered(2);
-        assert_eq!(s.seen(2), Ok(true));
-        assert_eq!(s.seen(3), Ok(true));
-        assert_eq!(s.watermark, 3);
+        assert_eq!(s.check(2), Ok(SignalSeqStatus::Duplicate));
+        assert_eq!(s.check(3), Ok(SignalSeqStatus::Duplicate));
+        assert_eq!(s.contiguous, 3);
+        assert_eq!(s.evicted_below, 3);
         assert!(s.above.is_empty());
 
         // Missing seq 4 filled right when `above` is at capacity collapses cleanly.
         for seq in 5..5 + MAX_PENDING_SIGNALS as u64 {
-            assert_eq!(s.seen(seq), Ok(false));
+            assert_eq!(s.check(seq), Ok(SignalSeqStatus::New));
             s.record_delivered(seq);
         }
         assert_eq!(s.above.len(), MAX_PENDING_SIGNALS);
-        assert_eq!(s.seen(4), Ok(false));
+        assert_eq!(s.check(4), Ok(SignalSeqStatus::New));
         s.record_delivered(4);
-        assert_eq!(s.watermark, 4 + MAX_PENDING_SIGNALS as u64);
+        assert_eq!(s.contiguous, 4 + MAX_PENDING_SIGNALS as u64);
+        assert_eq!(s.evicted_below, 4 + MAX_PENDING_SIGNALS as u64);
         assert!(s.above.is_empty());
 
-        // Review 449 #2866: an abandoned gap (never delivered) must never permanently
-        // disable later signals such as SIGKILL once `MAX_PENDING_SIGNALS` newer
-        // signals have been delivered.
+        // Review 449 #2866 & review 454 #2904: an abandoned or delayed gap (seq 1)
+        // must NEVER disable later signals like SIGKILL once `MAX_PENDING_SIGNALS`
+        // newer signals arrive, AND if delayed seq 1 eventually arrives after
+        // eviction it MUST return `Err(EAGAIN)` rather than falsely returning
+        // `Duplicate` (`Done` without delivery). Recent signals in `above` remain
+        // deduplicated.
         let mut gapped = SignalSeqs::default();
-        // seq 1 never arrives; 2..=4097 arrive and fill `above`.
         for seq in 2..=1 + MAX_PENDING_SIGNALS as u64 {
-            assert_eq!(gapped.seen(seq), Ok(false));
+            assert_eq!(gapped.check(seq), Ok(SignalSeqStatus::New));
             gapped.record_delivered(seq);
         }
         assert_eq!(gapped.above.len(), MAX_PENDING_SIGNALS);
         let kill_seq = 2 + MAX_PENDING_SIGNALS as u64;
-        assert_eq!(gapped.seen(kill_seq), Ok(false));
+        assert_eq!(gapped.check(kill_seq), Ok(SignalSeqStatus::New));
         gapped.record_delivered(kill_seq);
-        assert_eq!(gapped.seen(kill_seq), Ok(true), "SIGKILL retry deduplicated");
-        assert!(gapped.above.is_empty(), "abandoned gap collapsed cleanly");
-        assert_eq!(gapped.watermark, kill_seq);
+        assert_eq!(gapped.check(kill_seq), Ok(SignalSeqStatus::Duplicate), "SIGKILL retry deduped");
+        assert_eq!(
+            gapped.check(kill_seq - 1),
+            Ok(SignalSeqStatus::Duplicate),
+            "recent signal retry still deduped"
+        );
+        assert_eq!(
+            gapped.check(1),
+            Err(EAGAIN),
+            "delayed unconfirmed seq 1 must return EAGAIN, never Duplicate/Done"
+        );
+        assert_eq!(gapped.above.len(), MAX_PENDING_SIGNALS);
 
         // Sparse non-contiguous flood stays bounded at MAX_PENDING_SIGNALS.
         let mut sparse = SignalSeqs::default();
         for i in 1..=(MAX_PENDING_SIGNALS as u64 + 100) {
             let seq = i * 2;
-            assert_eq!(sparse.seen(seq), Ok(false));
+            assert_eq!(sparse.check(seq), Ok(SignalSeqStatus::New));
             sparse.record_delivered(seq);
             assert!(sparse.above.len() <= MAX_PENDING_SIGNALS);
-            assert_eq!(sparse.seen(seq), Ok(true));
+            assert_eq!(sparse.check(seq), Ok(SignalSeqStatus::Duplicate));
         }
     }
 }

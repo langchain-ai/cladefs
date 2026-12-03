@@ -20,9 +20,13 @@
 //!   is made so by a request ID the client picks: the agent runs a command
 //!   once per ID, and a request sent again attaches to the first. A running
 //!   [`Process`] whose connection is reset takes up its command again on a
-//!   new one, from the output it has; the stdin written and the signals sent
-//!   that the agent had not taken are sent again, so that the command sees
-//!   each once.
+//!   new one, from the output it has; the stdin written that the agent had
+//!   not taken is sent again on `Attach` so each byte arrives once. Signals
+//!   and unfinished-command releases go out of band on their own connections
+//!   (`Frame::Signal` with a per-command sequence number, `Frame::ReleaseJob`)
+//!   so they never wait behind unread stdin, and each in-progress `signal`
+//!   call retries its own request with the same sequence number across resets
+//!   so it delivers at most once.
 //! - **What cannot be taken up fails with [`Error::ConnectionReset`]:** the
 //!   agent restarted (it then has another instance number) after the
 //!   request may have reached it, it forgot the command (its result is kept
@@ -1278,9 +1282,8 @@ impl Process {
                 return Ok(());
             }
         }
-        let seq = self.next_signal.fetch_add(1, Ordering::Relaxed);
+        let assigned = AtomicU64::new(0);
         let what = format!("signal {signal} ({})", self.what);
-        let request = Frame::Signal { id: self.id, seq, signal };
         self.agent
             .retrying(&what, self.agent.reconnect_budget(), || {
                 let s = self.agent.open(&what)?;
@@ -1291,6 +1294,15 @@ impl Process {
                     lock(&self.current).failed = Some(Failed::command_gone(&e));
                     return Err(Failure::Fatal(e));
                 }
+                let seq = match assigned.load(Ordering::Relaxed) {
+                    0 => {
+                        let next = self.next_signal.fetch_add(1, Ordering::Relaxed);
+                        assigned.store(next, Ordering::Relaxed);
+                        next
+                    }
+                    existing => existing,
+                };
+                let request = Frame::Signal { id: self.id, seq, signal };
                 s.send(&what, &request)?;
                 match s.recv(&what)? {
                     Frame::Done => Ok(()),
@@ -1436,20 +1448,26 @@ impl Process {
             let c = lock(&self.current);
             (c.exit.is_some(), c.failed.as_ref().is_some_and(Failed::blocks_oob))
         };
-        // Cancel any stalled replay worker immediately so dropping `Process`
+        // Cancel any in-flight replay worker immediately so dropping `Process`
         // wakes it without consuming the release budget (board 15122, review
-        // 449 #2868).
+        // 449 #2868). Never cancel a completed replay on a finished process:
+        // its link is the healthy connection we still need for `Frame::Release`
+        // (review 454 #2908).
         let writing = match self.writing.try_lock() {
             Ok(w) => Some(w),
             Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         };
         if let Some(mut w) = writing {
-            if let Some(replay) = w.replaying.take() {
+            let mut replay_cancelled = false;
+            if let Some(replay) = w.replaying.take()
+                && (!finished || !*lock(&replay.done))
+            {
                 replay.link.cancel();
+                replay_cancelled = true;
             }
             if finished {
-                if !blocks_oob {
+                if !blocks_oob && !replay_cancelled {
                     let link = lock(&self.current).link.clone();
                     if let Some(link) = link {
                         let _ = write_frame(
@@ -1467,6 +1485,11 @@ impl Process {
         } else if finished {
             return Ok(());
         }
+        // Release our own Exec connection before dialing `ReleaseJob` so the
+        // vsock transport can reclaim its slot even at `MAX_CONNECTIONS`
+        // (review 454 #2907).
+        let old_link = lock(&self.current).link.take();
+        drop(old_link);
         if blocks_oob {
             return Ok(());
         }
@@ -3065,6 +3088,194 @@ mod tests {
             trickle.cancel();
             panic!("trickling handshake renewed Process::drop budget past 1s");
         }
+        assert!(dropped_in_time);
         dropper.join().unwrap();
+    }
+
+    /// Review 454 #2907: dropping an unfinished `Process` must release its own
+    /// `Exec` link before dialing `ReleaseJob` so teardown succeeds even when
+    /// the vsock transport is at its connection limit (1 slot available).
+    #[test]
+    fn dropping_process_releases_exec_link_before_dialing_release_job() {
+        struct SlotLink {
+            active: Arc<AtomicUsize>,
+            bytes: Vec<u8>,
+            pos: Mutex<usize>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Drop for SlotLink {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl Link for SlotLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut pos = self.pos.lock().unwrap();
+                let n = buf.len().min(self.bytes.len() - *pos);
+                buf[..n].copy_from_slice(&self.bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct OneSlotDial {
+            active: Arc<AtomicUsize>,
+            dials: AtomicUsize,
+            written: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
+        }
+        impl Dial for OneSlotDial {
+            fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+                if self.active.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Err(io::Error::other("too many vsock connections"));
+                }
+                let idx = self.dials.fetch_add(1, Ordering::SeqCst);
+                let bytes = if idx == 0 {
+                    says(&[Frame::Started { pid: 11 }])
+                } else {
+                    says(&[Frame::Done])
+                };
+                let written = Arc::new(Mutex::new(Vec::new()));
+                self.written.lock().unwrap().push(written.clone());
+                Ok(Box::new(SlotLink {
+                    active: self.active.clone(),
+                    bytes,
+                    pos: Mutex::new(0),
+                    written,
+                }))
+            }
+        }
+
+        let dial = Arc::new(OneSlotDial {
+            active: Arc::new(AtomicUsize::new(0)),
+            dials: AtomicUsize::new(0),
+            written: Mutex::new(Vec::new()),
+        });
+        let a = Agent::with_dial(dial.clone());
+        let p = a.spawn(&Command::new("sleep")).unwrap();
+        assert_eq!(dial.active.load(Ordering::SeqCst), 1);
+        drop(p);
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 2, "ReleaseJob must dial after freeing slot");
+        let decode = |i: usize| -> Vec<Frame> {
+            let bytes = dial.written.lock().unwrap()[i].lock().unwrap().clone();
+            let mut cur = io::Cursor::new(&bytes[8..]);
+            let mut out = Vec::new();
+            while let Ok(Some(f)) = read_frame(&mut cur) {
+                out.push(f);
+            }
+            out
+        };
+        let id = exec_id(&decode(0)[0]);
+        assert_eq!(decode(1), [Frame::ReleaseJob { id }]);
+    }
+
+    /// Review 454 #2908: after a reconnect whose stdin replay finishes and the
+    /// host reads `Exit` without another write, dropping `Process` must NOT
+    /// cancel the healthy link and must deliver `Frame::Release` on it.
+    #[test]
+    fn dropping_finished_process_after_completed_replay_sends_release() {
+        struct CancelAwareLink {
+            bytes: Vec<u8>,
+            pos: Mutex<usize>,
+            written: Arc<Mutex<Vec<u8>>>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Link for CancelAwareLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut pos = self.pos.lock().unwrap();
+                let n = buf.len().min(self.bytes.len() - *pos);
+                buf[..n].copy_from_slice(&self.bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn cancel(&self) {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        struct ReplayFinishDial {
+            first: Mutex<Option<Box<dyn Link>>>,
+            second: Mutex<Option<Box<dyn Link>>>,
+        }
+        impl Dial for ReplayFinishDial {
+            fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+                if let Some(l) = self.first.lock().unwrap().take() {
+                    return Ok(l);
+                }
+                self.second.lock().unwrap().take().ok_or_else(|| io::ErrorKind::NotConnected.into())
+            }
+        }
+
+        let conn0 = FakeLink {
+            bytes: says(&[Frame::Started { pid: 12 }]),
+            pos: Mutex::new(0),
+            then: Some(reset),
+            writable: None,
+            written: Arc::new(Mutex::new(Vec::new())),
+            gate: None,
+            was_read: Condvar::new(),
+        };
+        let written1 = Arc::new(Mutex::new(Vec::new()));
+        let cancelled1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let conn1 = CancelAwareLink {
+            bytes: says(&[Frame::Attached { stdin: 0 }, exit(0)]),
+            pos: Mutex::new(0),
+            written: written1.clone(),
+            cancelled: cancelled1.clone(),
+        };
+        let dial = Arc::new(ReplayFinishDial {
+            first: Mutex::new(Some(Box::new(conn0))),
+            second: Mutex::new(Some(Box::new(conn1))),
+        });
+        let a = Agent::with_dial(dial);
+        let p = a.spawn(&Command::new("cat")).unwrap();
+        p.write_stdin(b"hello").unwrap();
+        // Reconnects on conn1, replays "hello", and observes Exit(0) without another write.
+        let out = p.wait().unwrap();
+        assert!(out.status.success());
+        // Wait briefly for the background replay worker to mark itself done (as in normal
+        // operation after a small stdin write).
+        let attach_end = 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }.encode().len();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if written1.lock().unwrap().len() > attach_end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Let the replay thread finish setting `done = true` before Drop.
+        std::thread::sleep(Duration::from_millis(10));
+        drop(p);
+
+        assert!(
+            !cancelled1.load(Ordering::SeqCst),
+            "completed replay must not cancel the healthy link on Drop"
+        );
+        let bytes = written1.lock().unwrap().clone();
+        let mut cur = io::Cursor::new(&bytes[8..]);
+        let mut frames = Vec::new();
+        while let Ok(Some(f)) = read_frame(&mut cur) {
+            frames.push(f);
+        }
+        assert_eq!(
+            frames.last(),
+            Some(&Frame::Release),
+            "finished process must deliver Frame::Release on conn1: {frames:?}"
+        );
     }
 }

@@ -53,11 +53,14 @@ stop.stop();
 runner.join().unwrap()?;
 ```
 
-The protocol is versioned (both sides refuse another version; it is at version 3) and follows
+The protocol is versioned (both sides refuse another version; it is at version 4) and follows
 cladefs's reconnect rules: one exchange per connection, a reset means connect again, and only what
 is safe to see twice is resent. Each exec carries a request ID the agent runs once, so an exec is
 resent after any reset, and a running process whose connection is reset takes its command up again
-on a new one, from the output it has, resending the stdin and signals the agent had not taken. What
+on a new one, from the output it has, resending the stdin the agent had not taken. Signals and
+unfinished-command releases go out of band on their own connections (`Signal` with a per-command
+sequence number, `ReleaseJob`) so they never wait behind unread stdin, and an in-progress signal
+call retries its own request with the same sequence number across resets. What
 cannot be taken up (the agent restarted, or forgot the command a minute after its connection went)
 fails with `Error::ConnectionReset`. When the guest powers off or resets, every vsock stream,
 connect and agent call fails at once (`Error::GuestGone` for the agent) instead of waiting.

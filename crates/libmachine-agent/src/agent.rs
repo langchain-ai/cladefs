@@ -23,7 +23,7 @@ use libmachine_agent::{
     RESULT_KEPT, check_preamble, preamble, read_frame, write_frame,
 };
 
-use crate::jobs::{Forgotten, SignalSeqs, Stream};
+use crate::jobs::{Forgotten, SignalSeqStatus, SignalSeqs, Stream};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// How much stdin the agent holds for a process that is not reading it
@@ -678,9 +678,9 @@ fn deliver_signal(
             message: format!("command {id:#x}: invalid signal {signal}"),
         };
     }
-    match st.signals.seen(seq) {
-        Ok(true) => Frame::Done,
-        Ok(false) => {
+    match st.signals.check(seq) {
+        Ok(SignalSeqStatus::Duplicate) => Frame::Done,
+        Ok(SignalSeqStatus::New) => {
             let delivered = if st.exit.is_none() { kill(signal) } else { Ok(()) };
             match delivered {
                 Ok(()) => {
@@ -695,7 +695,7 @@ fn deliver_signal(
         }
         Err(errno) => Frame::Error {
             errno,
-            message: format!("command {id:#x}: invalid signal sequence {seq}"),
+            message: format!("command {id:#x}: signal sequence {seq} rejected"),
         },
     }
 }
@@ -728,13 +728,21 @@ fn signal_job(
 
 /// Out-of-band release of command `id`: kills its process group if still
 /// running and forgets it even while its `Exec` connection is blocked on
-/// unread stdin (board 13561). Idempotent if already gone.
+/// unread stdin (board 13561). Idempotent if already gone; returns an error
+/// and preserves the job if `SIGKILL` fails (review 454 #2906).
 fn release_job(conn: &Arc<Conn>, jobs: &Arc<Jobs>, id: u64) -> io::Result<()> {
     let job = lock(&jobs.table).jobs.get(&id).cloned();
-    if let Some(job) = job {
-        release(jobs, &job);
-    }
-    conn.send(&Frame::Done)
+    let reply = match job {
+        Some(job) => match release(jobs, &job) {
+            Ok(()) => Frame::Done,
+            Err(err) => Frame::Error {
+                errno: err.raw_os_error().unwrap_or(libc::EIO),
+                message: format!("command {id:#x}: release kill failed: {err}"),
+            },
+        },
+        None => Frame::Done,
+    };
+    conn.send(&reply)
 }
 
 /// Starts a command and the threads that look after it.
@@ -1016,7 +1024,12 @@ fn take_input(conn: &Conn, jobs: &Jobs, job: &Job, me: u64) {
                 drop(st);
                 job.changed.notify_all();
             }
-            Ok(Some(Frame::Release)) => return release(jobs, job),
+            Ok(Some(Frame::Release)) => {
+                if release(jobs, job).is_err() {
+                    detach(jobs, job, me);
+                }
+                return;
+            }
             // Nothing else belongs in an exec: ignored.
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => return detach(jobs, job, me),
@@ -1039,25 +1052,36 @@ fn detach(jobs: &Jobs, job: &Job, me: u64) {
     jobs.wake_janitor();
 }
 
-/// The host is done with the command: it is killed if it still runs, and
-/// forgotten.
-fn release(jobs: &Jobs, job: &Job) {
-    let mut st = lock(&job.state);
-    st.released = true;
+/// Marks `st` released and discards its buffered stdio only after `kill`
+/// succeeds (or the job has already exited), so a failed `SIGKILL` leaves the
+/// job tracked for retry and janitor cleanup (review 454 #2906).
+fn release_state(st: &mut JobState, kill: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if st.exit.is_none() {
-        let _ = kill_group(job.pid, libc::SIGKILL);
+        kill()?;
     }
+    st.released = true;
     st.stdout.discard();
     st.stderr.discard();
     st.stdin.clear();
     st.conn = 0;
     st.attached = None;
-    drop(st);
+    Ok(())
+}
+
+/// The host is done with the command: it is killed if it still runs, and
+/// forgotten. Preserves the job if `SIGKILL` fails so callers or the janitor
+/// can retry (review 454 #2906).
+fn release(jobs: &Jobs, job: &Job) -> io::Result<()> {
+    {
+        let mut st = lock(&job.state);
+        release_state(&mut st, || kill_group(job.pid, libc::SIGKILL))?;
+    }
     job.changed.notify_all();
     let mut table = lock(&jobs.table);
     if table.jobs.get(&job.id).is_some_and(|j| std::ptr::eq(Arc::as_ptr(j), job)) {
         table.jobs.remove(&job.id);
     }
+    Ok(())
 }
 
 /// `connect PORT`: stdin to the host's port, the answer to stdout.
@@ -1148,5 +1172,20 @@ mod tests {
         });
         assert_eq!(r, Frame::Done);
         assert_eq!(calls, 2, "duplicate retry must not re-deliver");
+    }
+
+    #[test]
+    fn release_state_preserves_job_when_sigkill_fails() {
+        let mut st = empty_state();
+        st.stdin.extend(b"pending");
+        let err =
+            release_state(&mut st, || Err(io::Error::from_raw_os_error(libc::EPERM))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert!(!st.released, "job must stay unreleased when SIGKILL fails");
+        assert_eq!(st.stdin.len(), 7, "job state must stay intact for retry");
+
+        release_state(&mut st, || Ok(())).unwrap();
+        assert!(st.released);
+        assert!(st.stdin.is_empty());
     }
 }

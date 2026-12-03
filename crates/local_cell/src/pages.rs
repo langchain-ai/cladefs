@@ -1802,7 +1802,8 @@ impl<F: File> File for Cached<F> {
                 pages.first_dirty = pages.first_dirty.min(first_index);
             }
             if pages.dirtied.is_none() {
-                pages.dirtied = Some((Instant::now(), number));
+                let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
+                pages.dirtied = Some((Instant::now(), dirty_order));
                 let paged: Arc<dyn Paged> = self.shared.clone();
                 shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
             }
@@ -3035,6 +3036,43 @@ mod tests {
             fresh.shared.pages().dirty_pages,
             1,
             "unexpired file below background threshold remains dirty"
+        );
+    }
+
+    #[test]
+    fn aligned_and_unaligned_writes_share_dirty_order() {
+        let disk = MemDisk::new();
+        let cache = PageCache::without_flusher(Options::default());
+        let scratch = Cached::new(disk.create("scratch", true).unwrap(), &cache).unwrap();
+        let aligned_first =
+            Cached::new(disk.create("aligned_first", true).unwrap(), &cache).unwrap();
+        let unaligned_second =
+            Cached::new(disk.create("unaligned_second", true).unwrap(), &cache).unwrap();
+
+        // Advance `cache.writes` far past `cache.dirty_order` via repeated overwrites on `scratch`,
+        // then sync `scratch` clean.
+        for i in 0..50u8 {
+            scratch.write_at(&pattern(i, PAGE as usize), 0).unwrap();
+        }
+        scratch.sync().unwrap();
+
+        // First dirty `aligned_first` through the page-aligned fast path, then dirty
+        // `unaligned_second` through the general unaligned path (review 454 #2905).
+        aligned_first.write_at(&pattern(1, PAGE as usize), 0).unwrap();
+        unaligned_second.write_at(&[9u8; 7], 3).unwrap();
+
+        let first_order = aligned_first.shared.pages().dirtied.unwrap().1;
+        let second_order = unaligned_second.shared.pages().dirtied.unwrap().1;
+        assert!(
+            first_order < second_order,
+            "aligned write dirty_order ({first_order}) must precede later unaligned write ({second_order})"
+        );
+
+        let ordered: Vec<_> = cache.dirty_files_by_age().collect();
+        assert_eq!(ordered.len(), 2);
+        assert!(
+            Arc::ptr_eq(&ordered[0], &(aligned_first.shared.clone() as Arc<dyn Paged>)),
+            "older aligned-dirtied file must flush before newer unaligned-dirtied file"
         );
     }
 }
