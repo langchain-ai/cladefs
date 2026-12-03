@@ -1910,6 +1910,34 @@ fn firecracker_spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
     })
 }
 
+/// Raises a negative `oom_score_adj` at `path` (e.g. `machined.service`'s `OOMScoreAdjust=-900`)
+/// back to `0` using only async-signal-safe syscalls, so Firecracker is never spared ahead of
+/// host/system daemons under memory pressure (board 15780) while leaving positive values intact.
+fn raise_negative_oom_score_adj(path: &std::ffi::CStr) {
+    // SAFETY: `open`, `read`, `write`, and `close` are async-signal-safe; `path` and stack/static
+    // buffers are valid for the duration of the syscalls.
+    unsafe {
+        let rfd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if rfd < 0 {
+            return;
+        }
+        let mut first = [0u8; 1];
+        let n = libc::read(rfd, first.as_mut_ptr().cast::<libc::c_void>(), 1);
+        let _ = libc::close(rfd);
+        if n == 1 && first[0] == b'-' {
+            let wfd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC);
+            if wfd >= 0 {
+                let _ = libc::write(wfd, b"0\n".as_ptr().cast::<libc::c_void>(), 2);
+                let _ = libc::close(wfd);
+            }
+        }
+    }
+}
+
+fn reset_oom_score_adj_in_child() {
+    raise_negative_oom_score_adj(c"/proc/self/oom_score_adj");
+}
+
 fn spawn_firecracker_sync(
     binary: &Path,
     fc_id: &str,
@@ -1939,9 +1967,10 @@ fn spawn_firecracker_sync(
     .stderr(Stdio::piped());
 
     // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`prctl`, `getppid`, `_exit`,
-    // `setns` / `unshare`) in the child right before `exec`. Because this always runs on the
-    // process-lifetime `machined-fc-spawner` thread, `PR_SET_PDEATHSIG(SIGKILL)` fires if and only
-    // if `machined` itself dies (including pre-boot before `InstanceStart` or cgroup attach).
+    // `open`/`write`/`close`, `setns` / `unshare`) in the child right before `exec`. Because this
+    // always runs on the process-lifetime `machined-fc-spawner` thread, `PR_SET_PDEATHSIG(SIGKILL)`
+    // fires if and only if `machined` itself dies (including pre-boot before `InstanceStart` or
+    // cgroup attach).
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
@@ -1950,6 +1979,7 @@ fn spawn_firecracker_sync(
             if libc::getppid() != parent_pid {
                 libc::_exit(1);
             }
+            reset_oom_score_adj_in_child();
             if let Some(ref ns_fd) = netns_fd {
                 if libc::setns(ns_fd.as_raw_fd(), libc::CLONE_NEWNET) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -2408,5 +2438,42 @@ mod tests {
         assert!(tail.len() <= MAX_FC_LOG_TAIL_BYTES);
         assert!(tail.contains("line-a"));
         assert!(tail.contains("line-b"));
+    }
+
+    #[test]
+    fn reset_oom_score_adj_sets_zero_in_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let neg = dir.path().join("neg");
+        std::fs::write(&neg, "-900\n").unwrap();
+        let neg_c = std::ffi::CString::new(neg.to_str().unwrap()).unwrap();
+        raise_negative_oom_score_adj(&neg_c);
+        assert_eq!(std::fs::read_to_string(&neg).unwrap().trim(), "0");
+
+        let pos = dir.path().join("pos");
+        std::fs::write(&pos, "500\n").unwrap();
+        let pos_c = std::ffi::CString::new(pos.to_str().unwrap()).unwrap();
+        raise_negative_oom_score_adj(&pos_c);
+        assert_eq!(std::fs::read_to_string(&pos).unwrap().trim(), "500");
+
+        let parent_adj: i32 =
+            std::fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim().parse().unwrap();
+        let mut cmd = std::process::Command::new("/bin/cat");
+        cmd.arg("/proc/self/oom_score_adj");
+        // SAFETY: Calls only async-signal-safe `open`/`read`/`write`/`close` in the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                reset_oom_score_adj_in_child();
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "cat /proc/self/oom_score_adj failed: {:?}", out.status);
+        let child_adj: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert!(child_adj >= 0, "child oom_score_adj must never remain negative: {child_adj}");
+        if parent_adj <= 0 {
+            assert_eq!(child_adj, 0);
+        } else {
+            assert_eq!(child_adj, parent_adj);
+        }
     }
 }
