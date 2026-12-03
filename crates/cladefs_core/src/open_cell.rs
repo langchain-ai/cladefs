@@ -171,6 +171,15 @@ impl CellAccess {
         }
     }
 
+    /// `Ok` if the open cell may mutate its versions (`make_version`, `drop_versions`,
+    /// `share_version`): its writer's alone; `EROFS` for a kept version store (board 5554).
+    pub fn may_version(self) -> Result<()> {
+        match self.role {
+            CellRole::Writer => Ok(()),
+            CellRole::Version => Err(Errno::EROFS),
+        }
+    }
+
     /// `Ok` if the open cell may be forked or made public, which changes none of its extents, as a
     /// version and a public base may.
     pub fn may_manage(self) -> Result<()> {
@@ -187,8 +196,9 @@ pub(super) enum Changing {
     Contents,
     /// Its capacity ([`CellAccess::may_resize`]).
     Capacity,
-    /// Its cell, not what it holds: its versions, forks and publicity
-    /// ([`CellAccess::may_manage`]).
+    /// Its versions: making, dropping, or sharing versions ([`CellAccess::may_version`]).
+    Versions,
+    /// Its cell, not what it holds: forks and publicity ([`CellAccess::may_manage`]).
     Cell,
 }
 
@@ -1427,6 +1437,7 @@ impl OpenCell {
         match what {
             Changing::Contents => access.may_write(),
             Changing::Capacity => access.may_resize(),
+            Changing::Versions => access.may_version(),
             Changing::Cell => access.may_manage(),
         }?;
         self.uploading()?;
@@ -2207,11 +2218,17 @@ impl OpenCell {
     /// the newest `keep_last` are kept then, if given, the rest dropped. Returns its ID.
     /// `ENOTSUP` without an uploader, which names versions.
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
-        let admitted = self.admit(Changing::Cell)?;
-        // cladefs: its versions counted first, which awaits, then committed at rest, which holds
-        // the open cell's opening until it is (TASK-685.3).
-        self.within_versions(keep_last).await?;
-        let id = self.at_rest(&admitted, self.commit_version(&admitted, keep_last, true)).await?;
+        let admitted = self.admit(Changing::Versions)?;
+        admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        // cladefs: count versions and commit under `at_rest`'s `opening` write lock so two
+        // concurrent unwindowed `MakeVersion` calls at `MAX_VERSIONS - 1` cannot both pass
+        // `within_versions` and exceed `MAX_VERSIONS` (board 5554).
+        let id = self
+            .at_rest(&admitted, async {
+                self.within_versions(keep_last).await?;
+                self.commit_version(&admitted, keep_last, true).await
+            })
+            .await?;
         let named = self.versions().await.into_iter().map(|version| version.id).collect();
         host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
         Ok(id)
@@ -2288,7 +2305,7 @@ impl OpenCell {
     /// cladefs: drops the versions `ids` names: the head names them no more, those not uploaded yet
     /// never. Forks of one keep what they inherited of it until they go.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
-        let admitted = self.admit(Changing::Cell)?;
+        let admitted = self.admit(Changing::Versions)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let dropped = uploader.drop_versions(ids).await.map_err(upload_errno);
         // cladefs: forgotten as made here, dropped or not: a drop that failed may have taken
@@ -2305,7 +2322,7 @@ impl OpenCell {
     /// and opened again took the cell with, so that a version just made is shared, not refused as
     /// unknown (`ENOENT`).
     pub async fn share_version(&self, id: u64, shared: bool) -> Result<(), Error> {
-        let admitted = self.admit(Changing::Cell)?;
+        let admitted = self.admit(Changing::Versions)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
         self.make_uploaded().await?;
         Ok(uploader.share_version(id, shared).await.map_err(upload_errno)?)

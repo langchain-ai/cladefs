@@ -2974,3 +2974,82 @@ fn bring_in_local_ahead_reads_ahead_from_warm_part_cache() {
         version.close().await;
     });
 }
+
+/// Board 5554:
+/// 1. `make_version`, `drop_versions`, and `share_version` on a kept version store (`CellRole::Version`)
+///    must return `EROFS` without changing its commit, the cell's version list, or `VERSIONS_MADE`.
+/// 2. Two concurrent unwindowed `make_version` calls at `MAX_VERSIONS - 1` must serialize under
+///    `opening` so exactly one succeeds and the other fails with `EMLINK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_version_store_refuses_version_mutations_and_concurrent_make_version_respects_max() {
+    let (writer, dir) = cell(64 << 20).await;
+    let extent = id(&writer, 1);
+    write(&writer, extent, 0, &pattern(9, BLOCK)).await.unwrap();
+    writer.commit(None).await.unwrap();
+
+    // Create a version locally (recorded in `VERSIONS_MADE`) and open a kept version store at it.
+    let version_dir = dir.path().join("kept-version");
+    let v1 = writer.uploaded_version_at(&version_dir).await.unwrap();
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), v1).is_some(),
+        "made version must be recorded in VERSIONS_MADE"
+    );
+    let version = Opening::here().unwrap().for_host().open(&version_dir).await.unwrap();
+    let commit_before = version.local.last_commit().unwrap();
+
+    assert_eq!(
+        version.make_version(None).await.err().and_then(|e| e.errno()),
+        Some(Errno::EROFS),
+        "MakeVersion on kept version store must return EROFS"
+    );
+    assert_eq!(
+        version.drop_versions(&[v1].into()).await.err().and_then(|e| e.errno()),
+        Some(Errno::EROFS),
+        "DropVersions on kept version store must return EROFS"
+    );
+    assert_eq!(
+        version.share_version(v1, true).await.err().and_then(|e| e.errno()),
+        Some(Errno::EROFS),
+        "ShareVersion on kept version store must return EROFS"
+    );
+    assert_eq!(
+        version.local.last_commit().unwrap(),
+        commit_before,
+        "refused version mutations must not advance the version store's commit"
+    );
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), v1).is_some(),
+        "refused DropVersions on kept version store must not forget v1 from VERSIONS_MADE"
+    );
+    assert!(
+        writer.versions().await.iter().any(|v| v.id == v1),
+        "refused DropVersions on kept version store must preserve the cell's version list"
+    );
+    version.close().await;
+
+    // Bring writer to `MAX_VERSIONS - 1` versions, then race two concurrent unwindowed
+    // `make_version(None)` calls: exactly one must succeed and the other must return `EMLINK`.
+    let target = bucket_cell::layout::MAX_VERSIONS - 1;
+    for _ in 1..target {
+        writer.make_version(None).await.unwrap();
+    }
+    assert_eq!(writer.versions().await.len(), target);
+
+    let (a, b) = tokio::join!(writer.make_version(None), writer.make_version(None));
+    let mut ok = 0usize;
+    let mut emlink = 0usize;
+    for res in [a, b] {
+        match res {
+            Ok(_) => ok += 1,
+            Err(err) if err.errno() == Some(Errno::EMLINK) => emlink += 1,
+            Err(err) => panic!("expected Ok or EMLINK from concurrent make_version, got: {err:#}"),
+        }
+    }
+    assert_eq!((ok, emlink), (1, 1), "exactly one concurrent make_version must succeed");
+    assert_eq!(
+        writer.versions().await.len(),
+        bucket_cell::layout::MAX_VERSIONS,
+        "concurrent make_version must never exceed MAX_VERSIONS"
+    );
+    writer.close().await;
+}

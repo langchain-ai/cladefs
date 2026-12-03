@@ -287,15 +287,27 @@ impl Host {
 
     /// The ephemeral cell `child`'s entry, if it has one.
     /// cladefs: failing if it is unread, its disk failing (board 5748), not whole or of another
-    /// format (board 8461), rather than as none, which a migration's prepare would write over.
+    /// format (board 8461), or naming a different child than its filename (board 5536), rather
+    /// than as none, which a migration's prepare would write over.
     pub fn entry(&self, child: CellId) -> Result<Option<Entry>, Error> {
-        read(&self.entry_path(child))
+        let path = self.entry_path(child);
+        let Some(entry) = read::<Entry>(&path)? else {
+            return Ok(None);
+        };
+        if entry.child != child {
+            bail!(
+                "ephemeral journal note {} names child {}, expected {child}",
+                path.display(),
+                entry.child
+            );
+        }
+        Ok(Some(entry))
     }
 
     /// Its journal's entries. A note staged (`.new`), which a crash in [`write_durably`] may
-    /// leave, goes; one there but unread, not whole or of another format fails it, removed never
-    /// (boards 5748, 8461): removed, its cell's entry went, the cell noted on no host, its
-    /// reference never retired.
+    /// leave, goes; one there but unread, not whole, of another format, or whose filename does not
+    /// match its decoded `child` fails it, removed never (boards 5536, 5748, 8461): removed, its
+    /// cell's entry went, the cell noted on no host, its reference never retired.
     pub fn entries(&self) -> Result<Vec<Entry>, Error> {
         let mut entries = Vec::new();
         for found in host_fs::read_dir(self.dir.join(CELLS))? {
@@ -313,7 +325,18 @@ impl Host {
                 continue;
             }
             // Listed, then gone: forgotten meanwhile, no entry.
-            entries.extend(read(&path)?);
+            if let Some(entry) = read::<Entry>(&path)? {
+                let expected = self.entry_path(entry.child);
+                if path.file_name() != expected.file_name() {
+                    bail!(
+                        "ephemeral journal note {} names child {}, expected filename {}",
+                        path.display(),
+                        entry.child,
+                        expected.display()
+                    );
+                }
+                entries.push(entry);
+            }
         }
         Ok(entries)
     }
@@ -1906,5 +1929,32 @@ mod tests {
             format!("{entries_err:#}").contains("exceeds"),
             "unexpected error: {entries_err:#}"
         );
+    }
+
+    /// Board 5536: a journal note whose filename does not match its decoded `child` must be
+    /// reported as an error by both `entries()` and `entry()` rather than acted on.
+    #[test]
+    fn mismatched_note_filename_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).unwrap();
+        let child_a = CellId { tenant: 3, id: 9 };
+        let child_b = CellId { tenant: 3, id: 10 };
+        let entry_b = Entry {
+            child: child_b,
+            path: dir.path().join("cell-b"),
+            origin: Origin { parent: CellId { tenant: 3, id: 1 }, at: 1, epoch: 1 },
+            bucket: "memory:///test".to_owned(),
+            epoch: 1,
+            migrating: None,
+        };
+        let bytes = encode_bounded(&entry_b, MAX_ENTRY_RECORD_BYTES).unwrap();
+        let wrong_path = host.entry_path(child_a);
+        host_fs::write(&wrong_path, &bytes).unwrap();
+
+        let err = host.entries().expect_err("entries() must reject filename/child mismatch");
+        assert!(format!("{err:#}").contains("expected filename"), "unexpected error: {err:#}");
+        let err = host.entry(child_a).expect_err("entry() must reject filename/child mismatch");
+        assert!(format!("{err:#}").contains("expected"), "unexpected error: {err:#}");
+        assert!(wrong_path.exists(), "mismatched note must not be silently deleted");
     }
 }
