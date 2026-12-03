@@ -781,3 +781,76 @@ fn set_generation_ignores_stale_peer_list() {
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9003".to_owned()]);
 }
+
+/// Board 5380: `drain_daemon` must stop the peer gRPC server from accepting new connections/RPCs
+/// and wait (bounded by `within`) for in-flight peer RPCs to finish before returning.
+#[test]
+fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
+    let daemon = Daemon::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, location) = holding(&noise(layout::PART));
+    let (part_asked, expected_bytes) = asked(&bucket, &location, 0);
+    let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
+    let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
+    let server =
+        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let served = runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        serve_on(admitting(incoming, Arc::default()), server).await
+    });
+
+    // Wait for the server to accept and serve one RPC before draining.
+    assert_eq!(ask(&address, URL, part_asked.clone()), Ok(Some(expected_bytes)));
+
+    // Keep an existing client channel open AND simulate an in-flight peer RPC holding `peers_work`.
+    let in_flight = daemon.peers_work.begin(&daemon).expect("daemon not draining yet");
+    let mut existing = runtime.block_on(async {
+        let tls = credentials_on(&daemon).unwrap().client;
+        let endpoint =
+            Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap();
+        PeerClient::new(endpoint.connect().await.unwrap())
+    });
+
+    // A short-timeout drain must wait on the in-flight peer RPC and report `Left { peers: 1, .. }`.
+    let timed_out = runtime
+        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_millis(100)))
+        .expect_err("drain must not finish while a peer RPC is in flight");
+    assert_eq!(timed_out.peers, 1, "expected 1 in-flight peer RPC left: {timed_out}");
+    assert_eq!(
+        timed_out.accepting, 0,
+        "peer listener must stop accepting immediately: {timed_out}"
+    );
+
+    // New TCP connections to the peer listener must be refused now that drain stopped accepting.
+    assert!(
+        std::net::TcpStream::connect(&address).is_err(),
+        "peer listener must stop accepting new TCP connections during drain"
+    );
+
+    // An RPC sent over the already-open HTTP/2 connection must fail with UNAVAILABLE (or
+    // transport error once GOAWAY closes the connection).
+    let refused = runtime.block_on(existing.get_part(GetPartRequest {
+        bucket: URL.to_owned(),
+        key: part_asked.key.clone(),
+        part: part_asked.part,
+        ..GetPartRequest::default()
+    }));
+    let err = refused.expect_err("peer RPC after drain started must be refused");
+    assert!(
+        err.code() == tonic::Code::Unavailable || err.code() == tonic::Code::Unknown,
+        "unexpected status after drain: {err:?}"
+    );
+
+    // Releasing the in-flight peer RPC allows drain and `serve_on` to complete cleanly.
+    drop(in_flight);
+    runtime
+        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(5)))
+        .expect("drain must complete once in-flight peer RPC finishes");
+    runtime.block_on(served).unwrap().expect("serve_on must exit Ok(()) on graceful drain");
+}

@@ -283,20 +283,32 @@ fn stats_response(
     }
 }
 
-/// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` until they end, and
-/// refused (`UNAVAILABLE`) as `daemon` drains (TASK-141.4): each runs to its end in a task of its
-/// own, whether or not its caller waits for its answer, as the API promises (board 5599,
-/// [`crate::caller`]), so that what a call does is done once it ends, as none streams. The health
-/// service's calls are not, as its watches never end.
+#[derive(Clone, Copy)]
+enum DrainWork {
+    Calls,
+    Peers,
+}
+
+/// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` (or
+/// `daemon.peers_work` for peer RPCs, board 5380) until they end, and refused (`UNAVAILABLE`) as
+/// `daemon` drains (TASK-141.4): each runs to its end in a task of its own, whether or not its
+/// caller waits for its answer, as the API promises (board 5599, [`crate::caller`]), so that what
+/// a call does is done once it ends, as none streams. The health service's calls are not, as its
+/// watches never end.
 #[derive(Clone)]
-struct Drained<S> {
+pub(super) struct Drained<S> {
     daemon: Arc<Daemon>,
+    work: DrainWork,
     inner: S,
 }
 
 impl<S> Drained<S> {
-    fn new(daemon: &Arc<Daemon>, inner: S) -> Self {
-        Self { daemon: Arc::clone(daemon), inner }
+    pub(super) fn new(daemon: &Arc<Daemon>, inner: S) -> Self {
+        Self { daemon: Arc::clone(daemon), work: DrainWork::Calls, inner }
+    }
+
+    pub(super) fn peers(daemon: &Arc<Daemon>, inner: S) -> Self {
+        Self { daemon: Arc::clone(daemon), work: DrainWork::Peers, inner }
     }
 }
 
@@ -341,7 +353,11 @@ where
     }
 
     fn call(&mut self, request: Call) -> Self::Future {
-        let Some(call) = self.daemon.calls_work.begin(&self.daemon) else {
+        let counter = match self.work {
+            DrainWork::Calls => &self.daemon.calls_work,
+            DrainWork::Peers => &self.daemon.peers_work,
+        };
+        let Some(call) = counter.begin(&self.daemon) else {
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };

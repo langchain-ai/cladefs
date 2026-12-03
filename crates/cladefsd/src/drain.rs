@@ -79,6 +79,8 @@ pub struct Left {
     pub embedded: usize,
     /// The control API's calls in flight.
     pub calls: usize,
+    /// Peer gRPC calls in flight (board 5380).
+    pub peers: usize,
     /// Detached cell teardown, version-directory discard, or closed-cell sync tasks still running.
     pub cleanup: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
@@ -87,12 +89,16 @@ pub struct Left {
 
 impl std::fmt::Display for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { health, accepting, connections, embedded, calls, cleanup, uploaders } = self;
+        let Self { health, accepting, connections, embedded, calls, peers, cleanup, uploaders } =
+            self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
+        if *peers > 0 {
+            write!(f, ", and {peers} peer RPCs")?;
+        }
         if *accepting > 0 {
             write!(f, ", and {accepting} VM socket listeners")?;
         }
@@ -129,6 +135,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.connections_work.done().await;
             daemon.embedded_work.done().await;
             daemon.calls_work.done().await;
+            daemon.peers_work.done().await;
             crate::promote::stop_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
@@ -145,6 +152,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),
+            peers: daemon.peers_work.count(),
             cleanup: daemon.cleanup_work.count(),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
         }),

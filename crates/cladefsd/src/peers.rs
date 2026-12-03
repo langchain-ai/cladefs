@@ -418,7 +418,17 @@ async fn serve(listening: Listening, server: Server) -> std::io::Result<()> {
         serve_on(admitting(incoming, Arc::default()), server).await
     }
     #[cfg(madsim)]
-    router(server)?.serve(listening).await.map_err(std::io::Error::other)
+    {
+        let daemon = Arc::clone(&server.daemon);
+        if crate::drain::draining(&daemon) {
+            return Ok(());
+        }
+        let router = router(server)?;
+        tokio::select! {
+            served = router.serve(listening) => served.map_err(std::io::Error::other),
+            () = crate::drain::started(&daemon) => Ok(()),
+        }
+    }
 }
 
 /// cladefs: the peer service of `server`, its connections pinged every [`KEEPALIVE`] and closed if
@@ -426,10 +436,12 @@ async fn serve(listening: Listening, server: Server) -> std::io::Result<()> {
 /// host lost without a word leaves no stream of appends, its task and its connection, for good.
 /// Each connection authenticated both ways by mutual TLS ([`Credentials`], board 8437) before any
 /// call of it is served, its streams [`STREAMS_MOST`] at most, each call's messages to what it
-/// needs ([`Limited`]).
+/// needs ([`Limited`]), and its calls tracked for graceful drain (`control::Drained::peers`,
+/// board 5380).
 #[cfg(not(madsim))]
 fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
-    let credentials = credentials_on(&server.daemon).map_err(std::io::Error::other)?;
+    let daemon = Arc::clone(&server.daemon);
+    let credentials = credentials_on(&daemon).map_err(std::io::Error::other)?;
     let mut builder = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(CONNECT))
@@ -439,22 +451,24 @@ fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
         .max_concurrent_streams(Some(STREAMS_MOST))
         .tls_config(credentials.server)
         .map_err(std::io::Error::other)?;
-    // cladefs: its calls counted and traced (board 8565, board 8569).
-    Ok(builder.add_service(Served::new(Limited::new(server))))
+    // cladefs: its calls counted, traced, and drained on SIGTERM (boards 5380, 8565, 8569).
+    Ok(builder
+        .add_service(Served::new(crate::control::Drained::peers(&daemon, Limited::new(server)))))
 }
 
 /// cladefs: the peer service of `server` under madsim, whose network has no TLS, nor limits of
 /// tonic's transport (doc-24's boundary): the credentials read as a host's are.
 #[cfg(madsim)]
 fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
-    credentials_on(&server.daemon).map_err(std::io::Error::other)?;
+    let daemon = Arc::clone(&server.daemon);
+    credentials_on(&daemon).map_err(std::io::Error::other)?;
     let service = PeerServer::new(server)
         .max_decoding_message_size(MESSAGE_MOST)
         .max_encoding_message_size(MESSAGE_MOST);
     Ok(tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(CONNECT))
-        .add_service(Served::new(service)))
+        .add_service(Served::new(crate::control::Drained::peers(&daemon, service))))
 }
 
 /// cladefs: the peer service, each call's messages decoded to what it needs at most (board 8437):
@@ -772,8 +786,42 @@ fn admitting(
     })
 }
 
+/// Wraps the peer incoming connection stream with a `daemon.accepting_work` guard and a drain
+/// signal so that as soon as `daemon` begins draining, the inner listener is dropped (closing the
+/// socket) BEFORE `accepting_work` releases `drain_daemon`, even while tonic is still draining
+/// existing HTTP/2 connections (board 5380). Tuple field order `(stream, doing)` is load-bearing.
+#[cfg(not(madsim))]
+struct GuardedIncoming<S> {
+    live: Option<(S, crate::drain::Doing)>,
+    draining: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+}
+
+#[cfg(not(madsim))]
+impl<S: futures::Stream + Unpin> futures::Stream for GuardedIncoming<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.live.is_none() {
+            return std::task::Poll::Ready(None);
+        }
+        if this.draining.as_mut().poll(cx).is_ready() {
+            drop(this.live.take());
+            return std::task::Poll::Ready(None);
+        }
+        let next = std::pin::Pin::new(&mut this.live.as_mut().unwrap().0).poll_next(cx);
+        if matches!(next, std::task::Poll::Ready(None)) {
+            drop(this.live.take());
+        }
+        next
+    }
+}
+
 /// cladefs: serves `server` to the connections `incoming` accepts (`super::run::accepting`): until
-/// it fails for good, whose error it returns.
+/// `daemon` drains (board 5380) or accepting fails for good, whose error it returns.
 #[cfg(not(madsim))]
 async fn serve_on<IO>(
     incoming: impl futures::Stream<Item = std::io::Result<IO>> + Unpin + Send + 'static,
@@ -787,9 +835,25 @@ where
         + Send
         + 'static,
 {
+    let daemon = Arc::clone(&server.daemon);
+    let Some((accepting, incoming)) = daemon.accepting_work.begin_with(&daemon, incoming) else {
+        return Ok(());
+    };
     let failed = Arc::new(std::sync::OnceLock::new());
-    let accepted = crate::run::accepting("a peer's", incoming, failed.clone());
-    let served = router(server)?.serve_with_incoming(accepted).await;
+    let stop_accept = Arc::clone(&daemon);
+    let accepted = GuardedIncoming {
+        live: Some((
+            Box::pin(crate::run::accepting("a peer's", incoming, failed.clone())),
+            accepting,
+        )),
+        draining: Box::pin(async move { crate::drain::started(&stop_accept).await }),
+    };
+    let served = router(server)?
+        .serve_with_incoming_shutdown(accepted, crate::drain::started(&daemon))
+        .await;
+    if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
+        return Ok(());
+    }
     crate::run::accepted_until("the peer listener", served, failed)
 }
 

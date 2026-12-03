@@ -76,6 +76,8 @@ pub struct Daemon {
     pub(super) connections_work: drain::Work,
     /// Active control API calls counted for drain.
     pub(super) calls_work: drain::Work,
+    /// Active peer gRPC calls counted for drain (board 5380).
+    pub(super) peers_work: drain::Work,
     /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects or a
     /// kept cell is evicted, awaited during drain before reporting shutdown complete (board 14867,
     /// hotbed review 264 #1447).
@@ -206,6 +208,7 @@ impl Daemon {
             accepting_work: drain::Work::new(),
             connections_work: drain::Work::new(),
             calls_work: drain::Work::new(),
+            peers_work: drain::Work::new(),
             cleanup_work: drain::Work::new(),
             embedded_work: drain::Work::new(),
             #[cfg(not(madsim))]
