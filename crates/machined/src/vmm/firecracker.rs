@@ -293,21 +293,48 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 /// Exclusive `0700` scratch directory created with atomic `mkdir` (never deleting or touching any
-/// pre-existing neighboring file) and removed on drop.
-struct ScratchDir(PathBuf);
+/// pre-existing neighboring file). Holds an open directory descriptor (`O_DIRECTORY | O_NOFOLLOW`)
+/// and `(dev, ino)` identity so cleanup unlinks only our own staged filenames via `unlinkat(2)` on
+/// the original directory inode and never recursively removes an unrelated replacement directory.
+struct ScratchDir {
+    path: PathBuf,
+    dir: std::fs::File,
+    dev: u64,
+    ino: u64,
+}
 
 impl ScratchDir {
     fn create_in(parent: &Path) -> Result<Self, Status> {
-        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let dir = parent.join(format!(".machined-snap-{pid}-{seq}-{nanos:x}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
+            let path = parent.join(format!(".machined-snap-{pid}-{seq}-{nanos:x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    let dir = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(&path)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_dir(&path);
+                            Status::failed_precondition(format!(
+                                "opening snapshot scratch directory {}: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    let meta = dir.metadata().map_err(|e| {
+                        let _ = std::fs::remove_dir(&path);
+                        Status::failed_precondition(format!(
+                            "stat snapshot scratch directory {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    return Ok(Self { path, dir, dev: meta.dev(), ino: meta.ino() });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(Status::failed_precondition(format!(
@@ -321,13 +348,47 @@ impl ScratchDir {
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Verifies `self.path` still refers to the exact `(dev, ino)` directory created by
+    /// [`Self::create_in`] (never a swapped symlink or replacement directory).
+    fn verify_same_dir(&self) -> Result<(), Status> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(&self.path).map_err(|e| {
+            Status::failed_precondition(format!(
+                "verifying snapshot scratch directory {}: {e}",
+                self.path.display()
+            ))
+        })?;
+        if !meta.is_dir() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return Err(Status::failed_precondition(format!(
+                "snapshot scratch directory {} was replaced during snapshot",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        use std::os::unix::fs::MetadataExt as _;
+        // Unlink only the two known staged filenames inside the exact directory inode we created,
+        // never resolving the pathname again and never recursing into arbitrary contents.
+        // SAFETY: `self.dir` is a valid open directory fd and literals are NUL-terminated.
+        unsafe {
+            libc::unlinkat(self.dir.as_raw_fd(), c"state".as_ptr(), 0);
+            libc::unlinkat(self.dir.as_raw_fd(), c"meta.json".as_ptr(), 0);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.is_dir()
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            // Non-recursive rmdir(2): removes only the empty scratch directory we created.
+            let _ = std::fs::remove_dir(&self.path);
+        }
     }
 }
 
@@ -335,6 +396,9 @@ impl Drop for ScratchDir {
 /// `hard_link` so an existing checkpoint is NEVER clobbered and concurrent snapshots to the same
 /// destination serialize atomically (only one winner links `meta_path`; losers return
 /// `AlreadyExists` without modifying the winner's or prior checkpoint's files).
+///
+/// Propagates parent directory `sync_all` errors so a checkpoint whose directory entries are not
+/// durably synced is never acknowledged.
 fn publish_checkpoint_files(
     scratch_state: &Path,
     scratch_meta: &Path,
@@ -363,9 +427,13 @@ fn publish_checkpoint_files(
             Status::internal(format!("publishing snapshot file {}: {e}", snapshot_path.display()))
         });
     }
-    if let Ok(dir) = std::fs::File::open(parent_dir(snapshot_path)) {
-        let _ = dir.sync_all();
-    }
+    let parent = parent_dir(snapshot_path);
+    let dir = std::fs::File::open(parent).map_err(|e| {
+        Status::internal(format!("opening snapshot directory {} for sync: {e}", parent.display()))
+    })?;
+    dir.sync_all().map_err(|e| {
+        Status::internal(format!("syncing snapshot directory {}: {e}", parent.display()))
+    })?;
     Ok(())
 }
 
@@ -1481,15 +1549,26 @@ impl Vm {
         let root_cell = self.root_cell.id;
         let has_network = self.has_network;
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
-            let _scratch = scratch;
+            let scratch = scratch;
+            scratch.verify_same_dir()?;
             let state_sha256 = sha256_file_bounded(&scratch_state, MAX_SNAPSHOT_STATE_BYTES)?;
-            if let Ok(f) = std::fs::File::open(&scratch_state) {
-                let _ = f.sync_all();
-            }
+            let (state_file, _) = open_regular_nofollow(&scratch_state).map_err(|e| {
+                Status::internal(format!(
+                    "opening staged snapshot state {} for sync: {e}",
+                    scratch_state.display()
+                ))
+            })?;
+            state_file.sync_all().map_err(|e| {
+                Status::internal(format!(
+                    "syncing staged snapshot state {}: {e}",
+                    scratch_state.display()
+                ))
+            })?;
             let meta =
                 SnapshotMeta { cpu_fingerprint, root_tenant, root_cell, has_network, state_sha256 };
-            let scratch_meta = _scratch.path().join("meta.json");
+            let scratch_meta = scratch.path().join("meta.json");
             write_snapshot_meta_file(&scratch_meta, &meta_path, &meta)?;
+            scratch.verify_same_dir()?;
             publish_checkpoint_files(&scratch_state, &scratch_meta, &snapshot_path, &meta_path)
         })
         .await
@@ -2188,6 +2267,33 @@ mod tests {
 
         assert_eq!(std::fs::read(&snap).unwrap(), b"gen-1-state");
         assert_eq!(read_snapshot_meta(&snap).unwrap().state_sha256, digest1);
+    }
+
+    #[test]
+    fn scratch_drop_never_deletes_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = ScratchDir::create_in(dir.path()).unwrap();
+        let orig_path = scratch.path().to_path_buf();
+        std::fs::write(orig_path.join("state"), b"staged").unwrap();
+
+        // Simulate a concurrent parent-dir writer renaming the scratch dir away and replacing the
+        // pathname with an unrelated non-empty directory.
+        let moved = dir.path().join("moved-aside");
+        std::fs::rename(&orig_path, &moved).unwrap();
+        std::fs::create_dir(&orig_path).unwrap();
+        let precious = orig_path.join("precious.txt");
+        let precious_state = orig_path.join("state");
+        std::fs::write(&precious, b"do-not-delete").unwrap();
+        std::fs::write(&precious_state, b"unrelated-state").unwrap();
+
+        assert_eq!(scratch.verify_same_dir().unwrap_err().code(), Code::FailedPrecondition);
+        drop(scratch);
+
+        // Replacement directory and ALL its files must remain intact; original inode's staged
+        // `state` was unlinked via fd-bound `unlinkat`.
+        assert_eq!(std::fs::read(&precious).unwrap(), b"do-not-delete");
+        assert_eq!(std::fs::read(&precious_state).unwrap(), b"unrelated-state");
+        assert!(!moved.join("state").exists());
     }
 
     #[test]
