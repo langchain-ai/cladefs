@@ -60,6 +60,35 @@ pub(super) async fn boot_embedded(
     let socket = config.daemon.vm_socket.clone();
     let _ = cladefs_core::bucket::Host::from_host(&daemon.host).map_err(anyhow::Error::msg)?;
 
+    // Apply all host-wide memory and upload settings BEFORE opening the bucket or starting any
+    // background thread (e.g. the stats thread started by `daemon_bucket_on`) so nothing can
+    // observe or lock default values before config is applied (board 5390).
+    if let Some(upload_mem) = config.bucket.upload_memory {
+        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
+            .map_err(anyhow::Error::msg)?;
+    }
+    if let Some(secs) = config.bucket.upload_interval_secs {
+        let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
+    }
+    if let Some(disk_private) = config.memory.disk_private_bytes {
+        let _ = daemon.disk_private_bytes.set(disk_private.bytes());
+    }
+    let governed = if let Some(memory) = config.memory.bytes {
+        cladefs_core::pages::configure_on(
+            &daemon.host,
+            cladefs_core::pages::Config::with_memory(memory.bytes()),
+        )?;
+        false
+    } else {
+        anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
+        let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
+        cladefs_core::pages::configure_on(
+            &daemon.host,
+            cladefs_core::pages::Config::with_memory(memory),
+        )?;
+        true
+    };
+
     // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
@@ -131,38 +160,7 @@ pub(super) async fn boot_embedded(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
-    if let Some(address) = &config.peers.address {
-        let listening = listen(address).with_context(|| format!("serving peers at {address}"))?;
-        crate::peers::start_on(daemon, address, listening, &config.peers.peers)
-            .await
-            .map_err(anyhow::Error::msg)?;
-    }
-
-    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
-
-    if let Some(upload_mem) = config.bucket.upload_memory {
-        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
-            .map_err(anyhow::Error::msg)?;
-    }
-    if let Some(secs) = config.bucket.upload_interval_secs {
-        let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
-    }
-    if let Some(disk_private) = config.memory.disk_private_bytes {
-        let _ = daemon.disk_private_bytes.set(disk_private.bytes());
-    }
-
-    if let Some(memory) = config.memory.bytes {
-        cladefs_core::pages::configure_on(
-            &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory.bytes()),
-        )?;
-    } else {
-        anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
-        let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
-        cladefs_core::pages::configure_on(
-            &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory),
-        )?;
+    if governed {
         let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
         crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
     }
@@ -179,6 +177,17 @@ pub(super) async fn boot_embedded(
 
     #[cfg(not(madsim))]
     crate::http::start_on(daemon, &config.telemetry)?;
+
+    // Start serving peer RPCs and polling cluster events only after all host settings, disks,
+    // governor, control socket, and HTTP endpoints are configured (board 5390).
+    if let Some(address) = &config.peers.address {
+        let listening = listen(address).with_context(|| format!("serving peers at {address}"))?;
+        crate::peers::start_on(daemon, address, listening, &config.peers.peers)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
@@ -372,4 +381,128 @@ fn serve_control(
         }));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+
+    /// Board 5390: `boot_embedded` must apply `bucket.upload_memory` and `pages::configure_on`
+    /// BEFORE `load_home_bucket_metadata` opens the bucket and starts the background stats thread,
+    /// so a slow bucket read during boot cannot cause the stats thread to lock `UPLOAD_MEMORY` at
+    /// its 512 MiB default and fail startup.
+    #[test]
+    fn boot_applies_upload_memory_and_pages_before_slow_bucket_io() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        #[derive(Debug)]
+        struct SlowGetStore(object_store::memory::InMemory);
+
+        impl std::fmt::Display for SlowGetStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("SlowGetStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for SlowGetStore {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.0.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.0.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                // Sleep past the 200 ms stats thread tick so any late `set_upload_memory_on`
+                // would fail with "the upload memory is set already".
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                self.0.get_opts(location, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.0.delete_stream(locations)
+            }
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.0.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.0.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.0.copy_opts(from, to, options).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+
+        let url = "memory:///boot-5390";
+        let daemon = Daemon::new();
+        let slow_bucket = Arc::new(
+            ObjectBucket::new(Arc::new(SlowGetStore(object_store::memory::InMemory::new())), "")
+                .unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, slow_bucket);
+
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.bucket.upload_memory = Some(cladefs_config::ByteSize(256 << 20));
+        config.daemon.token = Some(1);
+        config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+        config.disk.part_cache = false;
+        config.kms.master_key_file = Some(key_path);
+        config.disks.push(cladefs_config::DiskEntryConfig {
+            id: Some("disk-0".to_owned()),
+            path: disk_dir,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_config::PlacementSpec::default(),
+        });
+
+        daemon
+            .block_on(boot_embedded(&daemon, config))
+            .expect("boot_embedded must configure upload_memory before stats thread ticks");
+        assert_eq!(
+            cladefs_core::bucket::upload_memory_on(&daemon.host).budget,
+            256 << 20,
+            "configured upload_memory budget must take effect"
+        );
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
 }
