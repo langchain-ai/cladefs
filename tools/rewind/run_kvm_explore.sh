@@ -313,7 +313,7 @@ for item in sys.argv[1:]:
     rc = int(rc_str)
     if not os.path.exists(report_path):
         any_failure = True
-        rows.append((suite, "-", "-", f"ERR(rc={rc})", "-", "-", "-", "-"))
+        rows.append((suite, "-", "-", f"ERR(rc={rc})", "-", "-", "-", "-", "-", "-"))
         continue
 
     with open(report_path, "r", encoding="utf-8") as f:
@@ -335,6 +335,8 @@ for item in sys.argv[1:]:
     passed = report.get("passed", 0)
     bps = report.get("branches_per_sec", 0.0)
     features = report.get("features", 0)
+    sys_features = report.get("syscall_features", 0)
+    sys_dropped = report.get("syscalls_dropped", 0)
     probes = report.get("probes_reached")
     if probes is None:
         probes = len(report.get("probes", []))
@@ -350,10 +352,23 @@ for item in sys.argv[1:]:
         str(max_depth),
         f"{bps:.2f}",
         str(features),
+        str(sys_features),
+        str(sys_dropped),
         str(probes),
     ))
 
-headers = ("suite", "branches", "passed", "real_failures", "max_depth", "bps", "features", "probes")
+headers = (
+    "suite",
+    "branches",
+    "passed",
+    "real_failures",
+    "max_depth",
+    "bps",
+    "features",
+    "sys_feat",
+    "sys_drop",
+    "probes",
+)
 widths = [
     max(len(headers[i]), *(len(r[i]) for r in rows)) if rows else len(headers[i])
     for i in range(len(headers))

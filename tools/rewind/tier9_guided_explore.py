@@ -202,9 +202,13 @@ async def run_explore(args: argparse.Namespace) -> int:
         if not p.exists():
             raise FileNotFoundError(f"missing required artifact: {p}")
 
+    if args.colocate_driver and not args.protect_bucket:
+        raise ValueError("--colocate-driver cannot be combined with --no-protect-bucket")
+
     protect = ["driver"]
     if args.protect_bucket:
-        protect.append("bucket")
+        if not args.colocate_driver:
+            protect.append("bucket")
         if args.two_bucket_nodes:
             protect.append("bucket-b")
     nemesis = {
@@ -245,6 +249,12 @@ async def run_explore(args: argparse.Namespace) -> int:
     run_audit = is_fast_suite if args.audit is None else args.audit
     budget_ms = args.budget_ms if args.budget_ms is not None else (4000 if fast_driver else 3000)
 
+    bucket_mem_mib = args.bucket_mem_mib if args.bucket_mem_mib is not None else (128 if fast_s3 else 512)
+    bucket_disk_mib = args.bucket_disk_mib if args.bucket_disk_mib is not None else (192 if fast_s3 else 512)
+    driver_mem_mib = args.driver_mem_mib if args.driver_mem_mib is not None else (
+        max(160, bucket_mem_mib + 32) if args.colocate_driver else 128
+    )
+
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
@@ -253,7 +263,9 @@ async def run_explore(args: argparse.Namespace) -> int:
         f"max_virtual_ms={args.max_virtual_ms}, branches={args.branches}, budget={args.time_budget_s}s, "
         f"jobs={args.jobs}, nemesis={not args.no_nemesis}, buggify={not args.no_buggify}, "
         f"disk_faults={args.disk_faults}, fast_s3={fast_s3}, s3_faults={fast_s3_faults}, "
-        f"fast_driver={fast_driver}, workers={args.workers}, budget_ms={budget_ms}, "
+        f"fast_driver={fast_driver}, colocate_driver={args.colocate_driver}, workers={args.workers}, "
+        f"budget_ms={budget_ms}, mem_mib=host:{args.host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
+        f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, "
         f"audit={run_audit}, edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}) ==="
     )
 
@@ -293,24 +305,25 @@ async def run_explore(args: argparse.Namespace) -> int:
                 ip="10.0.0.4",
                 role="service",
                 root=str(rootfs),
-                mem_mib=192 if fast_s3 else 384,
-                disk_mib=384,
+                mem_mib=bucket_mem_mib if fast_s3 else 384,
+                disk_mib=bucket_disk_mib if fast_s3 else 384,
                 disk_mount="/data",
                 files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
                 env=bucket_b_env,
             )
-        c.add_node(
-            "bucket",
-            ["/bin/sh", "/tmp/bucket.sh"],
-            ip="10.0.0.1",
-            role="service",
-            root=str(rootfs),
-            mem_mib=192 if fast_s3 else 512,
-            disk_mib=512,
-            disk_mount="/data",
-            files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
-            env=bucket_env,
-        )
+        if not args.colocate_driver:
+            c.add_node(
+                "bucket",
+                ["/bin/sh", "/tmp/bucket.sh"],
+                ip="10.0.0.1",
+                role="service",
+                root=str(rootfs),
+                mem_mib=bucket_mem_mib,
+                disk_mib=bucket_disk_mib,
+                disk_mount="/data",
+                files={"/tmp/bucket.sh": bucket_script, "/tmp/ca.pem": ca_pem},
+                env=bucket_env,
+            )
         for idx, (name, ip, token) in enumerate(
             [("host-a", "10.0.0.2", "1"), ("host-b", "10.0.0.3", "1")]
         ):
@@ -375,16 +388,38 @@ async def run_explore(args: argparse.Namespace) -> int:
         if run_audit:
             driver_env["RUN_AUDIT"] = "1"
             driver_env["CHAOS_AUDIT_DRAIN_MS"] = str(args.audit_drain_ms)
-        c.add_node(
-            "driver",
-            ["/bin/sh", "/tmp/driver_explore.sh"],
-            ip="10.0.0.10",
-            role="driver",
-            root=str(rootfs),
-            mem_mib=192 if (fast_driver or run_audit) else 128,
-            files={"/tmp/driver_explore.sh": driver_script},
-            env=driver_env,
-        )
+        if args.colocate_driver:
+            colocated_env = dict(bucket_env)
+            colocated_env.update(driver_env)
+            colocated_files = {
+                "/tmp/bucket.sh": bucket_script,
+                "/tmp/driver_explore.sh": driver_script,
+                "/tmp/colocated_bucket_driver.sh": guest_script("colocated_bucket_driver.sh"),
+                "/tmp/ca.pem": ca_pem,
+            }
+            c.add_node(
+                "driver",
+                ["/bin/sh", "/tmp/colocated_bucket_driver.sh"],
+                ip="10.0.0.1",
+                role="driver",
+                root=str(rootfs),
+                mem_mib=driver_mem_mib,
+                disk_mib=bucket_disk_mib,
+                disk_mount="/data",
+                files=colocated_files,
+                env=colocated_env,
+            )
+        else:
+            c.add_node(
+                "driver",
+                ["/bin/sh", "/tmp/driver_explore.sh"],
+                ip="10.0.0.10",
+                role="driver",
+                root=str(rootfs),
+                mem_mib=driver_mem_mib,
+                files={"/tmp/driver_explore.sh": driver_script},
+                env=driver_env,
+            )
 
         report = await c.explore(
             mode=args.mode,
@@ -424,6 +459,8 @@ async def run_explore(args: argparse.Namespace) -> int:
     timeout_failures = [
         o for o in outcomes if not o.get("passed", True) and o.get("stop") == "max_virtual_time"
     ]
+    corpus = report.get("corpus", [])
+    corpus_with_new_syscalls = sum(1 for entry in corpus if entry.get("new_syscalls"))
     max_depth = max((o.get("depth", 0) for o in outcomes), default=0)
     summary = {
         "name": report.get("name"),
@@ -442,7 +479,10 @@ async def run_explore(args: argparse.Namespace) -> int:
         "avg_rewind_ms": round(report.get("avg_rewind_ms", 0.0), 2),
         "features": report.get("features"),
         "points": report.get("points"),
+        "syscall_features": report.get("syscall_features"),
+        "syscalls_dropped": report.get("syscalls_dropped"),
         "corpus_size": report.get("corpus_size"),
+        "corpus_with_new_syscalls": corpus_with_new_syscalls,
         "cross_node_pairs": report.get("cross_node_pairs"),
         "switch_features": report.get("switch_features"),
         "sancov": sancov,
@@ -454,7 +494,9 @@ async def run_explore(args: argparse.Namespace) -> int:
         "first_failure": report.get("first_failure"),
     }
     print(json.dumps(summary, indent=2))
-    return 1 if real_failures else 0
+    if real_failures or (args.fail_on_timeout and timeout_failures):
+        return 1
+    return 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -541,8 +583,21 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to write JSON exploration report (default: target/rewind-artifacts/explore-<suite>-report.json)",
     )
-    p.add_argument("--host-mem-mib", type=int, default=384)
-    p.add_argument("--host-disk-mib", type=int, default=256)
+    p.add_argument("--host-mem-mib", type=int, default=256)
+    p.add_argument("--host-disk-mib", type=int, default=128)
+    p.add_argument("--bucket-mem-mib", type=int, default=None)
+    p.add_argument("--bucket-disk-mib", type=int, default=None)
+    p.add_argument("--driver-mem-mib", type=int, default=None)
+    p.add_argument(
+        "--colocate-driver",
+        action="store_true",
+        help="Run primary S3 bucket and driver inside one VM on 10.0.0.1 (3 VMs instead of 4)",
+    )
+    p.add_argument(
+        "--fail-on-timeout",
+        action="store_true",
+        help="Exit non-zero if any branch stops on max_virtual_time (useful for deadlock hunting)",
+    )
     p.add_argument("--nofile", type=int, default=0)
     p.add_argument("--bucket-agent", action="store_true")
     p.add_argument("--two-bucket-nodes", action="store_true")
