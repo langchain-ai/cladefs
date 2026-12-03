@@ -41,11 +41,21 @@ const MAX_FIRECRACKER_VCPUS: u32 = 32;
 pub(crate) const ROOT_TAG: &str = "root";
 /// A DAX window's size is a multiple of this (2 MiB).
 pub(crate) const DAX_ALIGN: u64 = 2 << 20;
-/// Maximum DAX window size supported by the wire protocol and PCI BAR aperture (64 GiB).
-const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
+/// Maximum root DAX window size on Linux Firecracker: matches Firecracker's
+/// `PAST_64BITS_MMIO_SIZE` (`512 GiB`, `[512 GiB, 1 TiB)` on both x86_64 and aarch64), where
+/// backend-served `pmem` windows are placed (board 15798). Linux `F_DISK` attaches directly to
+/// `cladefsd`'s memory backend pmem region and never sends the legacy `Request::Window` wire
+/// message (`cladefs_core::protocol::MAX_WINDOW`).
+#[cfg(target_os = "linux")]
+const MAX_ROOT_DAX_WINDOW: u64 = 512 << 30;
 /// Maximum DAX window size exported for the Linux Firecracker backend's inferred window check.
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_ROOT_DAX_WINDOW_BYTES: u64 = MAX_ROOT_DAX_WINDOW;
+/// Maximum DAX window size on macOS (`libmachine`/HVF): bounded by the `Request::Window` wire
+/// protocol (`cladefs_core::protocol::MAX_WINDOW`, 64 GiB) and fits inside arm64's 256 GiB
+/// 64-bit PCI BAR aperture (`ExtentStore::MAX_DAX_WINDOW_SIZE`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
 /// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
 /// (0): sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
 /// preallocating host RAM (hotbed review 292 finding 1690).
@@ -505,6 +515,32 @@ mod tests {
             };
             let err = plan(&images, &spec).unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "bad={bad:#x}");
+        }
+    }
+
+    #[test]
+    fn plan_accepts_dax_window_up_to_platform_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("vmlinux"), b"k").unwrap();
+
+        #[cfg(target_os = "linux")]
+        let valid: &[u64] = &[0, 64 << 30, 256 << 30, 512 << 30];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let valid: &[u64] = &[0, 2 << 20, 64 << 30];
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(MAX_ROOT_DAX_WINDOW, cladefs_core::protocol::MAX_WINDOW);
+
+        for &size in valid {
+            let spec = proto::MachineSpec {
+                boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
+                root: Some(proto::Cell { tenant: 1, cell: 1 }),
+                root_dax_window_bytes: size,
+                ..Default::default()
+            };
+            plan(&images, &spec).unwrap_or_else(|e| panic!("size={size:#x}: {e}"));
         }
     }
 }

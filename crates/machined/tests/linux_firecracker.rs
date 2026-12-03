@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 mod common;
 
+use cladefsd::control::proto::{CellKind, CreateCellRequest};
 use machined::client::{MachinedClient, connect_unix};
 use machined::proto;
 use tonic::Code;
@@ -144,6 +145,36 @@ async fn linux_api_validation_mtls_and_drain() {
             Code::InvalidArgument,
         ),
         (
+            "DAX above 512 GiB",
+            create(
+                "a",
+                proto::MachineSpec {
+                    root_dax_window_bytes: (512 << 30) + (2 << 20),
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "DAX 256 GiB",
+            create(
+                "dax-256g",
+                proto::MachineSpec { root_dax_window_bytes: 256 << 30, ..boot("vmlinux") },
+            )
+            .await,
+            Code::Ok,
+        ),
+        (
+            "DAX 512 GiB",
+            create(
+                "dax-512g",
+                proto::MachineSpec { root_dax_window_bytes: 512 << 30, ..boot("vmlinux") },
+            )
+            .await,
+            Code::Ok,
+        ),
+        (
             "duplicate vsock port",
             create("a", proto::MachineSpec { vsock_listen_ports: vec![5, 5], ..boot("vmlinux") })
                 .await,
@@ -265,6 +296,71 @@ async fn linux_api_validation_mtls_and_drain() {
             .unwrap_err()
             .code(),
         Code::Unimplemented,
+    );
+
+    // 4b. Inferred root DAX window on StartMachine accepts cells up to 512 GiB and rejects
+    // cells above 512 GiB before spawning Firecracker (board 15798).
+    let mut cfs = common::cladefsd(&socket).await;
+    let oversized_cell = cfs
+        .create_cell(CreateCellRequest {
+            tenant: 0,
+            capacity: (512 << 30) + (2 << 20),
+            kind: CellKind::Disk.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "dax-inferred-too-big".into(),
+            spec: Some(proto::MachineSpec {
+                root: Some(proto::Cell {
+                    tenant: oversized_cell.tenant,
+                    cell: oversized_cell.cell,
+                }),
+                ..boot("vmlinux")
+            }),
+        })
+        .await
+        .unwrap();
+    let too_big_err = client
+        .start_machine(proto::StartMachineRequest { name: "dax-inferred-too-big".into() })
+        .await
+        .unwrap_err();
+    assert_eq!(too_big_err.code(), Code::InvalidArgument, "{too_big_err}");
+    assert!(too_big_err.message().contains("exceeds maximum"), "{too_big_err}");
+
+    let max_cell = cfs
+        .create_cell(CreateCellRequest {
+            tenant: 0,
+            capacity: 512 << 30,
+            kind: CellKind::Disk.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "dax-inferred-512g".into(),
+            spec: Some(proto::MachineSpec {
+                root: Some(proto::Cell { tenant: max_cell.tenant, cell: max_cell.cell }),
+                ..boot("vmlinux")
+            }),
+        })
+        .await
+        .unwrap();
+    // With a 512 GiB root cell, StartMachine must pass the DAX window check and fail only later
+    // (dummy helper / cgroup), never with InvalidArgument.
+    let max_err = client
+        .start_machine(proto::StartMachineRequest { name: "dax-inferred-512g".into() })
+        .await
+        .unwrap_err();
+    assert_ne!(
+        max_err.code(),
+        Code::InvalidArgument,
+        "512 GiB inferred window rejected: {max_err}"
     );
 
     // 5. Linux does not expose a shared wildcard default-tenant VM socket (each VM receives a

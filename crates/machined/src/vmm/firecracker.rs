@@ -1771,7 +1771,19 @@ fn validate_restored_vm_config(
                             )
                         },
                     )?;
-                size_mib.saturating_mul(1 << 20)
+                let size_bytes = size_mib.checked_mul(1 << 20).ok_or_else(|| {
+                    Status::failed_precondition("restored snapshot pmem size_mib overflows")
+                })?;
+                if !size_bytes.is_multiple_of(DAX_ALIGN)
+                    || size_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "restored snapshot pmem size {size_bytes} bytes is unaligned or exceeds \
+                         maximum {} bytes",
+                        checks::MAX_ROOT_DAX_WINDOW_BYTES
+                    )));
+                }
+                size_bytes
             } else {
                 0
             }
@@ -2389,6 +2401,18 @@ mod tests {
         let mut host_pmem = good.clone();
         host_pmem["pmem"][0]["path_on_host"] = json!("/var/lib/secret.img");
         assert!(validate_restored_vm_config(&host_pmem, cell, sock, true, Some("tap0")).is_err());
+
+        // Restored pmem window up to 512 GiB succeeds; anything above MAX_ROOT_DAX_WINDOW_BYTES
+        // fails (board 15798).
+        let mut max_pmem = good.clone();
+        max_pmem["pmem"][0]["size_mib"] = json!(512 * 1024);
+        let parsed_max =
+            validate_restored_vm_config(&max_pmem, cell, sock, true, Some("tap0")).unwrap();
+        assert_eq!(parsed_max.root_dax_window_bytes, 512 << 30);
+
+        let mut huge_pmem = good.clone();
+        huge_pmem["pmem"][0]["size_mib"] = json!(512 * 1024 + 2);
+        assert!(validate_restored_vm_config(&huge_pmem, cell, sock, true, Some("tap0")).is_err());
     }
 
     #[test]

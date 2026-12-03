@@ -497,6 +497,9 @@ done
                     ),
                 }),
                 root: Some(proto::Cell { tenant: eph_fork.tenant, cell: eph_fork.cell }),
+                // Exercise the full 512 GiB Firecracker `past_mmio64_memory` pmem DAX window
+                // end-to-end on real KVM + Linux guest kernel (board 15798).
+                root_dax_window_bytes: 512 << 30,
                 balloon: true,
                 ..Default::default()
             }),
