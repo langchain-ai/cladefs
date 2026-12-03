@@ -1392,47 +1392,91 @@ async fn open_ephemeral_rejects_corrupt_punch_overlapping_live_extent_or_past_da
     let err = try_reopen(bad).expect_err("punch past checkpoint.through must be rejected");
     assert!(format!("{err:#}").contains("exceeds through"), "{err:#}");
 
-    // 5. Review 469 #2967: a `pending_unlinks` segment (unreferenced, remove failed on reopen)
-    // must NOT be punched during recovery even if `checkpoint.punch` carries an out-of-bounds
-    // range for it; its unlink is retried on the next checkpoint instead.
+    // 5. Review 469 #2967 & review 470 #2976: a `pending_unlinks` segment (unreferenced, remove
+    // failed on reopen) must NOT be punched during recovery even if `checkpoint.punch` carries an
+    // out-of-bounds range for it; assert both zero `punch()` calls and byte-for-byte survival of
+    // the segment file (including its trailing frame metadata).
+    struct CountingPunchFile {
+        inner: <MemDir as crate::Dir>::File,
+        punches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::File for CountingPunchFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            self.inner.write_at(buf, offset)
+        }
+        fn size(&self) -> std::io::Result<u64> {
+            self.inner.size()
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.inner.sync()
+        }
+        fn punch(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            self.punches.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.inner.punch(offset, len)
+        }
+        fn allocated(&self) -> std::io::Result<u64> {
+            self.inner.allocated()
+        }
+    }
+
     #[derive(Clone)]
-    struct FailRemoveSegDir(MemDir);
+    struct FailRemoveSegDir {
+        inner: MemDir,
+        punches: Arc<std::sync::atomic::AtomicUsize>,
+    }
     impl crate::Dir for FailRemoveSegDir {
-        type File = <MemDir as crate::Dir>::File;
+        type File = CountingPunchFile;
         fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
-            self.0.create(path, data)
+            Ok(CountingPunchFile {
+                inner: self.inner.create(path, data)?,
+                punches: Arc::clone(&self.punches),
+            })
         }
         fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
-            self.0.open(path, data)
+            Ok(CountingPunchFile {
+                inner: self.inner.open(path, data)?,
+                punches: Arc::clone(&self.punches),
+            })
         }
         fn create_dir(&self, path: &str) -> std::io::Result<()> {
-            self.0.create_dir(path)
+            self.inner.create_dir(path)
         }
         fn remove(&self, path: &str) -> std::io::Result<()> {
             if path == segment_path(SegmentId { cell: CHILD.id, number: 0 }) {
                 return Err(std::io::Error::other("injected segment 0 remove failure"));
             }
-            self.0.remove(path)
+            self.inner.remove(path)
         }
         fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
-            self.0.rename(from, to)
+            self.inner.rename(from, to)
         }
         fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
-            self.0.link(from, to)
+            self.inner.link(from, to)
         }
         fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
-            self.0.list(path)
+            self.inner.list(path)
         }
         fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
-            self.0.replace(path, bytes)
+            self.inner.replace(path, bytes)
         }
         fn sync_dir(&self, path: &str) -> std::io::Result<()> {
-            self.0.sync_dir(path)
+            self.inner.sync_dir(path)
         }
         fn barrier(&self) -> std::io::Result<()> {
-            self.0.barrier()
+            self.inner.barrier()
         }
     }
+
+    let read_seg0 = || {
+        let f = dir.open(&segment_path(SegmentId { cell: CHILD.id, number: 0 }), false).unwrap();
+        let mut buf = vec![0u8; f.size().unwrap() as usize];
+        f.read_at(&mut buf, 0).unwrap();
+        buf
+    };
+    let seg0_bytes_before = read_seg0();
 
     let mut pending_ckpt = clean.clone();
     // Free all extents of segment 0 in the checkpoint so `open_ephemeral` tries to unlink it
@@ -1442,15 +1486,24 @@ async fn open_ephemeral_rejects_corrupt_punch_overlapping_live_extent_or_past_da
     pending_ckpt.punch = vec![(0, 4 * BLOCK as u64, BLOCK as u64)];
     pending_ckpt.write(&dir, bucket_cell::testing::encrypting(CHILD)).unwrap();
 
-    let alloc_pending_before = allocated(&dir, 0);
-    let recovering = LocalCell::recover_unmade(FailRemoveSegDir(dir.clone())).unwrap();
+    let punches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recovering = LocalCell::recover_unmade(FailRemoveSegDir {
+        inner: dir.clone(),
+        punches: Arc::clone(&punches),
+    })
+    .unwrap();
     let opening =
         EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
     let reopened = recovering.open_ephemeral(options, opening).unwrap();
     assert_eq!(
-        allocated(&dir, 0),
-        alloc_pending_before,
-        "pending_unlinks segment must not be punched during recovery"
+        punches.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "pending_unlinks segment must not receive any punch calls during recovery"
+    );
+    assert_eq!(
+        read_seg0(),
+        seg0_bytes_before,
+        "pending_unlinks segment bytes (including frame tail) must remain untouched on recovery"
     );
     drop(reopened);
 }

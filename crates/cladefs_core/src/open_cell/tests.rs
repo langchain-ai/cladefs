@@ -3084,12 +3084,22 @@ async fn concurrent_make_version_preserves_versions_made_and_writer_fork_respect
     let t1 = tokio::spawn(async move { w1.make_version(None).await });
     entered_rx.await.unwrap();
 
+    // Review 470 #2977: deterministically verify `opening.write` is still held while Task 1 is
+    // paused between `self.versions()` and `host_cell::made_version_on` (polling once with
+    // `now_or_never` must yield `None`; moving registration outside `opening.write` fails this
+    // immediately without relying on a sleep/timeout).
+    {
+        use futures::FutureExt as _;
+        let write_probe = writer.opening.write(&writer.halt);
+        let mut write_probe = std::pin::pin!(write_probe);
+        assert!(
+            write_probe.as_mut().now_or_never().is_none(),
+            "make_version must still hold opening.write across host_cell::made_version_on"
+        );
+    }
+
     let w2 = Arc::clone(&writer);
-    let mut t2 = tokio::spawn(async move { w2.make_version(None).await });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut t2).await.is_err(),
-        "second make_version must stay serialized behind the first maker's made_version_on"
-    );
+    let t2 = tokio::spawn(async move { w2.make_version(None).await });
     let _ = proceed_tx.send(());
 
     let id1 = t1.await.unwrap().unwrap();

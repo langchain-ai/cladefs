@@ -62,6 +62,9 @@ pub struct Footprint {
     charging: Mutex<Charging>,
     /// Its files and directories by name, while its cell is open.
     opened: Mutex<Opened>,
+    /// Serializes [`crate::Metered`]'s `replace` together with its footprint reconciliation across
+    /// all openings sharing this footprint (review 470 #2974).
+    replacing: Mutex<()>,
 }
 
 /// A footprint's names, while any opening of its cell is alive.
@@ -95,7 +98,16 @@ impl Footprint {
                 unflushed: 0,
             }),
             opened: Mutex::default(),
+            replacing: Mutex::new(()),
         })
+    }
+
+    /// Runs `f` while holding this footprint's replacement lock so filesystem `replace` and
+    /// temporary-file footprint reconciliation stay ordered across concurrent openings (review
+    /// 470 #2974).
+    pub(crate) fn with_replace<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _replacing = self.replacing.lock().unwrap();
+        f()
     }
 
     /// The bytes its cell's files take, counted.
@@ -1895,15 +1907,23 @@ mod tests {
             "failed replace must not drift footprint accounting"
         );
 
-        // Review 469 #2968: concurrent `DiskDir::replace` calls on the same path serialize cleanly.
-        let raw = Arc::new(crate::dir::DiskDir::new_on(&host, &cell).unwrap());
+        // Review 469 #2968 & review 470 #2973/#2974: concurrent `replace` calls across SEPARATE
+        // `DiskDir::new_on` and `HostDir::new_on` openings of the same directory serialize both
+        // staging-file ownership and footprint accounting cleanly.
         let handles: Vec<_> = (0..4)
             .map(|i| {
-                let raw = Arc::clone(&raw);
+                let host = Arc::clone(&host);
+                let cell_path = cell.clone();
                 std::thread::spawn(move || {
-                    let payload = vec![i as u8; GRANULE as usize];
-                    for _ in 0..32 {
-                        raw.replace("shared", &payload).unwrap();
+                    let payload = vec![(i + 1) as u8; GRANULE as usize];
+                    for round in 0..16 {
+                        if round % 2 == 0 {
+                            let h = HostDir::new_on(&host, &cell_path).unwrap();
+                            h.replace("shared", &payload).unwrap();
+                        } else {
+                            let d = crate::dir::DiskDir::new_on(&host, &cell_path).unwrap();
+                            d.replace("shared", &payload).unwrap();
+                        }
                     }
                 })
             })
@@ -1912,6 +1932,17 @@ mod tests {
             h.join().unwrap();
         }
         assert!(!cell.join("shared.new").exists());
+        let final_bytes = std::fs::read(cell.join("shared")).unwrap();
+        assert_eq!(final_bytes.len(), GRANULE as usize);
+        assert!(
+            (1u8..=4).any(|b| final_bytes.iter().all(|&x| x == b)),
+            "concurrent replace must publish one complete writer's payload"
+        );
+        assert_eq!(
+            dir.footprint().bytes(),
+            before + GRANULE,
+            "concurrent HostDir/DiskDir replaces must leave footprint exact"
+        );
 
         // Review 469 #2970: `MemDir` does not stage through `{path}.new`, so `Metered::replace`
         // on `MemDir` must keep counting a surviving `store.new` file.

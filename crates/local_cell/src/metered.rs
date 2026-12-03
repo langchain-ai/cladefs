@@ -104,40 +104,45 @@ impl<D: Dir> Dir for Metered<D> {
     }
 
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let temp = self.shared.dir.replace_temp(path);
-        match self.shared.dir.replace(path, bytes) {
-            Ok(()) => {
-                // Uncount any crash-leftover temporary file that an earlier relist counted before
-                // `replace` unlinked/renamed it, only for directories that actually stage through
-                // a temporary sibling (board 5448, review 469 #2970).
-                if let Some(new) = temp {
-                    self.shared.footprint.removed(&new);
+        // Hold the footprint's replacement lock across BOTH the inner directory `replace` and the
+        // footprint reconciliation so an earlier replacement cannot uncount a later replacement's
+        // surviving temporary file (review 470 #2974).
+        self.shared.footprint.with_replace(|| {
+            let temp = self.shared.dir.replace_temp(path);
+            match self.shared.dir.replace(path, bytes) {
+                Ok(()) => {
+                    // Uncount any crash-leftover temporary file that an earlier relist counted
+                    // before `replace` unlinked/renamed it, only for directories that actually
+                    // stage through a temporary sibling (board 5448, review 469 #2970).
+                    if let Some(new) = temp {
+                        self.shared.footprint.removed(&new);
+                    }
+                    self.shared.footprint.replaced(path, bytes.len() as u64);
+                    Ok(())
                 }
-                self.shared.footprint.replaced(path, bytes.len() as u64);
-                Ok(())
-            }
-            Err(err) => {
-                // Reconcile any temporary file with the footprint on failure: uncount if removed,
-                // count its actual size if cleanup left it on disk, or keep a conservative charge
-                // of at least `bytes.len()` if inspecting it also fails (board 5448, review 469
-                // #2969).
-                if let Some(new) = temp {
-                    match self.shared.dir.open(&new, false) {
-                        Ok(file) => match file.size() {
-                            Ok(len) => self.shared.footprint.replaced(&new, len),
-                            Err(_) => self.shared.footprint.at_least(&new, bytes.len() as u64),
-                        },
-                        Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
-                            self.shared.footprint.removed(&new);
-                        }
-                        Err(_) => {
-                            self.shared.footprint.at_least(&new, bytes.len() as u64);
+                Err(err) => {
+                    // Reconcile any temporary file with the footprint on failure: uncount if
+                    // removed, count its actual size if cleanup left it on disk, or keep a
+                    // conservative charge of at least `bytes.len()` if inspecting it also fails
+                    // (board 5448, review 469 #2969).
+                    if let Some(new) = temp {
+                        match self.shared.dir.open(&new, false) {
+                            Ok(file) => match file.size() {
+                                Ok(len) => self.shared.footprint.replaced(&new, len),
+                                Err(_) => self.shared.footprint.at_least(&new, bytes.len() as u64),
+                            },
+                            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                                self.shared.footprint.removed(&new);
+                            }
+                            Err(_) => {
+                                self.shared.footprint.at_least(&new, bytes.len() as u64);
+                            }
                         }
                     }
+                    Err(err)
                 }
-                Err(err)
             }
-        }
+        })
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {

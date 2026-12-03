@@ -359,9 +359,10 @@ pub struct DiskDir {
     disk: Arc<bucket_cell::host_disk::HostDisk>,
     /// cladefs: its durability's deferral, if its maker defers it ([`crate::defer_durability`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
-    /// Serializes [`DiskDir::replace`] calls on this handle so two concurrent writers cannot
-    /// collide on `{path}.new` (review 469 #2968).
-    replacing: Mutex<()>,
+    /// Per-directory mutex (shared across all openings of `id` on `host`) serializing
+    /// [`DiskDir::replace`] so separate handles cannot collide on `{path}.new` (review 469 #2968,
+    /// review 470 #2973).
+    replacing: Arc<Mutex<()>>,
 }
 
 impl DiskDir {
@@ -373,6 +374,7 @@ impl DiskDir {
         let id = (metadata.dev(), metadata.ino());
         let disk = bucket_cell::host_disk::HostDisk::of_on(host.bucket(), path)?;
         let deferral = crate::deferral::of_on(host, path);
+        let replacing = host.dirs.replace_lock(id);
         Ok(Self {
             host: Arc::clone(host),
             path: path.to_owned(),
@@ -380,7 +382,7 @@ impl DiskDir {
             id,
             disk,
             deferral,
-            replacing: Mutex::new(()),
+            replacing,
         })
     }
 
@@ -416,13 +418,22 @@ impl Dir for DiskDir {
     type File = DiskFile;
 
     fn create(&self, path: &str, _data: bool) -> io::Result<DiskFile> {
+        let full = self.path.join(path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .custom_flags(libc::O_CLOEXEC)
-            .open(self.path.join(path))?;
-        self.file(path, file)
+            .open(&full)?;
+        match self.file(path, file) {
+            Ok(file) => Ok(file),
+            Err(err) => {
+                // Remove the empty inode we exclusively created if direct-I/O setup fails so
+                // `create` / `replace` never leaks an orphan file (review 470 #2975).
+                let _ = host_fs::remove_file(&full);
+                Err(err)
+            }
+        }
     }
 
     fn open(&self, path: &str, _data: bool) -> io::Result<DiskFile> {
@@ -620,6 +631,9 @@ pub(crate) struct Locks {
     unclaimed: std::sync::Condvar,
     /// Said as a claim goes ([`Dir::unclaim`]), for async waits ([`closed_on`]).
     unclaimed_event: event_listener::Event,
+    /// Per-directory mutexes serializing [`DiskDir::replace`] across all openings of a directory
+    /// on this host (review 470 #2973).
+    replacing: Mutex<BTreeMap<DirId, std::sync::Weak<Mutex<()>>>>,
 }
 
 impl Locks {
@@ -629,7 +643,19 @@ impl Locks {
             claimed: Mutex::new(BTreeMap::new()),
             unclaimed: std::sync::Condvar::new(),
             unclaimed_event: event_listener::Event::new(),
+            replacing: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn replace_lock(&self, id: DirId) -> Arc<Mutex<()>> {
+        let mut replacing = self.replacing.lock().unwrap();
+        if let Some(lock) = replacing.get(&id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        replacing.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        replacing.insert(id, Arc::downgrade(&lock));
+        lock
     }
 
     pub(crate) fn take_id(&self, id: DirId) {
