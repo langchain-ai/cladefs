@@ -2684,6 +2684,7 @@ impl<B: Bucket> Fetching<B> {
             self.memory.found_part(Source::Memory, stored.len, initial_priority);
             return Ok(FetchedPart::Data(fetched, Source::Memory));
         }
+        let mut pre_unpacked_peer: Option<PartBytes> = None;
         let (bytes, source) = match self.kept(key, part)? {
             Some(bytes) => {
                 let priority = self
@@ -2706,17 +2707,94 @@ impl<B: Bucket> Fetching<B> {
                         Some(bytes)
                             if bytes.len() as u64 == stored.len && stored.check(&bytes).is_ok() =>
                         {
-                            owner.gave(stored.len);
-                            let priority = self
+                            // Board 2622 (TASK-613): authenticate peer bytes against the
+                            // AEAD/GMAC tag BEFORE caching them in `PartCache` or `PartMemory`; a
+                            // CRC32-valid part whose tag fails must be rejected and refetched from
+                            // the bucket rather than poisoning the cache.
+                            let (demand_now, need_stored_now) = self
                                 .memory
                                 .parts
                                 .lock()
                                 .unwrap()
                                 .flights
                                 .get(&id)
-                                .map_or(initial_priority, |w| w.priority);
-                            self.memory.found_part(Source::Peer, stored.len, priority);
-                            Some(bytes)
+                                .map_or((false, need_stored), |w| {
+                                    (w.priority == Priority::Demand, w.need_stored)
+                                });
+                            let auth = match tail.opened(&self.memory.keys, key) {
+                                Ok(opened_parts) => {
+                                    let opened_part = part_of(&opened_parts, key, part)?;
+                                    if opened_part.as_is() {
+                                        Ok(None)
+                                    } else if opened_part.check_open().is_ok() {
+                                        if demand_now && !need_stored_now {
+                                            let len = opened_part.len() as usize;
+                                            let mut out = self
+                                                .memory
+                                                .recent
+                                                .take_spare_buf(len)
+                                                .unwrap_or_else(|| vec![0; len].into_boxed_slice());
+                                            match opened_part.unpack_copy_into(&bytes, &mut out) {
+                                                Ok(()) => {
+                                                    if opened_part.stored.encoding
+                                                        == extent_frame::Encoding::Zstd
+                                                    {
+                                                        UNPACKS.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                    Ok(Some(PartBytes::from_box(out)))
+                                                }
+                                                Err(extent_frame::Error::Corrupt(err)) => {
+                                                    Err(Some(err))
+                                                }
+                                                Err(err) => return Err(Error::from(err)),
+                                            }
+                                        } else {
+                                            match opened_part.verify_stored(&bytes) {
+                                                Ok(()) => Ok(None),
+                                                Err(extent_frame::Error::Corrupt(err)) => {
+                                                    Err(Some(err))
+                                                }
+                                                Err(extent_frame::Error::NoKey(_)) => Err(None),
+                                                Err(err) => return Err(Error::from(err)),
+                                            }
+                                        }
+                                    } else {
+                                        // Keyed part whose DEK is not loaded: cannot verify tag,
+                                        // so do not cache unauthenticated peer bytes.
+                                        Err(None)
+                                    }
+                                }
+                                Err(Error::NoKey(_)) => Err(None),
+                                Err(err) => return Err(err),
+                            };
+                            match auth {
+                                Ok(unpacked) => {
+                                    pre_unpacked_peer = unpacked;
+                                    owner.gave(stored.len);
+                                    let priority = self
+                                        .memory
+                                        .parts
+                                        .lock()
+                                        .unwrap()
+                                        .flights
+                                        .get(&id)
+                                        .map_or(initial_priority, |w| w.priority);
+                                    self.memory.found_part(Source::Peer, stored.len, priority);
+                                    Some(bytes)
+                                }
+                                Err(Some(err)) => {
+                                    log::warn!(
+                                        "cladefs: part {part} of {key}, from its owner, fails \
+                                         its authentication tag: {err}"
+                                    );
+                                    owner.failed();
+                                    None
+                                }
+                                Err(None) => None,
+                            }
                         }
                         Some(_) => {
                             log::warn!(
@@ -2785,6 +2863,13 @@ impl<B: Bucket> Fetching<B> {
                 (w.priority == Priority::Demand, w.need_stored, w.keep_in_memory)
             });
         if demand && !need_stored_now {
+            if let Some(plain) = pre_unpacked_peer {
+                let fetched = Fetched::Unpacked(plain);
+                if self.cache.is_some() {
+                    self.memory.recent.put_bucket_at_gen(key, part, fetched.clone(), forget_gen);
+                }
+                return Ok(FetchedPart::Data(fetched, source));
+            }
             match tail.opened(&self.memory.keys, key) {
                 Ok(opened_parts) => {
                     let opened_part = part_of(&opened_parts, key, part)?;
@@ -4995,6 +5080,160 @@ mod tests {
         assert_eq!(complete_all(&bucket, &mut reads).len(), 3, "the tail, and each part");
         assert_eq!(reads.result(read), Some(Ok(data)));
         assert_eq!(owner.counts(), (2, 2));
+    }
+
+    /// Board 2622 (TASK-613): a peer serving bytes with a forged CRC32C matching the tail's stored
+    /// CRC but an invalid AEAD/GMAC tag must NOT poison `PartCache` or `PartMemory`; the asker
+    /// rejects the forged peer bytes, records `owner.failed()`, refetches from the bucket, and
+    /// caches the authentic bucket bytes so subsequent reads succeed from cache.
+    #[test]
+    fn peer_part_with_valid_crc_and_bad_tag_falls_back_to_bucket_and_is_not_cached() {
+        /// Pure-Rust Castagnoli CRC32C matching `extent_frame::Stored::check`.
+        fn crc32c(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+                }
+            }
+            !crc
+        }
+
+        /// Modifies `buf[0]` and patches the final 4 bytes so `crc32c(buf)` stays equal to
+        /// `target` while corrupting the AEAD ciphertext (invalidating its authentication tag).
+        fn forge_same_crc(orig: &[u8]) -> Vec<u8> {
+            assert!(orig.len() >= 8);
+            let target = crc32c(orig);
+            let mut forged = orig.to_vec();
+            forged[0] ^= 0xFF;
+            // CRC32C is affine over GF(2): compute the 32-bit linear map from the last 4 bytes to
+            // `crc(prefix || patch) ^ crc(prefix || 0)` and solve via Gaussian elimination.
+            let n = forged.len();
+            let base = {
+                forged[n - 4..].fill(0);
+                crc32c(&forged)
+            };
+            let need = target ^ base;
+            let mut cols = [0u32; 32];
+            for bit in 0..32 {
+                forged[n - 4..].fill(0);
+                forged[n - 4 + (bit / 8)] = 1u8 << (bit % 8);
+                cols[bit] = crc32c(&forged) ^ base;
+            }
+            // Solve `sum_i x_i * cols[i] == need` over GF(2) using augmented rows.
+            let mut mat = [0u64; 32];
+            for r in 0..32 {
+                let mut row = 0u64;
+                for c in 0..32 {
+                    if (cols[c] >> r) & 1 != 0 {
+                        row |= 1u64 << c;
+                    }
+                }
+                if (need >> r) & 1 != 0 {
+                    row |= 1u64 << 32;
+                }
+                mat[r] = row;
+            }
+            for col in 0..32 {
+                let pivot = (col..32).find(|&r| (mat[r] >> col) & 1 != 0).unwrap();
+                mat.swap(col, pivot);
+                for r in 0..32 {
+                    if r != col && (mat[r] >> col) & 1 != 0 {
+                        mat[r] ^= mat[col];
+                    }
+                }
+            }
+            forged[n - 4..].fill(0);
+            for bit in 0..32 {
+                if (mat[bit] >> 32) & 1 != 0 {
+                    forged[n - 4 + (bit / 8)] |= 1u8 << (bit % 8);
+                }
+            }
+            assert_eq!(crc32c(&forged), target);
+            assert_ne!(forged, orig);
+            forged
+        }
+
+        struct ForgingPeer {
+            forged: Vec<u8>,
+            asked: std::sync::atomic::AtomicU64,
+            gave: std::sync::atomic::AtomicU64,
+            failed: std::sync::atomic::AtomicU64,
+        }
+        impl Peer for ForgingPeer {
+            fn part(&self, _key: &str, _part: u64) -> BoxFuture<'static, Option<Vec<u8>>> {
+                self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                futures::future::ready(Some(self.forged.clone())).boxed()
+            }
+            fn gave(&self, _bytes: u64) {
+                self.gave.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            fn failed(&self) {
+                self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        struct SinglePeer(Arc<ForgingPeer>);
+        impl Peers for SinglePeer {
+            fn owner(&self, _key: &str, _part: u64) -> Option<Arc<dyn Peer>> {
+                Some(self.0.clone())
+            }
+        }
+
+        let data = noise(PART);
+        let bucket = bucket(&data);
+        let object = stored_at(&bucket);
+        let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
+        let stored0 = parts.part(0).unwrap().stored;
+        let orig_bytes = &object[stored0.offset as usize..(stored0.offset + stored0.len) as usize];
+        let forged = forge_same_crc(orig_bytes);
+        assert!(stored0.check(&forged).is_ok(), "forged part must pass CRC32C check");
+
+        let dir = tempfile::tempdir().unwrap();
+        let part_cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let peer = Arc::new(ForgingPeer {
+            forged,
+            asked: Default::default(),
+            gave: Default::default(),
+            failed: Default::default(),
+        });
+        let fetcher = Rc::new(
+            Fetcher::new(bucket.clone(), limits(8), memory(), Some(part_cache.clone()))
+                .asking(Arc::new(SinglePeer(peer.clone()))),
+        );
+
+        // First read: peer serves CRC-valid / tag-invalid bytes; asker rejects them, records
+        // failure, fetches from bucket, and returns authentic plaintext.
+        let mut reads = Reads::new();
+        let r1 = reads.read(&fetcher, location(PART), 0, PART, Priority::Demand);
+        let bucket_gets = complete_all(&bucket, &mut reads);
+        assert_eq!(bucket_gets.len(), 2, "must fetch tail and fall back to bucket for part 0");
+        assert_eq!(reads.result(r1), Some(Ok(data.clone())));
+        assert_eq!(peer.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(peer.gave.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(peer.failed.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Second read with fresh PartMemory over the SAME PartCache: must serve authentic bytes
+        // straight from PartCache with zero bucket GETs for part 0 and zero peer calls.
+        let fetcher2 = Rc::new(
+            Fetcher::new(bucket.clone(), limits(8), memory(), Some(part_cache))
+                .asking(Arc::new(SinglePeer(peer.clone()))),
+        );
+        let mut reads2 = Reads::new();
+        let r2 = reads2.read(&fetcher2, location(PART), 0, PART, Priority::Demand);
+        let bucket_gets2 = complete_all(&bucket, &mut reads2);
+        assert_eq!(
+            bucket_gets2.len(),
+            0,
+            "both tail and part 0 come authentic from PartCache with zero bucket GETs"
+        );
+        assert_eq!(reads2.result(r2), Some(Ok(data)));
+        assert_eq!(
+            peer.asked.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "second read must hit authentic PartCache entry instead of re-asking peer"
+        );
     }
 
     /// TASK-406.2, TASK-407: a peer asks for a part by its object's key and its number alone, and

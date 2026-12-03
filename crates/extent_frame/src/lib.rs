@@ -893,6 +893,36 @@ impl Part {
         }
     }
 
+    /// Verifies `stored`'s CRC and cryptographic authentication tag (AEAD/GMAC/sectors) without
+    /// modifying `stored` (board 2622 / TASK-613). Returns `Err(Error::NoKey)` when the part is
+    /// encrypted and the reader does not hold its DEK, or `Err(Error::Corrupt)` on CRC/tag
+    /// mismatch.
+    pub fn verify_stored(&self, stored: &[u8]) -> Result<(), Error> {
+        #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
+        let checked = self.stored.check(stored)?;
+        match &self.opening {
+            Opening::Unchecked(_) => Ok(()),
+            Opening::Locked(key) => Err(Error::NoKey(*key)),
+            #[cfg(feature = "crypto")]
+            Opening::Open(key) => match key.keyed {
+                Keyed::Authenticated => {
+                    key.check_part(
+                        self.index,
+                        self.stored.encoding,
+                        self.len(),
+                        checked,
+                        &self.tag,
+                    )?;
+                    Ok(())
+                }
+                Keyed::Encrypted | Keyed::Sectors => {
+                    let mut scratch = checked.to_vec();
+                    self.open_in_place(&mut scratch)
+                }
+            },
+        }
+    }
+
     /// Its packed bytes, from `stored`, its stored bytes and any after them: checked against its
     /// CRC, and opened in place, if it is encrypted. Raw, they are its data; else compressed.
     pub fn open<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
