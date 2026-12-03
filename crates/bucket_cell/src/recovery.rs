@@ -627,11 +627,7 @@ pub async fn recover_version_with_head(
         match state_at_with_head(&checkpoints, cell, at, &mut touched, false, true, initial_head)
             .await
         {
-            Ok(state) => {
-                let exact_checkpoint = touched.len() == 1
-                    && touched.iter().next().is_some_and(|key| {
-                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. } if segment == at)
-                    });
+            Ok((state, exact_checkpoint)) => {
                 let recovered = State::clone(&state);
                 return Ok((
                     Recovered { state: recovered, head: None, touched, layer: Some(state) },
@@ -1480,7 +1476,11 @@ fn state_at<'a, B: Bucket>(
     touched: &'a mut BTreeSet<String>,
     kept: bool,
 ) -> BucketFuture<'a, Result<Arc<State>, Attempt>> {
-    state_at_with_head(checkpoints, cell, at, touched, kept, kept, None)
+    Box::pin(async move {
+        state_at_with_head(checkpoints, cell, at, touched, kept, kept, None)
+            .await
+            .map(|(state, _)| state)
+    })
 }
 
 fn state_at_with_head<'a, B: Bucket>(
@@ -1491,7 +1491,7 @@ fn state_at_with_head<'a, B: Bucket>(
     kept: bool,
     try_exact_checkpoint: bool,
     initial_head: Option<&'a Head>,
-) -> BucketFuture<'a, Result<Arc<State>, Attempt>> {
+) -> BucketFuture<'a, Result<(Arc<State>, bool), Attempt>> {
     Box::pin(async move {
         let bucket = checkpoints.bucket;
         let fetched;
@@ -1507,7 +1507,7 @@ fn state_at_with_head<'a, B: Bucket>(
                 &fetched
             }
         };
-        if kept || try_exact_checkpoint {
+        let exact_key = if kept || try_exact_checkpoint {
             let Some(epoch) = head.epoch_of(at) else {
                 return Err(Attempt::Failed(Error::Lost(format!(
                     "segment {at} of {cell}",
@@ -1522,13 +1522,19 @@ fn state_at_with_head<'a, B: Bucket>(
                 }
                 Some(state) => {
                     touched.insert(key);
-                    return Ok(state);
+                    return Ok((state, true));
                 }
-                None => {}
+                None => Some(key),
             }
-        }
+        } else {
+            None
+        };
         let listed = checkpoints.list(cell, kept.then_some(at)).await?;
-        walk(checkpoints, cell, head, newest_to(&listed, head, at), at, touched).await
+        let state =
+            walk(checkpoints, cell, head, newest_to(&listed, head, at), at, touched).await?;
+        let exact_checkpoint =
+            exact_key.is_some_and(|key| touched.len() == 1 && touched.contains(&key));
+        Ok((state, exact_checkpoint))
     })
 }
 
@@ -1670,7 +1676,7 @@ pub(crate) async fn checkpoint_at_with(
                 )
                 .await
                 {
-                    Ok(state) => {
+                    Ok((state, _)) => {
                         recovered = Some(state);
                         break;
                     }
@@ -3524,6 +3530,92 @@ mod tests {
                 after_chk.requests[crate::object_bucket::Request::Create as usize]
                     - before_chk.requests[crate::object_bucket::Request::Create as usize],
                 0
+            );
+        });
+    }
+
+    /// Board 15782 (RewindVM Wave 8n `lifecycle_acl`, recording `21ba542c3242ff64`):
+    /// when a version was cut at `(at, epoch = E1)` and a later writer (`epoch = E2 > E1`)
+    /// wrote `checkpoints/{E2}.{at}` while `checkpoints/{E1}.{at}` does not exist,
+    /// `recover_version_with_head` must return `exact_checkpoint == false` so cross-cell forks do
+    /// not skip `checkpoint_at_with` and leave the child failing with `Error::Lost` on
+    /// `checkpoints/{E1}.{at}`.
+    #[test]
+    fn recover_version_with_head_does_not_confirm_wrong_epoch_checkpoint() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(memory.clone(), ""));
+            let parent = test_cell(24);
+            let child = test_cell(25);
+            let version_id = 77u64;
+
+            lifecycle::create(&*bucket, parent, 0).await.unwrap();
+            let writer1 = Writer::open(bucket.clone(), parent, 1, 0).await.unwrap();
+            let mut chain = writer1.chain();
+            let mut batch = SegmentBuilder::default();
+            batch.commit(Commit {
+                tag: chain.tag(1),
+                root: Some(b"epoch1-version-root".to_vec()),
+                ..Commit::default()
+            });
+            let seg0 = batch
+                .cut(layout::NewVersion { id: version_id, keep_last: None }, &mut chain)
+                .frame(writer1.keys().encrypting());
+            let at = writer1.add_segment(seg0).unwrap();
+            let v1_epoch = writer1.epoch();
+            writer1.upload(at).await.unwrap();
+            writer1.acknowledge().await.unwrap();
+            drop(writer1);
+
+            // A later writer takes over at epoch 2 and checkpoints segment `at` under epoch 2,
+            // leaving `checkpoints/{v1_epoch}.{at}` absent.
+            let writer2 = Writer::open(bucket.clone(), parent, 2, 0).await.unwrap();
+            assert!(writer2.epoch() > v1_epoch);
+            let ckpt_seg = writer2.checkpoint().await.unwrap();
+            assert_eq!(ckpt_seg, Some(at));
+            let wrong_epoch_key = layout::checkpoint(parent, at, writer2.epoch());
+            let exact_epoch_key = layout::checkpoint(parent, at, v1_epoch);
+            assert!(crate::bucket::head(&*bucket, &wrong_epoch_key).await.unwrap().is_some());
+            assert!(crate::bucket::head(&*bucket, &exact_epoch_key).await.unwrap().is_none());
+
+            let head = crate::head::get(&*bucket, parent).await.unwrap().unwrap();
+            let (recovered, exact) =
+                recover_version_with_head(&*bucket, parent, Some(&head), at, writer2.keys())
+                    .await
+                    .unwrap();
+            assert!(
+                !exact,
+                "loading a checkpoint from epoch {} must not confirm exact_checkpoint for epoch {}",
+                writer2.epoch(),
+                v1_epoch
+            );
+            assert_eq!(recovered.state.root.as_deref(), Some(b"epoch1-version-root".as_slice()));
+
+            // With `exact == false`, `Uploader::forked` passes `CheckpointHint::State`, which must
+            // materialize `checkpoints/{v1_epoch}.{at}` so opening the cross-cell child succeeds.
+            let origin = layout::Origin { parent, at, epoch: v1_epoch };
+            let state_arc = recovered.layer.unwrap();
+            lifecycle::fork_version_keyed_with(
+                &*bucket,
+                child,
+                version_id,
+                origin,
+                (100, None),
+                crate::keys::Parents::Held(writer2.keys()),
+                lifecycle::CheckpointHint::State(&state_arc),
+            )
+            .await
+            .unwrap();
+            assert!(
+                crate::bucket::head(&*bucket, &exact_epoch_key).await.unwrap().is_some(),
+                "fork_version_keyed_with must create exact checkpoint {exact_epoch_key}"
+            );
+
+            let child_recovered =
+                recover_under(&*bucket, child, Some(origin), writer2.keys()).await.unwrap();
+            assert_eq!(
+                child_recovered.state.root.as_deref(),
+                Some(b"epoch1-version-root".as_slice())
             );
         });
     }
