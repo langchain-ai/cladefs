@@ -888,7 +888,7 @@ struct Writing {
 /// reader that waited for the replay (found under board 13131's reset storms,
 /// made frequent by board 13177's faster reconnects).
 struct Replay {
-    link: Arc<dyn Link>,
+    link: Mutex<Option<Arc<dyn Link>>>,
     done: Mutex<bool>,
     finished: Condvar,
 }
@@ -900,7 +900,11 @@ impl Replay {
         if frames.is_empty() {
             return None;
         }
-        let replay = Arc::new(Self { link, done: Mutex::new(false), finished: Condvar::new() });
+        let replay = Arc::new(Self {
+            link: Mutex::new(Some(link)),
+            done: Mutex::new(false),
+            finished: Condvar::new(),
+        });
         let frames = Arc::new(frames);
         let spawned = {
             let (replay, frames) = (replay.clone(), frames.clone());
@@ -916,14 +920,23 @@ impl Replay {
     }
 
     fn send(&self, frames: &[Frame]) {
-        for frame in frames {
-            // A reset ends it: whoever meets the reset next takes the
-            // command up again, and sends again what the agent has not
-            // taken.
-            if write_frame(Io(&*self.link), frame).is_err() {
-                break;
+        let link = lock(&self.link).clone();
+        if let Some(link) = link {
+            for frame in frames {
+                // A reset ends it: whoever meets the reset next takes the
+                // command up again, and sends again what the agent has not
+                // taken.
+                if write_frame(Io(&*link), frame).is_err() {
+                    break;
+                }
             }
+            drop(link);
         }
+        // Release the replay's own `Arc<dyn Link>` BEFORE marking `done` so
+        // `cancel_within` guarantees the connection handle is dropped before
+        // `release_oob` dials `ReleaseJob` at full vsock capacity (review 455
+        // #2913).
+        let _ = lock(&self.link).take();
         *lock(&self.done) = true;
         self.finished.notify_all();
     }
@@ -933,6 +946,27 @@ impl Replay {
         let mut done = lock(&self.done);
         while !*done {
             done = self.finished.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Cancels an in-flight replay and waits (within `deadline`) for the worker
+    /// to release its `Arc<dyn Link>` so the vsock transport can reclaim its
+    /// slot before `ReleaseJob` dials (review 455 #2913).
+    fn cancel_within(&self, deadline: Instant) {
+        if let Some(link) = lock(&self.link).clone() {
+            link.cancel();
+        }
+        let mut done = lock(&self.done);
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            let (guard, _) =
+                self.finished.wait_timeout(done, remaining).unwrap_or_else(|e| e.into_inner());
+            done = guard;
         }
     }
 }
@@ -1448,48 +1482,53 @@ impl Process {
             let c = lock(&self.current);
             (c.exit.is_some(), c.failed.as_ref().is_some_and(Failed::blocks_oob))
         };
-        // Cancel any in-flight replay worker immediately so dropping `Process`
-        // wakes it without consuming the release budget (board 15122, review
-        // 449 #2868). Never cancel a completed replay on a finished process:
-        // its link is the healthy connection we still need for `Frame::Release`
-        // (review 454 #2908).
+        // Cancel any in-flight replay worker so dropping `Process` wakes it and
+        // waits (within the same single `RELEASE_TIMEOUT` budget) for the worker
+        // to release its `Arc<dyn Link>` before `release_oob` dials at full
+        // vsock capacity (board 15122, review 449 #2868, review 455 #2913).
+        // Never cancel a completed replay on a finished process: its link is the
+        // healthy connection we still need for `Frame::Release` (review 454 #2908).
         let writing = match self.writing.try_lock() {
             Ok(w) => Some(w),
             Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         };
-        if let Some(mut w) = writing {
-            let mut replay_cancelled = false;
-            if let Some(replay) = w.replaying.take()
-                && (!finished || !*lock(&replay.done))
+        let replay = writing.map(|mut w| w.replaying.take());
+        if finished {
+            let Some(replay) = replay else {
+                return Ok(());
+            };
+            if let Some(replay) = replay
+                && !*lock(&replay.done)
             {
-                replay.link.cancel();
-                replay_cancelled = true;
-            }
-            if finished {
-                if !blocks_oob && !replay_cancelled {
-                    let link = lock(&self.current).link.clone();
-                    if let Some(link) = link {
-                        let _ = write_frame(
-                            DeadlineIo {
-                                link: &*link,
-                                default_timeout: None,
-                                deadline: Some(deadline),
-                            },
-                            &Frame::Release,
-                        );
-                    }
-                }
+                replay.cancel_within(deadline);
                 return Ok(());
             }
-        } else if finished {
+            if !blocks_oob {
+                let link = lock(&self.current).link.clone();
+                if let Some(link) = link {
+                    let _ = write_frame(
+                        DeadlineIo {
+                            link: &*link,
+                            default_timeout: None,
+                            deadline: Some(deadline),
+                        },
+                        &Frame::Release,
+                    );
+                }
+            }
             return Ok(());
         }
-        // Release our own Exec connection before dialing `ReleaseJob` so the
+        // Release our own Exec connection AND wait for any cancelled replay
+        // worker to drop its link clone before dialing `ReleaseJob`, so the
         // vsock transport can reclaim its slot even at `MAX_CONNECTIONS`
-        // (review 454 #2907).
+        // (review 454 #2907, review 455 #2913).
         let old_link = lock(&self.current).link.take();
         drop(old_link);
+        if let Some(Some(replay)) = replay {
+            replay.cancel_within(deadline);
+            drop(replay);
+        }
         if blocks_oob {
             return Ok(());
         }
@@ -3277,5 +3316,191 @@ mod tests {
             Some(&Frame::Release),
             "finished process must deliver Frame::Release on conn1: {frames:?}"
         );
+    }
+
+    /// Review 455 #2913: at full vsock capacity (1 slot), dropping an
+    /// unfinished `Process` with a blocked stdin replay must wait for the
+    /// cancelled replay worker to drop its `Arc<dyn Link>` (freeing the slot)
+    /// BEFORE dialing `ReleaseJob`.
+    #[test]
+    fn dropping_process_with_active_replay_at_vsock_limit_frees_slot_before_release_job() {
+        struct DelayedCancelReplayLink {
+            active: Arc<AtomicUsize>,
+            bytes: Vec<u8>,
+            pos: Mutex<usize>,
+            block_after: usize,
+            written: Mutex<usize>,
+            cancelled: Mutex<bool>,
+            changed: Condvar,
+        }
+        impl Drop for DelayedCancelReplayLink {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl Link for DelayedCancelReplayLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut pos = self.pos.lock().unwrap();
+                let n = buf.len().min(self.bytes.len() - *pos);
+                buf[..n].copy_from_slice(&self.bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                let mut written = self.written.lock().unwrap();
+                if *written < self.block_after {
+                    *written += buf.len();
+                    return Ok(buf.len());
+                }
+                drop(written);
+                let mut cancelled = self.cancelled.lock().unwrap();
+                while !*cancelled {
+                    cancelled = self.changed.wait(cancelled).unwrap();
+                }
+                drop(cancelled);
+                // Deliberately delay unwinding so a Drop that does NOT wait for
+                // the replay worker to drop its link would race ahead and hit
+                // the 1-slot vsock connection limit.
+                std::thread::sleep(Duration::from_millis(25));
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn cancel(&self) {
+                *self.cancelled.lock().unwrap() = true;
+                self.changed.notify_all();
+            }
+        }
+        struct CountingDoneLink {
+            active: Arc<AtomicUsize>,
+            bytes: Vec<u8>,
+            pos: Mutex<usize>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Drop for CountingDoneLink {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl Link for CountingDoneLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut pos = self.pos.lock().unwrap();
+                let n = buf.len().min(self.bytes.len() - *pos);
+                buf[..n].copy_from_slice(&self.bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct OneSlotReplayDial {
+            active: Arc<AtomicUsize>,
+            step: AtomicUsize,
+            exec_written: Arc<Mutex<Vec<u8>>>,
+            release_written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Dial for OneSlotReplayDial {
+            fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+                let step = self.step.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    self.active.fetch_add(1, Ordering::SeqCst);
+                    struct CountingExec {
+                        active: Arc<AtomicUsize>,
+                        inner: FakeLink,
+                    }
+                    impl Drop for CountingExec {
+                        fn drop(&mut self) {
+                            self.active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    impl Link for CountingExec {
+                        fn read(&self, b: &mut [u8]) -> io::Result<usize> {
+                            self.inner.read(b)
+                        }
+                        fn write(&self, b: &[u8]) -> io::Result<usize> {
+                            self.inner.write(b)
+                        }
+                        fn set_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+                            self.inner.set_timeout(t)
+                        }
+                    }
+                    return Ok(Box::new(CountingExec {
+                        active: self.active.clone(),
+                        inner: FakeLink {
+                            bytes: says(&[Frame::Started { pid: 13 }]),
+                            pos: Mutex::new(0),
+                            then: Some(reset),
+                            writable: None,
+                            written: self.exec_written.clone(),
+                            gate: None,
+                            was_read: Condvar::new(),
+                        },
+                    }));
+                }
+                if self.active.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Err(io::Error::other("too many vsock connections"));
+                }
+                if step == 1 {
+                    Ok(Box::new(DelayedCancelReplayLink {
+                        active: self.active.clone(),
+                        bytes: says(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"hi".to_vec())]),
+                        pos: Mutex::new(0),
+                        block_after: 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }
+                            .encode()
+                            .len(),
+                        written: Mutex::new(0),
+                        cancelled: Mutex::new(false),
+                        changed: Condvar::new(),
+                    }))
+                } else {
+                    Ok(Box::new(CountingDoneLink {
+                        active: self.active.clone(),
+                        bytes: says(&[Frame::Done]),
+                        pos: Mutex::new(0),
+                        written: self.release_written.clone(),
+                    }))
+                }
+            }
+        }
+
+        let dial = Arc::new(OneSlotReplayDial {
+            active: Arc::new(AtomicUsize::new(0)),
+            step: AtomicUsize::new(0),
+            exec_written: Arc::new(Mutex::new(Vec::new())),
+            release_written: Arc::new(Mutex::new(Vec::new())),
+        });
+        let a = Agent::with_dial(dial.clone());
+        let p = a.spawn(&Command::new("cat")).unwrap();
+        p.write_stdin(b"hello").unwrap();
+        // Reconnects on step 1 (dropping step 0), starts Replay blocked in write(), returns "hi".
+        assert_eq!(p.next_event().unwrap(), Some(Event::Stdout(b"hi".to_vec())));
+        assert_eq!(dial.active.load(Ordering::SeqCst), 1);
+
+        // Drop MUST wait for the cancelled replay worker to drop step 1 before dialing ReleaseJob.
+        drop(p);
+        assert_eq!(dial.active.load(Ordering::SeqCst), 0);
+        assert_eq!(dial.step.load(Ordering::SeqCst), 3, "ReleaseJob must dial cleanly on step 2");
+        let id = {
+            let bytes = dial.exec_written.lock().unwrap().clone();
+            let mut cur = io::Cursor::new(&bytes[8..]);
+            exec_id(&read_frame(&mut cur).unwrap().unwrap())
+        };
+        let release_frames = {
+            let bytes = dial.release_written.lock().unwrap().clone();
+            let mut cur = io::Cursor::new(&bytes[8..]);
+            let mut out = Vec::new();
+            while let Ok(Some(f)) = read_frame(&mut cur) {
+                out.push(f);
+            }
+            out
+        };
+        assert_eq!(release_frames, [Frame::ReleaseJob { id }]);
     }
 }
