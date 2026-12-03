@@ -596,19 +596,27 @@ impl HvfSecondStage {
 
     /// Maps the `len` bytes of `phys`'s arena at its offset into this process, read-only: the run
     /// the guest maps them from, and where they start in it.
+    ///
+    /// Uses `MAP_PRIVATE` rather than `MAP_SHARED` (board 15776): VM processes receive read-only
+    /// (`O_RDONLY`) arena descriptors (board 13541), and macOS Hypervisor.framework's `hv_vm_map`
+    /// returns `HV_ERROR` (`0xfae94001`) on `MAP_SHARED` mappings of `O_RDONLY` files. Arena runs
+    /// are written by the daemon before `StageOp::Map` and stay immutable while mapped, and every
+    /// `StageOp::Map` installs a fresh `HostRun` mapped `PROT_READ` and stage-2 read-only
+    /// (`write = false`), so neither host nor guest writes through `HostRun`.
     fn host_run(&self, phys: PhysLocation, len: u64) -> (Arc<HostRun>, NonNull<u8>) {
         let (fd, _) = self.memory(phys.arena).expect("a window's page is of its arenas");
         let host_page = page_size();
         let from = phys.offset - phys.offset % host_page;
         let delta = (phys.offset - from) as usize;
         let mapped = (delta + len as usize).next_multiple_of(host_page as usize);
-        // SAFETY: A new shared mapping of an open descriptor's object, whose result is checked.
+        // SAFETY: A new read-only private mapping of an open descriptor's object, whose result is
+        // checked.
         let addr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 mapped,
                 libc::PROT_READ,
-                libc::MAP_SHARED,
+                libc::MAP_PRIVATE,
                 fd,
                 from as libc::off_t,
             )

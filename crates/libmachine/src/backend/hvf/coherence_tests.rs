@@ -331,3 +331,115 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
         });
     });
 }
+
+/// Board 15776: `HvfSecondStage` receives an `O_RDONLY` arena descriptor (board 13541) and maps
+/// runs through `Shared::map_window` (`hv_vm_map`). On macOS Hypervisor.framework, `hv_vm_map`
+/// returns `HV_ERROR` (`0xfae94001`) if the arena is mapped `MAP_SHARED`, so `HvfSecondStage` must
+/// use `PROT_READ | MAP_PRIVATE` — which maps cleanly at both 16 KiB-aligned and 4 KiB-offset
+/// addresses, reads newly written sibling 4 KiB pages on subsequent `StageOp::Map`, and traps guest
+/// stores without mutating the arena file.
+#[test]
+fn read_only_arena_dax_window_maps_and_reads_under_hvf() {
+    use crate::arch::aarch64::layout::PCI_MMIO64_ADDR;
+    use cladefs::SecondStage as _;
+    use cladefs::pages::{ArenaId, PhysLocation};
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::FileExt as _;
+
+    struct WindowGuest {
+        vm: Arc<Shared>,
+        start: u64,
+    }
+
+    impl cladefs::GuestMemory for WindowGuest {
+        unsafe fn map(&self, offset: u64, host: std::ptr::NonNull<u8>, len: u64, write: bool) {
+            // SAFETY: As `HvfSecondStage` promises; unmapped before the backing `HostRun` drops.
+            unsafe { self.vm.map_window(self.start + offset, host, len, write) };
+        }
+
+        fn unmap(&self, offset: u64, len: u64) {
+            self.vm.unmap_window(self.start + offset, len);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arena");
+    let mut rw =
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+    let mut initial = vec![0x11u8; 4096];
+    initial.extend(std::iter::repeat_n(0x22u8, 4096));
+    initial.extend(std::iter::repeat_n(0x33u8, 56 << 10));
+    rw.write_all(&initial).unwrap();
+    let ro = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let (vm, mut vcpus) = Vm::new(64 << 20, Platform::Bare, 1, Ram::Anonymous).expect("the VM");
+    let guest = Arc::new(WindowGuest { vm: vm.shared().clone(), start: PCI_MMIO64_ADDR });
+    let stage =
+        cladefs::HvfSecondStage::new(1 << 20, vec![(ArenaId::DEFAULT, OwnedFd::from(ro))], guest)
+            .expect("HvfSecondStage::new");
+
+    // Map a 16 KiB-aligned 4 KiB run (window 0 -> phys 0) and a 4 KiB-offset 4 KiB run
+    // (window 0x1_0000 -> phys 0x1000) from the read-only arena fd. Then write a sibling 4 KiB
+    // page in the same 16 KiB host page (phys 0x2000) via the daemon's writable fd and map it
+    // (window 0x2000 -> phys 0x2000), matching cladefs's write-before-StageOp::Map contract.
+    stage.map(0, PhysLocation { arena: ArenaId::DEFAULT, offset: 0 }, 0x1000);
+    stage.map(0x1_0000, PhysLocation { arena: ArenaId::DEFAULT, offset: 0x1000 }, 0x1000);
+    rw.write_all_at(&[0x44u8; 4096], 0x2000).unwrap();
+    stage.map(0x2000, PhysLocation { arena: ArenaId::DEFAULT, offset: 0x2000 }, 0x1000);
+
+    // Guest reads window+0 (0x11), window+0x2000 (0x44), window+0x10000 (0x22), reports each to
+    // REPORT, then attempts a store to window+0 which must trap on stage-2 read-only permissions.
+    let mut ops =
+        dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
+    dynasm!(ops
+        ; .arch aarch64
+        ; ldrb w4, [x1]
+        ; str w4, [x0]
+        ; ldrb w5, [x2]
+        ; str w5, [x0]
+        ; ldrb w6, [x3]
+        ; str w6, [x0]
+        ; movz x7, 0xEE
+        ; strb w7, [x1]
+        ; b 0
+    );
+    vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let vcpu = &mut vcpus[0];
+            let boot = BootCpu {
+                pc: RAM_ADDR,
+                x: [REPORT, PCI_MMIO64_ADDR, PCI_MMIO64_ADDR + 0x2000, PCI_MMIO64_ADDR + 0x1_0000],
+            };
+            vcpu.set_boot_cpu(&boot).unwrap();
+            let mut seen = Vec::new();
+            let mut trapped_write = false;
+            for _ in 0..50 {
+                match vcpu.run_once().expect("vcpu run") {
+                    Exit::MmioWrite { addr, data } if addr == REPORT => {
+                        seen.push(data[0]);
+                    }
+                    Exit::MmioWrite { addr, data } if addr == PCI_MMIO64_ADDR => {
+                        assert_eq!(data, &[0xEE]);
+                        trapped_write = true;
+                        break;
+                    }
+                    Exit::Handled(_) | Exit::Interrupted => {}
+                    Exit::Done(reason) => panic!("unexpected Exit::Done({reason:?})"),
+                    _ => panic!("unexpected vCPU exit"),
+                }
+            }
+            assert_eq!(seen, vec![0x11, 0x44, 0x22]);
+            assert!(trapped_write, "guest store to read-only DAX page must trap");
+        });
+    });
+
+    let mut check_byte = [0u8; 1];
+    rw.read_exact_at(&mut check_byte, 0).unwrap();
+    assert_eq!(check_byte[0], 0x11, "arena backing file must remain unmodified");
+    stage.release();
+    drop(vm);
+}
