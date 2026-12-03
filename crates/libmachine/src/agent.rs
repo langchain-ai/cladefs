@@ -760,6 +760,8 @@ impl Agent {
                 generation: 0,
                 stdout: 0,
                 stderr: 0,
+                stdin_acked: 0,
+                buffered_events: VecDeque::new(),
                 exit: None,
                 failed: None,
             }),
@@ -1016,6 +1018,12 @@ struct Current {
     /// Bytes of output taken, by stream: where a new connection resumes.
     stdout: u64,
     stderr: u64,
+    /// Cumulative stdin bytes acknowledged by the agent via `Frame::StdinAck`
+    /// or `Frame::Attached` (board 13639).
+    stdin_acked: u64,
+    /// Events read while `write_stdin` pumped the connection awaiting a
+    /// `Frame::StdinAck` (for single-threaded callers writing > `STDIN_KEPT`).
+    buffered_events: VecDeque<Event>,
     exit: Option<ExitStatus>,
     /// Taking up the command again failed: every call fails so.
     failed: Option<Failed>,
@@ -1172,15 +1180,18 @@ impl Process {
                 ))));
             }
             s.send(what, &Frame::Attach { id: self.id, stdout, stderr })?;
-            let replay = match s.recv(what)? {
-                Frame::Attached { stdin } => w.replay(stdin).ok_or_else(|| {
-                    Failure::Fatal(Error::ConnectionReset(format!(
-                        "{what}: the agent took {stdin} bytes of stdin; this side wrote {} \
-                         and kept the last {} bytes",
-                        w.stdin_written,
-                        w.stdin.len()
-                    )))
-                })?,
+            let (attached_stdin, replay) = match s.recv(what)? {
+                Frame::Attached { stdin } => (
+                    stdin,
+                    w.replay(stdin).ok_or_else(|| {
+                        Failure::Fatal(Error::ConnectionReset(format!(
+                            "{what}: the agent took {stdin} bytes of stdin; this side wrote {} \
+                             and kept the last {} bytes",
+                            w.stdin_written,
+                            w.stdin.len()
+                        )))
+                    })?,
+                ),
                 Frame::Error { errno, message } if errno == ESRCH => {
                     command_gone.store(true, Ordering::Relaxed);
                     return Err(Failure::Fatal(Error::ConnectionReset(format!(
@@ -1195,15 +1206,16 @@ impl Process {
                 Frame::Error { errno, message } => return Err(guest_error(what, errno, message)),
                 other => return Err(unexpected(what, &other)),
             };
-            Ok((s.link, replay))
+            Ok((s.link, attached_stdin, replay))
         });
         let mut c = lock(&self.current);
         match attached {
-            Ok((link, replay)) => {
+            Ok((link, attached_stdin, replay)) => {
                 // The new connection first, so that its output is read while
                 // the replay goes out (see Replay).
                 let link: Arc<dyn Link> = Arc::from(link);
                 c.link = Some(link.clone());
+                c.stdin_acked = c.stdin_acked.max(attached_stdin);
                 drop(c);
                 self.relinked.notify_all();
                 w.replaying = Replay::start(link, replay);
@@ -1282,10 +1294,78 @@ impl Process {
         }
     }
 
-    /// Feeds `data` to its stdin; waits while the guest has no room for it.
+    /// Waits until writing `need` more bytes of stdin keeps total unacknowledged
+    /// stdin within `STDIN_KEPT`, so a connection reset can always replay every
+    /// unacknowledged byte without overflowing the replay buffer (board 13639).
+    fn wait_stdin_window(&self, w: &mut Writing, need: usize) -> Result<()> {
+        loop {
+            let acked = {
+                let c = lock(&self.current);
+                if let Some(failed) = &c.failed {
+                    return Err(failed.error());
+                }
+                if c.exit.is_some() {
+                    return Ok(());
+                }
+                c.stdin_acked
+            };
+            if w.stdin_written.saturating_sub(acked).saturating_add(need as u64)
+                <= STDIN_KEPT as u64
+            {
+                return Ok(());
+            }
+            // If no reader thread currently holds `self.reading`, pump frames
+            // ourselves so single-threaded callers writing > `STDIN_KEPT` before
+            // calling `next_event()`/`wait()` still receive `StdinAck` (and
+            // reconnect on resets) without deadlocking.
+            match self.reading.try_lock() {
+                Ok(_reading) => match self.read_one()? {
+                    Step::Done(Some(event)) => {
+                        let is_exit = matches!(event, Event::Exit(_));
+                        lock(&self.current).buffered_events.push_back(event);
+                        if is_exit {
+                            return Ok(());
+                        }
+                    }
+                    Step::Done(None) => return Ok(()),
+                    Step::Stale => {}
+                    Step::Reset(generation, cause) => self.reconnect(w, generation, cause)?,
+                },
+                Err(TryLockError::Poisoned(p)) => {
+                    let _reading = p.into_inner();
+                    match self.read_one()? {
+                        Step::Done(Some(event)) => {
+                            let is_exit = matches!(event, Event::Exit(_));
+                            lock(&self.current).buffered_events.push_back(event);
+                            if is_exit {
+                                return Ok(());
+                            }
+                        }
+                        Step::Done(None) => return Ok(()),
+                        Step::Stale => {}
+                        Step::Reset(generation, cause) => self.reconnect(w, generation, cause)?,
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let c = lock(&self.current);
+                    if c.failed.is_none()
+                        && c.exit.is_none()
+                        && w.stdin_written.saturating_sub(c.stdin_acked).saturating_add(need as u64)
+                            > STDIN_KEPT as u64
+                    {
+                        drop(self.relinked.wait_timeout(c, RELINK_POLL));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feeds `data` to its stdin; waits while the guest has no room for it or
+    /// unacknowledged stdin would exceed `STDIN_KEPT` (board 13639).
     pub fn write_stdin(&self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(CHUNK) {
             let mut w = lock(&self.writing);
+            self.wait_stdin_window(&mut w, chunk.len())?;
             w.record_stdin(chunk);
             self.send(&mut w, &Frame::Stdin(chunk.to_vec()))?;
         }
@@ -1399,10 +1479,18 @@ impl Process {
                 c.stderr += d.len() as u64;
                 Event::Stderr(d)
             }
+            Frame::StdinAck { taken } => {
+                c.stdin_acked = c.stdin_acked.max(taken);
+                drop(c);
+                self.relinked.notify_all();
+                return Ok(Step::Stale);
+            }
             Frame::Exit(e) => {
                 let status = ExitStatus::from(e);
                 c.exit = Some(status);
-                Event::Exit(status)
+                drop(c);
+                self.relinked.notify_all();
+                return Ok(Step::Done(Some(Event::Exit(status))));
             }
             other => {
                 return Err(Error::Agent(format!(
@@ -1417,6 +1505,9 @@ impl Process {
     /// What it does next; `None` once its exit has been returned.
     pub fn next_event(&self) -> Result<Option<Event>> {
         let _reading = lock(&self.reading);
+        if let Some(event) = lock(&self.current).buffered_events.pop_front() {
+            return Ok(Some(event));
+        }
         loop {
             match self.read_one()? {
                 Step::Done(event) => return Ok(event),
@@ -3502,5 +3593,277 @@ mod tests {
             out
         };
         assert_eq!(release_frames, [Frame::ReleaseJob { id }]);
+    }
+
+    /// Board 13639: `write_stdin` enforces `STDIN_KEPT` flow control using `Frame::StdinAck` and
+    /// `Frame::Attached { stdin }` so streaming > `STDIN_KEPT` bytes into a slow agent across
+    /// multiple connection resets never outruns the replay buffer, for both single-threaded and
+    /// concurrent reader+writer callers.
+    #[test]
+    fn slow_stdin_streams_past_stdin_kept_across_resets_without_overflowing_replay() {
+        struct SlowStdinState {
+            /// Bytes received and taken by the mock agent so far (unique stream).
+            received: Vec<u8>,
+            /// Connection index (resets every 3 chunks on the first 6 connections).
+            conns: usize,
+            /// Whether stdin EOF was received.
+            closed: bool,
+            /// Peak unacked in-flight bytes observed across all connections.
+            max_in_flight: u64,
+        }
+
+        struct SlowStdinLink {
+            state: Arc<Mutex<SlowStdinState>>,
+            /// Outgoing bytes from agent -> host.
+            out: Mutex<VecDeque<u8>>,
+            /// Inbound bytes buffered from host -> agent until full frame arrives.
+            in_buf: Mutex<Vec<u8>>,
+            /// Chunks written by the host that sit in transport/agent buffers ahead of
+            /// `state.received` (lost on reset, just like unread vsock/agent buffers).
+            pending: Mutex<VecDeque<Vec<u8>>>,
+            eof_pending: Mutex<bool>,
+            preamble_skipped: Mutex<bool>,
+            chunks_this_conn: Mutex<usize>,
+            reset_after_chunks: Option<usize>,
+            is_reset: Mutex<bool>,
+            changed: Condvar,
+        }
+
+        impl SlowStdinLink {
+            fn push_frame(&self, f: &Frame) {
+                let mut out = self.out.lock().unwrap();
+                out.extend(f.encode());
+                self.changed.notify_all();
+            }
+
+            /// Drains up to `max_chunks` buffered chunks into `state.received` (simulating a slow
+            /// guest consumer) and emits `StdinAck`, or completes EOF once `pending` is empty.
+            fn drain_pending(&self, max_chunks: usize) -> bool {
+                let mut drained = 0usize;
+                let mut taken = None;
+                let mut finish_eof = None;
+                {
+                    let mut pending = self.pending.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    while drained < max_chunks
+                        && let Some(chunk) = pending.pop_front()
+                    {
+                        st.received.extend_from_slice(&chunk);
+                        drained += 1;
+                        taken = Some(st.received.len() as u64);
+                    }
+                    if pending.is_empty() && *self.eof_pending.lock().unwrap() && !st.closed {
+                        st.closed = true;
+                        finish_eof = Some(format!("len={}", st.received.len()));
+                    }
+                }
+                if let Some(taken) = taken {
+                    let mut out = self.out.lock().unwrap();
+                    out.extend(Frame::StdinAck { taken }.encode());
+                    self.changed.notify_all();
+                }
+                if let Some(summary) = finish_eof {
+                    let mut out = self.out.lock().unwrap();
+                    out.extend(Frame::Stdout(summary.into_bytes()).encode());
+                    out.extend(exit(0).encode());
+                    self.changed.notify_all();
+                    return true;
+                }
+                drained > 0
+            }
+        }
+
+        impl Link for SlowStdinLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                loop {
+                    {
+                        let mut out = self.out.lock().unwrap();
+                        if !out.is_empty() {
+                            let n = buf.len().min(out.len());
+                            for b in &mut buf[..n] {
+                                *b = out.pop_front().unwrap();
+                            }
+                            return Ok(n);
+                        }
+                        if *self.is_reset.lock().unwrap() {
+                            return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                        }
+                    }
+                    // Slow consumer: drain at most 4 chunks (128 KiB) when the host polls for
+                    // output/acks.
+                    if self.drain_pending(4) {
+                        continue;
+                    }
+                    let out = self.out.lock().unwrap();
+                    if !out.is_empty() {
+                        continue;
+                    }
+                    if *self.is_reset.lock().unwrap() {
+                        return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                    }
+                    drop(self.changed.wait(out).unwrap());
+                }
+            }
+
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                if *self.is_reset.lock().unwrap() {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                }
+                let mut in_buf = self.in_buf.lock().unwrap();
+                in_buf.extend_from_slice(buf);
+                let mut skipped = self.preamble_skipped.lock().unwrap();
+                if !*skipped {
+                    if in_buf.len() < 8 {
+                        return Ok(buf.len());
+                    }
+                    in_buf.drain(..8);
+                    *skipped = true;
+                }
+                loop {
+                    if in_buf.len() < 4 {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(in_buf[..4].try_into().unwrap()) as usize;
+                    if in_buf.len() < 4 + len {
+                        break;
+                    }
+                    let frame_bytes: Vec<u8> = in_buf.drain(..4 + len).collect();
+                    let mut cur = io::Cursor::new(&frame_bytes);
+                    let frame = read_frame(&mut cur).unwrap().unwrap();
+                    match frame {
+                        Frame::Exec { .. } => {
+                            self.push_frame(&Frame::Started { pid: 42 });
+                        }
+                        Frame::Attach { .. } => {
+                            let taken = self.state.lock().unwrap().received.len() as u64;
+                            self.push_frame(&Frame::Attached { stdin: taken });
+                        }
+                        Frame::Stdin(data) => {
+                            if data.is_empty() {
+                                *self.eof_pending.lock().unwrap() = true;
+                                self.changed.notify_all();
+                            } else {
+                                let mut chunks = self.chunks_this_conn.lock().unwrap();
+                                *chunks += 1;
+                                if let Some(limit) = self.reset_after_chunks
+                                    && *chunks > limit
+                                {
+                                    // Reset with unread bytes still buffered in `pending` (lost
+                                    // across the reset, so the host must replay from `taken`).
+                                    *self.is_reset.lock().unwrap() = true;
+                                    self.changed.notify_all();
+                                    return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                                }
+                                let mut pending = self.pending.lock().unwrap();
+                                pending.push_back(data);
+                                let in_flight: u64 = pending.iter().map(|c| c.len() as u64).sum();
+                                drop(pending);
+                                let mut st = self.state.lock().unwrap();
+                                st.max_in_flight = st.max_in_flight.max(in_flight);
+                                drop(st);
+                                self.changed.notify_all();
+                            }
+                        }
+                        Frame::Release | Frame::ReleaseJob { .. } => {
+                            self.push_frame(&Frame::Done);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(buf.len())
+            }
+
+            fn set_timeout(&self, _t: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SlowStdinDial {
+            state: Arc<Mutex<SlowStdinState>>,
+        }
+
+        impl Dial for SlowStdinDial {
+            fn dial(&self, _port: u32, _timeout: Duration) -> io::Result<Box<dyn Link>> {
+                let mut st = self.state.lock().unwrap();
+                let idx = st.conns;
+                st.conns += 1;
+                drop(st);
+                let mut out = VecDeque::new();
+                out.extend(preamble());
+                out.extend(Frame::Hello { instance: 1, generation: 0 }.encode());
+                Ok(Box::new(SlowStdinLink {
+                    state: self.state.clone(),
+                    out: Mutex::new(out),
+                    in_buf: Mutex::new(Vec::new()),
+                    pending: Mutex::new(VecDeque::new()),
+                    eof_pending: Mutex::new(false),
+                    preamble_skipped: Mutex::new(false),
+                    chunks_this_conn: Mutex::new(0),
+                    // Trigger resets on the first 6 connections after 20 chunks (1.25 MiB >
+                    // STDIN_KEPT) each, forcing flow control to wait for StdinAck before every
+                    // reset while discarding buffered un-taken chunks across each reconnect.
+                    reset_after_chunks: (idx < 6).then_some(20),
+                    is_reset: Mutex::new(false),
+                    changed: Condvar::new(),
+                }))
+            }
+        }
+
+        // 8 MiB payload (8x STDIN_KEPT = 128 chunks) with distinct byte pattern per chunk so even
+        // when the concurrent reader drains aggressively, all 6 resets fire before EOF.
+        let total = 8 * STDIN_KEPT;
+        let payload: Vec<u8> =
+            (0..total).map(|i| ((i / CHUNK) as u8).wrapping_mul(31) ^ (i as u8)).collect();
+
+        // 1. Single-threaded caller: writes full 3 MiB before calling `wait()`.
+        let state1 = Arc::new(Mutex::new(SlowStdinState {
+            received: Vec::new(),
+            conns: 0,
+            closed: false,
+            max_in_flight: 0,
+        }));
+        let agent1 = Agent::with_dial(Arc::new(SlowStdinDial { state: state1.clone() }));
+        let proc1 = agent1.spawn(&Command::new("cat")).unwrap();
+        proc1.write_stdin(&payload).unwrap();
+        proc1.close_stdin().unwrap();
+        let out1 = proc1.wait().unwrap();
+        assert_eq!(out1.status.code, Some(0));
+        assert_eq!(out1.stdout, format!("len={total}").into_bytes());
+        assert_eq!(state1.lock().unwrap().received, payload);
+        assert!(
+            state1.lock().unwrap().max_in_flight <= STDIN_KEPT as u64,
+            "unacked in-flight stdin {} exceeded STDIN_KEPT {}",
+            state1.lock().unwrap().max_in_flight,
+            STDIN_KEPT,
+        );
+        assert!(state1.lock().unwrap().conns >= 6, "expected multiple resets");
+
+        // 2. Concurrent writer + reader threads: writer streams 3 MiB while reader drives `wait()`.
+        let state2 = Arc::new(Mutex::new(SlowStdinState {
+            received: Vec::new(),
+            conns: 0,
+            closed: false,
+            max_in_flight: 0,
+        }));
+        let agent2 = Agent::with_dial(Arc::new(SlowStdinDial { state: state2.clone() }));
+        let proc2 = Arc::new(agent2.spawn(&Command::new("cat")).unwrap());
+        let writer_proc = proc2.clone();
+        let writer_payload = payload.clone();
+        let writer = std::thread::spawn(move || {
+            writer_proc.write_stdin(&writer_payload).unwrap();
+            writer_proc.close_stdin().unwrap();
+        });
+        let out2 = proc2.wait().unwrap();
+        writer.join().unwrap();
+        assert_eq!(out2.status.code, Some(0));
+        assert_eq!(out2.stdout, format!("len={total}").into_bytes());
+        assert_eq!(state2.lock().unwrap().received, payload);
+        assert!(
+            state2.lock().unwrap().max_in_flight <= STDIN_KEPT as u64,
+            "unacked in-flight stdin {} exceeded STDIN_KEPT {}",
+            state2.lock().unwrap().max_in_flight,
+            STDIN_KEPT,
+        );
+        assert!(state2.lock().unwrap().conns >= 6, "expected multiple resets");
     }
 }

@@ -894,7 +894,7 @@ fn serve_job(
     attach: bool,
 ) -> io::Result<()> {
     let me = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-    let (reply, previous) = {
+    let (reply, previous, initial_stdin_taken) = {
         let mut st = lock(&job.state);
         let checked = if st.released {
             Err(ESRCH)
@@ -911,12 +911,13 @@ fn serve_job(
         st.conn = me;
         st.detached_since = None;
         let previous = st.attached.replace(conn.clone());
+        let initial_stdin_taken = if attach { st.stdin_taken } else { 0 };
         let reply = if attach {
             Frame::Attached { stdin: st.stdin_taken }
         } else {
             Frame::Started { pid: job.pid }
         };
-        (reply, previous)
+        (reply, previous, initial_stdin_taken)
     };
     // A connection the guest still thinks live (the host's end was reset):
     // this one takes over, and its threads stop.
@@ -929,7 +930,7 @@ fn serve_job(
         return Ok(());
     }
     std::thread::scope(|s| {
-        s.spawn(|| send_output(conn, job, me, offsets));
+        s.spawn(|| send_output(conn, job, me, offsets, initial_stdin_taken));
         take_input(conn, jobs, job, me);
         // Wakes the sender if it is writing.
         conn.sock.shutdown();
@@ -937,9 +938,18 @@ fn serve_job(
     Ok(())
 }
 
-/// Sends the command's output from `offsets`, then its exit, while `me` is
-/// the attached connection.
-fn send_output(conn: &Conn, job: &Job, me: u64, (mut out, mut err): (u64, u64)) {
+/// Sends the command's output from `offsets`, stdin flow-control acknowledgements,
+/// then its exit, while `me` is the attached connection.
+fn send_output(
+    conn: &Conn,
+    job: &Job,
+    me: u64,
+    (mut out, mut err): (u64, u64),
+    mut acked_stdin: u64,
+) {
+    /// Bytes of stdin taken before proactively emitting a `StdinAck` frame
+    /// (board 13639: keeps host in-flight stdin well within `STDIN_KEPT`).
+    const STDIN_ACK_STEP: u64 = 128 << 10;
     let mut stdout_turn = true;
     loop {
         let frame = {
@@ -950,6 +960,12 @@ fn send_output(conn: &Conn, job: &Job, me: u64, (mut out, mut err): (u64, u64)) 
                 }
                 let has_out = st.stdout.end() > out;
                 let has_err = st.stderr.end() > err;
+                if st.stdin_taken.saturating_sub(acked_stdin) >= STDIN_ACK_STEP
+                    || (st.stdin_taken > acked_stdin && st.stdin.is_empty() && !has_out && !has_err)
+                {
+                    acked_stdin = st.stdin_taken;
+                    break Frame::StdinAck { taken: acked_stdin };
+                }
                 if has_out && (stdout_turn || !has_err) {
                     let d = st.stdout.chunk(out, CHUNK);
                     out += d.len() as u64;

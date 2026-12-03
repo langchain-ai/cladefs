@@ -92,7 +92,7 @@ use std::io::{self, Read, Write};
 /// The preamble's magic.
 pub const MAGIC: [u8; 4] = *b"lmag";
 /// The protocol version this crate speaks.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The vsock port the agent listens on by default: below 1024, so that
 /// only root in the guest can listen there.
 pub const DEFAULT_PORT: u32 = 100;
@@ -255,6 +255,12 @@ pub enum Frame {
     Attached {
         stdin: u64,
     },
+    /// Flow-control acknowledgement for `Stdin`: cumulative stdin bytes taken
+    /// by the agent so the host never outruns `STDIN_KEPT` across resets
+    /// (board 13639).
+    StdinAck {
+        taken: u64,
+    },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     Exit(Exit),
@@ -288,6 +294,7 @@ mod kind {
     pub const ERROR: u8 = 0x87;
     pub const HELLO: u8 = 0x88;
     pub const ATTACHED: u8 = 0x89;
+    pub const STDIN_ACK: u8 = 0x8a;
 }
 
 struct Encoder(Vec<u8>);
@@ -438,6 +445,10 @@ impl Frame {
                 e.u64(*stdin);
                 kind::ATTACHED
             }
+            Frame::StdinAck { taken } => {
+                e.u64(*taken);
+                kind::STDIN_ACK
+            }
             Frame::Stdout(d) => {
                 e.0.extend_from_slice(d);
                 kind::STDOUT
@@ -505,6 +516,7 @@ impl Frame {
             kind::PONG => Frame::Pong,
             kind::STARTED => Frame::Started { pid: d.u32()? },
             kind::ATTACHED => Frame::Attached { stdin: d.u64()? },
+            kind::STDIN_ACK => Frame::StdinAck { taken: d.u64()? },
             kind::STDOUT => Frame::Stdout(d.rest()),
             kind::STDERR => Frame::Stderr(d.rest()),
             kind::EXIT => Frame::Exit(match (d.u8()?, d.i32()?) {
@@ -543,6 +555,7 @@ impl Frame {
             Frame::Pong => "Pong",
             Frame::Started { .. } => "Started",
             Frame::Attached { .. } => "Attached",
+            Frame::StdinAck { .. } => "StdinAck",
             Frame::Stdout(_) => "Stdout",
             Frame::Stderr(_) => "Stderr",
             Frame::Exit(_) => "Exit",
@@ -605,6 +618,7 @@ mod tests {
             Frame::Hello { instance: 99, generation: 7 },
             Frame::Reseed { generation: u64::MAX, entropy: vec![0xa5; 64] },
             Frame::Attached { stdin: 5 },
+            Frame::StdinAck { taken: 123_456 },
             Frame::Stdin(b"input".to_vec()),
             Frame::Stdin(Vec::new()),
             Frame::Signal { id: 7, seq: 1, signal: 15 },
@@ -638,7 +652,11 @@ mod tests {
 
     #[test]
     fn the_wire_layout_is_fixed() {
-        assert_eq!(preamble(), *b"lmag\x04\0\0\0");
+        assert_eq!(preamble(), *b"lmag\x05\0\0\0");
+        assert_eq!(
+            Frame::StdinAck { taken: 7 }.encode(),
+            [9, 0, 0, 0, 0x8a, 7, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(
             Frame::Signal { id: 7, seq: 1, signal: 9 }.encode(),
             [21, 0, 0, 0, 0x04, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
@@ -677,7 +695,7 @@ mod tests {
         assert_eq!(check_preamble(&preamble()), Ok(()));
         // Versions 1 (no request IDs), 2 (no reseed), 3 (in-band signals),
         // and any later one are refused, never converted.
-        for other in [1u32, 2, 3, VERSION + 1, u32::MAX] {
+        for other in [1u32, 2, 3, 4, VERSION + 1, u32::MAX] {
             let mut p = preamble();
             p[4..].copy_from_slice(&other.to_le_bytes());
             assert_eq!(check_preamble(&p), Err(PreambleError::Version(other)));
