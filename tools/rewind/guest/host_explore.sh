@@ -53,17 +53,37 @@ done
 IFS="$OLD_IFS"
 
 # Start chaos-agent immediately so driver can probe HEALTH and panic watchdog runs from t=0.
-/bin/cladefs-rewind-driver chaos-agent 0.0.0.0:9100 > /tmp/logs/chaos-agent.log 2>&1 < /dev/null &
+# Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
+# `/dev/rewind-cov` probes active on harness helpers (`CLADEFS_REWIND_NO_SANCOV=1`).
+CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-rewind-driver chaos-agent 0.0.0.0:9100 > /tmp/logs/chaos-agent.log 2>&1 < /dev/null &
 AGENT_PID=$!
 
 # Start fast in-process chaos-client agent alongside chaos-agent when installed (board 15730).
 if [ -x /bin/cladefs-chaos-client ]; then
-    /bin/cladefs-chaos-client agent \
+    CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-chaos-client agent \
         --listen 0.0.0.0:9101 \
         --control /run/cladefsd/control.sock \
         --vms /run/cladefsd/vms.sock \
         --data-root /data > /tmp/logs/chaos-client.log 2>&1 < /dev/null &
     CHAOS_CLIENT_PID=$!
+fi
+
+# Optional concurrent live GC sweeps racing against writers, forks, crashes, and Fast WAL.
+if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
+    (
+        sleep 0.6
+        while true; do
+            /bin/cladefs-gc "$CLADEFSD_BUCKET" --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
+            if grep -qE "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log 2>/dev/null; then
+                LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log || true)
+                printf 'rewind-sdk 1 always fail cladefs_gc_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
+                echo "CLADEFS_GC_PANIC node=${NODE_NAME} line=${LINE}"
+                exit 1
+            fi
+            sleep 0.4
+        done
+    ) &
+    LIVE_GC_PID=$!
 fi
 
 # Keep cladefsd running across transient startup bucket-unreachable retries (e.g. cold restart
@@ -72,7 +92,7 @@ while true; do
     rm -f /run/cladefsd/vms.sock /run/cladefsd/control.sock
     INIT_EP="${CLADEFSD_INIT_ENDPOINT:-10.0.0.1:9000}"
     INIT_BK="${CLADEFSD_INIT_BUCKET:-cladefs}"
-    /bin/cladefs-rewind-driver s3-init \
+    CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-rewind-driver s3-init \
         "$INIT_EP" \
         "$INIT_BK" \
         "$AWS_ACCESS_KEY_ID" \

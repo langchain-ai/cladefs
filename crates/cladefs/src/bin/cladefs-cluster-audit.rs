@@ -204,6 +204,19 @@ mod imp {
         !matches!(state, Some('Z' | 'X' | 'x'))
     }
 
+    /// Returns whether `/proc/<pid>/status` shows `SIGTERM` (signal 15, bit 14) blocked in
+    /// `SigBlk`, or `None` if the status file cannot be read.
+    fn proc_blocks_sigterm(pid: i32) -> Option<bool> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(hex) = line.strip_prefix("SigBlk:") {
+                let mask = u64::from_str_radix(hex.trim(), 16).ok()?;
+                return Some((mask & (1u64 << (libc::SIGTERM - 1))) != 0);
+            }
+        }
+        None
+    }
+
     fn count_open_fds(pid: i32) -> Result<Option<usize>> {
         let fd_dir = format!("/proc/{pid}/fd");
         match fs::read_dir(&fd_dir) {
@@ -476,6 +489,16 @@ mod imp {
         if cfg.check_drain_ms > 0
             && let Some(p) = alive_pid
         {
+            // If `cladefsd` was just spawned (e.g. right after a nemesis reboot), wait briefly
+            // for the kernel `fork`->`execve`->`main()` path to install its `SIGTERM` block
+            // (`SigBlk` bit 14) so we don't kill it before `main()` starts.
+            let ready_deadline = Instant::now() + Duration::from_millis(500);
+            while proc_is_alive(p)
+                && !proc_blocks_sigterm(p).unwrap_or(true)
+                && Instant::now() < ready_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let start = Instant::now();
             // SAFETY: `p` is a positive PID read from `cladefsd`'s pid file; `libc::kill` with
             // `SIGTERM` is a standard POSIX syscall with no memory-safety preconditions.

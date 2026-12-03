@@ -184,6 +184,11 @@ fn main() -> anyhow::Result<()> {
         "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
          cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>] (or set CLADEFS_CONFIG=PATH)",
     )?;
+    // cladefs: block SIGTERM, SIGINT and SIGHUP immediately upon entering daemon mode — before
+    // config I/O, logging, failpoints, on_sigquit, and Daemon::new() — so a signal arriving during
+    // startup stays pending for clean drain rather than killing the daemon by default action.
+    let signals = cladefs::signals::Signals::block(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])
+        .context("blocking SIGTERM, SIGINT and SIGHUP")?;
     let mut cfg =
         cladefs_config::Config::from_toml_file(&config_path).map_err(anyhow::Error::msg)?;
     if let Some(token) = token_override {
@@ -217,7 +222,8 @@ fn main() -> anyhow::Result<()> {
     // before the signals that drain it are blocked.
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
-    drain_on_signals(daemon.clone(), drain).context("handling SIGTERM, SIGINT and SIGHUP")?;
+    drain_on_signals(signals, daemon.clone(), drain)
+        .context("handling SIGTERM, SIGINT and SIGHUP")?;
     // Start OTLP tracing if configured (TASK-258, TASK-707). Its exporter threads start after the
     // signals that drain it are blocked, as every thread but the drain's.
     use cladefs::cladefsd::otel::Tracing;
@@ -400,8 +406,11 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
 /// 8567). They are blocked in every thread but one, made here first, which waits for them
 /// (`cladefs::signals`), and, once draining, for none again.
 #[cfg(not(madsim))]
-fn drain_on_signals(daemon: libcladefs::Daemon, bound: std::time::Duration) -> std::io::Result<()> {
-    let signals = cladefs::signals::Signals::block(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
+fn drain_on_signals(
+    signals: cladefs::signals::Signals,
+    daemon: libcladefs::Daemon,
+    bound: std::time::Duration,
+) -> std::io::Result<()> {
     cladefs::signals::spawn_taking_no_signals("cladefsd signal", move || {
         // cladefs: its panic, as its drain's, aborts the daemon, which could drain no more
         // (board 8501).

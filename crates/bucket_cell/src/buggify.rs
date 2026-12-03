@@ -828,6 +828,13 @@ mod rewind_cov_impl {
         if start >= stop {
             return;
         }
+        // Allow harness helper processes (chaos agents, audit, CLI tools) to skip mapping their
+        // own SanCov edge counters into `/dev/rewind-cov` while keeping probes and BUGGIFY
+        // active via `region()`, so coverage guidance focuses purely on the SUT (`cladefsd`,
+        // `cladefs-gc`) and avoids exhausting the `/dev/rewind-cov` counter arena.
+        if std::env::var_os("CLADEFS_REWIND_NO_SANCOV").is_some_and(|v| v == "1") {
+            return;
+        }
         let Some(r) = region() else {
             return;
         };

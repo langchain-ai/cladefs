@@ -1025,7 +1025,10 @@ mod imp {
                         )
                     };
                     if tmp == libc::MAP_FAILED {
-                        bail!("staging mmap({entry:?}) failed: {}", std::io::Error::last_os_error());
+                        bail!(
+                            "staging mmap({entry:?}) failed: {}",
+                            std::io::Error::last_os_error()
+                        );
                     }
                     #[repr(C)]
                     struct Register {
@@ -1424,6 +1427,15 @@ mod imp {
         fdisk_send(&mut gs, 5, &c_full, 8)?;
         let (_, _, st) = fdisk_recv(&mut gs)?;
         if st != 0 {
+            // `VIRTIO_EXTENT_COMMIT_UPLOADED` performs bucket I/O, so transient S3/partition
+            // errors (`EIO`, `ETIMEDOUT`, `EAGAIN`, `ESTALE`) are expected under fault injection
+            // and must not be misclassified as data corruption.
+            if matches!(
+                st as i32,
+                libc::EIO | libc::ETIMEDOUT | libc::EAGAIN | libc::ESTALE | libc::ECONNABORTED
+            ) {
+                bail!("FDISK_TRANSIENT full COMMIT_UPLOADED status={st}");
+            }
             bail!("FDISK_CORRUPT full COMMIT status={st}");
         }
 
@@ -1582,7 +1594,8 @@ mod imp {
     }
 
     fn parse_hex_version(s: &str) -> Result<u64> {
-        let hex = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+        let hex =
+            s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
         u64::from_str_radix(hex, 16).with_context(|| format!("bad hex VERSION {s:?}"))
     }
 
@@ -1688,9 +1701,8 @@ mod imp {
         for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
             // SAFETY: `base` is page-aligned (`mmap`), `offset + i * 8 + 8 <= size` lies inside
             // our reserved mapping, and `offset + i * 8` is 8-byte aligned.
-            let word = unsafe {
-                base.as_ptr().add(offset as usize + i * 8).cast::<u64>().read_volatile()
-            };
+            let word =
+                unsafe { base.as_ptr().add(offset as usize + i * 8).cast::<u64>().read_volatile() };
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         Ok(buf)
@@ -1784,9 +1796,8 @@ mod imp {
         fn kick(&self) -> Result<()> {
             let one = 1u64;
             // SAFETY: Writes 8-byte increment to our owned `kick_fd`.
-            let rc = unsafe {
-                libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8)
-            };
+            let rc =
+                unsafe { libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
             if rc != 8 {
                 bail!("kick eventfd write failed: {}", std::io::Error::last_os_error());
             }
@@ -1836,9 +1847,7 @@ mod imp {
             self.next_ctrl_id += 1;
             self.vmm.send_frame(&FromVmm::SyncCommitQueue { id, device: "disk0".into() }, &[])?;
             match cq_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(ToVmm::CommitQueueState { id: got, next_avail, next_used, .. })
-                    if got == id =>
-                {
+                Ok(ToVmm::CommitQueueState { id: got, next_avail, next_used, .. }) if got == id => {
                     if next_avail != self.next_avail || next_used != self.next_used {
                         report_uffd_corrupt(&format!(
                             "SyncCommitQueue ring mismatch: got=({next_avail},{next_used}) expected=({},{})",
@@ -1863,9 +1872,7 @@ mod imp {
             self.next_ctrl_id += 1;
             self.vmm.send_frame(&FromVmm::DetachCommitQueue { id, device: "disk0".into() }, &[])?;
             match cq_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(ToVmm::CommitQueueState { id: got, next_avail, next_used, .. })
-                    if got == id =>
-                {
+                Ok(ToVmm::CommitQueueState { id: got, next_avail, next_used, .. }) if got == id => {
                     self.attached = false;
                     if next_avail != self.next_avail || next_used != self.next_used {
                         report_uffd_corrupt(&format!(
@@ -1913,11 +1920,8 @@ mod imp {
                         self.next_avail
                     );
                 }
-                let mut pfd = libc::pollfd {
-                    fd: self.call_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfd =
+                    libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 // SAFETY: Polls our owned `call_fd` with a 50ms timeout.
                 let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
                 if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
@@ -2356,10 +2360,8 @@ mod imp {
                 }
             })
             .context("writing eager private pages")?;
-            self.vmm.send_frame(
-                &FromVmm::Persist { private: Some(priv_pages) },
-                &[file.as_raw_fd()],
-            )?;
+            self.vmm
+                .send_frame(&FromVmm::Persist { private: Some(priv_pages) }, &[file.as_raw_fd()])?;
             persisted_rx
                 .recv_timeout(Duration::from_secs(10))
                 .context("waiting for eager ToVmm::Persisted")?
@@ -2411,9 +2413,7 @@ mod imp {
             Ok(v)
         } else {
             *idx += 1;
-            args.get(*idx)
-                .map(String::as_str)
-                .with_context(|| format!("missing value for {flag}"))
+            args.get(*idx).map(String::as_str).with_context(|| format!("missing value for {flag}"))
         }
     }
 
@@ -2443,9 +2443,12 @@ mod imp {
                 "--control" => {
                     control_sock = PathBuf::from(next_flag_val(args, &mut i, flag, inline_val)?);
                 }
-                "--cell" => cell_arg = Some(parse_cell(next_flag_val(args, &mut i, flag, inline_val)?)?),
+                "--cell" => {
+                    cell_arg = Some(parse_cell(next_flag_val(args, &mut i, flag, inline_val)?)?)
+                }
                 "--disk-cell" => {
-                    disk_cell_arg = Some(parse_cell(next_flag_val(args, &mut i, flag, inline_val)?)?);
+                    disk_cell_arg =
+                        Some(parse_cell(next_flag_val(args, &mut i, flag, inline_val)?)?);
                 }
                 "--rounds" => {
                     rounds = next_flag_val(args, &mut i, flag, inline_val)?
@@ -2590,8 +2593,7 @@ mod imp {
         // Reserve RAM pages 0..4 for VQ rings & slot buffers; partition remaining pages across workers.
         let total_ram_pages = (mem_bytes / ps) as usize;
         let ram_base_page: usize = 4;
-        let ram_per_thread =
-            (total_ram_pages.saturating_sub(ram_base_page) / threads).clamp(1, 4);
+        let ram_per_thread = (total_ram_pages.saturating_sub(ram_base_page) / threads).clamp(1, 4);
         let disk_total_pages = if disk_active { (session.disk_size / ps) as usize } else { 0 };
         let disk_per_thread =
             if disk_total_pages >= threads { (disk_total_pages / threads).clamp(1, 4) } else { 0 };
@@ -2768,7 +2770,8 @@ mod imp {
                         mask = 1u64 << p;
                     }
                     // Split dirty pages into up to 3 overlapping pipelined VQ batches.
-                    let mut batches: Vec<Vec<Range<u64>>> = vec![Vec::new(), Vec::new(), Vec::new()];
+                    let mut batches: Vec<Vec<Range<u64>>> =
+                        vec![Vec::new(), Vec::new(), Vec::new()];
                     let mut bidx = 0usize;
                     for p in 0..owned_disk_pages {
                         if (mask & (1u64 << p)) != 0 {
@@ -2925,11 +2928,8 @@ mod imp {
         }
         drop(vq);
 
-        let written_ram_pages: Vec<u64> = ram_snapshot
-            .iter()
-            .enumerate()
-            .filter_map(|(p, s)| s.map(|_| p as u64))
-            .collect();
+        let written_ram_pages: Vec<u64> =
+            ram_snapshot.iter().enumerate().filter_map(|(p, s)| s.map(|_| p as u64)).collect();
         let ram_final_committed = if session.vmm.has_uffd() {
             if session.vmm.send_uffd_persist().is_ok() {
                 matches!(
@@ -2984,8 +2984,7 @@ mod imp {
                     }
                 }
             }
-            if disk_final_committed
-                && let Some((disk_ptr, _)) = reopen.vmm.regions.get(1).copied()
+            if disk_final_committed && let Some((disk_ptr, _)) = reopen.vmm.regions.get(1).copied()
             {
                 for (p, expected) in disk_snapshot.iter().enumerate() {
                     if let Some(pseed) = *expected {

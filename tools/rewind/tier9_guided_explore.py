@@ -202,7 +202,11 @@ async def run_explore(args: argparse.Namespace) -> int:
         if not p.exists():
             raise FileNotFoundError(f"missing required artifact: {p}")
 
-    protect = ["driver", "bucket"] if args.protect_bucket else ["driver"]
+    protect = ["driver"]
+    if args.protect_bucket:
+        protect.append("bucket")
+        if args.two_bucket_nodes:
+            protect.append("bucket-b")
     nemesis = {
         "tick_ms": args.tick_ms,
         "partition_prob_ppm": args.partition_ppm,
@@ -325,6 +329,8 @@ async def run_explore(args: argparse.Namespace) -> int:
             if args.fast_wal:
                 env_map["CLADEFSD_FAST_WAL_BUCKET"] = "s3://cladefs/fastwal"
                 env_map["CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES"] = "16384"
+            if args.live_gc:
+                env_map["CLADEFS_LIVE_GC"] = "1"
             if args.toml_jbod:
                 env_map["CLADEFSD_USE_TOML"] = "1"
             if args.two_bucket_nodes:
@@ -541,6 +547,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bucket-agent", action="store_true")
     p.add_argument("--two-bucket-nodes", action="store_true")
     p.add_argument("--fast-wal", action="store_true")
+    p.add_argument(
+        "--live-gc",
+        action="store_true",
+        help="Run concurrent cladefs-gc --lease 2 sweeps on host-a and host-b during chaos",
+    )
     p.add_argument("--toml-jbod", action="store_true")
     p.add_argument("--mode", choices=["guided", "flat"], default="guided")
     p.add_argument("--ops", type=int, default=36)

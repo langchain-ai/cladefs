@@ -353,8 +353,11 @@ mod linux_main {
                 return;
             }
             self.runs.push_back(ExtentRun { start: seq, end: seq, owner_cell, blocks, seed });
-            // Keep encoded root compact (well under MAX_ROOT = 64 KiB) by capping run count.
-            while self.runs.len() > 256 {
+            // Keep encoded root safely under `cladefsd`'s 4096-byte VM wire root limit.
+            while self.runs.len() > 64 {
+                self.runs.pop_front();
+            }
+            while self.runs.len() > 1 && self.encode().len() > 3800 {
                 self.runs.pop_front();
             }
         }
@@ -718,6 +721,7 @@ mod linux_main {
         vms_sock: PathBuf,
         _data_root: PathBuf,
         home_bucket: String,
+        fast_wal_enabled: bool,
         control_client: Mutex<Option<CladefsdClient<Channel>>>,
         open_cells: Mutex<HashMap<(u64, u64), Arc<CellClient>>>,
         cell_io_locks: Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>,
@@ -728,11 +732,15 @@ mod linux_main {
 
     impl AgentState {
         fn new(cfg: &AgentConfig) -> Self {
+            let fast_wal_enabled = std::env::var("CLADEFSD_FAST_WAL_BUCKET")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
             Self {
                 control_sock: cfg.control_sock.clone(),
                 vms_sock: cfg.vms_sock.clone(),
                 _data_root: cfg.data_root.clone(),
                 home_bucket: detect_home_bucket(),
+                fast_wal_enabled,
                 control_client: Mutex::new(None),
                 open_cells: Mutex::new(HashMap::new()),
                 cell_io_locks: Mutex::new(HashMap::new()),
@@ -990,8 +998,9 @@ mod linux_main {
         let kind_str = req_str(req, "kind").unwrap_or("disk");
         let ephemeral = req_bool(req, "ephemeral", false);
         let token = req_opt_u64(req, "token");
-        let fast_wal = req_opt_bool(req, "fast_wal");
-        let via_vms = req_bool(req, "via_vms", false);
+        let fast_wal = req_opt_bool(req, "fast_wal")
+            .or_else(|| (!ephemeral && state.fast_wal_enabled).then_some(true));
+        let via_vms = req_bool(req, "via_vms", false) && !(fast_wal == Some(true) && !ephemeral);
 
         if via_vms && cell == 0 {
             let vms_sock = state.vms_sock.clone();
@@ -1043,7 +1052,11 @@ mod linux_main {
             tenant,
             cell,
             kind: parse_cell_kind(kind_str),
-            fsync: proto::FsyncLevel::Ordered as i32,
+            fsync: if !ephemeral && fast_wal == Some(true) {
+                proto::FsyncLevel::FastWal as i32
+            } else {
+                proto::FsyncLevel::Ordered as i32
+            },
             upload_interval_ms: None,
             fast_wal: if ephemeral { None } else { fast_wal },
             ephemeral,
@@ -1151,9 +1164,13 @@ mod linux_main {
             tenant,
             cell,
             kind: parse_cell_kind(kind_str),
-            fsync: proto::FsyncLevel::Ordered as i32,
+            fsync: if state.fast_wal_enabled {
+                proto::FsyncLevel::FastWal as i32
+            } else {
+                proto::FsyncLevel::Ordered as i32
+            },
             upload_interval_ms: None,
-            fast_wal: None,
+            fast_wal: state.fast_wal_enabled.then_some(true),
             ephemeral: false,
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.create_cell(grpc_req)).await {
@@ -5028,9 +5045,13 @@ mod linux_main {
                     tenant,
                     cell,
                     kind: proto::CellKind::Disk as i32,
-                    fsync: proto::FsyncLevel::Ordered as i32,
+                    fsync: if state.fast_wal_enabled {
+                        proto::FsyncLevel::FastWal as i32
+                    } else {
+                        proto::FsyncLevel::Ordered as i32
+                    },
                     upload_interval_ms: None,
-                    fast_wal: None,
+                    fast_wal: state.fast_wal_enabled.then_some(true),
                     ephemeral: false,
                 }) => Some(r.map(|_| ())),
                 () = &mut sleep => None,
@@ -5854,7 +5875,10 @@ mod linux_main {
         };
         let uploaded = force_uploaded || rng.chance(65);
         let count = 1 + (rng.next_u64() % 4);
-        let blocks = 1 + (rng.next_u64() % 3);
+        // Occasionally write 5..=8 blocks (20..=32 KiB) so Fast WAL hits its
+        // large-extent pre-upload threshold (`CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES=16384`).
+        let blocks =
+            if rng.chance(25) { 5 + (rng.next_u64() % 4) } else { 1 + (rng.next_u64() % 3) };
         let seed = rng.next_u64().max(1);
         let free_old = rng.chance(30);
         let keep_open = rng.chance(75);
@@ -5880,11 +5904,11 @@ mod linux_main {
             ctx.probes.add_commits(committed_now);
             let mut m = ctx.model.lock().await;
             let c = &mut m.cells[slot_idx];
-            if c.cladefs_id == Some((tenant, cell)) && !c.deleted && c.owner_gen == slot.owner_gen {
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
                 if did_upload {
                     c.expected_min_commits = c.expected_min_commits.max(commits);
                     c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
-                } else {
+                } else if c.owner_gen == slot.owner_gen {
                     c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
                 }
             }
@@ -6176,6 +6200,18 @@ mod linux_main {
             CellMode::Fdisk => DEFAULT_FDISK_CAPACITY,
         });
         let drop_first = target_host == slot.owner_host_idx || rng.chance(75);
+        if drop_first && target_host == slot.owner_host_idx {
+            // Invalidate any in-flight `SyncCell` / local-only `Ordered` commits from the prior
+            // generation BEFORE calling `DropCell` on the current owner, so a concurrent
+            // `SyncCell` that lands after `DropCell` + re-attach cannot promote discarded local
+            // commits into `expected_min_commits`.
+            let mut m = ctx.model.lock().await;
+            let c = &mut m.cells[slot_idx];
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                c.owner_gen += 1;
+                c.pending_ordered_commits = c.expected_min_commits;
+            }
+        }
         let req = json!({
             "op": "AttachCell",
             "tenant": tenant,
@@ -6193,10 +6229,10 @@ mod linux_main {
             {
                 let mut m = ctx.model.lock().await;
                 let c = &mut m.cells[slot_idx];
-                if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                if c.cladefs_id == Some((tenant, cell)) && !c.deleted && new_tok >= c.token {
                     c.owner_host_idx = target_host;
                     c.owner_gen += 1;
-                    c.token = c.token.max(new_tok);
+                    c.token = new_tok;
                     c.pending_ordered_commits = c.expected_min_commits;
                 }
             }

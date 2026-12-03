@@ -7,6 +7,9 @@
 set -eu
 
 export PATH="/bin:/rewind/tools:/rewind/tools/bin:$PATH"
+# Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
+# `/dev/rewind-cov` probes active on driver-side harness tools.
+export CLADEFS_REWIND_NO_SANCOV=1
 CHAOS_OPS="${CHAOS_OPS:-24}"
 CHAOS_SUITE="${CHAOS_SUITE:-mixed}"
 CHAOS_BUDGET_MS="${CHAOS_BUDGET_MS:-3000}"
@@ -107,19 +110,27 @@ run_uffd_commit_vq() {
         ORCH_PID=$!
     fi
 
-    # Concurrently hammer host-a with governor shrink-memory eviction pressure.
+    # Concurrently hammer host-a with governor shrink-memory eviction pressure AND live
+    # ephemeral->bucket-backed promotion (`PromoteEphemeralCell` -> `memory_backend::handle_swap`
+    # / `mem_handle_swap`) while UFFD + F_COMMIT_VQ is actively faulting and committing!
     (
+        sleep 0.04
         _i=0
         while [ "$_i" -lt 8 ]; do
+            if [ "$_i" -eq 0 ] || [ "$_i" -eq 2 ]; then
+                agent_exec 10.0.0.2 3000 "/bin/cladefsctl --timeout 2 promote-ephemeral ${MEM_CELL}" > /dev/null 2>&1 || true
+            fi
             agent_exec 10.0.0.2 1500 "/bin/cladefsctl --timeout 1 shrink-memory 0" > /dev/null 2>&1 || true
             _i=$((_i + 1))
-            sleep 0.12
+            sleep 0.08
         done
     ) &
     SHRINK_PID=$!
 
     # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + reopen integrity stress on host-a.
-    _stress_out=$(agent_exec 10.0.0.2 4500 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${CHAOS_VQ_ROUNDS} --threads ${CHAOS_VQ_THREADS}")
+    _vq_rounds="${CHAOS_VQ_ROUNDS}"
+    [ "$_vq_rounds" -lt 6 ] && _vq_rounds=6
+    _stress_out=$(agent_exec 10.0.0.2 4500 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS}")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
     wait "$SHRINK_PID" || true

@@ -1771,7 +1771,10 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                     match bucket::append(&**fast_bucket, &key, rec_offset, Bytes::from(fence_bytes))
                         .await?
                     {
-                        Appended::Appended(_) => (seg_commits, true),
+                        Appended::Appended(_) => {
+                            bucket_cell::buggify::probe("fast_wal_fenced");
+                            (seg_commits, true)
+                        }
                         // Old writer appended another batch or `Rolled`, or a write of its is in
                         // progress: re-read this segment.
                         Appended::Precondition => {
@@ -1928,6 +1931,9 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     } else {
         writer.activate_fast_wal(target_fast_wal).await?;
     }
+    if recovered_count > 0 {
+        bucket_cell::buggify::probe("fast_wal_recovered");
+    }
     Ok(recovered_count)
 }
 
@@ -1964,6 +1970,9 @@ pub async fn sweep_superseded<F: Bucket>(
             continue;
         }
         swept += 1;
+    }
+    if swept > 0 {
+        bucket_cell::buggify::probe("fast_wal_swept");
     }
     Ok(swept)
 }
