@@ -2954,6 +2954,64 @@ fn mappings_asked_for_past_the_credit_let_their_vm_process_go() {
     assert!(held <= credit + SLACK, "{} MiB held, past {} MiB", held >> 20, credit >> 20);
 }
 
+/// Board 5392: `MAPPINGS` pipelined directly behind `WINDOW` must wait for `WINDOW` to install
+/// `peer.mappings` and be charged for its window's mappings reply against `tenant.in_flight()`
+/// rather than being admitted with a 0-byte charge before `WINDOW` runs.
+#[test]
+fn mappings_pipelined_behind_window_is_charged_for_its_window() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (sender, mut receiver, stream, _) =
+        super::raw_connection(&socket, &cells.join("store"), 1 << 30);
+    // Window whose MAPPINGS reply charge is 32 MiB, while tenant in-flight budget is tightened
+    // to 1 MiB and fully occupied so a properly charged MAPPINGS must block until released.
+    let (ps, count) = (page_size(), (32 << 20) / MAPPING_BYTES);
+    let size = 2 * count * ps;
+    let window = Header::new(WINDOW, 2)
+        .with_body(&WindowBody { size, budget: 0 })
+        .with_flags(WINDOW_COPYING);
+    let mappings = Header::new(MAPPINGS, 3);
+
+    mallory.in_flight().set_budget(Some(1 << 20));
+    mallory.in_flight().add(1 << 20);
+    // Pipeline WINDOW and MAPPINGS back-to-back without waiting for WINDOW's reply.
+    sender.send(window, &[], &[]).unwrap();
+    sender.send(mappings, &[], &[]).unwrap();
+
+    // WINDOW itself carries 0 stream bytes and must complete immediately.
+    let win_reply = receiver.receive(|| 0).unwrap().unwrap();
+    assert_eq!(win_reply.header.kind, REPLY);
+    assert_eq!(win_reply.header.id, 2);
+    assert_eq!(win_reply.header.status, 0);
+
+    // While `mallory.in_flight()` is full, MAPPINGS must NOT be admitted with a 0-byte charge.
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(150))).unwrap();
+    match receiver.receive(|| 0) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        Ok(Some(msg)) => panic!(
+            "pipelined MAPPINGS must block on tenant in_flight budget rather than replying with \
+             0-byte charge: kind={} id={} status={}",
+            msg.header.kind, msg.header.id, msg.header.status
+        ),
+        Ok(None) => panic!("connection closed unexpectedly while MAPPINGS waited on in_flight"),
+        Err(err) => panic!("unexpected receive error while MAPPINGS waited on in_flight: {err}"),
+    }
+
+    // Releasing the tenant in-flight budget unblocks MAPPINGS cleanly.
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    mallory.in_flight().sub(1 << 20);
+    mallory.in_flight().set_budget(None);
+    let map_reply = receiver.receive(|| 0).unwrap().unwrap();
+    assert_eq!(map_reply.header.kind, REPLY);
+    assert_eq!(map_reply.header.id, 3);
+    assert_eq!(map_reply.header.status, 0);
+}
+
 /// TASK-149.35: what the daemon holds of one tenant's VM processes' requests is bounded by the
 /// bytes in flight its connections share, not by how many connections it has: each connection has
 /// a credit of its own (272 MiB without a window), and a tenant as many as 1,024, so one tenant,

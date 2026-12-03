@@ -2047,9 +2047,11 @@ impl Connection {
         }
         // cladefs: one `MAPPINGS` at a time, the next waiting for the last's reply, as the credit
         // holds one reply of mappings (TASK-546): asked for at once, each of a window's most is
-        // past the credit with another.
+        // past the credit with another. `WINDOW` also takes this turn so a pipelined `MAPPINGS`
+        // cannot be admitted with a 0-byte charge before `WINDOW` installs `peer.mappings`
+        // (board 5392).
         let mappings = match header.kind {
-            MAPPINGS => Some(self.mappings_turn().await?),
+            MAPPINGS | WINDOW => Some(self.mappings_turn().await?),
             _ => None,
         };
         let bytes = self.held_for(&header);
@@ -2098,7 +2100,7 @@ impl Connection {
             // `COMMIT` awaits `DISK_DIRTY_ACK` (hotbed review 270 finding 1491).
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             MAPPINGS if self.is_disk() => stream_bytes(header),
-            MAPPINGS => stream_bytes(header) + self.peer.mappings.load(Ordering::Relaxed),
+            MAPPINGS => stream_bytes(header) + self.peer.mappings.load(Ordering::Acquire),
             _ => stream_bytes(header),
         }
     }
@@ -4006,7 +4008,7 @@ impl Peer {
     /// daemon queued for it besides ([`QUEUED_CREDIT`]), its window's mappings among them, as many
     /// as the window may have ([`Peer::set_window`]): its credit.
     fn credit(&self) -> u64 {
-        MAX_STREAM_BYTES + QUEUED_CREDIT + self.mappings.load(Ordering::Relaxed)
+        MAX_STREAM_BYTES + QUEUED_CREDIT + self.mappings.load(Ordering::Acquire)
     }
 
     /// Its window is of `size` bytes, whose mappings, a logical block each at most, a reply to
@@ -4014,7 +4016,7 @@ impl Peer {
     fn set_window(&self, size: u64) {
         assert!(size <= MAX_WINDOW, "a window past the most the daemon gives credit for");
         let mappings = size / cladefs_core::dax::map_unit() * MAPPING_BYTES;
-        self.mappings.store(mappings, Ordering::Relaxed);
+        self.mappings.store(mappings, Ordering::Release);
     }
 
     /// Its connection is gone: no page waits for it from now on.
