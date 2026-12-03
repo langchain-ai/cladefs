@@ -79,13 +79,13 @@ fn open(dir: &MemDir) -> LocalCell<MemDir> {
 }
 
 /// Writes and commits the child's extent `sequence`, a block of `byte`s.
-async fn commit(cell: &LocalCell<MemDir>, sequence: u64, byte: u8) {
+async fn commit<D: crate::Dir>(cell: &LocalCell<D>, sequence: u64, byte: u8) {
     cell.write(own(sequence), 0, &[byte; BLOCK]).await.unwrap();
     cell.commit(None).await.unwrap();
 }
 
 /// What the child's extent `sequence` holds: a block of one byte, or none.
-fn byte_of(cell: &LocalCell<MemDir>, sequence: u64) -> Option<u8> {
+fn byte_of<D: crate::Dir>(cell: &LocalCell<D>, sequence: u64) -> Option<u8> {
     let mut data = [0; BLOCK];
     match cell.read(own(sequence), 0, &mut data) {
         Ok(()) => {
@@ -959,4 +959,163 @@ fn required_segment_extents_rejects_overlapping_ranges() {
         .required_segment_extents(CHILD)
         .expect_err("overlapping live extents in a segment must be rejected");
     assert!(format!("{err:#}").contains("overlapping"), "expected overlapping error, got: {err:#}");
+}
+
+/// Board 5432: a freed run whose live punch is deferred (e.g., failing transiently during the
+/// checkpoint that covers its free) must remain in every subsequent `LocalCheckpoint::punch` list
+/// until punched on disk, so a crash after later checkpoints still punches it on reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_punches_survive_multiple_checkpoints_and_recover_on_reopen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PunchGateFile {
+        inner: <MemDir as crate::Dir>::File,
+        block_punch: Arc<AtomicBool>,
+    }
+
+    impl crate::File for PunchGateFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.inner.write_at(buf, offset)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn size(&self) -> io::Result<u64> {
+            self.inner.size()
+        }
+        fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+            if self.block_punch.load(Ordering::Acquire) {
+                return Err(io::Error::other("deferred punch"));
+            }
+            self.inner.punch(offset, len)
+        }
+        fn allocated(&self) -> io::Result<u64> {
+            self.inner.allocated()
+        }
+    }
+
+    #[derive(Clone)]
+    struct PunchGateDir {
+        inner: MemDir,
+        block_punch: Arc<AtomicBool>,
+    }
+
+    impl crate::Dir for PunchGateDir {
+        type File = PunchGateFile;
+        fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            Ok(PunchGateFile {
+                inner: self.inner.create(path, data)?,
+                block_punch: Arc::clone(&self.block_punch),
+            })
+        }
+        fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            Ok(PunchGateFile {
+                inner: self.inner.open(path, data)?,
+                block_punch: Arc::clone(&self.block_punch),
+            })
+        }
+        fn create_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+        fn remove(&self, path: &str) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.link(from, to)
+        }
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            self.inner.list(path)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.replace(path, bytes)
+        }
+        fn sync_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.sync_dir(path)
+        }
+        fn barrier(&self) -> io::Result<()> {
+            self.inner.barrier()
+        }
+    }
+
+    let inner = MemDir::new();
+    let block_punch = Arc::new(AtomicBool::new(false));
+    let dir = PunchGateDir { inner: inner.clone(), block_punch: Arc::clone(&block_punch) };
+    make(&inner);
+
+    let options = Options { segment_size: 4 * BLOCK as u64, ..Options::default() };
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let cell = recovering.open_ephemeral(options.clone(), opening).unwrap();
+    cell.made().unwrap();
+
+    // Four extents a segment, eight segments -> first checkpoint covers segment 0.
+    for sequence in 0..32 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert!(numbers(&inner, SEGMENTS).contains(&0));
+    let before = allocated(&inner, 0);
+
+    // Block live punches, then free extent 1 (while extents 0, 2, 3 keep segment 0 alive) and
+    // advance through TWO full checkpoints (64 extents = 16 segments).
+    block_punch.store(true, Ordering::Release);
+    cell.free(own(1)).unwrap();
+    cell.commit(None).await.unwrap();
+    for sequence in 32..96 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+
+    let ckpt_after_two = LocalCheckpoint::read(&inner).unwrap();
+    assert!(
+        ckpt_after_two.punch.iter().any(|&(seg, _, len)| seg == 0 && len == BLOCK as u64),
+        "deferred punch for segment 0 must survive a second checkpoint: {:?}",
+        ckpt_after_two.punch
+    );
+    assert_eq!(
+        allocated(&inner, 0),
+        before,
+        "segment 0 must still be unpunched while punch is blocked"
+    );
+
+    // Drop while punch is still blocked (simulating a crash/restart before the punch landed).
+    drop(cell);
+    let ckpt_before_reopen = LocalCheckpoint::read(&inner).unwrap();
+    assert!(
+        ckpt_before_reopen.punch.iter().any(|&(seg, _, len)| seg == 0 && len == BLOCK as u64),
+        "deferred punch must still be persisted across close/crash: {:?}",
+        ckpt_before_reopen.punch
+    );
+
+    // Unblock punch and reopen: `open_ephemeral` must punch the deferred run and reclaim space.
+    block_punch.store(false, Ordering::Release);
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let cell = recovering.open_ephemeral(options, opening).unwrap();
+    assert_eq!(
+        allocated(&inner, 0),
+        before - BLOCK as u64,
+        "reopen must punch the deferred run carried in LocalCheckpoint::punch"
+    );
+    for sequence in [0, 2, 3] {
+        assert_eq!(byte_of(&cell, sequence), Some(sequence as u8));
+    }
+    assert_eq!(byte_of(&cell, 1), None);
+
+    // Subsequent checkpoint after the punch succeeded must not keep stale entries in `punch`.
+    for sequence in 96..128 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    let ckpt_clean = LocalCheckpoint::read(&inner).unwrap();
+    assert!(
+        ckpt_clean.punch.is_empty(),
+        "punched run must be cleared from later checkpoints: {:?}",
+        ckpt_clean.punch
+    );
 }

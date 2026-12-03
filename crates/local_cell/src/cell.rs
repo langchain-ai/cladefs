@@ -284,6 +284,10 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: of an ephemeral cell, its local checkpoint as it stands, and what its next
     /// checkpoint covers (doc-25, TASK-698.2): held by a checkpoint, one at a time.
     ephemeral: Option<std::sync::Mutex<ephemeral::Ephemeral>>,
+    /// Ephemeral runs `(segment_number, offset, len)` already punched on disk by `give_back`
+    /// since the last checkpoint reconciled them, so deferred punches stay in every subsequent
+    /// `LocalCheckpoint::punch` until punched (board 5432).
+    ephemeral_punched: std::sync::Mutex<BTreeSet<(u64, u64, u64)>>,
 }
 
 /// A cell directory, taken for this process ([`Dir::take`]): let go of once dropped.
@@ -1670,6 +1674,7 @@ impl<D: Dir> LocalCell<D> {
             cache_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral: ephemeral.map(std::sync::Mutex::new),
+            ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 }

@@ -575,11 +575,20 @@ pub(crate) struct Ephemeral {
     based: bucket_cell::State<Based>,
     through: Option<u64>,
     keys: Vec<u8>,
+    /// Freed runs `(segment_number, offset, len)` covered by a checkpoint and not yet confirmed
+    /// punched on disk or reaped, carried forward in every `LocalCheckpoint::punch` until punched
+    /// (board 5432).
+    unpunched: std::collections::BTreeSet<(u64, u64, u64)>,
 }
 
 impl Ephemeral {
-    /// The local checkpoint `checkpoint` of `cell`, as it stands.
-    fn of(cell: CellId, checkpoint: &LocalCheckpoint) -> Self {
+    /// The local checkpoint `checkpoint` of `cell`, as it stands, carrying `unpunched` runs that
+    /// were not yet punched on disk.
+    fn of(
+        cell: CellId,
+        checkpoint: &LocalCheckpoint,
+        unpunched: std::collections::BTreeSet<(u64, u64, u64)>,
+    ) -> Self {
         let own = checkpoint.own.iter().cloned().collect();
         let freed = checkpoint.freed.iter().copied().collect();
         let based = bucket_cell::State {
@@ -595,6 +604,7 @@ impl Ephemeral {
             based,
             through: checkpoint.through,
             keys: checkpoint.keys.clone(),
+            unpunched,
         }
     }
 
@@ -797,10 +807,14 @@ impl<D: Dir> Recovering<D> {
             Queued::new(*number, footer.clone(), false, bytes)
         });
         let queue = Queue::new(recovered.start, queued.collect::<Vec<_>>());
-        // What its last checkpoint gave back, again: a crash may have cut it short.
+        // What its last checkpoint gave back, again: a crash may have cut it short. Retain any
+        // run whose punch failed so the next checkpoint keeps trying (board 5432).
+        let mut unpunched = std::collections::BTreeSet::new();
         for &(number, offset, len) in &checkpoint.punch {
             let file = segments.closed_file(&*dir, segment(number));
-            punch(file, segment(number), offset, len);
+            if !punch(file, segment(number), offset, len) {
+                unpunched.insert((number, offset, len));
+            }
         }
         let assembled = Assembled {
             options,
@@ -821,7 +835,7 @@ impl<D: Dir> Recovering<D> {
             cache,
             held,
             keys,
-            ephemeral: Some(Ephemeral::of(cell, &checkpoint)),
+            ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched)),
             bucket_storage,
         };
         Ok(LocalCell::assemble(
@@ -844,7 +858,7 @@ impl<D: Dir> Recovering<D> {
         // Close any segments left open at a crash in place as `Encryption::Sectors`.
         recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
 
-        let mut replay = Ephemeral::of(cell, &checkpoint);
+        let mut replay = Ephemeral::of(cell, &checkpoint, std::collections::BTreeSet::new());
         for (footer, number) in &recovered.segments {
             replay.based.apply_contents(*number, 0, &footer.contents);
         }
@@ -1081,18 +1095,24 @@ pub(crate) fn promote_dir<D: Dir>(
     Ok(())
 }
 
-/// Gives back the `len` bytes at `offset` of `file`, segment `segment`'s: logged, not failed, if
-/// the host can't, as the space alone is lost.
-/// Gives back `len` bytes at `offset` of `segment`, `file` its file if it is closed: a failure,
-/// opening it or punching it, said, the bytes staying taken (the punch a disk's room alone).
-fn punch<F: File>(file: Result<Option<Arc<F>>, Error>, segment: SegmentId, offset: u64, len: u64) {
+/// Gives back `len` bytes at `offset` of `segment`, `file` its file if it is closed: returns
+/// `true` if punched (or already absent), `false` if opening or punching failed (logged, leaving
+/// the run in `Ephemeral::unpunched` for later checkpoints and crash recovery, board 5432).
+fn punch<F: File>(
+    file: Result<Option<Arc<F>>, Error>,
+    segment: SegmentId,
+    offset: u64,
+    len: u64,
+) -> bool {
     let punched = file.and_then(|file| match file {
         Some(file) => Ok(file.punch(offset, len)?),
         None => Ok(()),
     });
     if let Err(err) = punched {
         log::warn!("extent store: giving back {len} bytes at {offset} of {segment:?}: {err:#}");
+        return false;
     }
+    true
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -1226,8 +1246,22 @@ impl<D: Dir> LocalCell<D> {
             .filter_map(|(_, at)| Some((number_of(cell, &at.key)?, at.offset, at.len)))
             .collect();
 
+        // Carry forward any previously freed runs that have not yet been confirmed punched on
+        // disk, retiring only those recorded in `ephemeral_punched` (board 5432).
+        {
+            let mut punched =
+                self.ephemeral_punched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for run in given_back {
+                if !punched.remove(&run) {
+                    ephemeral.unpunched.insert(run);
+                }
+            }
+            ephemeral.unpunched.retain(|run| !punched.remove(run));
+        }
+        let punch_list: Vec<(u64, u64, u64)> = ephemeral.unpunched.iter().copied().collect();
+
         // All covered segments are already framed durably in `segments/<cell>/<n>`.
-        ephemeral.local_checkpoint(given_back).write(&*self.dir, self.keys.try_encrypting()?)?;
+        ephemeral.local_checkpoint(punch_list).write(&*self.dir, self.keys.try_encrypting()?)?;
         self.start.with(Mutex::lock).write(&*self.dir, ephemeral.based.last_commit)?;
         for (number, _) in &covered {
             logs.by_segment.remove(&segment(*number));
@@ -1256,13 +1290,38 @@ impl<D: Dir> LocalCell<D> {
             (reaped, punches, raw)
         };
         self.remove_raw(raw);
-        self.give_back(punches);
+        let reaped_nums: std::collections::BTreeSet<u64> =
+            reaped.iter().map(|(seg, _)| seg.number).collect();
+        let mut to_punch = punches;
+        for &(num, off, len) in &ephemeral.unpunched {
+            if !reaped_nums.contains(&num) {
+                let item = (segment(num), off, len);
+                if !to_punch.contains(&item) {
+                    to_punch.push(item);
+                }
+            }
+        }
+        self.give_back(to_punch);
         for (number, _) in reaped {
             let path = segment_path(number);
-            if let Err(err) = self.dir.remove(&path)
-                && !not_found(&err)
-            {
-                log::warn!("extent store: failed to remove {path}: {err}");
+            match self.dir.remove(&path) {
+                Ok(()) => {
+                    ephemeral.unpunched.retain(|&(num, _, _)| num != number.number);
+                    self.ephemeral_punched
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|&(num, _, _)| num != number.number);
+                }
+                Err(err) if not_found(&err) => {
+                    ephemeral.unpunched.retain(|&(num, _, _)| num != number.number);
+                    self.ephemeral_punched
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|&(num, _, _)| num != number.number);
+                }
+                Err(err) => {
+                    log::warn!("extent store: failed to remove {path}: {err}");
+                }
             }
         }
         Ok(true)
@@ -1273,7 +1332,12 @@ impl<D: Dir> LocalCell<D> {
     pub(crate) fn give_back(&self, punches: Vec<(SegmentId, u64, u64)>) {
         for (number, offset, len) in punches {
             let file = self.lock().segments.closed_file(&*self.dir, number);
-            punch(file, number, offset, len);
+            if punch(file, number, offset, len) && self.ephemeral.is_some() {
+                self.ephemeral_punched
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((number.number, offset, len));
+            }
         }
     }
 }
