@@ -43,6 +43,9 @@ pub(crate) const ROOT_TAG: &str = "root";
 pub(crate) const DAX_ALIGN: u64 = 2 << 20;
 /// Maximum DAX window size supported by the wire protocol and PCI BAR aperture (64 GiB).
 const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
+/// Maximum DAX window size exported for the Linux Firecracker backend's inferred window check.
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_ROOT_DAX_WINDOW_BYTES: u64 = MAX_ROOT_DAX_WINDOW;
 /// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
 /// (0): sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
 /// preallocating host RAM (hotbed review 292 finding 1690).

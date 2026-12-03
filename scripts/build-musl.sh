@@ -19,7 +19,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/scripts/lib/musl.sh"
-bins=(cladefsd cladefsctl cladefs-gc)
+bins=(cladefsd cladefsctl cladefs-gc machined)
 
 usage() {
     echo "Usage: $0 [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl] [--out DIR]" >&2
@@ -57,7 +57,8 @@ env "${MUSL_ENV[@]}" cargo build --release --locked \
     --manifest-path "$root/Cargo.toml" \
     --target "$MUSL_TARGET" \
     -p cladefs --bin cladefsd --bin cladefsctl \
-    -p bucket_cell --bin cladefs-gc
+    -p bucket_cell --bin cladefs-gc \
+    -p machined --bin machined
 
 target_dir="${CARGO_TARGET_DIR:-$root/target}/${MUSL_TARGET}/release"
 paths=()

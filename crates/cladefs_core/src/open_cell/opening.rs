@@ -374,7 +374,7 @@ impl OpenCell {
         opened: host_cell::Opened,
         opening: Opening,
     ) -> Result<Self, Error> {
-        let host_cell::Opened { local, bucket, uploader } = opened;
+        let host_cell::Opened { local, bucket, uploader, .. } = opened;
         let forked = uploader.forked_from();
         Self::assemble(path, (local, bucket, Some(uploader)), forked, opening).await
     }
@@ -508,9 +508,41 @@ impl OpenCell {
         kind: Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<CellId, Error> {
-        let opened =
-            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
-                .await?;
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            true,
+        )
+        .await?;
+        let cell = opened.local.description().cell;
+        opened.close().await;
+        Ok(cell)
+    }
+
+    /// Like [`OpenCell::create_placed_on`], keeping `UNMADE` (carrying `owned-holder:<hex>`) on
+    /// disk when a newly minted bucket cell is staged prior to atomic publication rename so a
+    /// crash or failed rename before publication retains its retirement identity for cleanup and
+    /// startup reaping; the caller invokes `local_cell::made_host_on` once published (review 446
+    /// #2820).
+    pub async fn create_placed_staged_on(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        keeping: local_cell::upload::Options,
+    ) -> Result<CellId, Error> {
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            false,
+        )
+        .await?;
         let cell = opened.local.description().cell;
         opened.close().await;
         Ok(cell)
@@ -525,6 +557,25 @@ impl OpenCell {
         (capacity, of, token): (u64, CellOf, Option<u64>),
         expected_kind: Option<Kind>,
         keeping: local_cell::upload::Options,
+    ) -> Result<host_cell::Opened, Error> {
+        Self::made_placed_with_mode_on(
+            host,
+            path,
+            (capacity, of, token),
+            expected_kind,
+            keeping,
+            true,
+        )
+        .await
+    }
+
+    async fn made_placed_with_mode_on(
+        host: &crate::Host,
+        path: &Path,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        expected_kind: Option<Kind>,
+        keeping: local_cell::upload::Options,
+        mark_made: bool,
     ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
@@ -547,15 +598,34 @@ impl OpenCell {
         // failing left a store no placement had placed, which every making after refused
         // (`EEXIST`, board 5668); and the making's last step failing may leave the store looking
         // made.
+        let expected_cell = opened.local.description().cell;
+        let expected_inode = opened.created_dir_inode;
+        let bucket = Arc::clone(&opened.bucket);
+        let owned_head = opened
+            .owned_bucket_child
+            .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
+        let retire_token = token.unwrap_or(opened.token);
         let placed = local_cell::upload::blocking(|| {
             if let Some(token) = token {
                 Self::place_on(host, path, token)?;
             }
-            opened.made().map_err(Error::new)
+            if mark_made || !opened.owned_bucket_child {
+                opened.made().map_err(Error::new)?;
+            }
+            Ok(())
         });
         if let Err(err) = placed {
             opened.close().await;
-            local_cell::upload::blocking(|| host_cell::discard_on(host, path));
+            host_cell::retire_and_discard_created_on(
+                host,
+                path,
+                Some(&bucket),
+                Some(expected_cell),
+                retire_token,
+                expected_inode,
+                owned_head,
+            )
+            .await;
             return Err(err);
         }
         Ok(opened)

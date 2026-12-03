@@ -8,7 +8,10 @@
 //!   machined --images DIR --state DIR [--socket PATH] [--tcp ADDR --tls-cert PEM --tls-key PEM
 //!            --tls-client-ca PEM]
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(all(
+    not(madsim),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod run {
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -55,6 +58,11 @@ mod run {
         #[cfg(target_os = "linux")]
         #[arg(long)]
         cgroup_base: Option<PathBuf>,
+        /// Allow starting Linux VMs without per-VM cgroup v2 placement (disables TMO+zram
+        /// proactive reclaim; intended only for unprivileged dev/test environments).
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        allow_ungoverned_cgroup: bool,
     }
 
     /// A logger writing to standard error: what machined says, at `RUST_LOG`'s level (`info`
@@ -108,6 +116,8 @@ mod run {
             state: flags.state,
             #[cfg(target_os = "linux")]
             cgroup_base: flags.cgroup_base,
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup: flags.allow_ungoverned_cgroup,
         };
         tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
             let server = machined::start(config).await?;
@@ -130,13 +140,21 @@ mod run {
     }
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(all(
+    not(madsim),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 fn main() -> std::io::Result<()> {
     run::main()
 }
 
-#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    not(madsim),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+)))]
 fn main() {
-    eprintln!("machined runs on Linux (Firecracker/KVM) and arm64 macOS (Hypervisor.framework)");
+    eprintln!(
+        "machined runs natively on Linux (Firecracker/KVM) and arm64 macOS (Hypervisor.framework)"
+    );
     std::process::exit(1);
 }

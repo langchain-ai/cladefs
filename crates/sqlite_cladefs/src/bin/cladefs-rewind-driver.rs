@@ -2662,8 +2662,16 @@ mod linux_main {
                     break;
                 };
                 if len == 0 {
-                    let mut crlf = String::new();
-                    let _ = reader.read_line(&mut crlf);
+                    loop {
+                        let mut trailer = String::new();
+                        if reader.read_line(&mut trailer)? == 0 {
+                            break;
+                        }
+                        let trim = trailer.trim_end_matches(&['\r', '\n'][..]);
+                        if trim.is_empty() {
+                            break;
+                        }
+                    }
                     break;
                 }
                 let start = body.len();
@@ -2967,8 +2975,8 @@ mod linux_main {
                     drop(st);
                     write_http_resp(&mut out, 204, "No Content", &[], b"", false)
                 }
-                ("POST", "") if raw_query.contains("delete") => {
-                    // S3 batch DeleteObjects (`POST /<bucket>?delete`).
+                ("POST", _) if raw_query.contains("delete") => {
+                    // S3 batch DeleteObjects (`POST /<bucket>[/<subpath>]?delete`).
                     let xml_in = String::from_utf8_lossy(&body);
                     let mut rest = xml_in.as_ref();
                     let mut deleted = String::new();
@@ -6426,7 +6434,9 @@ mod linux_main {
                     if let Some(u) = last_up {
                         st.disk_cells[idx].min_uploaded = st.disk_cells[idx].min_uploaded.max(u);
                     }
-                    st.note(format!("fw_write h{owner} {cid} blk={blocks} mode={mode} tag=fw{seq}"));
+                    st.note(format!(
+                        "fw_write h{owner} {cid} blk={blocks} mode={mode} tag=fw{seq}"
+                    ));
                     if blocks == 6 {
                         bucket_cell::buggify::probe("op_fast_wal_large_write_ok");
                     } else {
@@ -6599,7 +6609,10 @@ mod linux_main {
                     bucket_cell::buggify::probe("op_warm_hydrator_ok");
                 }
                 AgentReply::Ok(rc, out) => {
-                    if rc == 99 || out.contains("WARM_FORK_HASH_MISMATCH") || is_hard_corruption(&out) {
+                    if rc == 99
+                        || out.contains("WARM_FORK_HASH_MISMATCH")
+                        || is_hard_corruption(&out)
+                    {
                         chaos_fail(
                             "warm_hydrator_corrupt",
                             &format!("h{dst} parent={cid}@{ver}: {out}"),
@@ -6790,7 +6803,8 @@ mod linux_main {
                     bucket_cell::buggify::probe("op_kms_reload_removed_ok");
                 }
                 AgentReply::Ok(10, out) => {
-                    if out.contains("rotate") || out.contains("master key") || out.contains("busy") {
+                    if out.contains("rotate") || out.contains("master key") || out.contains("busy")
+                    {
                         bucket_cell::buggify::probe("op_kms_reload_refused_in_use");
                     } else {
                         bucket_cell::buggify::probe("op_kms_reload_refused_other");
@@ -6832,7 +6846,9 @@ mod linux_main {
             let tenant = 750 + (seq % 12);
             let do_shred = rng.chance(40);
             let shred_part = if do_shred {
-                format!("/bin/cladefsctl --timeout 1 shred-tenant {tenant} >/dev/null 2>&1 || true;")
+                format!(
+                    "/bin/cladefsctl --timeout 1 shred-tenant {tenant} >/dev/null 2>&1 || true;"
+                )
             } else {
                 String::new()
             };
@@ -6920,7 +6936,9 @@ mod linux_main {
                     let _ = agent_exec(
                         &st.hosts[host],
                         1000,
-                        &format!("/bin/cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true"),
+                        &format!(
+                            "/bin/cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true"
+                        ),
                     );
                     return;
                 }
@@ -7015,7 +7033,9 @@ mod linux_main {
                 let _ = agent_exec(
                     &st.hosts[peer],
                     1000,
-                    &format!("/bin/cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true"),
+                    &format!(
+                        "/bin/cladefsctl --timeout 1 delete {forked_id} >/dev/null 2>&1 || true"
+                    ),
                 );
             }
             let _ = agent_exec(

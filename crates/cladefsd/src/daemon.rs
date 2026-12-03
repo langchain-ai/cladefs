@@ -37,6 +37,24 @@ use tokio::sync::{Semaphore, watch};
 #[cfg(not(madsim))]
 const RUNTIME_THREADS: usize = 4;
 
+/// Guard for a per-VM cell-scoped Unix socket listener started by
+/// [`Daemon::serve_vm_socket_for_cell`]. Dropping stops accepting new connections and removes the
+/// socket path.
+#[cfg(not(madsim))]
+pub struct VmSocketGuard {
+    daemon: Arc<Daemon>,
+    stop: Arc<server::StopAccepting>,
+    socket: PathBuf,
+}
+
+#[cfg(not(madsim))]
+impl Drop for VmSocketGuard {
+    fn drop(&mut self) {
+        server::stop_listener(&self.daemon, &self.stop);
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
 /// Explicit state and runtime of one extent daemon instance.
 pub struct Daemon {
     /// Explicit per-host context owning `local_cell::Host`, `bucket_cell::Host`, slabs, extent
@@ -464,6 +482,50 @@ impl Daemon {
             server::serve_default_guarded(&serving, listener, stop, accepting);
         })?;
         Ok(())
+    }
+
+    /// Serves VM processes connecting to a new per-VM Unix socket at `socket`, scoped exclusively
+    /// to the single managed cell `cell` under its owning tenant (sharing that tenant's arena and
+    /// DAX `Windows`, and refusing any other cell ID or cell creation with `EACCES`). Dropping the
+    /// returned [`VmSocketGuard`] stops accepting new connections and unlinks `socket`.
+    #[cfg(not(madsim))]
+    pub async fn serve_vm_socket_for_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        socket: PathBuf,
+    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        if cell.id == 0 {
+            return Err(cladefs_core::Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
+        let cell_dir =
+            cells::blocking(move || pool.find_cell(cell)?.ok_or(cladefs_core::Errno::ENOENT))
+                .await?;
+        let owner = match cell.tenant {
+            cladefs_core::host_cell::DEFAULT_TENANT => server::default_tenant_on(self)?,
+            t => crate::memory::tenant_on(self, t).ok_or(cladefs_core::Errno::EPERM)?,
+        };
+        let scoped = owner.scoped_to_cell(cell, cell_dir);
+        let Some(accepting) = self.accepting_work.begin(self) else {
+            return Err(cladefs_core::Errno::ECONNABORTED);
+        };
+        let stop = server::StopAccepting::new().map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let listener = crate::bind_owner_only(&socket).map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let serving = Arc::clone(self);
+        let stopping = Arc::clone(&stop);
+        if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
+            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting);
+        }) {
+            let _ = std::fs::remove_file(&socket);
+            return Err(err
+                .raw_os_error()
+                .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+        }
+        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
     }
 
     /// cladefs: the daemon's control API, its services (Cladefsd, health, its FUSE mount's

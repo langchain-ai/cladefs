@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import os
+import platform
 import shutil
 import sys
 from pathlib import Path
@@ -49,19 +50,13 @@ def resolve_rewind_repo() -> Path:
 REWIND_REPO = resolve_rewind_repo()
 REWIND_BIN_RELEASE = REWIND_REPO / "target" / "release" / "rewind"
 REWIND_BIN_DEBUG = REWIND_REPO / "target" / "debug" / "rewind"
-KERNEL = (
-    Path(os.environ["REWIND_KERNEL"]).expanduser()
-    if os.environ.get("REWIND_KERNEL")
-    else REWIND_REPO / "target" / "hvf-test-artifacts" / "Image"
-)
-INITRD = (
-    Path(os.environ["REWIND_INITRD"]).expanduser()
-    if os.environ.get("REWIND_INITRD")
-    else REWIND_REPO / "target" / "hvf-test-artifacts" / "initrd"
-)
 ROOTFS_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rootfs-sancov.erofs"
 CLADEFSD_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefsd-sancov"
 DRIVER_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rewind-driver-sancov"
+
+
+def is_linux_x86_64() -> bool:
+    return sys.platform.startswith("linux") and platform.machine().lower() in ("x86_64", "amd64")
 
 
 def select_rewind_bin(override: str | None) -> Path:
@@ -78,6 +73,77 @@ def select_rewind_bin(override: str | None) -> Path:
     if which_bin:
         return Path(which_bin)
     return REWIND_BIN_DEBUG
+
+
+def select_rootfs(override: str | None) -> Path:
+    if override:
+        return Path(override).expanduser()
+    env_rootfs = os.environ.get("REWIND_ROOTFS")
+    if env_rootfs:
+        return Path(env_rootfs).expanduser()
+    artifacts = REPO_ROOT / "target" / "rewind-artifacts"
+    if is_linux_x86_64():
+        x86_rootfs = artifacts / "cladefs-rootfs-sancov-x86_64.erofs"
+        if x86_rootfs.exists():
+            return x86_rootfs
+    return ROOTFS_SANCOV
+
+
+def select_kernel(rewind_bin: Path) -> Path:
+    env_kernel = os.environ.get("REWIND_KERNEL")
+    if env_kernel:
+        return Path(env_kernel).expanduser()
+    if is_linux_x86_64():
+        candidates = (
+            rewind_bin.parent / "vmlinux",
+            rewind_bin.parent / "bzImage",
+            rewind_bin.parent / "guest-x86_64" / "vmlinux",
+            rewind_bin.parent / "guest-x86_64" / "bzImage",
+            REWIND_REPO / "guest-x86_64" / "vmlinux",
+            REWIND_REPO / "guest-x86_64" / "bzImage",
+            REWIND_REPO / "target" / "release" / "vmlinux",
+            REWIND_REPO / "target" / "release" / "bzImage",
+            REWIND_REPO / "target" / "debug" / "vmlinux",
+            REWIND_REPO / "target" / "debug" / "bzImage",
+            REWIND_REPO / "target" / "kvm-test-artifacts" / "vmlinux",
+            REWIND_REPO / "target" / "kvm-test-artifacts" / "bzImage",
+            REWIND_REPO / "target" / "vmlinux",
+            REWIND_REPO / "target" / "bzImage",
+            REWIND_REPO / "vmlinux",
+            REWIND_REPO / "bzImage",
+        )
+        for cand in candidates:
+            if cand.exists():
+                return cand
+    return REWIND_REPO / "target" / "hvf-test-artifacts" / "Image"
+
+
+def select_initrd(rewind_bin: Path) -> Path:
+    env_initrd = os.environ.get("REWIND_INITRD")
+    if env_initrd:
+        return Path(env_initrd).expanduser()
+    if is_linux_x86_64():
+        candidates = (
+            rewind_bin.parent / "initrd",
+            rewind_bin.parent / "initrd.img",
+            rewind_bin.parent / "guest-x86_64" / "initrd",
+            rewind_bin.parent / "guest-x86_64" / "initrd.img",
+            REWIND_REPO / "guest-x86_64" / "initrd",
+            REWIND_REPO / "guest-x86_64" / "initrd.img",
+            REWIND_REPO / "target" / "release" / "initrd",
+            REWIND_REPO / "target" / "debug" / "initrd",
+            REWIND_REPO / "target" / "kvm-test-artifacts" / "initrd",
+            REWIND_REPO / "target" / "initrd",
+            REWIND_REPO / "initrd",
+        )
+        for cand in candidates:
+            if cand.exists():
+                return cand
+    return REWIND_REPO / "target" / "hvf-test-artifacts" / "initrd"
+
+
+KERNEL = select_kernel(select_rewind_bin(None))
+INITRD = select_initrd(select_rewind_bin(None))
 
 
 def parse_sancov_selection(raw: str) -> tuple[str, list[str] | None]:
@@ -125,11 +191,14 @@ def guest_script(name: str) -> str:
 
 async def run_explore(args: argparse.Namespace) -> int:
     rewind_bin = select_rewind_bin(args.rewind_bin)
+    kernel = select_kernel(rewind_bin)
+    initrd = select_initrd(rewind_bin)
+    rootfs = select_rootfs(args.rootfs)
     os.environ["REWIND_BIN"] = str(rewind_bin)
-    os.environ["REWIND_KERNEL"] = str(KERNEL)
-    os.environ["REWIND_INITRD"] = str(INITRD)
+    os.environ["REWIND_KERNEL"] = str(kernel)
+    os.environ["REWIND_INITRD"] = str(initrd)
 
-    for p in (rewind_bin, KERNEL, INITRD, ROOTFS_SANCOV):
+    for p in (rewind_bin, kernel, initrd, rootfs):
         if not p.exists():
             raise FileNotFoundError(f"missing required artifact: {p}")
 
@@ -176,7 +245,7 @@ async def run_explore(args: argparse.Namespace) -> int:
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
         f"=== Starting Tier 9 {args.mode} exploration: {cluster_name} "
-        f"(bin={rewind_bin.parent.name}/{rewind_bin.name}, ops={args.ops}, warm_ms={args.warm_ms}, "
+        f"(bin={rewind_bin.parent.name}/{rewind_bin.name}, rootfs={rootfs.name}, ops={args.ops}, warm_ms={args.warm_ms}, "
         f"max_virtual_ms={args.max_virtual_ms}, branches={args.branches}, budget={args.time_budget_s}s, "
         f"jobs={args.jobs}, nemesis={not args.no_nemesis}, buggify={not args.no_buggify}, "
         f"disk_faults={args.disk_faults}, fast_s3={fast_s3}, s3_faults={fast_s3_faults}, "
@@ -219,7 +288,7 @@ async def run_explore(args: argparse.Namespace) -> int:
                 ["/bin/sh", "/tmp/bucket.sh"],
                 ip="10.0.0.4",
                 role="service",
-                root=str(ROOTFS_SANCOV),
+                root=str(rootfs),
                 mem_mib=192 if fast_s3 else 384,
                 disk_mib=384,
                 disk_mount="/data",
@@ -231,7 +300,7 @@ async def run_explore(args: argparse.Namespace) -> int:
             ["/bin/sh", "/tmp/bucket.sh"],
             ip="10.0.0.1",
             role="service",
-            root=str(ROOTFS_SANCOV),
+            root=str(rootfs),
             mem_mib=192 if fast_s3 else 512,
             disk_mib=512,
             disk_mount="/data",
@@ -280,7 +349,7 @@ async def run_explore(args: argparse.Namespace) -> int:
                 ["/bin/sh", "/tmp/host_explore.sh"],
                 ip=ip,
                 role="service",
-                root=str(ROOTFS_SANCOV),
+                root=str(rootfs),
                 mem_mib=args.host_mem_mib,
                 disk_mib=args.host_disk_mib,
                 disk_mount="/data",
@@ -305,7 +374,7 @@ async def run_explore(args: argparse.Namespace) -> int:
             ["/bin/sh", "/tmp/driver_explore.sh"],
             ip="10.0.0.10",
             role="driver",
-            root=str(ROOTFS_SANCOV),
+            root=str(rootfs),
             mem_mib=192 if (fast_driver or run_audit) else 128,
             files={"/tmp/driver_explore.sh": driver_script},
             env=driver_env,
@@ -332,7 +401,12 @@ async def run_explore(args: argparse.Namespace) -> int:
             sancov_nodes=sancov_nodes,
         )
 
-    out_path = REPO_ROOT / "target" / "rewind-artifacts" / f"explore-{args.suite}-report.json"
+    out_path = (
+        Path(args.report_out).expanduser()
+        if args.report_out
+        else REPO_ROOT / "target" / "rewind-artifacts" / f"explore-{args.suite}-report.json"
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2))
     print(f"\n=== Report saved to {out_path} ===")
 
@@ -451,6 +525,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--budget-ms", type=int, default=None)
     p.add_argument("--audit-drain-ms", type=int, default=3000)
     p.add_argument("--rewind-bin", default=None)
+    p.add_argument(
+        "--rootfs",
+        default=None,
+        help="Path to guest EROFS rootfs image (overrides REWIND_ROOTFS and arch default)",
+    )
+    p.add_argument(
+        "--report-out",
+        default=None,
+        help="Path to write JSON exploration report (default: target/rewind-artifacts/explore-<suite>-report.json)",
+    )
     p.add_argument("--host-mem-mib", type=int, default=384)
     p.add_argument("--host-disk-mib", type=int, default=256)
     p.add_argument("--nofile", type=int, default=0)

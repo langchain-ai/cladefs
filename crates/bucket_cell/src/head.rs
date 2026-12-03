@@ -285,6 +285,7 @@ pub async fn swap(
         // cladefs: refused by the bucket, not fenced (board 5861).
         Unwritten::Refused(refused) => refused.into(),
         Unwritten::Changed => {
+            #[cfg(feature = "full")]
             crate::buggify::probe("bucket_head_fenced");
             Error::Fenced
         }

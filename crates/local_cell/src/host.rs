@@ -13,7 +13,7 @@ use crate::layout::{CellFile, DESCRIPTION, Description};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;
 use extent_frame::segment::CellId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,7 +36,7 @@ pub struct Host {
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
-    pub(crate) left_unmade: Mutex<HashSet<PathBuf>>,
+    pub(crate) left_unmade: Mutex<HashMap<PathBuf, Option<(u64, u64)>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
@@ -61,7 +61,7 @@ impl Host {
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
             hot_budget: crate::hot_budget::HotBudget::new(),
-            left_unmade: Mutex::new(HashSet::new()),
+            left_unmade: Mutex::new(HashMap::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
@@ -175,6 +175,50 @@ pub fn create_host_with_on(
     )
 }
 
+/// Like [`create_host_with_on`], writing the encoded [`bucket_cell::lifecycle::UnmadeHead`]
+/// ownership marker into `UNMADE` through `HostDir` before `store` (honoring [`crate::deferral`]
+/// with zero extra syncs; board 15718, review 437 #2765, review 439 #2793, review 444 #2812/#2813).
+pub fn create_host_owned_head_with_on(
+    host: &Arc<Host>,
+    path: &Path,
+    description: Description,
+    bucket: &str,
+    kind: Kind,
+    head: bucket_cell::lifecycle::UnmadeHead,
+    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let marker = encode_unmade_marker(head);
+    LocalCell::make_with_unmade_marker(
+        &HostDir::new_on(host, path)?,
+        description,
+        Some(bucket),
+        Some(kind),
+        None,
+        &marker,
+        extra,
+    )
+}
+
+/// Like [`create_host_owned_head_with_on`] with [`bucket_cell::lifecycle::UnmadeHead::Untaken`].
+pub fn create_host_owned_with_on(
+    host: &Arc<Host>,
+    path: &Path,
+    description: Description,
+    bucket: &str,
+    kind: Kind,
+    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    create_host_owned_head_with_on(
+        host,
+        path,
+        description,
+        bucket,
+        kind,
+        bucket_cell::lifecycle::UnmadeHead::Untaken,
+        extra,
+    )
+}
+
 /// [`create_host_with_on`] on the process's default host outside `madsim`.
 #[cfg(not(madsim))]
 pub fn create_host_with(
@@ -239,22 +283,249 @@ pub fn made_host(path: &Path) -> Result<(), Error> {
     made_host_on(Host::process(), path)
 }
 
+/// Marker payload written into `UNMADE` for newly minted untaken bucket roots or forks
+/// (`epoch == 0`; board 15718, review 439 #2793, review 444 #2812).
+pub(crate) const UNMADE_OWNED_MARKER: &[u8] = b"owned\n";
+/// Prefix for an owned newly minted root or fork bound to a specific creator `holder` (`epoch <= 1`).
+const UNMADE_OWNED_HOLDER_PREFIX: &str = "owned-holder:";
+/// Maximum valid `UNMADE` marker payload size in bytes (`owned-holder:` + 16 hex digits + `\n`).
+const MAX_UNMADE_MARKER_BYTES: usize = 64;
+
+/// Ownership state encoded in a cell directory's `UNMADE` marker file (board 15718, review 437
+/// #2764, review 439 #2793, review 444 #2812/#2813).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmadeOwnership {
+    /// No `UNMADE` file exists at `path`.
+    Absent,
+    /// `UNMADE` exists and is 0 bytes (interrupted `Taken` attach or legacy unmarked `unmade`).
+    Unmarked,
+    /// `UNMADE` exists and carries [`UNMADE_OWNED_MARKER`] (newly minted untaken root or fork).
+    OwnedUntaken,
+    /// `UNMADE` exists and carries `owned-holder:<hex>\n` (bound to creator `holder`).
+    OwnedHolder(u64),
+}
+
+impl UnmadeOwnership {
+    /// Whether this `UNMADE` state positively identifies an owned bucket child created/forked by
+    /// this directory.
+    pub fn is_owned(self) -> bool {
+        matches!(self, Self::OwnedUntaken | Self::OwnedHolder(_))
+    }
+
+    /// Maps an owned `UNMADE` state to the exact [`bucket_cell::lifecycle::UnmadeHead`] CAS
+    /// precondition permitted for retirement, or `None` for non-owned states.
+    pub fn unmade_head(self) -> Option<bucket_cell::lifecycle::UnmadeHead> {
+        match self {
+            Self::Absent | Self::Unmarked => None,
+            Self::OwnedUntaken => Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+            Self::OwnedHolder(holder) => {
+                Some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
+            }
+        }
+    }
+}
+
+fn encode_unmade_marker(head: bucket_cell::lifecycle::UnmadeHead) -> Vec<u8> {
+    match head {
+        bucket_cell::lifecycle::UnmadeHead::Untaken => UNMADE_OWNED_MARKER.to_vec(),
+        bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder } => {
+            format!("{UNMADE_OWNED_HOLDER_PREFIX}{holder:016x}\n").into_bytes()
+        }
+    }
+}
+
+/// Marks `path`'s `UNMADE` file as owning a newly created/forked bucket child without following
+/// symlinks or blocking on special files (board 15718, review 437 #2764, review 439 #2793).
+pub fn mark_unmade_owned_head_on(
+    path: &Path,
+    head: bucket_cell::lifecycle::UnmadeHead,
+) -> std::io::Result<()> {
+    use host_fs::OpenOptionsExt as _;
+    use std::io::Write as _;
+    let payload = encode_unmade_marker(head);
+    let unmade_path = path.join(UNMADE);
+    let mut file = host_fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&unmade_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", unmade_path.display()),
+        ));
+    }
+    file.write_all(&payload)?;
+    file.set_len(payload.len() as u64)?;
+    file.sync_all()?;
+    host_fs::sync_dir(path)
+}
+
+/// Convenience helper marking `path`'s `UNMADE` file as [`bucket_cell::lifecycle::UnmadeHead::Untaken`].
+pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
+    mark_unmade_owned_head_on(path, bucket_cell::lifecycle::UnmadeHead::Untaken)
+}
+
+/// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
+/// file check) and classifies it as absent, empty/unmarked, or one of the owned marker variants,
+/// returning `InvalidData` on non-regular files or unrecognized non-empty payloads (board 15718,
+/// review 437 #2764, review 439 #2793).
+pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
+    use host_fs::OpenOptionsExt as _;
+    use std::io::Read as _;
+    let unmade_path = path.join(UNMADE);
+    let file = match host_fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&unmade_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UnmadeOwnership::Absent);
+        }
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", unmade_path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_UNMADE_MARKER_BYTES + 1) as u64).read_to_end(&mut buf)?;
+    if buf.is_empty() {
+        Ok(UnmadeOwnership::Unmarked)
+    } else if buf == UNMADE_OWNED_MARKER {
+        Ok(UnmadeOwnership::OwnedUntaken)
+    } else if let Ok(text) = std::str::from_utf8(&buf)
+        && let Some(rest) = text.strip_prefix(UNMADE_OWNED_HOLDER_PREFIX)
+        && let Some(hex) = rest.strip_suffix('\n')
+        && hex.len() == 16
+        && let Ok(holder) = u64::from_str_radix(hex, 16)
+    {
+        Ok(UnmadeOwnership::OwnedHolder(holder))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unrecognized unmade marker payload in {}", unmade_path.display()),
+        ))
+    }
+}
+
+/// Returns `Ok(Some((dev, ino)))` if `path` is a directory (without following symlinks), or
+/// `Ok(None)` if absent or not a directory (review 446 #2818/#2819).
+pub fn host_dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        use host_fs::MetadataExt as _;
+        match host_fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn left_unmade_matches(host: &Host, path: &Path) -> std::io::Result<bool> {
+    let key = crate::deferral::key(path);
+    let recorded = host.left_unmade.lock().unwrap().get(&key).copied();
+    let Some(want) = recorded else { return Ok(false) };
+    #[cfg(all(unix, not(madsim)))]
+    {
+        match (want, host_dir_inode(path)?) {
+            (Some(want_id), Some(got_id)) if want_id == got_id => Ok(true),
+            (Some(_), _) => {
+                // Path vanished or was replaced by a different directory inode: drop stale entry
+                // so a replacement cell is never misclassified as unmade (review 446 #2819).
+                let mut left = host.left_unmade.lock().unwrap();
+                if left.get(&key).copied() == Some(want) {
+                    left.remove(&key);
+                }
+                Ok(false)
+            }
+            (None, Some(_)) => Ok(true),
+            (None, None) => Ok(false),
+        }
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = want;
+        host_fs::is_dir(path)
+    }
+}
+
 /// cladefs: the directory at `path`, which a making that failed on `host` left, its removal
 /// failing too, is no cell on `host`, whatever it looks like on the disk ([`unmade_host_on`]),
 /// until it goes ([`remove_cell_dir_on`]) (board 10506).
 ///
 /// cladefs: and marked unmade on its disk again, durably, its `UNMADE` file written back, so that a
 /// restart, which forgets what this host knew, finds it unmade too (board 14798): memory alone
-/// where even that fails, its disk failing.
-pub fn left_unmade_on(host: &Host, path: &Path) {
-    host.left_unmade.lock().unwrap().insert(crate::deferral::key(path));
-    let marked = (|| {
-        host_fs::File::create(path.join(UNMADE))?.sync_all()?;
+/// where even that fails, its disk failing. Opens without following symlinks or truncating so any
+/// existing owned marker is preserved, and when `owned_head` is `Some(head)` writes that exact
+/// ownership marker (board 15718, review 437 #2762/#2764, review 439 #2793, review 446 #2819).
+pub fn left_unmade_with_ownership_on(
+    host: &Host,
+    path: &Path,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+) {
+    use host_fs::OpenOptionsExt as _;
+    use std::io::Write as _;
+    // Bind the in-memory entry to the directory's current `(dev, ino)` so a later replacement at
+    // `path` is never misclassified as unmade (review 446 #2819).
+    let inode = match host_dir_inode(path) {
+        Ok(inode) => inode,
+        Err(err) => {
+            log::warn!("cladefs: statting {} for left_unmade: {err}", path.display());
+            None
+        }
+    };
+    #[cfg(all(unix, not(madsim)))]
+    if let Some(id) = inode {
+        host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), Some(id));
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = inode;
+        host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), None);
+    }
+    let marked = (|| -> std::io::Result<()> {
+        let unmade_path = path.join(UNMADE);
+        let mut file = host_fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&unmade_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", unmade_path.display()),
+            ));
+        }
+        if let Some(head) = owned_head {
+            let payload = encode_unmade_marker(head);
+            file.write_all(&payload)?;
+            file.set_len(payload.len() as u64)?;
+        }
+        file.sync_all()?;
         host_fs::sync_dir(path)
     })();
     if let Err(err) = marked {
         log::warn!("cladefs: marking {} unmade again: {err}", path.display());
     }
+}
+
+/// [`left_unmade_with_ownership_on`] preserving any existing `UNMADE` contents without forcing an
+/// owned marker.
+pub fn left_unmade_on(host: &Host, path: &Path) {
+    left_unmade_with_ownership_on(host, path, None);
 }
 
 /// [`left_unmade_on`] on the process's default host outside `madsim`.
@@ -267,8 +538,8 @@ pub fn left_unmade(path: &Path) {
 /// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
 /// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
 pub fn unmade_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
-    if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(path)) {
-        return host_fs::is_dir(path);
+    if left_unmade_matches(host, path)? {
+        return Ok(true);
     }
     // cladefs: whole here, its durability deferred (board 7420).
     if crate::deferral::made_here_on(host, path) {
@@ -286,8 +557,8 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
     if deleting_host(path)? {
         return Ok(false);
     }
-    if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(path)) {
-        return host_fs::is_dir(path);
+    if left_unmade_matches(host, path)? {
+        return Ok(true);
     }
     if crate::deferral::made_here_on(host, path) {
         return Ok(false);
@@ -681,6 +952,346 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     removed
 }
 
+/// Removes a local-only `unmade` cell directory (such as an interrupted `Taken` attach) WITHOUT
+/// ever renaming `store -> store.deleted`, so a crash or I/O error mid-removal can never leave a
+/// deletion tombstone naming a live production bucket cell, while keeping `unmade` on disk until
+/// the final `rmdir` so interrupted cleanups stay resumable as unmade (board 15718, review 437
+/// #2763). Refuses owned markers when `store` exists.
+pub fn remove_unmade_local_only_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
+    crate::deferral::forget_on(host, cell_dir);
+    let removed =
+        crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, false));
+    if matches!(host_fs::exists(cell_dir), Ok(false)) {
+        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+    }
+    removed
+}
+
+/// Like [`remove_unmade_local_only_on`], allowing owned markers too (for use ONLY after bucket
+/// retirement has already succeeded or returned `Stale`, or on an explicit-ID attach retry where
+/// the directory must be cleared locally without writing `store.deleted`; review 444 #2815).
+pub fn remove_unmade_local_only_force_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
+    crate::deferral::forget_on(host, cell_dir);
+    let removed =
+        crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, true));
+    if matches!(host_fs::exists(cell_dir), Ok(false)) {
+        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+    }
+    removed
+}
+
+/// Descriptor-bound local-only removal of an already-classified unmade directory (review 446
+/// #2818): opens `cell_dir` with `O_DIRECTORY | O_NOFOLLOW`, verifies `(dev, ino) == expected_inode`
+/// (and `expected_cell` when `store` is present), refuses `store.deleted`, unlinks `store` and
+/// child entries strictly through the pinned `dir_fd`, and removes the directory under the parent
+/// directory's exclusive `flock` only if the pathname still points to `expected_inode`. If `cell_dir`
+/// has already vanished or been replaced by a different inode, returns `Ok(())` without touching
+/// the replacement directory.
+pub fn remove_verified_unmade_dir_on(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+) -> Result<(), Error> {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let Some(expected_inode) = expected_inode else {
+            return Ok(());
+        };
+        let Some(dir_fd) = open_dir_fd(cell_dir)? else {
+            return Ok(());
+        };
+        let (dev, ino, _) = fstat_dev_ino_nlink(dir_fd.as_raw_fd())?;
+        if (dev, ino) != expected_inode {
+            return Ok(());
+        }
+        if let Some(want) = expected_cell
+            && let Some(text) = read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir)?
+            && let Ok(desc) = CellFile::parse(&text)
+            && desc.cell != want
+        {
+            return Ok(());
+        }
+        if fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted")? {
+            anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
+        }
+
+        crate::deferral::forget_on(host, cell_dir);
+        let mut local_removed = false;
+        let removed: Result<(), Error> = crate::footprint::removing_on(host, cell_dir, || {
+            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
+            // SAFETY: `dir_fd` is a valid open directory descriptor.
+            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+            let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+                if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
+                    return Ok(false);
+                }
+                unlinkat_rmdir(parent_fd, name)
+            })?;
+            local_removed = unlinked;
+            if unlinked {
+                sync_parent_after_rmdir(parent(cell_dir))
+                    .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+            }
+            Ok(())
+        });
+        if local_removed {
+            host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        }
+        removed
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = expected_inode;
+        if let Some(want) = expected_cell
+            && let Ok(got) = host_cell(cell_dir)
+            && got != want
+        {
+            return Ok(());
+        }
+        remove_unmade_local_only_force_on(host, cell_dir)
+    }
+}
+
+/// Descriptor-bound cleanup for a cell directory created by this operation whose setup failed
+/// (review 444 #2814): verifies `(expected_inode, expected_cell)` on an open directory descriptor,
+/// unlinks `store` and all child entries via `unlinkat` strictly inside that descriptor (never
+/// writing `store.deleted` and never touching a concurrent replacement directory), coordinates the
+/// final `fstatat` + `unlinkat(AT_REMOVEDIR)` with [`create_cell_dir`] via the parent directory's
+/// exclusive `flock`, and if removal fails while the original descriptor is still intact, writes
+/// any fallback `UNMADE` ownership marker through `openat(dir_fd, "unmade", ...)` on that same
+/// descriptor.
+///
+/// On Unix outside `madsim`, refuses (`Ok(false)`) when `expected_inode` is `None` (never treats a
+/// missing inode as a wildcard).
+pub fn discard_created_unmade_dir_on(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+) {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let Some(expected_inode) = expected_inode else {
+            return;
+        };
+        let Some(dir_fd) = (match open_dir_fd(cell_dir) {
+            Ok(fd) => fd,
+            Err(err) => {
+                log::warn!(
+                    "cladefs: opening {} for created-dir cleanup: {err}",
+                    cell_dir.display()
+                );
+                return;
+            }
+        }) else {
+            return;
+        };
+        let (dev, ino, _) = match fstat_dev_ino_nlink(dir_fd.as_raw_fd()) {
+            Ok(st) => st,
+            Err(err) => {
+                log::warn!(
+                    "cladefs: statting {} for created-dir cleanup: {err}",
+                    cell_dir.display()
+                );
+                return;
+            }
+        };
+        if (dev, ino) != expected_inode {
+            return;
+        }
+        if let Some(want) = expected_cell {
+            match read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir) {
+                Ok(Some(text)) => {
+                    if let Ok(desc) = CellFile::parse(&text)
+                        && desc.cell != want
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                // Fail-safe: refuse to remove when `store` cannot be read to verify cell identity.
+                Err(err) => {
+                    log::warn!("cladefs: verifying {} before cleanup: {err:#}", cell_dir.display());
+                    return;
+                }
+            }
+        }
+        // Fail-safe: only proceed when `store.deleted` is confirmed absent.
+        if !matches!(fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted"), Ok(false)) {
+            return;
+        }
+
+        crate::deferral::forget_on(host, cell_dir);
+        let mut local_removed = false;
+        let removed: Result<(), Error> = crate::footprint::removing_on(host, cell_dir, || {
+            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
+            // SAFETY: `dir_fd` is a valid open directory descriptor.
+            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+            let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+                if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
+                    return Ok(false);
+                }
+                unlinkat_rmdir(parent_fd, name)
+            })?;
+            local_removed = unlinked;
+            if unlinked {
+                sync_parent_after_rmdir(parent(cell_dir))
+                    .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+            }
+            Ok(())
+        });
+        if local_removed {
+            host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        }
+        if let Err(err) = removed {
+            log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());
+            if !local_removed_despite_error(&err) {
+                // Write fallback `UNMADE` directly through our pinned `dir_fd` (never by pathname)
+                // and only register `left_unmade` if `cell_dir` still resolves to `expected_inode`.
+                if let Err(mark_err) = write_unmade_marker_at(dir_fd.as_raw_fd(), owned_head) {
+                    log::warn!(
+                        "cladefs: marking {} unmade via descriptor: {mark_err}",
+                        cell_dir.display()
+                    );
+                }
+                let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+                    Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
+                })
+                .unwrap_or(false);
+                if still_ours {
+                    host.left_unmade
+                        .lock()
+                        .unwrap()
+                        .insert(crate::deferral::key(cell_dir), Some(expected_inode));
+                }
+            }
+        }
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = expected_inode;
+        if let Some(want) = expected_cell
+            && let Ok(got) = host_cell(cell_dir)
+            && got != want
+        {
+            return;
+        }
+        if let Err(err) = remove_unmade_local_only_force_on(host, cell_dir) {
+            log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());
+            if !local_removed_despite_error(&err) {
+                left_unmade_with_ownership_on(host, cell_dir, owned_head);
+            }
+        }
+    }
+}
+
+/// Descriptor-bound helper that checks whether `cell_dir` still matches `(expected_inode,
+/// expected_cell)` AND contains `store`, and if so durably writes `owned_head` into `UNMADE`
+/// through the verified directory descriptor (and records `left_unmade` bound to `expected_inode`
+/// only if the pathname still resolves to `expected_inode`), returning `true` if the directory
+/// must be preserved (either confirmed intact with `store` OR an inconclusive local I/O error
+/// prevented proving `store` absent, so the caller must NOT proceed to erase a live bucket head's
+/// sole local retirement record; review 444 #2814, review 446 #2819/#2822).
+pub fn preserve_created_unmade_with_store_on(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    owned_head: bucket_cell::lifecycle::UnmadeHead,
+) -> bool {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let Some(expected_inode) = expected_inode else {
+            return false;
+        };
+        let dir_fd = match open_dir_fd(cell_dir) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return false,
+            // Inconclusive local I/O error: do NOT discard the directory (review 446 #2822).
+            Err(err) => {
+                log::warn!("cladefs: opening {} before preserving: {err}", cell_dir.display());
+                return true;
+            }
+        };
+        let (dev, ino, _) = match fstat_dev_ino_nlink(dir_fd.as_raw_fd()) {
+            Ok(st) => st,
+            Err(err) => {
+                log::warn!("cladefs: statting {} before preserving: {err}", cell_dir.display());
+                return true;
+            }
+        };
+        if (dev, ino) != expected_inode {
+            return false;
+        }
+        match read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir) {
+            Ok(Some(text)) => {
+                if let Some(want) = expected_cell
+                    && let Ok(desc) = CellFile::parse(&text)
+                    && desc.cell != want
+                {
+                    return false;
+                }
+            }
+            Ok(None) => return false,
+            // Inconclusive local I/O error reading `store`: preserve the directory so a later
+            // `discard_created_on` cannot erase an intact retirement record (review 446 #2822).
+            Err(err) => {
+                log::warn!("cladefs: verifying {} before preserving: {err:#}", cell_dir.display());
+                return true;
+            }
+        }
+        if let Err(err) = write_unmade_marker_at(dir_fd.as_raw_fd(), Some(owned_head)) {
+            log::warn!("cladefs: preserving owned unmade marker at {}: {err}", cell_dir.display());
+        }
+        let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+            Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
+        })
+        .unwrap_or(false);
+        if still_ours {
+            host.left_unmade
+                .lock()
+                .unwrap()
+                .insert(crate::deferral::key(cell_dir), Some(expected_inode));
+        }
+        true
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        let _ = expected_inode;
+        if let Some(want) = expected_cell
+            && let Ok(got) = host_cell(cell_dir)
+            && got != want
+        {
+            return false;
+        }
+        match host_fs::exists(cell_dir.join(DESCRIPTION)) {
+            Ok(false) => return false,
+            Ok(true) => {}
+            // Inconclusive local I/O error: preserve the directory so a later discard cannot erase
+            // an intact retirement record (review 446 #2822).
+            Err(_) => return true,
+        }
+        left_unmade_with_ownership_on(host, cell_dir, Some(owned_head));
+        true
+    }
+}
+
 /// Outcome of [`remove_empty_cell_dir_on`]. Lock contention is propagated as an `Err` rather than
 /// collapsed into `NotEmpty` so callers (such as `migration::let_go`) keep their recovery record
 /// until the directory is durably gone or a replacement is positively identified (hotbed review
@@ -895,19 +1506,28 @@ pub fn local_removed_despite_error(err: &Error) -> bool {
     err.chain().any(|cause| cause.downcast_ref::<RemovedAfterSyncError>().is_some())
 }
 
-/// Creates a new empty cell directory at `path`, serialized against [`TombstonedDir::remove`]'s
-/// final `fstatat` + `unlinkat(AT_REMOVEDIR)` via an exclusive `flock` on `path`'s parent
-/// directory so a stale deletion can never `rmdir` a freshly created empty replacement directory
-/// (hotbed review 406 #2479).
-pub fn create_cell_dir(path: &Path) -> std::io::Result<()> {
+/// Creates a new empty cell directory at `path`, serialized against [`TombstonedDir::remove`] and
+/// [`discard_created_unmade_dir_on`]'s final `fstatat` + `unlinkat(AT_REMOVEDIR)` via an exclusive
+/// `flock` on `path`'s parent directory, returning its `(st_dev, st_ino)` identity captured under
+/// the same parent lock (hotbed review 406 #2479, review 444 #2814).
+pub fn create_cell_dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
     #[cfg(all(unix, not(madsim)))]
     {
-        with_parent_dir_lock(path, |parent_fd, name| mkdirat_checked(parent_fd, name))
+        with_parent_dir_lock(path, |parent_fd, name| {
+            mkdirat_checked(parent_fd, name)?;
+            fstatat_dev_ino(parent_fd, name)
+        })
     }
     #[cfg(not(all(unix, not(madsim))))]
     {
-        host_fs::create_dir(path)
+        host_fs::create_dir(path)?;
+        Ok(None)
     }
+}
+
+/// Like [`create_cell_dir_inode`], discarding the returned inode identity.
+pub fn create_cell_dir(path: &Path) -> std::io::Result<()> {
+    create_cell_dir_inode(path).map(|_| ())
 }
 
 /// Exclusively locked, descriptor-bound handle to a tombstoned or unmarked cell directory lacking
@@ -1058,7 +1678,14 @@ impl TombstonedDir {
             if fstatat_exists(self.fd.as_raw_fd(), c"store.deleted")? {
                 return Ok(false);
             }
-            if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&self.path)) {
+            if host
+                .left_unmade
+                .lock()
+                .unwrap()
+                .get(&crate::deferral::key(&self.path))
+                .copied()
+                .is_some_and(|want| want.is_none_or(|id| id == self.id))
+            {
                 return Ok(true);
             }
             if crate::deferral::made_here_on(host, &self.path) {
@@ -1803,6 +2430,92 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     removing().with_context(|| format!("removing {}", cell_dir.display()))
 }
 
+#[cfg(all(unix, not(madsim)))]
+fn write_unmade_marker_at(
+    dir_fd: std::os::fd::RawFd,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+
+    // SAFETY: `dir_fd` is a valid open directory fd and `c"unmade"` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd,
+            c"unmade".as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o666 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    // Outside `madsim`, descriptor-bound `openat` operates directly on the pinned directory fd.
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unmade entry is not a regular file",
+        ));
+    }
+    if let Some(head) = owned_head {
+        let payload = encode_unmade_marker(head);
+        file.write_all(&payload)?;
+        file.set_len(payload.len() as u64)?;
+    }
+    file.sync_all()?;
+    // SAFETY: `dir_fd` is a valid open directory fd.
+    if unsafe { libc::fsync(dir_fd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Removes a local-only unmade directory without creating `store.deleted`, unlinking `store`
+/// directly and retaining `unmade` until all other contents are gone (review 437 #2763, review
+/// 439 #2796, review 444 #2815). When `allow_owned` is `false`, refuses owned markers when `store`
+/// exists (so an owned marker written before `store` on a crashed creation is still cleanly
+/// removable).
+fn remove_unmade_local_only(cell_dir: &Path, allow_owned: bool) -> Result<(), Error> {
+    let removing = || -> Result<(), Error> {
+        if host_fs::exists(cell_dir.join(DELETED))? {
+            anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
+        }
+        let has_store = host_fs::exists(cell_dir.join(DESCRIPTION))?;
+        if !allow_owned && has_store && unmade_ownership_host(cell_dir)?.is_owned() {
+            anyhow::bail!("{} is marked as an owned unmade child with store", cell_dir.display());
+        }
+        // Unlink `DESCRIPTION` directly rather than renaming to `DELETED` so interruption never
+        // leaves a bucket-deletion tombstone naming a live production cell.
+        if has_store {
+            match removals::remove_file(&cell_dir.join(DESCRIPTION)) {
+                Ok(()) => removals::sync_dir(cell_dir)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let entries = match host_fs::read_dir(cell_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            entries => Some(entries?),
+        };
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            if entry.file_name() == UNMADE {
+                continue;
+            }
+            remove(match entry.file_type()?.is_dir() {
+                true => removals::remove_dir_all(&entry.path()),
+                false => removals::remove_file(&entry.path()),
+            })?;
+        }
+        remove(removals::remove_file(&cell_dir.join(UNMADE)))?;
+        remove(removals::remove_dir(cell_dir))?;
+        removals::sync_dir(parent(cell_dir)).map_err(|err| Error::new(RemovedAfterSyncError(err)))
+    };
+    removing().with_context(|| format!("removing local-only unmade {}", cell_dir.display()))
+}
+
 /// The directory `path` is in.
 fn parent(path: &Path) -> &Path {
     match path.parent() {
@@ -2380,7 +3093,25 @@ mod tests {
         let path = temp.path().join("unmade-cell");
         create_cell_dir(&path).unwrap();
         left_unmade_on(&host, &path);
-        assert!(host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&path)));
+        assert!(host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&path)));
+
+        // Review 446 #2819: replacing a `left_unmade` path with a new directory inode must NOT
+        // classify the replacement directory as unmade.
+        let replaced = temp.path().join("replaced-unmade");
+        create_cell_dir(&replaced).unwrap();
+        left_unmade_on(&host, &replaced);
+        assert!(unmade_marked_host_on(&host, &replaced).unwrap());
+        host_fs::remove_dir_all(&replaced).unwrap();
+        create_cell_dir(&replaced).unwrap();
+        host_fs::write(replaced.join(DESCRIPTION), b"cell=1").unwrap();
+        assert!(
+            !unmade_marked_host_on(&host, &replaced).unwrap(),
+            "replacement inode at a previously left_unmade path must not be classified unmade"
+        );
+        assert!(
+            !unmade_host_on(&host, &replaced).unwrap(),
+            "replacement inode with store must not be classified unmade"
+        );
 
         fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
         let locked = TombstonedDir::lock_on(&host, &path).unwrap().unwrap();
@@ -2390,7 +3121,7 @@ mod tests {
         assert!(local_removed_despite_error(&err), "expected RemovedAfterSyncError, got {err:#}");
         assert!(!path.exists(), "directory was unlinked before parent sync failed");
         assert!(
-            !host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&path)),
+            !host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&path)),
             "left_unmade must be cleared even when parent sync fails after rmdir"
         );
     }
@@ -2448,5 +3179,128 @@ mod tests {
             EmptyDirRemoval::Gone,
             "missing dir must return Gone"
         );
+    }
+
+    /// Board 15718, review 437 #2763/#2764: `unmade_ownership_host` classifies absent, unmarked,
+    /// and owned markers while refusing non-regular files and invalid payloads; `left_unmade_on`
+    /// preserves owned markers; and `remove_unmade_local_only_on` removes unmarked unmade dirs
+    /// without creating `store.deleted` while refusing owned dirs.
+    #[test]
+    fn unmade_owned_marker_distinguishes_owned_from_unmarked_and_survives_left_unmade() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cell");
+        create_cell_dir(&dir).unwrap();
+
+        assert_eq!(
+            unmade_ownership_host(&dir).unwrap(),
+            UnmadeOwnership::Absent,
+            "missing unmade file must report Absent"
+        );
+        host_fs::write(dir.join(UNMADE), b"").unwrap();
+        assert_eq!(
+            unmade_ownership_host(&dir).unwrap(),
+            UnmadeOwnership::Unmarked,
+            "empty unmarked unmade file must report Unmarked"
+        );
+
+        // Corrupt non-empty payload must return InvalidData, never silently classify as Unmarked.
+        host_fs::write(dir.join(UNMADE), b"garbage\n").unwrap();
+        assert_eq!(
+            unmade_ownership_host(&dir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "unrecognized unmade payload must return InvalidData"
+        );
+
+        // Symlink as `unmade` must be refused by O_NOFOLLOW (never followed).
+        host_fs::remove_file(dir.join(UNMADE)).unwrap();
+        let target = temp.path().join("outside");
+        host_fs::write(&target, UNMADE_OWNED_MARKER).unwrap();
+        #[cfg(not(madsim))]
+        {
+            std::os::unix::fs::symlink(&target, dir.join(UNMADE)).unwrap();
+            assert!(
+                unmade_ownership_host(&dir).is_err(),
+                "symlink unmade must be refused by O_NOFOLLOW"
+            );
+            assert!(
+                mark_unmade_owned_on(&dir).is_err(),
+                "mark_unmade_owned_on must refuse symlink unmade"
+            );
+            host_fs::remove_file(dir.join(UNMADE)).unwrap();
+        }
+
+        mark_unmade_owned_on(&dir).unwrap();
+        assert_eq!(
+            unmade_ownership_host(&dir).unwrap(),
+            UnmadeOwnership::OwnedUntaken,
+            "marked unmade file must report OwnedUntaken"
+        );
+
+        left_unmade_on(&host, &dir);
+        assert_eq!(
+            unmade_ownership_host(&dir).unwrap(),
+            UnmadeOwnership::OwnedUntaken,
+            "left_unmade_on must preserve an existing owned marker"
+        );
+
+        // Owned unmade dir WITH `store` must be refused by `remove_unmade_local_only_on`.
+        host_fs::write(dir.join(DESCRIPTION), b"cell=1").unwrap();
+        assert!(remove_unmade_local_only_on(&host, &dir).is_err());
+        assert!(dir.exists());
+
+        // Review 439 #2796: owned unmade dir WITHOUT `store` (crash between UNMADE and store)
+        // must be cleanly removed by `remove_unmade_local_only_on`.
+        host_fs::remove_file(dir.join(DESCRIPTION)).unwrap();
+        remove_unmade_local_only_on(&host, &dir).unwrap();
+        assert!(!dir.exists());
+
+        // OwnedHolder round-trip + force local-only removal without `store.deleted`.
+        let holder_dir = temp.path().join("holder");
+        let holder_inode = create_cell_dir_inode(&holder_dir).unwrap();
+        mark_unmade_owned_head_on(
+            &holder_dir,
+            bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: 0x0123_4567_89ab_cdef },
+        )
+        .unwrap();
+        assert_eq!(
+            unmade_ownership_host(&holder_dir).unwrap(),
+            UnmadeOwnership::OwnedHolder(0x0123_4567_89ab_cdef)
+        );
+        host_fs::write(holder_dir.join(DESCRIPTION), b"cell=1").unwrap();
+        // Review 444 #2814: missing inode must NOT act as wildcard on Unix, and mismatched inode
+        // must leave a replacement directory completely untouched.
+        #[cfg(all(unix, not(madsim)))]
+        {
+            discard_created_unmade_dir_on(&host, &holder_dir, None, None, None);
+            assert!(holder_dir.join(DESCRIPTION).exists(), "None inode must not delete dir");
+            let wrong_inode = holder_inode.map(|(d, i)| (d, i.wrapping_add(1)));
+            discard_created_unmade_dir_on(&host, &holder_dir, wrong_inode, None, None);
+            assert!(
+                holder_dir.join(DESCRIPTION).exists(),
+                "mismatched inode must not delete replacement dir"
+            );
+            assert!(
+                !preserve_created_unmade_with_store_on(
+                    &host,
+                    &holder_dir,
+                    wrong_inode,
+                    None,
+                    bucket_cell::lifecycle::UnmadeHead::Untaken,
+                ),
+                "preserve_created_unmade_with_store_on must refuse mismatched inode"
+            );
+        }
+        discard_created_unmade_dir_on(&host, &holder_dir, holder_inode, None, None);
+        assert!(!holder_dir.exists(), "matching inode must remove created unmade dir cleanly");
+
+        // For an unmarked unmade directory, `remove_unmade_local_only_on` removes it cleanly
+        // without creating `store.deleted`.
+        let local_only = temp.path().join("taken-unmade");
+        create_cell_dir(&local_only).unwrap();
+        host_fs::write(local_only.join(UNMADE), b"").unwrap();
+        host_fs::write(local_only.join(DESCRIPTION), b"cell=1").unwrap();
+        remove_unmade_local_only_on(&host, &local_only).unwrap();
+        assert!(!local_only.exists());
     }
 }

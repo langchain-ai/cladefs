@@ -6200,3 +6200,157 @@ fn attached_disk_releases_final_open_cell_asynchronously_on_vm_teardown() {
     drop(reopened);
     runtime.block_on(cladefs_core::open_cell::release(reopened_cell));
 }
+
+/// board 15725: `Vm::quiesce_commit_queue_publish` must pump `drain_ready_cold_faults`,
+/// `deferred_cold_faults`, and `pending_faults` so an in-progress `write_vq_completion` holding
+/// `publish_gate` and parked in `Peer::write_mem` on a lazy guest RAM page wakes immediately and
+/// releases `publish_gate` (setting `*stopped = true`) well before the 2-second timeout.
+#[test]
+fn quiesce_commit_queue_publish_drains_queued_and_inflight_faults() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let ps = page_size();
+    let image_size: u64 = 3 << 20;
+    let versions = Versions::of(&pattern(0x5A, image_size as usize), 0..0);
+
+    let fork_path = versions.dir.path().join("quiesce-publish-vm");
+    MemoryCell::open_forked(&versions.socket, &fork_path, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let backend = versions.dir.path().join("quiesce-publish-vm.sock");
+    let listener = UnixListener::bind(&backend).unwrap();
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let cell = runtime
+        .block_on(crate::embedded::embed_at(daemon, &fork_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let listening = super::Listening { listener, socket: backend.clone() };
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
+
+    let vmm_size = versions.size;
+    let vmm_thread = std::thread::spawn(move || FakeVmm::start(&backend, vmm_size));
+    let mut vm = super::handler::TestVm::connect(listening, tenant.clone(), cell, limits).unwrap();
+    let vmm = Arc::new(vmm_thread.join().unwrap());
+    let _persisted = vmm.serve_maps();
+
+    let node_size = vm.ram_node_bytes();
+    assert!(
+        3 * node_size <= versions.size,
+        "test image ({}) must cover at least three RAM nodes ({} each)",
+        versions.size,
+        node_size
+    );
+
+    // Case 1: worker holding `publish_gate` faults on a lazy RAM page whose fault was already
+    // drained into `Vm::pending_faults` (leaving kernel `uffd` empty).
+    {
+        let peer = vm.clone_peer().unwrap();
+        let publish_gate = Arc::new(Mutex::new(false));
+        let worker_gate = Arc::clone(&publish_gate);
+        let target = vmm.addr(0) as u64;
+        let payload = 0x1122_3344u32.to_le_bytes();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_gate.lock().unwrap();
+            let _ = locked_tx.send(());
+            peer.write_mem(target, &payload)
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let fault_addr = vm.queue_next_fault_into_pending(Duration::from_secs(5)).unwrap();
+        assert_eq!(fault_addr & !(ps - 1), target);
+
+        let (elapsed, stopped) = vm.quiesce_publish_gate(publish_gate).unwrap();
+        assert!(
+            stopped,
+            "quiesce_commit_queue_publish must acquire publish_gate and set *stopped = true \
+             after draining pending_faults (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "quiesce_commit_queue_publish took {elapsed:?} instead of draining pending_faults"
+        );
+        worker.join().unwrap().unwrap();
+        assert_eq!(vmm.read(0, 4), payload);
+    }
+
+    // Case 2: worker holding `publish_gate` faults on a cold lazy RAM node already dispatched as
+    // an asynchronous cold fault in `Vm::inflight_faults` (completing via `cold_done_rx`).
+    {
+        daemon.host.cache().evict_least_used(None, |_| false);
+        let peer = vm.clone_peer().unwrap();
+        let publish_gate = Arc::new(Mutex::new(false));
+        let worker_gate = Arc::clone(&publish_gate);
+        let target = vmm.addr(node_size) as u64;
+        let payload = 0x5566_7788u32.to_le_bytes();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_gate.lock().unwrap();
+            let _ = locked_tx.send(());
+            peer.write_mem(target, &payload)
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (fault_addr, dispatched_async) =
+            vm.admit_next_fault_async(Duration::from_secs(5)).unwrap();
+        assert_eq!(fault_addr & !(ps - 1), target);
+        assert!(
+            dispatched_async,
+            "expected cold node 1 fault to dispatch into Vm::inflight_faults"
+        );
+
+        let (elapsed, stopped) = vm.quiesce_publish_gate(publish_gate).unwrap();
+        assert!(
+            stopped,
+            "quiesce_commit_queue_publish must acquire publish_gate and set *stopped = true \
+             after draining inflight_faults (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "quiesce_commit_queue_publish took {elapsed:?} instead of draining inflight_faults"
+        );
+        worker.join().unwrap().unwrap();
+        assert_eq!(vmm.read(node_size, node_size + 4), payload);
+    }
+
+    // Case 3: worker holding `publish_gate` faults on a lazy RAM node queued in
+    // `Vm::deferred_cold_faults`.
+    {
+        let peer = vm.clone_peer().unwrap();
+        let publish_gate = Arc::new(Mutex::new(false));
+        let worker_gate = Arc::clone(&publish_gate);
+        let target = vmm.addr(2 * node_size) as u64;
+        let payload = 0x99AA_BBCCu32.to_le_bytes();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_gate.lock().unwrap();
+            let _ = locked_tx.send(());
+            peer.write_mem(target, &payload)
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let fault_addr = vm.queue_next_fault_into_deferred(Duration::from_secs(5)).unwrap();
+        assert_eq!(fault_addr & !(ps - 1), target);
+
+        let (elapsed, stopped) = vm.quiesce_publish_gate(publish_gate).unwrap();
+        assert!(
+            stopped,
+            "quiesce_commit_queue_publish must acquire publish_gate and set *stopped = true \
+             after draining deferred_cold_faults (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "quiesce_commit_queue_publish took {elapsed:?} instead of draining \
+             deferred_cold_faults"
+        );
+        worker.join().unwrap().unwrap();
+        assert_eq!(vmm.read(2 * node_size, 2 * node_size + 4), payload);
+    }
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    drop(vm);
+    drop(vmm);
+}

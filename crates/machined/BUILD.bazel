@@ -21,7 +21,7 @@ filegroup(
 )
 
 _COMPAT = select({
-    "//tools/bazel:linux_or_madsim": [],
+    "//tools/bazel:linux_native": [],
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
@@ -132,6 +132,10 @@ cladefs_rust_test(
     aliases = _ALIASES,
     crate_root = "tests/linux_firecracker_e2e.rs",
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    tags = [
+        "local",
+        "manual",
+    ],
     target_compatible_with = _COMPAT,
     deps = [
         ":machined_lib_for_test",

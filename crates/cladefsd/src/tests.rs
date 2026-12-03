@@ -2681,27 +2681,181 @@ fn restores_are_of_the_capacity_they_ask_for() {
         )
         .await
         .unwrap();
-        // Simulate an unsettled `unmade` marker left behind alongside the published `store`.
-        std::fs::write(unmade_retry_dst.join("unmade"), b"").unwrap();
+        // Simulate an unsettled owned-child `unmade` marker carrying this opener's holder left
+        // behind alongside the published `store` (as `open_with_head_on` persists before
+        // `head::take` for newly forked children; board 15718, review 444 #2812).
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        assert!(
-            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_some(),
-            "old published child head must be live before retry"
-        );
+        let old_head = bucket_cell::head::live(&*bucket, old_child_id)
+            .await
+            .unwrap()
+            .expect("old published child head must be live before retry");
+        local_cell::upload::blocking(|| {
+            local_cell::mark_unmade_owned_head_on(
+                &unmade_retry_dst,
+                bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: old_head.holder },
+            )
+        })
+        .unwrap();
         Ok::<_, Errno>(())
     })
     .unwrap();
     let replacement =
         CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
     assert_eq!(replacement.capacity(), 1 << 25);
-    assert_ne!(replacement.cell(), old_child_id.id);
+    let replacement_id =
+        cladefs_core::CellId { tenant: replacement.tenant(), id: replacement.cell() };
+    assert_ne!(replacement_id.id, old_child_id.id);
     drop(replacement);
     control(async {
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
         assert!(
             bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_none(),
-            "retrying OPEN_FORK over an unmade published child must retire the old bucket head"
+            "retrying OPEN_FORK over an unmade published child with matching holder must retire \
+             the old bucket head"
         );
+        // Review 444 #2812: if an abandoned fork directory carries `Untaken` (or another
+        // creator's holder) while a different writer took the published child at the same token,
+        // retrying at that path must NOT retire the live writer's head.
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&unmade_retry_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        local_cell::upload::blocking(|| local_cell::mark_unmade_owned_on(&unmade_retry_dst))
+            .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let replacement2 =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
+    assert_ne!(replacement2.cell(), replacement_id.id);
+    drop(replacement2);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, replacement_id).await.unwrap().is_some(),
+            "review 444 #2812: Untaken fork marker must NOT retire a head already taken by \
+             another writer"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+
+    // Board 15718: an interrupted `Taken`/`Named` attach of an existing production bucket cell
+    // leaves an unmarked (0-byte) `unmade` file alongside `store`. A subsequent `OPEN_FORK`,
+    // `create`, or `import` at that path must remove ONLY the local directory, must NEVER delete
+    // the existing bucket cell, and must NOT wedge with `ESTALE` even if another host fenced the
+    // existing cell to a higher token.
+    let taken_unmade_dst = dir.path().join("disk-taken-unmade");
+    let existing = CellClient::connect(&socket, &taken_unmade_dst, 1 << 24).unwrap();
+    let existing_id = cladefs_core::CellId { tenant: existing.tenant(), id: existing.cell() };
+    let extent = ExtentId { cell: existing.cell(), sequence: 1 };
+    write(&existing, extent, 0, &pattern(0x5A, BLOCK)).unwrap();
+    existing.commit(None).unwrap();
+    drop(existing);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&taken_unmade_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        use bucket_cell::Bucket as _;
+        // Simulate an interrupted `Taken` attach (empty unmarked `unmade` file) AND another host
+        // fencing `existing_id` to a higher token (`token + 100`) in the bucket.
+        std::fs::write(taken_unmade_dst.join("unmade"), b"").unwrap();
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let read = bucket_cell::head::read(&*bucket, existing_id).await.unwrap();
+        let head = read.head().unwrap().unwrap();
+        let bumped = head.token.saturating_add(100);
+        let _ = bucket_cell::head::take(
+            &*bucket,
+            existing_id,
+            read,
+            &bucket_cell::head::Taking {
+                holder: bucket.random_u64(),
+                token: bumped,
+                kind: None,
+                keys: None,
+                fast_wal: None,
+                fast_wal_allowed: None,
+                for_promotion: false,
+            },
+        )
+        .await
+        .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let reused_path =
+        CellClient::connect_forked(&socket, &taken_unmade_dst, disk_version, 1 << 24).unwrap();
+    assert_ne!(reused_path.cell(), existing_id.id);
+    drop(reused_path);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, existing_id).await.unwrap().is_some(),
+            "board 15718: cleaning up an unmade Taken directory must NEVER delete the existing bucket cell"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+}
+
+/// Board 15704: `cells::warm_version` must release its `Arc<HeldCell>` through
+/// `release_held_behind` rather than dropping it raw so a concurrent eviction from `daemon.table`
+/// closes the `OpenCell` cleanly instead of tripping `OpenCell::drop`'s unclosed assertion.
+#[test]
+fn warm_version_closes_evicted_kept_cell() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+
+    let src_dir = dir.path().join("warm-src");
+    let client = CellClient::connect(&socket, &src_dir, 1 << 24).unwrap();
+    let src_cell = cladefs_core::CellId { tenant: client.tenant(), id: client.cell() };
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(0x3C, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    let version = client.make_version().unwrap();
+    drop(client);
+
+    let daemon = crate::Daemon::process();
+    control(async {
+        use std::sync::Arc;
+        // End-to-end `warm_version` succeeds cleanly.
+        let _ = crate::cells::warm_version(daemon, src_cell, version.version, None).await.unwrap();
+
+        // Simulate concurrent eviction: open `kept`, evict it from `daemon.table` so our `kept`
+        // is the sole remaining `Arc<HeldCell>`, then hand it to `warm_and_release_kept`. Without
+        // `release_held_behind`, dropping the last `Arc<HeldCell>` panics in `OpenCell::drop`.
+        let (version_dir, kept, _) = crate::cells::kept_version(
+            daemon,
+            (src_cell, version.version),
+            cladefs_core::OpenCell::BLOCK_SIZE as u64,
+            None,
+        )
+        .await
+        .unwrap();
+        let hold = crate::cells::hold_to_fork(daemon, &version_dir).await.unwrap();
+        let evicted = hold.take_kept().expect("kept entry should be present in daemon.table");
+        drop(evicted.held);
+        assert_eq!(Arc::strong_count(&kept), 1, "caller now holds the last Arc<HeldCell>");
+        let unclosed_before = cladefs_core::open_cell::unclosed_drops();
+        let _ = crate::cells::warm_and_release_kept(daemon, kept);
+        // The background close task notifies `evicted.closed` once the `OpenCell` closes cleanly.
+        let _ = evicted.closed.await;
+        assert_eq!(
+            cladefs_core::open_cell::unclosed_drops(),
+            unclosed_before,
+            "warm_version must close via release_held_behind, never OpenCell::drop fallback"
+        );
+        drop(hold);
         Ok::<_, Errno>(())
     })
     .unwrap();
@@ -8331,6 +8485,10 @@ mod hostile;
 
 /// TASK-258: the daemon's spans, exported.
 mod otel;
+
+/// Board 15726: `cells::place` (`PlaceCell`) lifecycle invariants.
+#[cfg(not(madsim))]
+mod place;
 
 /// Board 14663: doc-4's stream transport, the guest's data requests over vsock.
 #[cfg(all(target_os = "linux", not(madsim)))]

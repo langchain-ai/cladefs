@@ -92,9 +92,13 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?,
     );
-    let reaped = local_cell::upload::blocking(|| pool.reap_staging());
-    if reaped > 0 {
-        log::info!("cladefsd: removed {reaped} leftover staging cell directories");
+    let (reaped, pending_owned) = local_cell::upload::blocking(|| pool.reap_staging_with_pending());
+    let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
+    if reaped + retired > 0 {
+        log::info!(
+            "cladefsd: removed {} leftover staging cell directories ({retired} owned retired)",
+            reaped + retired
+        );
     }
     let cell_roots: Arc<[std::path::PathBuf]> = pool.cell_roots().into();
     // OnceLock: boot_embedded initializes roots once for this Daemon instance.

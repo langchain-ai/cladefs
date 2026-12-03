@@ -209,6 +209,8 @@ pub async fn start(config: Config) -> io::Result<Server> {
         cladefs.clone(),
         #[cfg(target_os = "linux")]
         config.cgroup_base,
+        #[cfg(target_os = "linux")]
+        config.allow_ungoverned_cgroup,
     )?);
     let service = Service::new(machines.clone());
     // cladefs's daemon's control API (its Cladefsd service, and the health service, which says

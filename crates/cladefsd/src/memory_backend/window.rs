@@ -38,7 +38,11 @@ pub(super) enum Change {
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
     Disk,
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
-    ResizeDisk { new_size: u64 },
+    /// Grows an attached disk to `new_size` bytes. When `set_cell_capacity` is `true` (explicit
+    /// `ResizeCell`), persists `new_size` as both the disk image size and the cell quota in one
+    /// atomic commit; when `false`, grows the cell quota only if `new_size` exceeds it so
+    /// pre-provisioned cells are never shrunk (board 15661, review 437 #2770).
+    ResizeDisk { new_size: u64, set_cell_capacity: bool },
     /// Commits its disk ([`Window::commit`], [`Window::commit_dirty`], or
     /// [`Window::commit_dirty_sync`]). When `sync` is `false` and `runs` is `Some`, the backend
     /// snapshots dirty pages from guest RAM before replying and coalesces/flushes them
@@ -125,15 +129,27 @@ impl Window {
 
     /// Grows the attached disk of extent device `device`, serving `cell`, to `new_size` bytes
     /// (whole host pages, `<= window_len`), committing the new size and exposing the grown tail in
-    /// the VM's window. `EINVAL` if not a disk, unaligned, or past the window; `ENOTSUP` if
-    /// shrinking.
+    /// the VM's window without shrinking a larger pre-provisioned cell quota. `EINVAL` if not a
+    /// disk, unaligned, or past the window; `ENOTSUP` if shrinking.
     pub async fn resize_disk(
         &self,
         device: &str,
         cell: Arc<OpenCell>,
         new_size: u64,
     ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::ResizeDisk { new_size }).await
+        self.ask(device, cell, Change::ResizeDisk { new_size, set_cell_capacity: false }).await
+    }
+
+    /// Like [`Window::resize_disk`], atomically committing `new_size` as both the `BlockDevice`
+    /// image size and the cell's quota in a single commit (used by `ResizeCell`; board 15661,
+    /// review 437 #2770).
+    pub async fn resize_disk_and_capacity(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        new_size: u64,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::ResizeDisk { new_size, set_cell_capacity: true }).await
     }
 
     /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): drains any

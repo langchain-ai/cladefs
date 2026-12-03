@@ -1010,6 +1010,8 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// The holders of its takings after the first, and the owners of what it makes: from the
     /// first taking's holder on ([`Shared::holder`]).
     holders: Mutex<Holders>,
+    /// The initial taking's holder ID (`epoch == 1` when creating/forking), immutable once set.
+    initial_holder: std::sync::OnceLock<u64>,
     /// cladefs: the host's keys ([`Runtime::keys`], TASK-411.3).
     keys: keys::Host,
     /// cladefs: the cell's keys, held among the host's for as long as the uploader lives.
@@ -1777,6 +1779,12 @@ impl<D: Dir> Uploader<D> {
         &self.bucket
     }
 
+    /// The initial taking's holder ID (used to bind post-fork/post-create failure retirement to
+    /// this opener's exact take; review 444 #2812/#2813).
+    pub fn initial_holder(&self) -> Option<u64> {
+        self.shared.initial_holder.get().copied()
+    }
+
     /// What it keeps the cell as.
     pub fn options(&self) -> &Options {
         &self.shared.options
@@ -1890,6 +1898,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             clock,
             spawn,
             holders: Mutex::default(),
+            initial_holder: std::sync::OnceLock::new(),
             keys,
             held: Mutex::default(),
             relocation: Mutex::default(),
@@ -2210,6 +2219,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) {
         let interval = self.options.interval;
         self.holders.lock().unwrap().0 = holder;
+        let _ = self.initial_holder.set(holder);
         let writer =
             match self.start(recovering, options, &bucket, holder, initial_head, cancel).await {
                 Ok(writer) => {

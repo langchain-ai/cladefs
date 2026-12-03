@@ -67,6 +67,12 @@ config_setting(
 )
 
 config_setting(
+    name = "linux_native",
+    constraint_values = ["@platforms//os:linux"],
+    flag_values = {":madsim": "false"},
+)
+
+config_setting(
     name = "is_musl",
     constraint_values = [
         "@platforms//os:linux",

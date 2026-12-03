@@ -2,24 +2,32 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Linux TAP + `AF_PACKET` userspace network driver over [`machine_net::Stack`].
+//! Linux isolated-netns TAP + `AF_PACKET` userspace network driver over [`machine_net::Stack`].
 //!
-//! Each networked Firecracker VM gets a point-to-point TAP interface (no host IP, no bridge, no
-//! nftables/iptables mutation) backed by one Tokio async task (`AsyncFd` over a per-VM `epoll` fd
-//! watching both the `AF_PACKET` socket and every relayed host `TcpStream`).
+//! Each networked Firecracker VM runs in its own anonymous Linux network namespace
+//! (`CLONE_NEWNET`) containing only a single point-to-point TAP interface (`tap0`, no host IP, no
+//! routes, no bridge, no nftables/iptables mutation). `machined` binds an `AF_PACKET` socket to
+//! `tap0` inside that namespace and pumps frames from one Tokio async task in `machined`'s host
+//! network namespace (`AsyncFd` over a per-VM `epoll` fd watching both the `AF_PACKET` socket and
+//! every relayed host `TcpStream`).
 //!
-//! - Zero extra OS threads per networked VM.
-//! - Identical `10.0.2.2/30` guest IP, `10.0.2.1` gateway/DNS/loopback, and `EgressPolicy`
-//!   enforcement as macOS `libmachine`.
-//! - Snapshot/restore safe: many VMs restored from one snapshot keep `10.0.2.2` without IP or
-//!   MAC collisions.
+//! - **Host network stack isolation**: guest frames never enter the host network namespace; all
+//!   outbound TCP/DNS traffic originates from `machined` strictly through
+//!   [`machine_net::EgressPolicy`].
+//! - **Kernel-owned lifetime**: when Firecracker exits and `machined` closes `packet_fd` /
+//!   `netns_fd` (including on `SIGKILL`), the kernel automatically destroys the network namespace
+//!   and `tap0`, leaving zero orphaned persistent TAPs behind.
+//! - **Zero extra long-lived OS threads per networked VM**.
+//! - **Identical `10.0.2.2/30` guest IP, `10.0.2.1` gateway/DNS/loopback, and `EgressPolicy`
+//!   enforcement** as macOS `libmachine`.
+//! - **Snapshot/restore safe**: many VMs restored from one snapshot each run in their own netns
+//!   with `tap0` and `10.0.2.2` without IP, MAC, or interface collisions.
 
 use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
 use machine_net::{
@@ -39,64 +47,37 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 
+/// Fixed TAP name inside each VM's private `CLONE_NEWNET` network namespace.
+const ISOLATED_TAP_NAME: &str = "tap0";
+
 const TAP_TOKEN: u64 = 1;
 const CONN_BASE: u64 = 16;
 
-static NEXT_TAP: AtomicU32 = AtomicU32::new(1);
-
-/// A live TAP device and its Tokio userspace network pump task. Dropping stops the pump and
-/// deletes the TAP interface.
+/// A live isolated-netns TAP device and its Tokio userspace network pump task. Dropping stops the
+/// pump, closes `packet_fd` and `netns_fd`, and lets the kernel destroy the network namespace and
+/// `tap0` once Firecracker exits.
 pub(crate) struct LinuxNetwork {
     tap_name: String,
     guest_mac: String,
+    netns_fd: Arc<OwnedFd>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl LinuxNetwork {
-    /// Creates a point-to-point TAP interface and starts the async `machine_net` pump task.
+    /// Creates an isolated per-VM network namespace with `tap0`, binds an `AF_PACKET` socket to
+    /// it, and starts the async `machine_net` pump task in `machined`'s host network namespace.
     pub(crate) fn start(config: NetworkConfig) -> io::Result<Self> {
         let shared =
             Shared::new(config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let seq = NEXT_TAP.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff;
-        let pid_low = std::process::id() & 0xffff;
-        // 12 chars <= IFNAMSIZ - 1 (15).
-        let tap_name = format!("mc{pid_low:04x}{seq:06x}");
-        create_persistent_tap(&tap_name)?;
-        if let Err(e) = bring_tap_up(&tap_name) {
-            let _ = delete_persistent_tap(&tap_name);
-            return Err(e);
-        }
-        let packet_fd = match open_packet_socket(&tap_name) {
-            Ok(fd) => fd,
-            Err(e) => {
-                let _ = delete_persistent_tap(&tap_name);
-                return Err(e.into());
-            }
-        };
-        let epoll_fd = match create_epoll() {
-            Ok(fd) => fd,
-            Err(e) => {
-                let _ = delete_persistent_tap(&tap_name);
-                return Err(e.into());
-            }
-        };
-        if let Err(e) =
-            epoll_add(epoll_fd.as_raw_fd(), packet_fd.as_raw_fd(), libc::EPOLLIN, TAP_TOKEN)
-        {
-            let _ = delete_persistent_tap(&tap_name);
-            return Err(e);
-        }
+        let tap_name = ISOLATED_TAP_NAME.to_owned();
+        let (packet_fd, netns_fd) = create_isolated_netns_tap(&tap_name)?;
+        let epoll_fd = create_epoll()?;
+        epoll_add(epoll_fd.as_raw_fd(), packet_fd.as_raw_fd(), libc::EPOLLIN, TAP_TOKEN)?;
         // SAFETY: `epoll_fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd`
         // is dropped.
-        let async_epoll =
-            match unsafe { AsyncFd::register_with_interest(epoll_fd, Interest::READABLE) } {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = delete_persistent_tap(&tap_name);
-                    return Err(e.into());
-                }
-            };
+        let async_epoll = unsafe { AsyncFd::register_with_interest(epoll_fd, Interest::READABLE) }
+            .map_err(io::Error::from)?;
 
         let (stop, stop_rx) = watch::channel(false);
         let guest_mac = format!(
@@ -108,7 +89,7 @@ impl LinuxNetwork {
             run_pump(tap_for_log, shared, packet_fd, async_epoll, stop_rx).await;
         });
 
-        Ok(Self { tap_name, guest_mac, stop, task: Some(task) })
+        Ok(Self { tap_name, guest_mac, netns_fd: Arc::new(netns_fd), stop, task: Some(task) })
     }
 
     pub(crate) fn tap_name(&self) -> &str {
@@ -118,6 +99,12 @@ impl LinuxNetwork {
     pub(crate) fn guest_mac(&self) -> &str {
         &self.guest_mac
     }
+
+    /// File descriptor referencing this VM's private `CLONE_NEWNET` network namespace (for
+    /// `setns(fd, CLONE_NEWNET)` in Firecracker's `pre_exec`).
+    pub(crate) fn netns_fd(&self) -> Arc<OwnedFd> {
+        Arc::clone(&self.netns_fd)
+    }
 }
 
 impl Drop for LinuxNetwork {
@@ -126,8 +113,39 @@ impl Drop for LinuxNetwork {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let _ = delete_persistent_tap(&self.tap_name);
+        // `netns_fd` and `packet_fd` close on drop; once Firecracker also exits, the kernel
+        // destroys the network namespace and `tap0` automatically.
     }
+}
+
+/// Spawns a tiny short-lived helper thread that enters a fresh `CLONE_NEWNET` namespace, creates
+/// `tap_name` inside it, brings it UP (`IFF_UP | IFF_NOARP`, IPv6 disabled), binds an `AF_PACKET`
+/// socket to it, opens `/proc/thread-self/ns/net`, and exits immediately.
+fn create_isolated_netns_tap(tap_name: &str) -> io::Result<(OwnedFd, OwnedFd)> {
+    let name = tap_name.to_owned();
+    let handle = std::thread::Builder::new()
+        .name("machined-netns".into())
+        .spawn(move || -> io::Result<(OwnedFd, OwnedFd)> {
+            // SAFETY: `unshare(CLONE_NEWNET)` isolates only this short-lived helper thread.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            create_persistent_tap(&name)?;
+            bring_tap_up(&name)?;
+            let packet_fd = open_packet_socket(&name)?;
+            // SAFETY: constant NUL-terminated path to this thread's new netns.
+            let ns_raw = unsafe {
+                libc::open(c"/proc/thread-self/ns/net".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+            };
+            if ns_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: valid newly opened descriptor.
+            let netns_fd = unsafe { OwnedFd::from_raw_fd(ns_raw) };
+            Ok((packet_fd, netns_fd))
+        })
+        .map_err(|e| io::Error::other(format!("spawning netns setup thread: {e}")))?;
+    handle.join().map_err(|_| io::Error::other("netns setup thread panicked"))?
 }
 
 type DnsResult = (u64, Result<Vec<Ipv4Addr>, LookupError>);
@@ -176,7 +194,9 @@ async fn run_pump(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let (dns_tx, mut dns_rx) = mpsc::unbounded_channel();
-    let host = TokioHostNet { epoll_raw: async_epoll.get_ref().as_raw_fd(), dns_tx };
+    let epoll_raw = async_epoll.get_ref().as_raw_fd();
+    let packet_raw = packet_fd.as_raw_fd();
+    let host = TokioHostNet { epoll_raw, dns_tx };
     let start = StdInstant::now();
     let now = || StackInstant::from_micros(start.elapsed().as_micros() as i64);
     // Firecracker's virtio-net enables TX checksum offload (VIRTIO_NET_F_CSUM); ignoring RX
@@ -186,13 +206,27 @@ async fn run_pump(
     let mut stack = Stack::new(shared, host, random_seed(), options, StackInstant::from_micros(0));
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     let mut rx_buf = vec![0u8; MAX_FRAME + 64];
+    let mut tap_armed = true;
 
     loop {
         if *stop_rx.borrow() {
             return;
         }
         // Flush any pending frames to the TAP first.
-        drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+        drain_to_tap(packet_raw, &mut stack);
+
+        // Apply backpressure cleanly: `packet_fd` is level-triggered in epoll, so disarm it while
+        // `stack.rx_room() == 0` and re-arm as soon as `stack.poll` drains RX room. This prevents
+        // spinning when a guest burst fills the stack's RX queue.
+        let want_tap = stack.rx_room() > 0;
+        if want_tap != tap_armed {
+            let mask = if want_tap { libc::EPOLLIN } else { 0 };
+            if let Err(e) = epoll_mod(epoll_raw, packet_raw, mask, TAP_TOKEN) {
+                log::warn!("machined: epoll_mod on {tap_name}: {e}");
+                return;
+            }
+            tap_armed = want_tap;
+        }
 
         let delay = stack.poll_delay(now()).map(|d| Duration::from_micros(d.total_micros().max(1)));
 
@@ -225,13 +259,12 @@ async fn run_pump(
                         return;
                     }
                 };
-                let mut tap_readable = false;
-                loop {
-                    let n = epoll_wait_nonblocking(async_epoll.get_ref().as_raw_fd(), &mut events);
-                    if n <= 0 {
-                        break;
-                    }
+                // Process one bounded epoll batch per iteration, then immediately fall through to
+                // `stack.poll(now)` + `drain_to_tap` so RX backpressure clears and Tokio yields.
+                let n = epoll_wait_nonblocking(epoll_raw, &mut events);
+                if n > 0 {
                     stack.set_now(now());
+                    let mut tap_readable = false;
                     for ev in &events[..n as usize] {
                         let token = ev.u64;
                         if token == TAP_TOKEN {
@@ -243,14 +276,15 @@ async fn run_pump(
                                 Ready {
                                     readable: flags & libc::EPOLLIN != 0,
                                     writable: flags & libc::EPOLLOUT != 0,
-                                    closed: flags & (libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLRDHUP) != 0,
+                                    closed: flags
+                                        & (libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLRDHUP)
+                                        != 0,
                                 },
                             );
                         }
                     }
                     if tap_readable {
-                        drain_from_tap(packet_fd.as_raw_fd(), &mut stack, &mut rx_buf);
-                        tap_readable = false;
+                        drain_from_tap(packet_raw, &mut stack, &mut rx_buf);
                     }
                 }
                 guard.clear_ready();
@@ -260,10 +294,10 @@ async fn run_pump(
 
         stack.set_now(now());
         stack.poll(now());
-        drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+        drain_to_tap(packet_raw, &mut stack);
         if stack.has_tx_room() && stack.has_pending_rx() {
             stack.poll(now());
-            drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+            drain_to_tap(packet_raw, &mut stack);
         }
     }
 }
@@ -347,35 +381,17 @@ fn create_persistent_tap(name: &str) -> io::Result<()> {
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: valid tun fd and integer persist flag.
+    // SAFETY: valid tun fd and integer persist flag. Because the TAP lives inside an anonymous
+    // per-VM `CLONE_NEWNET` namespace, the kernel destroys it automatically when the namespace
+    // goes away.
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, 1 as libc::c_int) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn delete_persistent_tap(name: &str) -> io::Result<()> {
-    // SAFETY: constant C string path to /dev/net/tun.
-    let raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: valid newly opened descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut ifr = build_ifreq(name, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)?;
-    // SAFETY: valid tun fd and ifreq pointer.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: valid tun fd and integer persist=0 to delete interface on close.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn bring_tap_up(name: &str) -> io::Result<()> {
-    // Suppress host kernel IPv6 router solicitations on the point-to-point TAP (best effort).
+    // Suppress IPv6 router solicitations inside the VM's netns (best effort).
     let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), b"1\n");
     // SAFETY: plain socket syscall.
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -391,7 +407,8 @@ fn bring_tap_up(name: &str) -> io::Result<()> {
     }
     // SAFETY: reading union field written by SIOCGIFFLAGS.
     let flags = unsafe { ifr.ifr_ifru.ifru_flags };
-    ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_UP as libc::c_short);
+    ifr.ifr_ifru.ifru_flags =
+        flags | (libc::IFF_UP as libc::c_short) | (libc::IFF_NOARP as libc::c_short);
     // SAFETY: valid AF_INET socket and ifreq pointer.
     if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &raw mut ifr) } < 0 {
         return Err(io::Error::last_os_error());
@@ -471,6 +488,15 @@ fn epoll_add(epoll_fd: RawFd, fd: RawFd, events: libc::c_int, token: u64) -> io:
     Ok(())
 }
 
+fn epoll_mod(epoll_fd: RawFd, fd: RawFd, events: libc::c_int, token: u64) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events: events as u32, u64: token };
+    // SAFETY: valid epoll fd, target fd, and stack epoll_event.
+    if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_MOD, fd, &raw mut ev) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn epoll_wait_nonblocking(epoll_fd: RawFd, events: &mut [libc::epoll_event]) -> libc::c_int {
     // SAFETY: valid epoll fd and live events slice.
     unsafe { libc::epoll_wait(epoll_fd, events.as_mut_ptr(), events.len() as libc::c_int, 0) }
@@ -486,5 +512,47 @@ fn random_seed() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    /// Regression test for review #445 finding #2825: a burst of unread frames exceeding the
+    /// stack's RX queue capacity must disarm the level-triggered TAP fd, poll the stack, and stay
+    /// responsive to cancellation rather than spinning in an inner epoll loop.
+    #[tokio::test]
+    async fn backpressure_disarms_tap_and_yields_without_livelock() {
+        let (peer, pump_side) = UnixDatagram::pair().unwrap();
+        pump_side.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let packet_fd: OwnedFd = pump_side.into();
+
+        // Pre-fill the socket receive buffer with more frames than `Stack::rx_room()`.
+        let frame = [0u8; 64];
+        for _ in 0..300 {
+            if peer.send(&frame).is_err() {
+                break;
+            }
+        }
+
+        let epoll_fd = create_epoll().unwrap();
+        epoll_add(epoll_fd.as_raw_fd(), packet_fd.as_raw_fd(), libc::EPOLLIN, TAP_TOKEN).unwrap();
+        // SAFETY: `epoll_fd` is an exclusively owned `OwnedFd`.
+        let async_epoll =
+            unsafe { AsyncFd::register_with_interest(epoll_fd, Interest::READABLE) }.unwrap();
+        let shared = Shared::new(NetworkConfig::default()).unwrap();
+        let (stop, stop_rx) = watch::channel(false);
+
+        let task =
+            tokio::spawn(run_pump("test-tap".into(), shared, packet_fd, async_epoll, stop_rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = stop.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("pump must not livelock under RX backpressure")
+            .unwrap();
     }
 }

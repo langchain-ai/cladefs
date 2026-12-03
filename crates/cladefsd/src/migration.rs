@@ -134,6 +134,43 @@ const RENEW_BOUND: Duration = Duration::from_secs(5);
 /// prepare, the target retiring its reference within [`BUCKET_BOUND`].
 const ABORT_BOUND: Duration = PREPARE_BOUND;
 
+/// How long a source waits for a best-effort cleanup `MigrateAbort` once the daemon is draining
+/// (board 15769): `specs/ephemeral` (`SourceLoses` / `TargetAbort`) guarantees safety if the abort
+/// goes undelivered, so drain must never wedge on a stuck or partitioned peer for [`ABORT_BOUND`].
+const DRAIN_ABORT_BOUND: Duration = Duration::from_millis(250);
+
+/// Status returned by control migration RPCs interrupted by daemon drain (board 15769).
+fn draining_status() -> Status {
+    Status::unavailable("draining")
+}
+
+/// Sends `MigrateAbort` for `migration` to `client`, respecting daemon drain (board 15769): waits
+/// up to [`ABORT_BOUND`] while serving, or at most [`DRAIN_ABORT_BOUND`] once `daemon` drains
+/// (`specs/ephemeral` `SourceLoses` / `TargetAbort` makes undelivered aborts safe).
+async fn abort_respecting_drain(
+    daemon: &Daemon,
+    client: &mut crate::peers::Client,
+    migration: u64,
+) -> Result<(), Status> {
+    let abort = MigrateAbortRequest { migration };
+    if crate::drain::draining(daemon) {
+        return within(DRAIN_ABORT_BOUND, client.migrate_abort(abort)).await.map(drop);
+    }
+    let mut call = std::pin::pin!(within(ABORT_BOUND, client.migrate_abort(abort)));
+    tokio::select! {
+        biased;
+        answered = &mut call => answered.map(drop),
+        () = crate::drain::started(daemon) => {
+            match tokio::time::timeout(DRAIN_ABORT_BOUND, &mut call).await {
+                Ok(answered) => answered.map(drop),
+                Err(_) => Err(Status::deadline_exceeded(format!(
+                    "no answer within {DRAIN_ABORT_BOUND:?} while draining"
+                ))),
+            }
+        }
+    }
+}
+
 /// A migration from this host under way: its target, its prepare's answer, what of each kept
 /// segment it sent, its length and the bytes it took of the disk then, and its rounds.
 ///
@@ -187,10 +224,11 @@ impl Outgoing {
         }
     }
 
-    /// Tells its target to give it up (`MigrateAbort`), within [`ABORT_BOUND`].
-    async fn abort(&self) -> Result<(), Status> {
-        let abort = MigrateAbortRequest { migration: self.migration };
-        within(ABORT_BOUND, self.client.clone().migrate_abort(abort)).await.map(drop)
+    /// Tells its target to give it up (`MigrateAbort`), within [`ABORT_BOUND`] while serving or
+    /// [`DRAIN_ABORT_BOUND`] once `daemon` drains (board 15769).
+    async fn abort(&self, daemon: &Daemon) -> Result<(), Status> {
+        let mut client = self.client.clone();
+        abort_respecting_drain(daemon, &mut client, self.migration).await
     }
 }
 
@@ -633,6 +671,9 @@ pub(super) async fn migrate_on(
     path: PathBuf,
     peer: String,
 ) -> Result<u64, Status> {
+    if crate::drain::draining(daemon) {
+        return Err(draining_status());
+    }
     let to = String::new();
     let path = crate::cells::cell_dir_key(&path);
     // Reserve the outgoing migration slot *before* checking `daemon.promotions.is_busy` (board
@@ -675,13 +716,18 @@ pub(super) async fn migrate_on(
         Errno::ENOTSUP => bucket_backed_refusal("MigrateEphemeralCell"),
         other => control_errno(other),
     })?;
+    if crate::drain::draining(daemon) {
+        return Err(draining_status());
+    }
     let migration = rand::random::<u64>() | 1;
     let (mut client, channel) = client(daemon, &peer).map_err(control_errno)?;
     let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
     let entry = {
         // Serialize journal epoch bump against `target::finish_accepted` and `target::release`
-        // (review 355 #2095, review 356 #2104).
-        let _taking = target::taking(daemon, cell).await;
+        // (review 355 #2095, review 356 #2104), without wedging drain on a held lock (board 15769).
+        let Some(_taking) = target::taking_unless_draining(daemon, cell).await else {
+            return Err(draining_status());
+        };
         let entry = local_cell::upload::blocking(|| host.entry(cell))
             .map_err(|err| {
                 log::warn!("cladefsd: the journal: {err:#}");
@@ -701,6 +747,9 @@ pub(super) async fn migrate_on(
         })?;
         entry
     };
+    if crate::drain::draining(daemon) {
+        return Err(draining_status());
+    }
     let prepare = MigratePrepareRequest {
         migration,
         tenant: cell.tenant,
@@ -719,22 +768,46 @@ pub(super) async fn migrate_on(
         bucket_backed: false,
     };
     let MigratePrepareResponse { incarnation, token } =
-        match prepare_retrying(&mut client, prepare).await {
-            Ok(prepared) => prepared,
-            Err(refused) => {
+        match prepare_retrying(daemon, &mut client, prepare).await {
+            PrepareOutcome::Prepared(prepared) => prepared,
+            PrepareOutcome::Draining { attempted } => {
+                log::info!(
+                    "cladefsd: migration {migration:x} to {peer} interrupted by daemon drain"
+                );
+                if attempted {
+                    if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
+                        log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
+                    }
+                    count(&COUNTS.aborted, 1);
+                }
+                return Err(draining_status());
+            }
+            PrepareOutcome::Refused(refused) => {
                 log::warn!("cladefsd: preparing migration {migration:x} at {peer}: {refused}");
                 // Prepared there or not, its answer lost: aborted by ID, as this host pursues it
                 // no more. Not delivered, the target gives it up as it starts, idle, or at the
                 // cell's next prepare there (specs/ephemeral, `SourceLoses`, `TargetAbort`,
                 // `supersedes`).
-                let abort = MigrateAbortRequest { migration };
-                if let Err(err) = within(ABORT_BOUND, client.migrate_abort(abort)).await {
+                if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
                     log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
                 }
                 count(&COUNTS.aborted, 1);
+                if crate::drain::draining(daemon) {
+                    return Err(draining_status());
+                }
                 return Err(control_errno(refusal(&refused)));
             }
         };
+    if crate::drain::draining(daemon) {
+        log::info!(
+            "cladefsd: migration {migration:x} to {peer} prepared after drain started; aborting"
+        );
+        if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
+            log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
+        }
+        count(&COUNTS.aborted, 1);
+        return Err(draining_status());
+    }
     count(&COUNTS.prepared, 1);
     let marker = Marker { migration, peer, incarnation, token };
     let outgoing = Arc::new(Outgoing::new(marker, (client, channel)));
@@ -775,24 +848,55 @@ fn start_rounds(
     Ok(())
 }
 
+/// Outcome of [`prepare_retrying`].
+enum PrepareOutcome {
+    Prepared(MigratePrepareResponse),
+    Refused(Status),
+    /// Stopped because the daemon began draining; `attempted` is true if at least one
+    /// `MigratePrepare` request was issued to the peer.
+    Draining {
+        attempted: bool,
+    },
+}
+
 /// Asks a target to prepare a migration, `prepare`, again with the same migration while its answer
-/// is lost, [`PREPARE_TRIES`] times at most (board 5734): the target's answer, or the last
-/// failure.
+/// is lost, [`PREPARE_TRIES`] times at most (board 5734): the target's answer, the last failure,
+/// or early exit if `daemon` begins draining (board 15769).
 async fn prepare_retrying(
+    daemon: &Daemon,
     client: &mut crate::peers::Client,
     prepare: MigratePrepareRequest,
-) -> Result<MigratePrepareResponse, Status> {
+) -> PrepareOutcome {
+    if crate::drain::draining(daemon) {
+        return PrepareOutcome::Draining { attempted: false };
+    }
     let mut tries = 0;
     loop {
+        if crate::drain::draining(daemon) {
+            return PrepareOutcome::Draining { attempted: tries > 0 };
+        }
         tries += 1;
         // Unanswered within its bound: a failure, tried again below as the others are.
-        match within(PREPARE_BOUND, client.migrate_prepare(prepare.clone())).await {
-            Ok(prepared) => return Ok(prepared),
+        let answered = tokio::select! {
+            biased;
+            () = crate::drain::started(daemon) => {
+                return PrepareOutcome::Draining { attempted: true };
+            }
+            answered = within(PREPARE_BOUND, client.migrate_prepare(prepare.clone())) => answered,
+        };
+        match answered {
+            Ok(prepared) => return PrepareOutcome::Prepared(prepared),
             Err(lost) if tries < PREPARE_TRIES && unanswered(&lost) => {
                 log::info!("cladefsd: migration {:x}'s prepare, again: {lost}", prepare.migration);
-                tokio::time::sleep(ROUND * tries).await;
+                tokio::select! {
+                    biased;
+                    () = crate::drain::started(daemon) => {
+                        return PrepareOutcome::Draining { attempted: true };
+                    }
+                    () = tokio::time::sleep(ROUND * tries) => {}
+                }
             }
-            Err(failed) => return Err(failed),
+            Err(failed) => return PrepareOutcome::Refused(failed),
         }
     }
 }
@@ -1590,7 +1694,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     let path = crate::cells::cell_dir_key(&path);
     // While its guest runs, the cell open: no hold, which an open cell refuses.
     if let Some(moving) = take_moving(daemon, &path, false).map_err(control_errno)? {
-        return abort_moving(&moving).await.map_err(control_errno);
+        return abort_moving(daemon, &moving).await.map_err(control_errno);
     }
     let check = path.clone();
     let is_bucket_backed =
@@ -1633,7 +1737,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
         // Held alone, no hand-over goes on: its hand-over failed before giving the cell up, if
         // it began, which leaves it not given up, a migration under way still.
         return match take_moving(daemon, &path, true).map_err(control_errno)? {
-            Some(moving) => abort_moving(&moving).await.map_err(control_errno),
+            Some(moving) => abort_moving(daemon, &moving).await.map_err(control_errno),
             None => Err(control_errno(Errno::ENOENT)),
         };
     };
@@ -1646,9 +1750,15 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     crate::cells::blocking(move || sync_marker(&sync_path)).await.map_err(control_errno)?;
     bucket_cell::buggify::maybe_yield("migration::abort_cleanup").await;
     // Unheard, the target may yet accept: the cell given up still, asked again.
-    if let Err(err) = outgoing.abort().await {
+    if let Err(err) = outgoing.abort(daemon).await {
         log::warn!("cladefsd: aborting migration {:x}: {err}", outgoing.migration);
+        if crate::drain::draining(daemon) {
+            return Err(draining_status());
+        }
         return Err(control_errno(Errno::ENOTCONN));
+    }
+    if crate::drain::draining(daemon) {
+        return Err(draining_status());
     }
     match ask(daemon, &host, &path, &outgoing).await {
         // Accepted before the abort: handed over, the cell the target's, which an abort answering
@@ -1680,10 +1790,10 @@ fn take_moving(
 /// Ends `moving`, a migration out of `daemon.migrations.outgoing` whose cell is not given up: its
 /// rounds stopped, its target told to give it up. Told not, the target gives it up idle, or at the
 /// cell's next prepare there: this host pursues it no more either way.
-async fn abort_moving(moving: &Outgoing) -> Result<(), Errno> {
+async fn abort_moving(daemon: &Daemon, moving: &Outgoing) -> Result<(), Errno> {
     moving.stop().await;
     let migration = moving.migration;
-    match moving.abort().await {
+    match moving.abort(daemon).await {
         Ok(()) => log::info!("cladefsd: migration {migration:x} aborted"),
         Err(err) => log::warn!("cladefsd: aborting migration {migration:x}, unheard: {err}"),
     }
@@ -2028,6 +2138,33 @@ pub(super) mod target {
     pub(crate) async fn taking(daemon: &Arc<Daemon>, child: CellId) -> Taking {
         let lock = daemon.migrations.taking.lock().unwrap().entry(child).or_default().clone();
         Taking { daemon: Arc::clone(daemon), child, held: Some(lock.lock_owned().await) }
+    }
+
+    /// Holds `child` ([`Taking`]) unless `daemon` is draining or begins draining while waiting
+    /// (board 15769): cleans up the per-cell lock entry on early exit or cancellation.
+    pub(super) async fn taking_unless_draining(
+        daemon: &Arc<Daemon>,
+        child: CellId,
+    ) -> Option<Taking> {
+        if crate::drain::draining(daemon) {
+            return None;
+        }
+        // Declare `guard` before `lock` so `lock` (and its `lock_owned` future) drops before
+        // `Taking::drop` checks `Arc::strong_count == 1` on early exit or cancellation.
+        let mut guard = Taking { daemon: Arc::clone(daemon), child, held: None };
+        let lock = daemon.migrations.taking.lock().unwrap().entry(child).or_default().clone();
+        tokio::select! {
+            biased;
+            () = crate::drain::started(daemon) => None,
+            held = lock.lock_owned() => {
+                if crate::drain::draining(daemon) {
+                    drop(held);
+                    return None;
+                }
+                guard.held = Some(held);
+                Some(guard)
+            }
+        }
     }
 
     impl Drop for Taking {
@@ -7354,6 +7491,198 @@ pub(super) mod target {
                 res_matching,
                 "review 402 #2455: moved_before retry with matching manifest must be accepted"
             );
+        }
+
+        /// Board 15769: `SIGTERM` drain must not wedge on `daemon.calls_work` when `migrate_on`
+        /// is blocked in `MigratePrepare` (and subsequent cleanup `MigrateAbort`) against a
+        /// stalled peer.
+        #[cfg(not(madsim))]
+        #[test]
+        fn migrate_on_unblocks_drain_when_prepare_and_abort_stall() {
+            struct StalledPeer {
+                prepare_entered: Arc<tokio::sync::Notify>,
+            }
+
+            #[tonic::async_trait]
+            impl crate::peers::proto::peer_server::Peer for StalledPeer {
+                async fn migrate_prepare(
+                    &self,
+                    _request: tonic::Request<MigratePrepareRequest>,
+                ) -> Result<tonic::Response<MigratePrepareResponse>, Status> {
+                    self.prepare_entered.notify_one();
+                    std::future::pending().await
+                }
+
+                async fn migrate_file(
+                    &self,
+                    _request: tonic::Request<MigrateFileRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateFileResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn migrate_hand_over(
+                    &self,
+                    _request: tonic::Request<MigrateHandOverRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateHandOverResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn migrate_abort(
+                    &self,
+                    _request: tonic::Request<MigrateAbortRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateAbortResponse>, Status>
+                {
+                    // Stall cleanup `MigrateAbort` as well so this proves drain does not wait
+                    // `ABORT_BOUND` (45s) on a wedged peer.
+                    std::future::pending().await
+                }
+
+                async fn migrate_renew(
+                    &self,
+                    _request: tonic::Request<MigrateRenewRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateRenewResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn migrate_release(
+                    &self,
+                    _request: tonic::Request<MigrateReleaseRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateReleaseResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn get_part(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::GetPartRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::GetPartResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+            }
+
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+
+            let child = CellId { tenant: 1, id: 701 };
+            let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
+            let cell_path = root.join("stalled-migrate-cell");
+            std::fs::create_dir_all(&cell_path).unwrap();
+            let store_bytes = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            );
+            std::fs::write(cell_path.join(local_cell::DESCRIPTION), store_bytes).unwrap();
+            std::fs::write(
+                cell_path.join(local_cell::LOCAL_CHECKPOINT),
+                make_checkpoint_bytes(child, origin),
+            )
+            .unwrap();
+            host.note(&Entry {
+                child,
+                path: cell_path.clone(),
+                origin,
+                bucket: "memory:///cells".into(),
+                epoch: 1,
+                migrating: None,
+            })
+            .unwrap();
+
+            let tls_dir = std::env::var_os("CLADEFSD_PEER_TLS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../cladefs/tests/peer-tls")
+                });
+            let ca = tonic::transport::Certificate::from_pem(
+                std::fs::read(tls_dir.join("ca.crt")).unwrap(),
+            );
+            let identity = tonic::transport::Identity::from_pem(
+                std::fs::read(tls_dir.join("peer.crt")).unwrap(),
+                std::fs::read(tls_dir.join("peer.key")).unwrap(),
+            );
+            let server_tls =
+                tonic::transport::ServerTlsConfig::new().identity(identity).client_ca_root(ca);
+
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer_addr = listener.local_addr().unwrap().to_string();
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                let prepare_entered = Arc::new(tokio::sync::Notify::new());
+                let server_task = tokio::spawn({
+                    let prepare_entered = Arc::clone(&prepare_entered);
+                    async move {
+                        let _ = tonic::transport::Server::builder()
+                            .tls_config(server_tls)
+                            .unwrap()
+                            .add_service(crate::peers::proto::peer_server::PeerServer::new(
+                                StalledPeer { prepare_entered },
+                            ))
+                            .serve_with_incoming(incoming)
+                            .await;
+                    }
+                });
+
+                // Hold `daemon.calls_work` exactly as `control::Drained` does for
+                // `MigrateEphemeralCell`.
+                let call = daemon.calls_work.begin(&daemon).expect("daemon must not be draining");
+                let migrate_task = tokio::spawn({
+                    let daemon = Arc::clone(&daemon);
+                    let cell_path = cell_path.clone();
+                    async move {
+                        let result = super::super::migrate_on(&daemon, cell_path, peer_addr).await;
+                        drop(call);
+                        result
+                    }
+                });
+
+                tokio::time::timeout(Duration::from_secs(5), prepare_entered.notified())
+                    .await
+                    .expect("migrate_on should reach the stalled MigratePrepare peer");
+
+                let drain_started = std::time::Instant::now();
+                let drained = daemon.drain(Duration::from_secs(2)).await;
+                let elapsed = drain_started.elapsed();
+                assert_eq!(
+                    drained,
+                    Ok(()),
+                    "board 15769: drain must succeed promptly instead of wedging on stalled \
+                     MigratePrepare/MigrateAbort"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "board 15769: drain took {elapsed:?}, expected well under 2s"
+                );
+
+                let migrate_err = migrate_task
+                    .await
+                    .unwrap()
+                    .expect_err("migrate_on interrupted by drain must return Unavailable");
+                assert_eq!(migrate_err.code(), tonic::Code::Unavailable, "{migrate_err:?}");
+                assert_eq!(migrate_err.message(), "draining");
+                assert!(
+                    daemon.migrations.outgoing.lock().unwrap().is_empty(),
+                    "Reserved guard must remove Underway::Preparing on drain exit"
+                );
+
+                // Calling `migrate_on` once already draining must return `Unavailable("draining")`
+                // immediately without touching the peer.
+                let fast_err =
+                    super::super::migrate_on(&daemon, cell_path.clone(), "127.0.0.1:1".into())
+                        .await
+                        .expect_err("migrate_on on draining daemon must fail immediately");
+                assert_eq!(fast_err.code(), tonic::Code::Unavailable, "{fast_err:?}");
+                assert_eq!(fast_err.message(), "draining");
+
+                server_task.abort();
+            });
         }
     }
 }

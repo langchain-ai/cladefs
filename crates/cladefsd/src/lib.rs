@@ -155,8 +155,10 @@ use std::sync::Arc;
 pub use cladefs_fs::import::{DiskFs, DiskImportOptions};
 pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
 #[cfg(not(madsim))]
-pub use control::serve_control;
+pub use control::{ServedMemory, serve_control};
 pub use daemon::Daemon;
+#[cfg(not(madsim))]
+pub use daemon::VmSocketGuard;
 pub use device::DaemonDevice;
 pub use http::Pages;
 #[cfg(not(madsim))]

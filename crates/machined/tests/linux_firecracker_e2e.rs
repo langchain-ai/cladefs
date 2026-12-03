@@ -77,8 +77,22 @@ fn b64_encode(input: &[u8]) -> String {
 }
 
 fn linux_live_assets() -> Option<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
+    let required =
+        std::env::var_os("CLADEFS_REQUIRE_MACHINED_E2E").is_some_and(|v| v != "0" && !v.is_empty());
+    let any_set = std::env::var_os("CLADEFS_FIRECRACKER").is_some()
+        || std::env::var_os("CLADEFS_GUEST_KERNEL").is_some()
+        || std::env::var_os("CLADEFS_LINUX_ROOTFS").is_some();
+    let must_run = required || any_set;
+
+    let fail_or_skip = |msg: &str| {
+        if must_run {
+            panic!("required Linux Firecracker E2E fixture missing: {msg}");
+        }
+        eprintln!("skipping: {msg}");
+    };
+
     if !Path::new("/dev/kvm").exists() {
-        eprintln!("skipping: /dev/kvm not available");
+        fail_or_skip("/dev/kvm not available");
         return None;
     }
     let fc = std::env::var_os("CLADEFS_FIRECRACKER")
@@ -86,19 +100,19 @@ fn linux_live_assets() -> Option<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
         .filter(|p| p.is_file())
         .or_else(|| machined::Config::default_helper().ok().filter(|p| p.is_file()));
     let Some(fc) = fc else {
-        eprintln!("skipping: no Firecracker binary (set CLADEFS_FIRECRACKER)");
+        fail_or_skip("no Firecracker binary (set CLADEFS_FIRECRACKER)");
         return None;
     };
     let Some(kernel) =
         std::env::var_os("CLADEFS_GUEST_KERNEL").map(PathBuf::from).filter(|p| p.is_file())
     else {
-        eprintln!("skipping: no guest vmlinux (set CLADEFS_GUEST_KERNEL)");
+        fail_or_skip("no guest vmlinux (set CLADEFS_GUEST_KERNEL)");
         return None;
     };
     let Some(rootfs) =
         std::env::var_os("CLADEFS_LINUX_ROOTFS").map(PathBuf::from).filter(|p| p.exists())
     else {
-        eprintln!("skipping: no Linux rootfs dir/tar (set CLADEFS_LINUX_ROOTFS)");
+        fail_or_skip("no Linux rootfs dir/tar (set CLADEFS_LINUX_ROOTFS)");
         return None;
     };
     let initramfs =
@@ -127,6 +141,7 @@ async fn linux_firecracker_e2e_dax_cgroup_net_and_cold_park() {
         helper: fc,
         state,
         cgroup_base: None,
+        allow_ungoverned_cgroup: false,
     })
     .await
     .unwrap();
@@ -240,12 +255,15 @@ done
         ..Default::default()
     };
 
+    // Use a name containing both `_` and `.` (valid in machined.proto, invalid as a raw
+    // Firecracker --id) to verify internal Firecracker instance-ID decoupling (#2835).
+    let vm1_name = "fc_1.test";
     client
-        .create_machine(proto::CreateMachineRequest { name: "fc1".into(), spec: Some(spec) })
+        .create_machine(proto::CreateMachineRequest { name: vm1_name.into(), spec: Some(spec) })
         .await
         .unwrap();
     let started = client
-        .start_machine(proto::StartMachineRequest { name: "fc1".into() })
+        .start_machine(proto::StartMachineRequest { name: vm1_name.into() })
         .await
         .unwrap()
         .into_inner()
@@ -275,7 +293,7 @@ done
         }
     }
 
-    let text = console_has(&mut client, "fc1", "MACHINED_READY").await;
+    let text = console_has(&mut client, vm1_name, "MACHINED_READY").await;
     let tail = &text[text.len().saturating_sub(4096)..];
     assert!(tail.contains("dax=always"), "expected XFS-DAX root mount:\n{tail}");
     assert!(tail.contains("0x0005"), "expected virtio-balloon device:\n{tail}");
@@ -285,7 +303,7 @@ done
 
     // Cold-park cycle: Pause -> Snapshot (to memory cell) -> Delete (0 bytes RAM) -> Restore!
     let paused = client
-        .pause_machine(proto::PauseMachineRequest { name: "fc1".into() })
+        .pause_machine(proto::PauseMachineRequest { name: vm1_name.into() })
         .await
         .unwrap()
         .into_inner()
@@ -296,7 +314,7 @@ done
     let snap_path = dir.path().join("fc1.state");
     let snap = client
         .snapshot_machine(proto::SnapshotMachineRequest {
-            name: "fc1".into(),
+            name: vm1_name.into(),
             snapshot_path: snap_path.to_string_lossy().into_owned(),
             memory_path: String::new(),
             for_migration: false,
@@ -311,7 +329,7 @@ done
 
     // Delete original VM completely (frees 100% of host RAM).
     client
-        .delete_machine(proto::DeleteMachineRequest { name: "fc1".into(), force: true })
+        .delete_machine(proto::DeleteMachineRequest { name: vm1_name.into(), force: true })
         .await
         .unwrap();
 
@@ -337,6 +355,54 @@ done
     })
     .await
     .unwrap();
+
+    // Restoring a networked snapshot WITHOUT a network policy must be rejected (#2827).
+    let no_net_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc2-nonet".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: restore_mem_sock.to_string_lossy().into_owned(),
+            root: None,
+            network: None,
+            vsock_listen_ports: vec![],
+            labels: Default::default(),
+            resume: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(no_net_err.code(), tonic::Code::InvalidArgument);
+
+    // Tampering with cpu_fingerprint in the snapshot metadata must be rejected (#2838).
+    let meta_path = PathBuf::from(format!("{}.machined-meta.json", snap_path.display()));
+    let orig_meta = std::fs::read(&meta_path).unwrap();
+    let mut bad_meta: serde_json::Value = serde_json::from_slice(&orig_meta).unwrap();
+    bad_meta["cpu_fingerprint"] = serde_json::json!("linux-x86_64:vendor_id=MismatchCPU");
+    std::fs::write(&meta_path, serde_json::to_vec(&bad_meta).unwrap()).unwrap();
+    let bad_fp_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc2-badfp".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: restore_mem_sock.to_string_lossy().into_owned(),
+            root: None,
+            network: Some(proto::Network {
+                egress: vec![proto::EgressRule {
+                    action: proto::EgressAction::Allow.into(),
+                    host: "127.0.0.1".into(),
+                    first_port: u32::from(allowed_port),
+                    last_port: u32::from(allowed_port),
+                }],
+                ..Default::default()
+            }),
+            vsock_listen_ports: vec![],
+            labels: Default::default(),
+            resume: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_fp_err.code(), tonic::Code::FailedPrecondition);
+    std::fs::write(&meta_path, &orig_meta).unwrap();
 
     let restored = client
         .restore_machine(proto::RestoreMachineRequest {
@@ -366,6 +432,12 @@ done
     assert_eq!(restored.status.unwrap().state(), proto::MachineState::Running);
     assert_ne!(restored.pid, 0);
     assert_ne!(restored.pid, started.pid);
+    // Verify GetMachine / RestoreMachine report the actual restored hardware and root (#2836).
+    let restored_spec = restored.spec.unwrap();
+    assert_eq!(restored_spec.vcpus, 2);
+    assert_eq!(restored_spec.memory_bytes, mem_bytes);
+    assert_eq!(restored_spec.root, Some(root_cell));
+    assert!(restored_spec.balloon);
 
     // Verify restored VM is alive and retained BOTH in-RAM state (/tmp/ram_marker) and disk state!
     let restored_console =

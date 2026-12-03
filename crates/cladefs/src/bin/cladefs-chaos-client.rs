@@ -698,10 +698,26 @@ mod linux_main {
         Ok(AgentConfig { listen, control_sock, vms_sock, data_root })
     }
 
+    fn detect_home_bucket() -> String {
+        std::env::var("CLADEFSD_BUCKET")
+            .ok()
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                let without_scheme = trimmed
+                    .strip_prefix("s3://")
+                    .or_else(|| trimmed.strip_prefix("S3://"))
+                    .unwrap_or(trimmed);
+                let bucket = without_scheme.split('/').next().unwrap_or("").trim();
+                if bucket.is_empty() { None } else { Some(bucket.to_owned()) }
+            })
+            .unwrap_or_else(|| "cladefs".to_owned())
+    }
+
     struct AgentState {
         control_sock: PathBuf,
         vms_sock: PathBuf,
         _data_root: PathBuf,
+        home_bucket: String,
         control_client: Mutex<Option<CladefsdClient<Channel>>>,
         open_cells: Mutex<HashMap<(u64, u64), Arc<CellClient>>>,
         cell_io_locks: Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>,
@@ -716,6 +732,7 @@ mod linux_main {
                 control_sock: cfg.control_sock.clone(),
                 vms_sock: cfg.vms_sock.clone(),
                 _data_root: cfg.data_root.clone(),
+                home_bucket: detect_home_bucket(),
                 control_client: Mutex::new(None),
                 open_cells: Mutex::new(HashMap::new()),
                 cell_io_locks: Mutex::new(HashMap::new()),
@@ -948,7 +965,7 @@ mod linux_main {
         )
         .await
         {
-            Ok(Ok(_)) => json!({ "ok": true, "status": "ok" }),
+            Ok(Ok(_)) => json!({ "ok": true, "status": "ok", "bucket": state.home_bucket }),
             Ok(Err(status)) => {
                 if is_transport_status(&status) {
                     state.invalidate_control().await;
@@ -1008,6 +1025,7 @@ mod linux_main {
                         "cell": cid.id,
                         "cell_str": cid.to_string(),
                         "capacity": cap,
+                        "bucket": state.home_bucket,
                     })
                 }
                 Ok(Err(err)) => classify_cladefs_error("CreateCell(vms)", &err),
@@ -1040,6 +1058,7 @@ mod linux_main {
                     "cell": r.cell,
                     "cell_str": cid.to_string(),
                     "capacity": capacity,
+                    "bucket": state.home_bucket,
                 })
             }
             Ok(Err(status)) => {
@@ -1277,6 +1296,7 @@ mod linux_main {
                     "cell": r.cell,
                     "cell_str": cid.to_string(),
                     "ephemeral": ephemeral,
+                    "bucket": state.home_bucket,
                 })
             }
             Ok(Err(status)) => {
@@ -1417,15 +1437,11 @@ mod linux_main {
             }
 
             let mut next_manifest = manifest.clone();
-            if free_old && next_manifest.live_count() > 24 {
-                if let Some((old_owner, old_seq)) = next_manifest.pop_oldest() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        client.free_async(ExtentId { cell: old_owner, sequence: old_seq }),
-                    )
-                    .await;
-                }
-            }
+            let to_free = if free_old && next_manifest.live_count() > 24 {
+                next_manifest.pop_oldest()
+            } else {
+                None
+            };
             next_manifest.append_extent(client.cell(), seq, blocks, seed);
             let encoded = next_manifest.encode();
             let commit_mode = if uploaded && (i + 1 == count || count == 1) {
@@ -1440,6 +1456,17 @@ mod linux_main {
             .await;
             match commit_res {
                 Ok(Ok(())) => {
+                    // Free the retired extent only AFTER the new root stops referencing it;
+                    // `LocalCell::free` removes the extent from uncommitted in-memory state
+                    // immediately, so freeing before a failed `commit` would leave the old root
+                    // pointing at an already-freed extent on the same open handle.
+                    if let Some((old_owner, old_seq)) = to_free {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            client.free_async(ExtentId { cell: old_owner, sequence: old_seq }),
+                        )
+                        .await;
+                    }
                     manifest = next_manifest;
                     last_seq = seq;
                     last_hash = h;
@@ -1840,7 +1867,13 @@ mod linux_main {
                 {
                     Ok(Ok(resp)) => {
                         let r = resp.into_inner();
-                        json!({ "ok": true, "phase": "prepare", "tenant": r.tenant, "cell": r.cell })
+                        json!({
+                            "ok": true,
+                            "phase": "prepare",
+                            "tenant": r.tenant,
+                            "cell": r.cell,
+                            "bucket": state.home_bucket,
+                        })
                     }
                     Ok(Err(status)) => {
                         if is_transport_status(&status) {
@@ -1902,6 +1935,7 @@ mod linux_main {
                             "phase": "promote",
                             "tenant": r.tenant,
                             "cell": r.cell,
+                            "bucket": state.home_bucket,
                             "segments_uploaded": r.segments_uploaded,
                             "extents_uploaded": r.extents_uploaded,
                             "bytes_uploaded": r.bytes_uploaded,
@@ -3122,22 +3156,23 @@ mod linux_main {
             }
         };
         let run = 0u64..(seed_pages * ps);
-        let pages = match mem_proto::write_private(&priv_file, std::slice::from_ref(&run), ps, |run| {
-            // SAFETY: `run` lies inside `0..ram_bytes` of our exclusively owned `ram_base`.
-            unsafe {
-                std::slice::from_raw_parts(
-                    ram_base.as_ptr().add(run.start as usize),
-                    (run.end - run.start) as usize,
-                )
-            }
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-                let _ = reader_thread.join();
-                return transient_reply(format!("eager_seed write_private: {e}"));
-            }
-        };
+        let pages =
+            match mem_proto::write_private(&priv_file, std::slice::from_ref(&run), ps, |run| {
+                // SAFETY: `run` lies inside `0..ram_bytes` of our exclusively owned `ram_base`.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        ram_base.as_ptr().add(run.start as usize),
+                        (run.end - run.start) as usize,
+                    )
+                }
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                    let _ = reader_thread.join();
+                    return transient_reply(format!("eager_seed write_private: {e}"));
+                }
+            };
 
         let send_res = {
             let _guard = vmm.send_lock.lock().expect("send_lock");
@@ -3594,7 +3629,9 @@ mod linux_main {
                 let (_, _, st) = match fdisk_recv(&mut gs) {
                     Ok(r) => r,
                     Err(e) => {
-                        return transient_reply(format!("fdisk_uffd base COMMIT_DIRTY recv: {e:#}"));
+                        return transient_reply(format!(
+                            "fdisk_uffd base COMMIT_DIRTY recv: {e:#}"
+                        ));
                     }
                 };
                 if st != 0 {
@@ -3915,7 +3952,9 @@ mod linux_main {
                     | ToVmm::CommitQueueState { .. },
                     _,
                 )) => {}
-                Err(e) => return transient_reply(format!("verify_post_resize handshake recv: {e}")),
+                Err(e) => {
+                    return transient_reply(format!("verify_post_resize handshake recv: {e}"));
+                }
             }
         }
         let vmm_reader = Arc::clone(&vmm);
@@ -3933,7 +3972,9 @@ mod linux_main {
             let cid = CellId { tenant, id: cell };
             let cell_client = match CellClient::connect_cell(Path::new(vms_sock), cid) {
                 Ok(c) => c,
-                Err(e) => return transient_reply(format!("verify_post_resize connect_cell: {e:#}")),
+                Err(e) => {
+                    return transient_reply(format!("verify_post_resize connect_cell: {e:#}"));
+                }
             };
             let listener = match UnixListener::bind(stream_sock) {
                 Ok(l) => l,
@@ -4745,9 +4786,15 @@ mod linux_main {
                         let v_ssock = PathBuf::from(format!("/tmp/chaos-dvstr-{pid}-{uniq}.sock"));
                         let _ = std::fs::remove_file(&v_msock);
                         let _ = std::fs::remove_file(&v_ssock);
-                        if serve_memory_with_retry(state, &mut control, vr.tenant, vr.cell, &v_msock)
-                            .await
-                            .is_ok()
+                        if serve_memory_with_retry(
+                            state,
+                            &mut control,
+                            vr.tenant,
+                            vr.cell,
+                            &v_msock,
+                        )
+                        .await
+                        .is_ok()
                         {
                             let vspec = json!({
                                 "mode": "fdisk_verify_post_resize",
@@ -5296,6 +5343,7 @@ mod linux_main {
     struct SharedModel {
         suite: String,
         hosts: [String; 2],
+        host_buckets: [String; 2],
         cells: Vec<TrackedCell>,
         ephemerals: Vec<EphemeralCell>,
         next_token: u64,
@@ -5334,7 +5382,14 @@ mod linux_main {
                     fdisk_lock: Arc::new(tokio::sync::Mutex::new(())),
                 })
                 .collect();
-            Self { suite: suite_name, hosts, cells, ephemerals: Vec::new(), next_token: 10 }
+            Self {
+                suite: suite_name,
+                hosts,
+                host_buckets: ["cladefs".to_owned(), "cladefs".to_owned()],
+                cells,
+                ephemerals: Vec::new(),
+                next_token: 10,
+            }
         }
 
         fn alloc_token(&mut self) -> u64 {
@@ -5349,7 +5404,8 @@ mod linux_main {
                 .iter()
                 .filter_map(|c| {
                     let (tenant, cell) = c.cladefs_id?;
-                    let cell_id = format!("{}/{}", base32_id::Short(tenant), base32_id::Short(cell));
+                    let cell_id =
+                        format!("{}/{}", base32_id::Short(tenant), base32_id::Short(cell));
                     Some(json!({
                         "id": cell_id,
                         "logical_id": c.logical_id,
@@ -5504,6 +5560,9 @@ mod linux_main {
                     .await
                 {
                     ready[h] = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                    if let Some(b) = req_str(&resp, "bucket") {
+                        tmp_ctx.model.lock().await.host_buckets[h] = b.to_owned();
+                    }
                 }
             }
             if ready[0] && ready[1] {
@@ -5662,10 +5721,13 @@ mod linux_main {
             {
                 let tenant = req_u64(&resp, "tenant", 0);
                 let cell = req_u64(&resp, "cell", 0);
+                let resp_bucket = req_str(&resp, "bucket").map(str::to_owned);
                 if cell != 0 {
                     let mut m = ctx.model.lock().await;
+                    let bucket = resp_bucket.unwrap_or_else(|| m.host_buckets[host_idx].clone());
                     let c = &mut m.cells[idx];
                     c.cladefs_id = Some((tenant, cell));
+                    c.bucket = bucket;
                     c.owner_host_idx = host_idx;
                     c.deleted = false;
                     c.expected_min_size = cap;
@@ -5743,12 +5805,15 @@ mod linux_main {
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             let tenant = req_u64(&resp, "tenant", 0);
             let cell = req_u64(&resp, "cell", 0);
+            let resp_bucket = req_str(&resp, "bucket").map(str::to_owned);
             if cell != 0 {
                 let mut m = ctx.model.lock().await;
                 let tok = m.alloc_token();
+                let bucket = resp_bucket.unwrap_or_else(|| m.host_buckets[host_idx].clone());
                 let c = &mut m.cells[slot_idx];
                 if c.cladefs_id.is_none() || c.deleted {
                     c.cladefs_id = Some((tenant, cell));
+                    c.bucket = bucket;
                     c.deleted = false;
                     c.owner_host_idx = host_idx;
                     c.owner_gen += 1;

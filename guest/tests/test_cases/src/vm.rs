@@ -520,10 +520,23 @@ impl Vm {
         }
     }
 
-    /// A path for the API socket of the VM `name` of this process: in the temporary directory, as a
-    /// socket's path is short (SUN_LEN), and a test's directory, named after its case, may not be.
+    /// A unique path for the API socket of the VM `name` of this process: in the temporary
+    /// directory, as a socket's path is short (SUN_LEN), and qualified by PID, per-process run
+    /// token, and monotonic call sequence so PID reuse across runs or repeated spawns in one test
+    /// never collide with a stale socket (board 14649).
     pub fn api_socket(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cladefs-{}-{name}.api", std::process::id()))
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUN: OnceLock<u32> = OnceLock::new();
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let run = *RUN.get_or_init(|| {
+            let nanos =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id().rotate_left(13)
+        });
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("cladefs-{}-{run:08x}-{seq}-{name}.api", std::process::id()))
     }
 
     /// Boots the guest as [`Vm::enter`] does, but in a Firecracker the test drives through its
@@ -797,9 +810,51 @@ impl Vm {
 
 /// A Firecracker process a test drives through its API (TASK-39.1): its console in
 /// `<name>.console.txt` and its log in `<name>.log`, in the test's directory.
+/// Exclusive in-process reservation of a Firecracker API socket pathname so two concurrent spawns
+/// on the same caller-supplied path cannot both pass stale-socket cleanup or adopt each other's
+/// socket (board 14649, review 439 #2800).
+struct ApiSocketGuard(PathBuf);
+
+impl ApiSocketGuard {
+    fn acquire(api: &Path) -> anyhow::Result<Self> {
+        let key = api.to_path_buf();
+        let mut guard =
+            active_api_sockets().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure!(
+            guard.insert(key.clone()),
+            "Firecracker API socket {} is already reserved by an active handle in this process",
+            api.display()
+        );
+        Ok(Self(key))
+    }
+}
+
+impl Drop for ApiSocketGuard {
+    fn drop(&mut self) {
+        active_api_sockets()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+fn active_api_sockets() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 pub struct Firecracker {
     child: std::process::Child,
     api: PathBuf,
+    /// `(dev, ino)` of the Unix domain socket confirmed bound by this Firecracker instance once
+    /// `UnixStream::connect(api)` succeeds while `self.child` is still alive, so teardown unlinks
+    /// only the socket we owned and never a replacement path or an unbound path after spawn
+    /// failure (board 14649, review 437 #2769, review 439 #2800).
+    api_inode: Option<(u64, u64)>,
+    /// Held until after `remove_owned_api_socket` completes in `wait`/`kill`/`Drop`.
+    api_guard: Option<ApiSocketGuard>,
     console: PathBuf,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
@@ -823,6 +878,8 @@ impl Firecracker {
         config: Option<&Path>,
         cpus: &[usize],
     ) -> anyhow::Result<Self> {
+        let api_guard = ApiSocketGuard::acquire(api)?;
+        clean_stale_api_socket(api)?;
         let mut args: Vec<std::ffi::OsString> = vec!["--api-sock".into(), api.into()];
         let mut written = Vec::new();
         if let Some(config) = config {
@@ -834,10 +891,24 @@ impl Firecracker {
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = Self::console_path(dir, name);
         let child = spawn(&args, &console, cpus, &written)?;
-        let this = Self { child, api: api.to_owned(), console, loops: Vec::new(), memory: None };
+        let mut this = Self {
+            child,
+            api: api.to_owned(),
+            api_inode: None,
+            api_guard: Some(api_guard),
+            console,
+            loops: Vec::new(),
+            memory: None,
+        };
         // Once it listens.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::os::unix::net::UnixStream::connect(api).is_err() {
+            if let Some(status) = this.child.try_wait()? {
+                anyhow::bail!(
+                    "Firecracker exited {status} before its API at {} came up",
+                    api.display()
+                );
+            }
             ensure!(
                 std::time::Instant::now() < deadline,
                 "Firecracker's API at {} never came up",
@@ -845,6 +916,15 @@ impl Firecracker {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // Verify our child is still running before adopting `api`'s inode so a child that failed
+        // to bind never adopts a competing external listener's socket (review 439 #2800).
+        if let Some(status) = this.child.try_wait()? {
+            anyhow::bail!(
+                "Firecracker exited {status} while another listener answered at {}",
+                api.display()
+            );
+        }
+        this.api_inode = socket_inode(api)?;
         Ok(this)
     }
 
@@ -1040,16 +1120,99 @@ impl Firecracker {
         }
     }
 
-    /// Waits for the VM to end, and returns its exit status and its console.
-    pub fn wait(mut self) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {
-        Ok((self.child.wait()?, self.console))
+    /// Removes `self.api` at most once and ONLY if it still refers to the same `(dev, ino)` Unix
+    /// domain socket confirmed owned by this `Firecracker` instance, then releases any in-process
+    /// path reservation guard (board 14649, review 437 #2769, review 439 #2800).
+    fn remove_owned_api_socket(&mut self) -> std::io::Result<()> {
+        let _guard = self.api_guard.take();
+        let Some(owned) = self.api_inode.take() else {
+            return Ok(());
+        };
+        if socket_inode(&self.api)? != Some(owned) {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.api) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
-    /// Ends the VM, at once, and returns its console.
+    /// Waits for the VM to end, removes its owned API socket, and returns its exit status and
+    /// console.
+    pub fn wait(mut self) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {
+        let status = self.child.wait()?;
+        self.remove_owned_api_socket()
+            .with_context(|| format!("removing API socket {}", self.api.display()))?;
+        Ok((status, std::mem::take(&mut self.console)))
+    }
+
+    /// Ends the VM at once, removes its owned API socket, and returns its console.
     pub fn kill(mut self) -> anyhow::Result<PathBuf> {
         self.child.kill()?;
         self.child.wait()?;
-        Ok(self.console)
+        self.remove_owned_api_socket()
+            .with_context(|| format!("removing API socket {}", self.api.display()))?;
+        Ok(std::mem::take(&mut self.console))
+    }
+}
+
+impl Drop for Firecracker {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = self.remove_owned_api_socket();
+    }
+}
+
+/// Returns `Ok(Some((dev, ino)))` if `path` currently refers (without following symlinks) to a
+/// Unix domain socket, or `Ok(None)` if absent or not a socket.
+fn socket_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes a stale (non-listening) Unix domain socket at `api` before spawning Firecracker so a
+/// leftover socket from a crashed run cannot trigger `FailedToBindSocket`, while refusing to
+/// unlink an active listener or non-socket file (board 14649).
+fn clean_stale_api_socket(api: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let meta = match std::fs::symlink_metadata(api) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting API socket {}", api.display()));
+        }
+    };
+    ensure!(
+        meta.file_type().is_socket(),
+        "refusing to remove non-socket path at Firecracker API {}",
+        api.display()
+    );
+    match std::os::unix::net::UnixStream::connect(api) {
+        Ok(_) => anyhow::bail!("Firecracker API socket {} is already in use", api.display()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            match std::fs::remove_file(api) {
+                Ok(()) => Ok(()),
+                Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(rm) => {
+                    Err(rm).with_context(|| format!("removing stale API socket {}", api.display()))
+                }
+            }
+        }
+        Err(err) => Err(err).with_context(|| format!("probing API socket {}", api.display())),
     }
 }
 
@@ -1590,7 +1753,15 @@ mod tests {
         let console = dir.join(format!("{}.console.txt", program[0]));
         std::fs::write(&console, "the guest's panic\n").unwrap();
         let child = std::process::Command::new(program[0]).args(&program[1..]).spawn().unwrap();
-        Firecracker { child, api: dir.join("api"), console, loops: Vec::new(), memory: None }
+        Firecracker {
+            child,
+            api: dir.join("api"),
+            api_inode: None,
+            api_guard: None,
+            console,
+            loops: Vec::new(),
+            memory: None,
+        }
     }
 
     /// TASK-79.59: a VM that exits before its guest connects is an error at once, which names its
@@ -1626,6 +1797,80 @@ mod tests {
         accepted.read_exact(&mut said).unwrap();
         assert_eq!(&said, b"ready\n");
         running.kill().unwrap();
+    }
+
+    /// Board 14649: `Vm::api_socket` produces distinct paths per call that fit `SUN_LEN`,
+    /// `clean_stale_api_socket` removes dead sockets while refusing live listeners, and dropping
+    /// or waiting on `Firecracker` removes its API socket file.
+    #[test]
+    fn api_sockets_are_unique_and_cleaned_up() {
+        let first = Vm::api_socket("vm");
+        let second = Vm::api_socket("vm");
+        assert_ne!(first, second, "repeated Vm::api_socket calls must produce distinct paths");
+        assert!(
+            first.as_os_str().len() < 100 && second.as_os_str().len() < 100,
+            "API socket paths must stay comfortably under SUN_LEN: {}, {}",
+            first.display(),
+            second.display()
+        );
+
+        let dir = tempfile::Builder::new().prefix("fc-api").tempdir().unwrap();
+        let live_path = dir.path().join("live.api");
+        let listener = UnixListener::bind(&live_path).unwrap();
+        assert!(
+            clean_stale_api_socket(&live_path).is_err(),
+            "clean_stale_api_socket must refuse an active listening socket"
+        );
+        assert!(live_path.exists(), "live socket must not be unlinked");
+
+        // Dropping the listener leaves a stale (ConnectionRefused) socket on disk.
+        drop(listener);
+        assert!(live_path.exists());
+        clean_stale_api_socket(&live_path).unwrap();
+        assert!(!live_path.exists(), "stale socket must be removed before spawning Firecracker");
+
+        // Regular files must not be removed by `clean_stale_api_socket`.
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"keep").unwrap();
+        assert!(clean_stale_api_socket(&regular).is_err());
+        assert!(regular.exists());
+
+        // Dropping a `Firecracker` handle kills any live child and removes its owned API socket.
+        let mut dropped = firecracker(dir.path(), &["sleep", "60"]);
+        let drop_api = dir.path().join("drop.api");
+        drop(UnixListener::bind(&drop_api).unwrap());
+        dropped.api = drop_api.clone();
+        dropped.api_inode = socket_inode(&drop_api).unwrap();
+        assert!(drop_api.exists());
+        drop(dropped);
+        assert!(!drop_api.exists(), "Drop for Firecracker must remove its owned API socket");
+
+        // `Firecracker::wait` also removes its owned API socket.
+        let mut waited = firecracker(dir.path(), &["true"]);
+        let wait_api = dir.path().join("wait.api");
+        drop(UnixListener::bind(&wait_api).unwrap());
+        waited.api = wait_api.clone();
+        waited.api_inode = socket_inode(&wait_api).unwrap();
+        let (status, _) = waited.wait().unwrap();
+        assert!(status.success());
+        assert!(!wait_api.exists(), "Firecracker::wait must remove its owned API socket");
+
+        // Review 437 #2769: if the socket path is replaced by another socket (different inode)
+        // before teardown, or if the handle never owned a socket, teardown must NOT unlink it.
+        let mut replaced = firecracker(dir.path(), &["true"]);
+        let replaced_api = dir.path().join("replaced.api");
+        drop(UnixListener::bind(&replaced_api).unwrap());
+        replaced.api = replaced_api.clone();
+        replaced.api_inode = socket_inode(&replaced_api).unwrap();
+        std::fs::remove_file(&replaced_api).unwrap();
+        let replacement_listener = UnixListener::bind(&replaced_api).unwrap();
+        let _ = replaced.wait().unwrap();
+        assert!(
+            replaced_api.exists(),
+            "teardown must not unlink a replacement socket with a different inode"
+        );
+        drop(replacement_listener);
+        let _ = std::fs::remove_file(&replaced_api);
     }
     /// cladefs: the kernel's lines that came out in the midst of the agent's output go, the output
     /// whole again around them; brackets of the output's own stay.

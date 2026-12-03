@@ -21,7 +21,10 @@
 //!
 //! Machines' roots are cells of the extent daemon machined embeds (libcladefs, board 13471), whose
 //! Cladefsd service machined serves on its endpoint.
-#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#![cfg(all(
+    not(madsim),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 
 /// The API's messages and service, generated from its .proto.
 pub mod proto {

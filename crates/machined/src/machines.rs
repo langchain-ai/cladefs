@@ -156,11 +156,35 @@ impl Entry {
 }
 
 /// Guarded machine table and shutdown state so [`Machines::close`] atomically rejects concurrent
-/// and subsequent machine creation, insertion, startup, and restoration (board 15108).
+/// and subsequent machine creation, insertion, startup, and restoration (board 15108, board 15699).
 #[derive(Default)]
 struct Entries {
     map: BTreeMap<String, Arc<Entry>>,
+    /// Machine names currently undergoing `Vm::restore`. Each value is a mutex held locked by the
+    /// restoring call's [`RestoreReservation`] until the restore commits into `map`, fails, or
+    /// stops its freshly restored helper after seeing `closed = true`, so [`Machines::close`]
+    /// awaits every in-flight restore before returning (board 15699).
+    restoring: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     closed: bool,
+}
+
+/// RAII name and capacity reservation held across `Vm::restore` (board 15699).
+struct RestoreReservation<'a> {
+    machines: &'a Machines,
+    name: String,
+    /// Cleared under `machines.entries` when committed into `entries.map` so `Drop` cannot remove
+    /// a later reservation for the same name if the committed machine is deleted immediately.
+    active: bool,
+    /// Owned lock on the entry's `restoring` mutex; dropped after `Drop::drop` removes `name`.
+    _inflight: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for RestoreReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            lock(&self.machines.entries).restoring.remove(&self.name);
+        }
+    }
 }
 
 /// Every machine.
@@ -170,13 +194,17 @@ pub(crate) struct Machines {
     helper: PathBuf,
     #[cfg(target_os = "linux")]
     state: PathBuf,
-    /// Where the daemon serves VM processes (its VM-process wire).
+    /// Where the daemon serves VM processes (macOS helper VM-process wire; Linux creates one
+    /// cell-scoped socket per VM via `libcladefs::Daemon::serve_vm_cell`).
+    #[cfg(not(target_os = "linux"))]
     cladefs_socket: PathBuf,
     vsock_dir: PathBuf,
     #[cfg(target_os = "linux")]
     cladefs: Option<libcladefs::Daemon>,
     #[cfg(target_os = "linux")]
     cgroup_base: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    allow_ungoverned_cgroup: bool,
     entries: Mutex<Entries>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
@@ -201,6 +229,7 @@ impl Machines {
         state: &Path,
         cladefs: libcladefs::Daemon,
         #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
+        #[cfg(target_os = "linux")] allow_ungoverned_cgroup: bool,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         if !images.is_dir() {
@@ -244,23 +273,33 @@ impl Machines {
         }
         fresh(&vsock_dir)?;
         #[cfg(target_os = "linux")]
-        fresh(&state.join("fc"))?;
+        {
+            fresh(&state.join("fc"))?;
+            crate::vmm::cgroup::VmCgroup::sweep_stale_leaves(cgroup_base.as_deref());
+        }
         // Beside the vsock sockets, in a directory only machined's user may enter, made afresh.
-        let cladefs_socket = vsock_dir.join("cladefs");
-        cladefs.serve_vm_processes(&cladefs_socket).map_err(|e| {
-            io::Error::other(format!("serving VM processes at {}: {e:#}", cladefs_socket.display()))
-        })?;
+        #[cfg(not(target_os = "linux"))]
+        let cladefs_socket = {
+            let sock = vsock_dir.join("cladefs");
+            cladefs.serve_vm_processes(&sock).map_err(|e| {
+                io::Error::other(format!("serving VM processes at {}: {e:#}", sock.display()))
+            })?;
+            sock
+        };
         Ok(Self {
             images: images.to_owned(),
             helper: helper.to_owned(),
             #[cfg(target_os = "linux")]
             state: state.to_owned(),
+            #[cfg(not(target_os = "linux"))]
             cladefs_socket,
             vsock_dir,
             #[cfg(target_os = "linux")]
             cladefs: Some(cladefs),
             #[cfg(target_os = "linux")]
             cgroup_base,
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         })
@@ -275,6 +314,7 @@ impl Machines {
             images: self.images.clone(),
             #[cfg(target_os = "linux")]
             state: self.state.clone(),
+            #[cfg(not(target_os = "linux"))]
             cladefs_socket: self.cladefs_socket.clone(),
             vsock_socket,
             #[cfg(target_os = "linux")]
@@ -284,6 +324,8 @@ impl Machines {
                 .ok_or_else(|| Status::internal("embedded cladefs daemon unavailable"))?,
             #[cfg(target_os = "linux")]
             cgroup_base: self.cgroup_base.clone(),
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
         })
     }
 
@@ -307,10 +349,10 @@ impl Machines {
         if entries.closed {
             return Err(Status::unavailable("machined is shutting down"));
         }
-        if entries.map.contains_key(name) {
+        if entries.map.contains_key(name) || entries.restoring.contains_key(name) {
             return Err(Status::already_exists(format!("machine {name:?} exists")));
         }
-        if entries.map.len() >= MAX_MACHINES {
+        if entries.map.len() + entries.restoring.len() >= MAX_MACHINES {
             return Err(Status::resource_exhausted(format!(
                 "machined holds {MAX_MACHINES} machines, its most"
             )));
@@ -326,6 +368,34 @@ impl Machines {
         });
         entries.map.insert(name.to_owned(), entry.clone());
         Ok(entry)
+    }
+
+    /// Atomically reserves `name` and a slot against `MAX_MACHINES` before spawning a restore
+    /// helper, returning an RAII guard that releases the reservation on error/drop and lets
+    /// [`Machines::close`] wait for the in-flight restore to finish or stop its helper (board
+    /// 15699).
+    fn reserve_restore(&self, name: &str) -> Result<RestoreReservation<'_>, Status> {
+        let inflight = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = inflight.clone().try_lock_owned().expect("fresh mutex is unlocked");
+        let mut entries = lock(&self.entries);
+        if entries.closed {
+            return Err(Status::unavailable("machined is shutting down"));
+        }
+        if entries.map.contains_key(name) || entries.restoring.contains_key(name) {
+            return Err(Status::already_exists(format!("machine {name:?} exists")));
+        }
+        if entries.map.len() + entries.restoring.len() >= MAX_MACHINES {
+            return Err(Status::resource_exhausted(format!(
+                "machined holds {MAX_MACHINES} machines, its most"
+            )));
+        }
+        entries.restoring.insert(name.to_owned(), inflight);
+        Ok(RestoreReservation {
+            machines: self,
+            name: name.to_owned(),
+            active: true,
+            _inflight: guard,
+        })
     }
 
     /// Makes a machine, CREATED.
@@ -552,21 +622,9 @@ impl Machines {
         checks::vsock_ports(&req.vsock_listen_ports)?;
         checks::labels(&req.labels)?;
 
-        // Reserve the name before spawning the helper so concurrent creates/restores cannot race.
-        {
-            let entries = lock(&self.entries);
-            if entries.closed {
-                return Err(Status::unavailable("machined is shutting down"));
-            }
-            if entries.map.contains_key(&req.name) {
-                return Err(Status::already_exists(format!("machine {:?} exists", req.name)));
-            }
-            if entries.map.len() >= MAX_MACHINES {
-                return Err(Status::resource_exhausted(format!(
-                    "machined holds {MAX_MACHINES} machines, its most"
-                )));
-            }
-        }
+        // Reserve the name and capacity slot before spawning the helper so concurrent creates,
+        // restores, and `Machines::close` cannot race with this restore (board 15699).
+        let mut reservation = self.reserve_restore(&req.name)?;
 
         let console = Console::new();
         let socket =
@@ -600,21 +658,21 @@ impl Machines {
             let mut entries = lock(&self.entries);
             if entries.closed {
                 Some(Status::unavailable("machined is shutting down"))
-            } else if entries.map.contains_key(&req.name) {
-                Some(Status::already_exists(format!("machine {:?} exists", req.name)))
-            } else if entries.map.len() >= MAX_MACHINES {
-                Some(Status::resource_exhausted(format!(
-                    "machined holds {MAX_MACHINES} machines, its most"
-                )))
             } else {
+                entries.restoring.remove(&req.name);
+                reservation.active = false;
                 entries.map.insert(req.name, entry.clone());
                 None
             }
         };
         if let Some(err) = insert_err {
+            // Stop the helper BEFORE dropping `reservation` so `Machines::close` does not return
+            // while the freshly restored helper process is still alive (board 15699).
             entry.stop_running(&running).await;
+            drop(reservation);
             return Err(err);
         }
+        drop(reservation);
         let waiter = entry.clone();
         tokio::spawn(async move {
             let ended = running.vm.wait().await;
@@ -624,13 +682,14 @@ impl Machines {
     }
 
     /// As machined goes: atomically marks `Machines` closed (rejecting concurrent/subsequent
-    /// `insert`/`create`/`start`/`restore`), stops every machine, waits until each is freed, and
-    /// removes them all, which ends the streams on them (board 15108).
+    /// `insert`/`create`/`start`/`restore`), stops every machine, waits until each is freed and
+    /// every in-flight restore completes or stops its helper, and removes them all, which ends the
+    /// streams on them (board 15108, board 15699).
     pub(crate) async fn close(&self) {
-        let entries = {
+        let (entries, restoring) = {
             let mut guard = lock(&self.entries);
             guard.closed = true;
-            std::mem::take(&mut guard.map)
+            (std::mem::take(&mut guard.map), std::mem::take(&mut guard.restoring))
         };
         // Each in its turn, so that a start under way ends first, and its machine is stopped too.
         let closing = entries.values().map(|entry| async move {
@@ -640,7 +699,16 @@ impl Machines {
             }
             entry.deleted.send_replace(true);
         });
-        futures::future::join_all(closing).await;
+        // Await every in-flight restore reservation so `close()` never returns while a restore
+        // helper is still being spawned or torn down (board 15699).
+        let draining_restores = restoring.into_values().map(|inflight| async move {
+            let _done = inflight.lock().await;
+        });
+        futures::future::join(
+            futures::future::join_all(closing),
+            futures::future::join_all(draining_restores),
+        )
+        .await;
     }
 }
 
@@ -648,24 +716,32 @@ impl Machines {
 mod tests {
     use super::*;
 
+    fn test_machines(dir: &Path) -> Machines {
+        Machines {
+            images: dir.to_owned(),
+            helper: dir.join("machined-vm"),
+            #[cfg(target_os = "linux")]
+            state: dir.to_owned(),
+            #[cfg(not(target_os = "linux"))]
+            cladefs_socket: dir.join("cladefs"),
+            vsock_dir: dir.join("vsock"),
+            #[cfg(target_os = "linux")]
+            cladefs: None,
+            #[cfg(target_os = "linux")]
+            cgroup_base: None,
+            #[cfg(target_os = "linux")]
+            allow_ungoverned_cgroup: false,
+            entries: Mutex::default(),
+            next_socket: AtomicU32::new(1),
+        }
+    }
+
     /// Once `Machines::close` starts shutting down the server, new machines must not be accepted
     /// by `insert` / `create` / `start` / `restore` (board 15108).
     #[tokio::test]
     async fn close_rejects_subsequent_machine_insertion() {
         let dir = tempfile::tempdir().unwrap();
-        let machines = Machines {
-            images: dir.path().to_owned(),
-            helper: dir.path().join("machined-vm"),
-            state: dir.path().to_owned(),
-            cladefs_socket: dir.path().join("cladefs"),
-            vsock_dir: dir.path().join("vsock"),
-            #[cfg(target_os = "linux")]
-            cladefs: None,
-            #[cfg(target_os = "linux")]
-            cgroup_base: None,
-            entries: Mutex::default(),
-            next_socket: AtomicU32::new(1),
-        };
+        let machines = test_machines(dir.path());
         let pre = machines.insert("before-close", proto::MachineSpec::default()).unwrap();
         machines.close().await;
 
@@ -706,5 +782,105 @@ mod tests {
             .await;
         assert_eq!(restored.err().map(|s| s.code()), Some(tonic::Code::Unavailable));
         assert!(machines.list().is_empty());
+    }
+
+    /// Board 15699: an in-flight restore must reserve its machine name and count against
+    /// `MAX_MACHINES`, and dropping a committed reservation must not clobber a later reservation
+    /// for the same name.
+    #[tokio::test]
+    async fn restore_reservation_blocks_concurrent_name_and_respects_max_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = test_machines(dir.path());
+
+        let r1 = machines.reserve_restore("vm-a").unwrap();
+        assert_eq!(
+            machines.insert("vm-a", proto::MachineSpec::default()).err().map(|s| s.code()),
+            Some(tonic::Code::AlreadyExists),
+            "insert must reject a name currently reserved by an in-flight restore"
+        );
+        assert_eq!(
+            machines.reserve_restore("vm-a").err().map(|s| s.code()),
+            Some(tonic::Code::AlreadyExists),
+            "concurrent restore of the same name must be rejected immediately"
+        );
+
+        // Fill the remaining slots up to MAX_MACHINES - 1 so `map.len() + restoring.len() == MAX_MACHINES`.
+        for i in 0..(MAX_MACHINES - 1) {
+            machines.insert(&format!("vm-{i}"), proto::MachineSpec::default()).unwrap();
+        }
+        assert_eq!(
+            machines
+                .insert("over-cap-insert", proto::MachineSpec::default())
+                .err()
+                .map(|s| s.code()),
+            Some(tonic::Code::ResourceExhausted),
+            "insert must count restoring slots against MAX_MACHINES"
+        );
+        assert_eq!(
+            machines.reserve_restore("over-cap-restore").err().map(|s| s.code()),
+            Some(tonic::Code::ResourceExhausted),
+            "restore must count restoring slots against MAX_MACHINES"
+        );
+
+        // Dropping `r1` releases both the name and capacity slot.
+        drop(r1);
+        let inserted = machines.insert("vm-a", proto::MachineSpec::default()).unwrap();
+        machines.delete(&inserted, false).await.unwrap();
+
+        // ABA safety: once a reservation is committed (`active = false`), a later delete + new
+        // reservation for the same name must survive dropping the original reservation guard.
+        let mut committed = machines.reserve_restore("vm-aba").unwrap();
+        {
+            let mut entries = lock(&machines.entries);
+            entries.restoring.remove("vm-aba");
+            committed.active = false;
+        }
+        let r2 = machines.reserve_restore("vm-aba").unwrap();
+        drop(committed);
+        assert_eq!(
+            machines.insert("vm-aba", proto::MachineSpec::default()).err().map(|s| s.code()),
+            Some(tonic::Code::AlreadyExists),
+            "dropping a committed reservation must not remove a subsequent reservation"
+        );
+        drop(r2);
+    }
+
+    /// Board 15699: `Machines::close` must wait for every in-flight restore reservation to finish
+    /// (failing or stopping its helper) before returning.
+    #[tokio::test]
+    async fn close_waits_for_inflight_restore_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = Arc::new(test_machines(dir.path()));
+
+        let reservation = machines.reserve_restore("in-flight").unwrap();
+        let closing = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move {
+                machines.close().await;
+            }
+        });
+        // Give `close()` a chance to run and park on the in-flight restore mutex.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !closing.is_finished(),
+            "Machines::close must not return while a restore reservation is still active"
+        );
+        assert_eq!(
+            machines
+                .insert("after-close-insert", proto::MachineSpec::default())
+                .err()
+                .map(|s| s.code()),
+            Some(tonic::Code::Unavailable)
+        );
+        assert_eq!(
+            machines.reserve_restore("after-close-restore").err().map(|s| s.code()),
+            Some(tonic::Code::Unavailable)
+        );
+
+        drop(reservation);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closing)
+            .await
+            .expect("Machines::close should complete once the in-flight restore releases")
+            .unwrap();
     }
 }

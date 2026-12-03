@@ -23,8 +23,20 @@ export CLADEFS_MASTER_KEY="${CLADEFS_MASTER_KEY:-0102030405060708090a0b0c0d0e0f1
 DATA_DIR="/data/s3"
 mkdir -p "$DATA_DIR" /tmp/s3-logs
 
-/bin/cladefs-rewind-driver fast-wal-server "${BUCKET_IP}:${BUCKET_PORT}" "$DATA_DIR" > /tmp/s3-logs/server.log 2>&1 < /dev/null &
-SRV_PID=$!
+if [ "${FAST_S3:-0}" = "1" ]; then
+    set -- --listen "0.0.0.0:${BUCKET_PORT}" --data-dir "$DATA_DIR" --bucket "$BUCKET_NAME"
+    for EXTRA in ${EXTRA_BUCKETS:-}; do
+        set -- "$@" --bucket "$EXTRA"
+    done
+    if [ "${FAST_S3_FAULTS:-0}" = "1" ]; then
+        set -- "$@" --faults
+    fi
+    /bin/cladefs-rewind-s3 "$@" > /tmp/s3-logs/server.log 2>&1 < /dev/null &
+    SRV_PID=$!
+else
+    /bin/cladefs-rewind-driver fast-wal-server "${BUCKET_IP}:${BUCKET_PORT}" "$DATA_DIR" > /tmp/s3-logs/server.log 2>&1 < /dev/null &
+    SRV_PID=$!
+fi
 
 /bin/cladefs-rewind-driver s3-init \
     "${BUCKET_IP}:${BUCKET_PORT}" \
