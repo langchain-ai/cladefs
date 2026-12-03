@@ -273,6 +273,25 @@ const MAX_RECLAIM_BATCHES_PER_COMMIT: usize = 32;
 #[cfg(target_os = "linux")]
 const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg(target_os = "linux")]
+fn rss_scan_interval() -> Duration {
+    #[cfg(feature = "failpoints")]
+    {
+        static OVERRIDE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *OVERRIDE.get_or_init(|| {
+            std::env::var("CLADEFS_RSS_SCAN_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or(RSS_SCAN_INTERVAL)
+        })
+    }
+    #[cfg(not(feature = "failpoints"))]
+    {
+        RSS_SCAN_INTERVAL
+    }
+}
+
 /// Shortened reclaim cadence used while a prior reclaim pass made progress yet private anonymous
 /// RSS remained above the reclaim target (board 15790), preventing unbounded private-page growth
 /// under sustained write bursts.
@@ -1333,7 +1352,7 @@ impl Disk {
             return true;
         }
         let interval =
-            if self.reclaim_backlog { RSS_SCAN_BACKLOG_INTERVAL } else { RSS_SCAN_INTERVAL };
+            if self.reclaim_backlog { RSS_SCAN_BACKLOG_INTERVAL } else { rss_scan_interval() };
         self.last_rss_scan.is_none_or(|t| t.elapsed() >= interval)
     }
 }
@@ -12387,7 +12406,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         let reclaim_interval = if reclaim_backlog {
                                             RSS_SCAN_BACKLOG_INTERVAL
                                         } else {
-                                            RSS_SCAN_INTERVAL
+                                            rss_scan_interval()
                                         };
                                         let need_reclaim = last_reclaim_tick.elapsed()
                                             >= reclaim_interval

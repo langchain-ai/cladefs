@@ -2612,6 +2612,11 @@ mod imp {
         let total_reclaims = Arc::new(AtomicU64::new(0));
         let dirty_disk_mask = Arc::new(AtomicU64::new(0));
         let workers_done = Arc::new(AtomicBool::new(false));
+        // `FromVmm::Persist` follows Firecracker's paused-vCPU snapshot contract: guest RAM
+        // writers must be quiesced while `cladefsd` scans private pages and remaps persisted
+        // nodes to `Entry::File`. Workers hold a read guard per round while `commit_thread`
+        // acquires the write guard around mid-run `send_uffd_persist()`.
+        let vcpu_pause_lock = Arc::new(std::sync::RwLock::new(()));
         let final_ram_seeds: Arc<Mutex<Vec<Option<u64>>>> =
             Arc::new(Mutex::new(vec![None; total_ram_pages]));
         let final_disk_seeds: Arc<Mutex<Vec<Option<u64>>>> =
@@ -2624,6 +2629,7 @@ mod imp {
             let stop_w = Arc::clone(&session.stop);
             let faults_w = Arc::clone(&total_faults);
             let dirty_w = Arc::clone(&dirty_disk_mask);
+            let pause_w = Arc::clone(&vcpu_pause_lock);
             let final_ram_w = Arc::clone(&final_ram_seeds);
             let final_disk_w = Arc::clone(&final_disk_seeds);
             let disk_size_w = session.disk_size;
@@ -2641,6 +2647,8 @@ mod imp {
                     if stop_w.load(Ordering::Acquire) {
                         break;
                     }
+                    let _vcpu_running =
+                        pause_w.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                     // 1. Write & immediately verify owned RAM pages (triggers missing/minor faults).
                     for step in 0..ram_per_thread.min(2) {
                         let slot = ((r as usize) + step) % ram_per_thread;
@@ -2725,6 +2733,7 @@ mod imp {
                             }
                         }
                     }
+                    drop(_vcpu_running);
                     std::thread::yield_now();
                 }
 
@@ -2754,6 +2763,7 @@ mod imp {
         let stop_c = Arc::clone(&session.stop);
         let workers_done_c = Arc::clone(&workers_done);
         let dirty_c = Arc::clone(&dirty_disk_mask);
+        let pause_c = Arc::clone(&vcpu_pause_lock);
         let commits_c = Arc::clone(&total_commits);
         let reclaims_c = Arc::clone(&total_reclaims);
         let control_sock_c = control_sock.clone();
@@ -2795,8 +2805,10 @@ mod imp {
                         }
                     }
 
-                    // Periodically exercise SyncCommitQueue + concurrent UFFD Persist.
+                    // Periodically exercise SyncCommitQueue + paused-vCPU UFFD Persist.
                     if iter.is_multiple_of(4) && !stop_c.load(Ordering::Acquire) {
+                        let _vcpus_paused =
+                            pause_c.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if ring.sync(&cq_rx).is_err() {
                             break;
                         }
