@@ -6928,3 +6928,108 @@ fn fault_on_evicted_retired_disk_piece_recovers_from_block_device() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
+
+/// Board 15796: when private DAX pages exceed both `disk_private_bytes` and a single per-batch
+/// reclaim cap (or when early victim batches contain uncommitted modified pages), a single
+/// `reclaim_disk_private` pass must loop bounded UFFD-WP batches until private RSS drains down to
+/// `target` while preserving every uncommitted and committed page intact.
+#[test]
+fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let nb = 16 * ps; // 64 KiB node
+    let ram_image = pattern(0x52, nb as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("reclaim-multibatch-disk");
+    let total_nodes: u64 = 100;
+    let disk_size = total_nodes * nb;
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // Budget = 20 pages (`target = 15`), per-batch cap = 16 nodes. With 100 dirty nodes
+    // (8 uncommitted in batch 1 + 92 committed), draining to `<= 15` pages requires >= 6 batches
+    // in a single `reclaim_disk_private` pass.
+    let budget_pages: u64 = 20;
+    let target_pages: u64 = budget_pages - budget_pages / 4;
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: budget_pages * ps,
+        reclaim_batch_nodes: Some(16),
+        ..super::Limits::default()
+    };
+    let (backend, serving) = versions.serve_fork_limited(
+        versions.version,
+        "reclaim-multibatch-vm",
+        limits,
+        versions.size,
+    );
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Write 1 page in each of 100 nodes; commit only nodes 8..100 so nodes 0..8 (the coldest
+    // batch!) contain uncommitted writes that `ReclaimVerify` must skip without stopping later
+    // batches from draining nodes 8..100 down to `<= target_pages`.
+    let mut committed_runs = Vec::new();
+    for node in 0..total_nodes {
+        let data = pattern((node as u8).wrapping_add(3), ps as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                ps as usize,
+            );
+        }
+        if node >= 8 {
+            committed_runs.push(node * nb..node * nb + ps);
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    assert_eq!(
+        runtime.block_on(window.commit_dirty_sync("root", disk_cell.clone(), committed_runs)),
+        Ok(())
+    );
+
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let base = vmm.window_addr(0, 0) as u64;
+    let remaining_runs = super::pagemap::private_runs(&pagemap, base, base + disk_size).unwrap();
+    let remaining_pages: u64 = remaining_runs.iter().map(|r| (r.end - r.start) / ps).sum();
+    assert!(
+        remaining_pages <= target_pages,
+        "expected multi-batch reclaim to drain below target ({target_pages} pages), still had \
+         {remaining_pages} private pages"
+    );
+
+    // Uncommitted nodes 0..8 must remain untouched and resident; committed nodes 8..100 must read
+    // back with exact contents after multi-batch reclaim.
+    for node in [0u64, 3, 7, 8, 25, 64, 99] {
+        let expected = pattern((node as u8).wrapping_add(3), ps as usize);
+        assert_eq!(
+            vmm.read_window(0, node * nb, node * nb + ps),
+            expected,
+            "node {node} corrupted after multi-batch reclaim"
+        );
+    }
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}

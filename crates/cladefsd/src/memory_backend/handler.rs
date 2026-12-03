@@ -250,18 +250,23 @@ impl DiskLookahead {
 /// shared arena mappings on later reads).
 const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
 
-/// Maximum private-page bytes reclaimed in a single `commit_disk` call when
-/// `private_budget_pages > 0` (board 15790): sized high enough to keep pace with heavy parallel
-/// write workloads (e.g. `cargo build` writing >100 MiB/s into DAX) while `ReclaimVerify` runs
-/// off-thread on `CommitWorker`.
+/// Maximum private-page bytes verified and reclaimed in one UFFD-WP batch inside
+/// `reclaim_disk_private` (board 15790, board 15796): keeps each individual UFFD-WP pause short
+/// while `reclaim_disk_private` loops batches until private RSS drains to `target`.
 #[cfg(target_os = "linux")]
 const MAX_RECLAIM_BYTES_PER_COMMIT: u64 = 128 << 20;
 
-/// Maximum cold nodes reclaimed in a single `commit_disk` call when `private_budget_pages > 0`
-/// (board 15790): safety ceiling alongside [`MAX_RECLAIM_BYTES_PER_COMMIT`] so sparse workloads
-/// (few dirty pages per 64 KiB node) still reclaim tens of MiB per pass.
+/// Maximum cold nodes verified and reclaimed in one UFFD-WP batch inside `reclaim_disk_private`
+/// (board 15790, board 15796).
 #[cfg(target_os = "linux")]
 const MAX_RECLAIM_NODES_PER_COMMIT: usize = 8192;
+
+/// Maximum UFFD-WP batches executed in a single `reclaim_disk_private` call (board 15796):
+/// `32 * 128 MiB = 4 GiB` per commit pass so heavy parallel writes (e.g. `cargo build` writing
+/// `>150 MiB/commit`) drain back below `DEFAULT_DISK_PRIVATE_BYTES` without unbounded RSS growth
+/// while still bounding work on a 100%-modified region.
+#[cfg(target_os = "linux")]
+const MAX_RECLAIM_BATCHES_PER_COMMIT: usize = 32;
 
 /// Steady-state cadence for measuring actual private anonymous RSS via `PAGEMAP_SCAN` (accounting
 /// for 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores).
@@ -343,15 +348,28 @@ pub struct Limits {
     /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window before cold clean
     /// nodes are reclaimed back to `Entry::Lazy` after a commit.
     pub disk_private_bytes: u64,
+    /// Optional per-batch node cap override for testing multi-batch `reclaim_disk_private`
+    /// without allocating >128 MiB in a unit test (board 15796).
+    #[cfg(test)]
+    pub(crate) reclaim_batch_nodes: Option<usize>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
+        #[cfg(feature = "failpoints")]
+        let disk_private_bytes = std::env::var("CLADEFS_DISK_PRIVATE_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_DISK_PRIVATE_BYTES);
+        #[cfg(not(feature = "failpoints"))]
+        let disk_private_bytes = DEFAULT_DISK_PRIVATE_BYTES;
         Self {
             connect: Duration::from_secs(60),
             persist: Duration::from_secs(120),
             mappings: Budget::host(),
-            disk_private_bytes: DEFAULT_DISK_PRIVATE_BYTES,
+            disk_private_bytes,
+            #[cfg(test)]
+            reclaim_batch_nodes: None,
         }
     }
 }
@@ -2082,6 +2100,10 @@ struct Vm {
     budget: Budget,
     /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
     disk_private_bytes: u64,
+    /// Optional per-batch node cap override for unit-testing multi-batch reclaim (board 15796).
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    reclaim_batch_nodes: Option<usize>,
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
     /// Devices whose direct commit virtqueue failed a prior detach/sync; subsequent sync/detach
@@ -2315,6 +2337,8 @@ impl Vm {
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
             disk_private_bytes: limits.disk_private_bytes,
+            #[cfg(test)]
+            reclaim_batch_nodes: limits.reclaim_batch_nodes,
             over_budget: false,
             runtime,
             #[cfg(target_os = "linux")]
@@ -3588,181 +3612,230 @@ impl Vm {
         }
         // Coldest (least-recently-dirtied) nodes first; tie-break by node index.
         candidates.sort_unstable_by_key(|&(last_gen, node, _)| (last_gen, node));
-        let max_nodes = if budget_pages > 0 { MAX_RECLAIM_NODES_PER_COMMIT } else { usize::MAX };
+        #[cfg(test)]
+        let batch_node_cap =
+            self.reclaim_batch_nodes.unwrap_or(MAX_RECLAIM_NODES_PER_COMMIT).max(1);
+        #[cfg(not(test))]
+        let batch_node_cap = MAX_RECLAIM_NODES_PER_COMMIT;
+        let max_nodes = if budget_pages > 0 { batch_node_cap } else { usize::MAX };
         let max_pages =
             if budget_pages > 0 { (MAX_RECLAIM_BYTES_PER_COMMIT / ps).max(1) } else { u64::MAX };
+        let base = self.regions[index].described.base_host_virt_addr;
         let mut remaining = total_private_pages;
-        let mut chosen_pages = 0u64;
-        let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
-        for (_, node, page_count) in candidates {
-            if remaining <= target || chosen.len() >= max_nodes || chosen_pages >= max_pages {
+        let mut cursor = 0usize;
+        let mut batches = 0usize;
+        let mut total_reclaimed_nodes = 0u64;
+        let mut total_reclaimed_pages = 0u64;
+        let mut early_return: Option<Result<(), String>> = None;
+
+        // Loop bounded UFFD-WP batches (each capped at `MAX_RECLAIM_BYTES_PER_COMMIT` /
+        // `max_nodes`) so each guest WP pause stays short while heavy write workloads (>128 MiB
+        // per commit, board 15796) still drain private DAX RSS all the way back to `target`.
+        while remaining > target
+            && cursor < candidates.len()
+            && batches < MAX_RECLAIM_BATCHES_PER_COMMIT
+        {
+            let mut chosen_pages = 0u64;
+            let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
+            {
+                let Some(disk) = self.regions[index].disk() else {
+                    break;
+                };
+                if disk.failed {
+                    break;
+                }
+                while cursor < candidates.len()
+                    && chosen.len() < max_nodes
+                    && chosen_pages < max_pages
+                    && remaining.saturating_sub(chosen_pages) > target
+                {
+                    let (_, node, page_count) = candidates[cursor];
+                    cursor += 1;
+                    let start = node * nb;
+                    let end = ((node + 1) * nb).min(disk_size);
+                    if start >= end
+                        || disk.is_lazy(start)
+                        || disk.dirty.range(start..end).next().is_some()
+                    {
+                        continue;
+                    }
+                    chosen.push((node, start, end, page_count));
+                    chosen_pages = chosen_pages.saturating_add(page_count);
+                }
+            }
+            if chosen.is_empty() {
                 break;
             }
-            let start = node * nb;
-            let end = ((node + 1) * nb).min(disk_size);
-            chosen.push((node, start, end, page_count));
-            chosen_pages = chosen_pages.saturating_add(page_count);
-            remaining = remaining.saturating_sub(page_count);
-        }
-        if chosen.is_empty() {
-            if let Some(disk) = self.regions[index].disk_mut() {
-                disk.reclaim_backlog = false;
+            batches += 1;
+            chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
+            let (chosen, _) = self.fit_reclaim_budget(index, chosen);
+            if chosen.is_empty() {
+                break;
             }
-            self.refresh_vq_fast_path(index);
-            return Ok(());
-        }
-        chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
-        let (chosen, _) = self.fit_reclaim_budget(index, chosen);
-        if chosen.is_empty() {
-            if let Some(disk) = self.regions[index].disk_mut() {
-                disk.reclaim_backlog = false;
+            let pending_discards = self.regions[index]
+                .disk()
+                .map(|disk| disk.pending_discards.clone())
+                .unwrap_or_default();
+            if self.committer.is_none() {
+                self.committer = Some(CommitWorker::spawn(&self.peer)?);
             }
-            self.refresh_vq_fast_path(index);
-            return Ok(());
-        }
-        let base = self.regions[index].described.base_host_virt_addr;
-        let pending_discards = self.regions[index]
-            .disk()
-            .map(|disk| disk.pending_discards.clone())
-            .unwrap_or_default();
-        if self.committer.is_none() {
-            self.committer = Some(CommitWorker::spawn(&self.peer)?);
-        }
-        // Freeze candidate victim nodes with UFFD-WP before verifying via `pagemap` +
-        // `peer.read` (on `CommitWorker`, off the `Vm::run` UFFD thread; board 15781) that every
-        // present/swapped anonymous page matches the committed `BlockDevice` image. Any
-        // uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the node to be
-        // skipped and unprotected, while any post-WP write stalls in UFFD until
-        // `mremap(Entry::Lazy)` + `uffd.wake` retries it on the new lazy VMA.
-        let mut protect_ranges: Vec<Range<u64>> = Vec::new();
-        for &(_, start, end, _) in &chosen {
-            match protect_ranges.last_mut() {
-                Some(last) if last.end == start => last.end = end,
-                _ => protect_ranges.push(start..end),
-            }
-        }
-        for r in &protect_ranges {
-            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
-                self.uffd()
-                    .register_wp(base + uz.start, uz.end - uz.start)
-                    .map_err(|err| format!("registering reclaim {:#x}: {err}", base + uz.start))?;
-            }
-            self.uffd()
-                .writeprotect(base + r.start, r.end - r.start, true)
-                .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))?;
-        }
-        let mut deferred_wp: Vec<Fault> = Vec::new();
-        let verify_result = self.run_copy_task_reclaim(
-            CopyTask::ReclaimVerify { blocks, base, chosen, pending_discards },
-            base,
-            &protect_ranges,
-            &mut deferred_wp,
-        );
-        let verified = match verify_result {
-            Ok(Some(Ok(verified))) => verified,
-            other => {
-                // Best-effort release of UFFD-WP before propagating or skipping so no guest vCPU
-                // stays wedged on `protect_ranges`.
-                for r in &protect_ranges {
-                    let _ = self.uffd().writeprotect(base + r.start, r.end - r.start, false);
-                    for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
-                        let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
-                    }
+            // Freeze candidate victim nodes with UFFD-WP before verifying via `pagemap` +
+            // `peer.read` (on `CommitWorker`, off the `Vm::run` UFFD thread; board 15781) that
+            // every present/swapped anonymous page matches the committed `BlockDevice` image. Any
+            // uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the node to be
+            // skipped and unprotected, while any post-WP write stalls in UFFD until
+            // `mremap(Entry::Lazy)` + `uffd.wake` retries it on the new lazy VMA.
+            let mut protect_ranges: Vec<Range<u64>> = Vec::new();
+            for &(_, start, end, _) in &chosen {
+                match protect_ranges.last_mut() {
+                    Some(last) if last.end == start => last.end = end,
+                    _ => protect_ranges.push(start..end),
                 }
+            }
+            for r in &protect_ranges {
+                for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                    self.uffd().register_wp(base + uz.start, uz.end - uz.start).map_err(|err| {
+                        format!("registering reclaim {:#x}: {err}", base + uz.start)
+                    })?;
+                }
+                self.uffd()
+                    .writeprotect(base + r.start, r.end - r.start, true)
+                    .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))?;
+            }
+            let mut deferred_wp: Vec<Fault> = Vec::new();
+            let verify_result = self.run_copy_task_reclaim(
+                CopyTask::ReclaimVerify { blocks: blocks.clone(), base, chosen, pending_discards },
+                base,
+                &protect_ranges,
+                &mut deferred_wp,
+            );
+            let verified = match verify_result {
+                Ok(Some(Ok(verified))) => verified,
+                other => {
+                    // Best-effort release of UFFD-WP before propagating or skipping so no guest
+                    // vCPU stays wedged on `protect_ranges`.
+                    for r in &protect_ranges {
+                        let _ = self.uffd().writeprotect(base + r.start, r.end - r.start, false);
+                        for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                            let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
+                        }
+                    }
+                    for fault in deferred_wp.into_iter().rev() {
+                        self.pending_faults.push_front(fault);
+                    }
+                    early_return = Some(match other {
+                        Ok(Some(Err(err))) => Err(err),
+                        Ok(None) => Ok(()),
+                        Err(err) => Err(err),
+                        Ok(Some(Ok(_))) => unreachable!(),
+                    });
+                    break;
+                }
+            };
+            let mut clean = verified.clean;
+            let mut skipped = Vec::with_capacity(verified.modified.len());
+            for (node, range) in verified.modified {
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.note_touched_node(node, commit_gen);
+                }
+                skipped.push(range);
+            }
+            // If skipping dirty victims split a contiguous range into more VMAs than budget allows,
+            // move excess clean victims back to `skipped` so we unprotect & unregister them
+            // cleanly.
+            if !skipped.is_empty() && !clean.is_empty() {
+                let (fit, over_budget) = self.fit_reclaim_budget(index, clean);
+                clean = fit;
+                for (_, start, end, _) in over_budget {
+                    skipped.push(start..end);
+                }
+            }
+            for r in &skipped {
+                self.uffd()
+                    .writeprotect(base + r.start, r.end - r.start, false)
+                    .map_err(|err| format!("unprotecting skipped {:#x}: {err}", base + r.start))?;
+                for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                    self.uffd().unregister(base + uz.start, uz.end - uz.start).map_err(|err| {
+                        format!("unregistering skipped {:#x}: {err}", base + uz.start)
+                    })?;
+                }
+            }
+            if !clean.is_empty() {
+                let (entries, ranges) = lazy_entries_for(&clean);
+                bucket_cell::buggify::probe("fdisk_reclaim_ran");
+                drop(self.lay_out(index, &entries));
+                self.send_map(index, entries, &[])?;
+                let region = &mut self.regions[index];
+                let mut reclaimed_pages = 0u64;
+                for &(node, start, end, page_count) in &clean {
+                    cut(&mut region.pieces, start, end);
+                    if let Some(disk) = region.disk_mut() {
+                        drop(disk.nodes.remove(&node));
+                        disk.add_lazy(start..end);
+                        disk.node_last_gen.remove(&node);
+                    }
+                    reclaimed_pages += page_count;
+                }
+                total_reclaimed_nodes += clean.len() as u64;
+                total_reclaimed_pages += reclaimed_pages;
+                remaining = remaining.saturating_sub(reclaimed_pages);
                 for fault in deferred_wp.into_iter().rev() {
                     self.pending_faults.push_front(fault);
                 }
-                match other {
-                    Ok(Some(Err(err))) => return Err(err),
-                    Ok(None) => return Ok(()),
-                    Err(err) => return Err(err),
-                    Ok(Some(Ok(_))) => unreachable!(),
+                // Any WP fault queued while `send_map` ran for a reclaimed range is stale. `mremap`
+                // with `MREMAP_FIXED` does not wake threads sleeping in `ctx->fault_wqh` /
+                // `fault_pending_wqh`, so wake every reclaimed range explicitly so faulting vCPUs
+                // retry on the new `Entry::Lazy` VMA instead of hanging forever.
+                self.pending_faults.retain(|fault| {
+                    if !fault.wp {
+                        return true;
+                    }
+                    let Some(off) = fault.address.checked_sub(base) else {
+                        return true;
+                    };
+                    !ranges.iter().any(|r| r.contains(&off))
+                });
+                for r in &ranges {
+                    self.uffd()
+                        .wake(base + r.start, r.end - r.start)
+                        .map_err(|err| format!("waking reclaimed {:#x}: {err}", base + r.start))?;
+                }
+            } else {
+                for fault in deferred_wp.into_iter().rev() {
+                    self.pending_faults.push_front(fault);
                 }
             }
-        };
-        let mut clean = verified.clean;
-        let mut skipped = Vec::with_capacity(verified.modified.len());
-        for (node, range) in verified.modified {
-            if let Some(disk) = self.regions[index].disk_mut() {
-                disk.note_touched_node(node, commit_gen);
-            }
-            skipped.push(range);
-        }
-        // If skipping dirty victims split a contiguous range into more VMAs than budget allows,
-        // move excess clean victims back to `skipped` so we unprotect & unregister them cleanly.
-        if !skipped.is_empty() && !clean.is_empty() {
-            let (fit, over_budget) = self.fit_reclaim_budget(index, clean);
-            clean = fit;
-            for (_, start, end, _) in over_budget {
-                skipped.push(start..end);
+            // Pump any deferred faults queued during this batch before starting the next batch so
+            // guest vCPUs make smooth forward progress between bounded UFFD-WP pauses.
+            if remaining > target
+                && cursor < candidates.len()
+                && batches < MAX_RECLAIM_BATCHES_PER_COMMIT
+            {
+                while let Some(fault) = self.pending_faults.pop_front() {
+                    self.fault_sync(fault)?;
+                }
             }
         }
-        for r in &skipped {
-            self.uffd()
-                .writeprotect(base + r.start, r.end - r.start, false)
-                .map_err(|err| format!("unprotecting skipped {:#x}: {err}", base + r.start))?;
-            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
-                self.uffd().unregister(base + uz.start, uz.end - uz.start).map_err(|err| {
-                    format!("unregistering skipped {:#x}: {err}", base + uz.start)
-                })?;
-            }
-        }
-        if clean.is_empty() {
-            for fault in deferred_wp.into_iter().rev() {
-                self.pending_faults.push_front(fault);
-            }
-            if let Some(disk) = self.regions[index].disk_mut() {
-                disk.reclaim_backlog = false;
-            }
-            self.refresh_vq_fast_path(index);
-            return Ok(());
-        }
-        let (entries, ranges) = lazy_entries_for(&clean);
-        drop(self.lay_out(index, &entries));
-        self.send_map(index, entries, &[])?;
-        let region = &mut self.regions[index];
-        let mut reclaimed_pages = 0u64;
-        for &(node, start, end, page_count) in &clean {
-            cut(&mut region.pieces, start, end);
-            if let Some(disk) = region.disk_mut() {
-                drop(disk.nodes.remove(&node));
-                disk.add_lazy(start..end);
-                disk.node_last_gen.remove(&node);
-            }
-            reclaimed_pages += page_count;
-        }
-        for fault in deferred_wp.into_iter().rev() {
-            self.pending_faults.push_front(fault);
-        }
-        if let Some(disk) = region.disk_mut() {
+
+        if let Some(disk) = self.regions[index].disk_mut() {
             let elapsed = t0.elapsed().as_nanos() as u64;
-            let nodes = clean.len() as u64;
-            disk.stats.reclaimed_nodes += nodes;
-            disk.stats.reclaimed_pages += reclaimed_pages;
-            disk.stats.reclaim_ns += elapsed;
-            disk.reclaim_backlog =
-                reclaimed_pages > 0 && total_private_pages.saturating_sub(reclaimed_pages) > target;
-            crate::metrics::record_disk_reclaim(nodes, reclaimed_pages * ps, elapsed);
-        }
-        // Any WP fault queued while `send_map` ran for a reclaimed range is stale. `mremap` with
-        // `MREMAP_FIXED` does not wake threads sleeping in `ctx->fault_wqh` / `fault_pending_wqh`,
-        // so wake every reclaimed range explicitly so faulting vCPUs retry on the new `Entry::Lazy`
-        // VMA instead of hanging forever.
-        self.pending_faults.retain(|fault| {
-            if !fault.wp {
-                return true;
+            disk.last_rss_scan = Some(Instant::now());
+            if total_reclaimed_nodes > 0 {
+                disk.stats.reclaimed_nodes += total_reclaimed_nodes;
+                disk.stats.reclaimed_pages += total_reclaimed_pages;
+                disk.stats.reclaim_ns += elapsed;
+                crate::metrics::record_disk_reclaim(
+                    total_reclaimed_nodes,
+                    total_reclaimed_pages * ps,
+                    elapsed,
+                );
             }
-            let Some(off) = fault.address.checked_sub(base) else {
-                return true;
-            };
-            !ranges.iter().any(|r| r.contains(&off))
-        });
-        for r in &ranges {
-            self.uffd()
-                .wake(base + r.start, r.end - r.start)
-                .map_err(|err| format!("waking reclaimed {:#x}: {err}", base + r.start))?;
+            disk.reclaim_backlog = total_reclaimed_pages > 0 && remaining > target;
         }
         self.refresh_vq_fast_path(index);
+        if let Some(res) = early_return {
+            return res;
+        }
         Ok(())
     }
 
@@ -6773,6 +6846,7 @@ impl Vm {
         if let Some(disk) = self.regions[index].disk() {
             zero_discarded_bytes(from + offset, &mut page, &disk.pending_discards);
         }
+        bucket_cell::buggify::probe("fdisk_retired_piece_recovered");
         self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
         match self.uffd().copy_dontwake(address, &page, force_wp) {
             Ok(()) => {}
@@ -7766,6 +7840,7 @@ impl Vm {
             other => return Ok(other),
         }
         let pending_wake = wake.clone();
+        bucket_cell::buggify::probe("fdisk_retired_piece_recovered");
         self.spawn_read_backing_page(index, offset, wake, admitted_at);
         Ok(FaultOutcome::Pending(pending_wake))
     }
