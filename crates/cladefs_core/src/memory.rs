@@ -248,6 +248,16 @@ pub fn memory_capacity(size: u64) -> u64 {
     image.saturating_mul(2).saturating_add(64 << 20)
 }
 
+/// Logical `OpenCell` capacity for a `Kind::Disk` `BlockDevice` of `disk_size` bytes: provides
+/// copy-on-write and B-tree metadata headroom above `disk_size` so a guest filesystem hits its own
+/// `ENOSPC` before `LocalCell`'s quota triggers asynchronous disk writeback `ENOSPC` (board
+/// 15833). Rounded up to 64 KiB so it is always whole host pages on 4 KiB and 16 KiB hosts.
+pub fn disk_cell_capacity(disk_size: u64) -> u64 {
+    const ALIGN: u64 = 64 << 10;
+    let cap = memory_capacity(disk_size);
+    cap.checked_next_multiple_of(ALIGN).unwrap_or(u64::MAX - (u64::MAX % ALIGN))
+}
+
 /// A run of pages of a buffer: all zeros, so many bytes of them, or not, these bytes.
 pub enum PageRun<'a> {
     /// `len` bytes of zeros.

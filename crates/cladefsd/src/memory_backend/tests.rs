@@ -3704,7 +3704,8 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
         .guest_stream(false, false, [0x42; 16], Some("disk"), true, false, bound.as_fd())
         .unwrap();
     drop(bound);
-    assert_eq!(client.info().unwrap().capacity, initial_size);
+    let expected_cap = cladefs_core::memory::disk_cell_capacity(initial_size);
+    assert_eq!(client.info().unwrap().capacity, expected_cap);
 
     // Tear down the memory backend so `window.resize_disk` fails.
     let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
@@ -3716,7 +3717,7 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     assert_ne!(err, Errno::EINVAL, "expected backend-disconnected resize error, got {err}");
     assert_eq!(
         client.info().unwrap().capacity,
-        initial_size,
+        expected_cap,
         "failed online resize_disk must leave open_cell.capacity unchanged (board 15661)"
     );
 
@@ -5365,7 +5366,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         .block_on(crate::cells::fork_version(
             daemon,
             (parent_cell, disk_version),
-            disk_capacity,
+            disk_size,
             (&disk_fork_path, Some(cladefs_core::host_cell::DEFAULT_TENANT), None),
         ))
         .unwrap();

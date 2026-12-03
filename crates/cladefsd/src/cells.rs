@@ -690,6 +690,26 @@ pub(super) async fn ensure_capacity(
     source_capacity: u64,
 ) -> Result<(), Errno> {
     let cell_cap = open_cell.info()?.capacity;
+    if open_cell.kind() == Some(Kind::Disk) {
+        let disk_size = read_disk_image_size(open_cell).await?;
+        if disk_size > 0 {
+            if capacity < disk_size {
+                return Err(Errno::EINVAL);
+            }
+            if capacity == disk_size {
+                let target_cap = cladefs_core::memory::disk_cell_capacity(disk_size).max(cell_cap);
+                if cell_cap < target_cap {
+                    open_cell.set_capacity(target_cap).await?;
+                }
+                return Ok(());
+            }
+            let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+            if !capacity.is_multiple_of(align) {
+                return Err(Errno::EINVAL);
+            }
+            return set_open_capacity(open_cell, capacity).await;
+        }
+    }
     if capacity < source_capacity || capacity < cell_cap {
         return Err(Errno::EINVAL);
     }
@@ -705,11 +725,7 @@ pub(super) async fn ensure_capacity(
         if !capacity.is_multiple_of(align) {
             return Err(Errno::EINVAL);
         }
-        let disk_size = read_disk_image_size(open_cell).await?;
-        if disk_size > capacity {
-            return Err(Errno::EINVAL);
-        }
-        if cell_cap == capacity && (disk_size == 0 || disk_size == capacity) {
+        if cell_cap == capacity {
             return Ok(());
         }
         return set_open_capacity(open_cell, capacity).await;
@@ -1106,58 +1122,66 @@ pub(super) async fn set_open_capacity(
         if open_cell.is_public() && current > 0 && current < capacity {
             return Err(Errno::EPERM);
         }
-        if current > 0 && current < capacity {
-            // Open the writable `BlockDevice` (running any pending recovery) BEFORE committing
-            // `OpenCell`'s new capacity, so a recovery failure never leaves `OpenCell` capacity
-            // ahead of the `BlockDevice` image size (hotbed review 404 #2463).
-            let cell = Arc::clone(open_cell);
-            let blocks = blocking(move || {
-                let device =
-                    cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+        if current > 0 {
+            let cell_cap = open_cell.info()?.capacity;
+            let target_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(cell_cap);
+            if current < capacity {
+                // Open the writable `BlockDevice` (running any pending recovery) BEFORE committing
+                // `OpenCell`'s new capacity, so a recovery failure never leaves `OpenCell` capacity
+                // ahead of the `BlockDevice` image size (hotbed review 404 #2463).
+                let cell = Arc::clone(open_cell);
+                let blocks = blocking(move || {
+                    let device =
+                        cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+                            log::error!(
+                                "cladefsd: opening disk cell {} for resize: {err:#}",
+                                cell.cell()
+                            );
+                            Errno::EIO
+                        })?;
+                    block_device::BlockDevice::open(
+                        storage_device::DeviceHolder::new(device),
+                        block_device::Options { max_extent_blocks: 512 },
+                    )
+                    .map_err(|err| {
                         log::error!(
-                            "cladefsd: opening disk cell {} for resize: {err:#}",
+                            "cladefsd: opening disk cell {}'s image for resize: {err:#}",
                             cell.cell()
                         );
                         Errno::EIO
-                    })?;
-                block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )
-                .map_err(|err| {
-                    log::error!(
-                        "cladefsd: opening disk cell {}'s image for resize: {err:#}",
-                        cell.cell()
-                    );
-                    Errno::EIO
+                    })
                 })
-            })
-            .await?;
-            // Stage purely in-memory quota headroom up to `capacity` and move the guard into the
-            // blocking worker so caller cancellation cannot drop it before `blocks.flush_with_capacity`
-            // finishes, while the `BlockDevice` root commit atomically persists both the new disk
-            // size and new cell capacity together (board 15661, hotbed review 428 #2676, review
-            // 429 #2689/#2690).
-            let growth = open_cell.stage_capacity_growth(capacity)?;
-            let cell = Arc::clone(open_cell);
-            blocking(move || {
-                let _growth = growth;
-                blocks.resize(capacity).and_then(|()| blocks.flush_with_capacity(capacity)).map_err(
-                    |err| {
-                        log::error!(
-                            "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
-                             {err:#}",
-                            cell.cell()
-                        );
-                        Errno::EIO
-                    },
-                )
-            })
-            .await?;
-            if open_cell.info()?.capacity != capacity {
-                open_cell.set_capacity(capacity).await?;
-            } else {
-                open_cell.flush().await?;
+                .await?;
+                // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree
+                // headroom above `capacity`, board 15833) and move the guard into the blocking
+                // worker so caller cancellation cannot drop it before `blocks.flush_with_capacity`
+                // finishes, while the `BlockDevice` root commit atomically persists both the new
+                // disk size and new cell capacity together (board 15661, hotbed review 428 #2676,
+                // review 429 #2689/#2690).
+                let growth = open_cell.stage_capacity_growth(target_cap)?;
+                let cell = Arc::clone(open_cell);
+                blocking(move || {
+                    let _growth = growth;
+                    blocks
+                        .resize(capacity)
+                        .and_then(|()| blocks.flush_with_capacity(target_cap))
+                        .map_err(|err| {
+                            log::error!(
+                                "cladefsd: resizing closed disk cell {} from {current} to \
+                                 {capacity}: {err:#}",
+                                cell.cell()
+                            );
+                            Errno::EIO
+                        })
+                })
+                .await?;
+                if open_cell.info()?.capacity < target_cap {
+                    open_cell.set_capacity(target_cap).await?;
+                } else {
+                    open_cell.flush().await?;
+                }
+            } else if cell_cap < target_cap {
+                open_cell.set_capacity(target_cap).await?;
             }
         } else {
             open_cell.set_capacity(capacity).await?;
@@ -2149,6 +2173,18 @@ pub(super) async fn at_version(
             return Err(errno);
         }
     };
+    let source_logical = if kept.open_cell.kind() == Some(Kind::Disk) {
+        match read_disk_image_size(&kept.open_cell).await {
+            Ok(size) if size > 0 => size,
+            Ok(_) => source_capacity,
+            Err(errno) => {
+                release_held(kept).await;
+                return Err(errno);
+            }
+        }
+    } else {
+        source_capacity
+    };
     let mut matches = match open_cell.holds_what(&kept.open_cell) {
         Ok(holds) => holds,
         Err(errno) => {
@@ -2160,11 +2196,12 @@ pub(super) async fn at_version(
     // `blocks.flush()` changed the `CLADEBLK` root must succeed when the destination's committed
     // `BlockDevice` image is an exact zero-extended growth of the snapshot's image (no guest
     // writes), while still rejecting any real write with `EEXIST`.
+    let max_expected_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(source_capacity);
     if !matches
-        && capacity > source_capacity
+        && capacity > source_logical
         && open_cell.kind() == Some(Kind::Disk)
         && kept.open_cell.kind() == Some(Kind::Disk)
-        && open_cell.info().is_ok_and(|info| info.capacity <= capacity)
+        && open_cell.info().is_ok_and(|info| info.capacity <= max_expected_cap)
         && open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
         && kept.open_cell.root().is_ok_and(|root| root.starts_with(b"CLADEBLK"))
     {
@@ -2256,10 +2293,16 @@ async fn fork_kept(
     let forked = async {
         if capacity > 0 {
             let source_capacity = kept.open_cell.info()?.capacity;
-            if capacity < source_capacity {
+            let source_logical = if kept.open_cell.kind() == Some(Kind::Disk) {
+                let disk_size = read_disk_image_size(&kept.open_cell).await?;
+                if disk_size > 0 { disk_size } else { source_capacity }
+            } else {
+                source_capacity
+            };
+            if capacity < source_logical {
                 return Err(Errno::EINVAL);
             }
-            if capacity > source_capacity && kept.open_cell.kind() == Some(Kind::Disk) {
+            if capacity > source_logical && kept.open_cell.kind() == Some(Kind::Disk) {
                 let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
                 if !capacity.is_multiple_of(align) {
                     return Err(Errno::EINVAL);
@@ -2797,14 +2840,33 @@ pub(super) async fn resize(
                             Arc::new(open_here(daemon, &key).await?)
                         }
                     };
-                    Ok(Here::of(daemon, open_cell, hold))
+                    let here = Here::of(daemon, open_cell, hold);
+                    // For initialized `Kind::Disk` cells, compare resize requests against the
+                    // persisted `BlockDevice` size rather than the CoW-padded `OpenCell` quota
+                    // (board 15833).
+                    let logical_cap = if here.held().open_cell.kind() == Some(Kind::Disk) {
+                        match read_disk_image_size(&here.held().open_cell).await {
+                            Ok(size) if size > 0 => Some(size),
+                            Ok(_) => None,
+                            Err(errno) => {
+                                here.close().await;
+                                return Err(errno);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((here, logical_cap))
                 }
             },
-            |here| capacity(&here.held().open_cell),
-            async |here, cap| set_capacity(here.held(), cap).await,
+            |(here, logical_cap)| {
+                let (cell_cap, used) = capacity(&here.held().open_cell)?;
+                Ok((logical_cap.unwrap_or(cell_cap), used))
+            },
+            async |(here, _), cap| set_capacity(here.held(), cap).await,
             // Closed before those waiting to open it may (it once let them wait out CLOSING_WAIT:
             // found by the cell table's Shuttle tests, TASK-44.6).
-            |here| here.close(),
+            |(here, _)| here.close(),
         )
         .await
 }

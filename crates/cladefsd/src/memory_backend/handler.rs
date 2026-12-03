@@ -2816,9 +2816,27 @@ impl Vm {
                         initial_len > 0,
                         "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
                     );
-                    // A new disk, of zeros.
+                    // A new disk, of zeros: upgrade cell quota to carry CoW/B-tree headroom above
+                    // `initial_len` atomically with the initial `CLADEBLK` root (board 15833).
+                    let target_cap =
+                        cladefs_core::memory::disk_cell_capacity(initial_len).max(cell_cap);
+                    let _growth = cell.stage_capacity_growth(target_cap)?;
                     blocks.resize(initial_len)?;
-                    blocks.flush()?;
+                    blocks.flush_with_capacity(target_cap)?;
+                } else {
+                    // Upgrade legacy pre-headroom disk cells on attach so guest writes cannot hit
+                    // `LocalCell` `ENOSPC` before filling the virtual disk (board 15833).
+                    let target_cap = cladefs_core::memory::disk_cell_capacity(size);
+                    if cell_cap < target_cap && !cell.is_public() {
+                        match cell.stage_capacity_growth(target_cap) {
+                            Ok(growth) => {
+                                let _growth = growth;
+                                blocks.flush_with_capacity(target_cap)?;
+                            }
+                            Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
+                            Err(errno) => return Err(anyhow::Error::new(errno)),
+                        }
+                    }
                 }
                 Ok((blocks.size()?, blocks))
             });
@@ -2954,11 +2972,14 @@ impl Vm {
         if new_size == old_size {
             return Ok(Ok(()));
         }
-        // Stage purely in-memory quota headroom up to `new_size` so flushing a full disk across
-        // a block-tree height boundary cannot hit `ENOSPC` under the old quota, while the
-        // `BlockDevice` root commit atomically persists both `new_size` and the new cell capacity
-        // together (board 15661, hotbed review 428 #2676).
-        let growth = match cell.stage_capacity_growth(new_size) {
+        // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree headroom
+        // above `new_size`, board 15833) so flushing a full disk across a block-tree height
+        // boundary cannot hit `ENOSPC` under the old quota, while the `BlockDevice` root commit
+        // atomically persists both `new_size` and the new cell capacity together (board 15661,
+        // hotbed review 428 #2676).
+        let current_cap = cell.info().map(|info| info.capacity).unwrap_or(0);
+        let target_cap = cladefs_core::memory::disk_cell_capacity(new_size).max(current_cap);
+        let growth = match cell.stage_capacity_growth(target_cap) {
             Ok(guard) => guard,
             Err(errno) => return Ok(Err(errno)),
         };
@@ -2966,12 +2987,13 @@ impl Vm {
         bucket_cell::buggify::maybe_yield_sync("mem::resize_disk_flush");
         // `disk.blocks` contains only committed state (`pending_discards` are applied only during
         // `commit_disk`), so flushing `resize` persists `new_size` and (when requested by
-        // `ResizeCell` or when growing past the current quota) the cell capacity atomically in one
-        // commit without shrinking a larger pre-provisioned cell on internal disk-only resizes
-        // (board 15269, board 15661, hotbed review 429 #2689, review 437 #2770).
+        // `ResizeCell` or when growing past the current quota) the CoW-padded cell capacity
+        // atomically in one commit without shrinking a larger pre-provisioned cell on internal
+        // disk-only resizes (board 15269, board 15661, board 15833, hotbed review 429 #2689,
+        // review 437 #2770).
         let resized = disk.blocks.resize(new_size).and_then(|()| {
             if set_cell_capacity || growth.is_some() {
-                disk.blocks.flush_with_capacity(new_size)
+                disk.blocks.flush_with_capacity(target_cap)
             } else {
                 disk.blocks.flush()
             }

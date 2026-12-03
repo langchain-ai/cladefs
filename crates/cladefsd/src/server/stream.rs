@@ -1999,22 +1999,24 @@ impl Connection {
         if capacity < current {
             return Err(Errno::ENOTSUP);
         }
-        let (_, held) = crate::cells::capacity(open_cell)?;
-        if capacity < held {
+        let (current_cap, held) = crate::cells::capacity(open_cell)?;
+        let target_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(current_cap);
+        if target_cap < held {
             return Err(Errno::ENOSPC);
         }
         // Resize and flush the `BlockDevice` (and remap the VM window) BEFORE persisting
         // `open_cell`'s new capacity: `resize_disk_inner` stages in-memory quota headroom up to
-        // `capacity` so full disks never hit `ENOSPC` during CoW metadata growth and atomically
-        // commits both the new `BlockDevice` root and new cell capacity together (board 15661,
-        // hotbed review 428 #2674/#2676).
+        // `target_cap` (including CoW/B-tree headroom above `capacity`, board 15833) so full disks
+        // never hit `ENOSPC` during CoW metadata growth and atomically commits both the new
+        // `BlockDevice` root and new cell capacity together (board 15661, hotbed review 428
+        // #2674/#2676).
         if capacity > current {
             let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
             window.resize_disk_and_capacity(device, open_cell.clone(), capacity).await?;
             self.stream_disk_size.store(capacity, Ordering::Release);
         }
-        if open_cell.info()?.capacity != capacity {
-            open_cell.set_capacity(capacity).await?;
+        if open_cell.info()?.capacity < target_cap {
+            open_cell.set_capacity(target_cap).await?;
         } else {
             open_cell.flush().await?;
         }
@@ -2144,8 +2146,23 @@ impl Connection {
                     initial_len > 0,
                     "disk cell capacity {cell_cap} / window {window_len} smaller than unit {unit}"
                 );
+                let target_cap =
+                    cladefs_core::memory::disk_cell_capacity(initial_len).max(cell_cap);
+                let _growth = open_cell.stage_capacity_growth(target_cap)?;
                 blocks.resize(initial_len)?;
-                blocks.flush()?;
+                blocks.flush_with_capacity(target_cap)?;
+            } else {
+                let target_cap = cladefs_core::memory::disk_cell_capacity(size);
+                if cell_cap < target_cap && !open_cell.is_public() {
+                    match open_cell.stage_capacity_growth(target_cap) {
+                        Ok(growth) => {
+                            let _growth = growth;
+                            blocks.flush_with_capacity(target_cap)?;
+                        }
+                        Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
+                        Err(errno) => return Err(anyhow::Error::new(errno)),
+                    }
+                }
             }
             Ok((blocks.size()?, blocks))
         });
@@ -2319,17 +2336,19 @@ impl Connection {
         if capacity < disk.size {
             return Err(Errno::ENOTSUP);
         }
-        let (_, held) = crate::cells::capacity(open_cell)?;
-        if capacity < held {
+        let (current_cap, held) = crate::cells::capacity(open_cell)?;
+        let target_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(current_cap);
+        if target_cap < held {
             return Err(Errno::ENOSPC);
         }
         if capacity > disk.size {
-            // Stage purely in-memory quota headroom up to `capacity` so dirty guest writes and
-            // CoW metadata writes during growth never hit `ENOSPC` under the old quota, while
-            // `flush_dax_disk` atomically commits both the new `BlockDevice` root and new cell
-            // capacity together with zero premature durable quota bump (board 15661, hotbed
-            // review 428 #2674/#2675/#2676).
-            let growth = open_cell.stage_capacity_growth(capacity)?;
+            // Stage purely in-memory quota headroom up to `target_cap` (including CoW/B-tree
+            // headroom above `capacity`, board 15833) so dirty guest writes and CoW metadata
+            // writes during growth never hit `ENOSPC` under the old quota, while `flush_dax_disk`
+            // atomically commits both the new `BlockDevice` root and new cell capacity together
+            // with zero premature durable quota bump (board 15661, hotbed review 428
+            // #2674/#2675/#2676).
+            let growth = open_cell.stage_capacity_growth(target_cap)?;
             let res: Result<(), Errno> = async {
                 // Pull and apply dirty guest pages coherently before flushing the resize so
                 // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board
@@ -2344,7 +2363,7 @@ impl Connection {
                 Self::flush_dax_disk_with_capacity(
                     disk,
                     open_cell,
-                    growth.as_ref().map(|_| capacity),
+                    growth.as_ref().map(|_| target_cap),
                 )?;
                 Ok(())
             }
@@ -2354,8 +2373,8 @@ impl Connection {
             disk.size = capacity;
             self.stream_disk_size.store(capacity, Ordering::Release);
         }
-        if open_cell.info()?.capacity != capacity {
-            open_cell.set_capacity(capacity).await?;
+        if open_cell.info()?.capacity < target_cap {
+            open_cell.set_capacity(target_cap).await?;
         } else {
             open_cell.flush().await?;
         }

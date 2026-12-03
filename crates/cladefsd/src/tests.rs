@@ -2371,10 +2371,11 @@ fn restores_are_of_the_capacity_they_ask_for() {
     .unwrap();
     let restored_disk =
         CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
+    let expected_disk_cap = cladefs_core::memory::disk_cell_capacity(1 << 25);
     assert_eq!(
         (restored_disk.capacity(), restored_disk.info().unwrap().capacity),
-        (1 << 25, 1 << 25),
-        "disk restore must report grown capacity"
+        (expected_disk_cap, expected_disk_cap),
+        "disk restore must report CoW-padded grown capacity"
     );
     drop(restored_disk);
     let (disk_size, first_block) = control(async {
@@ -2428,7 +2429,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
     assert_eq!(
         (retried_disk.capacity(), retried_disk.info().unwrap().capacity),
-        (1 << 25, 1 << 25),
+        (expected_disk_cap, expected_disk_cap),
         "retrying an untouched grown disk restore must succeed"
     );
     drop(retried_disk);
@@ -10826,7 +10827,10 @@ fn closed_disk_cell_resize_grows_block_device() {
             .await
             .unwrap(),
         );
-        assert_eq!(reopened.info().unwrap().capacity, grown);
+        assert_eq!(
+            reopened.info().unwrap().capacity,
+            cladefs_core::memory::disk_cell_capacity(grown)
+        );
         let check_cell = Arc::clone(&reopened);
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check_cell, None).unwrap();

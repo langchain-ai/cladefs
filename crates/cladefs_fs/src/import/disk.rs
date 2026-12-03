@@ -236,12 +236,16 @@ pub async fn import_disk_keeping_on(
         }
 
         // Keep scratch files on the same managed host disk as the cell directory when possible.
+        // Size the underlying `OpenCell` with CoW/B-tree metadata headroom above `disk_size` so
+        // filling the guest filesystem cannot hit `LocalCell` `ENOSPC` during asynchronous disk
+        // writeback (board 15833).
+        let cell_capacity = cladefs_core::memory::disk_cell_capacity(disk_size);
         let scratch_parent = path.parent().map(Path::to_owned);
         let storage = if options.ephemeral {
             Storage::create_unmade_ephemeral_kind_keeping_on(
                 host,
                 path,
-                (disk_size, tenant),
+                (cell_capacity, tenant),
                 bucket_cell::cell::Kind::Disk,
                 keeping,
             )
@@ -250,7 +254,7 @@ pub async fn import_disk_keeping_on(
             Storage::create_unmade_kind_keeping_on(
                 host,
                 path,
-                (disk_size, tenant),
+                (cell_capacity, tenant),
                 bucket_cell::cell::Kind::Disk,
                 keeping,
             )
@@ -3513,6 +3517,67 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("FIFO import check blocked past 5s deadline");
         worker.join().unwrap();
+    }
+
+    /// Board 15833: `import_disk_keeping_on` must size the underlying `OpenCell` capacity with
+    /// CoW/B-tree headroom (`disk_cell_capacity(disk_size)`) above `disk_size` so writing and
+    /// overwriting 100% of the virtual block device never triggers `LocalCell` `ENOSPC`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn imported_disk_cell_has_cow_headroom_for_full_disk_overwrite() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let host = cladefs_core::Host::new();
+        let disk_size: u64 = 8 << 20;
+        let raw_img = dir.path().join("raw.img");
+        {
+            let f = File::create(&raw_img).unwrap();
+            f.set_len(disk_size).unwrap();
+        }
+        let cell_dir = dir.path().join("disk-cell");
+        rt.block_on(import_disk_keeping_on(
+            &host,
+            &cell_dir,
+            (disk_size, 1),
+            (&raw_img, None),
+            DiskImportOptions { fs: DiskFs::Raw, make_version: false, ephemeral: true },
+            local_cell::upload::Options::default(),
+        ))
+        .unwrap();
+
+        let cell = std::sync::Arc::new(
+            rt.block_on(cladefs_core::OpenCell::open_with(
+                &cell_dir,
+                cladefs_core::Opening::here_on(host.clone()).unwrap(),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            cell.info().unwrap().capacity,
+            cladefs_core::memory::disk_cell_capacity(disk_size),
+            "imported disk cell must carry CoW/B-tree headroom above disk_size"
+        );
+        let dev = crate::storage::OpenCellDevice::new(std::sync::Arc::clone(&cell), None).unwrap();
+        let blocks = block_device::BlockDevice::open(
+            storage_device::DeviceHolder::new(dev),
+            block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
+        )
+        .unwrap();
+        assert_eq!(blocks.size().unwrap(), disk_size);
+        // Fill 100% of the virtual block device and flush, then overwrite 100% with a new pattern
+        // and flush again: CoW extents + B-tree metadata must fit without ENOSPC.
+        let chunk = vec![0xA5u8; 1 << 20];
+        for off in (0..disk_size).step_by(1 << 20) {
+            blocks.write(off, &chunk).unwrap();
+        }
+        blocks.flush().unwrap();
+        let chunk2 = vec![0x5Au8; 1 << 20];
+        for off in (0..disk_size).step_by(1 << 20) {
+            blocks.write(off, &chunk2).unwrap();
+        }
+        blocks.flush().unwrap();
+        drop(blocks);
+        rt.block_on(cladefs_core::open_cell::release(cell));
     }
 
     /// Extracts a `BlockDevice` cell's contents into a sparse file so `e2fsck`/`xfs_repair`/

@@ -168,7 +168,10 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap()
         .open_disk(forked_id.to_string(), 32 << 20)
         .unwrap();
-    assert_eq!(disk_client.info().unwrap().capacity, 32 << 20);
+    assert_eq!(
+        disk_client.info().unwrap().capacity,
+        cladefs_core::memory::disk_cell_capacity(32 << 20)
+    );
     drop(disk_client);
 
     // 2b. `cladefsctl create` defaults to `Kind::Disk`; `CellKind::Fxfs` and

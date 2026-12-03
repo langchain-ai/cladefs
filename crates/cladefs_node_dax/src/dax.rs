@@ -2287,16 +2287,18 @@ impl DaxAttachment {
             return Ok(());
         }
 
-        // Grow cell capacity if needed before resizing the BlockDevice.
+        // Grow cell capacity (including CoW/B-tree headroom, board 15833) before resizing the
+        // BlockDevice.
         match &*self.backend {
             DiskBackend::Embedded { daemon, cell, .. } => {
                 let open_cell = cell.open_cell();
                 let info = open_cell
                     .info()
                     .map_err(|errno| anyhow::anyhow!("reading cell info for resize: {errno}"))?;
-                if new_size > info.capacity {
-                    daemon.block_on(open_cell.set_capacity(new_size)).map_err(|errno| {
-                        anyhow::anyhow!("growing cell capacity to {new_size}: {errno}")
+                let target_cap = cladefs_core::memory::disk_cell_capacity(new_size);
+                if target_cap > info.capacity {
+                    daemon.block_on(open_cell.set_capacity(target_cap)).map_err(|errno| {
+                        anyhow::anyhow!("growing cell capacity to {target_cap}: {errno}")
                     })?;
                 }
             }
