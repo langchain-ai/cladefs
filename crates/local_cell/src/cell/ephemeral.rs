@@ -822,6 +822,7 @@ impl<D: Dir> Recovering<D> {
         let next = recovered.next.max(after_through).max(after_tracked);
         let chain = Chain::new(cell, 0, next, 0);
         let opened = (epoch, next, chain);
+        let tracked_nums: BTreeSet<u64> = tracked.keys().map(|id| id.number).collect();
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, true)?;
         for (extent, entry) in extents.own() {
@@ -832,12 +833,62 @@ impl<D: Dir> Recovering<D> {
             Queued::new(*number, footer.clone(), false, bytes)
         });
         let queue = Queue::new(recovered.start, queued.collect::<Vec<_>>());
+        // Validate every recovered punch run against checked bounds, `checkpoint.through`,
+        // segment data lengths, and live extent ranges BEFORE performing any destructive punch I/O
+        // (board 15827, review 460 #2929).
+        let live_by_seg = coalesce_intervals(extents.own().flat_map(|(_, entry)| {
+            match &entry.data {
+                Data::Pieces(pieces) => pieces
+                    .iter()
+                    .map(|piece| (piece.segment.number, piece.offset, piece.len))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }
+        }));
+        for &(number, offset, len) in &checkpoint.punch {
+            let end = offset.checked_add(len).with_context(|| {
+                format!(
+                    "ephemeral cell {cell} checkpoint punch ({number}, {offset}..+{len}) overflows u64"
+                )
+            })?;
+            if len == 0 {
+                continue;
+            }
+            ensure!(
+                checkpoint.through.is_some_and(|through| number <= through),
+                "ephemeral cell {cell} checkpoint punch segment {number} exceeds through {:?}",
+                checkpoint.through
+            );
+            if let Some(live_runs) = live_by_seg.get(&number) {
+                let idx = live_runs.partition_point(|&(_, le)| le <= offset);
+                if let Some(&(ls, le)) = live_runs.get(idx)
+                    && ls < end
+                {
+                    bail!(
+                        "ephemeral cell {cell} checkpoint punch ({number}, {offset}..{end}) \
+                         overlaps live extent range {ls}..{le}"
+                    );
+                }
+            }
+            let seg = segment(number);
+            if tracked_nums.contains(&number) {
+                let data_len = segments.len(seg);
+                ensure!(
+                    end <= data_len,
+                    "ephemeral cell {cell} checkpoint punch ({number}, {offset}..{end}) exceeds \
+                     segment data length {data_len}"
+                );
+            }
+        }
         // What its last checkpoint gave back, again: a crash may have cut it short. Coalesce per
         // segment and sync each affected segment before retiring its runs; retain any run whose
         // punch or sync failed so the next checkpoint keeps trying (board 5432, review 460 #2925).
         let mut unpunched = BTreeSet::new();
         for (number, runs) in coalesce_intervals(checkpoint.punch.iter().copied()) {
             let seg = segment(number);
+            if !tracked_nums.contains(&number) && !pending_unlinks.contains(&number) {
+                continue;
+            }
             let runs: Vec<(u64, u64)> =
                 runs.into_iter().map(|(start, end)| (start, end.saturating_sub(start))).collect();
             let file = segments.closed_file(&*dir, seg);

@@ -1337,3 +1337,58 @@ fn punch_coalescing_and_checkpoint_size_limit() {
         "failed oversized checkpoint write must not clobber the prior local-checkpoint"
     );
 }
+
+/// Board 15827 (review 460 #2929): `open_ephemeral` must validate every decoded `checkpoint.punch`
+/// run (checked u64 end, `<= through`, disjoint from live extents, within segment `data_len`)
+/// BEFORE performing any destructive punch I/O.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_ephemeral_rejects_corrupt_punch_overlapping_live_extent_or_past_data_len() {
+    let dir = MemDir::new();
+    make(&dir);
+    let options = Options { segment_size: 4 * BLOCK as u64, ..Options::default() };
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let cell = recovering.open_ephemeral(options.clone(), opening).unwrap();
+    cell.made().unwrap();
+    // 8 segments (32 extents) trigger a checkpoint covering segment 0 (live extents 0..4).
+    for sequence in 0..32 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    drop(cell);
+
+    let clean = LocalCheckpoint::read(&dir).unwrap();
+    let alloc_before = allocated(&dir, 0);
+    let try_reopen = |ckpt: LocalCheckpoint| {
+        ckpt.write(&dir, bucket_cell::testing::encrypting(CHILD)).unwrap();
+        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let opening =
+            EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+        recovering.open_ephemeral(options.clone(), opening).map(drop)
+    };
+
+    // 1. Punch overlapping a live extent in segment 0.
+    let mut bad = clean.clone();
+    bad.punch = vec![(0, 0, BLOCK as u64)];
+    let err = try_reopen(bad).expect_err("punch overlapping live extent must be rejected");
+    assert!(format!("{err:#}").contains("overlaps live extent"), "{err:#}");
+    assert_eq!(allocated(&dir, 0), alloc_before, "rejected checkpoint must not punch segment 0");
+
+    // 2. Punch extending past segment 0's plaintext data_len into frame metadata.
+    let mut bad = clean.clone();
+    bad.punch = vec![(0, 4 * BLOCK as u64, BLOCK as u64)];
+    let err = try_reopen(bad).expect_err("punch past data_len must be rejected");
+    assert!(format!("{err:#}").contains("exceeds segment data length"), "{err:#}");
+
+    // 3. Punch overflowing u64.
+    let mut bad = clean.clone();
+    bad.punch = vec![(0, u64::MAX, 4096)];
+    let err = try_reopen(bad).expect_err("overflowing punch range must be rejected");
+    assert!(format!("{err:#}").contains("overflows u64"), "{err:#}");
+
+    // 4. Punch naming a segment past `checkpoint.through`.
+    let mut bad = clean.clone();
+    bad.punch = vec![(clean.through.unwrap() + 1, 0, BLOCK as u64)];
+    let err = try_reopen(bad).expect_err("punch past checkpoint.through must be rejected");
+    assert!(format!("{err:#}").contains("exceeds through"), "{err:#}");
+}
