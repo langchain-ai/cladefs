@@ -268,7 +268,8 @@ for suite in "${SUITES[@]}"; do
 
     set +e
     if [ "$USE_UV" = "1" ]; then
-        uv run --directory "$REWIND_REPO/sdk/python" \
+        PYTHONPATH="$REWIND_REPO/sdk/python:$REWIND_REPO/sdk/python/src${PYTHONPATH:+:$PYTHONPATH}" \
+            uv run --directory "$REWIND_REPO/sdk/python" \
             python -u "$REPO_ROOT/tools/rewind/tier9_guided_explore.py" \
             --suite "$suite" \
             --rootfs "$ROOTFS" \
