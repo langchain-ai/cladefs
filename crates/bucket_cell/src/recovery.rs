@@ -1658,7 +1658,7 @@ pub(crate) async fn checkpoint_at_with(
         return Ok(());
     }
     let keys = keys.ring(bucket, cell).await?;
-    let state = match known_state.filter(|state| state.through == Some(at)) {
+    let state = match known_state.filter(|state| state.cell == cell && state.through == Some(at)) {
         Some(state) => Arc::clone(state),
         None => {
             let checkpoints = Checkpoints::new(bucket, 0).holding(&keys);

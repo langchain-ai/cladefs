@@ -38,7 +38,7 @@
 //! SQLite's calls do: a block device is not to be called from a thread whose executor the extent
 //! device needs.
 
-use crate::format::{self, DYING_KEPT, MAX_LISTED, MAX_ROOT_BYTES, Root, TreeRoot};
+use crate::format::{self, DYING_KEPT, JournalEntry, MAX_LISTED, MAX_ROOT_BYTES, Root, TreeRoot};
 use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
@@ -92,6 +92,9 @@ impl Default for Options {
 struct Staged {
     /// The durable tree root before the first `stage()` in this batch.
     base_root: TreeRoot,
+    /// The durable delta journal before the first `stage()` in this batch, restored by
+    /// `abort_staged()` (block device v3).
+    base_journal: Vec<JournalEntry>,
     /// The `mint` watermark of the durable root before the first `stage()` in this batch, used to
     /// cap staged sequence advancement within `MAX_STAGED_SPAN` so crash recovery never skips
     /// staged orphans (review 265 finding 1460).
@@ -159,6 +162,10 @@ struct Inner {
     sparse_denom: u64,
     /// Maximum cached radix-tree nodes retained in `pages`, restored across `abort_staged`.
     max_cached_nodes: usize,
+    /// Minimum block-device format version (`2` or `3`) allowed for future root/node writes:
+    /// initialized from the committed root on recovery so an image that already wrote v3 metadata
+    /// can never downgrade its root header back to v2 (review 453 #2894).
+    min_write_version: u32,
 }
 
 /// Fast-only bookkeeping for unlocked `runs_async*` snapshots and deferred dying-extent reclamation
@@ -419,6 +426,19 @@ async fn free(device: &dyn Device, extents: &[ExtentId]) -> Vec<ExtentId> {
     failed
 }
 
+/// Payload written alongside a `Root` commit in [`BlockDevice::commit_root_inner`].
+enum CommitPayload<'a> {
+    Tree { plan: &'a Plan, capacity: Option<u64> },
+    Journal { plan: &'a crate::pages::JournalPlan },
+}
+
+/// Block-device format version to write on `device` according to its bucket's storage ratchet.
+/// Devices that do not expose a bucket ratchet fall back conservatively to `OLDEST_STORAGE` (v2).
+fn format_version(device: &dyn Device) -> u32 {
+    let storage = device.storage_version().unwrap_or(formats::gates::OLDEST_STORAGE);
+    format::format_for_storage(storage)
+}
+
 /// The sequence numbers between `minted` and `next` a crash may have left extents at: all of them,
 /// or the first and last [`MAX_ORPHANS_SOUGHT`], as minting starts past a floor that may be far
 /// past `minted`.
@@ -510,7 +530,9 @@ impl BlockDevice {
         format::check_block_size(block_size)?;
         let root = Root::decode(&device.root().await.context("reading the root")?)?;
         let pages = match root {
-            Some(root) => Pages::open(block_size, &root.tree).context("opening the tree")?,
+            Some(root) => {
+                Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?
+            }
             None => Pages::new(block_size),
         };
         Ok(Inner {
@@ -525,6 +547,7 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
+            min_write_version: 2,
         })
     }
 
@@ -533,7 +556,7 @@ impl BlockDevice {
     async fn recover(device: &dyn Device) -> Result<(Inner, ReclaimState), Error> {
         let block_size = device.block_size() as usize;
         format::check_block_size(block_size)?;
-        let root = Root::decode(&device.root().await.context("reading the root")?)?;
+        let decoded = Root::decode_with_version(&device.root().await.context("reading the root")?)?;
         let next = device.next_sequence().await?;
         let floor = device.sequence_floor().await?;
         let mut inner = Inner {
@@ -548,17 +571,41 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
+            min_write_version: 2,
         };
         let mut reclaim = ReclaimState::default();
-        let Some(root) = root else {
+        let Some((root_version, root)) = decoded else {
+            let version = format_version(device);
+            inner.min_write_version = version;
             let made = Root { minted: inner.mint, ..Root::default() };
-            device.commit_root(&made.encode()).await.context("making the block device")?;
+            let encoded = made.encode_as(version)?;
+            device.commit_root(&encoded).await.context("making the block device")?;
             return Ok((inner, reclaim));
         };
+        if let Some(storage) = device.storage_version() {
+            let allowed = format::format_for_storage(storage);
+            ensure!(
+                root_version <= allowed,
+                "block device root format v{root_version} exceeds bucket storage gate {storage} \
+                 (allows v{allowed})"
+            );
+        }
+        inner.min_write_version = root_version;
         inner.mint = inner.mint.max(root.minted);
         ensure!(inner.mint < u64::MAX, "extent sequence space exhausted");
-        inner.pages = Pages::open(block_size, &root.tree).context("opening the tree")?;
         let cell = device.cell();
+        for entry in &root.journal {
+            if entry.extent.cell == cell {
+                ensure!(
+                    entry.extent.sequence < root.minted,
+                    "corrupt root: delta-journal extent {:?} is at or past minted {}",
+                    entry.extent,
+                    root.minted
+                );
+            }
+        }
+        inner.pages =
+            Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?;
         let orphans = orphans(root.minted, next).map(|sequence| ExtentId::new(cell, sequence));
         let mut freeing: Vec<_> = root.dying.iter().copied().chain(orphans).collect();
         if let Some((list, count)) = root.dying_list {
@@ -568,7 +615,14 @@ impl BlockDevice {
                 .read(list, 0, buffer.as_mut())
                 .await
                 .context("reading the dying extents' list")?;
-            freeing.extend(format::decode_list(&buffer.as_ref().to_vec(), count)?);
+            freeing.extend(format::decode_list(buffer.as_slice(), count)?);
+        }
+        for entry in &root.journal {
+            ensure!(
+                !freeing.contains(&entry.extent),
+                "corrupt root: delta-journal extent {:?} appears in dying/orphan set",
+                entry.extent
+            );
         }
         if !freeing.is_empty() {
             reclaim.dying = free(device, &freeing).await;
@@ -1439,10 +1493,15 @@ impl BlockDevice {
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || {
             let seq = next;
-            next = next.checked_add(1).context("extent sequence space exhausted")?;
+            next = next
+                .checked_add(1)
+                .filter(|&n| n < u64::MAX)
+                .context("extent sequence space exhausted")?;
             Ok(ExtentId::new(cell, seq))
         };
-        let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks))?;
+        let version = format_version(device).max(inner.min_write_version);
+        let plan =
+            block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks, version))?;
         ensure!(
             next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
             "staged batch exceeds orphan-recovery span of {MAX_STAGED_SPAN} extents"
@@ -1465,6 +1524,7 @@ impl BlockDevice {
         }
         let staged = inner.staged.get_or_insert_with(|| Staged {
             base_root: inner.pages.root(),
+            base_journal: inner.pages.journal(),
             base_minted,
             extents: BTreeSet::new(),
             dead: Vec::new(),
@@ -1520,14 +1580,15 @@ impl BlockDevice {
                     let _ = block_on(device.flush());
                 }
             }
-            inner.pages = Pages::open(block_size, &staged.base_root)
+            inner.pages = Pages::open(block_size, &staged.base_root, &staged.base_journal)
                 .context("restoring the committed tree after aborting staged changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
-            inner.pages = Pages::open(block_size, &base_root)
+            let base_journal = inner.pages.journal();
+            inner.pages = Pages::open(block_size, &base_root, &base_journal)
                 .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
@@ -1556,45 +1617,105 @@ impl BlockDevice {
         // before returning early on a clean flush or checking `MAX_LISTED` (review 387 #2328).
         self.maybe_free_dying(inner);
         let changed = inner.pages.changed();
-        if !changed && inner.staged.is_none() {
+        if !changed && inner.staged.is_none() && capacity.is_none() {
             return Ok(());
         }
         let device = &**self.device;
+        let version = format_version(device).max(inner.min_write_version);
         let t_plan = std::time::Instant::now();
-        let mut plan = if changed {
+        let mut applied_journal = false;
+        if !changed && inner.staged.is_none() && (version >= 3 || inner.pages.journal().is_empty())
+        {
+            // Capacity-only commit on an otherwise clean device: preserve both the committed
+            // radix tree and any committed delta journal without writing new extents (review 452
+            // #2892).
+            let current_root = inner.pages.root();
+            let current_journal = inner.pages.journal();
+            let empty = inner.pages.empty_plan(version);
+            inner.flush_stats.flushes += 1;
+            self.commit_root_inner(
+                inner,
+                &current_root,
+                &current_journal,
+                &[],
+                version,
+                CommitPayload::Tree { plan: &empty, capacity },
+            )
+            .context("flushing the block device")?;
+            inner.min_write_version = inner.min_write_version.max(version);
+            applied_journal = true;
+        } else if changed && inner.staged.is_none() && capacity.is_none() {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || {
                 let seq = next;
-                next = next.checked_add(1).context("extent sequence space exhausted")?;
+                next = next
+                    .checked_add(1)
+                    .filter(|&n| n < u64::MAX)
+                    .context("extent sequence space exhausted")?;
                 Ok(ExtentId::new(cell, seq))
             };
-            let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks));
-            // What it minted is spent, whatever came of it.
+            let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks, version);
             inner.mint = next;
-            plan?
-        } else {
-            inner.pages.empty_plan()
-        };
-        let plan_ns = t_plan.elapsed().as_nanos() as u64;
-        inner.flush_stats.flushes += 1;
-        inner.flush_stats.sparse_chunks += plan.sparse_chunks;
-        inner.flush_stats.plan_sparse_ns += plan.plan_sparse_ns;
-        inner.flush_stats.plan_rest_ns += plan_ns.saturating_sub(plan.plan_sparse_ns);
-        let staged = inner.staged.take();
-        if let Some(staged) = &staged {
-            plan.dead.extend(staged.dead.iter().copied());
+            if let Some(jplan) = jplan? {
+                let plan_ns = t_plan.elapsed().as_nanos() as u64;
+                inner.flush_stats.flushes += 1;
+                inner.flush_stats.plan_rest_ns += plan_ns;
+                self.commit_journal_root(inner, &jplan, version)
+                    .context("flushing the block device")?;
+                inner.min_write_version = inner.min_write_version.max(version);
+                let t_apply = std::time::Instant::now();
+                inner.pages.apply_journal(jplan);
+                self.tree_epoch.fetch_add(1, Ordering::Release);
+                inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
+                applied_journal = true;
+            }
         }
-        if let Err(err) =
-            self.commit_root(inner, &plan, capacity).context("flushing the block device")
-        {
-            inner.staged = staged;
-            return Err(err);
-        }
-        if changed {
-            let t_apply = std::time::Instant::now();
-            inner.pages.apply(plan);
-            self.tree_epoch.fetch_add(1, Ordering::Release);
-            inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
+        if !applied_journal {
+            let mut plan = if changed || !inner.pages.journal().is_empty() {
+                let (cell, mut next) = (device.cell(), inner.mint);
+                let mint = || {
+                    let seq = next;
+                    next = next
+                        .checked_add(1)
+                        .filter(|&n| n < u64::MAX)
+                        .context("extent sequence space exhausted")?;
+                    Ok(ExtentId::new(cell, seq))
+                };
+                let plan = block_on(inner.pages.plan(
+                    device,
+                    mint,
+                    self.options.max_extent_blocks,
+                    version,
+                ));
+                // What it minted is spent, whatever came of it.
+                inner.mint = next;
+                plan?
+            } else {
+                inner.pages.empty_plan(version)
+            };
+            let plan_ns = t_plan.elapsed().as_nanos() as u64;
+            inner.flush_stats.flushes += 1;
+            inner.flush_stats.sparse_chunks += plan.sparse_chunks;
+            inner.flush_stats.plan_sparse_ns += plan.plan_sparse_ns;
+            inner.flush_stats.plan_rest_ns += plan_ns.saturating_sub(plan.plan_sparse_ns);
+            let staged = inner.staged.take();
+            if let Some(staged) = &staged {
+                plan.dead.extend(staged.dead.iter().copied());
+            }
+            if let Err(err) = self
+                .commit_root(inner, &plan, version, capacity)
+                .context("flushing the block device")
+            {
+                inner.staged = staged;
+                return Err(err);
+            }
+            inner.min_write_version = inner.min_write_version.max(version);
+            if changed || !inner.pages.journal().is_empty() {
+                let t_apply = std::time::Instant::now();
+                inner.pages.apply(plan);
+                self.tree_epoch.fetch_add(1, Ordering::Release);
+                inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
+            }
         }
         // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
         // refresh when dying extents reached the free threshold and no fetched pointers are held,
@@ -1655,7 +1776,44 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         plan: &Plan,
+        version: u32,
         capacity: Option<u64>,
+    ) -> Result<(), Error> {
+        self.commit_root_inner(
+            inner,
+            &plan.root,
+            &[],
+            &plan.dead,
+            version,
+            CommitPayload::Tree { plan, capacity },
+        )
+    }
+
+    /// Commits a v3 root carrying `jplan`'s delta-journal extent and updated journal list.
+    fn commit_journal_root(
+        &self,
+        inner: &mut Inner,
+        jplan: &crate::pages::JournalPlan,
+        version: u32,
+    ) -> Result<(), Error> {
+        self.commit_root_inner(
+            inner,
+            &jplan.root,
+            &jplan.next_journal,
+            &jplan.dead,
+            version,
+            CommitPayload::Journal { plan: jplan },
+        )
+    }
+
+    fn commit_root_inner(
+        &self,
+        inner: &mut Inner,
+        tree: &TreeRoot,
+        journal: &[JournalEntry],
+        plan_dead: &[ExtentId],
+        version: u32,
+        payload: CommitPayload<'_>,
     ) -> Result<(), Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
@@ -1673,7 +1831,7 @@ impl BlockDevice {
             .copied()
             .chain(carried_lists.iter().copied())
             .chain(named)
-            .chain(plan.dead.iter().copied())
+            .chain(plan_dead.iter().copied())
             .collect();
         let root_dying: Vec<_> =
             next_dying.iter().copied().chain(in_flight_freeing.iter().copied()).collect();
@@ -1683,14 +1841,18 @@ impl BlockDevice {
             (inner.dying_lists, inner.list) = (carried_lists, named);
             bail!("{} extents dying, past the {MAX_LISTED} a list holds", root_dying.len());
         }
-        let mut root =
-            Root { dying: root_dying.clone(), tree: plan.root.clone(), ..Root::default() };
+        let mut root = Root {
+            dying: root_dying.clone(),
+            tree: tree.clone(),
+            journal: journal.to_vec(),
+            ..Root::default()
+        };
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         if root_dying.len() > DYING_KEPT {
-            let Some(next_mint) = inner.mint.checked_add(1) else {
+            let Some(next_mint) = inner.mint.checked_add(1).filter(|&n| n < u64::MAX) else {
                 // Restore pending reclamation state before failing on sequence exhaustion
-                // (review 310 finding 1813).
+                // (review 310 finding 1813, review 452 finding 2889).
                 self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
                 (inner.dying_lists, inner.list) = (carried_lists, named);
                 bail!("extent sequence space exhausted");
@@ -1701,7 +1863,14 @@ impl BlockDevice {
             list = Some((extent, format::encode_list(&root_dying, device.block_size() as usize)));
         }
         root.minted = inner.mint;
-        let encoded = root.encode();
+        let encoded = match root.encode_as(version) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
+                (inner.dying_lists, inner.list) = (carried_lists, named);
+                return Err(error);
+            }
+        };
         let t_write = std::time::Instant::now();
         let written = block_on(async {
             if let Some((extent, bytes)) = &list {
@@ -1715,15 +1884,23 @@ impl BlockDevice {
                     .await;
                 listed.context("writing the dying extents' list").map_err(Failure::Writing)?;
             }
-            plan.write_with_capacity(device, Some(&encoded), capacity).await
+            match payload {
+                CommitPayload::Tree { plan, capacity } => {
+                    plan.write_with_capacity(device, Some(&encoded), capacity).await
+                }
+                CommitPayload::Journal { plan } => plan.write(device, &encoded).await,
+            }
         });
         inner.flush_stats.write_commit_ns += t_write.elapsed().as_nanos() as u64;
         match written {
             Ok(()) => {}
             Err(Failure::Writing(error)) => {
                 // Nothing names what it wrote: freed, or, failing that, dying.
-                let wrote: Vec<_> =
-                    list.iter().map(|(extent, _)| *extent).chain(plan.extents()).collect();
+                let mut wrote: Vec<_> = list.iter().map(|(extent, _)| *extent).collect();
+                match payload {
+                    CommitPayload::Tree { plan, .. } => wrote.extend(plan.extents()),
+                    CommitPayload::Journal { plan } => wrote.push(plan.extent),
+                }
                 let failed = block_on(free(device, &wrote));
                 {
                     let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1756,7 +1933,7 @@ impl BlockDevice {
             // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
             // both the previous list and any prior failed list frees as soon as the replacement
             // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` and
-            // rebuilding `reclaim.dying` directly from `carried` + `plan.dead` in O(D + L) time
+            // rebuilding `reclaim.dying` directly from `carried` + `plan_dead` in O(D + L) time
             // (review 306 #1787, review 308 #1803, review 310 #1812).
             let lists_to_free: Vec<ExtentId> = carried_lists.into_iter().chain(named).collect();
             if !lists_to_free.is_empty() {
@@ -1767,7 +1944,7 @@ impl BlockDevice {
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.list_present = inner.list.is_some();
             reclaim.dying.extend(carried);
-            reclaim.dying.extend(plan.dead.iter().copied());
+            reclaim.dying.extend(plan_dead.iter().copied());
         }
         Ok(())
     }
@@ -1872,7 +2049,7 @@ mod tests {
     /// without reading them back from the device on every commit.
     #[test]
     fn repeated_flushes_hit_cached_owners_with_zero_reads() {
-        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(3);
         let reads = Arc::new(AtomicU64::new(0));
         let counted = reads.clone();
         device.set_op_callback(move |op| {
@@ -1907,7 +2084,7 @@ mod tests {
     /// triggers sparse compaction once live blocks drop below 50%, and small discards clear blocks.
     #[test]
     fn split_data_and_node_extents_and_live_counts_across_reopen() {
-        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(3);
         let reads = Arc::new(AtomicU64::new(0));
         let counted = reads.clone();
         device.set_op_callback(move |op| {
@@ -2029,6 +2206,10 @@ mod tests {
             self.0.cell()
         }
 
+        fn storage_version(&self) -> Option<u32> {
+            self.0.storage_version()
+        }
+
         fn next_sequence<'life0, 'async_trait>(
             &'life0 self,
         ) -> std::pin::Pin<
@@ -2144,7 +2325,7 @@ mod tests {
     /// extent on the extent device while the window still maps it and a reader holds `fetch()`.
     #[test]
     fn commit_root_does_not_free_extent_while_fetched_in_window() {
-        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm().with_storage_version(3);
         let window = Box::new(crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32));
         let blocks =
             BlockDevice::open_mapped(DeviceHolder::new(device), window, Options::default())
@@ -2225,7 +2406,7 @@ mod tests {
             }
         }
 
-        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm().with_storage_version(3);
         let fail = Arc::new(AtomicBool::new(false));
         let window = Box::new(FlakyWindow {
             inner: crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32),
@@ -2380,8 +2561,11 @@ mod tests {
     #[test]
     fn crafted_root_with_minted_u64_max_must_not_panic_or_wrap() {
         let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
-        let crafted = Root { minted: u64::MAX, ..Root::default() };
-        block_on(device.commit_root(&crafted.encode())).unwrap();
+        let mut raw = Root::default().encode();
+        // Patch `minted` (right after 8-byte magic + 4-byte version) to u64::MAX directly since
+        // `encode_as` also refuses exhausted minted counters (review 452 #2889).
+        raw[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        block_on(device.commit_root(&raw)).unwrap();
 
         if let Ok(blocks) = BlockDevice::open(DeviceHolder::new(device), Options::default()) {
             blocks.write(0, &vec![0xAB; BLOCK]).unwrap();
@@ -2434,7 +2618,7 @@ mod tests {
 
     #[test]
     fn sparse_denom_persists_across_abort_staged() {
-        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm().with_storage_version(3);
         let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
         blocks.set_sparse_denom(8);
         blocks.write(0, &vec![1u8; BLOCK * 16]).unwrap();
@@ -2601,5 +2785,808 @@ mod tests {
             "node_pool_len {} exceeded cap 8 after emptying 24 leaves",
             inner.pages.node_pool_len()
         );
+    }
+
+    #[test]
+    fn delta_journal_writes_single_raw_extent_and_cancels_overwrites() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        // Establish a fixed-size disk (16 blocks) in the radix tree.
+        blocks.write(0, &vec![0x10; BLOCK * 16]).unwrap();
+        blocks.flush().unwrap();
+        let tree_top_before = blocks.inner.lock_sync().pages.root().top;
+        assert!(blocks.inner.lock_sync().pages.journal().is_empty());
+
+        // Single-block in-place overwrite: must go to the delta journal as 1 raw extent of
+        // exactly BLOCK bytes (no radix nodes, no owners trailer), leaving tree.top unchanged.
+        let before_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
+        blocks.write(BLOCK as u64 * 3, &vec![0x21; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.root().top, tree_top_before);
+        let journal = blocks.inner.lock_sync().pages.journal();
+        assert_eq!(journal.len(), 1);
+        let delta_ext = journal[0].extent;
+        assert!(!before_extents.contains(&delta_ext));
+        assert_eq!(
+            blocks.device().extent_len(delta_ext),
+            Some(BLOCK as u64),
+            "delta extent must hold raw data blocks only (no owners trailer)"
+        );
+        let after_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
+        assert_eq!(after_extents.difference(&before_extents).count(), 1);
+
+        // Repeatedly overwriting the same hot WAL block 100 times cancels prior journal entries
+        // without filling the journal or touching the radix tree.
+        for round in 0u8..100 {
+            blocks.write(BLOCK as u64 * 3, &vec![round.wrapping_add(0x30); BLOCK]).unwrap();
+            blocks.flush().unwrap();
+            assert_eq!(
+                blocks.inner.lock_sync().pages.journal().len(),
+                1,
+                "overwrite cancellation must keep hot WAL block at 1 journal entry"
+            );
+            assert_eq!(blocks.inner.lock_sync().pages.root().top, tree_top_before);
+        }
+
+        // Verify cold reopen reads journaled data with zero radix-tree reads for the journaled
+        // chunk, and both `try_runs_cached_pinned` and `runs_async_pinned` return the journal run.
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+        let expected_byte = 99u8.wrapping_add(0x30);
+        let mut got = vec![0u8; BLOCK];
+        reopened.read(BLOCK as u64 * 3, &mut got).unwrap();
+        assert_eq!(got, vec![expected_byte; BLOCK]);
+
+        let (cached_runs, _, lease) = reopened
+            .try_runs_cached_pinned(BLOCK as u64 * 3, BLOCK as u64)
+            .unwrap()
+            .expect("journal-covered range must hit try_runs_cached_pinned on cold tree");
+        assert_eq!(cached_runs.len(), 1);
+        drop(lease);
+        let (async_runs, _, lease2) =
+            block_on(reopened.runs_async_pinned(0, BLOCK as u64 * 16)).unwrap();
+        assert!(async_runs.len() >= 2);
+        drop(lease2);
+    }
+
+    #[test]
+    fn delta_journal_checkpoints_at_budget_and_on_discard_resize_stage() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.resize((BLOCK * 128) as u64).unwrap();
+        blocks.flush().unwrap();
+
+        // Fill distinct single-block journal entries until the total-block cap triggers a
+        // checkpoint into the radix tree.
+        for i in 0..(format::MAX_JOURNAL_TOTAL_BLOCKS as u64 + 4) {
+            blocks.write(i * BLOCK as u64, &vec![(i as u8).wrapping_add(1); BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+        let journal_after_checkpoint = blocks.inner.lock_sync().pages.journal();
+        assert!(
+            journal_after_checkpoint.len() <= 4,
+            "checkpoint must have folded earlier entries (got {})",
+            journal_after_checkpoint.len()
+        );
+        assert!(blocks.inner.lock_sync().pages.root().top.is_some());
+
+        // Write a journal-only block in an all-hole region (chunk 120), then discard it:
+        // discard must clear the journaled data and trigger a checkpoint.
+        blocks.write(120 * BLOCK as u64, &vec![0xEE; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert!(!blocks.inner.lock_sync().pages.journal().is_empty());
+        blocks.discard(120 * BLOCK as u64, BLOCK as u64).unwrap();
+        let mut z = vec![0xFFu8; BLOCK];
+        blocks.read(120 * BLOCK as u64, &mut z).unwrap();
+        assert_eq!(z, vec![0u8; BLOCK]);
+        blocks.flush().unwrap();
+        assert!(blocks.inner.lock_sync().pages.journal().is_empty());
+
+        // Write a journal entry, then `stage()` + `abort_staged()` must preserve the committed
+        // journal entry intact; a subsequent `stage()` + `flush()` folds it into the radix tree.
+        blocks.write(121 * BLOCK as u64, &vec![0xAB; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+        blocks.write(122 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        blocks.abort_staged().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+        let mut check121 = vec![0u8; BLOCK];
+        blocks.read(121 * BLOCK as u64, &mut check121).unwrap();
+        assert_eq!(check121, vec![0xAB; BLOCK]);
+
+        blocks.write(122 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        blocks.flush().unwrap();
+        assert!(blocks.inner.lock_sync().pages.journal().is_empty());
+
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+        let mut check122 = vec![0u8; BLOCK];
+        reopened.read(122 * BLOCK as u64, &mut check122).unwrap();
+        assert_eq!(check122, vec![0xCD; BLOCK]);
+    }
+
+    #[test]
+    fn delta_journal_mapped_window_and_fetch_consistency() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let window = Box::new(crate::testing::CopyingWindow::new(64 * BLOCK as u64, BLOCK as u32));
+        let blocks =
+            BlockDevice::open_mapped(DeviceHolder::new(device), window, Options::default())
+                .unwrap();
+        blocks.write(0, &vec![0x11; BLOCK * 8]).unwrap();
+        blocks.flush().unwrap();
+
+        // Fetch block 1 in place from the window.
+        let p = blocks.fetch(BLOCK as u64, BLOCK as u64).unwrap().expect("mapped block 1");
+        // SAFETY: fetched page remains valid until `unfetch`.
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, BLOCK) }, vec![0x11; BLOCK]);
+
+        // Overwrite block 1 via delta journal while fetched; held pointer keeps old bytes while
+        // `read` returns new journaled bytes.
+        blocks.write(BLOCK as u64, &vec![0x22; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+        // SAFETY: fetched page remains valid until `unfetch`.
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, BLOCK) }, vec![0x11; BLOCK]);
+        let mut buf = vec![0u8; BLOCK];
+        blocks.read(BLOCK as u64, &mut buf).unwrap();
+        assert_eq!(buf, vec![0x22; BLOCK]);
+
+        blocks.unfetch();
+        let p2 = blocks.fetch(BLOCK as u64, BLOCK as u64).unwrap().expect("remapped block 1");
+        // SAFETY: fetched page remains valid until `unfetch`.
+        assert_eq!(unsafe { std::slice::from_raw_parts(p2, BLOCK) }, vec![0x22; BLOCK]);
+        // Pinning a delta-journal extent via fetch() must defer freeing it across > DYING_KEPT
+        // overwrites, then free it promptly once unfetch() releases the last pin.
+        let pinned_journal_ext = blocks.inner.lock_sync().pages.journal()[0].extent;
+        for i in 0..(DYING_KEPT + 5) {
+            blocks.write(BLOCK as u64, &vec![(i as u8).wrapping_add(0x40); BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+        assert!(
+            blocks.device().extents().contains(&pinned_journal_ext),
+            "fetched delta-journal extent must not be freed while pinned by fetch()"
+        );
+        // SAFETY: fetched page `p2` remains valid until `unfetch`.
+        assert_eq!(unsafe { std::slice::from_raw_parts(p2, BLOCK) }, vec![0x22; BLOCK]);
+        blocks.unfetch();
+        assert!(
+            !blocks.device().extents().contains(&pinned_journal_ext),
+            "superseded delta-journal extent should be freed promptly after unfetch()"
+        );
+    }
+
+    #[test]
+    fn storage_v3_pre_ratchet_writes_v2_and_live_upgrade_v3_to_v4_recovers() {
+        // (a) Pre-ratchet storage v3 writes v2 roots (version == 2, zero journal), rollback-safe.
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(3);
+        let ratchet = device.storage_version_handle();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        let root_version = |b: &BlockDevice| -> u32 {
+            let raw = block_on(b.device().root()).unwrap();
+            u32::from_le_bytes(raw[8..12].try_into().unwrap())
+        };
+        assert_eq!(root_version(&blocks), 2, "pre-ratchet open must create v2 root");
+        blocks.write(0, &vec![0x41; BLOCK * 8]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(root_version(&blocks), 2);
+        blocks.write(BLOCK as u64, &vec![0x42; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(root_version(&blocks), 2, "pre-ratchet small flush must stay v2");
+        assert!(blocks.inner.lock_sync().pages.journal().is_empty());
+
+        // (b) Live ratchet upgrade storage 3 -> 4: next small flush switches cleanly to v3 delta
+        // journal, survives crash/reopen with an uncommitted orphan extent, and forks cleanly.
+        ratchet.store(4, Ordering::Release);
+        blocks.write(BLOCK as u64 * 2, &vec![0x43; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(root_version(&blocks), 3, "post-ratchet small flush must write v3 root");
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+
+        // Seed an uncommitted orphan extent past root.minted to exercise crash recovery across the
+        // v2 -> v3 upgrade boundary.
+        let orphan_seq = blocks.inner.lock_sync().mint;
+        let orphan_ext = ExtentId::new(blocks.device().cell(), orphan_seq);
+        let mut buf = block_on(blocks.device().allocate_buffer(BLOCK));
+        buf.as_mut_slice().fill(0x99);
+        block_on(blocks.device().write(orphan_ext, 0, buf.as_ref())).unwrap();
+        block_on(blocks.device().flush()).unwrap();
+
+        let recovered =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert!(!recovered.device().extents().contains(&orphan_ext), "orphan must be swept");
+        assert_eq!(recovered.device().extents(), recovered.extents().unwrap());
+        let mut out = vec![0u8; BLOCK * 3];
+        recovered.read(0, &mut out).unwrap();
+        assert_eq!(&out[..BLOCK], &vec![0x41; BLOCK][..]);
+        assert_eq!(&out[BLOCK..BLOCK * 2], &vec![0x42; BLOCK][..]);
+        assert_eq!(&out[BLOCK * 2..], &vec![0x43; BLOCK][..]);
+
+        // Fork from a cell with a non-empty v3 delta journal and checkpoint in the child.
+        let child_dev = recovered.device().fork(recovered.device().cell() + 1).unwrap();
+        let child = BlockDevice::open(child_dev, Options::default()).unwrap();
+        let mut child_out = vec![0u8; BLOCK];
+        child.read(BLOCK as u64 * 2, &mut child_out).unwrap();
+        assert_eq!(child_out, vec![0x43; BLOCK]);
+        // Force checkpoint in child via resize.
+        child.resize(BLOCK as u64 * 9).unwrap();
+        child.flush().unwrap();
+        assert!(child.inner.lock_sync().pages.journal().is_empty());
+        child.read(BLOCK as u64 * 2, &mut child_out).unwrap();
+        assert_eq!(child_out, vec![0x43; BLOCK]);
+    }
+
+    /// Review 452 #2887 & review 453 #2900: `BlockDevice::recover` must reject roots whose
+    /// delta-journal extents fall in the local orphan range (`sequence >= root.minted`) or inside
+    /// the decoded `dying_list`, before calling `free()`, using valid tree heights so the recovery
+    /// guards themselves are what reject the roots.
+    #[test]
+    fn recover_refuses_journal_extent_in_orphan_range_or_dying_list() {
+        // Case 1: local journal extent with `sequence >= root.minted`.
+        let mut dev1 = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let frees1 = Arc::new(AtomicU64::new(0));
+        let frees1_cb = frees1.clone();
+        dev1.set_op_callback(move |op| {
+            if matches!(op, Op::Free) {
+                frees1_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let cell = dev1.cell();
+        let journal_ext = ExtentId::new(cell, 5);
+        let mut buf = block_on(dev1.allocate_buffer(BLOCK));
+        buf.as_mut_slice().fill(0xab);
+        block_on(dev1.write(journal_ext, 0, buf.as_ref())).unwrap();
+        drop(buf);
+        let corrupt_orphan_root = Root {
+            minted: 5,
+            tree: TreeRoot { size: BLOCK as u64, height: 1, top: None, sparse: Vec::new() },
+            journal: vec![JournalEntry {
+                extent: journal_ext,
+                runs: vec![format::JournalRun { chunk_start: 0, blocks: 1 }],
+            }],
+            ..Root::default()
+        };
+        block_on(dev1.commit_root(&corrupt_orphan_root.encode_as(3).unwrap())).unwrap();
+        let holder1 = DeviceHolder::new(dev1);
+        let taken1 = holder1.take_when_dropped();
+        let err1 = BlockDevice::open(holder1, Options::default()).unwrap_err();
+        assert!(
+            err1.to_string().contains("at or past minted"),
+            "expected orphan-range rejection, got: {err1:#}"
+        );
+        assert_eq!(frees1.load(Ordering::Relaxed), 0, "must not call free() on corrupt root");
+        let after1 = block_on(taken1);
+        assert!(
+            after1.extents().contains(&journal_ext),
+            "journal extent must still exist on the device that ran recovery"
+        );
+
+        // Case 2: journal extent also listed inside `dying_list`.
+        let mut dev2 = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let frees2 = Arc::new(AtomicU64::new(0));
+        let frees2_cb = frees2.clone();
+        dev2.set_op_callback(move |op| {
+            if matches!(op, Op::Free) {
+                frees2_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let cell2 = dev2.cell();
+        let jext2 = ExtentId::new(cell2, 2);
+        let list_ext = ExtentId::new(cell2, 3);
+        let mut buf2 = block_on(dev2.allocate_buffer(BLOCK));
+        buf2.as_mut_slice().fill(0xcd);
+        block_on(dev2.write(jext2, 0, buf2.as_ref())).unwrap();
+        drop(buf2);
+        let list_bytes = format::encode_list(&[jext2], BLOCK);
+        let mut lbuf = block_on(dev2.allocate_buffer(list_bytes.len()));
+        lbuf.as_mut_slice().copy_from_slice(&list_bytes);
+        block_on(dev2.write(list_ext, 0, lbuf.as_ref())).unwrap();
+        drop(lbuf);
+        let corrupt_list_root = Root {
+            minted: 4,
+            dying_list: Some((list_ext, 1)),
+            tree: TreeRoot { size: BLOCK as u64, height: 1, top: None, sparse: Vec::new() },
+            journal: vec![JournalEntry {
+                extent: jext2,
+                runs: vec![format::JournalRun { chunk_start: 0, blocks: 1 }],
+            }],
+            ..Root::default()
+        };
+        block_on(dev2.commit_root(&corrupt_list_root.encode_as(3).unwrap())).unwrap();
+        let holder2 = DeviceHolder::new(dev2);
+        let taken2 = holder2.take_when_dropped();
+        let err2 = BlockDevice::open(holder2, Options::default()).unwrap_err();
+        assert!(
+            err2.to_string().contains("appears in dying/orphan set"),
+            "expected dying_list overlap rejection, got: {err2:#}"
+        );
+        assert_eq!(frees2.load(Ordering::Relaxed), 0, "must not call free() on corrupt root");
+        let after2 = block_on(taken2);
+        assert!(
+            after2.extents().contains(&jext2),
+            "journal extent must still exist on the device that ran recovery"
+        );
+    }
+
+    /// Review 453 #2894: once a disk commits a v3 root, a subsequent writable open on a device
+    /// with `storage_version() == None` (such as wire `DaemonDevice`) must preserve v3 instead of
+    /// downgrading the root header to v2 over retained v3 nodes, and a writable open with
+    /// `storage_version() == Some(3)` must be refused.
+    #[test]
+    fn v3_image_never_downgrades_to_v2_on_unversioned_device_and_refuses_storage_3_writer() {
+        struct UnversionedDevice(DeviceHolder);
+        impl Device for UnversionedDevice {
+            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+                self.0.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.0.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.0.block_count()
+            }
+            fn read<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: storage_device::buffer::MutableBufferRef<'life1>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.read(extent, offset, buffer)
+            }
+            fn write_with_opts<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: storage_device::buffer::BufferRef<'life1>,
+                write_opts: storage_device::WriteOptions<'life2>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.write_with_opts(extent, offset, buffer, write_opts)
+            }
+            fn cell(&self) -> u64 {
+                self.0.cell()
+            }
+            fn next_sequence<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.next_sequence()
+            }
+            fn free<'life0, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.free(extent)
+            }
+            fn root<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.root()
+            }
+            fn commit_root<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                root: &'life1 [u8],
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.commit_root(root)
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.close()
+            }
+            fn flush<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.0.flush()
+            }
+            fn is_read_only(&self) -> bool {
+                self.0.is_read_only()
+            }
+        }
+
+        // 1. Write a v3 image (tree nodes + root v3).
+        let dev = FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(4);
+        let ratchet = dev.storage_version_handle();
+        let blocks = BlockDevice::open(DeviceHolder::new(dev), Options::default()).unwrap();
+        blocks.write(0, &vec![0x55; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+        let taken = blocks.device().take_when_dropped();
+        drop(blocks);
+        let holder = block_on(taken);
+
+        // 2. Writable open on storage_version == Some(3) must fail hard; read-only still works.
+        ratchet.store(3, Ordering::Release);
+        let ro =
+            BlockDevice::open_read_only(holder.snapshot().unwrap(), Options::default()).unwrap();
+        let mut ro_buf = vec![0u8; BLOCK];
+        ro.read(0, &mut ro_buf).unwrap();
+        assert_eq!(ro_buf, vec![0x55; BLOCK]);
+        assert!(
+            BlockDevice::open(holder.snapshot().unwrap(), Options::default()).is_err(),
+            "writable open of v3 image under storage=3 gate must fail"
+        );
+
+        // 3. Reopen through a device with `storage_version() == None` (DaemonDevice-like):
+        //    capacity-only and regular flushes must keep root version == 3.
+        let unv_dev = UnversionedDevice(holder.snapshot().unwrap());
+        let unv_blocks = BlockDevice::open(DeviceHolder::new(unv_dev), Options::default()).unwrap();
+        unv_blocks.flush_with_capacity(2 << 20).unwrap();
+        let root_after_cap = block_on(unv_blocks.device().root()).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(root_after_cap[8..12].try_into().unwrap()),
+            3,
+            "capacity-only flush on unversioned device must not downgrade v3 root to v2"
+        );
+        unv_blocks.write(0, &vec![0x66; BLOCK]).unwrap();
+        unv_blocks.flush().unwrap();
+        let root_after_write = block_on(unv_blocks.device().root()).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(root_after_write[8..12].try_into().unwrap()),
+            3,
+            "regular flush on unversioned device must not downgrade v3 root to v2"
+        );
+    }
+
+    /// Review 453 #2897 & review 458 #2918: an inconsistent on-disk root whose delta journal
+    /// aliases a live radix-tree data extent in an unrelated uncached branch (even when the
+    /// journal entry's declared block count spans past the extent's owner trailer!) must fail
+    /// before freeing that extent on both overwrite cancellation and checkpoint.
+    #[test]
+    fn journal_retirement_refuses_to_free_aliased_radix_tree_extent() {
+        let fanout = format::fanout(BLOCK) as u64;
+        let dev = FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(4);
+        let blocks = BlockDevice::open(DeviceHolder::new(dev), Options::default()).unwrap();
+        // Grow to a 2-level tree (> fanout chunks) with data at chunk 0 (leaf 0) and an unrelated
+        // branch at chunk `fanout * 2` (leaf 2).
+        blocks.resize((fanout * 3) * BLOCK as u64).unwrap();
+        blocks.write(0, &vec![0x77; BLOCK]).unwrap();
+        blocks.write(fanout * 2 * BLOCK as u64, &vec![0x55; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, BLOCK as u64).unwrap();
+        let data_ext = match runs[0].1 {
+            Some(Contents::Extent { extent, .. }) => extent,
+            _ => panic!("expected data extent"),
+        };
+        // Craft a corrupt v3 root that names `data_ext` (which sits in uncached leaf 0) as a
+        // 3-block delta-journal entry over leaf 2 (spanning past the 1-block data + 1-block owner
+        // trailer so any trailing EOF probe would read zeros!).
+        let mut root = Root::decode(&block_on(blocks.device().root()).unwrap()).unwrap().unwrap();
+        root.journal.push(JournalEntry {
+            extent: data_ext,
+            runs: vec![format::JournalRun { chunk_start: fanout * 2, blocks: 3 }],
+        });
+        block_on(blocks.device().commit_root(&root.encode_as(3).unwrap())).unwrap();
+
+        // Reopen cold (leaf 0 is uncached) and overwrite leaf 2's chunks to force retirement:
+        // authoritative tree reachability detects `data_ext` in leaf 0 and fails without freeing!
+        let taken = blocks.device().take_when_dropped();
+        drop(blocks);
+        let reopened = BlockDevice::open(block_on(taken), Options::default()).unwrap();
+        reopened.write(fanout * 2 * BLOCK as u64, &vec![0x88; BLOCK * 3]).unwrap();
+        let err = reopened.flush().unwrap_err();
+        assert!(
+            err.to_string().contains("aliases a live radix-tree extent"),
+            "expected authoritative alias rejection, got: {err:#}"
+        );
+        assert!(
+            reopened.device().extents().contains(&data_ext),
+            "aliased live radix-tree extent in uncached leaf must not be freed"
+        );
+        let mut leaf0 = vec![0u8; BLOCK];
+        reopened.read(0, &mut leaf0).unwrap();
+        assert_eq!(leaf0, vec![0x77; BLOCK]);
+    }
+
+    /// Review 452 #2889: minting at `u64::MAX - 1` must fail cleanly before writing/committing an
+    /// unreadable root with `minted == u64::MAX`.
+    #[test]
+    fn sequence_exhaustion_at_u64_max_minus_1_fails_cleanly() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &vec![0x11; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+
+        blocks.inner.lock_sync().mint = u64::MAX - 1;
+        blocks.write(0, &vec![0x22; BLOCK]).unwrap();
+        assert!(
+            blocks.flush().is_err(),
+            "flush at mint == u64::MAX - 1 must fail before committing minted == u64::MAX"
+        );
+        // The previously committed root remains intact and readable.
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        let mut got = vec![0u8; BLOCK];
+        reopened.read(0, &mut got).unwrap();
+        assert_eq!(got, vec![0x11; BLOCK]);
+    }
+
+    /// Review 452 #2892: `flush_with_capacity` on an otherwise clean device must commit the new
+    /// capacity while preserving any committed v3 delta journal.
+    #[test]
+    fn flush_with_capacity_on_clean_device_commits_capacity_and_preserves_journal() {
+        struct CapDevice {
+            inner: FakeDevice,
+            committed_capacities: Arc<std::sync::Mutex<Vec<u64>>>,
+        }
+        impl Device for CapDevice {
+            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: storage_device::buffer::MutableBufferRef<'life1>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.read(extent, offset, buffer)
+            }
+            fn write_with_opts<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: storage_device::buffer::BufferRef<'life1>,
+                write_opts: storage_device::WriteOptions<'life2>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.write_with_opts(extent, offset, buffer, write_opts)
+            }
+            fn cell(&self) -> u64 {
+                self.inner.cell()
+            }
+            fn storage_version(&self) -> Option<u32> {
+                self.inner.storage_version()
+            }
+            fn next_sequence<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.next_sequence()
+            }
+            fn free<'life0, 'async_trait>(
+                &'life0 self,
+                extent: ExtentId,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.free(extent)
+            }
+            fn root<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.root()
+            }
+            fn commit_root<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                root: &'life1 [u8],
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.commit_root(root)
+            }
+            fn commit_root_with_capacity<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                root: &'life1 [u8],
+                cap: u64,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.committed_capacities.lock().unwrap().push(cap);
+                self.inner.commit_root(root)
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.close()
+            }
+            fn flush<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.flush()
+            }
+            fn snapshot(&self) -> Result<DeviceHolder, Error> {
+                self.inner.snapshot()
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+        }
+
+        let caps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let device = CapDevice {
+            inner: FakeDevice::new(1 << 20, BLOCK as u32).calm().with_storage_version(4),
+            committed_capacities: caps.clone(),
+        };
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &vec![0x31; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+        // Small overwrite goes into the v3 delta journal.
+        blocks.write(BLOCK as u64, &vec![0x32; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+
+        // No further block writes: flush_with_capacity must still commit the new capacity AND keep
+        // the delta-journal block intact across reopen.
+        let new_cap = 2 << 20;
+        blocks.flush_with_capacity(new_cap).unwrap();
+        assert_eq!(*caps.lock().unwrap(), vec![new_cap]);
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert_eq!(reopened.inner.lock_sync().pages.journal().len(), 1);
+        let mut out = vec![0u8; BLOCK * 2];
+        reopened.read(0, &mut out).unwrap();
+        assert_eq!(&out[..BLOCK], &vec![0x31; BLOCK][..]);
+        assert_eq!(&out[BLOCK..], &vec![0x32; BLOCK][..]);
+    }
+
+    /// Review 452 #2890 + doc-28: recorded crash recovery across a live `storage = 3 -> 4`
+    /// upgrade preserves each crash's `storage_version` and recovers every intermediate state.
+    #[test]
+    fn recorded_crash_recovery_across_storage_3_to_4_upgrade() {
+        let crashes = storage_device::fake_device::Crashes::every(452, 8);
+        let device = FakeDevice::new(1 << 20, BLOCK as u32)
+            .calm()
+            .with_storage_version(3)
+            .record_crashes(crashes.clone());
+        let ratchet = device.storage_version_handle();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &vec![0x10; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+
+        // Mark 1: pre-ratchet storage 3 small flush (v2 root).
+        crashes.mark(1);
+        blocks.write(BLOCK as u64, &vec![0x20; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+
+        // Mark 2: ratchet live to storage 4 and issue v3 delta-journal small flush.
+        ratchet.store(4, Ordering::Release);
+        crashes.mark(2);
+        blocks.write(BLOCK as u64 * 2, &vec![0x30; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        crashes.stop();
+
+        let mut saw_v3 = 0usize;
+        let mut saw_v4 = 0usize;
+        for (mark, crashed_dev) in crashes.take() {
+            let expected_ver = if mark == 1 { 3 } else { 4 };
+            assert_eq!(
+                crashed_dev.storage_version(),
+                Some(expected_ver),
+                "Crash::recovered must preserve storage_version at mark {mark}"
+            );
+            let reopened =
+                BlockDevice::open(DeviceHolder::new(crashed_dev), Options::default()).unwrap();
+            let mut got = vec![0u8; BLOCK * 4];
+            reopened.read(0, &mut got).unwrap();
+            assert_eq!(&got[..BLOCK], &vec![0x10; BLOCK][..]);
+            if mark == 1 {
+                saw_v3 += 1;
+                assert!(
+                    got[BLOCK..BLOCK * 2] == vec![0x10; BLOCK]
+                        || got[BLOCK..BLOCK * 2] == vec![0x20; BLOCK]
+                );
+            } else {
+                saw_v4 += 1;
+                assert_eq!(&got[BLOCK..BLOCK * 2], &vec![0x20; BLOCK][..]);
+                assert!(
+                    got[BLOCK * 2..BLOCK * 3] == vec![0x10; BLOCK]
+                        || got[BLOCK * 2..BLOCK * 3] == vec![0x30; BLOCK]
+                );
+            }
+        }
+        assert!(saw_v3 > 0 && saw_v4 > 0, "expected crashes on both sides of 3->4 ratchet");
     }
 }

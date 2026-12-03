@@ -260,6 +260,13 @@ pub trait Device: Send + Sync {
         false
     }
 
+    /// cladefs: host storage format ratchet version governing this device's cell/bucket (doc-28),
+    /// or `None` when the device does not expose a bucket ratchet (callers fall back conservatively
+    /// to the oldest storage profile so unratcheted buckets stay rollback-safe).
+    fn storage_version(&self) -> Option<u32> {
+        None
+    }
+
     /// cladefs: whether the filesystem holds a grant of its host's before it writes (doc-4's
     /// `F_GRANT`, board 14982): the most bytes it may hold, which its allocator budgets against
     /// and raises with [`Device::grant`]; the host refuses none of its writes within it for room.

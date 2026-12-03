@@ -28,12 +28,17 @@
 //! freed; one less than half live is named in the root, and the next commit writes its live blocks
 //! again, with its own changes, so that it dies.
 
-use crate::format::{self, Owner, Ref, SPARSE_KEPT, TreeRoot};
+use crate::format::{
+    self, JournalEntry, JournalRun, MAX_JOURNAL_BLOCKS_PER_ENTRY, MAX_JOURNAL_BYTES,
+    MAX_JOURNAL_ENTRIES, MAX_JOURNAL_RUNS_PER_ENTRY, MAX_JOURNAL_TOTAL_BLOCKS, Owner, Ref,
+    SPARSE_KEPT, TreeRoot,
+};
 use crate::window::{Contents, Extents};
 use anyhow::{Context as _, Error, ensure};
 use futures::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 use storage_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// The reads a lookup of many nodes keeps in flight.
@@ -70,9 +75,15 @@ struct Node {
 }
 
 impl Node {
-    fn empty(block_size: usize, level: u32, index: u64, pool: &mut Vec<Box<[u8]>>) -> Self {
+    fn empty(
+        block_size: usize,
+        level: u32,
+        index: u64,
+        version: u32,
+        pool: &mut Vec<Box<[u8]>>,
+    ) -> Self {
         let mut block = pool.pop().unwrap_or_else(|| vec![0; block_size].into_boxed_slice());
-        format::init_node_block(&mut block, level, index);
+        format::init_node_block_as(&mut block, level, index, version);
         Self { block, live: 0 }
     }
 
@@ -414,7 +425,7 @@ impl Tree {
                         let count = (children - index * fanout).min(fanout) as usize;
                         format::validate_node_block(&mut block, level, index, count)?
                     } else {
-                        format::init_node_block(&mut block, level, index);
+                        format::init_node_block_as(&mut block, level, index, format::FORMAT.oldest);
                         0
                     };
                     Ok::<_, Error>((index, Node { block, live }))
@@ -490,7 +501,7 @@ impl Tree {
                     (block, live)
                 } else {
                     let mut block = vec![0; block_size].into_boxed_slice();
-                    format::init_node_block(&mut block, level, index);
+                    format::init_node_block_as(&mut block, level, index, format::FORMAT.oldest);
                     (block, 0)
                 };
                 if let Some((_, old)) =
@@ -627,6 +638,109 @@ pub(crate) struct Pages {
     plan_owners: Vec<Owner>,
     /// Reusable planning scratch containers (board 15419).
     scratch: PlanScratch,
+    /// Committed delta-journal entries (oldest to newest), mirroring `Root::journal` (v3+).
+    journal: Vec<JournalEntry>,
+    /// Per-entry count of blocks still live (not shadowed by a newer journal entry).
+    journal_live: Vec<u32>,
+    /// Total blocks across all entries in `journal`.
+    journal_blocks: u32,
+    /// Immutable overlay mapping `chunk_idx -> Ref` (newest journal entry wins), `Arc`-shared with
+    /// unlocked [`TreeSnapshot`]s.
+    journal_overlay: Arc<BTreeMap<u64, Ref>>,
+    /// Index in `journal` that currently owns each chunk in `journal_overlay`.
+    journal_owner: HashMap<u64, usize>,
+    /// Cached raw chunk bytes for live journaled chunks (bounded by `MAX_JOURNAL_TOTAL_BLOCKS`)
+    /// so checkpoints fold them into the radix tree with zero device reads.
+    journal_cache: HashMap<u64, Box<[u8]>>,
+    /// Extents decoded from an untrusted on-disk `Root::journal` when `tree.top.is_some()`, not
+    /// minted by this writer: never cancelled-and-freed blindly without disjointness verification
+    /// against the radix tree and trailing EOF probe in [`Pages::plan`] (review 453 #2897).
+    unverified_journal: BTreeSet<ExtentId>,
+}
+
+/// Builds the in-memory delta-journal overlay, owner map, per-entry live counts, and total block
+/// count from an ordered list of committed [`JournalEntry`]s (oldest to newest).
+fn build_journal_index(
+    journal: &[JournalEntry],
+) -> (BTreeMap<u64, Ref>, HashMap<u64, usize>, Vec<u32>, u32) {
+    let mut overlay = BTreeMap::new();
+    let mut owner = HashMap::new();
+    let mut live = vec![0u32; journal.len()];
+    let mut total_blocks = 0u32;
+    for (idx, entry) in journal.iter().enumerate() {
+        let blocks = entry.total_blocks();
+        total_blocks += blocks;
+        let mut block_off = 0u32;
+        for run in &entry.runs {
+            for i in 0..u32::from(run.blocks) {
+                let chunk = run.chunk_start + u64::from(i);
+                if let Some(prev_idx) = owner.insert(chunk, idx) {
+                    live[prev_idx] -= 1;
+                }
+                live[idx] += 1;
+                overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
+                block_off += 1;
+            }
+        }
+    }
+    (overlay, owner, live, total_blocks)
+}
+
+/// Overlays sorted, coalesced `populated` ranges as `true` onto `base` coarse ranges and coalesces
+/// adjacent entries with the same flag.
+fn overlay_populated(
+    base: Vec<(Range<u64>, bool)>,
+    populated: &[Range<u64>],
+) -> Vec<(Range<u64>, bool)> {
+    if populated.is_empty() {
+        return base;
+    }
+    let mut out: Vec<(Range<u64>, bool)> = Vec::with_capacity(base.len() + populated.len() * 2);
+    let mut push = |range: Range<u64>, has_data: bool| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some((last, last_has)) = out.last_mut()
+            && *last_has == has_data
+            && last.end == range.start
+        {
+            last.end = range.end;
+            return;
+        }
+        out.push((range, has_data));
+    };
+    let mut j = 0usize;
+    for (range, has_data) in base {
+        if has_data {
+            push(range, true);
+            continue;
+        }
+        let mut cursor = range.start;
+        while j < populated.len() && populated[j].end <= cursor {
+            j += 1;
+        }
+        let mut k = j;
+        while k < populated.len() && populated[k].start < range.end {
+            let p = &populated[k];
+            if p.start > cursor {
+                push(cursor..p.start, false);
+            }
+            let hit_start = p.start.max(cursor);
+            let hit_end = p.end.min(range.end);
+            push(hit_start..hit_end, true);
+            cursor = hit_end;
+            if p.end <= range.end {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < range.end {
+            push(cursor..range.end, false);
+        }
+        j = k;
+    }
+    out
 }
 
 #[derive(Default)]
@@ -756,11 +870,16 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 impl Pages {
     /// Contents of no bytes, never committed.
     pub fn new(block_size: usize) -> Self {
-        Self::open(block_size, &TreeRoot::default()).expect("an empty tree's root")
+        Self::open(block_size, &TreeRoot::default(), &[]).expect("an empty tree's root")
     }
 
-    /// The contents `root` names, on a device of blocks of `block_size`: nothing read yet.
-    pub fn open(block_size: usize, root: &TreeRoot) -> Result<Self, Error> {
+    /// The contents `root` and `journal` name, on a device of blocks of `block_size`: nothing read
+    /// yet.
+    pub fn open(
+        block_size: usize,
+        root: &TreeRoot,
+        journal: &[JournalEntry],
+    ) -> Result<Self, Error> {
         for &(extent, blocks) in &root.sparse {
             ensure!(
                 format::owner_bytes(blocks, block_size).is_some(),
@@ -785,6 +904,24 @@ impl Pages {
             root.height
         );
         ensure!(root.top.is_none() || height > 0, "contents of no chunks with a top node");
+        let committed_chunks = counts[0];
+        for entry in journal {
+            for run in &entry.runs {
+                let end = run
+                    .chunk_start
+                    .checked_add(u64::from(run.blocks))
+                    .context("journal run end overflow")?;
+                ensure!(
+                    end <= committed_chunks,
+                    "journal entry {:?} run {}..{} past committed {} chunks",
+                    entry.extent,
+                    run.chunk_start,
+                    end,
+                    committed_chunks
+                );
+            }
+        }
+        let (overlay, journal_owner, journal_live, journal_blocks) = build_journal_index(journal);
         let cut = counts[0];
         let tree = Tree {
             block_size,
@@ -815,6 +952,17 @@ impl Pages {
             plan_data: Vec::new(),
             plan_owners: Vec::new(),
             scratch: PlanScratch::default(),
+            journal: journal.to_vec(),
+            journal_live,
+            journal_blocks,
+            journal_overlay: Arc::new(overlay),
+            journal_owner,
+            journal_cache: HashMap::new(),
+            unverified_journal: if root.top.is_some() {
+                journal.iter().map(|entry| entry.extent).collect()
+            } else {
+                BTreeSet::new()
+            },
         })
     }
 
@@ -884,6 +1032,24 @@ impl Pages {
             below.saturating_sub(start).min(fanout) as usize
         };
 
+        let has_journal = |overlay: &BTreeMap<u64, Ref>, start: u64, end: u64| -> bool {
+            !overlay.is_empty() && overlay.range(start..end).next().is_some()
+        };
+        let subtree_has_journal = |level: u32, index: u64| -> bool {
+            if source.journal_overlay.is_empty() && self.journal_overlay.is_empty() {
+                return false;
+            }
+            let Some(span) = fanout.checked_pow(level) else {
+                return true;
+            };
+            let Some(start) = index.checked_mul(span) else {
+                return true;
+            };
+            let end = start.saturating_add(span);
+            has_journal(&source.journal_overlay, start, end)
+                || has_journal(&self.journal_overlay, start, end)
+        };
+
         let mut stack: Vec<(u32, u64, Option<Ref>, Option<Ref>)> = Vec::new();
         let mut cur_dst = self.tree.top;
         for level in (src_height + 1..=dst_height).rev() {
@@ -903,24 +1069,32 @@ impl Pages {
                 }
             }
         }
+        // Any delta-journal entry in `self` past `source`'s tree span must also be verified all-zero
+        // (an untouched pure grow clears the journal; a subsequent guest write may populate it).
+        if !self.journal_overlay.is_empty() {
+            let src_span = fanout.checked_pow(src_height).unwrap_or(u64::MAX);
+            for (&chunk, &r) in self.journal_overlay.range(src_span..) {
+                stack.push((0, chunk, None, Some(r)));
+            }
+        }
         stack.push((src_height, 0, source.tree.top, cur_dst));
 
         let mut src_buf = vec![0u8; bs];
         let mut dst_buf = vec![0u8; bs];
-        while let Some((level, index, src_ref, dst_ref)) = stack.pop() {
-            if src_ref.is_none() && dst_ref.is_none() {
-                continue;
-            }
-            if prune_equal_refs
-                && src_ref == dst_ref
-                && let Some(span) = fanout.checked_pow(level)
-                && let Some(start_chunk) = index.checked_mul(span)
-                && let Some(end_chunk) = start_chunk.checked_add(span)
-                && end_chunk <= full_src_chunks
-            {
-                continue;
-            }
+        while let Some((level, index, mut src_ref, mut dst_ref)) = stack.pop() {
             if level == 0 {
+                if let Some(&j) = source.journal_overlay.get(&index) {
+                    src_ref = Some(j);
+                }
+                if let Some(&j) = self.journal_overlay.get(&index) {
+                    dst_ref = Some(j);
+                }
+                if src_ref.is_none() && dst_ref.is_none() {
+                    continue;
+                }
+                if prune_equal_refs && src_ref == dst_ref && index < full_src_chunks {
+                    continue;
+                }
                 if let Some(r) = src_ref {
                     read_block(src_device, r.extent, r.block, &mut src_buf).await?;
                 } else {
@@ -950,6 +1124,19 @@ impl Pages {
                 }
                 continue;
             }
+            if src_ref.is_none() && dst_ref.is_none() && !subtree_has_journal(level, index) {
+                continue;
+            }
+            if prune_equal_refs
+                && src_ref == dst_ref
+                && !subtree_has_journal(level, index)
+                && let Some(span) = fanout.checked_pow(level)
+                && let Some(start_chunk) = index.checked_mul(span)
+                && let Some(end_chunk) = start_chunk.checked_add(span)
+                && end_chunk <= full_src_chunks
+            {
+                continue;
+            }
 
             let src_count = if src_ref.is_some() && source.tree.has((level, index)) {
                 child_count(&source.tree.counts, level, index)
@@ -977,13 +1164,18 @@ impl Pages {
                 }
                 _ => Vec::new(),
             };
-            let slots = src_children.len().max(dst_children.len());
+            let max_slots = if subtree_has_journal(level, index) {
+                fanout as usize
+            } else {
+                src_children.len().max(dst_children.len())
+            };
             let base = index.saturating_mul(fanout);
-            for slot in 0..slots {
+            for slot in 0..max_slots {
                 let s = src_children.get(slot).copied().flatten();
                 let d = dst_children.get(slot).copied().flatten();
-                if s.is_some() || d.is_some() {
-                    stack.push((level - 1, base + slot as u64, s, d));
+                let child_idx = base + slot as u64;
+                if s.is_some() || d.is_some() || subtree_has_journal(level - 1, child_idx) {
+                    stack.push((level - 1, child_idx, s, d));
                 }
             }
         }
@@ -1026,9 +1218,14 @@ impl Pages {
         self.committed.clone()
     }
 
+    /// The committed delta-journal entries as the last commit left them.
+    pub fn journal(&self) -> Vec<JournalEntry> {
+        self.journal.clone()
+    }
+
     /// A plan writing no new extents that commits the current tree root as-is: used by
     /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
-    pub fn empty_plan(&self) -> Plan {
+    pub fn empty_plan(&self, format_version: u32) -> Plan {
         Plan {
             data: Vec::new(),
             owners: Vec::new(),
@@ -1041,6 +1238,7 @@ impl Pages {
             live_updates: Vec::new(),
             plan_sparse_ns: 0,
             sparse_chunks: 0,
+            format_version,
         }
     }
 
@@ -1067,6 +1265,38 @@ impl Pages {
         self.tree.nodes.shrink_to(max_nodes);
     }
 
+    /// Verifies that no extent in `self.unverified_journal` is referenced anywhere in the
+    /// committed radix tree (`self.tree`), using bounded batched reads on a temporary `Tree` so
+    /// `self.tree.nodes` is neither evicted nor polluted (review 458 #2918).
+    async fn verify_unverified_journal_disjoint(&self, device: &dyn Device) -> Result<(), Error> {
+        if self.unverified_journal.is_empty() || self.tree.top.is_none() {
+            return Ok(());
+        }
+        let mut tree = Tree {
+            block_size: self.tree.block_size,
+            fanout: self.tree.fanout,
+            top: self.tree.top,
+            counts: self.tree.counts.clone(),
+            nodes: HashMap::new(),
+            node_pool: Vec::new(),
+            tick: 0,
+            max_nodes: self.tree.max_nodes,
+        };
+        let mut aliased = None;
+        tree.visit(device, 0..u64::MAX, |_, at| {
+            if aliased.is_none() && self.unverified_journal.contains(&at.extent) {
+                aliased = Some(at.extent);
+            }
+        })
+        .await?;
+        if let Some(extent) = aliased {
+            anyhow::bail!(
+                "corrupt root: delta-journal extent {extent:?} aliases a live radix-tree extent"
+            );
+        }
+        Ok(())
+    }
+
     /// The extents the contents hold as of the last commit: every one its tree names, read whole,
     /// none of it kept.
     pub async fn extents(&self, device: &dyn Device) -> Result<BTreeSet<ExtentId>, Error> {
@@ -1081,6 +1311,9 @@ impl Pages {
             max_nodes: self.tree.max_nodes,
         };
         let mut extents = BTreeSet::new();
+        for entry in &self.journal {
+            extents.insert(entry.extent);
+        }
         tree.visit(device, 0..u64::MAX, |_, at| {
             extents.insert(at.extent);
         })
@@ -1089,19 +1322,33 @@ impl Pages {
     }
 
     /// Where chunk `index` is as of the last commit, as the contents read now, its node read: a
-    /// hole once cut.
+    /// hole once cut. Checks the delta-journal overlay before the committed radix tree.
     fn committed_chunk(&self, index: u64) -> Option<Ref> {
-        (index < self.cut).then(|| self.tree.at((0, index))).flatten()
+        if index >= self.cut {
+            return None;
+        }
+        if let Some(&at) = self.journal_overlay.get(&index) {
+            return Some(at);
+        }
+        self.tree.at((0, index))
+    }
+
+    /// Whether every chunk in `chunks` is covered by the delta-journal overlay (requiring no
+    /// radix-tree lookup).
+    fn journal_covers(&self, chunks: &Range<u64>) -> bool {
+        !self.journal_overlay.is_empty()
+            && chunks.end.saturating_sub(chunks.start) <= self.journal_overlay.len() as u64
+            && (chunks.start..chunks.end).all(|c| self.journal_overlay.contains_key(&c))
     }
 
     /// Reads the nodes naming `chunks`, those of the last commit's the contents still have.
     async fn load_chunks(&mut self, device: &dyn Device, chunks: Range<u64>) -> Result<(), Error> {
         let chunks = chunks.start..chunks.end.min(self.cut);
+        if chunks.is_empty() || self.journal_covers(&chunks) {
+            return Ok(());
+        }
         let fanout = self.tree.fanout;
-        let nodes = match chunks.is_empty() {
-            true => 0..0,
-            false => chunks.start / fanout..(chunks.end - 1) / fanout + 1,
-        };
+        let nodes = chunks.start / fanout..(chunks.end - 1) / fanout + 1;
         self.tree.load(device, nodes.map(|index| (1, index))).await
     }
 
@@ -1114,6 +1361,10 @@ impl Pages {
         out: &mut [u8],
     ) -> Result<(), Error> {
         if let (Some(chunk), true) = (self.recent.get(&index), index < self.cut) {
+            out.copy_from_slice(chunk);
+            return Ok(());
+        }
+        if let (Some(chunk), true) = (self.journal_cache.get(&index), index < self.cut) {
             out.copy_from_slice(chunk);
             return Ok(());
         }
@@ -1260,13 +1511,11 @@ impl Pages {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
-        if !known.is_empty() {
+        if !known.is_empty() && !self.journal_covers(&known) {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
             self.tree.load(device, nodes.map(|index| (1, index))).await?;
         }
-        let block_size = self.block_size() as u64;
-        let _ = block_size;
-        let runs = runs_from_tree(&self.tree, chunks);
+        let runs = runs_from_tree(&self.tree, &self.journal_overlay, chunks);
         self.tree.trim();
         Ok(runs)
     }
@@ -1278,15 +1527,13 @@ impl Pages {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
-        if !known.is_empty() {
+        if !known.is_empty() && !self.journal_covers(&known) {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
             let now = self.tree.next_tick();
             for index in nodes {
                 let mut place = (1, index);
                 while place.0 >= 1 && self.tree.has(place) {
-                    let Some((used, _)) = self.tree.nodes.get_mut(&place) else {
-                        return None;
-                    };
+                    let (used, _) = self.tree.nodes.get_mut(&place)?;
                     if *used == now {
                         break;
                     }
@@ -1295,7 +1542,7 @@ impl Pages {
                 }
             }
         }
-        Some(runs_from_tree(&self.tree, chunks))
+        Some(runs_from_tree(&self.tree, &self.journal_overlay, chunks))
     }
 
     /// Snapshots the committed tree root plus any already-cached nodes along the paths to `chunks`
@@ -1334,6 +1581,7 @@ impl Pages {
                 tick: 0,
                 max_nodes: usize::MAX,
             },
+            journal: Arc::clone(&self.journal_overlay),
             preloaded,
             epoch,
         }
@@ -1346,7 +1594,7 @@ impl Pages {
         let mut preloaded = BTreeSet::new();
         let mut pool = Vec::new();
         let copy_all = self.tree.nodes.len() <= 64;
-        for (&place, &(_, ref node)) in &self.tree.nodes {
+        for (&place, (_, node)) in &self.tree.nodes {
             if copy_all || place.0 >= 2 {
                 nodes.insert(place, (0, node.clone_pooled(&mut pool)));
                 preloaded.insert(place);
@@ -1363,6 +1611,7 @@ impl Pages {
                 tick: 0,
                 max_nodes: usize::MAX,
             },
+            journal: Arc::clone(&self.journal_overlay),
             preloaded,
             epoch,
         }
@@ -1403,8 +1652,21 @@ impl Pages {
             return Ok(vec![(chunks, true)]);
         }
         let committed = self.tree.counts[0];
+        let journal_ranges: Vec<Range<u64>> = if self.journal_overlay.is_empty() {
+            Vec::new()
+        } else {
+            let mut jr: Vec<Range<u64>> = Vec::new();
+            let bound = chunks.start.min(committed)..chunks.end.min(committed);
+            for (&idx, _) in self.journal_overlay.range(bound) {
+                match jr.last_mut() {
+                    Some(last) if last.end == idx => last.end += 1,
+                    _ => jr.push(idx..idx + 1),
+                }
+            }
+            jr
+        };
         if self.tree.top.is_none() || committed == 0 {
-            return Ok(vec![(chunks, false)]);
+            return Ok(overlay_populated(vec![(chunks, false)], &journal_ranges));
         }
         let height = self.tree.height();
         let child_level = height - 1;
@@ -1442,7 +1704,7 @@ impl Pages {
             push(known_end.max(chunks.start)..chunks.end, false);
         }
         self.tree.trim();
-        Ok(ranges)
+        Ok(overlay_populated(ranges, &journal_ranges))
     }
 
     /// Reads into `buf` from `offset`, as far as the contents go: how many bytes it read.
@@ -1463,6 +1725,7 @@ impl Pages {
                 if self.dirty.contains_key(&index)
                     || self.discarded(index)
                     || self.recent.contains_key(&index)
+                    || self.journal_cache.contains_key(&index)
                     || self.mapped(index * block_size, block_size).is_some()
                 {
                     return None;
@@ -1592,7 +1855,7 @@ impl Pages {
             // nodes for `held` instead of walking every slot of every level in `tree.visit`.
             self.load_chunks(device, held.clone()).await?;
             for index in held {
-                if self.tree.at((0, index)).is_some() {
+                if self.committed_chunk(index).is_some() {
                     match discarded.last_mut() {
                         Some(range) if range.end == index => range.end += 1,
                         _ => discarded.push(index..index + 1),
@@ -1602,7 +1865,7 @@ impl Pages {
             self.tree.trim();
         } else {
             self.tree
-                .visit(device, held, |(level, index), _| {
+                .visit(device, held.clone(), |(level, index), _| {
                     if level > 0 {
                         return;
                     }
@@ -1612,6 +1875,12 @@ impl Pages {
                     }
                 })
                 .await?;
+            // Also include any chunks held only in the delta journal (which may be holes in the
+            // underlying radix tree) so discarding them clears them on read and triggers a
+            // checkpoint on flush.
+            for (&index, _) in self.journal_overlay.range(held) {
+                discarded.push(index..index + 1);
+            }
         }
         let mut after = self.dirty.split_off(&chunks.start);
         let tail = after.split_off(&chunks.end);
@@ -1678,15 +1947,163 @@ impl Pages {
         Ok(())
     }
 
+    /// Attempts to plan a small, in-place commit as a single delta-journal extent without touching
+    /// the radix tree (block device format v3, storage ratchet >= 4).
+    ///
+    /// Returns `Ok(None)` without minting any extent if the commit is ineligible (format < 3,
+    /// resize/cut, discards, too many dirty blocks or disjoint runs, or exceeding the v3 Root
+    /// journal budget), in which case the caller falls back to [`Pages::plan`] to checkpoint.
+    pub fn plan_journal(
+        &mut self,
+        mut mint: impl FnMut() -> Result<ExtentId, Error>,
+        max_blocks: u32,
+        format_version: u32,
+    ) -> Result<Option<JournalPlan>, Error> {
+        if format_version < 3
+            || self.size != self.committed.size
+            || self.cut < self.tree.counts[0]
+            || !self.holes.is_empty()
+            || self.dirty.is_empty()
+        {
+            return Ok(None);
+        }
+        let n = self.dirty.len();
+        if n > MAX_JOURNAL_BLOCKS_PER_ENTRY as usize || n > max_blocks as usize {
+            return Ok(None);
+        }
+        // Coalesce sorted dirty chunk indices into canonical ascending disjoint runs.
+        let mut runs: Vec<JournalRun> = Vec::new();
+        for &chunk in self.dirty.keys() {
+            debug_assert!(chunk < self.tree.counts[0]);
+            match runs.last_mut() {
+                Some(last)
+                    if last.chunk_start + u64::from(last.blocks) == chunk
+                        && last.blocks < u16::MAX =>
+                {
+                    last.blocks += 1;
+                }
+                _ => runs.push(JournalRun { chunk_start: chunk, blocks: 1 }),
+            }
+        }
+        if runs.len() > MAX_JOURNAL_RUNS_PER_ENTRY {
+            return Ok(None);
+        }
+        // Overwrite cancellation: drop any existing journal entry whose blocks are all shadowed by
+        // this flush so hot WAL ring buffers do not force unnecessary checkpoints.
+        let mut live = self.journal_live.clone();
+        for &chunk in self.dirty.keys() {
+            if let Some(&old_idx) = self.journal_owner.get(&chunk) {
+                live[old_idx] -= 1;
+            }
+        }
+        let mut next_journal = Vec::with_capacity(self.journal.len() + 1);
+        let mut dead = Vec::new();
+        let mut next_blocks: u32 = n as u32;
+        for (idx, entry) in self.journal.iter().enumerate() {
+            if live[idx] == 0 {
+                // Never retire an unverified decoded journal extent without checking disjointness
+                // in `Pages::plan` (review 453 #2897).
+                if self.unverified_journal.contains(&entry.extent) {
+                    return Ok(None);
+                }
+                dead.push(entry.extent);
+            } else {
+                next_blocks += entry.total_blocks();
+                next_journal.push(entry.clone());
+            }
+        }
+        let candidate_entry_bytes =
+            JournalEntry::HEADER_BYTES + runs.len() * JournalEntry::RUN_BYTES;
+        let next_bytes = format::journal_section_bytes(&next_journal) + candidate_entry_bytes;
+        if next_journal.len() + 1 > MAX_JOURNAL_ENTRIES
+            || next_blocks > MAX_JOURNAL_TOTAL_BLOCKS
+            || next_bytes > MAX_JOURNAL_BYTES
+        {
+            return Ok(None);
+        }
+        let extent = mint()?;
+        let entry = JournalEntry { extent, runs };
+        next_journal.push(entry);
+        let bs = self.block_size();
+        let mut data = std::mem::take(&mut self.plan_data);
+        data.clear();
+        data.reserve(n * bs);
+        let mut changed = Vec::with_capacity(n);
+        for (&chunk, &off) in &self.dirty {
+            changed.push(chunk);
+            data.extend_from_slice(&self.dirty_buf[off..off + bs]);
+        }
+        Ok(Some(JournalPlan {
+            data,
+            extent,
+            next_journal,
+            changed,
+            dead,
+            root: self.committed.clone(),
+        }))
+    }
+
+    /// Commits a written [`JournalPlan`] into in-memory state, refreshing the delta-journal
+    /// overlay, hot chunk cache, and mapped window staleness.
+    pub fn apply_journal(&mut self, plan: JournalPlan) {
+        let JournalPlan { mut data, next_journal, changed: placed_chunks, .. } = plan;
+        data.clear();
+        if data.capacity() > 16 << 20 {
+            data.shrink_to(16 << 20);
+        }
+        self.plan_data = data;
+        let (overlay, owner, live, blocks) = build_journal_index(&next_journal);
+        self.journal = next_journal;
+        self.journal_live = live;
+        self.journal_blocks = blocks;
+        self.journal_owner = owner;
+        self.journal_overlay = Arc::new(overlay);
+
+        let bs = self.tree.block_size;
+        let dirty = std::mem::take(&mut self.dirty);
+        self.journal_cache.retain(|k, _| self.journal_overlay.contains_key(k));
+        for (&index, &off) in &dirty {
+            let chunk = self.dirty_buf[off..off + bs].to_vec().into_boxed_slice();
+            self.journal_cache.insert(index, chunk);
+        }
+
+        if self.region.is_some() {
+            let mut changed: Vec<Range<u64>> = Vec::new();
+            for index in placed_chunks {
+                match changed.last_mut() {
+                    Some(range) if range.end == index => range.end += 1,
+                    _ => changed.push(index..index + 1),
+                }
+            }
+            self.mark_stale(merged(changed));
+            let n = self.tree.counts[0];
+            for (index, off) in dirty {
+                let kept =
+                    self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
+                if index < n && self.is_stale(index) && kept {
+                    let chunk = self.dirty_buf[off..off + bs].to_vec().into_boxed_slice();
+                    self.recent.insert(index, chunk);
+                }
+            }
+        }
+        self.dirty_buf.clear();
+        self.dirty_free.clear();
+        if self.dirty_buf.capacity() > 16 << 20 {
+            self.dirty_buf.shrink_to(16 << 20);
+        }
+    }
+
     /// Plans the commit of what changed since the last: the extents to write, whose IDs `mint`
     /// gives, at most `max_blocks` each, and what it makes of the tree. It reads the nodes it
     /// rewrites and those of what it leaves, the owners of the extents it leaves blocks of, and
-    /// the live blocks of the extents the last commit left sparse, which it writes again.
+    /// the live blocks of the extents the last commit left sparse, which it writes again. Any
+    /// pending delta-journal entries are folded into the radix tree and retired.
     pub async fn plan(
         &mut self,
         device: &dyn Device,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
+        format_version: u32,
     ) -> Result<Plan, Error> {
         let (block_size, fanout) = (self.block_size(), self.tree.fanout);
         let n = chunks(self.size, block_size);
@@ -1699,11 +2116,77 @@ impl Pages {
             level <= height && index < counts.get(level as usize).copied().unwrap_or(0)
         };
 
-        // The chunks to write: those written, and the live ones of the extents left sparse, whose
-        // live nodes are written again too; and those discarded, holes. The written ones borrowed,
-        // not copied: a commit's data is copied once, into the plan (TASK-583).
-        let sparse_t0 = std::time::Instant::now();
+        // Fold any live delta-journal chunks into `rewritten` before sparse compaction so newer
+        // journal bytes take precedence over stale blocks in sparse radix-tree extents.
         let mut rewritten: BTreeMap<u64, Box<[u8]>> = BTreeMap::new();
+        if !self.journal.is_empty() {
+            let mut journal_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
+            for (&index, &at) in self.journal_overlay.iter() {
+                if index >= self.cut || self.dirty.contains_key(&index) || self.discarded(index) {
+                    continue;
+                }
+                if let Some(chunk) = self.journal_cache.get(&index) {
+                    rewritten.insert(index, chunk.clone());
+                } else if let Some(chunk) = self.recent.get(&index) {
+                    rewritten.insert(index, chunk.clone());
+                } else if let Some(mapped) =
+                    self.mapped(index * block_size as u64, block_size as u64)
+                {
+                    let mut chunk = vec![0; block_size].into_boxed_slice();
+                    // SAFETY: `self.mapped` checked the window maps the chunk read-only, valid
+                    // until `mark_stale` (which requires `&mut self`).
+                    chunk
+                        .copy_from_slice(unsafe { std::slice::from_raw_parts(mapped, block_size) });
+                    rewritten.insert(index, chunk);
+                } else {
+                    journal_reads.push((at.extent, at.block, index));
+                }
+            }
+            if !journal_reads.is_empty() {
+                journal_reads.sort_unstable_by_key(|&(extent, block, _)| (extent, block));
+                let max_run = (TRANSFER_PIECE / block_size).max(1);
+                let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
+                for (extent, block, index) in journal_reads {
+                    match runs.last_mut() {
+                        Some((e, start, indices))
+                            if *e == extent
+                                && *start + indices.len() as u32 == block
+                                && indices.len() < max_run =>
+                        {
+                            indices.push(index);
+                        }
+                        _ => runs.push((extent, block, vec![index])),
+                    }
+                }
+                let mut fetches = futures::stream::iter(runs)
+                    .map(|(extent, start, indices)| async move {
+                        let bytes = read_bytes(
+                            device,
+                            extent,
+                            u64::from(start) * block_size as u64,
+                            indices.len() * block_size,
+                        )
+                        .await?;
+                        Ok::<_, Error>((indices, bytes))
+                    })
+                    .buffered(READS_IN_FLIGHT);
+                while let Some(fetched) = fetches.next().await {
+                    let (indices, bytes) = fetched?;
+                    for (i, index) in indices.into_iter().enumerate() {
+                        let chunk =
+                            bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
+                        rewritten.insert(index, chunk);
+                    }
+                }
+            }
+        }
+        let journal_rewritten_chunks = rewritten.len() as u64;
+
+        // The chunks to write: those written, those folded from the delta journal, and the live
+        // ones of the extents left sparse, whose live nodes are written again too; and those
+        // discarded, holes. The written ones borrowed, not copied: a commit's data is copied once,
+        // into the plan (TASK-583).
+        let sparse_t0 = std::time::Instant::now();
         let mut forced = BTreeSet::new();
         if !self.committed.sparse.is_empty() {
             let sparse_extents: Vec<(ExtentId, u32)> = self.committed.sparse.clone();
@@ -1789,7 +2272,7 @@ impl Pages {
                 }
             }
         }
-        let sparse_chunks = rewritten.len() as u64;
+        let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
         let plan_sparse_ns = sparse_t0.elapsed().as_nanos() as u64;
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.written.clear();
@@ -1966,6 +2449,37 @@ impl Pages {
             }
         }
         sparse.truncate(SPARSE_KEPT);
+        // Every retired delta-journal extent is unreferenced once this checkpoint root commits —
+        // verify decoded journal extents are strictly disjoint from the entire committed radix
+        // tree before marking them dead (review 453 #2897, review 458 #2918).
+        if !self.journal.is_empty() {
+            self.verify_unverified_journal_disjoint(device).await?;
+            for entry in &self.journal {
+                if let Ok(idx) = scratch.touched.binary_search_by_key(&entry.extent, |&(e, _, _)| e)
+                {
+                    let rem = scratch.live_rem[idx];
+                    ensure!(
+                        rem == 0,
+                        "corrupt root: delta-journal extent {:?} still has {rem} live block(s) in \
+                         radix tree",
+                        entry.extent
+                    );
+                    // Already pushed to `dead` from `scratch.touched`; avoid duplicate free.
+                    continue;
+                }
+                ensure!(
+                    self.tree.top.is_none_or(|top| top.extent != entry.extent),
+                    "corrupt root: delta-journal extent {:?} aliases tree.top",
+                    entry.extent
+                );
+                ensure!(
+                    !self.committed.sparse.iter().any(|&(e, _)| e == entry.extent),
+                    "corrupt root: delta-journal extent {:?} aliases tree.sparse",
+                    entry.extent
+                );
+                dead.push(entry.extent);
+            }
+        }
 
         // Where each block goes: level-0 data chunks in their own extents, and level>=1 radix-tree
         // nodes in separate extents, each of at most `max_blocks` followed by its owners. Tree
@@ -2035,7 +2549,7 @@ impl Pages {
             let child_count = (end - start) as usize;
             let mut node = match tree_nodes.get(&(level, index)) {
                 Some((_, existing)) if old_has((level, index)) => existing.clone_pooled(node_pool),
-                _ => Node::empty(block_size, level, index, node_pool),
+                _ => Node::empty(block_size, level, index, format_version, node_pool),
             };
             if child_count < fanout as usize {
                 node.clear_range(child_count..fanout as usize);
@@ -2123,6 +2637,7 @@ impl Pages {
             for &(slot, child_pos) in &scratch.patches[patch_range] {
                 node.set(slot, Some(node_ref(child_pos)));
             }
+            format::set_node_version(&mut node.block, format_version);
             data.extend_from_slice(&node.block);
             owners.push(Owner::new(level, index));
             nodes.push(((level, index), Some(node)));
@@ -2152,6 +2667,7 @@ impl Pages {
             live_updates,
             plan_sparse_ns,
             sparse_chunks,
+            format_version,
         })
     }
 
@@ -2230,6 +2746,15 @@ impl Pages {
         tree.trim();
         self.committed = root;
         self.cut = n;
+        if !self.journal.is_empty() {
+            self.journal.clear();
+            self.journal_live.clear();
+            self.journal_blocks = 0;
+            self.journal_owner.clear();
+            self.journal_cache.clear();
+            self.journal_overlay = Arc::new(BTreeMap::new());
+            self.unverified_journal.clear();
+        }
         let dirty = std::mem::take(&mut self.dirty);
         let holes = std::mem::take(&mut self.holes);
         if self.region.is_none() {
@@ -2270,15 +2795,20 @@ impl Pages {
 }
 
 /// Computes contiguous committed runs for `chunks` from a tree whose needed nodes are already
-/// loaded.
-fn runs_from_tree(tree: &Tree, chunks: Range<u64>) -> Extents {
+/// loaded, overlaid by any committed delta-journal entries.
+fn runs_from_tree(tree: &Tree, journal: &BTreeMap<u64, Ref>, chunks: Range<u64>) -> Extents {
     let committed = tree.counts[0];
     let block_size = tree.block_size as u64;
-    let contents = |index: u64| match (index < committed, tree.at((0, index))) {
-        (false, _) => None,
-        (true, None) => Some(Contents::Zeros),
-        (true, Some(at)) => {
-            Some(Contents::Extent { extent: at.extent, offset: at.block as u64 * block_size })
+    let contents = |index: u64| {
+        if index >= committed {
+            return None;
+        }
+        let at = journal.get(&index).copied().or_else(|| tree.at((0, index)));
+        match at {
+            None => Some(Contents::Zeros),
+            Some(at) => {
+                Some(Contents::Extent { extent: at.extent, offset: at.block as u64 * block_size })
+            }
         }
     };
     let mut runs: Extents = Vec::new();
@@ -2306,10 +2836,12 @@ fn runs_from_tree(tree: &Tree, chunks: Range<u64>) -> Extents {
     runs
 }
 
-/// Point-in-time snapshot of a committed tree's root and cached ancestor nodes so missing nodes
-/// can be loaded from `device` without holding `BlockDevice`'s mutex (review 380 finding 2300).
+/// Point-in-time snapshot of a committed tree's root, delta-journal overlay, and cached ancestor
+/// nodes so missing nodes can be loaded from `device` without holding `BlockDevice`'s mutex
+/// (review 380 finding 2300).
 pub(crate) struct TreeSnapshot {
     tree: Tree,
+    journal: Arc<BTreeMap<u64, Ref>>,
     preloaded: BTreeSet<Place>,
     epoch: u64,
 }
@@ -2323,6 +2855,12 @@ pub(crate) struct LoadedNodes {
 }
 
 impl TreeSnapshot {
+    fn journal_covers(&self, chunks: &Range<u64>) -> bool {
+        !self.journal.is_empty()
+            && chunks.end.saturating_sub(chunks.start) <= self.journal.len() as u64
+            && (chunks.start..chunks.end).all(|c| self.journal.contains_key(&c))
+    }
+
     pub(crate) async fn runs_checked(
         mut self,
         device: &dyn Device,
@@ -2332,7 +2870,7 @@ impl TreeSnapshot {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
-        let blocks_read = if !known.is_empty() {
+        let blocks_read = if !known.is_empty() && !self.journal_covers(&known) {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
             let Some(read) = self
                 .tree
@@ -2345,7 +2883,7 @@ impl TreeSnapshot {
         } else {
             0
         };
-        let runs = runs_from_tree(&self.tree, chunks);
+        let runs = runs_from_tree(&self.tree, &self.journal, chunks);
         let preloaded = self.preloaded;
         let nodes = self
             .tree
@@ -2369,13 +2907,13 @@ impl TreeSnapshot {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
         let fanout = self.tree.fanout;
-        if !known.is_empty() {
+        if !known.is_empty() && !self.journal_covers(&known) {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
             if !self.tree.load_with(nodes.map(|index| (1, index)), read_node).await? {
                 return Ok(None);
             }
         }
-        let runs = runs_from_tree(&self.tree, chunks);
+        let runs = runs_from_tree(&self.tree, &self.journal, chunks);
         let preloaded = self.preloaded;
         let nodes = self
             .tree
@@ -2483,6 +3021,55 @@ impl TreeSnapshot {
     }
 }
 
+/// A small in-place commit planned as a single raw delta-journal extent ([`Pages::plan_journal`]).
+pub(crate) struct JournalPlan {
+    data: Vec<u8>,
+    pub extent: ExtentId,
+    pub next_journal: Vec<JournalEntry>,
+    changed: Vec<u64>,
+    pub dead: Vec<ExtentId>,
+    pub root: TreeRoot,
+}
+
+impl JournalPlan {
+    /// Writes the single raw data extent (no radix nodes, no owners trailer) and commits `root`
+    /// with `POST_BARRIER` on the final piece.
+    pub async fn write(&self, device: &dyn Device, root: &[u8]) -> Result<(), Failure> {
+        let len = self.data.len();
+        let pieces: Vec<Range<usize>> = (0..len)
+            .step_by(TRANSFER_PIECE)
+            .map(|from| from..len.min(from + TRANSFER_PIECE))
+            .collect();
+        let last = pieces.len().checked_sub(1);
+        for (at, piece) in pieces.into_iter().enumerate() {
+            let commits = (Some(at) == last).then_some(root);
+            let options = WriteOptions {
+                flags: commits.map_or(WriteFlags::empty(), |_| WriteFlags::POST_BARRIER),
+                root: commits,
+                ..Default::default()
+            };
+            let written = device
+                .write_slices_with_opts(
+                    self.extent,
+                    piece.start as u64,
+                    &[&self.data[piece.clone()]],
+                    options,
+                )
+                .await;
+            written.map_err(|error| match commits {
+                Some(_) => Failure::Committing(error),
+                None => Failure::Writing(
+                    error.context(format!("writing {:?} at {}", self.extent, piece.start)),
+                ),
+            })?;
+        }
+        if last.is_none() {
+            device.commit_root(root).await.map_err(Failure::Committing)?;
+        }
+        Ok(())
+    }
+}
+
 /// A commit of the contents, planned ([`Pages::plan`]).
 pub(crate) struct Plan {
     /// The blocks to write, in order, the extents' one after another.
@@ -2507,6 +3094,8 @@ pub(crate) struct Plan {
     pub plan_sparse_ns: u64,
     /// Number of live chunks rewritten from sparse extents during planning.
     pub sparse_chunks: u64,
+    /// Block device format version to stamp on written owner trailers.
+    format_version: u32,
 }
 
 impl Plan {
@@ -2542,7 +3131,7 @@ impl Plan {
                 let data = &self.data[first * block_size..][..blocks * block_size];
                 let owners = &self.owners[first..first + blocks];
                 first += blocks;
-                (extent, data, format::encode_owners(owners, block_size))
+                (extent, data, format::encode_owners_as(owners, block_size, self.format_version))
             })
             .collect();
         let writes: Vec<(usize, Range<usize>)> = (extents.iter().enumerate())
@@ -2665,7 +3254,13 @@ mod tests {
                 *next += 1;
                 Ok(ExtentId::new(storage_device::fake_device::DEFAULT_CELL, *next))
             };
-            let plan = block_on(self.pages.plan(&self.device, mint, self.max_blocks)).unwrap();
+            let plan = block_on(self.pages.plan(
+                &self.device,
+                mint,
+                self.max_blocks,
+                format::FORMAT.current,
+            ))
+            .unwrap();
             block_on(plan.write(&self.device, None)).unwrap();
             for extent in &plan.dead {
                 block_on(self.device.free(*extent)).unwrap();
@@ -2678,7 +3273,7 @@ mod tests {
         /// The pages opened again from the last commit's root, as a block device's next opening
         /// opens them: what it wrote since is lost.
         fn reopen(&mut self) {
-            self.pages = Pages::open(BLOCK, &self.pages.root()).unwrap();
+            self.pages = Pages::open(BLOCK, &self.pages.root(), &self.pages.journal()).unwrap();
             let size = self.pages.size() as usize;
             self.model.resize(size, 0);
         }
@@ -2687,7 +3282,7 @@ mod tests {
         /// their root, and that the extents the device holds are those the tree names.
         fn check(&mut self) {
             assert_eq!(read(&self.device, &mut self.pages), self.model);
-            let mut opened = Pages::open(BLOCK, &self.pages.root()).unwrap();
+            let mut opened = Pages::open(BLOCK, &self.pages.root(), &self.pages.journal()).unwrap();
             assert_eq!(opened.size(), self.pages.root().size);
             if !self.pages.changed() {
                 assert_eq!(read(&self.device, &mut opened), self.model);
@@ -2801,7 +3396,7 @@ mod tests {
         model.commit();
         assert_eq!(model.pages.root().height, 3);
         let before = model.reads();
-        let mut opened = Pages::open(BLOCK, &model.pages.root()).unwrap();
+        let mut opened = Pages::open(BLOCK, &model.pages.root(), &model.pages.journal()).unwrap();
         assert_eq!((model.reads() - before, opened.nodes_held()), (0, 0));
         let mut chunk = vec![0; BLOCK];
         let read = block_on(opened.read(&model.device, BLOCK as u64 * 300, &mut chunk)).unwrap();
@@ -2825,7 +3420,7 @@ mod tests {
         let height = model.pages.root().height as usize;
         assert_eq!(height, 7);
         assert!(model.pages.nodes_held() <= 3 * height, "{} nodes", model.pages.nodes_held());
-        let mut opened = Pages::open(BLOCK, &model.pages.root()).unwrap();
+        let mut opened = Pages::open(BLOCK, &model.pages.root(), &model.pages.journal()).unwrap();
         for (at, place) in places.iter().enumerate() {
             let mut out = [0; 3];
             block_on(opened.read(&model.device, *place, &mut out)).unwrap();
@@ -2964,7 +3559,7 @@ mod tests {
         model.commit();
 
         let cap = 8usize;
-        let mut opened = Pages::open(BLOCK, &model.pages.root()).unwrap();
+        let mut opened = Pages::open(BLOCK, &model.pages.root(), &model.pages.journal()).unwrap();
         opened.set_max_nodes(cap);
         // Read across all 64 leaves: cached nodes must stay within `cap` and data must match.
         for leaf in 0..leaf_count {
@@ -3013,7 +3608,7 @@ mod tests {
         model.commit();
 
         // Reopen with an empty tree-node cache so `tree.visit` must read from `device`.
-        let mut pages = Pages::open(BLOCK, &model.pages.root()).unwrap();
+        let mut pages = Pages::open(BLOCK, &model.pages.root(), &model.pages.journal()).unwrap();
         // Full-chunk overwrite sets `self.dirty[0] = new` without loading any tree node.
         block_on(pages.write(&model.device, 0, &new)).unwrap();
 
@@ -3071,7 +3666,7 @@ mod tests {
             top: Some(Ref { extent: node_ext, block: 0, blocks: 1 }),
             sparse: Vec::new(),
         };
-        let mut pages = Pages::open(BLOCK, &root).unwrap();
+        let mut pages = Pages::open(BLOCK, &root, &[]).unwrap();
         let mut next = 10u64;
         let mut mint = || {
             next += 1;
@@ -3080,14 +3675,14 @@ mod tests {
 
         // Commit 1 overwrites chunk 0: owner scan counts only (0, 1) live and caches live_counts[data_ext] = 1.
         block_on(pages.write(&device, 0, &vec![0xAA; BLOCK])).unwrap();
-        let plan1 = block_on(pages.plan(&device, &mut mint, 16)).unwrap();
+        let plan1 = block_on(pages.plan(&device, &mut mint, 16, format::FORMAT.current)).unwrap();
         block_on(plan1.write(&device, None)).unwrap();
         pages.apply(plan1);
 
         // Commit 2 overwrites chunks 1 and 2: releases 2 refs to data_ext while live_counts[data_ext] == 1.
         // Must return Err cleanly instead of panicking inside shared cladefsd.
         block_on(pages.write(&device, BLOCK as u64, &vec![0xBB; 2 * BLOCK])).unwrap();
-        let res = block_on(pages.plan(&device, &mut mint, 16));
+        let res = block_on(pages.plan(&device, &mut mint, 16, format::FORMAT.current));
         assert!(
             res.is_err(),
             "Pages::plan must return an error on corrupt duplicate block refs instead of panicking"

@@ -150,7 +150,10 @@ fn a_flush_waits_for_fetched_pages_to_remap() {
 #[test]
 fn populated_ranges_inspects_at_most_top_node() {
     let trips = Arc::new(RoundTrips::default());
-    let device = FakeDevice::new(1 << 16, PAGE as u32).with_round_trips(trips.clone());
+    // Pin storage v3 to exercise the cold radix-tree top-node probe (reads == 1).
+    let device = FakeDevice::new(1 << 16, PAGE as u32)
+        .with_round_trips(trips.clone())
+        .with_storage_version(3);
     let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
     let node = blocks.node_bytes();
     let total = 4 * node;
@@ -190,4 +193,29 @@ fn populated_ranges_inspects_at_most_top_node() {
         vec![(node..2 * node, false), (2 * node..3 * node, true)],
     );
     assert_eq!(reopened.populated_ranges(total, node).unwrap(), vec![(total..total + node, false)]);
+
+    // With storage v4 delta journal on an all-hole tree (`top == None`), journaled chunks are
+    // reported accurately with zero device reads.
+    let v4_trips = Arc::new(RoundTrips::default());
+    let v4_dev = FakeDevice::new(1 << 16, PAGE as u32).with_round_trips(v4_trips.clone());
+    let v4_blocks = BlockDevice::open(DeviceHolder::new(v4_dev), Options::default()).unwrap();
+    v4_blocks.resize(total).unwrap();
+    v4_blocks.flush().unwrap();
+    v4_blocks.write(0, &[0xAB; PAGE]).unwrap();
+    v4_blocks.write(2 * node, &[0xCD; PAGE]).unwrap();
+    v4_blocks.flush().unwrap();
+    let v4_taken = v4_blocks.device().take_when_dropped();
+    drop(v4_blocks);
+    let v4_reopened = BlockDevice::open(block_on(v4_taken), Options::default()).unwrap();
+    let before = v4_trips.reads.count();
+    assert_eq!(
+        v4_reopened.populated_ranges(0, total).unwrap(),
+        vec![
+            (0..PAGE as u64, true),
+            (PAGE as u64..2 * node, false),
+            (2 * node..2 * node + PAGE as u64, true),
+            (2 * node + PAGE as u64..total, false),
+        ],
+    );
+    assert_eq!(v4_trips.reads.count() - before, 0, "journal-only image requires zero tree reads");
 }

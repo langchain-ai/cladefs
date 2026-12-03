@@ -266,6 +266,10 @@ impl Device for OpenCellDevice {
         true
     }
 
+    fn storage_version(&self) -> Option<u32> {
+        Some(self.cell.storage_version())
+    }
+
     fn is_read_only(&self) -> bool {
         self.cell.access().may_write().is_err()
     }

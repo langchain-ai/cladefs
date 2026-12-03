@@ -442,6 +442,12 @@ mod full_ops {
             }
         };
         let refused = match refused {
+            None => check_fork_root_storage(bucket, child, version, origin, keys, checkpoint)
+                .await
+                .err(),
+            refused => refused,
+        };
+        let refused = match refused {
             None => match checkpoint {
                 CheckpointHint::Confirmed if parent_head.is_some() => None,
                 CheckpointHint::State(state) => recovery::checkpoint_at_with(
@@ -991,6 +997,7 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
+        check_fork_root_storage(bucket, child, version, origin, keys, checkpoint).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         let made = match rules().forks_pending {
@@ -1056,6 +1063,67 @@ mod full_ops {
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
             refer(bucket, origin, child, owner).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses forks whose inherited `root` requires a higher `storage` ratchet version than
+    /// `child`'s owning bucket currently allows (doc-28, review 452 #2886, review 453
+    /// #2895/#2896/#2902).
+    ///
+    /// Never trusts a cached parent ratchet (another host may already have written v3), only
+    /// accepts `CheckpointHint::State(state)` when bound to `(origin.parent, origin.at)`, and
+    /// never authorizes a fork on `Error::Lost` unless the parent head confirms the version was
+    /// genuinely deleted or shredded.
+    async fn check_fork_root_storage(
+        bucket: &impl Bucket,
+        child: CellId,
+        version: u64,
+        origin: Origin,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<(), Error> {
+        let child_storage = bucket.storage_for(child).await?;
+        if child_storage >= layout::STORAGE_BLOCK_DEVICE_JOURNAL {
+            return Ok(());
+        }
+        if let CheckpointHint::State(state) = checkpoint
+            && state.cell == origin.parent
+            && state.through == Some(origin.at)
+        {
+            let needed = layout::root_required_storage(state.root.as_deref());
+            if needed > child_storage {
+                return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
+            }
+            return Ok(());
+        }
+        let classify_lost = async |lost: Error| -> Error {
+            match head::get(bucket, origin.parent).await {
+                Ok(Some(head)) if head.shredded => crate::keys::shredded(origin.parent),
+                Ok(head) => {
+                    let named = head
+                        .as_ref()
+                        .and_then(|h| h.version(version))
+                        .filter(|v| v.at == origin.at && v.epoch == origin.epoch);
+                    if named.is_none() { Error::Deleted } else { lost }
+                }
+                Err(err) => err,
+            }
+        };
+        let ring = match keys.ring(bucket, origin.parent).await {
+            Ok(ring) => ring,
+            Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
+            Err(err) => return Err(err),
+        };
+        let recovered =
+            match recovery::recover_version(bucket, origin.parent, origin.at, &ring).await {
+                Ok(recovered) => recovered,
+                Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
+                Err(err) => return Err(err),
+            };
+        let needed = layout::root_required_storage(recovered.state.root.as_deref());
+        if needed > child_storage {
+            return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
         }
         Ok(())
     }
@@ -3270,6 +3338,211 @@ mod tests {
                  (retirement_mark={has_mark}, inherited_extent_alive={ext_alive}, key={})",
                 loc.key
             );
+        });
+    }
+
+    /// Review 452 #2886: forking a cell whose version carries a `CLADEBLK` v3 root from a
+    /// `storage = 4` bucket into a `storage = 3` bucket must fail hard with
+    /// `Error::FormatGated { family: "storage", needed: 4, gated: 3 }` (for both bucket-backed and
+    /// ephemeral forks) without leaving a child head or reference behind, whereas a `CLADEBLK` v2
+    /// root still forks cleanly and ratcheting the target bucket to `storage = 4` unblocks v3.
+    #[test]
+    fn cross_bucket_fork_refuses_block_device_v3_root_into_storage_3_bucket() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::object_bucket::ObjectBucket;
+        use crate::routed::{Resolve, RoutedBucket};
+        use object_store::memory::InMemory;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
+        impl Resolve<ObjectBucket> for MapResolver {
+            fn open<'a>(
+                &'a self,
+                _: &'a ObjectBucket,
+                number: u16,
+            ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+                let found = self.0.get(&number).cloned().ok_or(Error::NoBucket(number));
+                Box::pin(std::future::ready(found))
+            }
+        }
+
+        let make_root = |ver: u32| {
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(b"CLADEBLK");
+            bytes.extend_from_slice(&ver.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes
+        };
+
+        futures::executor::block_on(async {
+            let bucket_a = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let bucket_b = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let details_a = crate::identity::Details {
+                url: Some("memory:///bucket-v4".into()),
+                ..Default::default()
+            };
+            let details_b = crate::identity::Details {
+                url: Some("memory:///bucket-v3".into()),
+                ..Default::default()
+            };
+            let id_a = crate::identity::format(&*bucket_a, &details_a).await.unwrap();
+            let (id_b, registry) =
+                crate::identity::add(&*bucket_a, &details_a, &*bucket_b, details_b).await.unwrap();
+            crate::identity::spread(&registry, &*bucket_b).await.unwrap();
+
+            // Pin bucket B to storage = 3 while bucket A remains at CURRENT_STORAGE (4).
+            let v3_gates = formats::Gates {
+                storage: layout::STORAGE_DISK_KIND,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+            };
+            bucket_b
+                .put(layout::FORMATS, v3_gates.encode().into(), bucket::PutMode::Overwrite)
+                .await
+                .unwrap();
+
+            let members =
+                BTreeMap::from([(id_a.number, bucket_a.clone()), (id_b.number, bucket_b.clone())]);
+            let resolver = Arc::new(MapResolver(members));
+            let routed_a = Arc::new(RoutedBucket::new(bucket_a.clone(), resolver));
+
+            let parent = CellId { tenant: 0, id: (u64::from(id_a.number) << 48) | 1 };
+            let child_v3 = CellId { tenant: 0, id: (u64::from(id_b.number) << 48) | 2 };
+            let child_v2 = CellId { tenant: 0, id: (u64::from(id_b.number) << 48) | 3 };
+            let child_eph = CellId { tenant: 0, id: (u64::from(id_b.number) << 48) | 4 };
+
+            create(&*routed_a, parent, 1).await.unwrap();
+            let pwriter = Writer::open(routed_a.clone(), parent, 1, 0).await.unwrap();
+            let mut pchain = pwriter.chain();
+
+            // Version 1: CLADEBLK v2 root.
+            let s0 = SegmentBuilder::from(Commit {
+                tag: pchain.tag(1),
+                root: Some(make_root(2)),
+                capacity: Some(1 << 20),
+                next_sequence: 1,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
+            .frame(pwriter.keys().encrypting());
+            let seg0 = pwriter.add_segment(s0).unwrap();
+            pwriter.upload(seg0).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+
+            // Version 2: CLADEBLK v3 root.
+            let s1 = SegmentBuilder::from(Commit {
+                tag: pchain.tag(2),
+                root: Some(make_root(3)),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 2, keep_last: None }, &mut pchain)
+            .frame(pwriter.keys().encrypting());
+            let seg1 = pwriter.add_segment(s1).unwrap();
+            pwriter.upload(seg1).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+
+            let origin_v2 = Origin { parent, at: seg0, epoch: pwriter.epoch() };
+            let origin_v3 = Origin { parent, at: seg1, epoch: pwriter.epoch() };
+            let keys = Parents::Held(pwriter.keys());
+
+            // 1. Forking v2 root into storage-3 bucket B succeeds.
+            fork_version(&*routed_a, child_v2, 1, origin_v2, 1, keys).await.unwrap();
+
+            // 2. Forking v3 root into storage-3 bucket B fails hard with FormatGated (no head left).
+            let err = fork_version(&*routed_a, child_v3, 2, origin_v3, 1, keys).await.unwrap_err();
+            assert_eq!(
+                err,
+                Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_BLOCK_DEVICE_JOURNAL,
+                    gated: layout::STORAGE_DISK_KIND,
+                }
+            );
+            assert!(
+                head::get(&*routed_a, child_v3).await.unwrap().is_none(),
+                "refused cross-bucket v3 fork must not leave a child head"
+            );
+
+            // 2b. Review 453 #2902: a stale `CheckpointHint::State` for an older v2 segment must
+            //     NOT authorize forking the newer v3 segment into storage-3 bucket B.
+            let stale_v2_state = Arc::new(
+                crate::recovery::recover_version(&*routed_a, parent, seg0, pwriter.keys())
+                    .await
+                    .unwrap()
+                    .state,
+            );
+            let stale_err = fork_version_keyed_with(
+                &*routed_a,
+                child_v3,
+                2,
+                origin_v3,
+                (1, None),
+                keys,
+                CheckpointHint::State(&stale_v2_state),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                stale_err,
+                Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_BLOCK_DEVICE_JOURNAL,
+                    gated: layout::STORAGE_DISK_KIND,
+                }
+            );
+
+            // 3. Ephemeral fork of v3 root into storage-3 bucket B also fails with FormatGated.
+            let eph_err =
+                fork_ephemeral(&*routed_a, child_eph, 2, origin_v3, (99, keys)).await.unwrap_err();
+            assert_eq!(
+                eph_err,
+                Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_BLOCK_DEVICE_JOURNAL,
+                    gated: layout::STORAGE_DISK_KIND,
+                }
+            );
+
+            // 4. Ratcheting bucket B to storage = 4 allows the v3 fork to succeed. Also verify
+            //    review 458 #2919: passing a wrong-cell `CheckpointHint::State` at the same
+            //    segment `seg1` is ignored by `checkpoint_at_with`, writing a valid parent
+            //    checkpoint that recovery accepts.
+            let v4_gates = formats::Gates {
+                storage: layout::STORAGE_BLOCK_DEVICE_JOURNAL,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+            };
+            bucket_b
+                .put(layout::FORMATS, v4_gates.encode().into(), bucket::PutMode::Overwrite)
+                .await
+                .unwrap();
+            let mut wrong_cell_state = (*stale_v2_state).clone();
+            wrong_cell_state.cell = CellId { tenant: 0, id: (u64::from(id_a.number) << 48) | 99 };
+            wrong_cell_state.through = Some(seg1);
+            let wrong_cell_state = Arc::new(wrong_cell_state);
+            fork_version_keyed_with(
+                &*routed_a,
+                child_v3,
+                2,
+                origin_v3,
+                (1, None),
+                keys,
+                CheckpointHint::State(&wrong_cell_state),
+            )
+            .await
+            .unwrap();
+            let chead = head::get(&*routed_a, child_v3).await.unwrap().unwrap();
+            let recovered_child = crate::recovery::recover_from(
+                &*routed_a,
+                child_v3,
+                chead.origin(),
+                Some(chead),
+                pwriter.keys(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(recovered_child.state.root.as_deref(), Some(make_root(3).as_slice()));
         });
     }
 }

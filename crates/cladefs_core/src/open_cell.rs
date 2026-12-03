@@ -730,6 +730,19 @@ impl OpenCell {
         self.local.kind()
     }
 
+    /// cladefs: live storage format ratchet version governing this cell's owning bucket (doc-28).
+    pub fn storage_version(&self) -> u32 {
+        let cell = self.local.description().cell;
+        let live = self.bucket.cached_storage_for(cell);
+        let writer = self.uploader.as_ref().and_then(|u| u.storage());
+        match (live, writer) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.local.storage_version(),
+        }
+    }
+
     /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
     /// open (`EBUSY` otherwise), flushes every ordered commit durably to the host's disk, folds
     /// closed segments into its local checkpoint (punching freed runs), and returns the latest

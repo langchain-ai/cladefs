@@ -140,10 +140,9 @@ macro_rules! failing {
     // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
     // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
     ("upload::bucket_runtime") => {
-        fail::fail_point!(
-            "upload::bucket_runtime",
-            |_| Err(Failure::msg("failpoint upload::bucket_runtime"))
-        )
+        fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
+            "failpoint upload::bucket_runtime"
+        )))
     };
     ($name:literal) => {{
         fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
@@ -837,6 +836,9 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         _ => (None, None),
     };
     cancel.check()?;
+    let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
+    let mut recovering = recovering;
+    recovering.with_bucket_storage(storage);
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
     let open_cell = blocking(|| recovering.open_ephemeral(cell_options, opening))?;
@@ -1647,6 +1649,12 @@ impl<D: Dir> Uploader<D> {
             );
         }
         Ok(())
+    }
+
+    /// cladefs: active storage format ratchet version known to this uploader's writer for the
+    /// cell's owning bucket, if this uploader holds a writer (doc-28, board 15200).
+    pub fn storage(&self) -> Option<u32> {
+        self.shared.writer().map(|writer| writer.storage())
     }
 
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,

@@ -140,6 +140,29 @@ pub const STORAGE_PROMOTING_HEAD: u32 = 2;
 /// Bucket `storage` ratchet version that ungates `bucket layout` v37 ([`crate::cell::Kind::Disk`]).
 pub const STORAGE_DISK_KIND: u32 = 3;
 
+/// Bucket `storage` ratchet version that ungates `block device` v3 (root-indexed delta journal).
+pub const STORAGE_BLOCK_DEVICE_JOURNAL: u32 = 4;
+
+/// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
+///
+/// Block-device roots begin with `"CLADEBLK"` followed by a little-endian `u32` format version;
+/// v3+ roots carry the delta journal ungated at [`STORAGE_BLOCK_DEVICE_JOURNAL`]. Older
+/// block-device roots and non-block-device roots require no higher storage gate.
+pub fn root_required_storage(root: Option<&[u8]>) -> u32 {
+    const BLOCK_MAGIC: &[u8; 8] = b"CLADEBLK";
+    const BLOCK_V3: u32 = 3;
+    let Some(bytes) = root else {
+        return formats::gates::OLDEST_STORAGE;
+    };
+    if bytes.len() >= 12 && &bytes[..8] == BLOCK_MAGIC {
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version >= BLOCK_V3 {
+            return STORAGE_BLOCK_DEVICE_JOURNAL;
+        }
+    }
+    formats::gates::OLDEST_STORAGE
+}
+
 /// Bucket layout format written when a bucket's `storage` ratchet is still at version 1 (doc-28).
 pub const FORMAT_STORAGE_V1: u32 = 35;
 

@@ -433,36 +433,45 @@ const FOREIGN_GATES_POLL_BATCH: usize = 16;
 /// review 290 #1663, review 291 #1681).
 pub async fn poll_cached_gates_on(host: &crate::Host) {
     let home = host_bucket_url_on(host);
-    let targets: Vec<(String, Arc<RoutedBucket>, bucket_cell::gates::Poller)> = {
+    let targets: Vec<(String, Arc<ObjectBucket>, bucket_cell::gates::Poller)> = {
         let mut guard = host.host_cells().buckets.lock().unwrap();
-        let urls: Vec<String> =
-            guard.buckets.keys().filter(|u| home.as_deref() != Some(u.as_str())).cloned().collect();
-        if urls.is_empty() {
+        let mut by_key: std::collections::BTreeMap<String, Arc<ObjectBucket>> =
+            std::collections::BTreeMap::new();
+        for (url, bucket) in &guard.buckets {
+            if home.as_deref() != Some(url.as_str()) {
+                by_key.insert(url.clone(), bucket.own());
+            }
+            for (number, member) in bucket.resolved_members() {
+                by_key.insert(format!("{url}#member/{number}"), member);
+            }
+        }
+        let keys: Vec<String> = by_key.keys().cloned().collect();
+        if keys.is_empty() {
             guard.foreign_poll_cursor = None;
             return;
         }
-        let batch_len = urls.len().min(FOREIGN_GATES_POLL_BATCH);
+        let batch_len = keys.len().min(FOREIGN_GATES_POLL_BATCH);
         let start = guard
             .foreign_poll_cursor
             .as_deref()
-            .and_then(|cursor| urls.iter().position(|u| u.as_str() > cursor))
+            .and_then(|cursor| keys.iter().position(|u| u.as_str() > cursor))
             .unwrap_or(0);
         let selected: Vec<String> =
-            urls.iter().cycle().skip(start).take(batch_len).cloned().collect();
+            keys.iter().cycle().skip(start).take(batch_len).cloned().collect();
         guard.foreign_poll_cursor =
-            if urls.len() > FOREIGN_GATES_POLL_BATCH { selected.last().cloned() } else { None };
+            if keys.len() > FOREIGN_GATES_POLL_BATCH { selected.last().cloned() } else { None };
         selected
             .into_iter()
-            .filter_map(|url| {
-                let bucket = guard.buckets.get(&url)?.clone();
-                let poller = guard.pollers.remove(&url).unwrap_or_default();
-                Some((url, bucket, poller))
+            .filter_map(|key| {
+                let bucket = by_key.remove(&key)?;
+                let poller = guard.pollers.remove(&key).unwrap_or_default();
+                Some((key, bucket, poller))
             })
             .collect()
     };
     let polls = targets.into_iter().map(|(url, bucket, mut poller)| async move {
-        match poller.poll_once(&*bucket.own()).await {
-            Ok(Some(gates)) => match bucket.ratchet().advance(gates) {
+        match poller.poll_once(&*bucket).await {
+            Ok(Some(gates)) => match bucket_cell::Bucket::ratchet(&*bucket).advance(gates) {
                 Ok(true) => {
                     log::info!(
                         "cladefs: advanced format gates for {url} (storage={}, fxfs={})",
@@ -1468,8 +1477,13 @@ where
         })?;
     let cell = child.cell;
     let failed = |err| fork_failure(cell, err);
+    let mut pre_write_refusal = false;
     let made = match record(child, inheriting).await {
-        Err(err) => Err(failed(err)),
+        Err(err) => {
+            pre_write_refusal =
+                matches!(err, Failure::Bucket(bucket_cell::Error::FormatGated { .. }));
+            Err(failed(err))
+        }
         Ok(()) => upload::blocking(|| -> anyhow::Result<()> {
             failpoint!("fork::recorded");
             make_child_on(host, local, path, cell, prepare)
@@ -1481,18 +1495,26 @@ where
     let Err(err) = made else { return Ok(()) };
     // Leave nothing half made behind: discard our created directory via descriptor-bound cleanup
     // first (TASK-609: a failed fork leaves no directory on a live host, and a crash during
-    // `unfork` leaves no empty directory without `store`), then unfork in the bucket.
-    upload::blocking(|| {
-        discard_created_on(
-            host,
-            path,
-            created_inode,
-            Some(cell),
-            Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
-        );
-    });
-    if let Err(why) = uploader.unfork(child).await {
-        log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
+    // `unfork` leaves no empty directory without `store`), then unfork in the bucket unless the
+    // fork was refused before any bucket write (review 453 #2903: never tombstone an unwritten
+    // child ID on `FormatGated`).
+    if pre_write_refusal {
+        upload::blocking(|| {
+            discard_created_on(host, path, created_inode, None, None);
+        });
+    } else {
+        upload::blocking(|| {
+            discard_created_on(
+                host,
+                path,
+                created_inode,
+                Some(cell),
+                Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+            );
+        });
+        if let Err(why) = uploader.unfork(child).await {
+            log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
+        }
     }
     Err(Error::new(err))
 }
@@ -1601,6 +1623,9 @@ fn fork_failure(cell: CellId, err: Failure) -> anyhow::Error {
         Failure::Bucket(refused @ bucket_cell::Error::Decommissioned(_)) => {
             anyhow::Error::new(Errno::ESTALE).context(format!("forking to cell {cell}: {refused}"))
         }
+        Failure::Bucket(gated @ bucket_cell::Error::FormatGated { .. }) => {
+            anyhow::Error::new(gated).context(format!("forking to cell {cell}"))
+        }
         err => anyhow::anyhow!("forking to cell {cell}: {err}"),
     }
 }
@@ -1703,6 +1728,7 @@ pub async fn create_ephemeral_unmade_on(
         }
     }
     let cell = new_cell(&bucket, tenant).await?;
+    let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
     let (checkpoint, ring, ring_hold) =
@@ -1728,7 +1754,8 @@ pub async fn create_ephemeral_unmade_on(
         .with_context(|| {
             format!("creating standalone ephemeral cell {cell}: its cell directory")
         })?;
-        let recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
+        let mut recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
+        recovering.with_bucket_storage(storage);
         let opening = local_cell::EphemeralOpening {
             parent: None,
             keys: ring,
@@ -3253,5 +3280,102 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Review 452 #2884 & #2885:
+    /// - Ephemeral disk cells created and reopened in a `storage = 3` bucket on a `storage = 4`
+    ///   host must report `storage_version() == 3` (never leaking the host's home ratchet).
+    /// - A writable bucket cell opened while its bucket is at `storage = 3` must observe a live
+    ///   ratchet advance to `storage = 4` via `OpenCell::storage_version()` without reopening.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ephemeral_and_live_ratchet_storage_version_track_owning_bucket() {
+        use bucket_cell::Bucket as _;
+        use bucket_cell::layout::{self, STORAGE_BLOCK_DEVICE_JOURNAL, STORAGE_DISK_KIND};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::Host::new();
+        crate::bucket::set_kms_on(&host, Arc::new(extent_keys::testing::KnownKms)).unwrap();
+        // Host home ratchet remains at CURRENT_STORAGE (4) throughout the test so we prove foreign
+        // storage-3 buckets never inherit the host's home ratchet (#2884).
+        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        let keeping = keeping_on(&host).unwrap();
+
+        let v3_gates = formats::Gates {
+            storage: STORAGE_DISK_KIND,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+
+        let ensure_bucket_dir = |url: &str| {
+            let path = url.strip_prefix("file://").expect("file:// url");
+            host_fs::may_block(|| host_fs::create_dir_all(path).unwrap());
+        };
+
+        // 1. Standalone ephemeral disk created and reopened in a storage-3 bucket reports 3.
+        let eph_path = dir.path().join("eph-disk");
+        let eph_url = bucket_for_on(&host, &eph_path).unwrap();
+        ensure_bucket_dir(&eph_url);
+        let eph_seed = bucket_cell::object_bucket::ObjectBucket::from_url(&eph_url).unwrap();
+        eph_seed
+            .put(layout::FORMATS, v3_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+        let eph_cell = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
+            .for_host()
+            .create_ephemeral_kind(&eph_path, MIB, 7, cell::Kind::Disk)
+            .await
+            .unwrap();
+        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        assert_eq!(
+            eph_cell.storage_version(),
+            STORAGE_DISK_KIND,
+            "new ephemeral disk in storage-3 bucket must report storage 3, not host home 4"
+        );
+        eph_cell.close().await;
+
+        let reopened_eph = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
+            .for_host()
+            .open(&eph_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened_eph.storage_version(),
+            STORAGE_DISK_KIND,
+            "reopened ephemeral disk in storage-3 bucket must report storage 3"
+        );
+        reopened_eph.close().await;
+
+        // 2. Bucket-backed writable cell opened at storage 3 updates live to 4 on ratchet.
+        let live_path = dir.path().join("live-disk");
+        let live_url = bucket_for_on(&host, &live_path).unwrap();
+        ensure_bucket_dir(&live_url);
+        let live_seed = bucket_cell::object_bucket::ObjectBucket::from_url(&live_url).unwrap();
+        live_seed
+            .put(layout::FORMATS, v3_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+        let live_cell = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
+            .for_host()
+            .create_kind(&live_path, MIB, new(), cell::Kind::Disk)
+            .await
+            .unwrap();
+        assert_eq!(live_cell.storage_version(), STORAGE_DISK_KIND);
+
+        let v4_gates = formats::Gates {
+            storage: STORAGE_BLOCK_DEVICE_JOURNAL,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        live_seed
+            .put(layout::FORMATS, v4_gates.encode().into(), bucket_cell::bucket::PutMode::Overwrite)
+            .await
+            .unwrap();
+        poll_cached_gates_on(&host).await;
+        assert_eq!(
+            live_cell.storage_version(),
+            STORAGE_BLOCK_DEVICE_JOURNAL,
+            "open writable cell must reflect live storage 3->4 ratchet without reopening"
+        );
+        live_cell.close().await;
+
+        tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
     }
 }

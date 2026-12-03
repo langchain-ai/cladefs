@@ -95,6 +95,37 @@ impl<B: Bucket> RoutedBucket<B> {
         self.route.is_some()
     }
 
+    /// Synchronously returns the cached live storage format gate for `cell`'s owning bucket if
+    /// known without I/O: `home.ratchet().storage()` for unrouted/home cells, or the resolved
+    /// member bucket's `member.ratchet().storage()` when `resolve.loads_gates()` is true. Returns
+    /// `None` for unresolved or uncached member buckets so callers never fall back to the home
+    /// bucket's ratchet for another member's cell.
+    pub fn cached_storage_for(&self, cell: layout::CellId) -> Option<u32> {
+        let Some(route) = &self.route else {
+            return Some(self.home.ratchet().storage());
+        };
+        let key = layout::head(cell);
+        let Some(number) = layout::routed_to(&key) else {
+            return Some(self.home.ratchet().storage());
+        };
+        if *route.home.lock().unwrap() == Some(number) {
+            return Some(self.home.ratchet().storage());
+        }
+        if !route.resolve.loads_gates() {
+            return None;
+        }
+        route.members.lock().unwrap().get(&number).map(|member| member.ratchet().storage())
+    }
+
+    /// Returns all currently resolved routed member buckets `(number, bucket)` so periodic gate
+    /// polling advances member ratchets live even for writerless cells (review 453 #2899).
+    pub fn resolved_members(&self) -> Vec<(u16, Arc<B>)> {
+        let Some(route) = &self.route else {
+            return Vec::new();
+        };
+        route.members.lock().unwrap().iter().map(|(&n, b)| (n, b.clone())).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn mirrors_idle(&self) -> bool {
         self.mirrors.idle()
@@ -381,6 +412,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         match crate::gates::get(&*member).await? {
             Some(gates) => {
                 gates.validate()?;
+                let _ = member.ratchet().advance(gates);
                 Ok(gates.storage)
             }
             None => Ok(formats::gates::OLDEST_STORAGE),

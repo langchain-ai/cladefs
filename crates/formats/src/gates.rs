@@ -49,7 +49,8 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// `ratchet.storage() >= N`.
 /// 2 (board 15005): `bucket layout` v36 (`Head::promoting: Option<u64>`).
 /// 3: `Kind::Disk` (`bucket layout` v37, `cell directory` v20) for `VIRTIO_EXTENT_F_DISK` cells.
-pub const CURRENT_STORAGE: u32 = 3;
+/// 4: `block device` v3 (`Root::journal` root-indexed delta journal for small flushes).
+pub const CURRENT_STORAGE: u32 = 4;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

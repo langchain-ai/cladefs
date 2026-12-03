@@ -1196,7 +1196,7 @@ pub struct Recovering<D: Dir> {
 
 impl<D: Dir> Recovering<D> {
     /// Sets the active storage gate version of this cell's owning bucket (board 15225).
-    pub(crate) fn with_bucket_storage(&mut self, storage: u32) {
+    pub fn with_bucket_storage(&mut self, storage: u32) {
         self.bucket_storage = Some(storage);
     }
 
@@ -2071,6 +2071,21 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: its cell's kind, as its description names it (TASK-364, doc-20).
     pub fn kind(&self) -> Option<Kind> {
         self.kind
+    }
+
+    /// cladefs: active storage format ratchet version governing this cell's bucket (doc-28).
+    pub fn storage_version(&self) -> u32 {
+        if let Some(storage) = self.bucket_storage {
+            return storage;
+        }
+        let opened = self.opened.with(Mutex::lock);
+        match opened.as_ref() {
+            Some((claim, _)) => claim
+                .0
+                .host()
+                .map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage()),
+            None => formats::gates::OLDEST_STORAGE,
+        }
     }
 
     /// cladefs: its keys, its cell's and its ancestors' DEKs, which it encrypts and reads under
