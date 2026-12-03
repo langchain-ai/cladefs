@@ -250,10 +250,34 @@ impl DiskLookahead {
 /// shared arena mappings on later reads).
 const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
 
-/// Maximum cold nodes reclaimed in a single `commit_disk` call when `private_budget_pages > 0`,
-/// so workloads that outgrow the private-page cap reclaim smoothly instead of stalling one commit.
+/// Maximum private-page bytes reclaimed in a single `commit_disk` call when
+/// `private_budget_pages > 0` (board 15790): sized high enough to keep pace with heavy parallel
+/// write workloads (e.g. `cargo build` writing >100 MiB/s into DAX) while `ReclaimVerify` runs
+/// off-thread on `CommitWorker`.
 #[cfg(target_os = "linux")]
-const MAX_RECLAIM_NODES_PER_COMMIT: usize = 64;
+const MAX_RECLAIM_BYTES_PER_COMMIT: u64 = 128 << 20;
+
+/// Maximum cold nodes reclaimed in a single `commit_disk` call when `private_budget_pages > 0`
+/// (board 15790): safety ceiling alongside [`MAX_RECLAIM_BYTES_PER_COMMIT`] so sparse workloads
+/// (few dirty pages per 64 KiB node) still reclaim tens of MiB per pass.
+#[cfg(target_os = "linux")]
+const MAX_RECLAIM_NODES_PER_COMMIT: usize = 8192;
+
+/// Steady-state cadence for measuring actual private anonymous RSS via `PAGEMAP_SCAN` (accounting
+/// for 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores).
+#[cfg(target_os = "linux")]
+const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Shortened reclaim cadence used while a prior reclaim pass made progress yet private anonymous
+/// RSS remained above the reclaim target (board 15790), preventing unbounded private-page growth
+/// under sustained write bursts.
+#[cfg(target_os = "linux")]
+const RSS_SCAN_BACKLOG_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Fast-path VQ commit byte threshold that forces an immediate reclaim check without waiting for
+/// [`RSS_SCAN_INTERVAL`] (board 15790).
+#[cfg(target_os = "linux")]
+const RSS_RECLAIM_FAST_BYTES: u64 = 64 << 20;
 
 /// Maximum dirty byte span for a single asynchronous `Ordered` `F_DISK` commit (board 15487).
 /// Larger single commits stream synchronously in `PERSIST_CHUNK` pieces to avoid large temporary
@@ -926,6 +950,14 @@ struct Disk {
     /// Last time actual private anonymous RSS was measured via `PAGEMAP_SCAN`.
     #[cfg(target_os = "linux")]
     last_rss_scan: Option<Instant>,
+    /// True when the last reclaim pass made progress yet remained above `target`, shortening the
+    /// cooldown to [`RSS_SCAN_BACKLOG_INTERVAL`] until RSS drops below `target` (board 15790).
+    #[cfg(target_os = "linux")]
+    reclaim_backlog: bool,
+    /// Committed bytes accumulated since the last RSS scan so heavy write bursts trigger reclaim
+    /// promptly without waiting for [`RSS_SCAN_INTERVAL`] (board 15790).
+    #[cfg(target_os = "linux")]
+    committed_bytes_since_rss_scan: u64,
     /// Monotonic commit generation for LRU ordering of `node_last_gen`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     commit_gen: u64,
@@ -1276,6 +1308,16 @@ impl Disk {
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn rss_scan_due(&self) -> bool {
+        if self.committed_bytes_since_rss_scan >= RSS_RECLAIM_FAST_BYTES {
+            return true;
+        }
+        let interval =
+            if self.reclaim_backlog { RSS_SCAN_BACKLOG_INTERVAL } else { RSS_SCAN_INTERVAL };
+        self.last_rss_scan.is_none_or(|t| t.elapsed() >= interval)
+    }
 }
 
 #[derive(Default)]
@@ -1587,6 +1629,9 @@ struct VqDiskState {
     /// True iff fast-path async enqueue is eligible (`!failed && pending_discards.is_empty() &&
     /// dirty.is_empty() && private_budget_pages > 0`).
     fast_allowed: bool,
+    /// True when `reclaim_disk_private` still has private pages above `target` to drain
+    /// (board 15790).
+    reclaim_backlog: bool,
     flush: Arc<FlushShared>,
 }
 
@@ -1613,6 +1658,8 @@ struct VqSlowCommit {
     region_index: usize,
     expected_disk_id: Option<u64>,
     runs: Vec<Range<u64>>,
+    /// Bytes committed on the VQ fast path since the last reclaim tick (board 15790).
+    fast_committed_bytes: u64,
     answer: mpsc::SyncSender<Result<(), Errno>>,
 }
 
@@ -2706,6 +2753,10 @@ impl Vm {
             private_budget_pages,
             #[cfg(target_os = "linux")]
             last_rss_scan: (private_budget_pages > 0).then(Instant::now),
+            #[cfg(target_os = "linux")]
+            reclaim_backlog: false,
+            #[cfg(target_os = "linux")]
+            committed_bytes_since_rss_scan: 0,
             commit_gen: 0,
             pending_discards: Vec::new(),
             failed: false,
@@ -2891,9 +2942,6 @@ impl Vm {
         /// Claims above this size are intersected with `PAGEMAP_SCAN` so a hostile guest claiming
         /// an untouched multi-GiB zero span cannot trigger unbounded reads or allocations.
         const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
-        /// Cadence for measuring actual private anonymous RSS via `PAGEMAP_SCAN` (accounting for
-        /// 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores).
-        const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
         if self.regions[index].disk().is_none() {
             return Ok(Err(Errno::EINVAL));
@@ -3017,8 +3065,7 @@ impl Vm {
                 disk.stats.commits += 1;
                 disk.stats.wp_ns += wp_ns;
                 crate::metrics::record_disk_commit(0, wp_ns, 0, 0, 0);
-                let should_check_rss =
-                    disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL);
+                let should_check_rss = disk.rss_scan_due();
                 if should_check_rss {
                     self.reclaim_disk_private(index)?;
                 }
@@ -3085,9 +3132,10 @@ impl Vm {
             disk.stats.pages += total_bytes / ps;
             disk.stats.wp_ns += wp_ns;
             disk.stats.read_ns += read_ns;
+            disk.committed_bytes_since_rss_scan =
+                disk.committed_bytes_since_rss_scan.saturating_add(total_bytes);
             crate::metrics::record_disk_commit(total_bytes, wp_ns, read_ns, 0, 0);
-            let should_check_rss =
-                disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL);
+            let should_check_rss = disk.rss_scan_due();
             if should_check_rss {
                 self.reclaim_disk_private(index)?;
             }
@@ -3127,8 +3175,9 @@ impl Vm {
                 disk.commit_gen = disk.commit_gen.saturating_add(1);
                 disk.pending_discards.clear();
                 disk.stats.add(&stats);
-                disk.private_budget_pages == 0
-                    || disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL)
+                disk.committed_bytes_since_rss_scan =
+                    disk.committed_bytes_since_rss_scan.saturating_add(total_bytes);
+                disk.private_budget_pages == 0 || disk.rss_scan_due()
             }
             Err(err) => {
                 log::error!("cladefsd: committing a disk, which fails from now on: {err}");
@@ -3458,6 +3507,7 @@ impl Vm {
                 return Ok(());
             };
             disk.last_rss_scan = Some(t0);
+            disk.committed_bytes_since_rss_scan = 0;
             (
                 node_bytes(&disk.blocks),
                 disk.size,
@@ -3481,6 +3531,10 @@ impl Vm {
             }
         }
         if total_private_pages <= budget_pages {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
             return Ok(());
         }
         // Fence: drain any queued async `Ordered` commits across all disks before reading
@@ -3512,28 +3566,44 @@ impl Vm {
             })
             .collect();
         if candidates.is_empty() {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
             return Ok(());
         }
         // Coldest (least-recently-dirtied) nodes first; tie-break by node index.
         candidates.sort_unstable_by_key(|&(last_gen, node, _)| (last_gen, node));
         let max_nodes = if budget_pages > 0 { MAX_RECLAIM_NODES_PER_COMMIT } else { usize::MAX };
+        let max_pages =
+            if budget_pages > 0 { (MAX_RECLAIM_BYTES_PER_COMMIT / ps).max(1) } else { u64::MAX };
         let mut remaining = total_private_pages;
+        let mut chosen_pages = 0u64;
         let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
         for (_, node, page_count) in candidates {
-            if remaining <= target || chosen.len() >= max_nodes {
+            if remaining <= target || chosen.len() >= max_nodes || chosen_pages >= max_pages {
                 break;
             }
             let start = node * nb;
             let end = ((node + 1) * nb).min(disk_size);
             chosen.push((node, start, end, page_count));
+            chosen_pages = chosen_pages.saturating_add(page_count);
             remaining = remaining.saturating_sub(page_count);
         }
         if chosen.is_empty() {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
             return Ok(());
         }
         chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
         let (chosen, _) = self.fit_reclaim_budget(index, chosen);
         if chosen.is_empty() {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
             return Ok(());
         }
         let base = self.regions[index].described.base_host_virt_addr;
@@ -3627,6 +3697,10 @@ impl Vm {
             for fault in deferred_wp.into_iter().rev() {
                 self.pending_faults.push_front(fault);
             }
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
             return Ok(());
         }
         let (entries, ranges) = lazy_entries_for(&clean);
@@ -3652,6 +3726,8 @@ impl Vm {
             disk.stats.reclaimed_nodes += nodes;
             disk.stats.reclaimed_pages += reclaimed_pages;
             disk.stats.reclaim_ns += elapsed;
+            disk.reclaim_backlog =
+                reclaimed_pages > 0 && total_private_pages.saturating_sub(reclaimed_pages) > target;
             crate::metrics::record_disk_reclaim(nodes, reclaimed_pages * ps, elapsed);
         }
         // Any WP fault queued while `send_map` ran for a reclaimed range is stale. `mremap` with
@@ -4117,6 +4193,7 @@ impl Vm {
                 disk_size: disk.size,
                 lazy_ranges: disk.lazy_ranges.clone(),
                 fast_allowed,
+                reclaim_backlog: disk.reclaim_backlog,
                 flush,
             })
         }))
@@ -4503,8 +4580,9 @@ impl Vm {
     /// Serves one slow-path `F_COMMIT_VQ` commit forwarded from a `CommitVqWorker` on `Vm`.
     #[cfg(target_os = "linux")]
     fn serve_vq_slow_commit(&mut self, req: VqSlowCommit) -> Result<(), String> {
-        let VqSlowCommit { region_index, expected_disk_id, runs, answer } = req;
-        let result = match self.regions.get(region_index).and_then(|r| r.disk()) {
+        let VqSlowCommit { region_index, expected_disk_id, runs, fast_committed_bytes, answer } =
+            req;
+        let result = match self.regions.get_mut(region_index).and_then(|r| r.disk_mut()) {
             None => Ok(Err(Errno::EINVAL)),
             Some(disk) => {
                 if expected_disk_id.is_some_and(|id| id != disk.id) {
@@ -4512,6 +4590,8 @@ impl Vm {
                 } else if let Some(errno) = disk.blocks.cell().halted() {
                     Ok(Err(errno))
                 } else {
+                    disk.committed_bytes_since_rss_scan =
+                        disk.committed_bytes_since_rss_scan.saturating_add(fast_committed_bytes);
                     let ps = page_size();
                     let disk_size = disk.size;
                     let valid = runs.iter().all(|r| {
@@ -11195,33 +11275,57 @@ fn verify_reclaim_candidates(
     let mut committed_buf = Vec::new();
     let mut clean = Vec::with_capacity(chosen.len());
     let mut modified = Vec::new();
-    for item @ (node, start, end, _) in chosen {
-        let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
-            .map_err(|err| format!("scanning reclaim node {node}: {err}"))?;
-        let mut is_modified = false;
-        for pr in priv_runs {
-            let len = (pr.end - pr.start) as usize;
-            if live_buf.len() < len {
-                live_buf.resize(len, 0);
-                committed_buf.resize(len, 0);
+    // Coalesce `PAGEMAP_SCAN` per contiguous run of `chosen` nodes (sorted ascending by node)
+    // instead of issuing one ioctl per 64 KiB node (board 15790).
+    let mut i = 0usize;
+    while i < chosen.len() {
+        let span_start = chosen[i].1;
+        let mut j = i + 1;
+        while j < chosen.len() && chosen[j - 1].2 == chosen[j].1 {
+            j += 1;
+        }
+        let span_end = chosen[j - 1].2;
+        let priv_runs = pagemap::private_runs(&pagemap, base + span_start, base + span_end)
+            .map_err(|err| {
+                format!("scanning reclaim span {span_start:#x}..{span_end:#x}: {err}")
+            })?;
+        let mut r_idx = 0usize;
+        for &item @ (node, start, end, _) in &chosen[i..j] {
+            let node_va_start = base + start;
+            let node_va_end = base + end;
+            while r_idx < priv_runs.len() && priv_runs[r_idx].end <= node_va_start {
+                r_idx += 1;
             }
-            peer.read(pr.start, &mut live_buf[..len])
-                .map_err(|err| format!("reading reclaim {:#x}: {err}", pr.start))?;
-            let off = pr.start - base;
-            let read = blocks
-                .read(off, &mut committed_buf[..len])
-                .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
-            zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
-            if read != len || live_buf[..len] != committed_buf[..len] {
-                is_modified = true;
-                break;
+            let mut is_modified = false;
+            let mut k = r_idx;
+            while k < priv_runs.len() && priv_runs[k].start < node_va_end {
+                let seg_start = priv_runs[k].start.max(node_va_start);
+                let seg_end = priv_runs[k].end.min(node_va_end);
+                let len = (seg_end - seg_start) as usize;
+                if live_buf.len() < len {
+                    live_buf.resize(len, 0);
+                    committed_buf.resize(len, 0);
+                }
+                peer.read(seg_start, &mut live_buf[..len])
+                    .map_err(|err| format!("reading reclaim {seg_start:#x}: {err}"))?;
+                let off = seg_start - base;
+                let read = blocks
+                    .read(off, &mut committed_buf[..len])
+                    .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
+                zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
+                if read != len || live_buf[..len] != committed_buf[..len] {
+                    is_modified = true;
+                    break;
+                }
+                k += 1;
+            }
+            if is_modified {
+                modified.push((node, start..end));
+            } else {
+                clean.push(item);
             }
         }
-        if is_modified {
-            modified.push((node, start..end));
-        } else {
-            clean.push(item);
-        }
+        i = j;
     }
     Ok(ReclaimVerified { clean, modified })
 }
@@ -11684,7 +11788,6 @@ fn poll_pending_vq_completion<B>(
 #[cfg(target_os = "linux")]
 fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
-    const RSS_RECLAIM_TICK: Duration = Duration::from_secs(1);
     /// Cap distinct dirty response pages tracked per sync interval (a normal guest uses 1 page)
     /// so a hostile guest rotating response GPAs cannot grow memory or overflow the 64 MiB frame.
     const MAX_DIRTY_RESP_PAGES: usize = 4096;
@@ -11709,6 +11812,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     let mut dirty_all = false;
     let mut last_resp_page: Option<u64> = None;
     let mut last_reclaim_tick = Instant::now();
+    let mut vq_fast_bytes_since_reclaim: u64 = 0;
     let mut broken_err: Option<String> = None;
     let mut pending_durable: std::collections::VecDeque<PendingVqCompletion> =
         std::collections::VecDeque::new();
@@ -11974,7 +12078,6 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                 .map_err(|err| format!("reading commit queue payload: {err}"))?;
 
                             let step: VqStep = (|| {
-                                let need_reclaim = last_reclaim_tick.elapsed() >= RSS_RECLAIM_TICK;
                                 enum Plan {
                                     Done {
                                         disk_id: u64,
@@ -11993,6 +12096,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                     },
                                     Slow {
                                         expected_disk_id: Option<u64>,
+                                        need_reclaim: bool,
                                     },
                                 }
                                 let plan = {
@@ -12009,6 +12113,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         let sync_flush = s.blocks.cell().waits_for_fast_wal();
                                         let disk_size = s.disk_size;
                                         let fast_allowed = s.fast_allowed;
+                                        let reclaim_backlog = s.reclaim_backlog;
                                         let region_base = s.region_base;
                                         let lazy_ranges_empty = s.lazy_ranges.is_empty();
                                         let blocks = s.blocks.clone();
@@ -12032,8 +12137,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         ) {
                                             return VqStep::Immediate(Err(errno));
                                         }
+                                        let reclaim_interval = if reclaim_backlog {
+                                            RSS_SCAN_BACKLOG_INTERVAL
+                                        } else {
+                                            RSS_SCAN_INTERVAL
+                                        };
+                                        let need_reclaim = last_reclaim_tick.elapsed()
+                                            >= reclaim_interval
+                                            || vq_fast_bytes_since_reclaim
+                                                >= RSS_RECLAIM_FAST_BYTES;
                                         if fp.paused || !fast_allowed || need_reclaim {
-                                            Plan::Slow { expected_disk_id: Some(disk_id) }
+                                            Plan::Slow {
+                                                expected_disk_id: Some(disk_id),
+                                                need_reclaim,
+                                            }
                                         } else {
                                             norm_runs.clear();
                                             let lazy = if lazy_ranges_empty {
@@ -12071,7 +12188,10 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                     sync_flush,
                                                 }
                                             } else {
-                                                Plan::Slow { expected_disk_id: Some(disk_id) }
+                                                Plan::Slow {
+                                                    expected_disk_id: Some(disk_id),
+                                                    need_reclaim: false,
+                                                }
                                             }
                                         }
                                     } else if fp.paused {
@@ -12084,7 +12204,10 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         ) {
                                             return VqStep::Immediate(Err(errno));
                                         }
-                                        Plan::Slow { expected_disk_id: fp.bound_disk_id }
+                                        Plan::Slow {
+                                            expected_disk_id: fp.bound_disk_id,
+                                            need_reclaim: false,
+                                        }
                                     } else {
                                         return VqStep::Immediate(Err(Errno::EINVAL));
                                     }
@@ -12182,6 +12305,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 region_index: cfg.region_index,
                                                 expected_disk_id: Some(disk_id),
                                                 runs: std::mem::take(&mut raw_runs),
+                                                fast_committed_bytes: std::mem::take(
+                                                    &mut vq_fast_bytes_since_reclaim,
+                                                ),
                                                 answer: ans_tx,
                                             };
                                             if cfg.vq_slow_tx.send(req).is_err() {
@@ -12197,6 +12323,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             sync_flush,
                                         ) {
                                             Ok(TryEnqueue::Enqueued(target_seq)) => {
+                                                vq_fast_bytes_since_reclaim =
+                                                    vq_fast_bytes_since_reclaim
+                                                        .saturating_add(total_bytes);
                                                 crate::metrics::record_disk_commit(
                                                     total_bytes,
                                                     0,
@@ -12220,6 +12349,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                     region_index: cfg.region_index,
                                                     expected_disk_id: Some(disk_id),
                                                     runs: std::mem::take(&mut raw_runs),
+                                                    fast_committed_bytes: std::mem::take(
+                                                        &mut vq_fast_bytes_since_reclaim,
+                                                    ),
                                                     answer: ans_tx,
                                                 };
                                                 if cfg.vq_slow_tx.send(req).is_err() {
@@ -12238,7 +12370,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             }
                                         }
                                     }
-                                    Plan::Slow { expected_disk_id } => {
+                                    Plan::Slow { expected_disk_id, need_reclaim } => {
                                         if need_reclaim {
                                             last_reclaim_tick = Instant::now();
                                         }
@@ -12247,6 +12379,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             region_index: cfg.region_index,
                                             expected_disk_id,
                                             runs: std::mem::take(&mut raw_runs),
+                                            fast_committed_bytes: std::mem::take(
+                                                &mut vq_fast_bytes_since_reclaim,
+                                            ),
                                             answer: ans_tx,
                                         };
                                         if cfg.vq_slow_tx.send(req).is_err() {

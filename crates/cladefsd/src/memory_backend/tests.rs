@@ -6665,3 +6665,90 @@ fn reclaim_disk_private_on_unpopulated_memfd_does_not_self_deadlock() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
+
+/// Board 15790: when `disk_private_bytes > 0` and private DAX pages exceed the budget across
+/// more than 64 nodes, a single `reclaim_disk_private` pass must reclaim past the old 64-node
+/// cap (down to `target`) and preserve every committed page's contents across coalesced
+/// `PAGEMAP_SCAN` verification.
+#[test]
+fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let nb = 16 * ps; // 64 KiB node
+    let ram_image = pattern(0x41, nb as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("reclaim-gt64-nodes-disk");
+    let total_nodes: u64 = 100;
+    let disk_size = total_nodes * nb;
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // Budget = 20 pages (`target = 15` pages). Dirtying 1 page in each of 100 distinct nodes
+    // puts 100 private pages across 100 nodes, requiring >= 85 nodes to be reclaimed in one pass
+    // (the old `MAX_RECLAIM_NODES_PER_COMMIT = 64` cap would leave 36 private pages).
+    let budget_pages: u64 = 20;
+    let target_pages: u64 = budget_pages - budget_pages / 4;
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: budget_pages * ps,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-gt64-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Write a distinct pattern into page 0 of every node (100 nodes = 100 private pages).
+    for node in 0..total_nodes {
+        let data = pattern((node as u8).wrapping_add(1), ps as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                ps as usize,
+            );
+        }
+    }
+
+    // Wait past `RSS_SCAN_INTERVAL` (1s) so this single commit triggers `reclaim_disk_private`.
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let base = vmm.window_addr(0, 0) as u64;
+    let remaining_runs = super::pagemap::private_runs(&pagemap, base, base + disk_size).unwrap();
+    let remaining_pages: u64 = remaining_runs.iter().map(|r| (r.end - r.start) / ps).sum();
+    assert!(
+        remaining_pages <= target_pages,
+        "expected single reclaim pass to drain below target ({target_pages} pages), still had \
+         {remaining_pages} private pages"
+    );
+
+    // Every committed node must still read back with its exact data after reclaim.
+    for node in [0u64, 1, 63, 64, 84, 99] {
+        let expected = pattern((node as u8).wrapping_add(1), ps as usize);
+        assert_eq!(vmm.read_window(0, node * nb, node * nb + ps), expected);
+    }
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
