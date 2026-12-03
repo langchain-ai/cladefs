@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const DEFAULT_BASE_NAME: &str = "machined-vms";
+/// Prefix on every leaf cgroup directory created by `machined`, so startup cleanup never touches
+/// unrelated sibling directories in a shared cgroup parent.
+const LEAF_PREFIX: &str = "machined-vm-";
 
 static NEXT_LEAF: AtomicU64 = AtomicU64::new(1);
 
@@ -31,18 +34,39 @@ pub(crate) struct VmCgroup {
 }
 
 impl VmCgroup {
-    /// Sweeps stale empty per-VM leaf directories left under `base_override` (or
-    /// `/sys/fs/cgroup/machined-vms`) by an earlier crashed `machined` instance. Non-empty leaves
-    /// (still holding live processes) are untouched (`rmdir` fails with `EBUSY`).
+    /// Sweeps stale empty `machined`-owned leaf directories (`machined-vm-*`) left under
+    /// `base_override` (or `/sys/fs/cgroup/machined-vms`) by an earlier crashed `machined`
+    /// instance. Validates that `base` is a verified subdirectory inside unified cgroup v2 before
+    /// traversing it, and ignores any non-owned or occupied directory.
     pub(crate) fn sweep_stale_leaves(base_override: Option<&Path>) {
+        let root = Path::new(CGROUP_ROOT);
+        if !root.join("cgroup.controllers").exists() {
+            return;
+        }
         let base = match base_override {
             Some(p) => p.to_path_buf(),
-            None => Path::new(CGROUP_ROOT).join(DEFAULT_BASE_NAME),
+            None => root.join(DEFAULT_BASE_NAME),
         };
-        let Ok(entries) = fs::read_dir(&base) else {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            return;
+        };
+        let Ok(canon_base) = fs::canonicalize(&base) else {
+            return;
+        };
+        let Ok(rel) = canon_base.strip_prefix(&canon_root) else {
+            return;
+        };
+        if rel.as_os_str().is_empty() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&canon_base) else {
             return;
         };
         for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(LEAF_PREFIX) {
+                continue;
+            }
             let path = entry.path();
             if path.is_dir() {
                 let _ = fs::remove_dir(&path);
@@ -150,7 +174,7 @@ fn attach_inner(base: &Path, machine_name: &str, pid: u32) -> io::Result<VmCgrou
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
         .take(48)
         .collect();
-    let leaf_name = format!("{safe_name}-{}-{seq}", std::process::id());
+    let leaf_name = format!("{LEAF_PREFIX}{safe_name}-{}-{seq}", std::process::id());
     let leaf = base.join(&leaf_name);
     if let Some(own) = &own_rel {
         let leaf_rel = leaf.strip_prefix(root).unwrap_or(&leaf).to_string_lossy();

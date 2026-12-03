@@ -425,6 +425,11 @@ pub struct Tenant {
     memory: Arc<Memory>,
     /// cladefs: the host's disk its directory takes, a granted tenant's (TASK-94).
     disk: Option<Arc<crate::disk::Disk>>,
+    /// For cell-scoped views ([`Tenant::scoped_to_cell`]), holds the registered parent [`Tenant`]
+    /// alive so `quota`'s weak registry keeps tracking this tenant and never allocates a duplicate
+    /// arena while any scoped VM connection remains live.
+    #[cfg(not(madsim))]
+    _owner: Option<Arc<Tenant>>,
 }
 
 /// cladefs: what a tenant's VM processes may do (TASK-160.10), which its connections hold them to.
@@ -459,6 +464,7 @@ impl Policy {
     }
 
     /// Scoped to a single managed cell and its canonical local directory.
+    #[cfg(not(madsim))]
     fn single_cell(cell: cladefs_core::CellId, cell_dir: PathBuf) -> Self {
         Self { cell_dirs: CellDirs::Dirs(Arc::from([cell_dir])), allowed_cell: Some(cell) }
     }
@@ -663,7 +669,15 @@ pub(super) fn default_tenant_on(daemon: &Arc<Daemon>) -> Result<Arc<Tenant>, Err
     })?);
     let (policy, disk) = (Policy::default_tenant(daemon), None);
     let id = cladefs_core::host_cell::DEFAULT_TENANT;
-    let tenant = Tenant { daemon: Arc::clone(daemon), id, policy, memory, disk };
+    let tenant = Tenant {
+        daemon: Arc::clone(daemon),
+        id,
+        policy,
+        memory,
+        disk,
+        #[cfg(not(madsim))]
+        _owner: None,
+    };
     Ok(daemon.default_tenant.get_or_init(|| Arc::new(tenant)).clone())
 }
 
@@ -714,6 +728,8 @@ impl Tenant {
             policy,
             memory: Arc::new(Memory::new(daemon)?),
             disk,
+            #[cfg(not(madsim))]
+            _owner: None,
         });
         crate::memory::register_on(daemon, &tenant);
         Ok(tenant)
@@ -733,6 +749,7 @@ impl Tenant {
             policy: Policy::single_cell(cell, cell_dir),
             memory: Arc::clone(&self.memory),
             disk: self.disk.clone(),
+            _owner: Some(Arc::clone(self)),
         })
     }
 

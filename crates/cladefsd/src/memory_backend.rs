@@ -40,6 +40,7 @@ mod window;
 
 pub use handler::{
     Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
+    serve_with_diffs_cancellable,
 };
 pub(crate) use handler::{LiveBackendHandle, LiveBackends};
 pub use window::{Window, Windows};

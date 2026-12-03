@@ -8,9 +8,10 @@
 //! `EgressRule` enforcement (`10.0.2.2 -> 10.0.2.1`), and full persistent cold-park
 //! (`PauseMachine` -> `SnapshotMachine` -> `DeleteMachine` -> `RestoreMachine`).
 //!
-//! Skips cleanly when `/dev/kvm`, `CLADEFS_FIRECRACKER`, `CLADEFS_GUEST_KERNEL`, or
-//! `CLADEFS_LINUX_ROOTFS` are absent (e.g. inside Bazel's sandbox).
-#![cfg(target_os = "linux")]
+//! Ignored by default so sandboxed unit runs do not falsely report a skipped KVM test as passed;
+//! run via `scripts/test-machined-e2e.sh` (or `--ignored --nocapture`), which fails hard if
+//! `/dev/kvm`, `CLADEFS_FIRECRACKER`, `CLADEFS_GUEST_KERNEL`, or `CLADEFS_LINUX_ROOTFS` is absent.
+#![cfg(all(target_os = "linux", not(madsim)))]
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -76,55 +77,38 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn linux_live_assets() -> Option<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
-    let required =
-        std::env::var_os("CLADEFS_REQUIRE_MACHINED_E2E").is_some_and(|v| v != "0" && !v.is_empty());
-    let any_set = std::env::var_os("CLADEFS_FIRECRACKER").is_some()
-        || std::env::var_os("CLADEFS_GUEST_KERNEL").is_some()
-        || std::env::var_os("CLADEFS_LINUX_ROOTFS").is_some();
-    let must_run = required || any_set;
-
-    let fail_or_skip = |msg: &str| {
-        if must_run {
-            panic!("required Linux Firecracker E2E fixture missing: {msg}");
-        }
-        eprintln!("skipping: {msg}");
-    };
-
-    if !Path::new("/dev/kvm").exists() {
-        fail_or_skip("/dev/kvm not available");
-        return None;
-    }
+fn linux_live_assets() -> (PathBuf, PathBuf, PathBuf, Option<PathBuf>) {
+    assert!(
+        Path::new("/dev/kvm").exists(),
+        "required Linux Firecracker E2E fixture missing: /dev/kvm not available"
+    );
     let fc = std::env::var_os("CLADEFS_FIRECRACKER")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .or_else(|| machined::Config::default_helper().ok().filter(|p| p.is_file()));
-    let Some(fc) = fc else {
-        fail_or_skip("no Firecracker binary (set CLADEFS_FIRECRACKER)");
-        return None;
-    };
-    let Some(kernel) =
-        std::env::var_os("CLADEFS_GUEST_KERNEL").map(PathBuf::from).filter(|p| p.is_file())
-    else {
-        fail_or_skip("no guest vmlinux (set CLADEFS_GUEST_KERNEL)");
-        return None;
-    };
-    let Some(rootfs) =
-        std::env::var_os("CLADEFS_LINUX_ROOTFS").map(PathBuf::from).filter(|p| p.exists())
-    else {
-        fail_or_skip("no Linux rootfs dir/tar (set CLADEFS_LINUX_ROOTFS)");
-        return None;
-    };
+        .or_else(|| machined::Config::default_helper().ok().filter(|p| p.is_file()))
+        .expect(
+            "required Linux Firecracker E2E fixture missing: no Firecracker binary \
+             (set CLADEFS_FIRECRACKER)",
+        );
+    let kernel =
+        std::env::var_os("CLADEFS_GUEST_KERNEL").map(PathBuf::from).filter(|p| p.is_file()).expect(
+            "required Linux Firecracker E2E fixture missing: no guest vmlinux \
+             (set CLADEFS_GUEST_KERNEL)",
+        );
+    let rootfs =
+        std::env::var_os("CLADEFS_LINUX_ROOTFS").map(PathBuf::from).filter(|p| p.exists()).expect(
+            "required Linux Firecracker E2E fixture missing: no Linux rootfs dir/tar \
+             (set CLADEFS_LINUX_ROOTFS)",
+        );
     let initramfs =
         std::env::var_os("CLADEFS_LINUX_INITRAMFS").map(PathBuf::from).filter(|p| p.is_file());
-    Some((fc, kernel, rootfs, initramfs))
+    (fc, kernel, rootfs, initramfs)
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires KVM + Linux fixtures; run via scripts/test-machined-e2e.sh"]
 async fn linux_firecracker_e2e_dax_cgroup_net_and_cold_park() {
-    let Some((fc, kernel, rootfs, initramfs)) = linux_live_assets() else {
-        return;
-    };
+    let (fc, kernel, rootfs, initramfs) = linux_live_assets();
     let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let image_dir = dir.path().join("images");
     std::fs::create_dir(&image_dir).unwrap();
@@ -403,6 +387,38 @@ done
         .unwrap_err();
     assert_eq!(bad_fp_err.code(), tonic::Code::FailedPrecondition);
     std::fs::write(&meta_path, &orig_meta).unwrap();
+
+    // Tampering with snapshot state bytes without updating metadata must be rejected via SHA-256
+    // digest binding (#2855).
+    let mut orig_state = std::fs::read(&snap_path).unwrap();
+    assert!(!orig_state.is_empty());
+    orig_state[0] ^= 0xff;
+    std::fs::write(&snap_path, &orig_state).unwrap();
+    let bad_hash_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc2-badhash".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: restore_mem_sock.to_string_lossy().into_owned(),
+            root: None,
+            network: Some(proto::Network {
+                egress: vec![proto::EgressRule {
+                    action: proto::EgressAction::Allow.into(),
+                    host: "127.0.0.1".into(),
+                    first_port: u32::from(allowed_port),
+                    last_port: u32::from(allowed_port),
+                }],
+                ..Default::default()
+            }),
+            vsock_listen_ports: vec![],
+            labels: Default::default(),
+            resume: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_hash_err.code(), tonic::Code::FailedPrecondition);
+    orig_state[0] ^= 0xff;
+    std::fs::write(&snap_path, &orig_state).unwrap();
 
     let restored = client
         .restore_machine(proto::RestoreMachineRequest {

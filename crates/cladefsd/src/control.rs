@@ -626,29 +626,28 @@ struct MemoryServed {
 }
 
 /// Handle to an active `ServeMemory` listener/session started by [`Daemon::serve_memory_cell`].
-/// Allows an embedder (such as `machined`) to cancel an unconnected listener on startup failure or
-/// wait for the serving thread to drop its open cell reference before deleting an ephemeral cell.
+/// Allows an embedder (such as `machined`) to cancel an unconnected listener via an owned atomic
+/// signal (never connecting to or unlinking by pathname) and wait for the serving thread to drop
+/// its open cell reference before deleting an ephemeral cell.
 pub struct ServedMemory {
-    socket: PathBuf,
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     handle: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
 impl ServedMemory {
-    /// Cancels an unconnected `ServeMemory` listener (by briefly connecting and closing the socket
-    /// to wake `accept`), joins its serving thread so the open cell reference is dropped, and
-    /// unlinks the socket path if still present.
+    /// Signals any still-pending `accept` on the original listener to cancel (leaving socket
+    /// unlinking exclusively to the listener thread that created it), then joins the serving
+    /// thread so the open cell reference is guaranteed dropped before deleting the cell.
     pub fn abort_and_join(&mut self) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         {
-            if self.handle.is_some() {
-                let _ = std::os::unix::net::UnixStream::connect(&self.socket);
-            }
+            self.cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
         }
-        let _ = std::fs::remove_file(&self.socket);
     }
 
     /// Waits for the `ServeMemory` serving thread to finish (once the connected VM process has
@@ -658,7 +657,6 @@ impl ServedMemory {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -706,10 +704,17 @@ async fn serve_memory_handle(
         ..defaults
     };
     // It serves until the VM process goes, and says how that went.
-    let socket_copy = socket.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };
-    let handle = crate::memory_backend::serve_with_diffs(listening, owner, embedded, limits, diffs);
-    Ok(ServedMemory { socket: socket_copy, handle: Some(handle) })
+    let handle = crate::memory_backend::serve_with_diffs_cancellable(
+        listening,
+        owner,
+        embedded,
+        limits,
+        diffs,
+        Some(Arc::clone(&cancel)),
+    );
+    Ok(ServedMemory { cancel, handle: Some(handle) })
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]

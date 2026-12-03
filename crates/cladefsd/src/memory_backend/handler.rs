@@ -364,12 +364,26 @@ pub fn serve_with_diffs(
     limits: Limits,
     diffs: Option<DiffOverlay>,
 ) -> std::thread::JoinHandle<Result<(), String>> {
+    serve_with_diffs_cancellable(listening, tenant, cell, limits, diffs, None)
+}
+
+/// [`serve_with_diffs`], additionally aborting `accept_within` promptly when `cancel` is set so an
+/// embedder can tear down an unconnected listener without connecting to or unlinking by pathname
+/// (review 447 findings #2852, #2853).
+pub fn serve_with_diffs_cancellable(
+    listening: Listening,
+    tenant: Arc<Tenant>,
+    cell: Arc<EmbeddedCell>,
+    limits: Limits,
+    diffs: Option<DiffOverlay>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> std::thread::JoinHandle<Result<(), String>> {
     // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
             let id = cell.id();
-            let connected = Vm::connect(listening, tenant, cell, limits, diffs);
+            let connected = Vm::connect(listening, tenant, cell, limits, diffs, cancel.as_deref());
             let served = connected.and_then(|vm| vm.run());
             if let Err(err) = &served {
                 log::error!("cladefsd: serving the memory of cell {id}: {err}");
@@ -395,7 +409,7 @@ pub(super) fn serve_timed(
         .spawn(move || {
             let id = cell.id();
             let started_at = Instant::now();
-            let connected = Vm::connect(listening, tenant, cell, limits, None);
+            let connected = Vm::connect(listening, tenant, cell, limits, None, None);
             let served = connected.and_then(|vm| vm.run());
             let finished_at = Instant::now();
             if let Err(err) = &served {
@@ -2053,10 +2067,12 @@ impl Vm {
         embedded: Arc<EmbeddedCell>,
         limits: Limits,
         diffs: Option<DiffOverlay>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         let Listening { listener, socket } = listening;
         let connect_deadline = Instant::now() + limits.connect;
-        let accepted = accept_within(&listener, connect_deadline, limits.connect, tenant.daemon());
+        let accepted =
+            accept_within(&listener, connect_deadline, limits.connect, tenant.daemon(), cancel);
         if accepted.is_err() {
             remove_socket(&socket);
         }
@@ -11158,9 +11174,13 @@ fn accept_within(
     deadline: Instant,
     within: Duration,
     daemon: &crate::Daemon,
+    cancel: Option<&AtomicBool>,
 ) -> Result<UnixStream, String> {
     let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("memory listener cancelled before VM connected".into());
+        }
         if crate::drain::draining(daemon) {
             return Err("the daemon drains".into());
         }
@@ -12752,7 +12772,7 @@ impl TestVm {
         embedded: Arc<EmbeddedCell>,
         limits: Limits,
     ) -> Result<Self, String> {
-        Vm::connect(listening, tenant, embedded, limits, None).map(Self)
+        Vm::connect(listening, tenant, embedded, limits, None, None).map(Self)
     }
 
     pub(super) fn ram_node_bytes(&self) -> u64 {

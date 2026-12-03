@@ -50,6 +50,10 @@ const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 /// Fixed TAP name inside each VM's private `CLONE_NEWNET` network namespace.
 const ISOLATED_TAP_NAME: &str = "tap0";
 
+/// Maximum TAP frames read per pump iteration (counting both accepted and discarded frames) so
+/// sustained guest bursts cannot monopolize a Tokio worker thread.
+const MAX_TAP_RX_BATCH: usize = 64;
+
 const TAP_TOKEN: u64 = 1;
 const CONN_BASE: u64 = 16;
 
@@ -261,6 +265,9 @@ async fn run_pump(
                 };
                 // Process one bounded epoll batch per iteration, then immediately fall through to
                 // `stack.poll(now)` + `drain_to_tap` so RX backpressure clears and Tokio yields.
+                // Only clear AsyncFd's edge-triggered readiness once `epoll_wait(0)` actually
+                // returns 0, so pending descriptors (full batch, TAP frame budget, or a new event
+                // arriving during `drain_from_tap`) can never stall.
                 let n = epoll_wait_nonblocking(epoll_raw, &mut events);
                 if n > 0 {
                     stack.set_now(now());
@@ -286,8 +293,10 @@ async fn run_pump(
                     if tap_readable {
                         drain_from_tap(packet_raw, &mut stack, &mut rx_buf);
                     }
+                    guard.retain_ready();
+                } else {
+                    guard.clear_ready();
                 }
-                guard.clear_ready();
             }
             () = sleep => {}
         }
@@ -299,11 +308,15 @@ async fn run_pump(
             stack.poll(now());
             drain_to_tap(packet_raw, &mut stack);
         }
+        // Yield cooperatively so high-rate TAP traffic never starves other VM tasks or shutdown.
+        tokio::task::yield_now().await;
     }
 }
 
+/// Reads up to [`MAX_TAP_RX_BATCH`] frames from `packet_fd` while `stack.rx_room() > 0`.
 fn drain_from_tap(packet_fd: RawFd, stack: &mut Stack<TokioHostNet>, rx_buf: &mut [u8]) {
-    while stack.rx_room() > 0 {
+    let mut read_frames = 0usize;
+    while stack.rx_room() > 0 && read_frames < MAX_TAP_RX_BATCH {
         // SAFETY: zeroed sockaddr_ll is valid to pass to recvfrom.
         let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         let mut addr_len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
@@ -328,6 +341,7 @@ fn drain_from_tap(packet_fd: RawFd, stack: &mut Stack<TokioHostNet>, rx_buf: &mu
         if n == 0 {
             break;
         }
+        read_frames += 1;
         // Ignore frames we ourselves injected onto the TAP.
         if addr.sll_pkttype == libc::PACKET_OUTGOING {
             continue;
@@ -520,20 +534,32 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixDatagram;
 
-    /// Regression test for review #445 finding #2825: a burst of unread frames exceeding the
-    /// stack's RX queue capacity must disarm the level-triggered TAP fd, poll the stack, and stay
-    /// responsive to cancellation rather than spinning in an inner epoll loop.
+    /// Regression test for review #445 #2825 and review #447 #2850/#2851: sustained bursts of
+    /// both malformed (discarded) frames and valid Ethernet/IPv4 frames stay bounded per turn,
+    /// retain epoll readiness without stalling, and cancel promptly.
     #[tokio::test]
-    async fn backpressure_disarms_tap_and_yields_without_livelock() {
+    async fn backpressure_and_discarded_burst_yield_without_livelock() {
         let (peer, pump_side) = UnixDatagram::pair().unwrap();
         pump_side.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
         let packet_fd: OwnedFd = pump_side.into();
 
-        // Pre-fill the socket receive buffer with more frames than `Stack::rx_room()`.
-        let frame = [0u8; 64];
-        for _ in 0..300 {
-            if peer.send(&frame).is_err() {
+        // Build a minimal Ethernet + IPv4 frame addressed to gateway 10.0.2.1 so `Stack::inspect`
+        // accepts it into the RX queue (not discarded), plus send malformed frames too.
+        let mut valid_frame = [0u8; 64];
+        valid_frame[0..6].copy_from_slice(&machine_net::GATEWAY_MAC);
+        valid_frame[6..12].copy_from_slice(&GUEST_MAC);
+        valid_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        valid_frame[14] = 0x45; // IPv4, IHL=5
+        valid_frame[16..18].copy_from_slice(&40u16.to_be_bytes());
+        valid_frame[23] = 17; // UDP
+        valid_frame[26..30].copy_from_slice(&[10, 0, 2, 2]);
+        valid_frame[30..34].copy_from_slice(&[10, 0, 2, 1]);
+
+        let garbage = [0u8; 64];
+        for i in 0..300 {
+            let f = if i % 2 == 0 { &valid_frame } else { &garbage };
+            if peer.send(f).is_err() {
                 break;
             }
         }
@@ -548,11 +574,16 @@ mod tests {
 
         let task =
             tokio::spawn(run_pump("test-tap".into(), shared, packet_fd, async_epoll, stop_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..10 {
+            for _ in 0..80 {
+                let _ = peer.send(&garbage);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let _ = stop.send(true);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("pump must not livelock under RX backpressure")
+            .expect("pump must not livelock under RX backpressure or discarded-frame burst")
             .unwrap();
     }
 }

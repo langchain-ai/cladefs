@@ -7,7 +7,7 @@
 //!
 //! Consolidated into one test function because `libcladefs::Daemon` enforces one embedded daemon
 //! per process (so plain `cargo test` and `bazel test` pass without per-test process isolation).
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(madsim)))]
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
