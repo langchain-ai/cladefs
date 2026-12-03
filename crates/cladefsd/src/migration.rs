@@ -435,10 +435,11 @@ pub(super) struct State {
     /// #2965). Blocks any replacement migration from reusing the reference key or touching the
     /// child's journal entry until the in-flight bucket DELETE finishes.
     retiring_children: Mutex<HashSet<CellId>>,
-    /// `(child, origin, bucket)` reference keys for which an earlier `retire` was attempted and
-    /// did not yet finish cleanly (`Ok(())`), so `supersede` never skips `retire` via the
-    /// same-origin shortcut until a clean retirement completes (board 15836).
-    tainted_refs: Mutex<HashSet<(CellId, Origin, String)>>,
+    /// `(child, origin.parent, origin.at, bucket)` bucket reference keys (matching
+    /// `layout::ephemeral_reference`, which omits `origin.epoch`) for which an earlier `retire`
+    /// failed ambiguously or was interrupted by daemon drain, so this daemon refuses to reuse that
+    /// bucket reference key on any subsequent `Prepare` regardless of `origin.epoch` (board 15836).
+    tainted_refs: Mutex<HashSet<(CellId, CellId, u64, String)>>,
 }
 
 impl State {
@@ -464,7 +465,12 @@ impl State {
     }
 
     fn is_ref_tainted(&self, child: CellId, origin: Origin, bucket: &str) -> bool {
-        self.tainted_refs.lock().unwrap().contains(&(child, origin, bucket.to_owned()))
+        self.tainted_refs.lock().unwrap().contains(&(
+            child,
+            origin.parent,
+            origin.at,
+            bucket.to_owned(),
+        ))
     }
 
     fn note_verified_accepted(&self, migration: u64, child: CellId) {
@@ -2868,9 +2874,11 @@ pub(super) mod target {
     /// fencing `entry.child` in `retiring_children` until the DELETE and any detached cleanup
     /// complete (board 15836, review 467 #2965, review 473 #2985-#2987).
     ///
-    /// If `host.retire` fails ambiguously (or is interrupted by daemon drain), `(child, origin,
-    /// bucket)` is permanently marked in `tainted_refs` so this daemon refuses to reuse that
-    /// bucket reference key on any subsequent `Prepare` while still allowing journal cleanup.
+    /// If `host.retire` fails ambiguously (or is interrupted by daemon drain),
+    /// `(child, origin.parent, origin.at, bucket)` (matching `layout::ephemeral_reference`, which
+    /// omits `origin.epoch`) is permanently marked in `tainted_refs` so this daemon refuses to
+    /// reuse that bucket reference key on any subsequent `Prepare` while still allowing journal
+    /// cleanup.
     async fn retire(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
@@ -2878,7 +2886,7 @@ pub(super) mod target {
         kind: RetireKind,
     ) -> Result<(), Status> {
         let child = entry.child;
-        let ref_key = (child, entry.origin, entry.bucket.clone());
+        let ref_key = (child, entry.origin.parent, entry.origin.at, entry.bucket.clone());
         {
             let mut retiring = daemon.migrations.retiring_children.lock().unwrap();
             if !retiring.insert(child) {
@@ -8256,6 +8264,33 @@ pub(super) mod target {
                 .await
                 .expect_err("same-migration retry must be refused after ambiguous DELETE");
                 assert_eq!(retry_err.code(), tonic::Code::Unavailable, "{retry_err:?}");
+
+                // Even with a different `origin.epoch`, the bucket reference key omits `epoch`, so
+                // reusing `(child_a, origin.parent, origin.at, bucket)` must still be refused.
+                let mut different_epoch = origin;
+                different_epoch.epoch = origin.epoch.saturating_add(1);
+                assert!(
+                    daemon.migrations.is_ref_tainted(child_a, different_epoch, bucket_url),
+                    "taint must match layout::ephemeral_reference regardless of origin.epoch"
+                );
+                let different_epoch_err = super::super::target::take(
+                    Arc::clone(&daemon),
+                    super::super::target::Prepare {
+                        migration: 0x103,
+                        child: child_a,
+                        origin: different_epoch,
+                        bucket: bucket_url.to_owned(),
+                        path: entry_a.path.clone(),
+                        epoch: 2,
+                    },
+                )
+                .await
+                .expect_err("different origin.epoch sharing bucket ref key must also be refused");
+                assert_eq!(
+                    different_epoch_err.code(),
+                    tonic::Code::Unavailable,
+                    "{different_epoch_err:?}"
+                );
 
                 // 2. While `child_a` is actively fenced in `retiring_children`, `reap_idle` must
                 //    skip `child_a` and still reap `child_b` (review 473 #2988).

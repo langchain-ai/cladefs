@@ -5148,90 +5148,87 @@ mod tests {
         assert_eq!(owner.counts(), (2, 2));
     }
 
-    /// Board 2622 (TASK-613): a peer serving bytes with a forged CRC32C matching the tail's stored
-    /// CRC but an invalid AEAD/GMAC tag must NOT poison `PartCache` or `PartMemory`; the asker
-    /// rejects the forged peer bytes, records `owner.failed()`, refetches from the bucket, and
+    /// Pure-Rust Castagnoli CRC32C matching `extent_frame::Stored::check`.
+    fn crc32c_for_tests(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Flips `orig[0]` and adjusts the trailing 4 bytes so `crc32c_for_tests` stays identical
+    /// while invalidating the part's AEAD/GMAC authentication tag (board 2622, review 473).
+    fn corrupt_keeping_crc32c(orig: &[u8]) -> Vec<u8> {
+        assert!(orig.len() >= 8);
+        let target = crc32c_for_tests(orig);
+        let mut altered = orig.to_vec();
+        altered[0] ^= 0xFF;
+        let n = altered.len();
+        let base = {
+            altered[n - 4..].fill(0);
+            crc32c_for_tests(&altered)
+        };
+        let need = target ^ base;
+        let mut cols = [0u32; 32];
+        for bit in 0..32 {
+            altered[n - 4..].fill(0);
+            altered[n - 4 + (bit / 8)] = 1u8 << (bit % 8);
+            cols[bit] = crc32c_for_tests(&altered) ^ base;
+        }
+        let mut mat = [0u64; 32];
+        for r in 0..32 {
+            let mut row = 0u64;
+            for c in 0..32 {
+                if (cols[c] >> r) & 1 != 0 {
+                    row |= 1u64 << c;
+                }
+            }
+            if (need >> r) & 1 != 0 {
+                row |= 1u64 << 32;
+            }
+            mat[r] = row;
+        }
+        for col in 0..32 {
+            let pivot = (col..32).find(|&r| (mat[r] >> col) & 1 != 0).unwrap();
+            mat.swap(col, pivot);
+            for r in 0..32 {
+                if r != col && (mat[r] >> col) & 1 != 0 {
+                    mat[r] ^= mat[col];
+                }
+            }
+        }
+        altered[n - 4..].fill(0);
+        for bit in 0..32 {
+            if (mat[bit] >> 32) & 1 != 0 {
+                altered[n - 4 + (bit / 8)] |= 1u8 << (bit % 8);
+            }
+        }
+        assert_eq!(crc32c_for_tests(&altered), target);
+        assert_ne!(altered, orig);
+        altered
+    }
+
+    /// Board 2622 (TASK-613): a peer serving bytes whose CRC32C matches the tail's stored CRC but
+    /// whose AEAD/GMAC tag is invalid must NOT be admitted into `PartCache` or `PartMemory`; the
+    /// asker rejects the bad peer bytes, records `owner.failed()`, refetches from the bucket, and
     /// caches the authentic bucket bytes so subsequent reads succeed from cache.
     #[test]
     fn peer_part_with_valid_crc_and_bad_tag_falls_back_to_bucket_and_is_not_cached() {
-        /// Pure-Rust Castagnoli CRC32C matching `extent_frame::Stored::check`.
-        fn crc32c(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &b in bytes {
-                crc ^= u32::from(b);
-                for _ in 0..8 {
-                    let mask = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-                }
-            }
-            !crc
-        }
-
-        /// Modifies `buf[0]` and patches the final 4 bytes so `crc32c(buf)` stays equal to
-        /// `target` while corrupting the AEAD ciphertext (invalidating its authentication tag).
-        fn forge_same_crc(orig: &[u8]) -> Vec<u8> {
-            assert!(orig.len() >= 8);
-            let target = crc32c(orig);
-            let mut forged = orig.to_vec();
-            forged[0] ^= 0xFF;
-            // CRC32C is affine over GF(2): compute the 32-bit linear map from the last 4 bytes to
-            // `crc(prefix || patch) ^ crc(prefix || 0)` and solve via Gaussian elimination.
-            let n = forged.len();
-            let base = {
-                forged[n - 4..].fill(0);
-                crc32c(&forged)
-            };
-            let need = target ^ base;
-            let mut cols = [0u32; 32];
-            for bit in 0..32 {
-                forged[n - 4..].fill(0);
-                forged[n - 4 + (bit / 8)] = 1u8 << (bit % 8);
-                cols[bit] = crc32c(&forged) ^ base;
-            }
-            // Solve `sum_i x_i * cols[i] == need` over GF(2) using augmented rows.
-            let mut mat = [0u64; 32];
-            for r in 0..32 {
-                let mut row = 0u64;
-                for c in 0..32 {
-                    if (cols[c] >> r) & 1 != 0 {
-                        row |= 1u64 << c;
-                    }
-                }
-                if (need >> r) & 1 != 0 {
-                    row |= 1u64 << 32;
-                }
-                mat[r] = row;
-            }
-            for col in 0..32 {
-                let pivot = (col..32).find(|&r| (mat[r] >> col) & 1 != 0).unwrap();
-                mat.swap(col, pivot);
-                for r in 0..32 {
-                    if r != col && (mat[r] >> col) & 1 != 0 {
-                        mat[r] ^= mat[col];
-                    }
-                }
-            }
-            forged[n - 4..].fill(0);
-            for bit in 0..32 {
-                if (mat[bit] >> 32) & 1 != 0 {
-                    forged[n - 4 + (bit / 8)] |= 1u8 << (bit % 8);
-                }
-            }
-            assert_eq!(crc32c(&forged), target);
-            assert_ne!(forged, orig);
-            forged
-        }
-
-        struct ForgingPeer {
-            forged: Vec<u8>,
+        struct BadTagPeer {
+            corrupted: Vec<u8>,
             asked: std::sync::atomic::AtomicU64,
             gave: std::sync::atomic::AtomicU64,
             failed: std::sync::atomic::AtomicU64,
         }
-        impl Peer for ForgingPeer {
+        impl Peer for BadTagPeer {
             fn part(&self, _key: &str, _part: u64) -> BoxFuture<'static, Option<Vec<u8>>> {
                 self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                futures::future::ready(Some(self.forged.clone())).boxed()
+                futures::future::ready(Some(self.corrupted.clone())).boxed()
             }
             fn gave(&self, _bytes: u64) {
                 self.gave.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5240,7 +5237,7 @@ mod tests {
                 self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        struct SinglePeer(Arc<ForgingPeer>);
+        struct SinglePeer(Arc<BadTagPeer>);
         impl Peers for SinglePeer {
             fn owner(&self, _key: &str, _part: u64) -> Option<Arc<dyn Peer>> {
                 Some(self.0.clone())
@@ -5253,13 +5250,13 @@ mod tests {
         let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
         let stored0 = parts.part(0).unwrap().stored;
         let orig_bytes = &object[stored0.offset as usize..(stored0.offset + stored0.len) as usize];
-        let forged = forge_same_crc(orig_bytes);
-        assert!(stored0.check(&forged).is_ok(), "forged part must pass CRC32C check");
+        let corrupted = corrupt_keeping_crc32c(orig_bytes);
+        assert!(stored0.check(&corrupted).is_ok(), "corrupted part must pass CRC32C check");
 
         let dir = tempfile::tempdir().unwrap();
         let part_cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
-        let peer = Arc::new(ForgingPeer {
-            forged,
+        let peer = Arc::new(BadTagPeer {
+            corrupted,
             asked: Default::default(),
             gave: Default::default(),
             failed: Default::default(),
@@ -5307,80 +5304,20 @@ mod tests {
     /// subsequent keyed reader sharing that `PartCache` sees authentic bytes.
     #[test]
     fn keyless_authenticated_peer_part_is_not_cached_and_falls_back_to_bucket() {
-        fn crc32c(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &b in bytes {
-                crc ^= u32::from(b);
-                for _ in 0..8 {
-                    let mask = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-                }
-            }
-            !crc
-        }
-        fn forge_same_crc(orig: &[u8]) -> Vec<u8> {
-            let target = crc32c(orig);
-            let mut forged = orig.to_vec();
-            forged[0] ^= 0xFF;
-            let n = forged.len();
-            let base = {
-                forged[n - 4..].fill(0);
-                crc32c(&forged)
-            };
-            let need = target ^ base;
-            let mut cols = [0u32; 32];
-            for bit in 0..32 {
-                forged[n - 4..].fill(0);
-                forged[n - 4 + (bit / 8)] = 1u8 << (bit % 8);
-                cols[bit] = crc32c(&forged) ^ base;
-            }
-            let mut mat = [0u64; 32];
-            for r in 0..32 {
-                let mut row = 0u64;
-                for c in 0..32 {
-                    if (cols[c] >> r) & 1 != 0 {
-                        row |= 1u64 << c;
-                    }
-                }
-                if (need >> r) & 1 != 0 {
-                    row |= 1u64 << 32;
-                }
-                mat[r] = row;
-            }
-            for col in 0..32 {
-                let pivot = (col..32).find(|&r| (mat[r] >> col) & 1 != 0).unwrap();
-                mat.swap(col, pivot);
-                for r in 0..32 {
-                    if r != col && (mat[r] >> col) & 1 != 0 {
-                        mat[r] ^= mat[col];
-                    }
-                }
-            }
-            forged[n - 4..].fill(0);
-            for bit in 0..32 {
-                if (mat[bit] >> 32) & 1 != 0 {
-                    forged[n - 4 + (bit / 8)] |= 1u8 << (bit % 8);
-                }
-            }
-            assert_eq!(crc32c(&forged), target);
-            assert_ne!(forged, orig);
-            forged
-        }
-
-        struct ForgingPeer {
-            forged: Vec<u8>,
+        struct BadTagPeer {
+            corrupted: Vec<u8>,
             gave: std::sync::atomic::AtomicU64,
         }
-        impl Peer for ForgingPeer {
+        impl Peer for BadTagPeer {
             fn part(&self, _key: &str, _part: u64) -> BoxFuture<'static, Option<Vec<u8>>> {
-                futures::future::ready(Some(self.forged.clone())).boxed()
+                futures::future::ready(Some(self.corrupted.clone())).boxed()
             }
             fn gave(&self, _bytes: u64) {
                 self.gave.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             fn failed(&self) {}
         }
-        struct SinglePeer(Arc<ForgingPeer>);
+        struct SinglePeer(Arc<BadTagPeer>);
         impl Peers for SinglePeer {
             fn owner(&self, _key: &str, _part: u64) -> Option<Arc<dyn Peer>> {
                 Some(self.0.clone())
@@ -5401,13 +5338,13 @@ mod tests {
         let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
         let stored0 = parts.part(0).unwrap().stored;
         let orig_bytes = &object[stored0.offset as usize..(stored0.offset + stored0.len) as usize];
-        let forged = forge_same_crc(orig_bytes);
-        assert!(stored0.check(&forged).is_ok());
+        let corrupted = corrupt_keeping_crc32c(orig_bytes);
+        assert!(stored0.check(&corrupted).is_ok());
 
         let bucket = holding(object);
         let dir = tempfile::tempdir().unwrap();
         let part_cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
-        let peer = Arc::new(ForgingPeer { forged, gave: Default::default() });
+        let peer = Arc::new(BadTagPeer { corrupted, gave: Default::default() });
 
         // Keyless reader (`Memory::new()` with no ring loaded): must NOT accept/cache forged peer
         // bytes; must fetch authentic bytes from the bucket instead.
@@ -5439,66 +5376,6 @@ mod tests {
     /// `PartCache`, and refetched authentically from the bucket so subsequent reads succeed.
     #[test]
     fn poisoned_part_cache_entry_with_valid_crc_is_evicted_and_refetched_from_bucket() {
-        fn crc32c(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &b in bytes {
-                crc ^= u32::from(b);
-                for _ in 0..8 {
-                    let mask = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-                }
-            }
-            !crc
-        }
-        fn forge_same_crc(orig: &[u8]) -> Vec<u8> {
-            let target = crc32c(orig);
-            let mut forged = orig.to_vec();
-            forged[0] ^= 0xFF;
-            let n = forged.len();
-            let base = {
-                forged[n - 4..].fill(0);
-                crc32c(&forged)
-            };
-            let need = target ^ base;
-            let mut cols = [0u32; 32];
-            for bit in 0..32 {
-                forged[n - 4..].fill(0);
-                forged[n - 4 + (bit / 8)] = 1u8 << (bit % 8);
-                cols[bit] = crc32c(&forged) ^ base;
-            }
-            let mut mat = [0u64; 32];
-            for r in 0..32 {
-                let mut row = 0u64;
-                for c in 0..32 {
-                    if (cols[c] >> r) & 1 != 0 {
-                        row |= 1u64 << c;
-                    }
-                }
-                if (need >> r) & 1 != 0 {
-                    row |= 1u64 << 32;
-                }
-                mat[r] = row;
-            }
-            for col in 0..32 {
-                let pivot = (col..32).find(|&r| (mat[r] >> col) & 1 != 0).unwrap();
-                mat.swap(col, pivot);
-                for r in 0..32 {
-                    if r != col && (mat[r] >> col) & 1 != 0 {
-                        mat[r] ^= mat[col];
-                    }
-                }
-            }
-            forged[n - 4..].fill(0);
-            for bit in 0..32 {
-                if (mat[bit] >> 32) & 1 != 0 {
-                    forged[n - 4 + (bit / 8)] |= 1u8 << (bit % 8);
-                }
-            }
-            assert_eq!(crc32c(&forged), target);
-            assert_ne!(forged, orig);
-            forged
-        }
-
         let data = noise(PART);
         let bucket = bucket(&data);
         let object = stored_at(&bucket);
@@ -5512,14 +5389,14 @@ mod tests {
         let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
         let stored0 = parts.part(0).unwrap().stored;
         let orig_bytes = &object[stored0.offset as usize..(stored0.offset + stored0.len) as usize];
-        let forged = forge_same_crc(orig_bytes);
-        assert!(stored0.check(&forged).is_ok());
+        let corrupted = corrupt_keeping_crc32c(orig_bytes);
+        assert!(stored0.check(&corrupted).is_ok());
 
         // Seed PartCache with the pre-existing CRC-valid / tag-invalid bytes.
         let dir = tempfile::tempdir().unwrap();
         let part_cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
         part_cache.keep_tail(KEY, &tail).unwrap();
-        part_cache.keep_part(KEY, 0, &forged).unwrap();
+        part_cache.keep_part(KEY, 0, &corrupted).unwrap();
 
         let fetcher =
             Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(part_cache.clone())));
