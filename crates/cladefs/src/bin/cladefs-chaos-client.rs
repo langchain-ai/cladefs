@@ -6783,10 +6783,30 @@ mod linux_main {
                     && resp.get("ok").and_then(Value::as_bool) == Some(true)
                 {
                     ctx.probes.inc_resizes();
-                    let mut m = ctx.model.lock().await;
-                    let c = &mut m.cells[slot_idx];
-                    if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
-                        c.expected_min_size = c.expected_min_size.max(next_cap);
+                    // `ResizeCell` flushes the capacity commit locally (`LocalCell::set_capacity`
+                    // calls `self.flush()`, not bucket upload). Only promote `next_cap` into the
+                    // cross-failover durable `expected_min_size` once `UploadCell` confirms it
+                    // landed in the bucket under the same owner generation; otherwise a concurrent
+                    // takeover on the peer host can legally fence this host before the resize
+                    // uploads.
+                    if let Some(up) = clients
+                        .call(
+                            ctx,
+                            slot.owner_host_idx,
+                            &json!({ "op": "UploadCell", "tenant": tenant, "cell": cell }),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        && up.get("ok").and_then(Value::as_bool) == Some(true)
+                    {
+                        let mut m = ctx.model.lock().await;
+                        let c = &mut m.cells[slot_idx];
+                        if c.cladefs_id == Some((tenant, cell))
+                            && !c.deleted
+                            && c.owner_gen == slot.owner_gen
+                        {
+                            c.expected_min_size = c.expected_min_size.max(next_cap);
+                        }
                     }
                 }
             }
