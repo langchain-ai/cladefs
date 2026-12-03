@@ -2178,20 +2178,13 @@ pub(super) mod target {
         }
     }
 
-    /// The entry of the cell migration `migration` is taking here, held ([`Taking`]), if one is.
-    /// One a daemon before this one prepared it gives up (`prepared`), its start having failed
-    /// to, its disk failing.
-    async fn held(
+    /// Checks `migration`'s receiving entry under an already-held [`Taking`] lock, refusing a
+    /// stale entry prepared by an earlier daemon instance (review 466 #2958).
+    async fn receiving_held(
         daemon: &Arc<Daemon>,
         host: &ephemeral_host::Host,
         migration: u64,
-    ) -> Result<Option<(Taking, Entry)>, Status> {
-        let Some(entry) =
-            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
-        else {
-            return Ok(None);
-        };
-        let taking = taking(daemon, entry.child).await;
+    ) -> Result<Option<Entry>, Status> {
         // As the request served before this one left it.
         let Some(entry) =
             local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
@@ -2210,6 +2203,26 @@ pub(super) mod target {
             .await?;
             return Ok(None);
         }
+        Ok(Some(entry))
+    }
+
+    /// The entry of the cell migration `migration` is taking here, held ([`Taking`]), if one is.
+    /// One a daemon before this one prepared it gives up (`prepared`), its start having failed
+    /// to, its disk failing.
+    async fn held(
+        daemon: &Arc<Daemon>,
+        host: &ephemeral_host::Host,
+        migration: u64,
+    ) -> Result<Option<(Taking, Entry)>, Status> {
+        let Some(entry) =
+            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
+        else {
+            return Ok(None);
+        };
+        let taking = taking(daemon, entry.child).await;
+        let Some(entry) = receiving_held(daemon, host, migration).await? else {
+            return Ok(None);
+        };
         Ok(Some((taking, entry)))
     }
 
@@ -2820,10 +2833,24 @@ pub(super) mod target {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
-        let Some((taking, entry)) = held(daemon, &host, migration).await? else {
+        let Some(entry) =
+            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
+        else {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
-        to_the_end(daemon, write_held_path(Arc::clone(daemon), taking, entry.path, request)).await
+        // Only the cell-lock wait is cancellable; once `taking` is held, both stale-entry
+        // retirement (`refuse` -> bucket reference DELETE) and the disk write run to completion
+        // inside `to_the_end` while owning `taking` and `peers_work` (review 466 #2958).
+        let taking = taking(daemon, entry.child).await;
+        let daemon_moved = Arc::clone(daemon);
+        to_the_end(daemon, async move {
+            let Some(entry) = receiving_held(&daemon_moved, &host, migration).await? else {
+                drop(taking);
+                return Err(Status::not_found(format!("no migration {migration:x}")));
+            };
+            write_held_path(daemon_moved, taking, entry.path, request).await
+        })
+        .await
     }
 
     /// Writes the piece of a file `request` carries into the staging directory for `path`, its
