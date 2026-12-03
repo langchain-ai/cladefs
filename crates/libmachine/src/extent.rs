@@ -21,6 +21,7 @@
 //! size, a DAX window: guest memory libmachine maps as cladefs says (board 13069).
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// A cell of the daemon's, by tenant and ID.
 pub use libcladefs::CellId;
@@ -41,17 +42,25 @@ pub struct ExtentDaemon {
 impl std::fmt::Debug for ExtentDaemon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.at {
-            DaemonAt::Embedded(_) => f.write_str("ExtentDaemon::Embedded"),
+            DaemonAt::Embedded { .. } => f.write_str("ExtentDaemon::Embedded"),
             DaemonAt::Socket(socket) => write!(f, "ExtentDaemon::Socket({})", socket.display()),
         }
     }
 }
 
+/// Owns the private temporary directory holding the lazily bound VM-process Unix socket so
+/// dropping the last [`ExtentDaemon`] clone deterministically removes the socket pathname.
+struct VmSocketOwner {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
 /// Where the daemon is.
 #[derive(Clone)]
 enum DaemonAt {
-    /// In this process.
-    Embedded(libcladefs::Daemon),
+    /// In this process, optionally also exposing a serialized, lazily-bound VM-process Unix socket
+    /// for out-of-process sandboxes (such as `libmachine::unkernel`) sharing its exact page cache.
+    Embedded { daemon: libcladefs::Daemon, vm_socket: Arc<Mutex<Option<VmSocketOwner>>> },
     /// Listening at a socket.
     Socket(PathBuf),
 }
@@ -69,7 +78,7 @@ impl ExtentDaemon {
     /// The daemon `daemon`, this process's, which its embedder booted itself (on its own runtime,
     /// serving its control API, as machined does).
     pub fn embedded(daemon: libcladefs::Daemon) -> Self {
-        Self { at: DaemonAt::Embedded(daemon) }
+        Self { at: DaemonAt::Embedded { daemon, vm_socket: Arc::new(Mutex::new(None)) } }
     }
 
     /// The daemon listening at `socket`: a host's `cladefsd`, or one a test runs.
@@ -80,8 +89,54 @@ impl ExtentDaemon {
     /// The daemon this process runs, if it is one ([`ExtentDaemon::start`]).
     pub fn daemon(&self) -> Option<&libcladefs::Daemon> {
         match &self.at {
-            DaemonAt::Embedded(daemon) => Some(daemon),
+            DaemonAt::Embedded { daemon, .. } => Some(daemon),
             DaemonAt::Socket(_) => None,
+        }
+    }
+
+    /// Returns a VM-process Unix socket path backed by this daemon so out-of-process VM backends
+    /// (such as [`crate::unkernel::UnkernelMachine`]) share the exact same `cladefsd` host arena
+    /// page cache as in-process HVF [`crate::Machine`] VMs.
+    ///
+    /// For [`ExtentDaemon::at_socket`], returns that socket path directly. For an embedded daemon,
+    /// serializes binding a private 0700 temporary directory and Unix socket via
+    /// `libcladefs::Daemon::serve_vm_processes` once and retains the directory owner for cleanup
+    /// when the last clone drops.
+    pub fn vm_socket(&self) -> crate::Result<PathBuf> {
+        match &self.at {
+            DaemonAt::Socket(socket) => Ok(socket.clone()),
+            DaemonAt::Embedded { daemon, vm_socket } => {
+                let mut guard = vm_socket.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.as_ref() {
+                    return Ok(existing.path.clone());
+                }
+                // Keep socket paths short (macOS `sun_path` limit is 104 bytes).
+                let base_dir = if std::path::Path::new("/tmp").is_dir() {
+                    PathBuf::from("/tmp")
+                } else {
+                    std::env::temp_dir()
+                };
+                use std::os::unix::fs::PermissionsExt as _;
+                let dir = tempfile::Builder::new()
+                    .prefix("cladefs-lm-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&base_dir)
+                    .map_err(|err| {
+                        crate::Error::ExtentStore(format!(
+                            "creating private socket directory in {}: {err}",
+                            base_dir.display()
+                        ))
+                    })?;
+                let candidate = dir.path().join("vm.sock");
+                daemon.serve_vm_processes(&candidate).map_err(|err| {
+                    crate::Error::ExtentStore(format!(
+                        "serving VM processes at {}: {err:#}",
+                        candidate.display()
+                    ))
+                })?;
+                *guard = Some(VmSocketOwner { _dir: dir, path: candidate.clone() });
+                Ok(candidate)
+            }
         }
     }
 
@@ -109,14 +164,14 @@ impl ExtentDaemon {
     /// The socket the daemon listens at, if it isn't this process's.
     pub(crate) fn socket(&self) -> Option<&std::path::Path> {
         match &self.at {
-            DaemonAt::Embedded(_) => None,
+            DaemonAt::Embedded { .. } => None,
             DaemonAt::Socket(socket) => Some(socket),
         }
     }
 
     pub(crate) fn connect(&self) -> Result<cladefs::DaemonConnection, cladefs::Error> {
         match &self.at {
-            DaemonAt::Embedded(daemon) => daemon.connect(),
+            DaemonAt::Embedded { daemon, .. } => daemon.connect(),
             DaemonAt::Socket(socket) => cladefs::DaemonConnection::connect(socket),
         }
     }

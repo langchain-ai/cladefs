@@ -174,9 +174,21 @@ pub struct Daemon {
     /// Once it booted (it boots once): where the sockets of the tenants its control API grants go,
     /// if its configuration names one ([`Config::tenants`]).
     booted: Arc<OnceLock<Option<PathBuf>>>,
+    /// Set to `true` only after `boot` / `boot_from_env` completes successfully.
+    ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Daemon {
+    /// Returns this process's embedded daemon if one has already been created.
+    pub fn current() -> Option<Self> {
+        PROCESS.get().cloned()
+    }
+
+    /// Returns whether this daemon finished booting successfully.
+    pub fn is_booted(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Boots a daemon serving from `config` ([`Daemon::new`], then [`Daemon::boot`]).
     pub async fn start(config: Config) -> Result<Self, Error> {
         let daemon = Self::new()?;
@@ -188,7 +200,8 @@ impl Daemon {
     /// process may block the signals it takes on a thread of its own first, as cladefsd does.
     /// Fails if this process made one already.
     pub fn new() -> Result<Self, Error> {
-        let daemon = Self { daemon: cladefsd::Daemon::new(), booted: Arc::default() };
+        let daemon =
+            Self { daemon: cladefsd::Daemon::new(), booted: Arc::default(), ready: Arc::default() };
         PROCESS.set(daemon.clone()).map_err(|_| {
             Error::new(anyhow::anyhow!(
                 "libcladefs: this process has its daemon already: one a process"
@@ -208,7 +221,9 @@ impl Daemon {
         self.daemon
             .run(async move { daemon.boot_embedded(config.0).await })
             .await
-            .map_err(Error::new)
+            .map_err(Error::new)?;
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Drains the daemon within `within`: every cell closed, its commits uploaded, no more served,
@@ -259,6 +274,25 @@ impl Daemon {
         opened.map_err(|errno| {
             Error::new(anyhow::Error::new(errno).context(format!("opening cell {cell}")))
         })
+    }
+
+    /// A new managed cell of `tenant`'s, forked from `from` with `capacity` bytes, open in this
+    /// process with no VM-process wire.
+    pub async fn fork_embedded(
+        &self,
+        tenant: u64,
+        from: CellVersion,
+        capacity: u64,
+    ) -> Result<Arc<EmbeddedCell>, Error> {
+        let forked = self.daemon.fork_embedded(tenant, from, capacity).await;
+        forked.map_err(|errno| {
+            Error::new(anyhow::Error::new(errno).context(format!("forking cell version {from:?}")))
+        })
+    }
+
+    /// Runs `future` to completion on the daemon's runtime from a synchronous thread.
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.daemon.block_on(future)
     }
 
     /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new

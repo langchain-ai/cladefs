@@ -1,0 +1,66 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(
+        [
+            "Cargo.toml",
+            "build.rs",
+            "index.mjs",
+            "libmachine-worker.mjs",
+            "patches/**/*",
+            "src/**/*",
+            "test/**/*",
+        ],
+        allow_empty = True,
+    ),
+)
+
+_LIB_SRCS = glob(["src/**/*.rs"])
+
+_COMPAT = select({
+    "//tools/bazel:linux_or_madsim": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_DEPS = [
+    "//crates/block_device",
+    "//crates/cladefs_core",
+    "//crates/cladefs_wire",
+    "//crates/cladefsd",
+    "//crates/libcladefs",
+    "//crates/storage_device",
+] + all_crate_deps(normal = True)
+
+cladefs_rust_library(
+    name = "cladefs_node_dax",
+    srcs = _LIB_SRCS,
+    target_compatible_with = _COMPAT,
+    deps = _DEPS,
+)
+
+rust_shared_library(
+    name = "cladefs_node_dax_cdylib",
+    srcs = _LIB_SRCS,
+    crate_name = "cladefs_node_dax",
+    edition = "2024",
+    target_compatible_with = _COMPAT,
+    deps = _DEPS,
+)
+
+cladefs_rust_test(
+    name = "cladefs_node_dax_test",
+    crate = ":cladefs_node_dax",
+    target_compatible_with = _COMPAT,
+    deps = all_crate_deps(normal_dev = True),
+)

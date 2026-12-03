@@ -52,6 +52,7 @@ filegroup(
         "//crates/cladefs_config:crate_files",
         "//crates/cladefs_core:crate_files",
         "//crates/cladefs_fs:crate_files",
+        "//crates/cladefs_node_dax:crate_files",
         "//crates/cladefs_proto:crate_files",
         "//crates/cladefs_wire:crate_files",
         "//crates/cladefsd:crate_files",

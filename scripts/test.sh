@@ -68,8 +68,8 @@ if part clippy; then
     # Fuchsia path dependencies under the workspace rule above.
     cladefs_crates=(
         -p base32_id -p block_device -p bucket_cell -p cladefs -p cladefs_config -p cladefs_core
-        -p cladefs_fs -p cladefs_proto -p cladefs_wire -p cladefsd -p cladefs-examples
-        -p extent_frame -p extent_keys -p fault_injection -p formats
+        -p cladefs_fs -p cladefs_node_dax -p cladefs_proto -p cladefs_wire -p cladefsd
+        -p cladefs-examples -p extent_frame -p extent_keys -p fault_injection -p formats
         -p gc_wasm -p host_fs -p libcladefs -p local_cell -p node_local
         -p sqlite_cladefs -p virtio_extent
     )
@@ -91,7 +91,7 @@ if part clippy; then
         --features loom --tests -- "${cladefs_lints[@]}"
     # libmachine's crates (crates/libmachine*, doc-30) and machined's: all of clippy's default lints,
     # as libmachine kept them before it came into this repo; and its fuzz harness's build.
-    libmachine_crates=(-p libmachine -p libmachine-agent -p libmachine-firecracker -p machined)
+    libmachine_crates=(-p libmachine -p libmachine-agent -p libmachine-firecracker -p machine_net -p machined)
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${libmachine_crates[@]}" \
         --all-targets -- -D warnings
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p libmachine \
