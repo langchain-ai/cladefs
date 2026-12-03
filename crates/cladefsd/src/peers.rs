@@ -225,6 +225,14 @@ pub(super) async fn start_on(
     listening: Listening,
     peers: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<(), String> {
+    // Register listener ownership synchronously in `accepting_work` before any `.await` so
+    // `drain_daemon` cannot observe zero listeners and finish while startup holds the bound port
+    // (review 460 #2921, review 463 #2953). Tuple `(listening, accepting)` drops the listener
+    // BEFORE releasing `accepting` on every error, cancellation, or early-drain exit.
+    let Some((accepting, listening)) = daemon.accepting_work.begin_with(daemon, listening) else {
+        return Ok(());
+    };
+    let bound = (listening, accepting);
     let peers: Vec<String> = peers.into_iter().map(|peer| peer.as_ref().to_owned()).collect();
     for peer in std::iter::once(address).chain(peers.iter().map(String::as_str)) {
         check_address(peer)?;
@@ -243,7 +251,16 @@ pub(super) async fn start_on(
             .to_owned()
     })?;
     // cladefs: its region, which peers of another never serve, nor it them (TASK-633.4).
-    let region = cladefs_core::bucket::peers::region(&*bucket).await;
+    // Interrupt startup if drain begins while awaiting the bucket lookup so the bound listener is
+    // closed and released promptly (review 463 #2953).
+    let region = tokio::select! {
+        biased;
+        () = crate::drain::started(daemon) => {
+            drop(bound);
+            return Ok(());
+        }
+        region = cladefs_core::bucket::peers::region(&*bucket) => region,
+    };
     let region = region.map_err(|err| failed(&err.to_string()))?;
     let linked = url.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
@@ -256,15 +273,7 @@ pub(super) async fn start_on(
     let serving = serving.map_err(|err| failed(&err.to_string()))?;
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, serving };
     #[cfg(not(madsim))]
-    listening.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
-    // Register listener ownership synchronously in `accepting_work` before spawning the service
-    // task so `drain_daemon` cannot observe zero listeners and finish before the bound port is
-    // tracked and closed (review 460 #2921). Tuple `(listening, accepting)` guarantees the
-    // listener closes before `accepting` drops even if `run::service` fails to spawn.
-    let Some((accepting, listening)) = daemon.accepting_work.begin_with(daemon, listening) else {
-        return Ok(());
-    };
-    let bound = (listening, accepting);
+    bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
     // cladefs: on `daemon`'s consolidated runtime, or under madsim a task (`super::run`, doc-24
     // step 12). An accept that fails for good, the listener's, stops the daemon, saying so (board
     // 8573).
@@ -459,6 +468,7 @@ async fn serve(
                 return Err(err);
             }
         };
+        let _transport = daemon.peer_transport.track();
         let res = {
             let serving = router.serve(listening);
             tokio::select! {
@@ -535,10 +545,13 @@ impl Limited {
                 .max_decoding_message_size(most)
                 .max_encoding_message_size(MESSAGE_MOST)
         };
+        // Keep `GetPart` and `MigrateFile` cancellable inline: `GetPart` is read-only (review 460
+        // #2922), and `MigrateFile` awaits the per-cell migration turn before `to_the_end`
+        // detaches and tracks the actual write in `peers_work` (review 463 #2952).
         Self {
             get_part: crate::control::Drained::peers_cancellable(daemon, limited(SMALL_MOST)),
             small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
-            file: crate::control::Drained::peers(daemon, limited(FILE_MOST)),
+            file: crate::control::Drained::peers_cancellable(daemon, limited(FILE_MOST)),
             hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
         }
     }
@@ -911,6 +924,11 @@ where
             return Err(err);
         }
     };
+    // Track peer transport completion separately from listener ownership so `drain_daemon`
+    // unbinds the listener immediately (`accepting_work == 0`, review 460 #2920) while still
+    // waiting for tonic to flush in-flight HTTP/2 responses before reporting drain complete
+    // (review 463 #2954). Acquired BEFORE `accept_task` can drop `accepting`.
+    let _transport = daemon.peer_transport.track();
     let failed = Arc::new(std::sync::OnceLock::new());
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<IO>>(64);
     let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
@@ -1064,7 +1082,22 @@ impl proto::peer_server::Peer for Server {
             return Err(Status::invalid_argument(format!("{key}: no parts served")));
         }
         let asked = Asked { key, part, ahead };
-        match self.serving.part_sourced(asked).await {
+        // Under madsim, madsim-tonic 0.6.0+0.14 does not cancel unary server futures on client
+        // disconnect, so abort read-only `GetPart` fetches on drain to prevent an abandoned fetch
+        // from stalling `drain_daemon` (review 463 #2955).
+        #[cfg(madsim)]
+        let sourced = tokio::select! {
+            biased;
+            () = crate::drain::started(&self.daemon) => {
+                return Err(Status::unavailable(
+                    "the extent daemon drains, as it is about to exit",
+                ));
+            }
+            sourced = self.serving.part_sourced(asked) => sourced,
+        };
+        #[cfg(not(madsim))]
+        let sourced = self.serving.part_sourced(asked).await;
+        match sourced {
             Ok((Some(bytes), source)) => {
                 let served = &self.daemon.peers_served;
                 served.parts.fetch_add(1, Ordering::Relaxed);

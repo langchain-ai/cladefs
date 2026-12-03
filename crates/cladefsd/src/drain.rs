@@ -136,6 +136,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.embedded_work.done().await;
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
+            daemon.peer_transport.done().await;
             crate::promote::stop_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
@@ -152,7 +153,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),
-            peers: daemon.peers_work.count(),
+            peers: daemon.peers_work.count().max(daemon.peer_transport.count()),
             cleanup: daemon.cleanup_work.count(),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
         }),

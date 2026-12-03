@@ -1026,14 +1026,91 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
         "unexpected status after drain: {err:?}"
     );
 
-    // Releasing the bucket read lets the in-flight RPC finish and drain + `serve_on` exit cleanly.
+    // Releasing the bucket read while draining concurrently must flush the full HTTP/2 response
+    // before `drain_daemon` reports success (review 463 #2954).
+    assert_eq!(
+        daemon.peer_transport.count(),
+        1,
+        "peer transport must remain tracked until HTTP/2 shutdown completes"
+    );
+    let draining_daemon = Arc::clone(&daemon);
+    let drain_task = runtime.spawn(async move {
+        crate::drain::drain_daemon(&draining_daemon, std::time::Duration::from_secs(5)).await
+    });
     store.hold(false);
+    runtime
+        .block_on(drain_task)
+        .unwrap()
+        .expect("drain must complete once in-flight peer RPC and HTTP/2 flush finish");
+    assert_eq!(
+        daemon.peer_transport.count(),
+        0,
+        "peer transport must be drained before drain_daemon returns Ok(())"
+    );
     let reply = runtime.block_on(in_flight).unwrap().unwrap().into_inner();
     assert_eq!(reply.bytes, bytes2);
-    runtime
-        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(5)))
-        .expect("drain must complete once in-flight peer RPC finishes");
     runtime.block_on(served).unwrap().expect("serve_on must exit Ok(()) on graceful drain");
+}
+
+/// Review 463 #2953: `start_on` must track the pre-bound listener in `accepting_work` before its
+/// asynchronous `region()` bucket lookup, and interrupt startup to close the listener promptly
+/// when `drain_daemon` begins during that lookup.
+#[test]
+fn start_on_interrupts_region_lookup_and_closes_listener_on_drain() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    let daemon = Daemon::new();
+    let mut cfg = cladefs_config::Config::default();
+    cfg.bucket.url = Some(URL.to_owned());
+    cfg.daemon.token = Some(1);
+    daemon.host.configure(&cfg).unwrap();
+
+    let store = Arc::new(GatedStore::new());
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "").unrouted());
+    crate::storage::use_bucket_on(&daemon, bucket);
+    let dir = tempfile::tempdir().unwrap();
+    crate::storage::open_part_cache_with(&daemon, &[dir.path().to_path_buf()], u64::MAX).unwrap();
+
+    // Hold bucket reads so `cladefs_core::bucket::peers::region(&*bucket).await` blocks inside
+    // `start_on`.
+    store.hold(true);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let start_daemon = Arc::clone(&daemon);
+    let start_addr = address.clone();
+    let starting = runtime.spawn(async move {
+        start_on(&start_daemon, &start_addr, listener, Vec::<String>::new()).await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.waiting() == 0 {
+        assert!(Instant::now() < deadline, "start_on never reached bucket region() lookup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        daemon.accepting_work.count(),
+        1,
+        "pre-bound listener must be registered in accepting_work during region() lookup"
+    );
+
+    // Drain while `region()` is still blocked in the bucket store: `start_on` must interrupt
+    // startup, close the bound listener, and let `drain_daemon` succeed cleanly.
+    runtime
+        .block_on(crate::drain::drain_daemon(&daemon, Duration::from_secs(5)))
+        .expect("drain must succeed by interrupting start_on during region() lookup");
+    assert_eq!(daemon.accepting_work.count(), 0);
+    assert!(
+        std::net::TcpStream::connect(&address).is_err(),
+        "listener bound before start_on must be closed once drain completes"
+    );
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), starting).await })
+        .expect("start_on hung after drain interrupted region() lookup")
+        .unwrap()
+        .expect("start_on should exit Ok(()) when interrupted by drain");
+    store.hold(false);
 }
 
 /// Review 460 #2923: a fatal accept error (e.g. `EBADF`) must return from `serve_on` promptly
