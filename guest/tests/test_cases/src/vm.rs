@@ -1823,7 +1823,13 @@ mod tests {
         );
         assert!(live_path.exists(), "live socket must not be unlinked");
 
-        // Dropping the listener leaves a stale (ConnectionRefused) socket on disk.
+        // Shut down and drop the listener so it leaves a stale (ConnectionRefused) socket on disk.
+        // Shutting down before drop ensures a concurrent sibling test thread's `fork()` cannot keep
+        // the listening socket alive until its child calls `exec()` (board 15814).
+        // SAFETY: `listener` is a live socket descriptor owned by this test.
+        unsafe {
+            nix::libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&listener), nix::libc::SHUT_RDWR);
+        }
         drop(listener);
         assert!(live_path.exists());
         clean_stale_api_socket(&live_path).unwrap();
