@@ -550,10 +550,21 @@ impl Index {
     /// they fit, and what the evictions leave to do. Chosen first, evicted only if enough: a fill
     /// that can't fit evicted all it could, emptying the cache for nothing (TASK-443.8).
     fn make_room(&mut self, limit: u64, len: u64) -> (bool, Vec<Evicted>) {
+        self.make_room_inner(limit, len, false)
+    }
+
+    /// Best-effort eviction toward `limit` when lowering the cache budget or governed limit:
+    /// evicts all idle entries down to `limit` even when busy in-flight fills keep `self.bytes`
+    /// above `limit` (board 5530).
+    fn evict_toward(&mut self, limit: u64) -> Vec<Evicted> {
+        self.make_room_inner(limit, 0, true).1
+    }
+
+    fn make_room_inner(&mut self, limit: u64, len: u64, best_effort: bool) -> (bool, Vec<Evicted>) {
         let (mut chosen, mut freed) = (Vec::new(), 0);
         // What each object keeps, as the evictions chosen leave it.
         let mut left: HashMap<&str, usize> = HashMap::new();
-        for (key, part) in self.by_use.values() {
+        for (&used, (key, part)) in &self.by_use {
             if self.bytes + len <= limit.saturating_add(freed) {
                 break;
             }
@@ -566,8 +577,23 @@ impl Index {
             *kept -= 1;
             freed += object.len(*part);
             chosen.push((key.clone(), *part));
+            // If evicting this part leaves only a previously skipped idle TAIL (older in LRU
+            // order than this part, e.g. after a part fill settled), take the TAIL too so a
+            // single `set_limit(0)` / `make_room` pass reclaims the whole object (board 5530).
+            if *part != TAIL
+                && *kept == 1
+                && object.busy.is_empty()
+                && self.bytes + len > limit.saturating_add(freed)
+                && let Some(&tail_used) = object.kept.get(&TAIL)
+                && tail_used < used
+            {
+                *kept -= 1;
+                freed += object.len(TAIL);
+                chosen.push((key.clone(), TAIL));
+            }
         }
-        if self.bytes + len > limit.saturating_add(freed) {
+        let fits = self.bytes + len <= limit.saturating_add(freed);
+        if !fits && !best_effort {
             return (false, Vec::new());
         }
         // Objects whose tail was also chosen are unlinked whole in one step (preserving their full
@@ -584,7 +610,7 @@ impl Index {
                 evicted.extend(self.evict(&key, part));
             }
         }
-        (true, evicted)
+        (fits, evicted)
     }
 
     /// Drops a whole, idle, valid object at `key` for space reclamation, keeping its `(epoch,
@@ -1027,14 +1053,14 @@ impl Shard {
 
     fn set_budget(&self, budget: u64) -> io::Result<u64> {
         self.budget.store(budget, Ordering::Relaxed);
-        let (_, evicted) = self.kept.lock().unwrap().make_room(self.capacity(), 0);
+        let evicted = self.kept.lock().unwrap().evict_toward(self.capacity());
         self.evict(evicted)?;
         Ok(self.bytes())
     }
 
     fn set_limit(&self, bytes: u64) -> io::Result<u64> {
         self.governed.store(bytes, Ordering::SeqCst);
-        let (_, evicted) = self.kept.lock().unwrap().make_room(self.capacity(), 0);
+        let evicted = self.kept.lock().unwrap().evict_toward(self.capacity());
         self.evict(evicted)?;
         Ok(self.bytes())
     }
@@ -5396,5 +5422,93 @@ mod tests {
                 .sync_removed_parent(OTHER, pinned)
                 .expect("review 394 #2397: pinned parent fd + ancestor sync must succeed");
         }
+    }
+
+    /// Board 5530: `set_limit(0)` / `set_budget(0)` must evict all idle entries even when a part
+    /// or tail fill is in flight (best-effort eviction), empty the cache once the fill settles,
+    /// while a fill that cannot fit (`make_room` with `len > 0`) still leaves unrelated cached
+    /// entries untouched.
+    #[test]
+    fn set_limit_evicts_idle_entries_while_part_or_tail_fill_is_in_flight() {
+        let wal = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::host::Host::new();
+        let obj_a = Object::noise("cells/1/a", 2 * PART, 71);
+        let obj_b = Object::noise("cells/1/b", PART, 72);
+        let obj_c = Object::noise("cells/1/c", PART, 73);
+        let shard = Shard::open_on(&host, dir.path(), 16 * PART).unwrap();
+
+        // Populate A (with part 0 + tail), B, and C.
+        assert!(shard.adopt("cells/1/a", &obj_a.write_to(wal.path())).unwrap());
+        assert!(shard.adopt("cells/1/b", &obj_b.write_to(wal.path())).unwrap());
+        assert!(shard.adopt("cells/1/c", &obj_c.write_to(wal.path())).unwrap());
+        let a_tail_len = {
+            let kept = shard.kept.lock().unwrap();
+            kept.objects["cells/1/a"].len(TAIL)
+        };
+
+        // 1. Simulate a paused in-flight part fill for part 1 of A (charging PART and marking
+        //    part 1 Busy::Writing while B and C are idle).
+        {
+            let mut kept = shard.kept.lock().unwrap();
+            // Evict part 1 first so only part 0 + tail are kept, then mark part 1 writing.
+            let _ = kept.evict("cells/1/a", 1);
+            let a = kept.objects.get_mut("cells/1/a").unwrap();
+            a.busy.insert(1, Busy::Writing);
+            kept.take(PART);
+        }
+        // `set_limit(0)` must evict B, C, and A's idle part 0, leaving only A's busy part charge
+        // and A's pinned tail.
+        let left = shard.set_limit(0).unwrap();
+        assert_eq!(
+            left,
+            PART + a_tail_len,
+            "set_limit(0) must evict all idle entries even while a part fill is in flight"
+        );
+        assert!(!shard.has_key("cells/1/b"));
+        assert!(!shard.has_key("cells/1/c"));
+        assert!(shard.has_key("cells/1/a"));
+
+        // 2. Once the paused part fill settles, the next `set_limit(0)` pass empties the cache.
+        {
+            let mut kept = shard.kept.lock().unwrap();
+            let real_len = {
+                let a = kept.objects.get_mut("cells/1/a").unwrap();
+                a.busy.remove(&1);
+                a.len(1)
+            };
+            kept.give(PART);
+            kept.take(real_len);
+            kept.keep("cells/1/a", 1);
+        }
+        assert_eq!(
+            shard.set_limit(0).unwrap(),
+            0,
+            "after the fill settles, set_limit(0) must empty the cache"
+        );
+
+        // 3. Paused tail fill (unregistered bytes charged while tail is being written): `set_limit`
+        //    still evicts all unrelated idle objects.
+        shard.set_limit(16 * PART).unwrap();
+        assert!(shard.adopt("cells/1/b", &obj_b.write_to(wal.path())).unwrap());
+        assert!(shard.adopt("cells/1/c", &obj_c.write_to(wal.path())).unwrap());
+        shard.kept.lock().unwrap().take(PART);
+        assert_eq!(
+            shard.set_limit(0).unwrap(),
+            PART,
+            "set_limit(0) must evict all idle objects while a tail fill is in flight"
+        );
+        assert!(!shard.has_key("cells/1/b"));
+        assert!(!shard.has_key("cells/1/c"));
+        shard.kept.lock().unwrap().give(PART);
+
+        // 4. A fill that cannot fit (`make_room` with `len > budget`) still leaves unrelated
+        //    cached entries in place (TASK-443.8).
+        shard.set_limit(2 * PART).unwrap();
+        assert!(shard.adopt("cells/1/b", &obj_b.write_to(wal.path())).unwrap());
+        let (fits, evicted) = shard.kept.lock().unwrap().make_room(2 * PART, 3 * PART);
+        assert!(!fits);
+        assert!(evicted.is_empty());
+        assert!(shard.has_key("cells/1/b"), "impossible fill must not evict unrelated entries");
     }
 }
