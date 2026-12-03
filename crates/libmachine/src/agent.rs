@@ -883,15 +883,9 @@ struct Writing {
 /// reads it, so a replay larger than the guest's buffers waited for a
 /// reader that waited for the replay (found under board 13131's reset storms,
 /// made frequent by board 13177's faster reconnects).
-enum ReplayState {
-    Running,
-    Done(io::Result<()>),
-    Taken,
-}
-
 struct Replay {
     link: Arc<dyn Link>,
-    state: Mutex<ReplayState>,
+    done: Mutex<bool>,
     finished: Condvar,
 }
 
@@ -902,11 +896,7 @@ impl Replay {
         if frames.is_empty() {
             return None;
         }
-        let replay = Arc::new(Self {
-            link,
-            state: Mutex::new(ReplayState::Running),
-            finished: Condvar::new(),
-        });
+        let replay = Arc::new(Self { link, done: Mutex::new(false), finished: Condvar::new() });
         let frames = Arc::new(frames);
         let spawned = {
             let (replay, frames) = (replay.clone(), frames.clone());
@@ -922,63 +912,23 @@ impl Replay {
     }
 
     fn send(&self, frames: &[Frame]) {
-        let mut result = Ok(());
         for frame in frames {
             // A reset ends it: whoever meets the reset next takes the
             // command up again, and sends again what the agent has not
             // taken.
-            if let Err(e) = write_frame(Io(&*self.link), frame) {
-                result = Err(e);
+            if write_frame(Io(&*self.link), frame).is_err() {
                 break;
             }
         }
-        *lock(&self.state) = ReplayState::Done(result);
+        *lock(&self.done) = true;
         self.finished.notify_all();
     }
 
     /// Waits until it is sent (or ended by a reset).
     fn wait(&self) {
-        let mut state = lock(&self.state);
-        while matches!(*state, ReplayState::Running) {
-            state = self.finished.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Waits until it finishes or `deadline` passes, setting a write timeout
-    /// on the replay's link and cancelling it on timeout so a stalled write
-    /// wakes, terminates its worker, and drops its stream rather than
-    /// deadlocking `Process::drop` (board 15122, review 366 #2149).
-    fn finish_within(&self, deadline: Instant) -> io::Result<()> {
-        let running = matches!(*lock(&self.state), ReplayState::Running);
-        if running {
-            let remaining =
-                deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-            let _ = self.link.set_timeout(Some(remaining));
-        }
-        let mut state = lock(&self.state);
-        loop {
-            match std::mem::replace(&mut *state, ReplayState::Taken) {
-                ReplayState::Running => {
-                    *state = ReplayState::Running;
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        drop(state);
-                        self.link.cancel();
-                        return Err(io::ErrorKind::TimedOut.into());
-                    };
-                    if remaining.is_zero() {
-                        drop(state);
-                        self.link.cancel();
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                    let (guard, _) = self
-                        .finished
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                }
-                ReplayState::Done(res) => return res,
-                ReplayState::Taken => return Ok(()),
-            }
+        let mut done = lock(&self.done);
+        while !*done {
+            done = self.finished.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -989,16 +939,6 @@ impl Writing {
     fn after_replay(&mut self) {
         if let Some(replay) = self.replaying.take() {
             replay.wait();
-        }
-    }
-
-    /// Bounded variant used by [`Process::release`] so dropping a process
-    /// never blocks indefinitely on a stalled replay write.
-    fn finish_replay_within(&mut self, deadline: Instant) -> io::Result<()> {
-        if let Some(replay) = self.replaying.take() {
-            replay.finish_within(deadline)
-        } else {
-            Ok(())
         }
     }
 
@@ -1043,26 +983,45 @@ struct Current {
     failed: Option<Failed>,
 }
 
-/// Why a [`Process`] can no longer reach its command.
+/// Why a [`Process`] can no longer reach its command (or its `Exec` stream).
 #[derive(Clone)]
 enum Failed {
+    /// The guest VM itself stopped.
     Gone(String),
-    Reset(String),
+    /// The agent restarted or definitively forgot the command (`ESRCH`).
+    CommandGone(String),
+    /// Only the `Exec`/`Attach` stream failed (e.g. reattach retry exhaustion
+    /// or dropped stdin/output buffer); the command may still be running in the
+    /// guest, so out-of-band `Signal` and `ReleaseJob` still dial and check
+    /// (review 449 #2867).
+    StreamLost(String),
 }
 
 impl Failed {
-    fn of(e: &Error) -> Self {
+    fn stream(e: &Error) -> Self {
         match e {
             Error::GuestGone(m) => Failed::Gone(m.clone()),
-            Error::ConnectionReset(m) => Failed::Reset(m.clone()),
-            other => Failed::Reset(other.to_string()),
+            Error::ConnectionReset(m) => Failed::StreamLost(m.clone()),
+            other => Failed::StreamLost(other.to_string()),
         }
+    }
+
+    fn command_gone(e: &Error) -> Self {
+        match e {
+            Error::GuestGone(m) => Failed::Gone(m.clone()),
+            Error::ConnectionReset(m) => Failed::CommandGone(m.clone()),
+            other => Failed::CommandGone(other.to_string()),
+        }
+    }
+
+    fn blocks_oob(&self) -> bool {
+        matches!(self, Failed::Gone(_) | Failed::CommandGone(_))
     }
 
     fn error(&self) -> Error {
         match self.clone() {
             Failed::Gone(m) => Error::GuestGone(m),
-            Failed::Reset(m) => Error::ConnectionReset(m),
+            Failed::CommandGone(m) | Failed::StreamLost(m) => Error::ConnectionReset(m),
         }
     }
 }
@@ -1142,17 +1101,6 @@ impl Process {
     /// connection that takes up the command where this side is, and sends
     /// again what the agent had not taken. Holds the writing lock.
     fn reconnect(&self, w: &mut Writing, generation: u64, cause: io::Error) -> Result<()> {
-        self.reconnect_inner(w, generation, cause, true, None)
-    }
-
-    fn reconnect_inner(
-        &self,
-        w: &mut Writing,
-        generation: u64,
-        cause: io::Error,
-        send_replay: bool,
-        deadline: Option<Instant>,
-    ) -> Result<()> {
         let (stdout, stderr) = {
             let mut c = lock(&self.current);
             if let Some(failed) = &c.failed {
@@ -1164,7 +1112,7 @@ impl Process {
             }
             if is_gone(&cause) {
                 let e = gone(&self.what, &cause);
-                c.failed = Some(Failed::of(&e));
+                c.failed = Some(Failed::stream(&e));
                 c.link = None;
                 return Err(e);
             }
@@ -1176,41 +1124,32 @@ impl Process {
         };
         self.relinked.notify_all();
         let what = &self.what;
-        let budget = match deadline {
-            Some(dl) => {
-                dl.saturating_duration_since(Instant::now()).min(self.agent.reconnect_budget())
-            }
-            None => self.agent.reconnect_budget(),
-        };
-        let attached = self.agent.retrying(what, budget, || {
-            let s = self.agent.open_with_deadline(what, deadline)?;
+        let command_gone = std::sync::atomic::AtomicBool::new(false);
+        let attached = self.agent.retrying(what, self.agent.reconnect_budget(), || {
+            let s = self.agent.open(what)?;
             if s.instance != self.instance {
+                command_gone.store(true, Ordering::Relaxed);
                 return Err(Failure::Fatal(Error::ConnectionReset(format!(
                     "{what}: the agent restarted, and with it the command's result is lost"
                 ))));
             }
-            s.send_with_deadline(
-                what,
-                &Frame::Attach { id: self.id, stdout, stderr },
-                self.agent.timeout,
-                deadline,
-            )?;
-            let replay = match s.recv_with_deadline(what, self.agent.timeout, deadline)? {
-                Frame::Attached { stdin } => {
-                    if send_replay {
-                        w.replay(stdin).ok_or_else(|| {
-                            Failure::Fatal(Error::ConnectionReset(format!(
-                                "{what}: the agent took {stdin} bytes of stdin; this side wrote {} \
-                                 and kept the last {} bytes",
-                                w.stdin_written,
-                                w.stdin.len()
-                            )))
-                        })?
-                    } else {
-                        Vec::new()
-                    }
+            s.send(what, &Frame::Attach { id: self.id, stdout, stderr })?;
+            let replay = match s.recv(what)? {
+                Frame::Attached { stdin } => w.replay(stdin).ok_or_else(|| {
+                    Failure::Fatal(Error::ConnectionReset(format!(
+                        "{what}: the agent took {stdin} bytes of stdin; this side wrote {} \
+                         and kept the last {} bytes",
+                        w.stdin_written,
+                        w.stdin.len()
+                    )))
+                })?,
+                Frame::Error { errno, message } if errno == ESRCH => {
+                    command_gone.store(true, Ordering::Relaxed);
+                    return Err(Failure::Fatal(Error::ConnectionReset(format!(
+                        "{what}: {message}"
+                    ))));
                 }
-                Frame::Error { errno, message } if errno == ESRCH || errno == ENOBUFS => {
+                Frame::Error { errno, message } if errno == ENOBUFS => {
                     return Err(Failure::Fatal(Error::ConnectionReset(format!(
                         "{what}: {message}"
                     ))));
@@ -1239,7 +1178,11 @@ impl Process {
                         "{what}: {cause}, and taking it up again failed: {e}"
                     )),
                 };
-                c.failed = Some(Failed::of(&e));
+                c.failed = Some(if command_gone.load(Ordering::Relaxed) {
+                    Failed::command_gone(&e)
+                } else {
+                    Failed::stream(&e)
+                });
                 drop(c);
                 self.relinked.notify_all();
                 Err(e)
@@ -1320,11 +1263,15 @@ impl Process {
 
     /// Sends `signal` to its process group out of band on a connection of its
     /// own (at most once across resets, never waiting behind unread stdin or
-    /// `self.writing`; board 13561).
+    /// `self.writing`; board 13561). A stream-only reattach failure does not
+    /// block out-of-band signalling while the guest may still hold the job
+    /// (review 449 #2867).
     pub fn signal(&self, signal: i32) -> Result<()> {
         {
             let c = lock(&self.current);
-            if let Some(failed) = &c.failed {
+            if let Some(failed) = &c.failed
+                && failed.blocks_oob()
+            {
                 return Err(failed.error());
             }
             if c.exit.is_some() {
@@ -1338,9 +1285,11 @@ impl Process {
             .retrying(&what, self.agent.reconnect_budget(), || {
                 let s = self.agent.open(&what)?;
                 if s.instance != self.instance {
-                    return Err(Failure::Fatal(Error::ConnectionReset(format!(
+                    let e = Error::ConnectionReset(format!(
                         "{what}: the agent restarted, and with it the command is gone"
-                    ))));
+                    ));
+                    lock(&self.current).failed = Some(Failed::command_gone(&e));
+                    return Err(Failure::Fatal(e));
                 }
                 s.send(&what, &request)?;
                 match s.recv(&what)? {
@@ -1351,7 +1300,9 @@ impl Process {
                         Ok(())
                     }
                     Frame::Error { errno, message } if errno == ESRCH => {
-                        Err(Failure::Fatal(Error::ConnectionReset(format!("{what}: {message}"))))
+                        let e = Error::ConnectionReset(format!("{what}: {message}"));
+                        lock(&self.current).failed = Some(Failed::command_gone(&e));
+                        Err(Failure::Fatal(e))
                     }
                     Frame::Error { errno, message } => Err(guest_error(&what, errno, message)),
                     other => Err(unexpected(&what, &other)),
@@ -1472,63 +1423,54 @@ impl Process {
     }
 
     /// Tells the agent the command is done with: it kills it if it runs,
-    /// and forgets it. A command still running is taken up again to tell it
-    /// if its connection was reset; if its `Exec` connection is blocked on
-    /// unread stdin, releases out of band via `Frame::ReleaseJob` (board
-    /// 13561). A finished one the agent forgets in time anyway.
+    /// and forgets it. For a command whose exit has not been observed, uses
+    /// the acknowledged out-of-band `Frame::ReleaseJob` exchange under one
+    /// total `RELEASE_TIMEOUT` budget so release never queues behind unread
+    /// `STDIN_BUFFER` or stalls behind a failed `Exec` stream (board 13561,
+    /// review 449 #2865, #2867, #2868). A finished command sends best-effort
+    /// in-band `Frame::Release` (the agent forgets it in time anyway).
     fn release(&self) -> Result<()> {
         const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
         let deadline = Instant::now() + RELEASE_TIMEOUT;
-        let finished = lock(&self.current).exit.is_some();
-        let mut w = match self.writing.try_lock() {
-            Ok(w) => w,
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                if finished {
-                    return Ok(());
-                }
-                return self.release_oob(deadline);
-            }
+        let (finished, blocks_oob) = {
+            let c = lock(&self.current);
+            (c.exit.is_some(), c.failed.as_ref().is_some_and(Failed::blocks_oob))
         };
-        let replay_result = w.finish_replay_within(deadline);
-        let finished = lock(&self.current).exit.is_some();
-        let Some((link, generation)) = self.link()? else {
+        // Cancel any stalled replay worker immediately so dropping `Process`
+        // wakes it without consuming the release budget (board 15122, review
+        // 449 #2868).
+        let writing = match self.writing.try_lock() {
+            Ok(w) => Some(w),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut w) = writing {
+            if let Some(replay) = w.replaying.take() {
+                replay.link.cancel();
+            }
+            if finished {
+                if !blocks_oob {
+                    let link = lock(&self.current).link.clone();
+                    if let Some(link) = link {
+                        let _ = write_frame(
+                            DeadlineIo {
+                                link: &*link,
+                                default_timeout: None,
+                                deadline: Some(deadline),
+                            },
+                            &Frame::Release,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        } else if finished {
             return Ok(());
-        };
-        let send_release = match replay_result {
-            Ok(()) => {
-                // A short wait for room: if stdin is backpressured, fall back
-                // to out-of-band `ReleaseJob` below.
-                write_frame(
-                    DeadlineIo { link: &*link, default_timeout: None, deadline: Some(deadline) },
-                    &Frame::Release,
-                )
-            }
-            Err(e) => Err(e),
-        };
-        match send_release {
-            Ok(()) => Ok(()),
-            Err(e) if is_reset(&e) && !finished => {
-                self.reconnect_inner(&mut w, generation, e, false, Some(deadline))?;
-                if let Some((link, _)) = self.link()? {
-                    write_frame(
-                        DeadlineIo {
-                            link: &*link,
-                            default_timeout: None,
-                            deadline: Some(deadline),
-                        },
-                        &Frame::Release,
-                    )
-                    .map_err(|e| self.lost(e))?;
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut && !finished => {
-                drop(w);
-                self.release_oob(Instant::now() + RELEASE_TIMEOUT)
-            }
-            Err(e) => Err(self.lost(e)),
         }
+        if blocks_oob {
+            return Ok(());
+        }
+        self.release_oob(deadline)
     }
 }
 
@@ -1760,6 +1702,7 @@ mod tests {
             vec![
                 talk_from(0, &[Frame::Done]),
                 talk_from(0x5eed, &[Frame::Started { pid: 7 }, exit(0)]),
+                talk_from(0x5eed, &[Frame::Done]),
                 talk_from(0x5eed, &[Frame::Pong]),
             ],
         );
@@ -1773,8 +1716,9 @@ mod tests {
         };
         assert_eq!(*generation, 0x5eed);
         assert_eq!(entropy.len(), RESEED_BYTES);
-        assert!(matches!(dial.sent(1)[0], Frame::Exec { .. }));
-        assert_eq!(dial.sent(2), vec![Frame::Ping], "no second reseed");
+        let id = exec_id(&dial.sent(1)[0]);
+        assert_eq!(dial.sent(2), vec![Frame::ReleaseJob { id }]);
+        assert_eq!(dial.sent(3), vec![Frame::Ping], "no second reseed");
 
         // Another clone's reseed carries other entropy.
         let (b, other) = restored_agent(
@@ -1949,12 +1893,27 @@ mod tests {
         let (a, _) = agent(vec![talk_then_reset(&[]), talk(std::slice::from_ref(&forgot))]);
         let err = a.exec(&Command::new("true")).unwrap_err();
         assert!(matches!(&err, Error::ConnectionReset(m) if m.contains("forgotten")), "{err}");
-        // Attaching again: forgotten, or output no longer kept.
-        for answer in [forgot, Frame::Error { errno: ENOBUFS, message: "no output kept".into() }] {
-            let (a, _) =
-                agent(vec![talk_then_reset(&[Frame::Started { pid: 1 }]), talk(&[answer])]);
+        // Attaching again: forgotten (`ESRCH`, no release dial needed), or
+        // output no longer kept (`ENOBUFS`, command still live so drop sends
+        // out-of-band `ReleaseJob`; review 449 #2867).
+        for (answer, expects_release) in [
+            (forgot, false),
+            (Frame::Error { errno: ENOBUFS, message: "no output kept".into() }, true),
+        ] {
+            let mut plans = vec![talk_then_reset(&[Frame::Started { pid: 1 }]), talk(&[answer])];
+            if expects_release {
+                plans.push(talk(&[Frame::Done]));
+            }
+            let (a, dial) = agent(plans);
             let p = a.spawn(&Command::new("cat")).unwrap();
+            let id = exec_id(&dial.sent(0)[0]);
             assert!(matches!(p.wait(), Err(Error::ConnectionReset(_))));
+            drop(p);
+            if expects_release {
+                assert_eq!(dial.sent(2), [Frame::ReleaseJob { id }]);
+            } else {
+                assert_eq!(dial.dials(), 2);
+            }
         }
     }
 
@@ -2003,6 +1962,8 @@ mod tests {
             // The agent took "a" of "ab".
             talk(&[Frame::Attached { stdin: 1 }]),
             // Out-of-band signal on its own connection.
+            talk(&[Frame::Done]),
+            // Out-of-band ReleaseJob when unfinished Process drops.
             talk(&[Frame::Done]),
         ]);
         let p = a.spawn(&Command::new("cat")).unwrap();
@@ -2089,10 +2050,16 @@ mod tests {
 
     #[test]
     fn dropping_a_process_releases_its_command() {
-        let (a, dial) = agent(vec![talk(&[Frame::Started { pid: 1 }])]);
-        drop(a.spawn(&Command::new("sleep")).unwrap());
-        assert_eq!(dial.sent(0)[1..], [Frame::Release]);
-        // Its connection was reset: it is taken up again to release it.
+        // An unfinished process always uses the acknowledged out-of-band
+        // ReleaseJob exchange so release never queues behind unread stdin
+        // (board 13561, review 449 #2865).
+        let (a, dial) = agent(vec![talk(&[Frame::Started { pid: 1 }]), talk(&[Frame::Done])]);
+        let p = a.spawn(&Command::new("sleep")).unwrap();
+        let id = exec_id(&dial.sent(0)[0]);
+        drop(p);
+        assert_eq!(dial.sent(0).len(), 1, "no unacknowledged in-band Release queued");
+        assert_eq!(dial.sent(1), [Frame::ReleaseJob { id }]);
+        // If the Exec connection was reset, drop still releases via ReleaseJob.
         let (a, dial) = agent(Vec::new());
         let exec =
             8 + Frame::Exec { id: 0, request: Command::new("sleep").request(true) }.encode().len();
@@ -2102,10 +2069,12 @@ mod tests {
                 then: None,
                 writable: Some(exec),
             },
-            talk(&[Frame::Attached { stdin: 0 }]),
+            talk(&[Frame::Done]),
         ]);
-        drop(a.spawn(&Command::new("sleep")).unwrap());
-        assert!(matches!(dial.sent(1)[..], [Frame::Attach { .. }, Frame::Release]));
+        let p = a.spawn(&Command::new("sleep")).unwrap();
+        let id = exec_id(&dial.sent(0)[0]);
+        drop(p);
+        assert_eq!(dial.sent(1), [Frame::ReleaseJob { id }]);
     }
 
     #[test]
@@ -2286,46 +2255,204 @@ mod tests {
         assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 9 }]);
     }
 
-    /// Board 13561: `Process::signal` and `Process::kill` must succeed
-    /// immediately out of band even while another thread is blocked inside
-    /// `Process::write_stdin` on a backpressured exec connection.
+    /// Board 13561 / review 449 #2871: `Process::signal` and `Process::kill`
+    /// must succeed immediately out of band while another thread holds
+    /// `self.writing` and is deterministically parked inside `write_stdin`.
+    /// The simulated guest exit is withheld until `Frame::Signal { signal: 9 }`
+    /// is actually received out of band.
     #[test]
     fn signal_and_kill_bypass_blocked_stdin() {
-        let exec_len =
-            8 + Frame::Exec { id: 0, request: Command::new("sleep").request(true) }.encode().len();
-        let bytes = says(&[Frame::Started { pid: 77 }, Frame::Exit(Exit::Signal(9))]);
-        let read_to_unblock = bytes.len();
-        let (a, dial) = agent(vec![
-            // Blocks writes past the `Exec` frame until the client reads `Exit`.
-            Plan::Gated { bytes, free: exec_len, read: read_to_unblock },
-            talk(&[Frame::Done]),
-            talk(&[Frame::Done]),
-        ]);
+        struct GateState {
+            write_blocked: bool,
+            killed: bool,
+            written: Vec<u8>,
+            read_pos: usize,
+            initial: Vec<u8>,
+            after_kill: Vec<u8>,
+        }
+        struct ExecGatedLink(Arc<(Mutex<GateState>, Condvar)>);
+        impl Link for ExecGatedLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut st = self.0.0.lock().unwrap();
+                loop {
+                    let available = if st.killed {
+                        st.initial.len() + st.after_kill.len()
+                    } else {
+                        st.initial.len()
+                    };
+                    if st.read_pos < available {
+                        let mut n = 0;
+                        while n < buf.len() && st.read_pos < available {
+                            let b = if st.read_pos < st.initial.len() {
+                                st.initial[st.read_pos]
+                            } else {
+                                st.after_kill[st.read_pos - st.initial.len()]
+                            };
+                            buf[n] = b;
+                            st.read_pos += 1;
+                            n += 1;
+                        }
+                        return Ok(n);
+                    }
+                    if st.killed {
+                        return Ok(0);
+                    }
+                    let (guard, timed) = self.0.1.wait_timeout(st, Duration::from_secs(2)).unwrap();
+                    st = guard;
+                    if timed.timed_out() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                let mut st = self.0.0.lock().unwrap();
+                // Allow preamble + Exec frame, then park on stdin write until killed.
+                let exec_len =
+                    8 + Frame::Exec { id: 0, request: Command::new("sleep").request(true) }
+                        .encode()
+                        .len();
+                if st.written.len() >= exec_len {
+                    st.write_blocked = true;
+                    self.0.1.notify_all();
+                    while !st.killed {
+                        let (guard, timed) =
+                            self.0.1.wait_timeout(st, Duration::from_secs(2)).unwrap();
+                        st = guard;
+                        if timed.timed_out() {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                }
+                st.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct OobSignalLink {
+            gate: Arc<(Mutex<GateState>, Condvar)>,
+            reply: Vec<u8>,
+            pos: Mutex<usize>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Link for OobSignalLink {
+            fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut pos = self.pos.lock().unwrap();
+                let n = buf.len().min(self.reply.len() - *pos);
+                buf[..n].copy_from_slice(&self.reply[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                let mut w = self.written.lock().unwrap();
+                w.extend_from_slice(buf);
+                // Decode frames past the 8-byte preamble; once SIGKILL arrives, emit Exit
+                // and unblock the parked stdin writer.
+                if w.len() > 8 {
+                    let mut cur = io::Cursor::new(&w[8..]);
+                    while let Ok(Some(frame)) = read_frame(&mut cur) {
+                        if matches!(frame, Frame::Signal { signal: 9, .. }) {
+                            let mut st = self.gate.0.lock().unwrap();
+                            st.killed = true;
+                            self.gate.1.notify_all();
+                        }
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn set_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct BackpressureDial {
+            gate: Arc<(Mutex<GateState>, Condvar)>,
+            dials: AtomicUsize,
+            oob_written: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
+        }
+        impl Dial for BackpressureDial {
+            fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+                let idx = self.dials.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    Ok(Box::new(ExecGatedLink(self.gate.clone())))
+                } else {
+                    let written = Arc::new(Mutex::new(Vec::new()));
+                    self.oob_written.lock().unwrap().push(written.clone());
+                    Ok(Box::new(OobSignalLink {
+                        gate: self.gate.clone(),
+                        reply: says(&[Frame::Done]),
+                        pos: Mutex::new(0),
+                        written,
+                    }))
+                }
+            }
+        }
+
+        let gate = Arc::new((
+            Mutex::new(GateState {
+                write_blocked: false,
+                killed: false,
+                written: Vec::new(),
+                read_pos: 0,
+                initial: says(&[Frame::Started { pid: 77 }]),
+                after_kill: Frame::Exit(Exit::Signal(9)).encode(),
+            }),
+            Condvar::new(),
+        ));
+        let dial = Arc::new(BackpressureDial {
+            gate: gate.clone(),
+            dials: AtomicUsize::new(0),
+            oob_written: Mutex::new(Vec::new()),
+        });
+        let a = Agent::with_dial(dial.clone());
         let p = Arc::new(a.spawn(&Command::new("sleep")).unwrap());
         let writer = {
             let p = p.clone();
             std::thread::spawn(move || p.write_stdin(b"blocked-stdin-payload"))
         };
-        // Give the writer thread a moment to acquire `writing` and park on the gate.
-        std::thread::sleep(Duration::from_millis(30));
+        // Deterministically wait until the writer thread owns `self.writing`
+        // and is parked inside `ExecGatedLink::write`.
+        {
+            let mut st = gate.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !st.write_blocked {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "writer never reached stdin backpressure gate");
+                st = gate.1.wait_timeout(st, rem).unwrap().0;
+            }
+        }
 
-        // Signal and kill MUST succeed immediately without waiting for `write_stdin`.
+        // Signal and kill MUST succeed immediately while `write_stdin` is parked.
         let start = Instant::now();
         p.signal(15).unwrap();
+        assert!(!gate.0.lock().unwrap().killed, "SIGTERM must not trigger SIGKILL exit");
         p.kill().unwrap();
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "signal/kill waited behind blocked stdin"
         );
 
-        // Once the guest dies and sends Exit, reading unblocks the gate and writer finishes.
+        // Exit only became readable once SIGKILL was delivered out of band.
         let output = p.wait().unwrap();
         assert_eq!(output.status, ExitStatus { code: None, signal: Some(9) });
         writer.join().unwrap().unwrap();
 
-        let id = exec_id(&dial.sent(0)[0]);
-        assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 15 }]);
-        assert_eq!(dial.sent(2), [Frame::Signal { id, seq: 2, signal: 9 }]);
+        let id = {
+            let st = gate.0.lock().unwrap();
+            let mut cur = io::Cursor::new(&st.written[8..]);
+            exec_id(&read_frame(&mut cur).unwrap().unwrap())
+        };
+        let decode_oob = |i: usize| -> Vec<Frame> {
+            let bytes = dial.oob_written.lock().unwrap()[i].lock().unwrap().clone();
+            let mut cur = io::Cursor::new(&bytes[8..]);
+            let mut out = Vec::new();
+            while let Ok(Some(f)) = read_frame(&mut cur) {
+                out.push(f);
+            }
+            out
+        };
+        assert_eq!(decode_oob(0), [Frame::Signal { id, seq: 1, signal: 15 }]);
+        assert_eq!(decode_oob(1), [Frame::Signal { id, seq: 2, signal: 9 }]);
     }
 
     /// Board 13561: an out-of-band signal whose connection resets retries with
@@ -2337,12 +2464,126 @@ mod tests {
             // First signal dial resets before replying Done.
             talk_then_reset(&[]),
             talk(&[Frame::Done]),
+            // Drop releases unfinished process out of band.
+            talk(&[Frame::Done]),
         ]);
         let p = a.spawn(&Command::new("sleep")).unwrap();
         p.signal(15).unwrap();
         let id = exec_id(&dial.sent(0)[0]);
         assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 15 }]);
         assert_eq!(dial.sent(2), [Frame::Signal { id, seq: 1, signal: 15 }]);
+        drop(p);
+        assert_eq!(dial.sent(3), [Frame::ReleaseJob { id }]);
+    }
+
+    /// Review 449 #2867: when `Exec` stream reattach exhausts its retry budget
+    /// (`Failed::StreamLost`), connectivity recovering before orphan cleanup
+    /// must still allow out-of-band `kill()` and `Drop` (`ReleaseJob`) to reach
+    /// the live job.
+    #[test]
+    fn signal_and_release_succeed_after_stream_reattach_exhausted() {
+        let mut plans = vec![
+            // Exec starts, then connection resets before any output/exit.
+            Plan::Talk {
+                bytes: says(&[Frame::Started { pid: 55 }]),
+                then: Some(reset),
+                writable: None,
+            },
+        ];
+        // Enough Refused plans to exhaust the short reconnect budget during wait().
+        for _ in 0..20 {
+            plans.push(Plan::Refuse(refused));
+        }
+        let (a, dial) = agent(plans);
+        let a = a.retry_for(Duration::from_millis(20));
+        let p = a.spawn(&Command::new("sleep")).unwrap();
+        let id = exec_id(&dial.sent(0)[0]);
+
+        let err = p.wait().unwrap_err();
+        assert!(matches!(err, Error::ConnectionReset(_)), "{err}");
+
+        // Connectivity recovers: replace remaining plans with healthy OOB answers.
+        {
+            let mut q = dial.plans.lock().unwrap();
+            q.clear();
+            q.push_back(talk(&[Frame::Done]));
+            q.push_back(talk(&[Frame::Done]));
+        }
+        p.kill().unwrap();
+        drop(p);
+
+        let total = dial.written.lock().unwrap().len();
+        assert_eq!(dial.sent(total - 2), [Frame::Signal { id, seq: 1, signal: 9 }]);
+        assert_eq!(dial.sent(total - 1), [Frame::ReleaseJob { id }]);
+    }
+
+    /// Review 449 #2868: when a replay is stalled AND the out-of-band
+    /// `ReleaseJob` handshake stalls, `Process::drop` must stay within one
+    /// single `RELEASE_TIMEOUT` (1s) budget rather than taking 2s.
+    #[test]
+    fn dropping_process_with_stalled_replay_and_stalled_release_keeps_single_budget() {
+        struct ThreeStepDial {
+            first: Mutex<Option<Box<dyn Link>>>,
+            second: Mutex<Option<Arc<StallingWriteLink>>>,
+            third: Arc<QuietHandshakeLink>,
+        }
+        impl Dial for ThreeStepDial {
+            fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+                if let Some(first) = self.first.lock().unwrap().take() {
+                    return Ok(first);
+                }
+                if let Some(second) = self.second.lock().unwrap().take() {
+                    return Ok(Box::new(ArcLink(second)));
+                }
+                Ok(Box::new(QuietArcLink(self.third.clone())))
+            }
+        }
+        let conn0 = FakeLink {
+            bytes: says(&[Frame::Started { pid: 7 }]),
+            pos: Mutex::new(0),
+            then: Some(reset),
+            writable: None,
+            written: Arc::new(Mutex::new(Vec::new())),
+            gate: None,
+            was_read: Condvar::new(),
+        };
+        let conn1 = Arc::new(StallingWriteLink {
+            bytes: says(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"hi".to_vec())]),
+            pos: Mutex::new(0),
+            block_after: 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }.encode().len(),
+            written: Mutex::new(0),
+            state: Mutex::new((None, false)),
+            changed: Condvar::new(),
+        });
+        let quiet = Arc::new(QuietHandshakeLink {
+            state: Mutex::new((None, false)),
+            changed: Condvar::new(),
+        });
+        let dial = Arc::new(ThreeStepDial {
+            first: Mutex::new(Some(Box::new(conn0))),
+            second: Mutex::new(Some(conn1.clone())),
+            third: quiet.clone(),
+        });
+        let a = Agent::with_dial(dial);
+        let p = a.spawn(&Command::new("cat")).unwrap();
+        p.write_stdin(b"hello").unwrap();
+        assert_eq!(p.next_event().unwrap(), Some(Event::Stdout(b"hi".to_vec())));
+
+        let start = Instant::now();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(p);
+            let _ = done_tx.send(());
+        });
+        let dropped_in_time = done_rx.recv_timeout(Duration::from_millis(1600)).is_ok();
+        if !dropped_in_time {
+            conn1.state.lock().unwrap().1 = true;
+            conn1.changed.notify_all();
+            quiet.cancel();
+            panic!("Process::drop exceeded single 1s RELEASE_TIMEOUT budget");
+        }
+        assert!(start.elapsed() < Duration::from_millis(1600));
+        dropper.join().unwrap();
     }
 
     #[test]

@@ -533,10 +533,18 @@ impl Jobs {
 /// Numbers the connections attaching to commands.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
-fn kill_group(pgid: u32, signal: i32) {
+fn kill_group(pgid: u32, signal: i32) -> io::Result<()> {
     // SAFETY: plain system call. The group is the process's own, made for
     // it by process_group(0).
-    unsafe { libc::kill(-(pgid as libc::pid_t), signal) };
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), signal) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(err)
 }
 
 /// Kills orphans whose host has not come back within the grace, and forgets
@@ -560,7 +568,7 @@ fn janitor(jobs: &Jobs) {
             if now < at {
                 next = Some(next.map_or(at, |n| n.min(at)));
             } else if st.finished_at.is_none() {
-                kill_group(job.pid, libc::SIGKILL);
+                let _ = kill_group(job.pid, libc::SIGKILL);
                 st.orphan_killed = true;
             } else {
                 expired.push(id);
@@ -654,6 +662,44 @@ fn attach(conn: &Arc<Conn>, jobs: &Arc<Jobs>, id: u64, stdout: u64, stderr: u64)
     }
 }
 
+fn deliver_signal(
+    st: &mut JobState,
+    id: u64,
+    seq: u64,
+    signal: i32,
+    kill: impl FnOnce(i32) -> io::Result<()>,
+) -> Frame {
+    if st.released {
+        return Frame::Error { errno: ESRCH, message: format!("command {id:#x} was released") };
+    }
+    if !(0..65).contains(&signal) {
+        return Frame::Error {
+            errno: libc::EINVAL,
+            message: format!("command {id:#x}: invalid signal {signal}"),
+        };
+    }
+    match st.signals.seen(seq) {
+        Ok(true) => Frame::Done,
+        Ok(false) => {
+            let delivered = if st.exit.is_none() { kill(signal) } else { Ok(()) };
+            match delivered {
+                Ok(()) => {
+                    st.signals.record_delivered(seq);
+                    Frame::Done
+                }
+                Err(err) => Frame::Error {
+                    errno: err.raw_os_error().unwrap_or(libc::EINVAL),
+                    message: format!("command {id:#x}: kill({signal}): {err}"),
+                },
+            }
+        }
+        Err(errno) => Frame::Error {
+            errno,
+            message: format!("command {id:#x}: invalid signal sequence {seq}"),
+        },
+    }
+}
+
 /// Delivers `signal` out of band to command `id`'s process group without
 /// touching its `Exec`/`Attach` connection or waiting behind `STDIN_BUFFER`
 /// (board 13561). Deduplicated across vsock resets by `seq`.
@@ -675,23 +721,7 @@ fn signal_job(
     };
     let reply = {
         let mut st = lock(&job.state);
-        if st.released {
-            Frame::Error { errno: ESRCH, message: format!("command {id:#x} was released") }
-        } else {
-            match st.signals.record(seq) {
-                Ok(true) => {
-                    if st.exit.is_none() {
-                        kill_group(job.pid, signal);
-                    }
-                    Frame::Done
-                }
-                Ok(false) => Frame::Done,
-                Err(errno) => Frame::Error {
-                    errno,
-                    message: format!("command {id:#x}: invalid signal sequence {seq}"),
-                },
-            }
-        }
+        deliver_signal(&mut st, id, seq, signal, |sig| kill_group(job.pid, sig))
     };
     conn.send(&reply)
 }
@@ -747,7 +777,7 @@ fn start(id: u64, request: ExecRequest, jobs: &Arc<Jobs>) -> Result<Arc<Job>, Fr
     })();
     if let Err(e) = spawned {
         // Whatever started ends with the process.
-        kill_group(job.pid, libc::SIGKILL);
+        let _ = kill_group(job.pid, libc::SIGKILL);
         return Err(error_frame("start a thread", &e));
     }
     Ok(job)
@@ -1015,7 +1045,7 @@ fn release(jobs: &Jobs, job: &Job) {
     let mut st = lock(&job.state);
     st.released = true;
     if st.exit.is_none() {
-        kill_group(job.pid, libc::SIGKILL);
+        let _ = kill_group(job.pid, libc::SIGKILL);
     }
     st.stdout.discard();
     st.stderr.discard();
@@ -1052,5 +1082,71 @@ fn connect(port: u32) -> i32 {
             eprintln!("libmachine-agent: connection to port {port}: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_state() -> JobState {
+        JobState {
+            conn: 0,
+            attached: None,
+            stdout: Stream::default(),
+            stderr: Stream::default(),
+            stdin: VecDeque::new(),
+            stdin_taken: 0,
+            stdin_close: false,
+            stdin_gone: false,
+            signals: SignalSeqs::default(),
+            exit: None,
+            detached_since: None,
+            finished_at: None,
+            orphan_killed: false,
+            released: false,
+        }
+    }
+
+    #[test]
+    fn deliver_signal_reports_failed_kill_and_does_not_record_seq() {
+        let mut st = empty_state();
+        let mut calls = 0usize;
+        // Invalid negative signal rejected without calling kill or recording seq.
+        let r = deliver_signal(&mut st, 1, 1, -1, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(matches!(r, Frame::Error { errno, .. } if errno == libc::EINVAL), "{r:?}");
+        assert_eq!(calls, 0);
+        // Retry with same seq also returns EINVAL.
+        let r = deliver_signal(&mut st, 1, 1, -1, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(matches!(r, Frame::Error { errno, .. } if errno == libc::EINVAL), "{r:?}");
+        assert_eq!(calls, 0);
+
+        // Syscall error (EPERM) is returned and does not record seq.
+        let r = deliver_signal(&mut st, 1, 2, libc::SIGTERM, |_| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert!(matches!(r, Frame::Error { errno, .. } if errno == libc::EPERM), "{r:?}");
+        assert_eq!(calls, 1);
+
+        // Successful delivery returns Done and deduplicates retries.
+        let r = deliver_signal(&mut st, 1, 2, libc::SIGTERM, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(r, Frame::Done);
+        assert_eq!(calls, 2);
+        let r = deliver_signal(&mut st, 1, 2, libc::SIGTERM, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(r, Frame::Done);
+        assert_eq!(calls, 2, "duplicate retry must not re-deliver");
     }
 }

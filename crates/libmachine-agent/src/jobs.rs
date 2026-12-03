@@ -10,15 +10,18 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use libmachine_agent::{EAGAIN, ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
+use libmachine_agent::{ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
 
 /// The most out-of-order out-of-band signal sequence numbers kept above the
-/// contiguous watermark per command before refusing with `EAGAIN`.
+/// contiguous watermark per command before advancing the watermark past the
+/// oldest abandoned gap.
 const MAX_PENDING_SIGNALS: usize = 4096;
 
 /// Tracks out-of-band signal sequence numbers (`seq >= 1`) delivered to one
 /// command so retries across vsock resets deliver each signal at most once
-/// while concurrent out-of-order signals each deliver once (board 13561).
+/// while concurrent out-of-order signals each deliver once, and an abandoned
+/// request gap can never permanently disable later signals such as `SIGKILL`
+/// (board 13561, review 449 #2866).
 #[derive(Debug, Default)]
 pub(crate) struct SignalSeqs {
     watermark: u64,
@@ -26,20 +29,42 @@ pub(crate) struct SignalSeqs {
 }
 
 impl SignalSeqs {
-    /// Records `seq`, returning `Ok(true)` if this signal has not been
-    /// delivered yet, `Ok(false)` if it is a duplicate retry, or `Err(errno)`
-    /// on invalid (`0`) or overly sparse sequences.
-    pub(crate) fn record(&mut self, seq: u64) -> Result<bool, i32> {
+    /// Returns `Ok(true)` if `seq` was already delivered (duplicate retry),
+    /// `Ok(false)` if `seq` has not been delivered yet, or `Err(EPROTO)` for
+    /// `seq == 0`.
+    pub(crate) fn seen(&self, seq: u64) -> Result<bool, i32> {
         if seq == 0 {
             return Err(EPROTO);
         }
-        if seq <= self.watermark || self.above.contains(&seq) {
-            return Ok(false);
+        Ok(seq <= self.watermark || self.above.contains(&seq))
+    }
+
+    /// Records `seq` as delivered, keeping `above` bounded to
+    /// `MAX_PENDING_SIGNALS` by advancing `watermark` past the oldest
+    /// abandoned gap when newer signals fill the window (review 449 #2866).
+    pub(crate) fn record_delivered(&mut self, seq: u64) {
+        if seq == 0 || seq <= self.watermark || self.above.contains(&seq) {
+            return;
         }
-        if self.above.len() >= MAX_PENDING_SIGNALS {
-            return Err(EAGAIN);
+        if seq == self.watermark.saturating_add(1) {
+            self.watermark = seq;
+            self.collapse();
+            return;
+        }
+        if self.above.len() >= MAX_PENDING_SIGNALS
+            && let Some(first) = self.above.pop_first()
+        {
+            self.watermark = first;
+            self.collapse();
+            if seq <= self.watermark {
+                return;
+            }
         }
         self.above.insert(seq);
+        self.collapse();
+    }
+
+    fn collapse(&mut self) {
         while let Some(&first) = self.above.first() {
             if first == self.watermark.saturating_add(1) {
                 self.above.pop_first();
@@ -48,7 +73,6 @@ impl SignalSeqs {
                 break;
             }
         }
-        Ok(true)
     }
 }
 
@@ -243,21 +267,57 @@ mod tests {
     #[test]
     fn signal_seqs_deduplicate_retries_and_allow_out_of_order() {
         let mut s = SignalSeqs::default();
-        assert_eq!(s.record(0), Err(EPROTO));
-        assert_eq!(s.record(1), Ok(true));
-        assert_eq!(s.record(1), Ok(false), "retry of 1 is deduplicated");
+        assert_eq!(s.seen(0), Err(EPROTO));
+        assert_eq!(s.seen(1), Ok(false));
+        s.record_delivered(1);
+        assert_eq!(s.seen(1), Ok(true), "retry of 1 is deduplicated");
         // Out-of-order 3 then 2 both deliver once, then advance watermark past 3.
-        assert_eq!(s.record(3), Ok(true));
-        assert_eq!(s.record(3), Ok(false));
-        assert_eq!(s.record(2), Ok(true));
-        assert_eq!(s.record(2), Ok(false));
-        assert_eq!(s.record(3), Ok(false));
+        assert_eq!(s.seen(3), Ok(false));
+        s.record_delivered(3);
+        assert_eq!(s.seen(3), Ok(true));
+        assert_eq!(s.seen(2), Ok(false));
+        s.record_delivered(2);
+        assert_eq!(s.seen(2), Ok(true));
+        assert_eq!(s.seen(3), Ok(true));
         assert_eq!(s.watermark, 3);
         assert!(s.above.is_empty());
-        // Bounded above watermark.
+
+        // Missing seq 4 filled right when `above` is at capacity collapses cleanly.
         for seq in 5..5 + MAX_PENDING_SIGNALS as u64 {
-            assert_eq!(s.record(seq), Ok(true));
+            assert_eq!(s.seen(seq), Ok(false));
+            s.record_delivered(seq);
         }
-        assert_eq!(s.record(5 + MAX_PENDING_SIGNALS as u64), Err(EAGAIN));
+        assert_eq!(s.above.len(), MAX_PENDING_SIGNALS);
+        assert_eq!(s.seen(4), Ok(false));
+        s.record_delivered(4);
+        assert_eq!(s.watermark, 4 + MAX_PENDING_SIGNALS as u64);
+        assert!(s.above.is_empty());
+
+        // Review 449 #2866: an abandoned gap (never delivered) must never permanently
+        // disable later signals such as SIGKILL once `MAX_PENDING_SIGNALS` newer
+        // signals have been delivered.
+        let mut gapped = SignalSeqs::default();
+        // seq 1 never arrives; 2..=4097 arrive and fill `above`.
+        for seq in 2..=1 + MAX_PENDING_SIGNALS as u64 {
+            assert_eq!(gapped.seen(seq), Ok(false));
+            gapped.record_delivered(seq);
+        }
+        assert_eq!(gapped.above.len(), MAX_PENDING_SIGNALS);
+        let kill_seq = 2 + MAX_PENDING_SIGNALS as u64;
+        assert_eq!(gapped.seen(kill_seq), Ok(false));
+        gapped.record_delivered(kill_seq);
+        assert_eq!(gapped.seen(kill_seq), Ok(true), "SIGKILL retry deduplicated");
+        assert!(gapped.above.is_empty(), "abandoned gap collapsed cleanly");
+        assert_eq!(gapped.watermark, kill_seq);
+
+        // Sparse non-contiguous flood stays bounded at MAX_PENDING_SIGNALS.
+        let mut sparse = SignalSeqs::default();
+        for i in 1..=(MAX_PENDING_SIGNALS as u64 + 100) {
+            let seq = i * 2;
+            assert_eq!(sparse.seen(seq), Ok(false));
+            sparse.record_delivered(seq);
+            assert!(sparse.above.len() <= MAX_PENDING_SIGNALS);
+            assert_eq!(sparse.seen(seq), Ok(true));
+        }
     }
 }

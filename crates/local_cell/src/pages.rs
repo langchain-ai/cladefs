@@ -231,6 +231,10 @@ pub struct PageCache {
     /// Monotonic per-cache file ID so `dirty_files` iterates and breaks ties deterministically
     /// without depending on heap pointer addresses or `HashMap` `RandomState` (board 14753).
     next_file_id: AtomicU64,
+    /// Monotonic counter assigned when a file first becomes dirty (right alongside `Instant::now()`)
+    /// so `dirty_files_by_age` orders files deterministically without inverting stalled writers
+    /// (board 14753, review 449 #2870).
+    dirty_order: AtomicU64,
     /// Its files, those gone pruned as they are walked, or as it doubles past what it held when
     /// last pruned ([`PageCache::track`]), as no flush pass walks it any more (review 162).
     files: Mutex<Vec<Weak<dyn Paged>>>,
@@ -327,6 +331,7 @@ impl PageCache {
             writes: AtomicU64::new(0),
             uses: AtomicU64::new(0),
             next_file_id: AtomicU64::new(1),
+            dirty_order: AtomicU64::new(0),
             files: Mutex::default(),
             files_pruned: AtomicU64::new(0),
             dirty_files: Mutex::default(),
@@ -821,7 +826,7 @@ impl PageCache {
             let Some(dirtied) = file.dirtied() else { continue };
             let over = self.dirty.load(Ordering::Relaxed) > self.background();
             if !over && now.duration_since(dirtied) < self.options.expire {
-                break;
+                continue;
             }
             if let Err(err) = file.write_back(16 * CHUNK) {
                 log::warn!("extent store: writing back a file's pages: {err}");
@@ -850,7 +855,7 @@ impl PageCache {
             let Some(dirtied) = file.dirtied() else { continue };
             let over = flusher.dirty.load(Ordering::Relaxed) > self.disk_background_for(flusher);
             if !over && now.duration_since(dirtied) < self.options.expire {
-                break;
+                continue;
             }
             if let Err(err) = file.write_back(16 * CHUNK) {
                 log::warn!("extent store: writing back a file's pages: {err}");
@@ -1894,7 +1899,8 @@ impl<F: File> File for Cached<F> {
             pages.first_dirty = pages.first_dirty.min(offset / PAGE);
         }
         if at > offset && pages.dirtied.is_none() {
-            pages.dirtied = Some((Instant::now(), number));
+            let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
+            pages.dirtied = Some((Instant::now(), dirty_order));
             let paged: Arc<dyn Paged> = self.shared.clone();
             shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
         }
@@ -2999,5 +3005,36 @@ mod tests {
         assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(4 * CHUNK..5 * CHUNK));
         assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(5 * CHUNK..5 * CHUNK + CHUNK / 2));
         assert!(flusher.pop_begun().is_none());
+    }
+
+    #[test]
+    fn flush_pass_writes_expired_file_behind_unexpired_lower_order_file() {
+        let disk = MemDisk::new();
+        let expire = Duration::from_secs(10);
+        let cache = PageCache::without_flusher(Options { expire, ..Options::default() });
+        let fresh = Cached::new(disk.create("fresh", true).unwrap(), &cache).unwrap();
+        let expired = Cached::new(disk.create("expired", true).unwrap(), &cache).unwrap();
+
+        fresh.write_at(&pattern(1, PAGE as usize), 0).unwrap();
+        expired.write_at(&pattern(2, PAGE as usize), 0).unwrap();
+
+        // Simulate `fresh` holding a lower logical dirty order than `expired` while having a
+        // newer `Instant` (review 449 #2870): `flush_pass` must still write back `expired`.
+        let now = Instant::now() + expire + Duration::from_secs(1);
+        fresh.shared.pages().dirtied = Some((now, 1));
+        expired.shared.pages().dirtied = Some((now - expire - Duration::from_millis(1), 2));
+
+        cache.flush_pass(now);
+
+        assert_eq!(
+            expired.shared.pages().dirty_pages,
+            0,
+            "expired file must be written back even when a lower-order file is unexpired"
+        );
+        assert_eq!(
+            fresh.shared.pages().dirty_pages,
+            1,
+            "unexpired file below background threshold remains dirty"
+        );
     }
 }

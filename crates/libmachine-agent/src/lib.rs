@@ -80,8 +80,10 @@
 //!   killed; a finished command's result is kept as long
 //!   ([`RESULT_KEPT`]).
 //! - The host keeps what it wrote to stdin that may not have arrived and
-//!   resends it from the agent's count, and resends signals the agent has
-//!   not counted, so each byte and signal arrives once.
+//!   resends it from the agent's count on `Attach`, so each byte arrives once.
+//!   Each `Signal` call retries its own out-of-band request with the same
+//!   `(id, seq)` while that call is in progress, so retries across resets
+//!   deliver each signal at most once.
 //! - An agent that restarted has another instance: the host does not
 //!   resend to it a command it may have run.
 
