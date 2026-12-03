@@ -96,14 +96,18 @@ pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
 /// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+///
+/// Fallible variant of [`encode`] that returns `Err` instead of panicking if the encoded footer or
+/// part count exceeds `extent_frame` limits (`MAX_FOOTER_LEN`, `MAX_PARTS`, `MAX_TAIL_LEN`;
+/// review 460 #2928).
 #[cfg(feature = "crypto")]
-pub fn encode<'a>(
+pub fn try_encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
     rest: Vec<u8>,
     appendix: &[u8],
     (dek, id): (&Secret, KeyId),
     version: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Corrupt> {
     let mut keys = Vec::new();
     let mut indexes = std::collections::HashMap::new();
     let mut data = Vec::new();
@@ -138,7 +142,29 @@ pub fn encode<'a>(
     let appendix = Appendix { offset: at, len: appendix.len() as u64, crc: crc(appendix) };
     let footer = TableFooter { rest, keys, blocks, appendix };
     let footer = encode_footer(&footer, version);
-    crate::framed_keyed(&data, &footer, (dek, id, Keyed::Authenticated))
+    let footer_len = footer.len() as u64;
+    let parts = (data.len() as u64).div_ceil(crate::PART);
+    if footer_len > crate::MAX_FOOTER_LEN || parts > crate::MAX_PARTS {
+        return Err(Corrupt(format!(
+            "table exceeds extent_frame limits (footer={footer_len}, parts={parts})"
+        )));
+    }
+    Ok(crate::framed_keyed(&data, &footer, (dek, id, Keyed::Authenticated)))
+}
+
+/// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
+/// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
+/// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
+/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+#[cfg(feature = "crypto")]
+pub fn encode<'a>(
+    entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
+    rest: Vec<u8>,
+    appendix: &[u8],
+    key: (&Secret, KeyId),
+    version: u32,
+) -> Vec<u8> {
+    try_encode(entries, rest, appendix, key, version).expect("table within extent_frame limits")
 }
 
 /// cladefs: keys stored front-coded: each as the length of what it shares with the one before it, and

@@ -69,7 +69,7 @@ fn serving_in(bucket: &Arc<RoutedBucket>, dir: &std::path::Path, region: Option<
         Server { daemon: Daemon::process().clone(), bucket: URL.to_owned(), region, serving };
     // On a runtime of its own, as the daemon serves its peers (`super::super::run::service`).
     let serving = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    std::thread::spawn(move || serving.block_on(serve(listener, server)));
+    std::thread::spawn(move || serving.block_on(serve(listener, server, None)));
     address
 }
 
@@ -782,14 +782,145 @@ fn set_generation_ignores_stale_peer_list() {
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9003".to_owned()]);
 }
 
-/// Board 5380: `drain_daemon` must stop the peer gRPC server from accepting new connections/RPCs
-/// and wait (bounded by `within`) for in-flight peer RPCs to finish before returning.
+/// In-memory `ObjectStore` wrapper that can hold reads until released, tracking active waiters
+/// with a drop guard so cancellation is observable immediately (review 460 #2920, #2922, #2923).
+#[derive(Debug)]
+struct GatedStore {
+    memory: object_store::memory::InMemory,
+    held: tokio::sync::watch::Sender<bool>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for GatedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GatedStore")
+    }
+}
+
+impl GatedStore {
+    fn new() -> Self {
+        let (held, _) = tokio::sync::watch::channel(false);
+        Self {
+            memory: object_store::memory::InMemory::new(),
+            held,
+            waiting: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for GatedStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.memory.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.memory.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        struct WaitGuard(Arc<AtomicUsize>);
+        impl Drop for WaitGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if *self.held.borrow() {
+            let mut held = self.held.subscribe();
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+            let _guard = WaitGuard(Arc::clone(&self.waiting));
+            let _ = held.wait_for(|held| !*held).await;
+        }
+        self.memory.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.memory.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.memory.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.memory.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.memory.copy_opts(from, to, options).await
+    }
+}
+
+fn holding_gated(data: &[u8]) -> (Arc<GatedStore>, Arc<RoutedBucket>, Location) {
+    use bucket_cell::bucket::{Bucket as _, PutMode};
+    use bucket_cell::object_bucket::ObjectBucket;
+    let store = Arc::new(GatedStore::new());
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "").unrouted());
+    let cell = layout::test_cell(1);
+    let key = layout::segment(cell, 1, 1);
+    let extent = storage_device::ExtentId::new(1, 1);
+    let contents = layout::Contents {
+        extents: vec![(extent, 0, data.len() as u64)],
+        ..layout::Contents::default()
+    };
+    let footer = layout::Chain::new(cell, 1, 0, 0).close(contents);
+    let object = layout::Segment { data: data.to_vec(), footer }
+        .encode(bucket_cell::testing::encrypting(cell));
+    futures::executor::block_on(bucket.put(&key, object.into(), PutMode::Create)).unwrap();
+    (store, bucket, Location { key, offset: 0, len: data.len() as u64 })
+}
+
+/// Board 5380, review 460 #2920, #2922:
+/// - Cancelling a client `GetPart` RPC cancels the server-side fetch and releases `peers_work`.
+/// - `drain_daemon` unbinds the peer TCP listener immediately (`accepting == 0` and new connects
+///   fail) even while a real HTTP/2 `GetPart` RPC is in flight, refuses new RPCs on existing
+///   connections, and completes once the in-flight RPC finishes.
 #[test]
 fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
     let daemon = Daemon::new();
     let dir = tempfile::tempdir().unwrap();
-    let (bucket, location) = holding(&noise(layout::PART));
-    let (part_asked, expected_bytes) = asked(&bucket, &location, 0);
+    let (store, bucket, location) = holding_gated(&noise(3 * layout::PART));
+    let (part0, bytes0) = asked(&bucket, &location, 0);
+    let (part1, _) = asked(&bucket, &location, 1);
+    let (part2, bytes2) = asked(&bucket, &location, 2);
     let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
     let server =
@@ -805,11 +936,9 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
         serve_on(admitting(incoming, Arc::default()), server).await
     });
 
-    // Wait for the server to accept and serve one RPC before draining.
-    assert_eq!(ask(&address, URL, part_asked.clone()), Ok(Some(expected_bytes)));
+    // Warm the server and object tail with part 0 before holding bucket reads.
+    assert_eq!(ask(&address, URL, part0.clone()), Ok(Some(bytes0)));
 
-    // Keep an existing client channel open AND simulate an in-flight peer RPC holding `peers_work`.
-    let in_flight = daemon.peers_work.begin(&daemon).expect("daemon not draining yet");
     let mut existing = runtime.block_on(async {
         let tls = credentials_on(&daemon).unwrap().client;
         let endpoint =
@@ -817,40 +946,170 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
         PeerClient::new(endpoint.connect().await.unwrap())
     });
 
-    // A short-timeout drain must wait on the in-flight peer RPC and report `Left { peers: 1, .. }`.
+    // Review 460 #2922: cancelling a `GetPart` RPC cancels the backend fetch and releases
+    // `peers_work` instead of detaching it.
+    store.hold(true);
+    let mut cancel_client = existing.clone();
+    let cancel_req = GetPartRequest {
+        bucket: URL.to_owned(),
+        key: part1.key.clone(),
+        part: part1.part,
+        ..GetPartRequest::default()
+    };
+    let cancelled_rpc = runtime.spawn(async move { cancel_client.get_part(cancel_req).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.waiting() == 0 {
+        assert!(Instant::now() < deadline, "cancelled GetPart never reached bucket store");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.peers_work.count(), 1);
+    cancelled_rpc.abort();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.waiting() > 0 || daemon.peers_work.count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled GetPart kept waiting={} peers_work={}",
+            store.waiting(),
+            daemon.peers_work.count()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Review 460 #2920: start a real HTTP/2 `GetPart` for part 2 and begin draining while it is
+    // blocked inside the bucket store.
+    let mut active_client = existing.clone();
+    let active_req = GetPartRequest {
+        bucket: URL.to_owned(),
+        key: part2.key.clone(),
+        part: part2.part,
+        ..GetPartRequest::default()
+    };
+    let in_flight = runtime.spawn(async move { active_client.get_part(active_req).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.waiting() == 0 {
+        assert!(Instant::now() < deadline, "in-flight GetPart never reached bucket store");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A short-timeout drain must wait on the in-flight HTTP/2 peer RPC and report
+    // `Left { peers: 1, accepting: 0, .. }`.
     let timed_out = runtime
-        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_millis(100)))
+        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_millis(150)))
         .expect_err("drain must not finish while a peer RPC is in flight");
     assert_eq!(timed_out.peers, 1, "expected 1 in-flight peer RPC left: {timed_out}");
     assert_eq!(
         timed_out.accepting, 0,
-        "peer listener must stop accepting immediately: {timed_out}"
+        "peer listener must stop accepting immediately while RPC is active: {timed_out}"
     );
 
-    // New TCP connections to the peer listener must be refused now that drain stopped accepting.
+    // New TCP connections to the peer listener must be refused immediately WHILE the HTTP/2 RPC is
+    // still active.
     assert!(
         std::net::TcpStream::connect(&address).is_err(),
-        "peer listener must stop accepting new TCP connections during drain"
+        "peer listener must unbind immediately during drain even with an active HTTP/2 RPC"
     );
 
     // An RPC sent over the already-open HTTP/2 connection must fail with UNAVAILABLE (or
     // transport error once GOAWAY closes the connection).
     let refused = runtime.block_on(existing.get_part(GetPartRequest {
         bucket: URL.to_owned(),
-        key: part_asked.key.clone(),
-        part: part_asked.part,
+        key: part0.key.clone(),
+        part: part0.part,
         ..GetPartRequest::default()
     }));
     let err = refused.expect_err("peer RPC after drain started must be refused");
     assert!(
-        err.code() == tonic::Code::Unavailable || err.code() == tonic::Code::Unknown,
+        matches!(
+            err.code(),
+            tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Cancelled
+        ),
         "unexpected status after drain: {err:?}"
     );
 
-    // Releasing the in-flight peer RPC allows drain and `serve_on` to complete cleanly.
-    drop(in_flight);
+    // Releasing the bucket read lets the in-flight RPC finish and drain + `serve_on` exit cleanly.
+    store.hold(false);
+    let reply = runtime.block_on(in_flight).unwrap().unwrap().into_inner();
+    assert_eq!(reply.bytes, bytes2);
     runtime
         .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(5)))
         .expect("drain must complete once in-flight peer RPC finishes");
     runtime.block_on(served).unwrap().expect("serve_on must exit Ok(()) on graceful drain");
+}
+
+/// Review 460 #2923: a fatal accept error (e.g. `EBADF`) must return from `serve_on` promptly
+/// even while an HTTP/2 RPC is still active on an existing connection.
+#[test]
+fn fatal_accept_error_returns_immediately_with_active_rpc() {
+    let daemon = Daemon::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, bucket, location) = holding_gated(&noise(2 * layout::PART));
+    let (part0, bytes0) = asked(&bucket, &location, 0);
+    let (part1, _) = asked(&bucket, &location, 1);
+    let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
+    let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
+    let server =
+        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let served = runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let tcp = tonic::transport::server::TcpIncoming::from(listener);
+        let fatal = futures::stream::once(async move {
+            let _ = fail_rx.await;
+            Err(std::io::Error::from_raw_os_error(libc::EBADF))
+        });
+        let incoming = futures::stream::select(tcp, fatal);
+        serve_on(admitting(Box::pin(incoming), Arc::default()), server).await
+    });
+
+    // Establish an HTTP/2 connection and warm the tail with part 0.
+    let mut client = runtime.block_on(async {
+        let tls = credentials_on(&daemon).unwrap().client;
+        let endpoint =
+            Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap();
+        PeerClient::new(endpoint.connect().await.unwrap())
+    });
+    let reply = runtime
+        .block_on(client.get_part(GetPartRequest {
+            bucket: URL.to_owned(),
+            key: part0.key.clone(),
+            part: part0.part,
+            ..GetPartRequest::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.bytes, bytes0);
+
+    // Block part 1 in the bucket store so an HTTP/2 RPC stays active on the existing connection.
+    store.hold(true);
+    let _in_flight = runtime.spawn(async move {
+        let _ = client
+            .get_part(GetPartRequest {
+                bucket: URL.to_owned(),
+                key: part1.key,
+                part: part1.part,
+                ..GetPartRequest::default()
+            })
+            .await;
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.waiting() == 0 {
+        assert!(Instant::now() < deadline, "active GetPart never reached bucket store");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Trigger fatal EBADF on the listener while the RPC is still blocked. `serve_on` must report
+    // EBADF immediately without waiting for the blocked RPC to finish.
+    fail_tx.send(()).unwrap();
+    let err = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), served).await })
+        .expect("serve_on hung on fatal accept error while an RPC was active")
+        .unwrap()
+        .expect_err("serve_on must return Err on fatal accept error");
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF), "{err}");
+    store.hold(false);
 }

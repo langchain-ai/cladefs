@@ -2395,8 +2395,16 @@ pub(super) mod target {
     ) -> Result<T, Status> {
         let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
             .map_err(|err| status("its runtime", err))?;
-        // cladefs: in the call's trace context, the parent of its spans (board 8569).
-        let done = runtime.spawn(bucket_cell::trace::Parent::current().around(work)).await;
+        let tracked = daemon.peers_work.track();
+        // cladefs: in the call's trace context, the parent of its spans (board 8569), and tracked
+        // in `peers_work` so SIGTERM drain waits for detached target migrations (board 5380,
+        // review 460 #2922).
+        let done = runtime
+            .spawn(bucket_cell::trace::Parent::current().around(async move {
+                let _tracked = tracked;
+                work.await
+            }))
+            .await;
         done.unwrap_or_else(|err| Err(status("serving it", err)))
     }
 

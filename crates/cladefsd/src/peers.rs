@@ -257,11 +257,20 @@ pub(super) async fn start_on(
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, serving };
     #[cfg(not(madsim))]
     listening.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
+    // Register listener ownership synchronously in `accepting_work` before spawning the service
+    // task so `drain_daemon` cannot observe zero listeners and finish before the bound port is
+    // tracked and closed (review 460 #2921). Tuple `(listening, accepting)` guarantees the
+    // listener closes before `accepting` drops even if `run::service` fails to spawn.
+    let Some((accepting, listening)) = daemon.accepting_work.begin_with(daemon, listening) else {
+        return Ok(());
+    };
+    let bound = (listening, accepting);
     // cladefs: on `daemon`'s consolidated runtime, or under madsim a task (`super::run`, doc-24
     // step 12). An accept that fails for good, the listener's, stops the daemon, saying so (board
     // 8573).
     let serving = crate::run::service(daemon, "cladefsd peers", move || async move {
-        if let Err(err) = serve(listening, server).await {
+        let (listening, accepting) = bound;
+        if let Err(err) = serve(listening, server, Some(accepting)).await {
             log::error!("cladefsd: serving peers: {err}");
             std::process::exit(1);
         }
@@ -407,27 +416,58 @@ pub(super) fn line_on(daemon: &Daemon) -> Option<String> {
 /// (`super::run::accepting`): each connection with no delay, TCP's keepalives on, and pinged as a
 /// member's client pings it (board 8575); so many of each peer's address and of all
 /// ([`admitting`]).
-async fn serve(listening: Listening, server: Server) -> std::io::Result<()> {
+async fn serve(
+    listening: Listening,
+    server: Server,
+    accepting: Option<crate::drain::Doing>,
+) -> std::io::Result<()> {
     #[cfg(not(madsim))]
     {
-        let listener = tokio::net::TcpListener::from_std(listening)?;
+        let listener = match tokio::net::TcpListener::from_std(listening) {
+            Ok(listener) => listener,
+            Err(err) => {
+                drop(accepting);
+                return Err(err);
+            }
+        };
         let incoming = tonic::transport::server::TcpIncoming::from(listener)
             .with_nodelay(Some(true))
             .with_keepalive(Some(KEEPALIVE))
             .with_keepalive_interval(Some(KEEPALIVE));
-        serve_on(admitting(incoming, Arc::default()), server).await
+        serve_on_with(admitting(incoming, Arc::default()), server, accepting).await
     }
     #[cfg(madsim)]
     {
         let daemon = Arc::clone(&server.daemon);
-        if crate::drain::draining(&daemon) {
-            return Ok(());
-        }
-        let router = router(server)?;
-        tokio::select! {
-            served = router.serve(listening) => served.map_err(std::io::Error::other),
-            () = crate::drain::started(&daemon) => Ok(()),
-        }
+        let accepting = match accepting {
+            Some(guard) => {
+                if crate::drain::draining(&daemon) {
+                    drop(guard);
+                    return Ok(());
+                }
+                guard
+            }
+            None => match daemon.accepting_work.begin(&daemon) {
+                Some(guard) => guard,
+                None => return Ok(()),
+            },
+        };
+        let router = match router(server) {
+            Ok(router) => router,
+            Err(err) => {
+                drop(accepting);
+                return Err(err);
+            }
+        };
+        let res = {
+            let serving = router.serve(listening);
+            tokio::select! {
+                served = serving => served.map_err(std::io::Error::other),
+                () = crate::drain::started(&daemon) => Ok(()),
+            }
+        };
+        drop(accepting);
+        res
     }
 }
 
@@ -436,8 +476,8 @@ async fn serve(listening: Listening, server: Server) -> std::io::Result<()> {
 /// host lost without a word leaves no stream of appends, its task and its connection, for good.
 /// Each connection authenticated both ways by mutual TLS ([`Credentials`], board 8437) before any
 /// call of it is served, its streams [`STREAMS_MOST`] at most, each call's messages to what it
-/// needs ([`Limited`]), and its calls tracked for graceful drain (`control::Drained::peers`,
-/// board 5380).
+/// needs ([`Limited`]), and its calls tracked for graceful drain (`control::Drained`, board 5380,
+/// review 460 #2922).
 #[cfg(not(madsim))]
 fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
     let daemon = Arc::clone(&server.daemon);
@@ -452,8 +492,7 @@ fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
         .tls_config(credentials.server)
         .map_err(std::io::Error::other)?;
     // cladefs: its calls counted, traced, and drained on SIGTERM (boards 5380, 8565, 8569).
-    Ok(builder
-        .add_service(Served::new(crate::control::Drained::peers(&daemon, Limited::new(server)))))
+    Ok(builder.add_service(Served::new(Limited::new(&daemon, server))))
 }
 
 /// cladefs: the peer service of `server` under madsim, whose network has no TLS, nor limits of
@@ -465,26 +504,31 @@ fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
     let service = PeerServer::new(server)
         .max_decoding_message_size(MESSAGE_MOST)
         .max_encoding_message_size(MESSAGE_MOST);
+    // Keep `GetPart` cancellable inline; target migrations track `peers_work` in `to_the_end`
+    // (review 460 #2922).
     Ok(tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(CONNECT))
-        .add_service(Served::new(crate::control::Drained::peers(&daemon, service))))
+        .add_service(Served::new(crate::control::Drained::peers_cancellable(&daemon, service))))
 }
 
 /// cladefs: the peer service, each call's messages decoded to what it needs at most (board 8437):
 /// the service's one limit was 64 MiB, a fence's or a part's asking of that size decoded whole
-/// before it was refused. Each call goes to the service of its limit, by its path.
+/// before it was refused. Each call goes to the service of its limit, by its path, with `GetPart`
+/// kept cancellable inline while migration mutations detach via `Drained::peers` (review 460
+/// #2922).
 #[cfg(not(madsim))]
 #[derive(Clone)]
 struct Limited {
-    small: PeerServer<Server>,
-    file: PeerServer<Server>,
-    hand_over: PeerServer<Server>,
+    get_part: crate::control::Drained<PeerServer<Server>>,
+    small: crate::control::Drained<PeerServer<Server>>,
+    file: crate::control::Drained<PeerServer<Server>>,
+    hand_over: crate::control::Drained<PeerServer<Server>>,
 }
 
 #[cfg(not(madsim))]
 impl Limited {
-    fn new(server: Server) -> Self {
+    fn new(daemon: &Arc<Daemon>, server: Server) -> Self {
         let server = Arc::new(server);
         let limited = |most: usize| {
             PeerServer::from_arc(server.clone())
@@ -492,9 +536,10 @@ impl Limited {
                 .max_encoding_message_size(MESSAGE_MOST)
         };
         Self {
-            small: limited(SMALL_MOST),
-            file: limited(FILE_MOST),
-            hand_over: limited(HAND_OVER_MOST),
+            get_part: crate::control::Drained::peers_cancellable(daemon, limited(SMALL_MOST)),
+            small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
+            file: crate::control::Drained::peers(daemon, limited(FILE_MOST)),
+            hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
         }
     }
 }
@@ -508,11 +553,17 @@ impl tonic::server::NamedService for Limited {
 impl<B> tower::Service<tonic::codegen::http::Request<B>> for Limited
 where
     PeerServer<Server>: tower::Service<tonic::codegen::http::Request<B>>,
+    <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Future:
+        Send + 'static,
+    Result<
+        <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Response,
+        <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Error,
+    >: crate::control::Refusal + Send + 'static,
 {
     type Response =
         <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Response;
     type Error = <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Error;
-    type Future = <PeerServer<Server> as tower::Service<tonic::codegen::http::Request<B>>>::Future;
+    type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     /// Ready, as each service is, always.
     fn poll_ready(
@@ -524,6 +575,7 @@ where
 
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
         let service = match request.uri().path() {
+            "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
             "/cladefs.peer.v1.Peer/MigrateFile" => &mut self.file,
             "/cladefs.peer.v1.Peer/MigrateHandOver" => &mut self.hand_over,
             _ => &mut self.small,
@@ -786,43 +838,9 @@ fn admitting(
     })
 }
 
-/// Wraps the peer incoming connection stream with a `daemon.accepting_work` guard and a drain
-/// signal so that as soon as `daemon` begins draining, the inner listener is dropped (closing the
-/// socket) BEFORE `accepting_work` releases `drain_daemon`, even while tonic is still draining
-/// existing HTTP/2 connections (board 5380). Tuple field order `(stream, doing)` is load-bearing.
-#[cfg(not(madsim))]
-struct GuardedIncoming<S> {
-    live: Option<(S, crate::drain::Doing)>,
-    draining: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-}
-
-#[cfg(not(madsim))]
-impl<S: futures::Stream + Unpin> futures::Stream for GuardedIncoming<S> {
-    type Item = S::Item;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.live.is_none() {
-            return std::task::Poll::Ready(None);
-        }
-        if this.draining.as_mut().poll(cx).is_ready() {
-            drop(this.live.take());
-            return std::task::Poll::Ready(None);
-        }
-        let next = std::pin::Pin::new(&mut this.live.as_mut().unwrap().0).poll_next(cx);
-        if matches!(next, std::task::Poll::Ready(None)) {
-            drop(this.live.take());
-        }
-        next
-    }
-}
-
 /// cladefs: serves `server` to the connections `incoming` accepts (`super::run::accepting`): until
 /// `daemon` drains (board 5380) or accepting fails for good, whose error it returns.
-#[cfg(not(madsim))]
+#[cfg(all(test, not(madsim)))]
 async fn serve_on<IO>(
     incoming: impl futures::Stream<Item = std::io::Result<IO>> + Unpin + Send + 'static,
     server: Server,
@@ -835,22 +853,129 @@ where
         + Send
         + 'static,
 {
+    serve_on_with(incoming, server, None).await
+}
+
+/// Serves `server` over `incoming` with listener ownership detached into a dedicated accept task
+/// so that:
+/// 1. As soon as `daemon` drains, the accept task drops `incoming` (closing the listening socket)
+///    BEFORE releasing `accepting_work`, even while tonic is still draining active HTTP/2 RPCs
+///    (board 5380, review 460 #2920).
+/// 2. Fatal listener errors (`failed`) wake `serve_on_with` immediately via `fatal_rx` without
+///    waiting for in-flight RPCs on existing connections (review 460 #2923).
+#[cfg(not(madsim))]
+async fn serve_on_with<IO>(
+    incoming: impl futures::Stream<Item = std::io::Result<IO>> + Unpin + Send + 'static,
+    server: Server,
+    accepting: Option<crate::drain::Doing>,
+) -> std::io::Result<()>
+where
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+{
+    use futures::StreamExt as _;
+
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     let daemon = Arc::clone(&server.daemon);
-    let Some((accepting, incoming)) = daemon.accepting_work.begin_with(&daemon, incoming) else {
-        return Ok(());
+    let (accepting, incoming) = match accepting {
+        Some(guard) => {
+            if crate::drain::draining(&daemon) {
+                drop(incoming);
+                drop(guard);
+                return Ok(());
+            }
+            (guard, incoming)
+        }
+        None => match daemon.accepting_work.begin_with(&daemon, incoming) {
+            Some(pair) => pair,
+            None => return Ok(()),
+        },
+    };
+    let router = match router(server) {
+        Ok(router) => router,
+        Err(err) => {
+            drop(incoming);
+            drop(accepting);
+            return Err(err);
+        }
     };
     let failed = Arc::new(std::sync::OnceLock::new());
-    let stop_accept = Arc::clone(&daemon);
-    let accepted = GuardedIncoming {
-        live: Some((
-            Box::pin(crate::run::accepting("a peer's", incoming, failed.clone())),
-            accepting,
-        )),
-        draining: Box::pin(async move { crate::drain::started(&stop_accept).await }),
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<IO>>(64);
+    let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
+    let accept_daemon = Arc::clone(&daemon);
+    let accept_failed = Arc::clone(&failed);
+    let mut accept_task = AbortOnDrop(Some(tokio::spawn(async move {
+        let mut accepted =
+            Box::pin(crate::run::accepting("a peer's", incoming, accept_failed.clone()));
+        let mut draining = Box::pin(crate::drain::started(&accept_daemon));
+        let ended_by_drain = loop {
+            tokio::select! {
+                biased;
+                () = &mut draining => break true,
+                () = tx.closed() => break false,
+                item = accepted.next() => match item {
+                    Some(conn) => {
+                        tokio::select! {
+                            biased;
+                            () = &mut draining => break true,
+                            sent = tx.send(conn) => {
+                                if sent.is_err() {
+                                    break false;
+                                }
+                            }
+                        }
+                    }
+                    None => break false,
+                },
+            }
+        };
+        // Drop listener and channel sender BEFORE releasing `accepting_work` so the port is
+        // guaranteed unbound when `drain_daemon` observes `accepting_work == 0` (review 460 #2920).
+        drop(accepted);
+        drop(tx);
+        drop(accepting);
+        if !ended_by_drain && !crate::drain::draining(&accept_daemon) {
+            let err = accept_failed
+                .get()
+                .and_then(std::io::Error::raw_os_error)
+                .map(std::io::Error::from_raw_os_error)
+                .or_else(|| {
+                    accept_failed.get().map(|e| std::io::Error::new(e.kind(), e.to_string()))
+                })
+                .unwrap_or_else(|| std::io::Error::other("the peer listener ended"));
+            let _ = fatal_tx.send(err);
+        }
+    })));
+
+    let served = tokio::select! {
+        biased;
+        Ok(err) = fatal_rx => {
+            if let Some(handle) = accept_task.0.take() {
+                let _ = handle.await;
+            }
+            let original = Arc::into_inner(failed).and_then(std::sync::OnceLock::into_inner);
+            return Err(original.unwrap_or(err));
+        }
+        served = router.serve_with_incoming_shutdown(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            crate::drain::started(&daemon),
+        ) => served,
     };
-    let served = router(server)?
-        .serve_with_incoming_shutdown(accepted, crate::drain::started(&daemon))
-        .await;
+    if let Some(handle) = accept_task.0.take() {
+        let _ = handle.await;
+    }
     if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
         return Ok(());
     }

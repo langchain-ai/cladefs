@@ -286,14 +286,17 @@ fn stats_response(
 #[derive(Clone, Copy)]
 enum DrainWork {
     Calls,
-    Peers,
+    #[cfg(not(madsim))]
+    PeersDetached,
+    PeersCancellable,
 }
 
 /// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` (or
 /// `daemon.peers_work` for peer RPCs, board 5380) until they end, and refused (`UNAVAILABLE`) as
-/// `daemon` drains (TASK-141.4): each runs to its end in a task of its own, whether or not its
-/// caller waits for its answer, as the API promises (board 5599, [`crate::caller`]), so that what
-/// a call does is done once it ends, as none streams. The health service's calls are not, as its
+/// `daemon` drains (TASK-141.4). Mutating control/migration calls run to their end in a detached
+/// task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
+/// read-only `GetPart` peer calls (`peers_cancellable`) run inline so caller cancellation drops
+/// the fetch immediately (review 460 #2922). The health service's calls are not wrapped, as its
 /// watches never end.
 #[derive(Clone)]
 pub(super) struct Drained<S> {
@@ -307,8 +310,13 @@ impl<S> Drained<S> {
         Self { daemon: Arc::clone(daemon), work: DrainWork::Calls, inner }
     }
 
+    #[cfg(not(madsim))]
     pub(super) fn peers(daemon: &Arc<Daemon>, inner: S) -> Self {
-        Self { daemon: Arc::clone(daemon), work: DrainWork::Peers, inner }
+        Self { daemon: Arc::clone(daemon), work: DrainWork::PeersDetached, inner }
+    }
+
+    pub(super) fn peers_cancellable(daemon: &Arc<Daemon>, inner: S) -> Self {
+        Self { daemon: Arc::clone(daemon), work: DrainWork::PeersCancellable, inner }
     }
 }
 
@@ -318,7 +326,7 @@ impl<S: NamedService> NamedService for Drained<S> {
 
 /// cladefs: what a service answers a call it refuses with: tonic's, an HTTP response saying the
 /// status; madsim's tonic's, the status itself (TASK-685.13).
-trait Refusal {
+pub(super) trait Refusal {
     fn refused(status: Status) -> Self;
 }
 
@@ -355,18 +363,26 @@ where
     fn call(&mut self, request: Call) -> Self::Future {
         let counter = match self.work {
             DrainWork::Calls => &self.daemon.calls_work,
-            DrainWork::Peers => &self.daemon.peers_work,
+            #[cfg(not(madsim))]
+            DrainWork::PeersDetached => &self.daemon.peers_work,
+            DrainWork::PeersCancellable => &self.daemon.peers_work,
         };
         let Some(call) = counter.begin(&self.daemon) else {
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };
+        let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
+        if matches!(self.work, DrainWork::PeersCancellable) {
+            return Box::pin(async move {
+                let _call = call;
+                answered.await
+            });
+        }
         // cladefs: in a task of its own, which runs to its end, counted until then, whether or not
         // its caller waits for the answer (board 5599): a caller's deadline, or its stream reset,
         // drops what awaits it, which stops at whatever await it was in otherwise. Its span, the
         // one current as it is called (`grpc::Served`), current as the task runs, the parent of
         // what the call does (board 8569).
-        let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
         let detached = cladefs_core::caller::detached(async move {
             let answered = answered.await;
             drop(call);

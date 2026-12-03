@@ -1119,3 +1119,221 @@ async fn deferred_punches_survive_multiple_checkpoints_and_recover_on_reopen() {
         ckpt_clean.punch
     );
 }
+
+/// Review 460 #2925 & #2926:
+/// - Failing `file.sync()` after `file.punch()` must NOT retire the run from
+///   `LocalCheckpoint::punch`, so power loss before sync does not lose the punch intent.
+/// - Failing `dir.remove()` on a reaped segment must keep retrying the unlink on subsequent
+///   checkpoints until `dir.remove()` succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn punch_sync_failure_and_reap_unlink_failure_are_retried() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultFile {
+        inner: <MemDir as crate::Dir>::File,
+        fail_sync_seg: Arc<AtomicBool>,
+        is_segment: bool,
+    }
+
+    impl crate::File for FaultFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.inner.write_at(buf, offset)
+        }
+        fn sync(&self) -> io::Result<()> {
+            if self.is_segment && self.fail_sync_seg.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected segment sync failure"));
+            }
+            self.inner.sync()
+        }
+        fn size(&self) -> io::Result<u64> {
+            self.inner.size()
+        }
+        fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.inner.punch(offset, len)
+        }
+        fn allocated(&self) -> io::Result<u64> {
+            self.inner.allocated()
+        }
+    }
+
+    #[derive(Clone)]
+    struct FaultDir {
+        inner: MemDir,
+        fail_sync_seg: Arc<AtomicBool>,
+        fail_remove_seg: Arc<AtomicBool>,
+        sync_target: String,
+        open_sync_target: String,
+    }
+
+    impl crate::Dir for FaultDir {
+        type File = FaultFile;
+        fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            Ok(FaultFile {
+                inner: self.inner.create(path, data)?,
+                fail_sync_seg: Arc::clone(&self.fail_sync_seg),
+                is_segment: path == self.sync_target || path == self.open_sync_target,
+            })
+        }
+        fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            Ok(FaultFile {
+                inner: self.inner.open(path, data)?,
+                fail_sync_seg: Arc::clone(&self.fail_sync_seg),
+                is_segment: path == self.sync_target || path == self.open_sync_target,
+            })
+        }
+        fn create_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+        fn remove(&self, path: &str) -> io::Result<()> {
+            if path.starts_with(SEGMENTS) && self.fail_remove_seg.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected segment remove failure"));
+            }
+            self.inner.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.link(from, to)
+        }
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            self.inner.list(path)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.replace(path, bytes)
+        }
+        fn sync_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.sync_dir(path)
+        }
+        fn barrier(&self) -> io::Result<()> {
+            self.inner.barrier()
+        }
+    }
+
+    let inner = MemDir::new();
+    let fail_sync_seg = Arc::new(AtomicBool::new(false));
+    let fail_remove_seg = Arc::new(AtomicBool::new(false));
+    let seg0 = SegmentId { cell: CHILD.id, number: 0 };
+    let dir = FaultDir {
+        inner: inner.clone(),
+        fail_sync_seg: Arc::clone(&fail_sync_seg),
+        fail_remove_seg: Arc::clone(&fail_remove_seg),
+        sync_target: segment_path(seg0),
+        open_sync_target: open_segment_path(seg0),
+    };
+    make(&inner);
+
+    let options = Options { segment_size: 4 * BLOCK as u64, ..Options::default() };
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let cell = recovering.open_ephemeral(options.clone(), opening).unwrap();
+    cell.made().unwrap();
+
+    // Write 8 segments (extents 0..32) so segment 0 (extents 0..4) and segment 1 (extents 4..8)
+    // are covered by the first checkpoint.
+    for sequence in 0..32 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert!(numbers(&inner, SEGMENTS).contains(&0));
+    assert!(numbers(&inner, SEGMENTS).contains(&1));
+
+    // #2925: fail `file.sync()` on closed segments, then free extent 1 (in segment 0) and advance
+    // through two checkpoints. `punch()` succeeds in-memory, but `sync()` fails, so the run must
+    // remain in `LocalCheckpoint::punch` instead of retiring.
+    fail_sync_seg.store(true, Ordering::Release);
+    cell.free(own(1)).unwrap();
+    cell.commit(None).await.unwrap();
+    for sequence in 32..96 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    let ckpt = LocalCheckpoint::read(&inner).unwrap();
+    assert!(
+        ckpt.punch.iter().any(|&(seg, _, len)| seg == 0 && len == BLOCK as u64),
+        "unsynced punch must remain in LocalCheckpoint::punch: {:?}",
+        ckpt.punch
+    );
+
+    // Unblock `file.sync()` and advance one checkpoint -> punch syncs and retires cleanly.
+    fail_sync_seg.store(false, Ordering::Release);
+    for sequence in 96..128 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    // One more checkpoint after the sync succeeded sees the run cleared from `punch`.
+    for sequence in 128..160 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    let ckpt = LocalCheckpoint::read(&inner).unwrap();
+    assert!(
+        ckpt.punch.is_empty(),
+        "synced punch must be cleared from later checkpoints: {:?}",
+        ckpt.punch
+    );
+
+    // #2926: fail `dir.remove()` on segments, free all four extents of segment 1 so it is reaped
+    // by `Segments::reap()`, and advance through a checkpoint. Segment 1 stays on disk because
+    // remove failed.
+    fail_remove_seg.store(true, Ordering::Release);
+    for sequence in 4..8 {
+        cell.free(own(sequence)).unwrap();
+    }
+    cell.commit(None).await.unwrap();
+    for sequence in 160..192 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert!(
+        numbers(&inner, SEGMENTS).contains(&1),
+        "segment 1 must remain on disk while remove fails"
+    );
+
+    // Unblock `dir.remove()` and run one more checkpoint: `pending_unlinks` must retry and remove
+    // segment 1 even though `Segments::reap()` already dropped it on the prior checkpoint.
+    fail_remove_seg.store(false, Ordering::Release);
+    for sequence in 192..224 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert!(
+        !numbers(&inner, SEGMENTS).contains(&1),
+        "segment 1 must be unlinked on the next checkpoint once remove succeeds"
+    );
+}
+
+/// Review 460 #2927 & #2928:
+/// - `reconcile_punches` coalesces adjacent/overlapping runs and subtracts durable punches cleanly.
+/// - `LocalCheckpoint::write` refuses to publish a checkpoint larger than
+///   `MAX_LOCAL_CHECKPOINT_BYTES`, leaving the prior durable checkpoint intact on disk.
+#[test]
+fn punch_coalescing_and_checkpoint_size_limit() {
+    let pending =
+        vec![(0, 0, 4096), (0, 4096, 4096), (0, 8192, 4096), (0, 20480, 4096), (1, 4096, 8192)];
+    let mut punched = BTreeSet::new();
+    // Partial punch covering middle of coalesced 0..12288, plus an uncovered run at 40960.
+    punched.insert((0, 4096, 4096));
+    punched.insert((0, 40960, 4096));
+
+    let (remaining, consumed) = reconcile_punches(pending, &punched);
+    assert_eq!(
+        remaining.into_iter().collect::<Vec<_>>(),
+        vec![(0, 0, 4096), (0, 8192, 4096), (0, 20480, 4096), (1, 4096, 8192)]
+    );
+    assert_eq!(consumed, vec![(0, 4096, 4096)]);
+
+    // Oversized checkpoint must be rejected before `dir.replace`, preserving the existing file.
+    let dir = MemDir::new();
+    make(&dir);
+    let before = LocalCheckpoint::read(&dir).unwrap();
+    let mut huge = before.clone();
+    huge.root = Some(vec![0xAB; crate::MAX_LOCAL_CHECKPOINT_BYTES as usize + 1]);
+    let err = huge
+        .write(&dir, bucket_cell::testing::encrypting(CHILD))
+        .expect_err("checkpoint exceeding MAX_LOCAL_CHECKPOINT_BYTES must fail before replace");
+    assert!(format!("{err:#}").contains("exceeds limit"), "unexpected error: {err:#}");
+    assert_eq!(
+        LocalCheckpoint::read(&dir).unwrap(),
+        before,
+        "failed oversized checkpoint write must not clobber the prior local-checkpoint"
+    );
+}

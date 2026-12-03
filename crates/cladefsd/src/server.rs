@@ -2049,8 +2049,12 @@ impl Connection {
         // holds one reply of mappings (TASK-546): asked for at once, each of a window's most is
         // past the credit with another. `WINDOW` also takes this turn so a pipelined `MAPPINGS`
         // cannot be admitted with a 0-byte charge before `WINDOW` installs `peer.mappings`
-        // (board 5392).
+        // (board 5392). `F_DISK` `MAPPINGS` carries no mappings payload and may await
+        // `DISK_DIRTY_ACK` on this receiver, so `F_DISK` skips this semaphore to prevent a
+        // concurrent `WINDOW` from blocking the receiver (review 460 #2924).
         let mappings = match header.kind {
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            MAPPINGS | WINDOW if self.is_disk() => None,
             MAPPINGS | WINDOW => Some(self.mappings_turn().await?),
             _ => None,
         };
