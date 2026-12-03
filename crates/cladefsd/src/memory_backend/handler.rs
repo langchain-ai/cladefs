@@ -373,6 +373,11 @@ pub struct Limits {
     /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window before cold clean
     /// nodes are reclaimed back to `Entry::Lazy` after a commit.
     pub disk_private_bytes: u64,
+    /// When `true` (the production default when `disk_private_bytes > 0`), `reclaim_disk_private`
+    /// waits for host or VM-cgroup memory pressure before reclaiming clean private DAX pages down
+    /// to `disk_private_bytes`. When `false` (e.g. `disk_private_bytes == 0` or failpoint/unit
+    /// tests), reclaim enforces `disk_private_bytes` unconditionally (board 15816).
+    pub disk_private_reclaim_on_pressure: bool,
     /// Optional per-batch node cap override for testing multi-batch `reclaim_disk_private`
     /// without allocating >128 MiB in a unit test (board 15796).
     #[cfg(test)]
@@ -382,17 +387,18 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         #[cfg(feature = "failpoints")]
-        let disk_private_bytes = std::env::var("CLADEFS_DISK_PRIVATE_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_DISK_PRIVATE_BYTES);
+        let env_override =
+            std::env::var("CLADEFS_DISK_PRIVATE_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
         #[cfg(not(feature = "failpoints"))]
-        let disk_private_bytes = DEFAULT_DISK_PRIVATE_BYTES;
+        let env_override: Option<u64> = None;
+        let disk_private_bytes = env_override.unwrap_or(DEFAULT_DISK_PRIVATE_BYTES);
+        let disk_private_reclaim_on_pressure = env_override.is_none() && disk_private_bytes > 0;
         Self {
             connect: Duration::from_secs(60),
             persist: Duration::from_secs(120),
             mappings: Budget::host(),
             disk_private_bytes,
+            disk_private_reclaim_on_pressure,
             #[cfg(test)]
             reclaim_batch_nodes: None,
         }
@@ -1005,6 +1011,11 @@ struct Disk {
     /// Monotonic commit generation for LRU ordering of `node_last_gen`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     commit_gen: u64,
+    /// Set to `true` when direct `CommitVqWorker` fast-path commits enqueue writes without passing
+    /// through `commit_disk_at`, so idle pressure reclaim in `Vm::run` still selects disks whose
+    /// commits stayed exclusively on the fast path (board 15816, review 461 #2933).
+    #[cfg(target_os = "linux")]
+    vq_fast_committed: Arc<AtomicBool>,
     /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
     /// faults on unmaterialized nodes see zeros without flushing `blocks` (review 265 finding
     /// 1462).
@@ -1679,6 +1690,9 @@ struct VqDiskState {
     /// True when `reclaim_disk_private` still has private pages above `target` to drain
     /// (board 15790).
     reclaim_backlog: bool,
+    /// Shared flag set by `CommitVqWorker` on `Plan::Fast` enqueues so idle pressure reclaim
+    /// detects fast-path-only disks (review 461 #2933).
+    vq_fast_committed: Arc<AtomicBool>,
     flush: Arc<FlushShared>,
 }
 
@@ -1710,6 +1724,26 @@ struct VqSlowCommit {
     answer: mpsc::SyncSender<Result<(), Errno>>,
 }
 
+/// Error returned by [`VqWorkerCtrl::Detach`], distinguishing a peer VMM that has already exited
+/// from a genuine ring/protocol failure on a live VM (board 15816).
+#[cfg(target_os = "linux")]
+enum VqDetachError {
+    PeerExited,
+    Broken(String),
+}
+
+/// Outcome of [`Vm::revoke_commit_queue`] (board 15816).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevokeOutcome {
+    /// No queue was attached, or the queue detached cleanly and its indices were preserved.
+    Clean,
+    /// The VMM process has already exited; the worker was stopped cleanly without failing teardown.
+    PeerExited,
+    /// Revocation failed while the VMM was still alive; `vq_broken` is set.
+    Failed,
+}
+
 /// Control messages sent from `Vm` to a per-queue `CommitVqWorker` thread.
 #[cfg(target_os = "linux")]
 enum VqWorkerCtrl {
@@ -1720,7 +1754,7 @@ enum VqWorkerCtrl {
     Sync { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), String>> },
     /// Drain all currently available ring entries, report
     /// `(next_avail, next_used, dirty_pages, dirty_all)`, and exit the worker thread.
-    Detach { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), String>> },
+    Detach { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), VqDetachError>> },
     /// Exit immediately without draining (used on `DetachDisk` revoke and `Vm::drop`).
     Stop,
 }
@@ -1766,6 +1800,10 @@ impl CommitQueueHandle {
         }
         let _ = self.ctrl_tx.send(VqWorkerCtrl::Stop);
         self.ctrl_bell.ring();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 }
 
@@ -2129,6 +2167,15 @@ struct Vm {
     budget: Budget,
     /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
     disk_private_bytes: u64,
+    /// Whether `reclaim_disk_private` waits for host/cgroup memory pressure before reclaiming down
+    /// to `disk_private_bytes` (board 15816).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    disk_private_reclaim_on_pressure: bool,
+    /// Bounded-age cache of `governor::pid_cgroup_pressured(self.peer.pid())` (250 ms TTL) so
+    /// commit/idle loops do not resample `/proc/<pid>/cgroup` + cgroupfs on every tick (review
+    /// 461 #2935).
+    #[cfg(target_os = "linux")]
+    cgroup_pressure_cache: Option<(Instant, bool)>,
     /// Optional per-batch node cap override for unit-testing multi-batch reclaim (board 15796).
     #[cfg(test)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
@@ -2366,6 +2413,9 @@ impl Vm {
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
             disk_private_bytes: limits.disk_private_bytes,
+            disk_private_reclaim_on_pressure: limits.disk_private_reclaim_on_pressure,
+            #[cfg(target_os = "linux")]
+            cgroup_pressure_cache: None,
             #[cfg(test)]
             reclaim_batch_nodes: limits.reclaim_batch_nodes,
             over_budget: false,
@@ -2825,6 +2875,8 @@ impl Vm {
             #[cfg(target_os = "linux")]
             committed_bytes_since_rss_scan: 0,
             commit_gen: 0,
+            #[cfg(target_os = "linux")]
+            vq_fast_committed: Arc::new(AtomicBool::new(false)),
             pending_discards: Vec::new(),
             failed: false,
             lookahead: DiskLookahead::default(),
@@ -3487,6 +3539,32 @@ impl Vm {
         self.harvest_disk_outcomes(index)
     }
 
+    /// Drains all queued and in-flight async commits for disk region `index` WITHOUT servicing
+    /// `userfaultfd` or `pending_faults`, used when the VMM peer process has already exited during
+    /// `detach_disk` (board 15816, review 461 #2942).
+    #[cfg(target_os = "linux")]
+    fn drain_disk_no_uffd(&mut self, index: usize) -> Result<(), String> {
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return Ok(());
+        };
+        let Some(worker) = self.committer.as_ref() else {
+            return Ok(());
+        };
+        let shared = worker.flush.clone();
+        wait_for_flush_with(
+            &shared,
+            |s| {
+                s.in_flight != Some(disk_id)
+                    && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
+            },
+            |bell| {
+                let _ = bell.wait(100);
+                Ok(())
+            },
+        )?;
+        self.harvest_disk_outcomes(index)
+    }
+
     /// Drains all queued and in-flight async commits across every attached disk (while serving
     /// `userfaultfd` faults) and harvests their outcomes.
     #[cfg(target_os = "linux")]
@@ -3561,6 +3639,28 @@ impl Vm {
         (kept, dropped)
     }
 
+    /// Whether host memory or this VM's own cgroup is currently under memory pressure warranting
+    /// `F_DISK` private-page reclaim (board 15816).
+    #[cfg(target_os = "linux")]
+    fn disk_private_reclaim_pressured(&mut self) -> bool {
+        if crate::governor::disk_reclaim_pressured_on(self.tenant.daemon()) {
+            return true;
+        }
+        if self.peer.is_self() {
+            return false;
+        }
+        const CGROUP_PRESSURE_TTL: Duration = Duration::from_millis(250);
+        let now = Instant::now();
+        if let Some((at, pressured)) = self.cgroup_pressure_cache
+            && now.saturating_duration_since(at) < CGROUP_PRESSURE_TTL
+        {
+            return pressured;
+        }
+        let pressured = crate::governor::pid_cgroup_pressured(self.peer.pid());
+        self.cgroup_pressure_cache = Some((now, pressured));
+        pressured
+    }
+
     /// Measures actual private anonymous RSS in disk region `index` via `PAGEMAP_SCAN` (accounting
     /// for 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores) and reclaims the coldest
     /// clean private nodes back to `Entry::Lazy` atomically when RSS exceeds
@@ -3583,6 +3683,16 @@ impl Vm {
                 disk.commit_gen,
             )
         };
+        if self.disk_private_reclaim_on_pressure
+            && budget_pages > 0
+            && !self.disk_private_reclaim_pressured()
+        {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.reclaim_backlog = false;
+            }
+            self.refresh_vq_fast_path(index);
+            return Ok(());
+        }
         let priv_runs = self.scan_materialized_private(index, disk_size)?;
         let mut total_private_pages = 0u64;
         let mut node_pages: HashMap<u64, u64> = HashMap::new();
@@ -3600,6 +3710,9 @@ impl Vm {
         if total_private_pages <= budget_pages {
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.reclaim_backlog = false;
+                if total_private_pages == 0 {
+                    disk.vq_fast_committed.store(false, Ordering::Release);
+                }
             }
             self.refresh_vq_fast_path(index);
             return Ok(());
@@ -4203,13 +4316,50 @@ impl Vm {
         #[cfg(all(test, target_os = "linux"))]
         let mut active_after_fence = false;
         #[cfg(target_os = "linux")]
-        {
-            self.revoke_commit_queue(index);
-            if self.vq_broken.load(Ordering::Acquire) {
-                return Err("commit queue revocation failed".into());
-            }
-            if !self.drain_inflight_faults()? {
-                return Ok(Err(Errno::EIO));
+        let mut peer_exited = {
+            let mut peer_exited = match self.revoke_commit_queue(index) {
+                RevokeOutcome::Failed => {
+                    return Err("commit queue revocation failed".into());
+                }
+                RevokeOutcome::PeerExited => true,
+                RevokeOutcome::Clean => {
+                    if self.vq_broken.load(Ordering::Acquire) {
+                        return Err("commit queue revocation failed".into());
+                    }
+                    self.peer.has_exited()
+                }
+            };
+            if peer_exited {
+                // Set `gone` for every confirmed peer exit, even when no direct commit queue was
+                // attached (review 462 #2947), and abort + join cold fault tasks and discard
+                // queued `ColdOutcome` leases before replying (review 462 #2946).
+                self.gone.store(true, Ordering::Release);
+                self.abort_and_drain_cold_faults();
+            } else {
+                match self.drain_inflight_faults() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.peer.has_exited() {
+                            peer_exited = true;
+                            self.gone.store(true, Ordering::Release);
+                            self.abort_and_drain_cold_faults();
+                        } else {
+                            return Ok(Err(Errno::EIO));
+                        }
+                    }
+                    Err(err) => {
+                        // A UFFD copy/wake error caused by the peer exiting mid-drain switches to
+                        // dead-peer local teardown instead of failing before dropping Disk
+                        // (review 462 #2945).
+                        if self.peer.has_exited() {
+                            peer_exited = true;
+                            self.gone.store(true, Ordering::Release);
+                            self.abort_and_drain_cold_faults();
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
             if let Some(disk) = self.regions[index].disk_mut() {
                 let active = disk.stop_and_wait_lookahead();
@@ -4220,17 +4370,64 @@ impl Vm {
                 #[cfg(not(test))]
                 let _ = active;
             }
+            if !peer_exited && self.peer.has_exited() {
+                peer_exited = true;
+                self.gone.store(true, Ordering::Release);
+                self.abort_and_drain_cold_faults();
+            }
             let disk_id = self.regions[index].disk().map(|d| d.id);
-            self.drain_disk(index)?;
+            if peer_exited {
+                // Clear stale queued guest faults and drain the local flush worker without
+                // servicing UFFD against a dead process (review 461 #2942).
+                self.pending_faults.clear();
+                self.drain_disk_no_uffd(index)?;
+            } else if let Err(err) = self.drain_disk(index) {
+                // If the peer exited mid-flush while `drain_disk` serviced UFFD faults, drop
+                // queued faults and finish draining the local flush worker without UFFD so genuine
+                // flush worker errors are preserved while dead-peer fault errors do not abort
+                // teardown (review 462 #2945).
+                if self.peer.has_exited() {
+                    peer_exited = true;
+                    self.gone.store(true, Ordering::Release);
+                    self.pending_faults.clear();
+                    self.drain_disk_no_uffd(index)?;
+                } else {
+                    return Err(err);
+                }
+            }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }
-        }
+            peer_exited
+        };
         let window_len = self.regions[index].described.size as u64;
-        let entries = vec![Entry::None { offset: 0, len: window_len }];
-        drop(self.lay_out(index, &entries));
-        self.send_map(index, entries, &[])?;
+        #[cfg(target_os = "linux")]
+        {
+            if !peer_exited && self.peer.has_exited() {
+                peer_exited = true;
+                self.gone.store(true, Ordering::Release);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let skip_send_map = peer_exited;
+        #[cfg(not(target_os = "linux"))]
+        let skip_send_map = false;
+        if !skip_send_map {
+            let entries = vec![Entry::None { offset: 0, len: window_len }];
+            drop(self.lay_out(index, &entries));
+            if let Err(err) = self.send_map(index, entries, &[]) {
+                #[cfg(target_os = "linux")]
+                if self.peer.has_exited() {
+                    peer_exited = true;
+                    self.gone.store(true, Ordering::Release);
+                } else {
+                    return Err(err);
+                }
+                #[cfg(not(target_os = "linux"))]
+                return Err(err);
+            }
+        }
         let region = &mut self.regions[index];
         region.kind = RegionKind::Unattached;
         region.pieces.clear();
@@ -4244,7 +4441,8 @@ impl Vm {
         {
             let base = self.regions[index].described.base_host_virt_addr;
             self.pending_faults.retain(|fault| !(base..base + window_len).contains(&fault.address));
-            if window_len > 0
+            if !peer_exited
+                && window_len > 0
                 && let Filling::Faults(uffd) = &self.filling
             {
                 let _ = uffd.wake(base, window_len);
@@ -4310,6 +4508,7 @@ impl Vm {
                 lazy_ranges: disk.lazy_ranges.clone(),
                 fast_allowed,
                 reclaim_backlog: disk.reclaim_backlog,
+                vq_fast_committed: disk.vq_fast_committed.clone(),
                 flush,
             })
         }))
@@ -4430,29 +4629,56 @@ impl Vm {
         }
     }
 
+    /// Stops and joins a `CommitQueueHandle` for an already-exited peer while draining any
+    /// in-flight `vq_slow_rx` requests so a worker blocked on `ans_rx.recv()` unblocks and exits
+    /// cleanly before `CommitQueueHandle::drop` runs (review 461 #2939).
+    #[cfg(target_os = "linux")]
+    fn join_stopped_commit_queue(&mut self, mut handle: CommitQueueHandle, region_index: usize) {
+        handle.signal_stop();
+        let deadline = Instant::now() + ANSWER;
+        while !handle.is_finished() && Instant::now() < deadline {
+            while let Ok(slow) = self.vq_slow_rx.try_recv() {
+                let err =
+                    if slow.region_index == region_index { Errno::EINVAL } else { Errno::EIO };
+                let _ = slow.answer.send(Err(err));
+            }
+            let _ = handle.reply_bell.wait(2);
+        }
+        while let Ok(slow) = self.vq_slow_rx.try_recv() {
+            let err = if slow.region_index == region_index { Errno::EINVAL } else { Errno::EIO };
+            let _ = slow.answer.send(Err(err));
+        }
+        drop(handle);
+    }
+
     /// Permanently revokes and stops any commit queue attached to `region_index` (called on
     /// `DetachDisk` or queue replacement), preserving its final ring indices and dirty response
     /// pages in `revoked_commit_queues` so a later VMM `SyncCommitQueue`/`DetachCommitQueue`
     /// never sees fabricated zero indices. Drains both `pending_faults`/`uffd` and `vq_slow_rx`
     /// while waiting so revocation can never deadlock.
     #[cfg(target_os = "linux")]
-    fn revoke_commit_queue(&mut self, region_index: usize) {
+    fn revoke_commit_queue(&mut self, region_index: usize) -> RevokeOutcome {
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
         else {
-            return;
+            return RevokeOutcome::Clean;
         };
-        let mut handle = self.commit_queues.remove(q_idx);
+        let handle = self.commit_queues.remove(q_idx);
         {
             let mut fp = handle.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
             fp.revoked = true;
             fp.active = None;
             fp.epoch = fp.epoch.wrapping_add(1);
         }
+        if self.peer.has_exited() {
+            self.join_stopped_commit_queue(handle, region_index);
+            return RevokeOutcome::PeerExited;
+        }
+        let mut handle = handle;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let sent = handle.ctrl_tx.send(VqWorkerCtrl::Detach { reply: reply_tx }).is_ok();
         handle.ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
-        let mut reply: Option<Result<(u16, u16, Vec<u64>, bool), String>> = None;
+        let mut reply: Option<Result<(u16, u16, Vec<u64>, bool), VqDetachError>> = None;
         if sent {
             loop {
                 match reply_rx.try_recv() {
@@ -4524,11 +4750,26 @@ impl Vm {
                     entry.2.extend(dirty_pages);
                 }
                 drop(handle);
+                RevokeOutcome::Clean
             }
-            _ => {
+            Some(Err(VqDetachError::PeerExited)) => {
+                self.join_stopped_commit_queue(handle, region_index);
+                RevokeOutcome::PeerExited
+            }
+            other if self.peer.has_exited() => {
+                let _ = other;
+                self.join_stopped_commit_queue(handle, region_index);
+                RevokeOutcome::PeerExited
+            }
+            other => {
+                let reason = match other {
+                    Some(Err(VqDetachError::Broken(err))) => err,
+                    None => "worker exited or timed out without replying".to_owned(),
+                    Some(Ok(_)) | Some(Err(VqDetachError::PeerExited)) => unreachable!(),
+                };
                 log::error!(
                     "cladefsd: revoked commit queue on region {region_index} ({:?}) did not \
-                     detach cleanly",
+                     detach cleanly: {reason}",
                     handle.device
                 );
                 self.failed_commit_queues.insert(handle.device.clone());
@@ -4537,6 +4778,7 @@ impl Vm {
                 self.quiesce_commit_queue_publish(&handle);
                 let _ = handle.thread.take();
                 self.vq_broken.store(true, Ordering::Release);
+                RevokeOutcome::Failed
             }
         }
     }
@@ -4884,7 +5126,11 @@ impl Vm {
                 self.failed_commit_queues.insert(device.to_owned());
                 handle.stopped = true;
                 drop(handle);
-                Ok(Err(err))
+                let msg = match err {
+                    VqDetachError::PeerExited => "peer process exited".to_owned(),
+                    VqDetachError::Broken(msg) => msg,
+                };
+                Ok(Err(msg))
             }
             Err(err) => {
                 self.failed_commit_queues.insert(device.to_owned());
@@ -4963,9 +5209,19 @@ impl Vm {
         validate_and_prepare_eventfd(&call_fd, "call_fd")?;
 
         // Replace any prior queue on this region cleanly.
-        self.revoke_commit_queue(region_index);
-        if self.vq_broken.load(Ordering::Acquire) {
-            return Err(format!("replacing prior commit queue for {device:?} failed"));
+        match self.revoke_commit_queue(region_index) {
+            RevokeOutcome::Clean => {
+                if self.vq_broken.load(Ordering::Acquire) {
+                    return Err(format!("replacing prior commit queue for {device:?} failed"));
+                }
+            }
+            RevokeOutcome::PeerExited => {
+                self.gone.store(true, Ordering::Release);
+                return Ok(());
+            }
+            RevokeOutcome::Failed => {
+                return Err(format!("replacing prior commit queue for {device:?} failed"));
+            }
         }
 
         // Ensure the persistent `CommitWorker` is spawned and build the initial disk fast-path
@@ -4993,6 +5249,8 @@ impl Vm {
         let worker_cfg = CommitVqWorkerConfig {
             region_index,
             peer,
+            daemon: Arc::clone(self.tenant.daemon()),
+            reclaim_on_pressure: self.disk_private_reclaim_on_pressure,
             ram_spans,
             kick_fd,
             call_fd,
@@ -5287,6 +5545,36 @@ impl Vm {
                     }
                 }
                 continue;
+            }
+            // Proactive idle-VM reclaim under host/cgroup pressure (board 15816): check disk
+            // eligibility (including fast-path-only VQ disks; review 461 #2933) BEFORE sampling
+            // host/cgroup pressure (review 461 #2935) so idle VMs with nothing due do zero procfs
+            // I/O, while idle VMs holding clean private DAX pages reclaim promptly once pressure
+            // arrives.
+            #[cfg(target_os = "linux")]
+            if self.disk_private_reclaim_on_pressure {
+                let due_disk = self.regions.iter().enumerate().find_map(|(idx, r)| {
+                    let disk = r.disk()?;
+                    (!disk.failed
+                        && (disk.commit_gen > 0 || disk.vq_fast_committed.load(Ordering::Acquire))
+                        && disk.private_budget_pages > 0
+                        && disk.rss_scan_due())
+                    .then_some(idx)
+                });
+                if let Some(index) = due_disk {
+                    if self.disk_private_reclaim_pressured() {
+                        self.pause_commit_queue(index)?;
+                        let res = self.reclaim_disk_private(index);
+                        self.resume_commit_queue(index);
+                        res?;
+                        continue;
+                    } else if let Some(disk) = self.regions[index].disk_mut() {
+                        // Advance the scan cadence when the host/cgroup is unpressured so healthy
+                        // idle VMs only re-check pressure once per `rss_scan_interval()` instead
+                        // of every 250 ms cache TTL (review 462 #2951).
+                        disk.last_rss_scan = Some(Instant::now());
+                    }
+                }
             }
             // All queues empty: block until a fault or bell wakeup arrives.
             let _ = self.wait_timeout(100)?;
@@ -6900,6 +7188,7 @@ impl Vm {
         let ps = page_size();
         let region = &self.regions[index];
         let allow_ahead = region.disk().is_none_or(|d| d.lookahead.window > 0);
+        let allow_local_ahead = crate::governor::lookahead_allowed_on(self.tenant.daemon());
         let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
         let mut fetches = Vec::new();
         for &(offset, len) in ranges {
@@ -6927,6 +7216,8 @@ impl Vm {
                     if !present && seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
                         fetches.push(if allow_ahead {
                             piece.cached.clone().bring_in(page)
+                        } else if allow_local_ahead {
+                            piece.cached.clone().bring_in_local_ahead(page)
                         } else {
                             piece.cached.clone().bring_in_exact(page)
                         });
@@ -6951,6 +7242,7 @@ impl Vm {
         let ps = page_size();
         let region = &self.regions[index];
         let allow_ahead = region.disk().is_none_or(|d| d.lookahead.window > 0);
+        let allow_local_ahead = crate::governor::lookahead_allowed_on(self.tenant.daemon());
         let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
         let mut fetches = Vec::new();
         for &(offset, len) in ranges {
@@ -6972,6 +7264,8 @@ impl Vm {
                     if seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
                         fetches.push(if allow_ahead {
                             piece.cached.clone().bring_in(page)
+                        } else if allow_local_ahead {
+                            piece.cached.clone().bring_in_local_ahead(page)
                         } else {
                             piece.cached.clone().bring_in_exact(page)
                         });
@@ -8343,6 +8637,35 @@ impl Vm {
         self.deferred_cold_faults.clear();
     }
 
+    /// Aborts every in-flight cold fault task, awaits their cancellation so held `CellBlocks` /
+    /// `OpenCell` references drop, and drains any already-queued `ColdOutcome` results (whose
+    /// `PinnedLease` holds `AsyncCell`) from `cold_done_rx` before `detach_disk` replies (review
+    /// 462 #2946).
+    #[cfg(target_os = "linux")]
+    fn abort_and_drain_cold_faults(&mut self) {
+        self.cold_cancelled.store(true, Ordering::Release);
+        let mut handles = Vec::new();
+        if !self.inflight_faults.is_empty() {
+            let count = self.inflight_faults.len() as u64;
+            for (_, pending) in self.inflight_faults.drain() {
+                pending.handle.abort();
+                handles.push(pending.handle);
+            }
+            crate::metrics::dec_uffd_faults_in_flight(count);
+            #[cfg(test)]
+            self.sync_vm_inflight_test_hook();
+        }
+        if !handles.is_empty() {
+            self.runtime.block_on(async {
+                for handle in handles {
+                    let _ = handle.await;
+                }
+            });
+        }
+        while self.cold_done_rx.try_recv().is_ok() {}
+        self.deferred_cold_faults.clear();
+    }
+
     /// Board 15654: non-blocking radix-tree metadata pre-warmer launched on `attach_disk`.
     /// Walks committed non-hole tree nodes (up to 2,048 leaves) reading ONLY blocks already
     /// resident in `ExtentCache` RAM (`try_extent_for_list_hot` + `try_read_present`), issuing
@@ -9152,6 +9475,7 @@ async fn prepare_node_listing(
         }
     }
     listing.coalesce_entries();
+    let allow_local_ahead = crate::governor::lookahead_allowed_on(tenant.daemon());
     let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
     let mut fetches = Vec::new();
     for (_, piece) in &listing.pieces {
@@ -9168,6 +9492,8 @@ async fn prepare_node_listing(
             if !present && seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
                 fetches.push(if allow_ahead {
                     piece.cached.clone().bring_in(page)
+                } else if allow_local_ahead {
+                    piece.cached.clone().bring_in_local_ahead(page)
                 } else {
                     piece.cached.clone().bring_in_exact(page)
                 });
@@ -11586,7 +11912,7 @@ fn verify_reclaim_candidates(
                     .map_err(|err| format!("reading reclaim {seg_start:#x}: {err}"))?;
                 let off = seg_start - base;
                 let read = blocks
-                    .read(off, &mut committed_buf[..len])
+                    .read_no_fill(off, &mut committed_buf[..len])
                     .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
                 zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
                 if read != len || live_buf[..len] != committed_buf[..len] {
@@ -12001,6 +12327,8 @@ fn signal_eventfd_nonblocking(fd: RawFd) -> Result<(), String> {
 struct CommitVqWorkerConfig {
     region_index: usize,
     peer: Peer,
+    daemon: Arc<crate::Daemon>,
+    reclaim_on_pressure: bool,
     ram_spans: Vec<RamSpan>,
     kick_fd: File,
     call_fd: File,
@@ -12088,11 +12416,21 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     let mut dirty_all = false;
     let mut last_resp_page: Option<u64> = None;
     let mut last_reclaim_tick = Instant::now();
+    let mut last_reclaim_backlog = false;
+    let mut cgroup_pressure_cache: Option<(Instant, bool)> = None;
     let mut vq_fast_bytes_since_reclaim: u64 = 0;
-    let mut broken_err: Option<String> = None;
+    let mut broken_err: Option<VqDetachError> = None;
     let mut pending_durable: std::collections::VecDeque<PendingVqCompletion> =
         std::collections::VecDeque::new();
     let mut cached_vq_bell: Option<(usize, Arc<Bell>)> = None;
+
+    let peer_io_err = |peer: &Peer, context: &str, err: std::io::Error| -> VqDetachError {
+        if err.raw_os_error() == Some(libc::ESRCH) || peer.has_exited() {
+            VqDetachError::PeerExited
+        } else {
+            VqDetachError::Broken(format!("{context}: {err}"))
+        }
+    };
 
     let write_vq_completion = |cfg: &mut CommitVqWorkerConfig,
                                dirty_resp_pages: &mut BTreeSet<u64>,
@@ -12101,10 +12439,12 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                head: u16,
                                status: u32,
                                resp_info: Option<(u64, u64)>|
-     -> Result<(), String> {
+     -> Result<(), VqDetachError> {
         let publish_stopped = cfg.publish_gate.lock().unwrap_or_else(PoisonError::into_inner);
         if *publish_stopped || cfg.stop_flag.load(Ordering::Acquire) {
-            return Err("commit queue stopped before publishing completion".into());
+            return Err(VqDetachError::Broken(
+                "commit queue stopped before publishing completion".into(),
+            ));
         }
         let used_slot = u64::from(cfg.next_used % cfg.size);
         let used_elem_hva = cfg.used_hva + 4 + used_slot * 8;
@@ -12143,35 +12483,51 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             }
             cfg.peer
                 .write_mem(resp_hva, &status.to_le_bytes())
-                .map_err(|err| format!("writing commit queue response: {err}"))?;
+                .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue response", err))?;
         }
         cfg.peer
             .write_mem(used_elem_hva, &elem_bytes)
-            .map_err(|err| format!("writing commit queue used elem: {err}"))?;
+            .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue used elem", err))?;
         if cfg.stop_flag.load(Ordering::Acquire) {
-            return Err("commit queue stopped before publishing used.idx".into());
+            return Err(VqDetachError::Broken(
+                "commit queue stopped before publishing used.idx".into(),
+            ));
         }
         std::sync::atomic::fence(Ordering::Release);
         cfg.next_used = cfg.next_used.wrapping_add(1);
         cfg.peer
             .write_mem(cfg.used_hva + 2, &cfg.next_used.to_le_bytes())
-            .map_err(|err| format!("writing commit queue used.idx: {err}"))?;
+            .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue used.idx", err))?;
         Ok(())
+    };
+
+    let clone_vq_err = |err: &VqDetachError| -> VqDetachError {
+        match err {
+            VqDetachError::PeerExited => VqDetachError::PeerExited,
+            VqDetachError::Broken(msg) => VqDetachError::Broken(msg.clone()),
+        }
+    };
+
+    let vq_err_string = |err: VqDetachError| -> String {
+        match err {
+            VqDetachError::PeerExited => "peer process exited".to_owned(),
+            VqDetachError::Broken(msg) => msg,
+        }
     };
 
     let drain_ready_durable =
         |cfg: &mut CommitVqWorkerConfig,
-         broken_err: &mut Option<String>,
+         broken_err: &mut Option<VqDetachError>,
          dirty_resp_pages: &mut BTreeSet<u64>,
          dirty_all: &mut bool,
          last_resp_page: &mut Option<u64>,
          pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>|
-         -> Result<(), String> {
+         -> Result<(), VqDetachError> {
             if let Some(err) = broken_err.as_ref() {
-                return Err(err.clone());
+                return Err(clone_vq_err(err));
             }
             let mut completed_any = false;
-            let res = (|| -> Result<(), String> {
+            let res = (|| -> Result<(), VqDetachError> {
                 while let Some(front) = pending_durable.front() {
                     let Some(status) =
                         poll_pending_vq_completion(&front.flush, front.disk_id, front.target_seq)
@@ -12191,14 +12547,17 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     completed_any = true;
                 }
                 if completed_any {
-                    signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd())
-                        .map_err(|err| format!("signaling commit queue call_fd: {err}"))?;
+                    signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd()).map_err(|err| {
+                        VqDetachError::Broken(format!("signaling commit queue call_fd: {err}"))
+                    })?;
                 }
                 Ok(())
             })();
             if let Err(ref err) = res {
-                *broken_err = Some(err.clone());
-                cfg.vq_broken.store(true, Ordering::Release);
+                *broken_err = Some(clone_vq_err(err));
+                if !matches!(err, VqDetachError::PeerExited) {
+                    cfg.vq_broken.store(true, Ordering::Release);
+                }
                 cfg.vm_bell.ring();
             }
             res
@@ -12220,17 +12579,19 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
 
     let wait_all_durable =
         |cfg: &mut CommitVqWorkerConfig,
-         broken_err: &mut Option<String>,
+         broken_err: &mut Option<VqDetachError>,
          dirty_resp_pages: &mut BTreeSet<u64>,
          dirty_all: &mut bool,
          last_resp_page: &mut Option<u64>,
          pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>,
          cached_vq_bell: &mut Option<(usize, Arc<Bell>)>|
-         -> Result<(), String> {
+         -> Result<(), VqDetachError> {
             let deadline = Instant::now() + ANSWER;
             loop {
                 if cfg.stop_flag.load(Ordering::Acquire) {
-                    return Err("commit queue stopped while waiting for durable flush".into());
+                    return Err(VqDetachError::Broken(
+                        "commit queue stopped while waiting for durable flush".into(),
+                    ));
                 }
                 drain_ready_durable(
                     cfg,
@@ -12245,12 +12606,12 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 };
                 if Instant::now() >= deadline {
                     let err = "timed out waiting for durable Fast WAL disk flush".to_owned();
-                    *broken_err = Some(err.clone());
+                    *broken_err = Some(VqDetachError::Broken(err.clone()));
                     cfg.vq_broken.store(true, Ordering::Release);
                     cfg.vm_bell.ring();
-                    return Err(err);
+                    return Err(VqDetachError::Broken(err));
                 }
-                let bell = get_vq_bell(cached_vq_bell, &flush)?;
+                let bell = get_vq_bell(cached_vq_bell, &flush).map_err(VqDetachError::Broken)?;
                 let mut polls = [
                     libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd {
@@ -12271,19 +12632,19 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         };
 
     let mut drain_ring = |cfg: &mut CommitVqWorkerConfig,
-                          broken_err: &mut Option<String>,
+                          broken_err: &mut Option<VqDetachError>,
                           dirty_resp_pages: &mut BTreeSet<u64>,
                           dirty_all: &mut bool,
                           last_resp_page: &mut Option<u64>,
                           pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>|
-     -> Result<(), String> {
+     -> Result<(), VqDetachError> {
         if let Some(err) = broken_err.as_ref() {
-            return Err(err.clone());
+            return Err(clone_vq_err(err));
         }
-        let mut inner = || -> Result<(), String> {
+        let mut inner = || -> Result<(), VqDetachError> {
             // Drain kick eventfd counter with kernel-atomic `RWF_NOWAIT` (never blocks even if a
             // hostile peer cleared `O_NONBLOCK` on the shared open file description).
-            drain_eventfd_nowait(cfg.kick_fd.as_raw_fd())?;
+            drain_eventfd_nowait(cfg.kick_fd.as_raw_fd()).map_err(VqDetachError::Broken)?;
 
             // Step 1: Load 2-byte-aligned `avail.idx` separately via `process_vm_readv` (resolves
             // `Entry::Lazy` UFFD pages on snapshot restore and verifies `pidfd`), then Acquire
@@ -12291,7 +12652,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             let mut avail_idx_bytes = [0u8; 2];
             cfg.peer
                 .read(cfg.avail_hva + 2, &mut avail_idx_bytes)
-                .map_err(|err| format!("reading commit queue avail.idx: {err}"))?;
+                .map_err(|err| peer_io_err(&cfg.peer, "reading commit queue avail.idx", err))?;
             std::sync::atomic::fence(Ordering::Acquire);
             let avail_idx = u16::from_le_bytes(avail_idx_bytes);
             let pending = avail_idx.wrapping_sub(cfg.next_avail);
@@ -12299,12 +12660,12 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 return Ok(());
             }
             if usize::from(pending).saturating_add(pending_durable.len()) > usize::from(cfg.size) {
-                return Err(format!(
+                return Err(VqDetachError::Broken(format!(
                     "commit queue in-flight entries ({pending} new + {} deferred) exceed queue \
                      size {}",
                     pending_durable.len(),
                     cfg.size
-                ));
+                )));
             }
 
             cfg.peer
@@ -12312,7 +12673,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     &[(cfg.avail_hva + 4, avail_ring_len), (cfg.desc_hva, desc_len)],
                     &mut ring_and_desc_buf,
                 )
-                .map_err(|err| format!("reading commit queue rings: {err}"))?;
+                .map_err(|err| peer_io_err(&cfg.peer, "reading commit queue rings", err))?;
             let (avail_ring_buf, desc_buf) = ring_and_desc_buf.split_at(avail_ring_len);
 
             enum VqStep {
@@ -12349,9 +12710,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             )
                         } else {
                             req_buf.resize(chain.out_total, 0);
-                            cfg.peer
-                                .read_vectored(&out_hvas, &mut req_buf)
-                                .map_err(|err| format!("reading commit queue payload: {err}"))?;
+                            cfg.peer.read_vectored(&out_hvas, &mut req_buf).map_err(|err| {
+                                peer_io_err(&cfg.peer, "reading commit queue payload", err)
+                            })?;
 
                             let step: VqStep = (|| {
                                 enum Plan {
@@ -12375,6 +12736,40 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         need_reclaim: bool,
                                     },
                                 }
+                                let expected_interval = if last_reclaim_backlog {
+                                    RSS_SCAN_BACKLOG_INTERVAL
+                                } else {
+                                    rss_scan_interval()
+                                };
+                                let maybe_reclaim_due = last_reclaim_tick.elapsed()
+                                    >= expected_interval
+                                    || vq_fast_bytes_since_reclaim >= RSS_RECLAIM_FAST_BYTES;
+                                let pressure_active = maybe_reclaim_due && {
+                                    if !cfg.reclaim_on_pressure
+                                        || crate::governor::disk_reclaim_pressured_on(&cfg.daemon)
+                                    {
+                                        true
+                                    } else if cfg.peer.is_self() {
+                                        false
+                                    } else {
+                                        const CGROUP_PRESSURE_TTL: Duration =
+                                            Duration::from_millis(250);
+                                        let now = Instant::now();
+                                        if let Some((at, pressured)) = cgroup_pressure_cache
+                                            && now.saturating_duration_since(at)
+                                                < CGROUP_PRESSURE_TTL
+                                        {
+                                            pressured
+                                        } else {
+                                            let pressured = crate::governor::pid_cgroup_pressured(
+                                                cfg.peer.pid(),
+                                            );
+                                            cgroup_pressure_cache = Some((now, pressured));
+                                            pressured
+                                        }
+                                    }
+                                };
+                                let mut vq_fast_committed_flag: Option<Arc<AtomicBool>> = None;
                                 let plan = {
                                     let mut fp = cfg
                                         .fast_path
@@ -12390,6 +12785,8 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         let disk_size = s.disk_size;
                                         let fast_allowed = s.fast_allowed;
                                         let reclaim_backlog = s.reclaim_backlog;
+                                        last_reclaim_backlog = reclaim_backlog;
+                                        vq_fast_committed_flag = Some(s.vq_fast_committed.clone());
                                         let region_base = s.region_base;
                                         let lazy_ranges_empty = s.lazy_ranges.is_empty();
                                         let blocks = s.blocks.clone();
@@ -12418,10 +12815,18 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         } else {
                                             rss_scan_interval()
                                         };
-                                        let need_reclaim = last_reclaim_tick.elapsed()
+                                        let reclaim_due = last_reclaim_tick.elapsed()
                                             >= reclaim_interval
                                             || vq_fast_bytes_since_reclaim
                                                 >= RSS_RECLAIM_FAST_BYTES;
+                                        let need_reclaim = reclaim_due && pressure_active;
+                                        // Only reset the scan window when we actually checked
+                                        // pressure and confirmed the host/cgroup is unpressured
+                                        // (review 461 #2935).
+                                        if reclaim_due && maybe_reclaim_due && !need_reclaim {
+                                            last_reclaim_tick = Instant::now();
+                                            vq_fast_bytes_since_reclaim = 0;
+                                        }
                                         if fp.paused || !fast_allowed || need_reclaim {
                                             Plan::Slow {
                                                 expected_disk_id: Some(disk_id),
@@ -12599,6 +13004,9 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             sync_flush,
                                         ) {
                                             Ok(TryEnqueue::Enqueued(target_seq)) => {
+                                                if let Some(flag) = &vq_fast_committed_flag {
+                                                    flag.store(true, Ordering::Release);
+                                                }
                                                 vq_fast_bytes_since_reclaim =
                                                     vq_fast_bytes_since_reclaim
                                                         .saturating_add(total_bytes);
@@ -12707,17 +13115,22 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             }
 
             if completed_any {
-                signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd())
-                    .map_err(|err| format!("signaling commit queue call_fd: {err}"))?;
+                signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd()).map_err(|err| {
+                    VqDetachError::Broken(format!("signaling commit queue call_fd: {err}"))
+                })?;
             }
             Ok(())
         };
         let res = inner();
         if let Err(ref err) = res {
-            *broken_err = Some(err.clone());
-            // Always fail the VM's memory backend cleanly on any ring/notification error (including
-            // during `Sync`/`Detach`) so a failed snapshot cannot resume with a dead worker.
-            cfg.vq_broken.store(true, Ordering::Release);
+            *broken_err = Some(clone_vq_err(err));
+            // Always fail the VM's memory backend cleanly on a live ring/notification error
+            // (including during `Sync`/`Detach`) so a failed snapshot cannot resume with a dead
+            // worker; when the peer process has already exited (`ESRCH` / `has_exited()`), let
+            // teardown finish cleanly without setting `vq_broken` (board 15816).
+            if !matches!(err, VqDetachError::PeerExited) {
+                cfg.vq_broken.store(true, Ordering::Release);
+            }
             cfg.vm_bell.ring();
         }
         res
@@ -12749,7 +13162,8 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         &mut last_resp_page,
                         &mut pending_durable,
                         &mut cached_vq_bell,
-                    );
+                    )
+                    .map_err(vq_err_string);
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                 }
@@ -12780,38 +13194,45 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         dirty_all = false;
                         last_resp_page = None;
                         (cfg.next_avail, cfg.next_used, dirty, all)
-                    });
+                    })
+                    .map_err(vq_err_string);
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Detach { reply } => {
-                    let res = drain_ring(
-                        &mut cfg,
-                        &mut broken_err,
-                        &mut dirty_resp_pages,
-                        &mut dirty_all,
-                        &mut last_resp_page,
-                        &mut pending_durable,
-                    )
-                    .and_then(|()| {
-                        wait_all_durable(
+                    let res = if matches!(broken_err, Some(VqDetachError::PeerExited))
+                        || cfg.peer.has_exited()
+                    {
+                        Err(VqDetachError::PeerExited)
+                    } else {
+                        drain_ring(
                             &mut cfg,
                             &mut broken_err,
                             &mut dirty_resp_pages,
                             &mut dirty_all,
                             &mut last_resp_page,
                             &mut pending_durable,
-                            &mut cached_vq_bell,
                         )
-                    })
-                    .map(|()| {
-                        let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
-                        let all = dirty_all;
-                        dirty_resp_pages.clear();
-                        dirty_all = false;
-                        last_resp_page = None;
-                        (cfg.next_avail, cfg.next_used, dirty, all)
-                    });
+                        .and_then(|()| {
+                            wait_all_durable(
+                                &mut cfg,
+                                &mut broken_err,
+                                &mut dirty_resp_pages,
+                                &mut dirty_all,
+                                &mut last_resp_page,
+                                &mut pending_durable,
+                                &mut cached_vq_bell,
+                            )
+                        })
+                        .map(|()| {
+                            let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
+                            let all = dirty_all;
+                            dirty_resp_pages.clear();
+                            dirty_all = false;
+                            last_resp_page = None;
+                            (cfg.next_avail, cfg.next_used, dirty, all)
+                        })
+                    };
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                     stop = true;
@@ -12849,7 +13270,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     }
                 }
                 Err(err) => {
-                    broken_err = Some(err);
+                    broken_err = Some(VqDetachError::Broken(err));
                     cfg.vq_broken.store(true, Ordering::Release);
                     cfg.vm_bell.ring();
                     None
@@ -12883,7 +13304,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            broken_err = Some(format!("polling commit queue: {err}"));
+            broken_err = Some(VqDetachError::Broken(format!("polling commit queue: {err}")));
             cfg.vq_broken.store(true, Ordering::Release);
             cfg.vm_bell.ring();
             continue;
@@ -12895,7 +13316,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             && (polls[2].revents & libc::POLLIN) != 0
         {
             bell.answer();
-            if let Err(err) = drain_ready_durable(
+            if let Err(VqDetachError::Broken(err)) = drain_ready_durable(
                 &mut cfg,
                 &mut broken_err,
                 &mut dirty_resp_pages,
@@ -12908,7 +13329,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         if broken_err.is_none()
             && (polls[0].revents & libc::POLLIN) != 0
-            && let Err(err) = drain_ring(
+            && let Err(VqDetachError::Broken(err)) = drain_ring(
                 &mut cfg,
                 &mut broken_err,
                 &mut dirty_resp_pages,

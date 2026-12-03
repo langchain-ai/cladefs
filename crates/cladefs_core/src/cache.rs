@@ -699,6 +699,42 @@ impl Holders {
         false
     }
 
+    /// Whether `cell` is the sole holder of this extent (no other cell open or closed, no live
+    /// promotion `SwapHold`, and no live `LocalCell` other than `closing_local`), so evicting the
+    /// extent on ephemeral close or cell deletion cannot affect any other cell or active promotion
+    /// swap (board 15816).
+    fn sole_closing_or_closed_holder(
+        &self,
+        cell: crate::CellId,
+        closing_local: Option<&Arc<LocalCell<HostDir>>>,
+    ) -> bool {
+        let state = self.0.with(Mutex::lock);
+        if state.closed_overflow {
+            return false;
+        }
+        let mut matched = false;
+        for holder in &state.list {
+            if let Some(swap) = &holder.swap_hold {
+                if swap.strong_count() > 0 {
+                    return false;
+                }
+                continue;
+            }
+            if holder.cell != cell {
+                return false;
+            }
+            if holder.local.strong_count() > 0 {
+                let is_closing = closing_local
+                    .is_some_and(|local| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)));
+                if !is_closing {
+                    return false;
+                }
+            }
+            matched = true;
+        }
+        matched
+    }
+
     /// Whether one is open still.
     fn any_open(&self) -> bool {
         self.0.with(Mutex::lock).list.iter().any(Holder::is_open)
@@ -981,6 +1017,65 @@ impl ExtentCache {
         // eviction before this forget/shred ran (board 15087, review 288 finding 1656).
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
+    }
+
+    /// Evicts and punches cached extents owned by `cell` (`extent.cell == cell.id`) whose sole
+    /// holder is `cell` (excluding shared base extents, extents with other holders, or extents
+    /// protected by a live promotion `SwapHold`; board 15816). Called when an ephemeral cell
+    /// closes or any cell is deleted so closed forks' private writes do not linger in
+    /// `cladefsd_memory_bytes`.
+    pub fn evict_owned_cell(
+        &self,
+        cell: crate::CellId,
+        closing_local: Option<&Arc<LocalCell<HostDir>>>,
+    ) -> (u64, u64) {
+        let gone: Vec<Cached> = {
+            let mut extents = self.extents.with(Mutex::lock);
+            let doomed: Vec<(ArenaId, ExtentId)> = (extents.iter())
+                .filter(|((_, extent), cached)| {
+                    extent.cell == cell.id
+                        && cached.holders.sole_closing_or_closed_holder(cell, closing_local)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            doomed.iter().filter_map(|key| extents.remove(key)).collect()
+        };
+        if gone.is_empty() {
+            return (0, 0);
+        }
+        let mut evicted = 0u64;
+        for cached in &gone {
+            cached.extent.mark_slabs_for_punch();
+            evicted += cached.extent.revoke();
+        }
+        (evicted, gone.len() as u64)
+    }
+
+    /// Reads `offset..offset + data.len()` from an already-resident cached extent in `arena` (or
+    /// the default arena) without inserting an extent entry or allocating any slabs on a miss
+    /// (board 15816). Returns `Ok(true)` if served from resident slabs, `Ok(false)` on miss.
+    pub fn try_read_present(
+        &self,
+        arena: ArenaId,
+        extent: ExtentId,
+        offset: u64,
+        data: &mut [u8],
+    ) -> Result<bool> {
+        let cached = {
+            let extents = self.extents.with(Mutex::lock);
+            extents
+                .get(&(arena, extent))
+                .or_else(|| {
+                    (arena != ArenaId::DEFAULT)
+                        .then(|| extents.get(&(ArenaId::DEFAULT, extent)))
+                        .flatten()
+                })
+                .map(|entry| entry.extent.clone())
+        };
+        let Some(cached) = cached else {
+            return Ok(false);
+        };
+        cached.try_read_present(offset, data)
     }
 
     /// cladefs: conservatively evicts idle cached extents whose closed-holder history overflowed
@@ -1572,6 +1667,31 @@ pub trait Contents: Send + Sync {
     fn phase(&self) -> u64 {
         0
     }
+
+    /// Whether the bytes in `range` of this extent are already held readable in the host's local
+    /// part cache (requiring zero remote bucket or peer GETs to read; board 15816).
+    fn range_in_local_part_cache(&self, _range: Range<u64>) -> bool {
+        false
+    }
+
+    /// Fills `slab` strictly from local storage / local `PartCache` with zero remote bucket or
+    /// peer GETs and without triggering `Fetcher::read_ahead` (board 15816, review 461 #2938).
+    /// Returns `Ok(true)` if filled, or `Ok(false)` on a local cache miss (e.g. concurrent
+    /// eviction), allowing the caller to cancel the speculative page-in cleanly.
+    fn fill_local_cached<'a>(
+        &'a self,
+        offset: u64,
+        len: u64,
+        slab: &'a PartSlab,
+    ) -> BoxFuture<'a, std::result::Result<bool, anyhow::Error>> {
+        Box::pin(async move {
+            if !self.range_in_local_part_cache(offset..offset.saturating_add(len)) {
+                return Ok(false);
+            }
+            self.fill(offset, len, slab).await?;
+            Ok(true)
+        })
+    }
 }
 
 /// The buffers page-ins read parts into before writing them into their slabs: a few kept, the
@@ -1751,6 +1871,54 @@ impl Contents for StoredExtent {
     fn phase(&self) -> u64 {
         self.phase
     }
+
+    fn range_in_local_part_cache(&self, range: Range<u64>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        for (local, fetcher) in self.holders.open() {
+            let Some(fetcher) = fetcher else { continue };
+            let Some(cache) = fetcher.cache() else { continue };
+            if let Ok(Some(local_cell::Place::Bucket(location))) = local.place(self.extent) {
+                let Some(start) = location.offset.checked_add(range.start) else {
+                    return false;
+                };
+                let Some(end) = location.offset.checked_add(range.end) else {
+                    return false;
+                };
+                let first_part = start / extent_frame::PART;
+                let last_part = (end - 1) / extent_frame::PART;
+                return (first_part..=last_part)
+                    .all(|part| cache.holds_readable_part(&location.key, part));
+            }
+        }
+        false
+    }
+
+    fn fill_local_cached<'a>(
+        &'a self,
+        offset: u64,
+        len: u64,
+        slab: &'a PartSlab,
+    ) -> BoxFuture<'a, std::result::Result<bool, anyhow::Error>> {
+        Box::pin(async move {
+            let id = self.extent;
+            for (local, fetcher) in self.holders.open() {
+                let Some(fetcher) = fetcher else { continue };
+                if let Ok(Some(local_cell::Place::Bucket(location))) = local.place(id) {
+                    let Some(data) = fetcher.read_local_cached(id, location, offset, len).await?
+                    else {
+                        return Ok(false);
+                    };
+                    stats::add(Counter::PageInBytes, data.len() as u64);
+                    slab.write(0, &data)?;
+                    slab.zero(data.len() as u64)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
 }
 
 /// cladefs: reads `buf.len()` bytes at `offset` in `id`, as `local` holds it: an extent freed
@@ -1834,6 +2002,19 @@ impl EvictionToken {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+}
+
+/// Intra-extent read-ahead policy for [`CachedExtent::bring_in_inner`] (board 15703, board 15816).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadAhead {
+    /// Never trigger intra-extent `PARTS_AHEAD`.
+    None,
+    /// Read ahead up to [`PARTS_AHEAD`] consecutive following parts ONLY when already held
+    /// readable in the host's local part cache (zero remote bucket/peer GETs).
+    LocalCacheOnly,
+    /// Sequential continuation reads ahead [`PARTS_AHEAD`] from any source; first touch at part 0
+    /// reads ahead only consecutive following parts already held readable in the local part cache.
+    Full,
 }
 
 /// A part of a cached extent.
@@ -2336,7 +2517,7 @@ impl CachedExtent {
         // filling, which a fault would wait on for good.
         for &part in &parts {
             let span = self.page_in_span(part);
-            spawn_page_in(&self.cache, self.clone().read_part(part, span, None));
+            spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
         }
         loop {
             let listener = {
@@ -2454,7 +2635,7 @@ impl CachedExtent {
             let this = self.clone();
             spawn_page_in(&self.cache, async move {
                 let _hold = hold;
-                this.read_part(part, span, None).await;
+                this.read_part(part, span, None, false).await;
             });
         }
         if wait_parts.is_empty() {
@@ -2528,15 +2709,29 @@ impl CachedExtent {
         };
         for &part in &to_fill {
             let span = self.page_in_span(part);
-            spawn_page_in(&self.cache, self.clone().read_part(part, span, None));
+            spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
         }
         loop {
+            let mut retry_fill = Vec::new();
             let listener = {
-                let table = self.parts.with(Mutex::lock);
+                let mut table = self.parts.with(Mutex::lock);
                 if table.revoked {
                     return Err(Errno::EACCES);
                 }
-                if !want.iter().any(|&part| matches!(table.slots[part], PartSlot::Filling)) {
+                // Re-admit any part whose speculative local-only read-ahead missed the local part
+                // cache and reset `Filling -> Absent` (board 15816, review 462 #2948) as a real
+                // demand fill so `warm` never reports success for an absent part.
+                let absent: Vec<usize> = want
+                    .iter()
+                    .copied()
+                    .filter(|&part| matches!(table.slots[part], PartSlot::Absent))
+                    .collect();
+                if !absent.is_empty() {
+                    retry_fill = Self::mark_filling(&mut table, absent);
+                }
+                if retry_fill.is_empty()
+                    && !want.iter().any(|&part| matches!(table.slots[part], PartSlot::Filling))
+                {
                     for &part in &want {
                         if let PartSlot::Failed(errno) = table.slots[part] {
                             return Err(errno);
@@ -2546,6 +2741,10 @@ impl CachedExtent {
                 }
                 self.changed.listen()
             };
+            for part in retry_fill {
+                let span = self.page_in_span(part);
+                spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
+            }
             listener.await;
         }
     }
@@ -2927,8 +3126,9 @@ impl CachedExtent {
         part: usize,
         span: trace::Span,
         landed: Option<Arc<Landed>>,
+        local_only: bool,
     ) {
-        let (read, source) = span.around(trace::sourced(self.fill(part))).await;
+        let (read, source) = span.around(trace::sourced(self.fill(part, local_only))).await;
         span.set(trace::SOURCE, source.map_or("local", trace::Source::name));
         if let Some(landed) = landed {
             landed.set(source).expect("a page-in lands once");
@@ -2949,7 +3149,7 @@ impl CachedExtent {
             // board 2704, board 15087). If a live eager VM still holds a pin on this part,
             // depopulate and reserve its home until unpinned so its arena offset cannot be reused
             // while mapped (board 15260).
-            if let Ok(slab) = read {
+            if let Ok(Some(slab)) = read {
                 slab.list();
                 if pinned && !has_home {
                     revoked_pinned_slab = Some(slab);
@@ -2960,7 +3160,7 @@ impl CachedExtent {
             *slot = PartSlot::Failed(Errno::EACCES);
         } else {
             match read {
-                Ok(slab) => {
+                Ok(Some(slab)) => {
                     if pinned {
                         // A pinned part's arena offset is directly mapped by an eager VM process:
                         // mark it listed so freeing it always punches it instead of keeping it as
@@ -2991,6 +3191,13 @@ impl CachedExtent {
                         }
                     }
                 }
+                Ok(None) => {
+                    // Speculative local-only read-ahead missed the local part cache (e.g.
+                    // concurrently evicted after the probe): cancel cleanly without remote GETs
+                    // or logging an error. Any demand waiter wakes and retries normally (board
+                    // 15816, review 461 #2938).
+                    *slot = PartSlot::Absent;
+                }
                 Err(error) => {
                     // What the read failed with, not its errno alone, which said nothing of why
                     // (TASK-217).
@@ -3019,7 +3226,11 @@ impl CachedExtent {
 
     /// Its part `part`, read in: a slab of its arena, a part's long, filled with its bytes, zeros
     /// past its end.
-    async fn fill(&self, part: usize) -> std::result::Result<PartSlab, anyhow::Error> {
+    async fn fill(
+        &self,
+        part: usize,
+        local_only: bool,
+    ) -> std::result::Result<Option<PartSlab>, anyhow::Error> {
         let pages = self.part_pages(part);
         let total_is_the_hosts = || {
             self.cache
@@ -3085,16 +3296,30 @@ impl CachedExtent {
                 }
             }
         }
-        if !copied && let Err(err) = self.contents.fill(offset, len, &slab).await {
-            self.home_again(part, slab, false);
-            return Err(err);
+        if !copied {
+            if local_only {
+                match self.contents.fill_local_cached(offset, len, &slab).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.home_again(part, slab, false);
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.home_again(part, slab, false);
+                        return Err(err);
+                    }
+                }
+            } else if let Err(err) = self.contents.fill(offset, len, &slab).await {
+                self.home_again(part, slab, false);
+                return Err(err);
+            }
         }
         if !froms.is_empty() {
             for from in &froms {
                 from.evict_parts_within(pages.clone());
             }
         }
-        Ok(slab)
+        Ok(Some(slab))
     }
 
     /// cladefs: `slab`, of part `part`, a page-in having failed (or completed after revocation),
@@ -3359,32 +3584,70 @@ impl CachedExtent {
         drop(freed);
     }
 
-    /// Marks the part of `page`, and those after it a reader reading on asks for next (when
-    /// `allow_ahead` is true and sequential continuation is observed), filling, as far as they
-    /// aren't in memory or being read in, and returns them, to read in; under its lock.
-    fn parts_to_read(&self, table: &mut Parts, page: u64, allow_ahead: bool) -> Vec<usize> {
+    /// Counts consecutive parts immediately following `part` (up to [`PARTS_AHEAD`]) that are
+    /// already held readable in the local part cache, called outside `self.parts` lock (board
+    /// 15816).
+    fn local_cached_ahead(&self, part: usize, count: usize) -> usize {
+        let ps = page_size();
+        let max_end = (part + 1 + PARTS_AHEAD as usize).min(count);
+        let mut ahead = 0;
+        for next_part in (part + 1)..max_end {
+            let pages = self.part_pages(next_part);
+            let start = pages.start * ps;
+            let end = (pages.end * ps).min(self.len);
+            if start < end && self.contents.range_in_local_part_cache(start..end) {
+                ahead += 1;
+            } else {
+                break;
+            }
+        }
+        ahead
+    }
+
+    /// Marks the part of `page`, and those after it a reader reading on asks for next (or up to
+    /// `local_ahead` consecutive parts already held in the local part cache on first touch /
+    /// sequential read; board 15703, board 15816), filling, as far as they aren't in memory or
+    /// being read in, and returns them, to read in; under its lock.
+    fn parts_to_read(
+        &self,
+        table: &mut Parts,
+        page: u64,
+        read_ahead: ReadAhead,
+        local_ahead: usize,
+    ) -> (Vec<usize>, bool) {
         let count = table.slots.len();
         let part = self.part_of(page);
-        let ahead = match allow_ahead && table.next == Some(part) {
-            true => PARTS_AHEAD as usize,
-            false => 0,
+        let sequential = table.next == Some(part);
+        let at_start = part == 0;
+        let (ahead, local_only_ahead) = match read_ahead {
+            ReadAhead::None => (0, false),
+            ReadAhead::Full if sequential => (PARTS_AHEAD as usize, false),
+            ReadAhead::Full if at_start => (local_ahead, true),
+            ReadAhead::LocalCacheOnly if sequential || at_start => (local_ahead, true),
+            ReadAhead::Full | ReadAhead::LocalCacheOnly => (0, false),
         };
         let parts = part..(part + 1 + ahead).min(count);
         table.next = Some(parts.end);
-        Self::mark_filling(table, parts)
+        (Self::mark_filling(table, parts), local_only_ahead)
     }
 
     /// Pages in only the part containing `page` without triggering intra-extent `PARTS_AHEAD`,
-    /// used by non-sequential (scattered) disk faults so multi-part nodes do not amplify reads
-    /// into untouched parts of a 2 MiB extent (board 15703).
+    /// used when read-ahead is explicitly suppressed (board 15703).
     pub fn bring_in_exact(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
-        self.bring_in_inner(page, false)
+        self.bring_in_inner(page, ReadAhead::None)
+    }
+
+    /// Pages in the part containing `page`, additionally reading ahead up to [`PARTS_AHEAD`]
+    /// consecutive following parts ONLY when they are already held readable in the local part
+    /// cache (zero remote bucket/peer amplification; board 15816).
+    pub fn bring_in_local_ahead(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+        self.bring_in_inner(page, ReadAhead::LocalCacheOnly)
     }
 
     fn bring_in_inner(
         self: Arc<Self>,
         page: u64,
-        allow_ahead: bool,
+        read_ahead: ReadAhead,
     ) -> BoxFuture<'static, Result<bool>> {
         Box::pin(async move {
             self.used();
@@ -3392,33 +3655,70 @@ impl CachedExtent {
             // cladefs: where the page-in it started of its page's part read from, if it started
             // one (TASK-672.2).
             let mut landing: Option<Arc<Landed>> = None;
+            let mut probed_local_ahead: Option<usize> = None;
             loop {
                 let mut reading = Vec::new();
+                let mut local_only_ahead = false;
+                let mut probe_local: Option<(usize, usize)> = None;
                 let listener = {
                     let mut table = self.parts.with(Mutex::lock);
                     if table.revoked {
                         return Err(Errno::EACCES);
                     }
-                    let slot = (page < self.pages()).then(|| &table.slots[self.part_of(page)]);
+                    let count = table.slots.len();
+                    let part = (page < self.pages()).then(|| self.part_of(page));
+                    let slot = part.map(|p| &table.slots[p]);
+                    let should_probe_local = |p: usize, next: Option<usize>| -> bool {
+                        if probed_local_ahead.is_some() || p + 1 >= count {
+                            return false;
+                        }
+                        match read_ahead {
+                            ReadAhead::None => false,
+                            ReadAhead::Full => p == 0 && next != Some(0),
+                            ReadAhead::LocalCacheOnly => next == Some(p) || p == 0,
+                        }
+                    };
                     let done = match slot {
                         None => Some(Err(Errno::ENOENT)),
                         Some(PartSlot::Present(_)) => Some(Ok(waited)),
                         Some(PartSlot::Failed(errno)) if waited => Some(Err(*errno)),
                         Some(PartSlot::Filling | PartSlot::Evicting(_)) => None,
                         Some(PartSlot::Evicted { at_ms, by_governor }) => {
-                            let (at_ms, by_governor) = (*at_ms, *by_governor);
-                            if by_governor && let Some(cache) = self.cache.upgrade() {
-                                let now = cache.clock_ms.load(Ordering::Relaxed);
-                                if now.saturating_sub(at_ms) <= REFAULT_WINDOW_MS {
-                                    cache.refaults.fetch_add(1, Ordering::Relaxed);
+                            let p = part.expect("checked slot");
+                            if should_probe_local(p, table.next) {
+                                probe_local = Some((p, count));
+                                None
+                            } else {
+                                let (at_ms, by_governor) = (*at_ms, *by_governor);
+                                if by_governor && let Some(cache) = self.cache.upgrade() {
+                                    let now = cache.clock_ms.load(Ordering::Relaxed);
+                                    if now.saturating_sub(at_ms) <= REFAULT_WINDOW_MS {
+                                        cache.refaults.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
+                                (reading, local_only_ahead) = self.parts_to_read(
+                                    &mut table,
+                                    page,
+                                    read_ahead,
+                                    probed_local_ahead.unwrap_or(0),
+                                );
+                                None
                             }
-                            reading = self.parts_to_read(&mut table, page, allow_ahead);
-                            None
                         }
                         Some(PartSlot::Absent | PartSlot::Failed(_)) => {
-                            reading = self.parts_to_read(&mut table, page, allow_ahead);
-                            None
+                            let p = part.expect("checked slot");
+                            if should_probe_local(p, table.next) {
+                                probe_local = Some((p, count));
+                                None
+                            } else {
+                                (reading, local_only_ahead) = self.parts_to_read(
+                                    &mut table,
+                                    page,
+                                    read_ahead,
+                                    probed_local_ahead.unwrap_or(0),
+                                );
+                                None
+                            }
                         }
                     };
                     if let Some(done) = done {
@@ -3432,9 +3732,18 @@ impl CachedExtent {
                         }
                         return done;
                     }
-                    // Listened for under the lock, which what changes the part takes.
-                    self.changed.listen()
+                    if probe_local.is_some() {
+                        drop(table);
+                        None
+                    } else {
+                        // Listened for under the lock, which what changes the part takes.
+                        Some(self.changed.listen())
+                    }
                 };
+                if let Some((p, count)) = probe_local {
+                    probed_local_ahead = Some(self.local_cached_ahead(p, count));
+                    continue;
+                }
                 // Started past the lock, which a page-in takes as it ends.
                 let wanted = self.part_of(page);
                 for part in reading {
@@ -3443,13 +3752,14 @@ impl CachedExtent {
                     // (TASK-260).
                     let span = self.page_in_span(part);
                     let landed = (part == wanted).then(|| landing.insert(Arc::default()).clone());
-                    let read = self.clone().read_part(part, span, landed);
+                    let local_only = part != wanted && local_only_ahead;
+                    let read = self.clone().read_part(part, span, landed, local_only);
                     spawn_page_in(
                         &self.cache,
                         crate::request::within(crate::request::current(), read),
                     );
                 }
-                listener.await;
+                listener.expect("listened when not probing").await;
                 waited = true;
             }
         })
@@ -3483,7 +3793,7 @@ impl Source for CachedExtent {
     }
 
     fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
-        self.bring_in_inner(page, true)
+        self.bring_in_inner(page, ReadAhead::Full)
     }
 
     /// The rest of its part, which a page-in reads whole.
@@ -4087,6 +4397,139 @@ mod placement {
             tokio::task::yield_now().await;
             assert_eq!(reads_exact.load(Ordering::Relaxed), 2);
             assert!(present_at(&exact_ext, 2 * part_pages).is_none());
+        });
+    }
+
+    /// Board 15816: when following parts of an extent are already held readable in the local part
+    /// cache (`Contents::range_in_local_part_cache`), first touch of part 0 re-enables
+    /// `PARTS_AHEAD` for both `bring_in` and `bring_in_local_ahead` (eliminating serial local
+    /// part-cache reads), while `bring_in_local_ahead` still does zero read-ahead for uncached
+    /// parts and `bring_in_exact` always suppresses read-ahead.
+    #[test]
+    fn parts_ahead_runs_on_first_touch_when_in_local_part_cache_only() {
+        struct LocalCacheAware {
+            reads: Arc<AtomicUsize>,
+            cached_parts: Vec<usize>,
+        }
+        impl Contents for LocalCacheAware {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async move {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    buf.fill(0x55);
+                    Ok(())
+                })
+            }
+
+            fn range_in_local_part_cache(&self, range: Range<u64>) -> bool {
+                if range.start >= range.end {
+                    return false;
+                }
+                let first = (range.start / extent_frame::PART) as usize;
+                let last = ((range.end - 1) / extent_frame::PART) as usize;
+                (first..=last).all(|p| self.cached_parts.contains(&p))
+            }
+        }
+
+        let ps = page_size();
+        let part_pages = extent_frame::PART / ps;
+        let len = 4 * extent_frame::PART;
+        let arena = slabs::create_arena().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // 1. All 4 parts in local part cache: `bring_in_local_ahead(0)` reads part 0 + PARTS_AHEAD
+        //    (parts 1 and 2) on first touch, without pulling part 3.
+        let reads_warm = Arc::new(AtomicUsize::new(0));
+        let warm_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9010, sequence: 1 },
+            Box::new(LocalCacheAware {
+                reads: Arc::clone(&reads_warm),
+                cached_parts: vec![0, 1, 2, 3],
+            }),
+            len,
+        ));
+        runtime.block_on(async {
+            assert_eq!(warm_ext.clone().bring_in_local_ahead(0).await, Ok(true));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while (present_at(&warm_ext, part_pages).is_none()
+                || present_at(&warm_ext, 2 * part_pages).is_none())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(present_at(&warm_ext, part_pages).is_some(), "part 1 not read ahead");
+            assert!(present_at(&warm_ext, 2 * part_pages).is_some(), "part 2 not read ahead");
+            assert!(present_at(&warm_ext, 3 * part_pages).is_none(), "part 3 past PARTS_AHEAD");
+            assert_eq!(reads_warm.load(Ordering::Relaxed), 3);
+        });
+
+        // 2. Partial local cache (only part 1 cached, part 2 uncached): first touch of part 0 via
+        //    `bring_in(0)` reads part 0 + cached part 1 only, stopping before uncached part 2.
+        let reads_partial = Arc::new(AtomicUsize::new(0));
+        let partial_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9010, sequence: 2 },
+            Box::new(LocalCacheAware {
+                reads: Arc::clone(&reads_partial),
+                cached_parts: vec![0, 1],
+            }),
+            len,
+        ));
+        runtime.block_on(async {
+            assert_eq!(partial_ext.clone().bring_in(0).await, Ok(true));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while present_at(&partial_ext, part_pages).is_none()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(present_at(&partial_ext, part_pages).is_some(), "cached part 1 not read ahead");
+            assert!(
+                present_at(&partial_ext, 2 * part_pages).is_none(),
+                "uncached part 2 must not be read ahead on first touch"
+            );
+            assert_eq!(reads_partial.load(Ordering::Relaxed), 2);
+        });
+
+        // 3. Cold (no parts in local part cache): `bring_in_local_ahead` on parts 0 and 1 triggers
+        //    zero read-ahead into parts 2 or 3 (preserving zero WAN amplification).
+        let reads_cold = Arc::new(AtomicUsize::new(0));
+        let cold_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9010, sequence: 3 },
+            Box::new(LocalCacheAware { reads: Arc::clone(&reads_cold), cached_parts: vec![] }),
+            len,
+        ));
+        runtime.block_on(async {
+            assert_eq!(cold_ext.clone().bring_in_local_ahead(0).await, Ok(true));
+            assert_eq!(cold_ext.clone().bring_in_local_ahead(part_pages).await, Ok(true));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(present_at(&cold_ext, 2 * part_pages).is_none());
+            assert!(present_at(&cold_ext, 3 * part_pages).is_none());
+            assert_eq!(reads_cold.load(Ordering::Relaxed), 2);
+        });
+
+        // 4. Even when all parts are in local part cache, `bring_in_exact` suppresses read-ahead.
+        let reads_exact = Arc::new(AtomicUsize::new(0));
+        let exact_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9010, sequence: 4 },
+            Box::new(LocalCacheAware {
+                reads: Arc::clone(&reads_exact),
+                cached_parts: vec![0, 1, 2, 3],
+            }),
+            len,
+        ));
+        runtime.block_on(async {
+            assert_eq!(exact_ext.clone().bring_in_exact(0).await, Ok(true));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(present_at(&exact_ext, part_pages).is_none());
+            assert_eq!(reads_exact.load(Ordering::Relaxed), 1);
         });
     }
 }

@@ -940,6 +940,16 @@ impl BlockDevice {
         block_on(inner.pages.read(&**self.device, offset, buf))
     }
 
+    /// Like [`BlockDevice::read`], reading leaf data extents via [`Device::read_no_fill`] so cold
+    /// verification reads (e.g. `reclaim_disk_private`) do not allocate `ExtentCache` slabs on a
+    /// miss (board 15816).
+    pub fn read_no_fill(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        let mut inner = self.lock()?;
+        let inner = &mut *inner;
+        self.map_reached(inner, offset, buf.len() as u64);
+        block_on(inner.pages.read_no_fill(&**self.device, offset, buf))
+    }
+
     /// Writes `data` at `offset`, growing the contents if it ends past them.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");

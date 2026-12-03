@@ -1025,6 +1025,16 @@ enum TailState {
 }
 
 impl Tails {
+    /// Returns an already-ready parsed tail for `key` from memory without starting any fetch
+    /// (board 15816, review 461 #2938).
+    fn ready(&mut self, key: &str) -> Option<Arc<Tail>> {
+        let kept = self.kept.get_mut(key)?;
+        match &kept.flight {
+            TailState::Ready(tail) => Some(tail.clone()),
+            TailState::Reading(..) => None,
+        }
+    }
+
     /// The read of the tail of the object at `key`, kept or in flight, if there is one: used now,
     /// and moved up to demand if it waits behind it and `priority` is demand.
     fn get(&mut self, key: &str, priority: Priority) -> Option<Flight<Option<Arc<Tail>>>> {
@@ -1684,6 +1694,121 @@ impl<B: Bucket> Fetcher<B> {
             })
         })
         .await
+    }
+
+    /// Reads `len` bytes at `offset` of `extent` (at `location`) strictly from local memory or the
+    /// local disk `PartCache`, with zero remote bucket or peer GETs and without triggering
+    /// `Fetcher::read_ahead` (board 15816, review 461 #2938). Returns `Ok(None)` if the object's
+    /// tail or any required part is not locally cached (e.g., concurrently evicted).
+    pub async fn read_local_cached(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let key = &location.key;
+        let tail = {
+            let mut tails = self.shared.memory.tails.lock().unwrap();
+            tails.ready(key)
+        };
+        let tail = match tail {
+            Some(tail) => tail,
+            None => {
+                let Some(raw) = self.shared.kept_tail(key)? else {
+                    return Ok(None);
+                };
+                self.shared.memory.found_tail(Source::PartCache);
+                Arc::new(Tail::of(key, raw)?)
+            }
+        };
+        let Some(&(at, held)) = tail.extents.get(&extent) else {
+            return Err(Error::Corrupt(format!("{key} holds no {extent:?}, named there")));
+        };
+        let range = offset..offset.saturating_add(len);
+        let start = at.checked_add(range.start.min(held)).ok_or_else(|| {
+            Error::Corrupt(format!("{key} extent {extent:?} start overflows u64"))
+        })?;
+        let end = at
+            .checked_add(range.end.min(held))
+            .ok_or_else(|| Error::Corrupt(format!("{key} extent {extent:?} end overflows u64")))?;
+        if start > end || end > tail.parts().frame.data_len {
+            return Err(Error::Corrupt(format!(
+                "{key} extent {extent:?} range {start:#x}..{end:#x} past data_len {:#x}",
+                tail.parts().frame.data_len
+            )));
+        }
+        let forget_gen = self.shared.memory.recent.forget_gen();
+        let opened = tail.opened(&self.shared.memory.keys, key)?;
+        let numbers = tail.parts().frame.parts_of(start..end);
+        let mut bytes = Vec::with_capacity((end - start) as usize);
+        for number in numbers {
+            let opened_part = part_of(&opened, key, number)?;
+            let fetched = if let Some(recent) = self.shared.recent_part(key, number) {
+                self.shared.memory.found_part(
+                    Source::Memory,
+                    tail.part(key, number)?.stored.len,
+                    Priority::Ahead,
+                );
+                recent
+            } else if let Some(stored) = self.shared.kept(key, number)? {
+                self.shared.memory.found_part(
+                    Source::PartCache,
+                    tail.part(key, number)?.stored.len,
+                    Priority::Ahead,
+                );
+                Fetched::Stored { bytes: Arc::from(stored) }
+            } else {
+                return Ok(None);
+            };
+            let plain = match fetched {
+                Fetched::Unpacked(plain) => {
+                    opened_part.check_open()?;
+                    plain
+                }
+                Fetched::Stored { bytes: stored } => {
+                    let plain = if opened_part.as_is() {
+                        PartBytes::from_arc(stored)
+                    } else {
+                        let out_len = opened_part.len() as usize;
+                        let mut out = self
+                            .shared
+                            .memory
+                            .recent
+                            .take_spare_buf(out_len)
+                            .unwrap_or_else(|| vec![0; out_len].into_boxed_slice());
+                        match opened_part.unpack_copy_into(&stored, &mut out) {
+                            Ok(()) => {
+                                if opened_part.stored.encoding == extent_frame::Encoding::Zstd {
+                                    UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                PartBytes::from_box(out)
+                            }
+                            Err(extent_frame::Error::Corrupt(err)) => {
+                                return Err(Error::Corrupt(format!(
+                                    "part {number} of {key}: {err}"
+                                )));
+                            }
+                            Err(err) => return Err(Error::from(err)),
+                        }
+                    };
+                    if self.shared.cache.is_some() {
+                        self.shared.memory.recent.put_bucket_at_gen(
+                            key,
+                            number,
+                            Fetched::Unpacked(plain.clone()),
+                            forget_gen,
+                        );
+                    }
+                    plain
+                }
+            };
+            let at_pos = start + bytes.len() as u64;
+            let from = ((at_pos % PART) as usize).min(plain.len());
+            let to = (from + (end - at_pos) as usize).min(plain.len());
+            bytes.extend_from_slice(&plain[from..to]);
+        }
+        Ok(Some(bytes))
     }
 
     /// cladefs: whether it keeps the parts it fetches in a cache, which [`Fetcher::fetch_ahead`]

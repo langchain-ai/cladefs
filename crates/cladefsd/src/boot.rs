@@ -147,6 +147,9 @@ pub(super) async fn boot_embedded(
     if let Some(secs) = config.bucket.upload_interval_secs {
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
     }
+    if let Some(disk_private) = config.memory.disk_private_bytes {
+        let _ = daemon.disk_private_bytes.set(disk_private.bytes());
+    }
 
     if let Some(memory) = config.memory.bytes {
         cladefs_core::pages::configure_on(

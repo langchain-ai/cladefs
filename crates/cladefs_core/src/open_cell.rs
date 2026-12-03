@@ -540,6 +540,9 @@ impl Drop for OpenCell {
         if let Err(err) = local_cell::wait_here(self.local.close()) {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
+        if self.is_ephemeral() {
+            let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
+        }
     }
 }
 
@@ -582,6 +585,9 @@ impl OpenCell {
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
+        }
+        if self.is_ephemeral() {
+            let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
         self.closed = true;
     }
@@ -1192,6 +1198,28 @@ impl OpenCell {
         stats::add(Counter::Reads, 1);
         stats::add(Counter::ReadBytes, data.len() as u64);
         self.halt.check()?;
+        self.read_stored(extent, offset, data).await?;
+        self.halt.check()
+    }
+
+    /// Reads `extent` at `offset` into `data` using already-resident `ExtentCache` slabs when
+    /// available, and otherwise reading directly from storage (`read_stored`) without allocating
+    /// any new `ExtentCache` slabs (board 15816). Used by `reclaim_disk_private` verification so
+    /// reclaiming cold Firecracker private pages does not copy them into `cladefsd_memory_bytes`.
+    pub async fn read_no_fill(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<()> {
+        stats::add(Counter::Reads, 1);
+        stats::add(Counter::ReadBytes, data.len() as u64);
+        self.halt.check()?;
+        if let Some((_, false)) = self.local.extent(extent).map_err(errno)? {
+            let end = offset.checked_add(data.len() as u64).ok_or(Errno::EINVAL)?;
+            if end > Self::MAX_EXTENT {
+                return Err(Errno::EINVAL);
+            }
+            if self.host.cache().try_read_present(self.arenas.of(extent), extent, offset, data)? {
+                self.halt.check()?;
+                return Ok(());
+            }
+        }
         self.read_stored(extent, offset, data).await?;
         self.halt.check()
     }

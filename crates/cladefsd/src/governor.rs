@@ -152,6 +152,9 @@ pub(super) struct State {
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
+    disk_reclaim_pressured: AtomicBool,
+    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+    host_pressure_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
     fulls: AtomicU64,
     floor: AtomicU64,
     target: AtomicU64,
@@ -194,11 +197,102 @@ pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
         && !g.thrashing.load(Ordering::Relaxed)
 }
 
-/// Test-only helper to toggle memory pressure on `daemon.governor` for lookahead suppression tests
-/// (board 15559).
+/// Test-only helper to toggle memory pressure on `daemon.governor` for lookahead suppression and
+/// pressure-gated disk reclaim tests (board 15559, board 15816).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn set_pressured_for_test(daemon: &Daemon, pressured: bool) {
     daemon.governor.pressured.store(pressured, Ordering::Relaxed);
+    daemon.governor.disk_reclaim_pressured.store(pressured, Ordering::Relaxed);
+}
+
+/// Free-memory watermark below which disk private-page reclaim triggers for a host or cgroup with
+/// total limit `limit` bytes: one eighth of `limit`, at least 256 MiB and at most half of `limit`
+/// (board 15816).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
+    (limit / 8).max(256 << 20).min(limit / 2)
+}
+
+/// Whether the host or daemon governor is currently under memory pressure warranting `F_DISK`
+/// private-page reclaim (board 15816).
+///
+/// - When governed (`floor > 0`), reads the governor's atomic flags updated every 100 ms.
+/// - When ungoverned (fixed `[memory].bytes` cap), caches a lightweight `/proc/meminfo` check for
+///   250 ms and triggers when raw host `MemAvailable` falls below [`disk_reclaim_watermark`].
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
+    let g = &daemon.governor;
+    if g.pressured.load(Ordering::Relaxed)
+        || g.full.load(Ordering::Relaxed)
+        || g.disk_reclaim_pressured.load(Ordering::Relaxed)
+    {
+        return true;
+    }
+    if g.floor.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    {
+        const CACHE_TTL: Duration = Duration::from_millis(250);
+        let now = std::time::Instant::now();
+        {
+            let guard =
+                g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, pressured)) = *guard
+                && now.saturating_duration_since(at) < CACHE_TTL
+            {
+                return pressured;
+            }
+        }
+        // Fail safe on `/proc/meminfo` read error: treat as pressured so reclaim still protects
+        // the host from OOM.
+        let pressured = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|raw| meminfo_of(&raw))
+            .is_none_or(|(total, avail)| avail < disk_reclaim_watermark(total));
+        let mut guard =
+            g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((now, pressured));
+        pressured
+    }
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    {
+        false
+    }
+}
+
+/// Whether the VM process `pid` resides in a cgroup v2 hierarchy with a finite `memory.max` whose
+/// remaining reclaimable room (`memory.max - memory.current + inactive_file`) has fallen below
+/// [`disk_reclaim_watermark`] (board 15816). Prevents per-VM or container cgroup OOM even when the
+/// physical host has ample free RAM, including containers running inside a private cgroup namespace
+/// where `/proc/<pid>/cgroup` reports `0::/` (review 461 #2934).
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
+    // Missing/unreadable `/proc/<pid>/cgroup` (e.g. exiting peer or non-cgroup2 host): defer to
+    // host-level pressure check rather than stalling teardown.
+    let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    let Some(mut dir) = cgroup_v2_dir_of(&cgroups) else {
+        return false;
+    };
+    loop {
+        if let Ok(Some((max, room))) = cgroup_max_and_room(&dir)
+            && room < disk_reclaim_watermark(max)
+        {
+            return true;
+        }
+        if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
+            return false;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", madsim))]
+#[allow(dead_code)]
+pub(crate) fn pid_cgroup_pressured(_pid: libc::pid_t) -> bool {
+    false
 }
 
 /// cladefs: whether the process's default daemon's host is full.
@@ -563,6 +657,27 @@ pub fn cgroup_v2_path_of(proc_cgroup: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Resolves the unified cgroup v2 directory under `/sys/fs/cgroup` from `/proc/<pid>/cgroup`,
+/// mapping `0::/` to `/sys/fs/cgroup` so containers inside a private cgroup namespace with a
+/// finite root `memory.max` are inspected (review 461 #2934), while rejecting traversal (`..`) or
+/// malformed empty segments.
+#[cfg(any(test, all(target_os = "linux", not(madsim))))]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn cgroup_v2_dir_of(proc_cgroup: &str) -> Option<std::path::PathBuf> {
+    let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Some(std::path::PathBuf::from("/sys/fs/cgroup"));
+    }
+    if trimmed.split('/').any(|part| part.is_empty() || part == "..") {
+        return None;
+    }
+    Some(std::path::Path::new("/sys/fs/cgroup").join(trimmed))
+}
+
 /// Per-VM cgroup memory observation used by the TMO proactive reclaim policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmCgroupStats {
@@ -694,17 +809,25 @@ pub fn vm_reclaim_target(
 /// reclaimable.
 #[cfg(target_os = "linux")]
 fn cgroup_room(dir: &std::path::Path) -> std::io::Result<Option<u64>> {
+    Ok(cgroup_max_and_room(dir)?.map(|(_, room)| room))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_max_and_room(dir: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
     let read = |file: &str| match std::fs::read_to_string(dir.join(file)) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     };
-    let (Some(max), Some(current), Some(stat)) =
+    let (Some(max_raw), Some(current), Some(stat)) =
         (read("memory.max")?, read("memory.current")?, read("memory.stat")?)
     else {
         return Ok(None);
     };
-    Ok(room_of(&max, &current, &stat))
+    let Some(max) = max_raw.trim().parse::<u64>().ok() else {
+        return Ok(None);
+    };
+    Ok(room_of(&max_raw, &current, &stat).map(|room| (max, room)))
 }
 
 /// A cgroup's room, of its memory.max, memory.current and memory.stat: none if unlimited.
@@ -1307,6 +1430,11 @@ impl GovernorLoop {
         let reported_psi = sample.cgroup_psi.or(sample.host_psi).unwrap_or_default();
         daemon.governor.pressured.store(decision.pressured, Ordering::Relaxed);
         daemon.governor.thrashing.store(decision.thrashing, Ordering::Relaxed);
+        let disk_reclaim_watermark = self.headroom.saturating_mul(2).min(sample.host.total / 2);
+        daemon.governor.disk_reclaim_pressured.store(
+            decision.pressured || decision.full || sample.host_available < disk_reclaim_watermark,
+            Ordering::Relaxed,
+        );
         daemon.governor.target.store(decision.allowance, Ordering::Relaxed);
         daemon.governor.refaults_per_sec.store(refaults_per_sec, Ordering::Relaxed);
         daemon
@@ -1880,5 +2008,17 @@ mod tests {
         // Explicit override still takes precedence and rejects non-numeric values.
         assert_eq!(headroom_of(cgroup_limit, Some("4096")), Ok(4096));
         assert!(headroom_of(cgroup_limit, Some("not-a-number")).is_err());
+    }
+
+    #[test]
+    fn cgroup_v2_dir_of_handles_namespace_root_and_rejects_traversal() {
+        assert_eq!(cgroup_v2_dir_of("0::/\n"), Some(std::path::PathBuf::from("/sys/fs/cgroup")));
+        assert_eq!(
+            cgroup_v2_dir_of("0::/kubepods/burstable/pod123\n"),
+            Some(std::path::PathBuf::from("/sys/fs/cgroup/kubepods/burstable/pod123"))
+        );
+        assert_eq!(cgroup_v2_dir_of("0::/../etc\n"), None);
+        assert_eq!(cgroup_v2_dir_of("0::/a//b\n"), None);
+        assert_eq!(cgroup_v2_dir_of("1:memory:/foo\n"), None);
     }
 }

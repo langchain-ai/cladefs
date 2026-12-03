@@ -1532,6 +1532,88 @@ fn child_vmm() {
             // Wait for parent to tell us to exit cleanly.
             let _ = ctl.read_exact(&mut cmd);
         }
+        "commit-vq-exit" => {
+            use std::io::{Read, Write};
+            let mut parts = args.splitn(4, ':');
+            let ram_size: u64 = parts.next().unwrap().parse().unwrap();
+            let disk_size: u64 = parts.next().unwrap().parse().unwrap();
+            let ctl_path = parts.next().unwrap();
+            let backend_path = parts.next().unwrap();
+            let ps = page_size();
+            let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+                Path::new(backend_path),
+                ram_size,
+                &[("root", disk_size)],
+            ));
+            let (cq_tx, cq_rx) = std::sync::mpsc::channel();
+            {
+                let vmm_reader = std::sync::Arc::clone(&vmm);
+                std::thread::spawn(move || {
+                    while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                        match message {
+                            ToVmm::Map { id, region, entries } => {
+                                vmm_reader.apply(id, region, &entries, &fds);
+                            }
+                            ToVmm::CommitQueueAttached { .. }
+                            | ToVmm::CommitQueueRefused { .. }
+                            | ToVmm::CommitQueueState { .. } => {
+                                let _ = cq_tx.send(message);
+                            }
+                            ToVmm::Persisted { .. } | ToVmm::Ready => {}
+                        }
+                    }
+                });
+            }
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let kick_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let call_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            // Fault in ring pages so `AttachCommitQueue` succeeds cleanly.
+            let qsize: u16 = 8;
+            let desc_gpa = 0u64;
+            let avail_gpa = ps;
+            let used_gpa = 2 * ps;
+            let _ = vmm.read(0, 3 * ps);
+            protocol::send(
+                &vmm.stream,
+                &FromVmm::AttachCommitQueue {
+                    id: 1,
+                    device: "root".into(),
+                    size: qsize,
+                    desc_table: desc_gpa,
+                    avail_ring: avail_gpa,
+                    used_ring: used_gpa,
+                    next_avail: 0,
+                    next_used: 0,
+                },
+                &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+            )
+            .unwrap();
+            assert_eq!(
+                cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                ToVmm::CommitQueueAttached { id: 1 }
+            );
+            // Hand a duplicate of our memory-backend Unix socket to the parent via SCM_RIGHTS so
+            // the parent can keep the socket open (`Vm.gone == false`) after this child VMM exits,
+            // deterministically exercising the teardown race (board 15816).
+            let mut ctl = UnixStream::connect(ctl_path).unwrap();
+            protocol::send(&ctl, &ToVmm::Ready, &[vmm.stream.as_raw_fd()]).unwrap();
+            ctl.write_all(b"R").unwrap();
+            // Wait until the parent has attached the disk and tells us to exit.
+            let mut go = [0u8; 1];
+            let _ = ctl.read_exact(&mut go);
+            std::process::exit(0);
+        }
         _ => panic!("a child VM process's role: {role}"),
     }
 }
@@ -6702,6 +6784,7 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
     let limits = super::Limits {
         persist: PERSIST_DEADLINE,
         disk_private_bytes: budget_pages * ps,
+        disk_private_reclaim_on_pressure: false,
         ..super::Limits::default()
     };
     let (backend, serving) =
@@ -6810,6 +6893,7 @@ fn fault_on_evicted_retired_disk_piece_recovers_from_block_device() {
     let limits = super::Limits {
         persist: PERSIST_DEADLINE,
         disk_private_bytes: 34 * ps,
+        disk_private_reclaim_on_pressure: false,
         ..super::Limits::default()
     };
     let (backend, serving) =
@@ -6965,6 +7049,7 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
     let limits = super::Limits {
         persist: PERSIST_DEADLINE,
         disk_private_bytes: budget_pages * ps,
+        disk_private_reclaim_on_pressure: false,
         reclaim_batch_nodes: Some(16),
         ..super::Limits::default()
     };
@@ -7032,4 +7117,291 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
 
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Board 15816 (Item 1): with default `disk_private_reclaim_on_pressure = true`,
+/// `reclaim_disk_private` skips reclaiming private DAX pages while the host is unpressured (even
+/// when private pages exceed `disk_private_bytes`), and proactively reclaims an idle VM down to
+/// `target` as soon as host memory pressure arrives without needing another guest commit.
+#[test]
+fn reclaim_disk_private_waits_for_memory_pressure_and_reclaims_idle_vm() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let nb = 16 * ps;
+    let ram_image = pattern(0x61, nb as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("reclaim-pressure-disk");
+    let total_nodes: u64 = 40;
+    let disk_size = total_nodes * nb;
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let budget_pages: u64 = 16;
+    let target_pages: u64 = budget_pages - budget_pages / 4;
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: budget_pages * ps,
+        disk_private_reclaim_on_pressure: true,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-pressure-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    for node in 0..total_nodes {
+        let data = pattern((node as u8).wrapping_add(7), ps as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                ps as usize,
+            );
+        }
+    }
+
+    // Wait past `RSS_SCAN_INTERVAL` and commit while unpressured: all 40 private pages must remain
+    // resident (zero reclaim).
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let base = vmm.window_addr(0, 0) as u64;
+    let count_private = || -> u64 {
+        super::pagemap::private_runs(&pagemap, base, base + disk_size)
+            .unwrap()
+            .iter()
+            .map(|r| (r.end - r.start) / ps)
+            .sum()
+    };
+    assert_eq!(
+        count_private(),
+        total_nodes,
+        "pressure-gated reclaim must not reclaim private pages while host is unpressured"
+    );
+
+    // Trigger memory pressure while the VM is idle (no further commit calls): `Vm::run` must
+    // proactively reclaim clean private pages down to `<= target_pages`.
+    crate::governor::set_pressured_for_test(daemon, true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while count_private() > target_pages && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let after_pressure = count_private();
+    assert!(
+        after_pressure <= target_pages,
+        "expected idle VM to reclaim down to <= {target_pages} pages under pressure, had \
+         {after_pressure}"
+    );
+
+    // Every committed node still reads back intact.
+    for node in [0u64, 15, 25, 39] {
+        let expected = pattern((node as u8).wrapping_add(7), ps as usize);
+        assert_eq!(vmm.read_window(0, node * nb, node * nb + ps), expected);
+    }
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Board 15816 (Item 2): `reclaim_disk_private` verifies victim nodes via `BlockDevice::read_no_fill`
+/// and must not allocate new `ExtentCache` slabs (`slabs.arenas_bytes()`) for the reclaimed data.
+#[test]
+fn reclaim_disk_private_does_not_populate_extent_cache() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let nb = 16 * ps;
+    let ram_image = pattern(0x62, nb as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("reclaim-no-fill-disk");
+    let total_nodes: u64 = 32;
+    let disk_size = total_nodes * nb;
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        disk_private_reclaim_on_pressure: false,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-no-fill-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Write full 64 KiB nodes (2 MiB total -> 2 slabs if it polluted ExtentCache).
+    for node in 0..total_nodes {
+        let data = pattern((node as u8).wrapping_add(11), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+
+    let before_in_use = daemon.host.slabs().arenas_bytes_in_use();
+    assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+    let after_in_use = daemon.host.slabs().arenas_bytes_in_use();
+
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let base = vmm.window_addr(0, 0) as u64;
+    let remaining_pages: u64 = super::pagemap::private_runs(&pagemap, base, base + disk_size)
+        .unwrap()
+        .iter()
+        .map(|r| (r.end - r.start) / ps)
+        .sum();
+    assert_eq!(remaining_pages, 0, "expected all clean private pages to be reclaimed");
+    // Radix-tree metadata is tiny (< 1 slab) and already in node_cache; data extents (2 MiB) must
+    // NOT have been copied into ExtentCache slabs by `verify_reclaim_candidates`.
+    assert!(
+        after_in_use.saturating_sub(before_in_use) < cladefs_core::slabs::SLAB,
+        "reclaim_disk_private populated ExtentCache slabs: before={before_in_use}, \
+         after={after_in_use}"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Board 15816 (Item 3): when the VMM process exits while an `F_COMMIT_VQ` direct commit queue is
+/// attached and `window.detach_disk` races ahead of memory-backend socket EOF (`Vm.gone == false`),
+/// `revoke_commit_queue` must detect peer exit (`ESRCH` / `has_exited()`) cleanly rather than
+/// failing `detach_disk` with `"commit queue revocation failed"`, and `detach_disk` must finish
+/// dropping `Disk` and its `OpenCell` reference cleanly before returning.
+#[test]
+fn detach_disk_after_vmm_exit_with_commit_vq_succeeds_cleanly() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    let ps = page_size();
+    let nb = 16 * ps;
+    let ram_size = 8 * ps;
+    let ram_image = pattern(0x63, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let disk_path = versions.dir.path().join("vq-exit-detach-disk");
+    let disk_size = 2 * nb;
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &pattern(0x2A, ps as usize)).unwrap();
+        blocks.flush().unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    let baseline_refs = std::sync::Arc::strong_count(&disk_cell);
+
+    let (backend, serving) = versions.serve_fork_limited(
+        versions.version,
+        "vq-exit-detach-vm",
+        super::Limits::default(),
+        ram_size,
+    );
+    let ctl_path = versions.dir.path().join("vq-exit.ctl");
+    let ctl_listener = std::os::unix::net::UnixListener::bind(&ctl_path).unwrap();
+
+    let role = format!(
+        "commit-vq-exit:{ram_size}:{disk_size}:{}:{}",
+        ctl_path.display(),
+        backend.display()
+    );
+    let mut child = child_vmm_as(&role);
+    let child_pid = child.0.id();
+    // Open a pidfd for the child BEFORE it exits so we can look up its memory windows.
+    // SAFETY: `pidfd_open` on our live child PID.
+    let child_pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) };
+    assert!(child_pidfd_raw >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: newly created pidfd.
+    let child_pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_pidfd_raw as i32) };
+
+    let (mut ctl, _) = ctl_listener.accept().unwrap();
+    let (_msg, fds) = protocol::recv::<ToVmm>(&ctl).unwrap();
+    let held_stream_fd = fds.into_iter().next().expect("child sent dup'd memory-backend socket");
+    let mut ready = [0u8; 1];
+    ctl.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'R');
+
+    // Attach the disk while the child's commit queue is registered and alive, then tell the child
+    // to exit and wait for it to be reaped (while `held_stream_fd` keeps `Vm.gone == false`), then
+    // call `detach_disk`.
+    let window = tenant
+        .memory_windows()
+        .of(std::os::fd::AsFd::as_fd(&child_pidfd))
+        .unwrap()
+        .expect("child windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+    assert!(
+        std::sync::Arc::strong_count(&disk_cell) > baseline_refs,
+        "attached disk must hold an OpenCell reference in Vm"
+    );
+
+    ctl.write_all(b"G").unwrap();
+    let status = exited_within(&mut child, std::time::Duration::from_secs(10));
+    assert!(status.success(), "child VMM exited abnormally: {status}");
+
+    assert_eq!(
+        runtime.block_on(window.detach_disk("root", disk_cell.clone())),
+        Ok(()),
+        "detach_disk must succeed cleanly when VMM exited with an attached commit queue"
+    );
+    // `Vm` must have dropped `Disk` and its `OpenCell` reference before `detach_disk` returned.
+    assert_eq!(
+        std::sync::Arc::strong_count(&disk_cell),
+        baseline_refs,
+        "detach_disk leaked an OpenCell reference after VMM exit"
+    );
+
+    drop(held_stream_fd);
+    assert_eq!(
+        joined_within(serving, std::time::Duration::from_secs(10)),
+        Ok(()),
+        "memory backend must exit cleanly without commit queue revocation error"
+    );
 }

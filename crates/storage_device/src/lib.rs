@@ -133,6 +133,17 @@ pub trait Device: Send + Sync {
         buffer: MutableBufferRef<'_>,
     ) -> Result<(), Error>;
 
+    /// Like [`Device::read`], but avoids populating any intermediate shared extent cache on a miss
+    /// (board 15816). Defaults to [`Device::read`].
+    async fn read_no_fill(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        buffer: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        self.read(extent, offset, buffer).await
+    }
+
     /// Writes the contents of `buffer` to `extent` at `offset`. An extent is written once: from
     /// its first write until the next barrier (a flush, a write with `PRE_BARRIER`, or one with
     /// `POST_BARRIER`, which seals the extent it writes too), after which writing it fails with

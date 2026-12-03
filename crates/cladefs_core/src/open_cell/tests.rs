@@ -2722,3 +2722,255 @@ async fn overflowing_read_evidence_unit_does_not_crash_prefetch() {
     two.close().await;
     version.close().await;
 }
+
+/// Board 15816:
+/// 1. Closing an ephemeral fork evicts and punches its own written extents from `ExtentCache`
+///    (`slabs::arenas_bytes` drops immediately) while keeping inherited shared base extents warm.
+/// 2. `OpenCell::read_no_fill` reads an uncached extent without allocating any `ExtentCache` slab.
+/// 3. Deleting a non-ephemeral cell also evicts and punches its sole-owned extents from
+///    `ExtentCache`.
+#[test]
+fn ephemeral_close_and_delete_evict_owned_extents_keeping_base_warm() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    let host = crate::Host::new();
+    host.set_token(1);
+    host.slabs().set_total_cap(None);
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let eph_host_dir = dir.path().join("eph-host");
+        host_fs::may_block(|| host_fs::create_dir(&eph_host_dir)).unwrap();
+        let _eph_host =
+            host_fs::may_block(|| crate::ephemeral_host::open_on(&host, &eph_host_dir)).unwrap();
+
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "ephemeral-evict")
+                .unrouted(),
+        );
+        let bucket_url = format!("memory:///ephemeral-evict-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+        let base_path = dir.path().join("base");
+        let base = Opening::here_on(Arc::clone(&host))
+            .unwrap()
+            .create_kept(&base_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+            .await
+            .unwrap();
+        let base_ext = id(&base, 1);
+        let part = extent_frame::PART as usize;
+        write(&base, base_ext, 0, &pattern(0x11, part)).await.unwrap();
+        base.commit(None).await.unwrap();
+        let ver_path = dir.path().join("version");
+        base.uploaded_version_at(&ver_path).await.unwrap();
+        base.close().await;
+
+        let version =
+            Opening::here_on(Arc::clone(&host)).unwrap().for_host().open(&ver_path).await.unwrap();
+
+        // Fork an ephemeral child cell from the base version.
+        let eph_path = dir.path().join("ephemeral-fork");
+        version.fork_ephemeral(&eph_path, host_cell::DEFAULT_TENANT).await.unwrap();
+        let child = Opening::here_on(Arc::clone(&host)).unwrap().open(&eph_path).await.unwrap();
+
+        // Populate the base extent in ExtentCache by reading it through the fork.
+        assert_eq!(read(&child, base_ext, 0, part).await, Ok(pattern(0x11, part)));
+        let after_base = host.slabs().arenas_bytes();
+        assert!(after_base >= part as u64, "base extent should populate ExtentCache: {after_base}");
+
+        // Write and commit two 1 MiB extents in the ephemeral fork: read extent 1 via
+        // `read_no_fill` (must allocate zero new ExtentCache slabs) and extent 2 via `read`
+        // (populates 1 MiB slab).
+        let own_no_fill = id(&child, 1);
+        let own_cached = id(&child, 2);
+        write(&child, own_no_fill, 0, &pattern(0x22, part)).await.unwrap();
+        write(&child, own_cached, 0, &pattern(0x33, part)).await.unwrap();
+        child.commit_ordered(None).await.unwrap();
+
+        let mut buf = vec![0u8; part];
+        child.read_no_fill(own_no_fill, 0, &mut buf).await.unwrap();
+        assert_eq!(buf, pattern(0x22, part));
+        assert_eq!(
+            host.slabs().arenas_bytes(),
+            after_base,
+            "read_no_fill must not allocate ExtentCache slabs on a miss"
+        );
+
+        assert_eq!(read(&child, own_cached, 0, part).await, Ok(pattern(0x33, part)));
+        let after_own = host.slabs().arenas_bytes();
+        assert!(
+            after_own >= after_base + part as u64,
+            "cached read of own extent should populate ExtentCache ({after_own} vs {after_base})"
+        );
+
+        // Closing the ephemeral fork must evict and punch `own_cached`, dropping `arenas_bytes`
+        // back to `after_base`, while keeping `base_ext` warm in `ExtentCache`.
+        child.close().await;
+        assert_eq!(
+            host.slabs().arenas_bytes(),
+            after_base,
+            "closing ephemeral fork left its own extent slabs in ExtentCache"
+        );
+        let mut base_check = vec![0u8; 4096];
+        assert_eq!(
+            host.cache().try_read_present(
+                crate::pages::ArenaId::DEFAULT,
+                base_ext,
+                0,
+                &mut base_check
+            ),
+            Ok(true),
+            "closing ephemeral fork must keep shared base extent warm in ExtentCache"
+        );
+        assert_eq!(base_check, pattern(0x11, part)[..4096]);
+
+        // Also verify a non-ephemeral cell's sole-owned extents are evicted & punched on delete.
+        let solo_path = dir.path().join("solo-bucket");
+        let solo = Opening::here_on(Arc::clone(&host))
+            .unwrap()
+            .create_kept(&solo_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+            .await
+            .unwrap();
+        let solo_ext = id(&solo, 1);
+        write(&solo, solo_ext, 0, &pattern(0x44, part)).await.unwrap();
+        solo.commit(None).await.unwrap();
+        assert_eq!(read(&solo, solo_ext, 0, part).await, Ok(pattern(0x44, part)));
+        let after_solo = host.slabs().arenas_bytes();
+        assert!(after_solo >= after_base + part as u64);
+        solo.close().await;
+        // Closing a non-ephemeral cell keeps its cache warm until deleted.
+        assert_eq!(host.slabs().arenas_bytes(), after_solo);
+        OpenCell::delete_on_outcome(&host, &solo_path, Some(bucket.as_ref())).await.unwrap();
+        assert_eq!(
+            host.slabs().arenas_bytes(),
+            after_base,
+            "deleting a cell must evict and punch its sole-owned extents from ExtentCache"
+        );
+
+        version.close().await;
+    });
+}
+
+/// Board 15816: when an extent's parts are already held readable in the local `PartCache`,
+/// `CachedExtent::bring_in_local_ahead(0)` reads ahead `PARTS_AHEAD` parts from the local cache
+/// with zero extra remote bucket GETs.
+#[test]
+fn bring_in_local_ahead_reads_ahead_from_warm_part_cache() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    let host = crate::Host::new();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "local-ahead")
+                .unrouted(),
+        );
+        let bucket_url = format!("memory:///local-ahead-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+        let base_path = dir.path().join("base");
+        let base = Opening::here_on(Arc::clone(&host))
+            .unwrap()
+            .create_kept(&base_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+            .await
+            .unwrap();
+        let ext = id(&base, 1);
+        let ext_partial = id(&base, 2);
+        let len = 4 * extent_frame::PART;
+        write(&base, ext, 0, &pattern(0x77, len as usize)).await.unwrap();
+        write(&base, ext_partial, 0, &pattern(0x88, len as usize)).await.unwrap();
+        base.commit(None).await.unwrap();
+        let ver_path = dir.path().join("version");
+        base.uploaded_version_at(&ver_path).await.unwrap();
+        base.close().await;
+
+        let part_cache = Arc::new(
+            host_fs::may_block(|| bucket_cell::cache::Cache::open(&dir.path().join("pc"), 1 << 30))
+                .unwrap(),
+        );
+        let base_keeping = host_cell::keeping_on(&host).unwrap();
+        let keeping =
+            local_cell::upload::Options { cache: Some(Arc::clone(&part_cache)), ..base_keeping };
+        let version = Opening::keeping_on(Arc::clone(&host), keeping.clone())
+            .for_host()
+            .open(&ver_path)
+            .await
+            .unwrap();
+        let fork_path = dir.path().join("fork");
+        version.fork_to(&fork_path, host_cell::named(11)).await.unwrap();
+
+        // First open: warm all 4 parts of `ext` and ONLY part 0 (plus 1-part fetcher read-ahead
+        // into part 1) of `ext_partial` into the local PartCache, leaving parts 2..4 of
+        // `ext_partial` cold, then evict ExtentCache RAM completely.
+        let warm =
+            Opening::keeping_on(Arc::clone(&host), keeping.clone()).open(&fork_path).await.unwrap();
+        assert_eq!(read(&warm, ext, 0, len as usize).await, Ok(pattern(0x77, len as usize)));
+        let partial_len = 4096usize;
+        assert_eq!(read(&warm, ext_partial, 0, partial_len).await, Ok(pattern(0x88, partial_len)));
+        warm.close().await;
+        // Let the 1-part background fetcher read-ahead from the warming read of `ext_partial`
+        // populate part 1 (leaving parts 2..4 cold in the bucket), then evict RAM.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        host.cache().evict_least_used(None, |_| false);
+        assert!(part_cache.bytes() > 0, "expected local PartCache to hold cached parts");
+
+        // Second open (cold ExtentCache RAM, warm local PartCache): `bring_in_local_ahead(0)` must
+        // pull parts 0, 1, and 2 in parallel on first touch with ZERO bucket GETs!
+        let cold_ram =
+            Opening::keeping_on(Arc::clone(&host), keeping).open(&fork_path).await.unwrap();
+        let (cached, _) = cold_ram.extent_for_list(ext, 0, len).await.unwrap();
+        let part_pages = extent_frame::PART / crate::pages::page_size();
+        let bucket_parts_before = crate::bucket::memory_on(&host)
+            .fetches()
+            .parts(bucket_cell::trace::Source::Bucket)
+            .count;
+        assert_eq!(cached.clone().bring_in_local_ahead(0).await, Ok(true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cached.held() < 3 * part_pages && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            cached.held(),
+            3 * part_pages,
+            "expected first-touch bring_in_local_ahead(0) on warm PartCache to bring in parts 0..3"
+        );
+        // Speculative local-only read-ahead must issue zero remote bucket GETs (review 461 #2938),
+        // even when a partially cached extent has cold parts immediately following the warm prefix.
+        let (cached_partial, _) = cold_ram.extent_for_list(ext_partial, 0, len).await.unwrap();
+        let bucket_parts_before_partial = crate::bucket::memory_on(&host)
+            .fetches()
+            .parts(bucket_cell::trace::Source::Bucket)
+            .count;
+        assert_eq!(cached_partial.clone().bring_in_local_ahead(0).await, Ok(true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cached_partial.held() < 2 * part_pages && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            cached_partial.held(),
+            2 * part_pages,
+            "expected partially warm PartCache bring_in_local_ahead(0) to bring in warm parts 0..2 \
+             and stop before cold parts 2..4 (review 462 #2950)"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let bucket_parts_after = crate::bucket::memory_on(&host)
+            .fetches()
+            .parts(bucket_cell::trace::Source::Bucket)
+            .count;
+        assert_eq!(
+            cached_partial.held(),
+            2 * part_pages,
+            "partially warm PartCache bring_in_local_ahead must not pull cold part 2"
+        );
+        assert_eq!(
+            bucket_parts_before_partial, bucket_parts_before,
+            "fully warm PartCache bring_in_local_ahead must issue zero bucket GETs"
+        );
+        assert_eq!(
+            bucket_parts_after, bucket_parts_before_partial,
+            "partially warm PartCache bring_in_local_ahead must not trigger remote bucket GETs \
+             via Fetcher::read_ahead (review 461 #2938)"
+        );
+        cold_ram.close().await;
+        version.close().await;
+    });
+}

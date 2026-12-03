@@ -697,12 +697,13 @@ async fn serve_memory_handle(
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     })?;
-    let defaults = crate::memory_backend::Limits::default();
-    let limits = crate::memory_backend::Limits {
-        connect: connect_deadline.unwrap_or(defaults.connect),
-        persist: persist_deadline.unwrap_or(defaults.persist),
-        ..defaults
-    };
+    let mut limits = crate::memory_backend::Limits::default();
+    if let Some(&configured) = daemon.disk_private_bytes.get() {
+        limits.disk_private_bytes = configured;
+        limits.disk_private_reclaim_on_pressure = configured > 0;
+    }
+    limits.connect = connect_deadline.unwrap_or(limits.connect);
+    limits.persist = persist_deadline.unwrap_or(limits.persist);
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };

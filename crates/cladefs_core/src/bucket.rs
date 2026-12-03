@@ -1568,6 +1568,25 @@ impl HostFetcher {
         async move { unconstrained(read).await.map_err(|err| Failure::local(err, "fetching"))? }
     }
 
+    /// Reads `len` bytes at `offset` in `extent` strictly from local `PartMemory` / disk
+    /// `PartCache`, with zero remote bucket or peer GETs and without invoking `Fetcher::read_ahead`
+    /// (board 15816, review 461 #2938). Returns `Ok(None)` if not locally cached.
+    pub fn read_local_cached(
+        &self,
+        extent: ExtentId,
+        location: Location,
+        offset: u64,
+        len: u64,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, Failure>> + Send + use<> {
+        let parts = self.parts.clone();
+        let parent = bucket_cell::trace::Parent::current();
+        let reading = parent.around(async move {
+            parts.read_local_cached(extent, &location, offset, len).await.map_err(Failure::from)
+        });
+        let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
+        async move { unconstrained(read).await.map_err(|err| Failure::local(err, "fetching"))? }
+    }
+
     /// cladefs: `len` bytes at `offset` in `extent`, whose data was at `location` in the bucket,
     /// as many as it holds; or, its object found gone ([`bucket_cell::Error::Lost`]), what
     /// `again`, which looks the extent up where its cell holds it now, finds (doc-27, What happens

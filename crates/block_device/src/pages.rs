@@ -224,6 +224,25 @@ async fn read_block(
     Ok(())
 }
 
+/// Like [`read_block`], calling [`Device::read_no_fill`] so verification reads do not populate
+/// the extent cache on a miss (board 15816).
+async fn read_block_no_fill(
+    device: &dyn Device,
+    extent: ExtentId,
+    block: u32,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    let len = out.len();
+    let offset = block as u64 * len as u64;
+    let mut buffer = device.allocate_buffer(len).await;
+    device
+        .read_no_fill(extent, offset, buffer.as_mut())
+        .await
+        .with_context(|| format!("reading {len} bytes of {extent:?} at {offset}"))?;
+    out.copy_from_slice(buffer.as_slice());
+    Ok(())
+}
+
 /// The owners of `blocks` blocks of `extent`, which follow them (`format`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn read_owners(
@@ -367,7 +386,19 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        let _ = self.load_checked(device, places, || true).await?;
+        let _ = self.load_checked_with(device, places, false, || true).await?;
+        Ok(())
+    }
+
+    /// Variant of [`Tree::load`] that reads missing radix blocks via [`Device::read_no_fill`] so
+    /// cold metadata traversal during reclaim verification does not allocate `ExtentCache` slabs
+    /// (board 15816, review 461 #2936).
+    async fn load_no_fill(
+        &mut self,
+        device: &dyn Device,
+        places: impl IntoIterator<Item = Place>,
+    ) -> Result<(), Error> {
+        let _ = self.load_checked_with(device, places, true, || true).await?;
         Ok(())
     }
 
@@ -378,6 +409,16 @@ impl Tree {
         &mut self,
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<usize>, Error> {
+        self.load_checked_with(device, places, false, should_continue).await
+    }
+
+    async fn load_checked_with(
+        &mut self,
+        device: &dyn Device,
+        places: impl IntoIterator<Item = Place>,
+        no_fill: bool,
         mut should_continue: impl FnMut() -> bool,
     ) -> Result<Option<usize>, Error> {
         let now = self.next_tick();
@@ -421,7 +462,11 @@ impl Tree {
                 .map(|(index, at)| async move {
                     let mut block = vec![0; block_size].into_boxed_slice();
                     let live = if let Some(at) = at {
-                        read_block(device, at.extent, at.block, &mut block).await?;
+                        if no_fill {
+                            read_block_no_fill(device, at.extent, at.block, &mut block).await?;
+                        } else {
+                            read_block(device, at.extent, at.block, &mut block).await?;
+                        }
                         let count = (children - index * fanout).min(fanout) as usize;
                         format::validate_node_block(&mut block, level, index, count)?
                     } else {
@@ -1343,13 +1388,26 @@ impl Pages {
 
     /// Reads the nodes naming `chunks`, those of the last commit's the contents still have.
     async fn load_chunks(&mut self, device: &dyn Device, chunks: Range<u64>) -> Result<(), Error> {
+        self.load_chunks_with(device, chunks, false).await
+    }
+
+    async fn load_chunks_with(
+        &mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+        no_fill: bool,
+    ) -> Result<(), Error> {
         let chunks = chunks.start..chunks.end.min(self.cut);
         if chunks.is_empty() || self.journal_covers(&chunks) {
             return Ok(());
         }
         let fanout = self.tree.fanout;
         let nodes = chunks.start / fanout..(chunks.end - 1) / fanout + 1;
-        self.tree.load(device, nodes.map(|index| (1, index))).await
+        if no_fill {
+            self.tree.load_no_fill(device, nodes.map(|index| (1, index))).await
+        } else {
+            self.tree.load(device, nodes.map(|index| (1, index))).await
+        }
     }
 
     /// Reads chunk `index` as of the last commit, as the contents read now, its node read, into
@@ -1359,6 +1417,16 @@ impl Pages {
         device: &dyn Device,
         index: u64,
         out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.read_committed_with(device, index, out, false).await
+    }
+
+    async fn read_committed_with(
+        &self,
+        device: &dyn Device,
+        index: u64,
+        out: &mut [u8],
+        no_fill: bool,
     ) -> Result<(), Error> {
         if let (Some(chunk), true) = (self.recent.get(&index), index < self.cut) {
             out.copy_from_slice(chunk);
@@ -1377,6 +1445,7 @@ impl Pages {
                     // borrows it.
                     out.copy_from_slice(unsafe { std::slice::from_raw_parts(at, out.len()) })
                 }
+                None if no_fill => read_block_no_fill(device, at.extent, at.block, out).await?,
                 None => read_block(device, at.extent, at.block, out).await?,
             },
         }
@@ -1714,9 +1783,31 @@ impl Pages {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Error> {
+        self.read_with(device, offset, buf, false).await
+    }
+
+    /// Like [`Pages::read`], reading leaf data extents via [`Device::read_no_fill`] so cold
+    /// verification reads do not allocate `ExtentCache` slabs on a miss (board 15816).
+    pub async fn read_no_fill(
+        &mut self,
+        device: &dyn Device,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.read_with(device, offset, buf, true).await
+    }
+
+    async fn read_with(
+        &mut self,
+        device: &dyn Device,
+        offset: u64,
+        buf: &mut [u8],
+        no_fill: bool,
+    ) -> Result<usize, Error> {
         let end = (offset + buf.len() as u64).min(self.size).max(offset);
         let block_size = self.block_size() as u64;
-        self.load_chunks(device, offset / block_size..end.div_ceil(block_size)).await?;
+        self.load_chunks_with(device, offset / block_size..end.div_ceil(block_size), no_fill)
+            .await?;
         let mut scratch = Vec::new();
         let mut at = offset;
         while at < end {
@@ -1745,9 +1836,19 @@ impl Pages {
                     blocks += 1;
                 }
                 let mut transfer = device.allocate_buffer((blocks * block_size) as usize).await;
-                device
-                    .read(first.extent, u64::from(first.block) * block_size, transfer.as_mut())
-                    .await?;
+                if no_fill {
+                    device
+                        .read_no_fill(
+                            first.extent,
+                            u64::from(first.block) * block_size,
+                            transfer.as_mut(),
+                        )
+                        .await?;
+                } else {
+                    device
+                        .read(first.extent, u64::from(first.block) * block_size, transfer.as_mut())
+                        .await?;
+                }
                 let len = (end - at).min(blocks * block_size - within as u64) as usize;
                 transfer
                     .subslice(within..within + len)
@@ -1763,11 +1864,11 @@ impl Pages {
                 }
                 None if self.discarded(index) => out.fill(0),
                 None if len == block_size as usize => {
-                    self.read_committed(device, index, out).await?
+                    self.read_committed_with(device, index, out, no_fill).await?
                 }
                 None => {
                     scratch.resize(block_size as usize, 0);
-                    self.read_committed(device, index, &mut scratch).await?;
+                    self.read_committed_with(device, index, &mut scratch, no_fill).await?;
                     out.copy_from_slice(&scratch[within..within + len]);
                 }
             }

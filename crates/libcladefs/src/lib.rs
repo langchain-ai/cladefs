@@ -133,6 +133,13 @@ impl Config {
         self
     }
 
+    /// Per-VM clean private DAX page target (bytes) when reclaiming under host or VM-cgroup memory
+    /// pressure (default: 2 GiB; 0 reclaims eagerly after every commit).
+    pub fn disk_private_bytes(mut self, bytes: u64) -> Self {
+        self.0.memory.disk_private_bytes = Some(cladefs_config::ByteSize(bytes));
+        self
+    }
+
     /// The bytes each disk keeps free, which the daemon's cells never fill: unless said, on macOS
     /// 8 GiB, elsewhere max(5%, 4 GiB) of the disk (`DiskHeadroom::resolve`).
     pub fn disk_headroom(mut self, bytes: u64) -> Self {

@@ -330,6 +330,10 @@ pub struct MemoryConfig {
     /// delegated to `cladefsd`'s user.
     #[serde(default)]
     pub vm_cgroup_delegated: Option<bool>,
+    /// Per-VM clean private DAX page target (bytes) when reclaiming under host or VM-cgroup memory
+    /// pressure (default: 2 GiB; 0 reclaims eagerly after every commit).
+    #[serde(default)]
+    pub disk_private_bytes: Option<ByteSize>,
 }
 
 /// `[disk]` section: global disk defaults shared across `[[disks]]`.
@@ -1126,5 +1130,28 @@ AWS_REGINO = "eu-west-1"
         )
         .unwrap_err();
         assert!(typo.contains("AWS_REGINO") && typo.contains("unknown"), "{typo}");
+    }
+
+    #[test]
+    fn memory_disk_private_bytes_parses_and_roundtrips() {
+        let cfg = Config::from_toml_str(
+            r#"
+[memory]
+bytes = "8GiB"
+disk_private_bytes = "4GiB"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.memory.bytes, Some(ByteSize(8 << 30)));
+        assert_eq!(cfg.memory.disk_private_bytes, Some(ByteSize(4 << 30)));
+
+        let eager = Config::from_toml_str(
+            r#"
+[memory]
+disk_private_bytes = "0"
+"#,
+        )
+        .unwrap();
+        assert_eq!(eager.memory.disk_private_bytes, Some(ByteSize(0)));
     }
 }

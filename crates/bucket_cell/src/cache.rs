@@ -1348,6 +1348,15 @@ impl Shard {
         kept.objects.get(key).is_some_and(|object| object.kept.contains_key(&part))
     }
 
+    /// Whether both the object's tail (`readable()`) and `part` are kept in this shard's index,
+    /// guaranteeing a local cache hit without touching disk or fetching the tail (board 15816).
+    fn holds_readable_part(&self, key: &str, part: u64) -> bool {
+        let kept = self.kept.lock().unwrap();
+        kept.objects
+            .get(key)
+            .is_some_and(|object| object.readable() && object.kept.contains_key(&part))
+    }
+
     fn holds_all(&self, key: &str) -> bool {
         let kept = self.kept.lock().unwrap();
         kept.objects.get(key).is_some_and(|object| {
@@ -2382,6 +2391,20 @@ impl Cache {
         self.shards
             .iter()
             .any(|s| s.is_initialized() && !s.health.is_offline() && s.holds(key, part))
+    }
+
+    /// Whether both the object's tail and `part` are kept on any non-offline shard, guaranteeing a
+    /// local part-cache read without fetching from the bucket or peers (board 15816).
+    pub fn holds_readable_part(&self, key: &str, part: u64) -> bool {
+        if self.shards.len() == 1 {
+            let s = &self.shards[0];
+            return s.is_initialized()
+                && !s.health.is_offline()
+                && s.holds_readable_part(key, part);
+        }
+        self.shards.iter().any(|s| {
+            s.is_initialized() && !s.health.is_offline() && s.holds_readable_part(key, part)
+        })
     }
 
     /// Whether the cache's index holds the tail and every stored part of the object at `key`

@@ -2313,7 +2313,7 @@ pub async fn delete_on_target(
                     .map_err(|err| Error::new(bucket_cell::Error::from(err)))?;
             }
         }
-        delete_with_on(host_ctx, path, async |_, _| Ok(())).await?;
+        delete_with_known_on(host_ctx, path, Some(cell), async |_, _| Ok(())).await?;
         return Ok(DeleteOutcome::Deleted);
     }
     // Board 15630: when `DeleteCell`, `DropCell`, or `Storage::delete_on` resumes an interrupted
@@ -2420,6 +2420,7 @@ async fn delete_tombstoned_on(
                 // cladefs: clear version bookkeeping even when parent sync fails after `rmdir`
                 // (hotbed review 405 #2473, review 406 #2483).
                 host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                let _ = host_ctx.cache().evict_owned_cell(cell, None);
             }
             removed.map_err(map_tombstone_err)?;
             Ok(DeleteOutcome::Deleted)
@@ -2472,7 +2473,9 @@ async fn delete_live_with_on(
     if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
-    let deleting = async |meta| -> anyhow::Result<()> {
+    let cell_id = std::sync::Mutex::new(None);
+    let deleting = async |meta: local_cell::LiveCellMeta| -> anyhow::Result<()> {
+        *cell_id.lock().unwrap() = Some(meta.cell);
         failpoint!("delete::elsewhere");
         Ok(elsewhere(path, meta).await?)
     };
@@ -2481,6 +2484,9 @@ async fn delete_live_with_on(
         || deleted.as_ref().is_err_and(local_cell::local_removed_despite_error)
     {
         host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+        if let Some(cell) = *cell_id.lock().unwrap() {
+            let _ = host.cache().evict_owned_cell(cell, None);
+        }
     }
     deleted.map_err(map_delete_host_err)
 }
@@ -2501,10 +2507,25 @@ pub async fn delete_with_on(
     path: &Path,
     elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
 ) -> Result<(), Error> {
+    delete_with_known_on(host, path, None, elsewhere).await
+}
+
+/// Like [`delete_with_on`], carrying an optional `known_cell` ID (e.g. from an ephemeral
+/// tombstone) so sole-owned extents are evicted from `ExtentCache` even when resuming a deletion
+/// whose `store` description was already renamed away before `delete_host_on` runs (board 15816,
+/// review 461 #2944).
+async fn delete_with_known_on(
+    host: &crate::Host,
+    path: &Path,
+    known_cell: Option<CellId>,
+    elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
+) -> Result<(), Error> {
     if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
+    let cell_id = std::sync::Mutex::new(None);
     let deleting = async |cell| -> anyhow::Result<()> {
+        *cell_id.lock().unwrap() = Some(cell);
         failpoint!("delete::elsewhere");
         Ok(elsewhere(path, cell).await?)
     };
@@ -2513,6 +2534,9 @@ pub async fn delete_with_on(
         // cladefs: what it made versions of is gone (TASK-610), even if syncing the parent
         // directory failed after `rmdir` (hotbed review 406 #2483).
         host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+        if let Some(cell) = (*cell_id.lock().unwrap()).or(known_cell) {
+            let _ = host.cache().evict_owned_cell(cell, None);
+        }
     }
     deleted.map_err(map_delete_host_err)
 }

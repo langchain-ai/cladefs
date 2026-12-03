@@ -171,6 +171,25 @@ impl Device for OpenCellDevice {
         }
     }
 
+    async fn read_no_fill(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        mut buffer: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        let bytes = buffer.as_mut_slice();
+        let res = if self.cached {
+            self.cell.read_no_fill(extent, offset, bytes).await
+        } else {
+            self.cell.read_uncached(extent, offset, bytes).await
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
+            Err(errno) => Err(Error::new(errno).context(format!("reading {extent:?} at {offset}"))),
+        }
+    }
+
     async fn write_with_opts(
         &self,
         extent: ExtentId,

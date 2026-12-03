@@ -129,6 +129,9 @@ pub struct Daemon {
     pub(super) memory: memory::State,
     /// Memory governor state (`full`, `pressured`, `fulls`, `floor`).
     pub(super) governor: governor::State,
+    /// Configured per-VM clean private DAX page target (`[memory].disk_private_bytes`, board
+    /// 15816).
+    pub(super) disk_private_bytes: OnceLock<u64>,
     /// Per-tenant disk limits, weights, and disk governor startup state.
     pub(super) disk: disk::State,
     /// Managed JBOD disk pool (`[[disks]]`), cell-ID index, and per-disk governance (hotbed
@@ -227,6 +230,7 @@ impl Daemon {
             stats_file: OnceLock::new(),
             memory: memory::State::new(),
             governor: governor::State::default(),
+            disk_private_bytes: OnceLock::new(),
             disk: disk::State::new(),
             disk_pool: OnceLock::new(),
             peer_tls_dir: OnceLock::new(),
