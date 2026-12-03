@@ -696,7 +696,11 @@ pub(super) async fn ensure_capacity(
             if capacity < disk_size {
                 return Err(Errno::EINVAL);
             }
-            if capacity == disk_size {
+            // Same-capacity restore (`capacity == source_capacity`, legacy callers preserving a
+            // smaller window-sized image) or exact logical-size restore (`capacity == disk_size`):
+            // preserve the persisted `BlockDevice` size while ensuring CoW headroom on cell quota
+            // (board 15833, review 473 #2979).
+            if capacity == disk_size || capacity == source_capacity {
                 let target_cap = cladefs_core::memory::disk_cell_capacity(disk_size).max(cell_cap);
                 if cell_cap < target_cap {
                     open_cell.set_capacity(target_cap).await?;
@@ -2199,6 +2203,7 @@ pub(super) async fn at_version(
     let max_expected_cap = cladefs_core::memory::disk_cell_capacity(capacity).max(source_capacity);
     if !matches
         && capacity > source_logical
+        && capacity != source_capacity
         && open_cell.kind() == Some(Kind::Disk)
         && kept.open_cell.kind() == Some(Kind::Disk)
         && open_cell.info().is_ok_and(|info| info.capacity <= max_expected_cap)
@@ -2302,7 +2307,10 @@ async fn fork_kept(
             if capacity < source_logical {
                 return Err(Errno::EINVAL);
             }
-            if capacity > source_logical && kept.open_cell.kind() == Some(Kind::Disk) {
+            if capacity > source_logical
+                && capacity != source_capacity
+                && kept.open_cell.kind() == Some(Kind::Disk)
+            {
                 let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
                 if !capacity.is_multiple_of(align) {
                     return Err(Errno::EINVAL);

@@ -2152,15 +2152,19 @@ impl Connection {
                 blocks.resize(initial_len)?;
                 blocks.flush_with_capacity(target_cap)?;
             } else {
-                let target_cap = cladefs_core::memory::disk_cell_capacity(size);
-                if cell_cap < target_cap && !open_cell.is_public() {
-                    match open_cell.stage_capacity_growth(target_cap) {
-                        Ok(growth) => {
-                            let _growth = growth;
-                            blocks.flush_with_capacity(target_cap)?;
+                // Validate persisted image size and alignment BEFORE mutating cell quota so a
+                // rejected attach never produces a durable commit (review 473 #2981).
+                if size <= window_len && size.is_multiple_of(unit) {
+                    let target_cap = cladefs_core::memory::disk_cell_capacity(size);
+                    if cell_cap < target_cap && !open_cell.is_public() {
+                        match open_cell.stage_capacity_growth(target_cap) {
+                            Ok(growth) => {
+                                let _growth = growth;
+                                blocks.flush_with_capacity(target_cap)?;
+                            }
+                            Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
+                            Err(errno) => return Err(anyhow::Error::new(errno)),
                         }
-                        Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
-                        Err(errno) => return Err(anyhow::Error::new(errno)),
                     }
                 }
             }

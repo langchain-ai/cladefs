@@ -2622,6 +2622,11 @@ pub(super) mod target {
                 "retiring {child}'s previous reference is still in flight"
             )));
         }
+        if daemon.migrations.is_ref_tainted(child, origin, &bucket) {
+            return Err(Status::unavailable(format!(
+                "previous reference DELETE for {child} had an ambiguous outcome on this host"
+            )));
+        }
         if bucket_cell::buggify_fault!("migration::target_prepare_err", 0.10) {
             return Err(Status::unavailable("buggify: target prepare unavailable"));
         }
@@ -2715,7 +2720,7 @@ pub(super) mod target {
                     && matches!(host.holds(found), Ok(false)) =>
             {
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
-                retire(&daemon, &host, found).await?;
+                retire(&daemon, &host, found, RetireKind::Stale).await?;
                 None
             }
             Some((_, None)) => return Err(Status::already_exists(format!("cell {child} is here"))),
@@ -2818,9 +2823,9 @@ pub(super) mod target {
     }
 
     /// Gives up the older migration of `found`, never accepted, for one of `origin` in `bucket`:
-    /// its cell, if taken into place, and its reference, unless the newer one's is the same and no
-    /// prior retirement tainted that reference key (board 15836); what it staged goes once the
-    /// newer one is noted in its place.
+    /// its cell, if taken into place, and its reference, unless the newer one's is the same; what
+    /// it staged goes once the newer one is noted in its place (or when a detached background
+    /// retirement finishes, review 473 #2986/#2987).
     async fn supersede(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
@@ -2829,15 +2834,23 @@ pub(super) mod target {
         bucket: &str,
     ) -> Result<(), Status> {
         host.drop_moved(found).map_err(journal)?;
-        let tainted = daemon.migrations.is_ref_tainted(found.child, found.origin, &found.bucket);
-        if tainted || (found.origin, found.bucket.as_str()) != (origin, bucket) {
-            retire(daemon, host, found).await?;
+        if (found.origin, found.bucket.as_str()) != (origin, bucket) {
+            retire(daemon, host, found, RetireKind::Supersede).await?;
         }
         Ok(())
     }
 
-    /// RAII guard clearing `retiring_children` once a background `host.retire` finishes (board
-    /// 15836).
+    /// Why [`retire`] is retiring `entry`, determining what detached background completion must
+    /// publish if the RPC caller timed out at [`BUCKET_BOUND`] (review 473 #2987).
+    #[derive(Clone, Copy)]
+    enum RetireKind {
+        Refuse,
+        Supersede,
+        Stale,
+    }
+
+    /// RAII guard clearing `retiring_children` once a background `host.retire` and any detached
+    /// cleanup finish (board 15836, review 473 #2986).
     struct RetiringChildGuard {
         daemon: Arc<Daemon>,
         child: CellId,
@@ -2852,13 +2865,17 @@ pub(super) mod target {
     /// Retires `entry`'s reference, then the entry, waiting up to [`BUCKET_BOUND`] for the RPC
     /// caller: if `BUCKET_BOUND` expires while the bucket `DELETE` is still in flight, returns
     /// `UNAVAILABLE` promptly while keeping the `host.retire` task running in the background and
-    /// fencing `entry.child` in `retiring_children` until the DELETE completes, so a replacement
-    /// migration cannot reuse the reference key and have the delayed DELETE erase live GC state
-    /// (board 15836, review 467 #2965).
+    /// fencing `entry.child` in `retiring_children` until the DELETE and any detached cleanup
+    /// complete (board 15836, review 467 #2965, review 473 #2985-#2987).
+    ///
+    /// If `host.retire` fails ambiguously (or is interrupted by daemon drain), `(child, origin,
+    /// bucket)` is permanently marked in `tainted_refs` so this daemon refuses to reuse that
+    /// bucket reference key on any subsequent `Prepare` while still allowing journal cleanup.
     async fn retire(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
         entry: &Entry,
+        kind: RetireKind,
     ) -> Result<(), Status> {
         let child = entry.child;
         let ref_key = (child, entry.origin, entry.bucket.clone());
@@ -2870,28 +2887,39 @@ pub(super) mod target {
                 )));
             }
         }
-        daemon.migrations.tainted_refs.lock().unwrap().insert(ref_key.clone());
         let guard = RetiringChildGuard { daemon: Arc::clone(daemon), child };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let daemon_bg = Arc::clone(daemon);
         let host_bg = Arc::clone(host);
         let entry_bg = entry.clone();
         let _bg = daemon.spawn(async move {
+            // Keep `_guard` alive across BOTH `host_bg.retire` AND any detached staging cleanup /
+            // outcome publication so a retry cannot recreate the staging directory before cleanup
+            // finishes (review 473 #2986).
             let _guard = guard;
             let retired = tokio::select! {
                 biased;
-                () = crate::drain::started(&daemon_bg) => return,
+                () = crate::drain::started(&daemon_bg) => {
+                    daemon_bg.migrations.tainted_refs.lock().unwrap().insert(ref_key);
+                    return;
+                }
                 res = host_bg.retire(&entry_bg) => res,
             };
-            if retired.is_ok() {
-                daemon_bg.migrations.tainted_refs.lock().unwrap().remove(&ref_key);
+            if retired.is_err() {
+                // Ambiguous remote DELETE outcome: prevent this daemon from reusing the same
+                // `(child, origin, bucket)` reference key (review 473 #2985).
+                daemon_bg.migrations.tainted_refs.lock().unwrap().insert(ref_key);
             }
-            drop(_guard);
             if let Err(Ok(())) = tx.send(retired)
                 && let Some((migration, _)) = entry_bg.receiving()
             {
-                // The caller already timed out before retirement completed: clean up the
-                // orphaned staging directory now that the journal entry has been forgotten.
+                // The caller already timed out before retirement completed: finish bookkeeping
+                // and clean up the orphaned staging directory while still holding `_guard`
+                // (review 473 #2986, #2987).
+                if matches!(kind, RetireKind::Supersede) {
+                    forget(&daemon_bg, migration);
+                    daemon_bg.migrations.note_incoming_superseded(child, migration);
+                }
                 let staged = staging(&entry_bg.path, migration);
                 let _ =
                     local_cell::upload::blocking(|| drop_staged(daemon_bg.host.local(), &staged));
@@ -3623,7 +3651,7 @@ pub(super) mod target {
         }
         let retired = async {
             host.drop_moved(entry).map_err(journal)?;
-            retire(daemon, host, entry).await
+            retire(daemon, host, entry, RetireKind::Refuse).await
         }
         .await;
         if let Some((migration, _)) = entry.receiving() {
@@ -3779,7 +3807,21 @@ pub(super) mod target {
             ephemeral_taken.into_iter().filter(|m| quiet(m)).collect()
         };
         for migration in ephemeral_idle {
-            let Some((_taking, entry)) = held(daemon, &host, migration).await? else { continue };
+            let Some((_taking, entry)) = (match held(daemon, &host, migration).await {
+                Ok(found) => found,
+                // Review 473 #2988: a child fenced by an in-flight background retirement must not
+                // abort the entire reaper sweep; skip it and continue reaping other idle entries.
+                Err(err) if err.code() == tonic::Code::Unavailable => {
+                    log::debug!(
+                        "cladefsd: skipping idle migration {migration:x} while fenced: {}",
+                        err.message()
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }) else {
+                continue;
+            };
             let _cell_hold = crate::cells::hold_cell_alone(daemon, &entry.path)
                 .await
                 .map_err(|errno| status("holding the cell directory", errno))?;
@@ -3801,15 +3843,25 @@ pub(super) mod target {
                 "cladefsd: migration {migration:x} of {} idle {idle:?}: given up",
                 entry.child
             );
-            refuse(
+            match refuse(
                 daemon,
                 &host,
                 &entry,
                 Errno::ETIMEDOUT,
                 &format!("migration {migration:x} idle {idle:?}: given up"),
             )
-            .await?;
-            count(&COUNTS.taken_given_up, 1);
+            .await
+            {
+                Ok(()) => count(&COUNTS.taken_given_up, 1),
+                Err(err) if err.code() == tonic::Code::Unavailable => {
+                    log::warn!(
+                        "cladefsd: reaping idle migration {migration:x} deferred (unavailable): {}",
+                        err.message()
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -7958,7 +8010,12 @@ pub(super) mod target {
 
                 // Hold the bucket DELETE so `target::retire` hits its `BUCKET_BOUND` timeout.
                 gate_deletes.store(true, Ordering::Release);
-                let retire_fut = super::super::target::retire(&daemon, &host, &entry);
+                let retire_fut = super::super::target::retire(
+                    &daemon,
+                    &host,
+                    &entry,
+                    super::super::target::RetireKind::Refuse,
+                );
                 futures::pin_mut!(retire_fut);
 
                 // Drive until the spawned background task enters `delete_stream` (runtime starts
@@ -8038,6 +8095,179 @@ pub(super) mod target {
                         .await
                         .unwrap(),
                     "replacement migration's GC reference must remain present in the bucket"
+                );
+            });
+        }
+
+        /// Review 473 #2985, #2987, #2988:
+        /// 1. An ambiguous bucket `DELETE` failure permanently taints `(child, origin, bucket)` on
+        ///    this daemon so subsequent `Prepare` retries (even for the same migration ID) are
+        ///    refused with `UNAVAILABLE`.
+        /// 2. A fenced child in `retiring_children` is skipped by `reap_idle` so other idle
+        ///    migrations in the same sweep are still reaped.
+        /// 3. Detached `RetireKind::Supersede` completion publishes `note_incoming_superseded` and
+        ///    clears staging before releasing the child fence.
+        #[test]
+        fn ambiguous_retire_taints_ref_and_reaper_skips_fenced_child() {
+            use bucket_cell::object_bucket::ObjectBucket;
+
+            #[derive(Debug)]
+            struct FailingDeleteStore {
+                inner: object_store::memory::InMemory,
+                fail_deletes: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl std::fmt::Display for FailingDeleteStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("FailingDeleteStore")
+                }
+            }
+            #[async_trait::async_trait]
+            impl object_store::ObjectStore for FailingDeleteStore {
+                async fn put_opts(
+                    &self,
+                    location: &object_store::path::Path,
+                    payload: object_store::PutPayload,
+                    opts: object_store::PutOptions,
+                ) -> object_store::Result<object_store::PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+                async fn put_multipart_opts(
+                    &self,
+                    location: &object_store::path::Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+                async fn get_opts(
+                    &self,
+                    location: &object_store::path::Path,
+                    options: object_store::GetOptions,
+                ) -> object_store::Result<object_store::GetResult> {
+                    self.inner.get_opts(location, options).await
+                }
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<
+                        'static,
+                        object_store::Result<object_store::path::Path>,
+                    >,
+                ) -> futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                > {
+                    if self.fail_deletes.load(Ordering::Acquire) {
+                        return Box::pin(futures::stream::once(async {
+                            Err(object_store::Error::Generic {
+                                store: "FailingDeleteStore",
+                                source: anyhow::anyhow!("ambiguous DELETE network reset").into(),
+                            })
+                        }));
+                    }
+                    self.inner.delete_stream(locations)
+                }
+                fn list(
+                    &self,
+                    prefix: Option<&object_store::path::Path>,
+                ) -> futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::ObjectMeta>,
+                > {
+                    self.inner.list(prefix)
+                }
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&object_store::path::Path>,
+                ) -> object_store::Result<object_store::ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+                async fn copy_opts(
+                    &self,
+                    from: &object_store::path::Path,
+                    to: &object_store::path::Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("ephemeral");
+            let bucket_url = "memory:///ambiguous-retire-2985";
+            let fail_deletes = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let store = Arc::new(FailingDeleteStore {
+                inner: object_store::memory::InMemory::new(),
+                fail_deletes: Arc::clone(&fail_deletes),
+            });
+            let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
+            let daemon = Daemon::new();
+            cladefs_core::host_cell::use_bucket_on(&daemon.host, bucket_url, Arc::clone(&bucket));
+            let host = ephemeral_host::open_on(&daemon.host, &journal_dir).unwrap();
+
+            let origin = Origin { parent: CellId { tenant: 7, id: 1 }, at: 1, epoch: 1 };
+            let child_a = CellId { tenant: 7, id: 29851 };
+            let child_b = CellId { tenant: 7, id: 29852 };
+            let entry_a = Entry {
+                child: child_a,
+                path: dir.path().join("cell-a"),
+                origin,
+                bucket: bucket_url.to_owned(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: 0x101, token: 1 }),
+            };
+            let entry_b = Entry {
+                child: child_b,
+                path: dir.path().join("cell-b"),
+                origin,
+                bucket: bucket_url.to_owned(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: 0x102, token: 2 }),
+            };
+            host.note(&entry_a).unwrap();
+            host.note(&entry_b).unwrap();
+
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // 1. Ambiguous DELETE error taints `(child_a, origin, bucket)` and blocks even a
+                //    same-migration `Prepare` retry (review 473 #2985).
+                let err = super::super::target::retire(
+                    &daemon,
+                    &host,
+                    &entry_a,
+                    super::super::target::RetireKind::Refuse,
+                )
+                .await
+                .expect_err("ambiguous DELETE failure must return error");
+                assert_ne!(err.code(), tonic::Code::Ok);
+                assert!(
+                    daemon.migrations.is_ref_tainted(child_a, origin, bucket_url),
+                    "ambiguous DELETE failure must taint reference key"
+                );
+                let retry_err = super::super::target::take(
+                    Arc::clone(&daemon),
+                    super::super::target::Prepare {
+                        migration: 0x101,
+                        child: child_a,
+                        origin,
+                        bucket: bucket_url.to_owned(),
+                        path: entry_a.path.clone(),
+                        epoch: 1,
+                    },
+                )
+                .await
+                .expect_err("same-migration retry must be refused after ambiguous DELETE");
+                assert_eq!(retry_err.code(), tonic::Code::Unavailable, "{retry_err:?}");
+
+                // 2. While `child_a` is actively fenced in `retiring_children`, `reap_idle` must
+                //    skip `child_a` and still reap `child_b` (review 473 #2988).
+                fail_deletes.store(false, Ordering::Release);
+                daemon.migrations.retiring_children.lock().unwrap().insert(child_a);
+                super::super::target::reap_idle(&daemon, Duration::ZERO)
+                    .await
+                    .expect("reap_idle must not abort sweep on a fenced child");
+                daemon.migrations.retiring_children.lock().unwrap().remove(&child_a);
+                assert!(
+                    local_cell::upload::blocking(|| host.entry(child_b)).unwrap().is_none(),
+                    "reap_idle must still reap other idle children when one child is fenced"
                 );
             });
         }

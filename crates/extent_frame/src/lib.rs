@@ -893,16 +893,29 @@ impl Part {
         }
     }
 
+    /// Returns `true` only when the reader holds the object's DEK and will verify the part's
+    /// cryptographic authentication tag (AEAD/GMAC/sectors) when opening or verifying it (review
+    /// 473 #2982).
+    pub fn is_keyed_open(&self) -> bool {
+        #[cfg(feature = "crypto")]
+        {
+            matches!(self.opening, Opening::Open(_))
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            false
+        }
+    }
+
     /// Verifies `stored`'s CRC and cryptographic authentication tag (AEAD/GMAC/sectors) without
-    /// modifying `stored` (board 2622 / TASK-613). Returns `Err(Error::NoKey)` when the part is
-    /// encrypted and the reader does not hold its DEK, or `Err(Error::Corrupt)` on CRC/tag
-    /// mismatch.
+    /// modifying `stored` (board 2622 / TASK-613, review 473 #2982). Returns `Err(Error::NoKey)`
+    /// whenever the reader does not hold the object's DEK (including keyless `Authenticated`
+    /// openings), or `Err(Error::Corrupt)` on CRC/tag mismatch.
     pub fn verify_stored(&self, stored: &[u8]) -> Result<(), Error> {
         #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
         let checked = self.stored.check(stored)?;
         match &self.opening {
-            Opening::Unchecked(_) => Ok(()),
-            Opening::Locked(key) => Err(Error::NoKey(*key)),
+            Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
             #[cfg(feature = "crypto")]
             Opening::Open(key) => match key.keyed {
                 Keyed::Authenticated => {

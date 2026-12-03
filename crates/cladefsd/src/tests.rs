@@ -2702,7 +2702,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
     .unwrap();
     let replacement =
         CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
-    assert_eq!(replacement.capacity(), 1 << 25);
+    assert_eq!(replacement.capacity(), expected_disk_cap);
     let replacement_id =
         cladefs_core::CellId { tenant: replacement.tenant(), id: replacement.cell() };
     assert_ne!(replacement_id.id, old_child_id.id);

@@ -1568,4 +1568,25 @@ async fn in_flight_read_pins_ephemeral_segment_against_hole_punch() {
         allocated(&dir, 0) < alloc_before,
         "deferred punch on segment 0 must execute once the in-flight read drops its pin"
     );
+
+    // Review 473 #2984: public `LocalCell::locate` must ALSO keep its referenced ephemeral segment
+    // pinned against hole punching until the returned `LocatedParts` is dropped.
+    let alloc_seg1 = allocated(&dir, 1);
+    let located = cell.locate(own(5), 0, BLOCK as u64).unwrap();
+    cell.free(own(5)).unwrap();
+    cell.commit(None).await.unwrap();
+    for sequence in 65..97 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert_eq!(
+        allocated(&dir, 1),
+        alloc_seg1,
+        "LocatedParts returned by public LocalCell::locate must pin segment 1 against punching"
+    );
+    drop(located);
+    commit(&cell, 97, 97).await;
+    assert!(
+        allocated(&dir, 1) < alloc_seg1,
+        "deferred punch on segment 1 must execute once LocatedParts is dropped"
+    );
 }

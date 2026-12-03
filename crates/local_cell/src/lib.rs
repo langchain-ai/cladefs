@@ -219,9 +219,10 @@ pub use cell::UNKEPT_DEK;
 pub use cell::test_hooks;
 pub use cell::{
     BucketData, CapacityGrowth, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence,
-    LocalCell, LocalCheckpoint, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
-    PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating,
-    SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write,
+    LocalCell, LocalCheckpoint, LocatedParts, NoSpace, NotQuiescent, Opening, Options,
+    PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated,
+    Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage,
+    Write,
 };
 #[cfg(not(madsim))]
 pub use dir::closed;

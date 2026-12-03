@@ -2479,6 +2479,24 @@ impl Cache {
         }
     }
 
+    /// Drops part `part` of `key` from whichever shard holds it (e.g. after AEAD/GMAC
+    /// authentication detects a corrupted/poisoned entry; review 473 #2983).
+    pub fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
+        let mut last_err = None;
+        for shard in &self.shards {
+            if !shard.is_initialized() || shard.health.is_offline() || !shard.has_key(key) {
+                continue;
+            }
+            if let Err(err) = shard.forget_part(key, part) {
+                last_err = Some(err);
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Keeps `tail`, the tail of the object at `key`, as read, evicting what was read least
     /// recently to make room. Across JBOD shards, tries healthy shards in weighted rendezvous
     /// order so a full or failing shard transparently fails over to the next healthy shard.
@@ -2657,18 +2675,6 @@ impl Cache {
         for shard in &self.shards {
             if shard.has_key(key) {
                 done = done.and(shard.forget(key));
-            }
-        }
-        done
-    }
-
-    /// Drops part `part` of the object at `key`, if it is kept: its tail, the object.
-    #[cfg(test)]
-    pub(crate) fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
-        let mut done = Ok(());
-        for shard in &self.shards {
-            if shard.has_key(key) {
-                done = done.and(shard.forget_part(key, part));
             }
         }
         done

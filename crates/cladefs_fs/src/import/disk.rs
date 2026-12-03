@@ -3563,14 +3563,30 @@ mod tests {
             block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
         )
         .unwrap();
+        // Match F_DISK's production compaction threshold (`sparse_denom = 8`, board 15418,
+        // review 473 #2978) where extents remain uncompacted while >= 1/8 live.
+        blocks.set_sparse_denom(8);
         assert_eq!(blocks.size().unwrap(), disk_size);
-        // Fill 100% of the virtual block device and flush, then overwrite 100% with a new pattern
-        // and flush again: CoW extents + B-tree metadata must fit without ENOSPC.
-        let chunk = vec![0xA5u8; 1 << 20];
-        for off in (0..disk_size).step_by(1 << 20) {
-            blocks.write(off, &chunk).unwrap();
+        // Fill 100% of the virtual block device in 2 MiB extents and flush, then perform repeated
+        // shrinking 3/4 partial overwrites of each extent so every round leaves 25% (>= 1/8) of
+        // the prior round's extent live simultaneously under `sparse_denom = 8` (board 15833,
+        // review 473 #2978), followed by a full overwrite: all extents + metadata must fit without
+        // ENOSPC.
+        let extent_bytes: u64 = 2 << 20;
+        let full_chunk = vec![0xA5u8; extent_bytes as usize];
+        for off in (0..disk_size).step_by(extent_bytes as usize) {
+            blocks.write(off, &full_chunk).unwrap();
         }
         blocks.flush().unwrap();
+        let mut span = extent_bytes;
+        for round in 1u8..=4 {
+            span = ((span * 3 / 4) & !4095).max(4096);
+            let pat = vec![0x10u8.wrapping_add(round); span as usize];
+            for off in (0..disk_size).step_by(extent_bytes as usize) {
+                blocks.write(off, &pat).unwrap();
+            }
+            blocks.flush().unwrap();
+        }
         let chunk2 = vec![0x5Au8; 1 << 20];
         for off in (0..disk_size).step_by(1 << 20) {
             blocks.write(off, &chunk2).unwrap();

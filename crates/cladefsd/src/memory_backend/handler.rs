@@ -2824,17 +2824,21 @@ impl Vm {
                     blocks.resize(initial_len)?;
                     blocks.flush_with_capacity(target_cap)?;
                 } else {
-                    // Upgrade legacy pre-headroom disk cells on attach so guest writes cannot hit
-                    // `LocalCell` `ENOSPC` before filling the virtual disk (board 15833).
-                    let target_cap = cladefs_core::memory::disk_cell_capacity(size);
-                    if cell_cap < target_cap && !cell.is_public() {
-                        match cell.stage_capacity_growth(target_cap) {
-                            Ok(growth) => {
-                                let _growth = growth;
-                                blocks.flush_with_capacity(target_cap)?;
+                    // Validate persisted image size and alignment BEFORE mutating cell quota so a
+                    // rejected attach never produces a durable commit (review 473 #2981).
+                    if size <= window_len && size.is_multiple_of(ps) {
+                        // Upgrade legacy pre-headroom disk cells on attach so guest writes cannot
+                        // hit `LocalCell` `ENOSPC` before filling the virtual disk (board 15833).
+                        let target_cap = cladefs_core::memory::disk_cell_capacity(size);
+                        if cell_cap < target_cap && !cell.is_public() {
+                            match cell.stage_capacity_growth(target_cap) {
+                                Ok(growth) => {
+                                    let _growth = growth;
+                                    blocks.flush_with_capacity(target_cap)?;
+                                }
+                                Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
+                                Err(errno) => return Err(anyhow::Error::new(errno)),
                             }
-                            Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
-                            Err(errno) => return Err(anyhow::Error::new(errno)),
                         }
                     }
                 }

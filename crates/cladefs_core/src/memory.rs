@@ -249,12 +249,21 @@ pub fn memory_capacity(size: u64) -> u64 {
 }
 
 /// Logical `OpenCell` capacity for a `Kind::Disk` `BlockDevice` of `disk_size` bytes: provides
-/// copy-on-write and B-tree metadata headroom above `disk_size` so a guest filesystem hits its own
-/// `ENOSPC` before `LocalCell`'s quota triggers asynchronous disk writeback `ENOSPC` (board
-/// 15833). Rounded up to 64 KiB so it is always whole host pages on 4 KiB and 16 KiB hosts.
+/// copy-on-write, partial-overwrite (`sparse_denom = 8`), and B-tree metadata headroom above
+/// `disk_size` so a guest filesystem hits its own `ENOSPC` before `LocalCell`'s quota triggers
+/// asynchronous disk writeback `ENOSPC` (board 15833, review 473 #2978). With `F_DISK`'s
+/// `sparse_denom = 8` (board 15418), partially overwritten extents remain uncompacted while at
+/// least 1/8 live (up to 8x `disk_size`), plus up to 1x in-flight CoW replacement, B-tree/owner
+/// metadata, and 320 MiB for the 256 MiB deferred-dead cap plus 64 MiB journal/compaction
+/// headroom. Rounded up to 64 KiB so it is always whole host pages on 4 KiB and 16 KiB hosts.
 pub fn disk_cell_capacity(disk_size: u64) -> u64 {
     const ALIGN: u64 = 64 << 10;
-    let cap = memory_capacity(disk_size);
+    let retained = disk_size.saturating_mul(9);
+    let meta = disk_size
+        .saturating_div(128)
+        .saturating_add(disk_size.saturating_div(512))
+        .saturating_mul(2);
+    let cap = retained.saturating_add(meta).saturating_add(320 << 20);
     cap.checked_next_multiple_of(ALIGN).unwrap_or(u64::MAX - (u64::MAX % ALIGN))
 }
 

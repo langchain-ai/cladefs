@@ -347,6 +347,28 @@ impl Drop for ReadPins {
     }
 }
 
+/// Located ranges of an extent returned by [`LocalCell::locate`], holding [`ReadPins`] for every
+/// referenced ephemeral segment until dropped so concurrent hole punches cannot invalidate
+/// in-flight reads through the returned ranges (board 15828, review 473 #2984).
+pub struct LocatedParts<F> {
+    parts: Vec<Located<F>>,
+    _pins: ReadPins,
+}
+
+impl<F> std::ops::Deref for LocatedParts<F> {
+    type Target = [Located<F>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.parts
+    }
+}
+
+impl<F> AsRef<[Located<F>]> for LocatedParts<F> {
+    fn as_ref(&self) -> &[Located<F>] {
+        &self.parts
+    }
+}
+
 /// A cell directory, taken for this process ([`Dir::take`]): let go of once dropped.
 struct TakenDir<D: Dir>(Arc<D>);
 
@@ -2945,14 +2967,17 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Where the `len` bytes at `offset` in `extent` are: in files, or zeros, where nothing was
-    /// written, which is anything past the extent's end.
+    /// written, which is anything past the extent's end. Returns [`LocatedParts`], keeping every
+    /// referenced ephemeral segment pinned against hole punching until dropped (board 15828,
+    /// review 473 #2984).
     pub fn locate(
         &self,
         extent: ExtentId,
         offset: u64,
         len: u64,
-    ) -> Result<Vec<Located<D::File>>, Error> {
-        Ok(self.locate_entry(extent, offset, len, Reader::Own)?.0)
+    ) -> Result<LocatedParts<D::File>, Error> {
+        let (parts, _pins) = self.locate_entry(extent, offset, len, Reader::Own)?;
+        Ok(LocatedParts { parts, _pins })
     }
 
     /// Where the bytes are, as [`LocalCell::locate`] says, of an extent `reader` may read, along
@@ -6983,7 +7008,7 @@ mod tests {
         let mut expected = vec![0u8; 12288];
         expected[8192..12288].copy_from_slice(&tail);
         let mut out = vec![0xFFu8; expected.len()];
-        cell.read_parts(parts, &mut out).unwrap();
+        cell.read_parts(parts.parts, &mut out).unwrap();
         assert_eq!(out, expected, "paused sparse read observed abandoned bytes");
         cell.close().await.unwrap();
     }
