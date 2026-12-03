@@ -157,10 +157,14 @@ fn snapshot_meta_path(snapshot_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Opens `path` with `O_NOFOLLOW` and verifies it is a regular file (never a symlink, FIFO, or
-/// device node).
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK` and verifies it is a regular file (never a symlink,
+/// FIFO, socket, or device node). Using `O_NONBLOCK` prevents a FIFO without a writer from
+/// blocking `open(2)` indefinitely and wedging `RestoreMachine` / daemon shutdown.
 fn open_regular_nofollow(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -169,6 +173,16 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<(std::fs::File, std::fs
         ));
     }
     Ok((file, meta))
+}
+
+fn format_sha256_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, Status> {
@@ -206,13 +220,153 @@ fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, Status> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+    Ok(format_sha256_hex(hasher.finalize()))
+}
+
+/// Streams `src` (opened with `O_NOFOLLOW | O_NONBLOCK`, verified regular file, bounded to
+/// `max_bytes`) into a newly created private copy `dst` (`create_new`, mode `0600`) while
+/// computing its SHA-256 digest. Guarantees Firecracker loads the exact bytes verified against the
+/// metadata sidecar with zero TOCTOU pathname swap window.
+fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<String, Status> {
+    let (file, meta) = open_regular_nofollow(src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Status::not_found(format!("snapshot file {} not found", src.display()))
+        } else {
+            Status::failed_precondition(format!("opening snapshot file {}: {e}", src.display()))
+        }
+    })?;
+    if meta.len() > max_bytes {
+        return Err(Status::failed_precondition(format!(
+            "snapshot file {} is {} bytes, exceeding limit of {max_bytes} bytes",
+            src.display(),
+            meta.len()
+        )));
     }
-    Ok(hex)
+    let mut out =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst).map_err(
+            |e| Status::internal(format!("creating private snapshot copy {}: {e}", dst.display())),
+        )?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(dst);
+                return Err(Status::failed_precondition(format!(
+                    "reading snapshot file {}: {e}",
+                    src.display()
+                )));
+            }
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            drop(out);
+            let _ = std::fs::remove_file(dst);
+            return Err(Status::failed_precondition(format!(
+                "snapshot file {} exceeds limit of {max_bytes} bytes",
+                src.display()
+            )));
+        }
+        if let Err(e) = out.write_all(&buf[..n]) {
+            drop(out);
+            let _ = std::fs::remove_file(dst);
+            return Err(Status::internal(format!(
+                "writing private snapshot copy {}: {e}",
+                dst.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format_sha256_hex(hasher.finalize()))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Exclusive `0700` scratch directory created with atomic `mkdir` (never deleting or touching any
+/// pre-existing neighboring file) and removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create_in(parent: &Path) -> Result<Self, Status> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = parent.join(format!(".machined-snap-{pid}-{seq}-{nanos:x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(Status::failed_precondition(format!(
+                        "creating snapshot scratch directory in {}: {e}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+        Err(Status::internal("exhausted attempts creating unique snapshot scratch directory"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Publishes a staged `(scratch_state, scratch_meta)` pair into `(snapshot_path, meta_path)` using
+/// `hard_link` so an existing checkpoint is NEVER clobbered and concurrent snapshots to the same
+/// destination serialize atomically (only one winner links `meta_path`; losers return
+/// `AlreadyExists` without modifying the winner's or prior checkpoint's files).
+fn publish_checkpoint_files(
+    scratch_state: &Path,
+    scratch_meta: &Path,
+    snapshot_path: &Path,
+    meta_path: &Path,
+) -> Result<(), Status> {
+    if let Err(e) = std::fs::hard_link(scratch_meta, meta_path) {
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Status::already_exists(format!(
+                "snapshot metadata {} already exists; refusing to overwrite existing checkpoint",
+                meta_path.display()
+            ))
+        } else {
+            Status::internal(format!("publishing snapshot metadata {}: {e}", meta_path.display()))
+        });
+    }
+    if let Err(e) = std::fs::hard_link(scratch_state, snapshot_path) {
+        // Only unlink the `meta_path` we just exclusively created above.
+        let _ = std::fs::remove_file(meta_path);
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Status::already_exists(format!(
+                "snapshot file {} already exists; refusing to overwrite existing checkpoint",
+                snapshot_path.display()
+            ))
+        } else {
+            Status::internal(format!("publishing snapshot file {}: {e}", snapshot_path.display()))
+        });
+    }
+    if let Ok(dir) = std::fs::File::open(parent_dir(snapshot_path)) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -406,6 +560,7 @@ impl Drop for VsockLinks {
 struct VmCleanup {
     api_sock: PathBuf,
     fc_log: PathBuf,
+    verified_snap: Option<PathBuf>,
     vsock_links: Option<VsockLinks>,
     cgroup: Option<VmCgroup>,
     network: Option<LinuxNetwork>,
@@ -428,6 +583,9 @@ impl VmCleanup {
             } else {
                 auto_mem.join_and_delete().await;
             }
+        }
+        if let Some(snap) = self.verified_snap.take() {
+            let _ = std::fs::remove_file(snap);
         }
         let _ = std::fs::remove_file(&self.api_sock);
         let _ = std::fs::remove_file(&self.fc_log);
@@ -517,6 +675,7 @@ impl Vm {
         let mut cleanup = VmCleanup {
             api_sock: api_sock.clone(),
             fc_log: fc_log.clone(),
+            verified_snap: None,
             vsock_links: None,
             cgroup: None,
             network: None,
@@ -812,25 +971,74 @@ impl Vm {
         let snapshot_path = PathBuf::from(&restore.snapshot_path);
         let host_fp = host_cpu_fingerprint()?;
 
-        // Read and verify the snapshot file digest and metadata sidecar off the async runtime
-        // (with O_NOFOLLOW + regular-file + byte-limit checks) BEFORE spawning Firecracker.
-        let verify_path = snapshot_path.clone();
-        let meta = tokio::task::spawn_blocking(move || -> Result<SnapshotMeta, Status> {
-            let actual_sha256 = sha256_file_bounded(&verify_path, MAX_SNAPSHOT_STATE_BYTES)?;
-            let meta = read_snapshot_meta(&verify_path)?;
+        let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fc_dir = ctx.state.join("fc");
+        std::fs::create_dir_all(&fc_dir)
+            .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
+        let api_sock = fc_dir.join(format!("{seq}.api.sock"));
+        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
+        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
+        let private_vsock = fc_dir.join(format!("{seq}.v"));
+        let verified_snap = fc_dir.join(format!("{seq}.snap"));
+        let _ = std::fs::remove_file(&api_sock);
+        let _ = std::fs::remove_file(&fc_log);
+        let _ = std::fs::remove_file(&vm_cladefs_sock);
+        let _ = std::fs::remove_file(&verified_snap);
+
+        let mut cleanup = VmCleanup {
+            api_sock: api_sock.clone(),
+            fc_log: fc_log.clone(),
+            verified_snap: Some(verified_snap.clone()),
+            vsock_links: None,
+            cgroup: None,
+            network: None,
+            vm_cladefs_guard: None,
+            auto_mem: None,
+        };
+
+        // Stream the snapshot into a private `0700`-directory copy while computing its SHA-256
+        // digest and verifying the metadata sidecar (with O_NOFOLLOW | O_NONBLOCK + regular-file +
+        // byte-limit checks) BEFORE spawning Firecracker. Passing `verified_snap` to Firecracker
+        // guarantees it loads the exact bytes hashed, eliminating any pathname swap TOCTOU.
+        let verify_src = snapshot_path.clone();
+        let verify_dst = verified_snap.clone();
+        let meta = match tokio::task::spawn_blocking(move || -> Result<SnapshotMeta, Status> {
+            let actual_sha256 =
+                copy_and_sha256_bounded(&verify_src, &verify_dst, MAX_SNAPSHOT_STATE_BYTES)?;
+            let meta = match read_snapshot_meta(&verify_src) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&verify_dst);
+                    return Err(err);
+                }
+            };
             if actual_sha256 != meta.state_sha256 {
+                let _ = std::fs::remove_file(&verify_dst);
                 return Err(Status::failed_precondition(format!(
                     "snapshot file {} digest does not match its metadata sidecar (mismatched or \
                      modified snapshot)",
-                    verify_path.display()
+                    verify_src.display()
                 )));
             }
             Ok(meta)
         })
         .await
-        .map_err(|e| Status::internal(format!("verifying snapshot metadata task failed: {e}")))??;
+        {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(err)) => {
+                cleanup.finish(true).await;
+                return Err(err);
+            }
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(Status::internal(format!(
+                    "verifying snapshot metadata task failed: {e}"
+                )));
+            }
+        };
 
         if meta.cpu_fingerprint != host_fp {
+            cleanup.finish(true).await;
             return Err(Status::failed_precondition(format!(
                 "snapshot cpu_fingerprint {:?} does not match this host {:?}",
                 meta.cpu_fingerprint, host_fp
@@ -838,6 +1046,7 @@ impl Vm {
         }
         let has_network = restore.network.is_some();
         if meta.has_network != has_network {
+            cleanup.finish(true).await;
             return Err(Status::invalid_argument(if meta.has_network {
                 "snapshot has a network interface; RestoreMachine must supply a network policy"
             } else {
@@ -850,30 +1059,14 @@ impl Vm {
             None => libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell },
         };
 
-        let net_cfg = restore.network.as_ref().map(checks::network).transpose()?;
-        let mem_sock = PathBuf::from(&restore.memory_backend_socket);
-
-        let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let fc_dir = ctx.state.join("fc");
-        std::fs::create_dir_all(&fc_dir)
-            .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
-        let api_sock = fc_dir.join(format!("{seq}.api.sock"));
-        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
-        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
-        let private_vsock = fc_dir.join(format!("{seq}.v"));
-        let _ = std::fs::remove_file(&api_sock);
-        let _ = std::fs::remove_file(&fc_log);
-        let _ = std::fs::remove_file(&vm_cladefs_sock);
-
-        let mut cleanup = VmCleanup {
-            api_sock: api_sock.clone(),
-            fc_log: fc_log.clone(),
-            vsock_links: None,
-            cgroup: None,
-            network: None,
-            vm_cladefs_guard: None,
-            auto_mem: None,
+        let net_cfg = match restore.network.as_ref().map(checks::network).transpose() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                cleanup.finish(true).await;
+                return Err(err);
+            }
         };
+        let mem_sock = PathBuf::from(&restore.memory_backend_socket);
 
         // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
         let vm_cladefs_guard = match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock).await {
@@ -976,10 +1169,11 @@ impl Vm {
                 }]),
                 None => json!([]),
             };
-            // Always load paused (`resume_vm: false`) so we validate `/vm/config` (network
-            // presence, root cell, hardware config) before any vCPU runs.
+            // Always load paused (`resume_vm: false`) from our private verified copy so we load
+            // the exact hashed bytes and validate `/vm/config` (network, storage topology, root
+            // cell, hardware config) before any vCPU runs.
             let mut body = json!({
-                "snapshot_path": snapshot_path.to_string_lossy(),
+                "snapshot_path": verified_snap.to_string_lossy(),
                 "mem_backend": {
                     "backend_type": "Mappings",
                     "backend_path": mem_sock.to_string_lossy(),
@@ -994,11 +1188,14 @@ impl Vm {
             if cfg!(target_arch = "x86_64") {
                 body["clock_realtime"] = json!(true);
             }
-            fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
-                .await?;
+            let load_call =
+                fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
+                    .await;
+            let _ = std::fs::remove_file(&verified_snap);
+            load_call?;
 
             // Require live `/vm/config` so we report the actual restored hardware and root cell
-            // (never invented defaults) and verify exact network + root device identity before
+            // (never invented defaults) and verify exact network + storage topology before
             // resuming any vCPU.
             let vm_cfg = fc_http::request::<()>(&api_sock, "GET", "/vm/config", None, API_TIMEOUT)
                 .await?
@@ -1006,8 +1203,13 @@ impl Vm {
                     Status::internal("Firecracker GET /vm/config returned an empty response")
                 })?;
 
-            let restored_cfg =
-                validate_restored_vm_config(&vm_cfg, root_cell, has_network, tap_name.as_deref())?;
+            let restored_cfg = validate_restored_vm_config(
+                &vm_cfg,
+                root_cell,
+                &vm_cladefs_sock.to_string_lossy(),
+                has_network,
+                tap_name.as_deref(),
+            )?;
 
             if restore.resume {
                 fc_http::request(
@@ -1232,93 +1434,63 @@ impl Vm {
         }
 
         let snapshot_path = PathBuf::from(&cmd.snapshot_path);
-        let tmp_snap = {
-            let mut os = OsString::from(snapshot_path.as_os_str());
-            os.push(format!(".tmp.{}", NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed)));
-            PathBuf::from(os)
-        };
-        let _ = std::fs::remove_file(&tmp_snap);
+        let meta_path = snapshot_meta_path(&snapshot_path);
+        // Fail fast before persisting memory or allocating scratch if a checkpoint already exists
+        // at the requested destination (use `symlink_metadata` so FIFOs/symlinks never block).
+        if std::fs::symlink_metadata(&snapshot_path).is_ok()
+            || std::fs::symlink_metadata(&meta_path).is_ok()
+        {
+            return Err(Status::already_exists(format!(
+                "snapshot destination {} already exists; choose a new snapshot_path to avoid \
+                 clobbering an existing checkpoint",
+                snapshot_path.display()
+            )));
+        }
+
+        // Allocate an exclusive `0700` scratch directory in the destination's parent directory
+        // without unlinking any pre-existing neighboring file. Dropping `scratch` removes only
+        // files created inside this directory.
+        let scratch = ScratchDir::create_in(parent_dir(&snapshot_path))?;
+        let scratch_state = scratch.path().join("state");
 
         let body = json!({
             "snapshot_type": "Full",
-            "snapshot_path": tmp_snap.to_string_lossy(),
+            "snapshot_path": scratch_state.to_string_lossy(),
             "for_migration": cmd.for_migration,
         });
-        let resp = match fc_http::request(
+        let resp = fc_http::request(
             &self.api_sock,
             "PUT",
             "/snapshot/create",
             Some(&body),
             SNAPSHOT_TIMEOUT,
         )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_snap);
-                return Err(err);
-            }
-        };
+        .await?;
 
-        let val = match resp {
-            Some(v) => v,
-            None => {
-                let _ = std::fs::remove_file(&tmp_snap);
-                return Err(Status::internal(
-                    "Firecracker PUT /snapshot/create returned an empty response without memory \
-                     persistence details",
-                ));
-            }
-        };
+        let val = resp.ok_or_else(|| {
+            Status::internal(
+                "Firecracker PUT /snapshot/create returned an empty response without memory \
+                 persistence details",
+            )
+        })?;
         let (memory_tenant, memory_cell, memory_version, memory_ephemeral) =
-            match parse_snapshot_persist_reply(&val) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp_snap);
-                    return Err(err);
-                }
-            };
+            parse_snapshot_persist_reply(&val)?;
 
         let cpu_fingerprint = self.cpu_fingerprint.clone();
         let root_tenant = self.root_cell.tenant;
         let root_cell = self.root_cell.id;
         let has_network = self.has_network;
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
-            let state_sha256 = match sha256_file_bounded(&tmp_snap, MAX_SNAPSHOT_STATE_BYTES) {
-                Ok(digest) => digest,
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp_snap);
-                    return Err(err);
-                }
-            };
+            let _scratch = scratch;
+            let state_sha256 = sha256_file_bounded(&scratch_state, MAX_SNAPSHOT_STATE_BYTES)?;
+            if let Ok(f) = std::fs::File::open(&scratch_state) {
+                let _ = f.sync_all();
+            }
             let meta =
                 SnapshotMeta { cpu_fingerprint, root_tenant, root_cell, has_network, state_sha256 };
-            let meta_path = snapshot_meta_path(&snapshot_path);
-            let tmp_meta = {
-                let mut os = OsString::from(meta_path.as_os_str());
-                os.push(format!(".tmp.{}", NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed)));
-                PathBuf::from(os)
-            };
-            if let Err(err) = write_snapshot_meta_file(&tmp_meta, &meta_path, &meta) {
-                let _ = std::fs::remove_file(&tmp_snap);
-                return Err(err);
-            }
-            if let Err(e) = std::fs::rename(&tmp_snap, &snapshot_path) {
-                let _ = std::fs::remove_file(&tmp_snap);
-                let _ = std::fs::remove_file(&tmp_meta);
-                return Err(Status::internal(format!(
-                    "committing snapshot file {}: {e}",
-                    snapshot_path.display()
-                )));
-            }
-            if let Err(e) = std::fs::rename(&tmp_meta, &meta_path) {
-                let _ = std::fs::remove_file(&tmp_meta);
-                return Err(Status::internal(format!(
-                    "committing snapshot metadata {}: {e}",
-                    meta_path.display()
-                )));
-            }
-            Ok(())
+            let scratch_meta = _scratch.path().join("meta.json");
+            write_snapshot_meta_file(&scratch_meta, &meta_path, &meta)?;
+            publish_checkpoint_files(&scratch_state, &scratch_meta, &snapshot_path, &meta_path)
         })
         .await
         .map_err(|e| Status::internal(format!("committing snapshot task failed: {e}")))??;
@@ -1436,6 +1608,7 @@ struct RestoredConfig {
 fn validate_restored_vm_config(
     vm_cfg: &Value,
     expected_root: libcladefs::CellId,
+    expected_cladefs_sock: &str,
     has_network: bool,
     expected_tap: Option<&str>,
 ) -> Result<RestoredConfig, Status> {
@@ -1470,6 +1643,103 @@ fn validate_restored_vm_config(
         ));
     }
 
+    // Reject any block drives (virtio-block host file backings are never authorized by machined).
+    if let Some(drives_val) = vm_cfg.get("drives")
+        && !drives_val.is_null()
+    {
+        let drives = drives_val.as_array().ok_or_else(|| {
+            Status::failed_precondition("Firecracker /vm/config drives field is not an array")
+        })?;
+        if !drives.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "restored snapshot contains {} unauthorized block drive(s)",
+                drives.len()
+            )));
+        }
+    }
+
+    // Require pmem to contain at most the single backend-served root DAX window (no host backing
+    // file `path_on_host` and no extra pmem devices).
+    let root_dax_window_bytes = match vm_cfg.get("pmem") {
+        None | Some(Value::Null) => 0,
+        Some(pmem_val) => {
+            let pmem = pmem_val.as_array().ok_or_else(|| {
+                Status::failed_precondition("Firecracker /vm/config pmem field is not an array")
+            })?;
+            if pmem.len() > 1 {
+                return Err(Status::failed_precondition(format!(
+                    "restored snapshot contains {} pmem devices; expected at most 1 (root)",
+                    pmem.len()
+                )));
+            }
+            if let Some(dev) = pmem.first() {
+                let id = dev.get("id").and_then(Value::as_str);
+                if id != Some(checks::ROOT_TAG) {
+                    return Err(Status::failed_precondition(format!(
+                        "restored snapshot contains unauthorized pmem device {id:?}"
+                    )));
+                }
+                if dev.get("path_on_host").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
+                    return Err(Status::failed_precondition(
+                        "restored snapshot pmem device specifies an unauthorized host backing file",
+                    ));
+                }
+                let size_mib =
+                    dev.get("size_mib").and_then(Value::as_u64).filter(|&m| m > 0).ok_or_else(
+                        || {
+                            Status::failed_precondition(
+                                "restored snapshot pmem device missing positive size_mib",
+                            )
+                        },
+                    )?;
+                size_mib.saturating_mul(1 << 20)
+            } else {
+                0
+            }
+        }
+    };
+
+    // Require `cladefs` to contain ONLY the single authorized `root` extent device pointing at
+    // this VM's cell-scoped `cladefsd` socket (never additional unscoped extent devices).
+    let cladefs_devs = vm_cfg
+        .get("cladefs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Status::internal("Firecracker /vm/config missing cladefs device array"))?;
+    if cladefs_devs.len() != 1 {
+        return Err(Status::failed_precondition(format!(
+            "restored snapshot has {} cladefs devices; expected exactly 1 (root)",
+            cladefs_devs.len()
+        )));
+    }
+    let root_dev = &cladefs_devs[0];
+    if root_dev.get("id").and_then(Value::as_str) != Some(checks::ROOT_TAG) {
+        return Err(Status::failed_precondition(format!(
+            "restored snapshot cladefs device id {:?} is not {:?}",
+            root_dev.get("id"),
+            checks::ROOT_TAG
+        )));
+    }
+    let live_sock = root_dev.get("cladefsd_socket").and_then(Value::as_str);
+    if live_sock != Some(expected_cladefs_sock) {
+        return Err(Status::failed_precondition(format!(
+            "restored cladefs root socket {live_sock:?} does not match cell-scoped socket \
+             {expected_cladefs_sock:?}"
+        )));
+    }
+    let cell_path = root_dev.get("path_on_host").and_then(Value::as_str).ok_or_else(|| {
+        Status::internal("Firecracker /vm/config cladefs root missing path_on_host")
+    })?;
+    let parsed: libcladefs::CellId = cell_path.parse().map_err(|e| {
+        Status::internal(format!("unexpected Firecracker cladefs path_on_host {cell_path:?}: {e}"))
+    })?;
+    let live_root = proto::Cell { tenant: parsed.tenant, cell: parsed.id };
+    if live_root.tenant != expected_root.tenant || live_root.cell != expected_root.id {
+        return Err(Status::failed_precondition(format!(
+            "restored cladefs root cell {}/{} does not match expected {expected_root}",
+            live_root.tenant, live_root.cell
+        )));
+    }
+
     let vcpus = vm_cfg
         .pointer("/machine-config/vcpu_count")
         .and_then(Value::as_u64)
@@ -1482,39 +1752,8 @@ fn validate_restored_vm_config(
         .filter(|&m| m > 0)
         .ok_or_else(|| Status::internal("Firecracker /vm/config missing valid mem_size_mib"))?;
     let balloon = vm_cfg.get("balloon").is_some_and(|v| !v.is_null());
-    let root_dax_window_bytes = vm_cfg
-        .pointer("/pmem/0/size_mib")
-        .and_then(Value::as_u64)
-        .map(|m| m.saturating_mul(1 << 20))
-        .unwrap_or(0);
-    let live_root = parse_cladefs_root_from_config(vm_cfg)?
-        .ok_or_else(|| Status::internal("Firecracker /vm/config missing cladefs root device"))?;
-    if live_root.tenant != expected_root.tenant || live_root.cell != expected_root.id {
-        return Err(Status::failed_precondition(format!(
-            "restored cladefs root cell {}/{} does not match expected {expected_root}",
-            live_root.tenant, live_root.cell
-        )));
-    }
 
     Ok(RestoredConfig { vcpus, mem_mib, balloon, root_dax_window_bytes, root: live_root })
-}
-
-fn parse_cladefs_root_from_config(vm_cfg: &Value) -> Result<Option<proto::Cell>, Status> {
-    let Some(devices) = vm_cfg.get("cladefs").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    let Some(root_dev) =
-        devices.iter().find(|d| d.get("id").and_then(Value::as_str) == Some("root"))
-    else {
-        return Ok(None);
-    };
-    let Some(cell_path) = root_dev.get("path_on_host").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let parsed: libcladefs::CellId = cell_path.parse().map_err(|e| {
-        Status::internal(format!("unexpected Firecracker cladefs path_on_host {cell_path:?}: {e}"))
-    })?;
-    Ok(Some(proto::Cell { tenant: parsed.tenant, cell: parsed.id }))
 }
 
 /// Ensures a newly spawned Firecracker child is killed immediately if `Vm::start` / `Vm::restore`
@@ -1886,16 +2125,88 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_fifo_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("evil.state");
+        let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path and mode.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let dst = dir.path().join("private.snap");
+        let err = copy_and_sha256_bounded(&fifo_path, &dst, MAX_SNAPSHOT_STATE_BYTES).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(!dst.exists());
+
+        // FIFO at metadata sidecar path must also fail immediately without blocking.
+        let snap = dir.path().join("ok.state");
+        std::fs::write(&snap, b"state").unwrap();
+        let meta_fifo = snapshot_meta_path(&snap);
+        let c_meta = std::ffi::CString::new(meta_fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path and mode.
+        assert_eq!(unsafe { libc::mkfifo(c_meta.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_snapshot_meta(&snap).unwrap_err().code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn checkpoint_publish_preserves_existing_and_scratch_never_deletes_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("vm.state");
+        let meta_path = snapshot_meta_path(&snap);
+        let neighbor = dir.path().join("vm.state.tmp.1");
+        std::fs::write(&neighbor, b"unrelated-neighbor").unwrap();
+
+        let scratch1 = ScratchDir::create_in(dir.path()).unwrap();
+        let st1 = scratch1.path().join("state");
+        let mt1 = scratch1.path().join("meta.json");
+        std::fs::write(&st1, b"gen-1-state").unwrap();
+        let digest1 = sha256_file_bounded(&st1, MAX_SNAPSHOT_STATE_BYTES).unwrap();
+        let meta1 = SnapshotMeta {
+            cpu_fingerprint: "linux-x86_64:vendor_id=AuthenticAMD".into(),
+            root_tenant: 0,
+            root_cell: 1,
+            has_network: false,
+            state_sha256: digest1.clone(),
+        };
+        write_snapshot_meta_file(&mt1, &meta_path, &meta1).unwrap();
+        publish_checkpoint_files(&st1, &mt1, &snap, &meta_path).unwrap();
+        drop(scratch1);
+
+        // Neighboring file must be completely untouched.
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"unrelated-neighbor");
+
+        // Second publish to the same path must fail with AlreadyExists and preserve gen-1 intact.
+        let scratch2 = ScratchDir::create_in(dir.path()).unwrap();
+        let st2 = scratch2.path().join("state");
+        let mt2 = scratch2.path().join("meta.json");
+        std::fs::write(&st2, b"gen-2-state").unwrap();
+        let digest2 = sha256_file_bounded(&st2, MAX_SNAPSHOT_STATE_BYTES).unwrap();
+        let meta2 = SnapshotMeta { state_sha256: digest2, ..meta1 };
+        write_snapshot_meta_file(&mt2, &meta_path, &meta2).unwrap();
+        let err = publish_checkpoint_files(&st2, &mt2, &snap, &meta_path).unwrap_err();
+        assert_eq!(err.code(), Code::AlreadyExists);
+        drop(scratch2);
+
+        assert_eq!(std::fs::read(&snap).unwrap(), b"gen-1-state");
+        assert_eq!(read_snapshot_meta(&snap).unwrap().state_sha256, digest1);
+    }
+
+    #[test]
     fn validates_restored_vm_config_strictly() {
         let cell = libcladefs::CellId { tenant: 3, id: 99 };
+        let sock = "/run/machined/fc/1.cladefs.sock";
         let good = json!({
             "machine-config": { "vcpu_count": 2, "mem_size_mib": 512 },
             "network-interfaces": [{ "iface_id": "eth0", "host_dev_name": "tap0" }],
-            "cladefs": [{ "id": "root", "path_on_host": cell.to_string() }],
-            "pmem": [{ "size_mib": 2048 }],
+            "drives": [],
+            "cladefs": [{
+                "id": "root",
+                "cladefsd_socket": sock,
+                "path_on_host": cell.to_string(),
+            }],
+            "pmem": [{ "id": "root", "path_on_host": "", "size_mib": 2048 }],
             "balloon": { "amount_mib": 0 }
         });
-        let parsed = validate_restored_vm_config(&good, cell, true, Some("tap0")).unwrap();
+        let parsed = validate_restored_vm_config(&good, cell, sock, true, Some("tap0")).unwrap();
         assert_eq!(parsed.vcpus, 2);
         assert_eq!(parsed.mem_mib, 512);
         assert!(parsed.balloon);
@@ -1905,19 +2216,43 @@ mod tests {
         // Missing network-interfaces array fails.
         let mut missing_net = good.clone();
         missing_net.as_object_mut().unwrap().remove("network-interfaces");
-        assert!(validate_restored_vm_config(&missing_net, cell, false, None).is_err());
+        assert!(validate_restored_vm_config(&missing_net, cell, sock, false, None).is_err());
 
         // Unexpected second interface or wrong tap/iface_id fails.
         let mut wrong_tap = good.clone();
         wrong_tap["network-interfaces"][0]["host_dev_name"] = json!("tap9");
-        assert!(validate_restored_vm_config(&wrong_tap, cell, true, Some("tap0")).is_err());
+        assert!(validate_restored_vm_config(&wrong_tap, cell, sock, true, Some("tap0")).is_err());
 
         // Missing or mismatched cladefs root fails.
         let mut missing_root = good.clone();
         missing_root.as_object_mut().unwrap().remove("cladefs");
-        assert!(validate_restored_vm_config(&missing_root, cell, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&missing_root, cell, sock, true, Some("tap0")).is_err()
+        );
         let other = libcladefs::CellId { tenant: 3, id: 100 };
-        assert!(validate_restored_vm_config(&good, other, true, Some("tap0")).is_err());
+        assert!(validate_restored_vm_config(&good, other, sock, true, Some("tap0")).is_err());
+
+        // Extra cladefs extent device or wrong cladefsd_socket fails (#2878).
+        let mut extra_cladefs = good.clone();
+        extra_cladefs["cladefs"].as_array_mut().unwrap().push(json!({
+            "id": "secret",
+            "cladefsd_socket": "/run/cladefsd/default.sock",
+            "path_on_host": other.to_string(),
+        }));
+        assert!(
+            validate_restored_vm_config(&extra_cladefs, cell, sock, true, Some("tap0")).is_err()
+        );
+        let mut wrong_sock = good.clone();
+        wrong_sock["cladefs"][0]["cladefsd_socket"] = json!("/run/cladefsd/default.sock");
+        assert!(validate_restored_vm_config(&wrong_sock, cell, sock, true, Some("tap0")).is_err());
+
+        // Any block drive or host-file-backed pmem device fails (#2878).
+        let mut with_drive = good.clone();
+        with_drive["drives"] = json!([{ "drive_id": "extra", "path_on_host": "/etc/passwd" }]);
+        assert!(validate_restored_vm_config(&with_drive, cell, sock, true, Some("tap0")).is_err());
+        let mut host_pmem = good.clone();
+        host_pmem["pmem"][0]["path_on_host"] = json!("/var/lib/secret.img");
+        assert!(validate_restored_vm_config(&host_pmem, cell, sock, true, Some("tap0")).is_err());
     }
 
     #[test]
