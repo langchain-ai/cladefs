@@ -3053,3 +3053,61 @@ async fn kept_version_store_refuses_version_mutations_and_concurrent_make_versio
     );
     writer.close().await;
 }
+
+/// Boards 15829 & 15830 (review 460 #2931, #2932):
+/// 1. Concurrent `make_version` calls must preserve every made version in `VERSIONS_MADE` instead
+///    of an earlier snapshot pruning a newer concurrent maker's source-path record.
+/// 2. Both quiescent and non-quiescent writer forks must check `MAX_VERSIONS` before creating a
+///    scratch version and return `EMLINK` when the cell is already at `MAX_VERSIONS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_make_version_preserves_versions_made_and_writer_fork_respects_max_versions() {
+    let (writer, _dir) = cell(64 << 20).await;
+    let extent = id(&writer, 1);
+    write(&writer, extent, 0, &pattern(11, BLOCK)).await.unwrap();
+    writer.commit(None).await.unwrap();
+
+    // Create MAX_VERSIONS - 2 versions, then race two concurrent `make_version(None)` calls:
+    // both succeed and BOTH must remain registered in `VERSIONS_MADE`.
+    for _ in 0..(bucket_cell::layout::MAX_VERSIONS - 2) {
+        writer.make_version(None).await.unwrap();
+    }
+    let (r1, r2) = tokio::join!(writer.make_version(None), writer.make_version(None));
+    let id1 = r1.unwrap();
+    let id2 = r2.unwrap();
+    assert_eq!(
+        writer.versions().await.len(),
+        bucket_cell::layout::MAX_VERSIONS,
+        "expected cell to be at MAX_VERSIONS"
+    );
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), id1).is_some(),
+        "concurrent make_version must keep id1 in VERSIONS_MADE"
+    );
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_some(),
+        "concurrent make_version must keep id2 in VERSIONS_MADE"
+    );
+
+    // At MAX_VERSIONS, both quiescent and non-quiescent writer forks must refuse with EMLINK
+    // rather than bypassing the version limit with a scratch version (board 15830).
+    let fork_q_dir = tempfile::tempdir().unwrap();
+    let err_q = writer
+        .fork_quiescent(fork_q_dir.path().join("fork-q"), writer.cell().tenant)
+        .await
+        .expect_err("quiescent writer fork at MAX_VERSIONS must fail with EMLINK");
+    assert_eq!(err_q.errno(), Some(Errno::EMLINK), "unexpected error: {err_q:#}");
+
+    let fork_nq_dir = tempfile::tempdir().unwrap();
+    let err_nq = writer
+        .fork(fork_nq_dir.path().join("fork-nq"), writer.cell().tenant)
+        .await
+        .expect_err("non-quiescent writer fork at MAX_VERSIONS must fail with EMLINK");
+    assert_eq!(err_nq.errno(), Some(Errno::EMLINK), "unexpected error: {err_nq:#}");
+
+    assert_eq!(
+        writer.versions().await.len(),
+        bucket_cell::layout::MAX_VERSIONS,
+        "refused writer forks must not leave scratch versions behind"
+    );
+    writer.close().await;
+}

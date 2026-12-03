@@ -953,9 +953,19 @@ impl OpenCell {
                 .await;
             }
             (false, true) => {
-                self.at_rest(admitted, self.commit_version(admitted, None, true)).await?
+                self.at_rest(admitted, async {
+                    self.within_versions(None).await?;
+                    self.commit_version(admitted, None, true).await
+                })
+                .await?
             }
-            (false, false) => self.commit_version(admitted, None, false).await?,
+            (false, false) => {
+                // Serialize scratch-version admission with `make_version` and quiescent forks so
+                // writer forks cannot bypass `MAX_VERSIONS` (board 15830, review 460 #2932).
+                let _opening = self.opening.write(&self.halt).await?;
+                self.within_versions(None).await?;
+                self.commit_version(admitted, None, false).await?
+            }
         };
         let uploaded = async {
             self.make_uploaded().await?;
@@ -2220,18 +2230,18 @@ impl OpenCell {
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
         let admitted = self.admit(Changing::Versions)?;
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
-        // cladefs: count versions and commit under `at_rest`'s `opening` write lock so two
-        // concurrent unwindowed `MakeVersion` calls at `MAX_VERSIONS - 1` cannot both pass
-        // `within_versions` and exceed `MAX_VERSIONS` (board 5554).
-        let id = self
-            .at_rest(&admitted, async {
-                self.within_versions(keep_last).await?;
-                self.commit_version(&admitted, keep_last, true).await
-            })
-            .await?;
-        let named = self.versions().await.into_iter().map(|version| version.id).collect();
-        host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
-        Ok(id)
+        // cladefs: count versions, commit, and update `VERSIONS_MADE` under `at_rest`'s `opening`
+        // write lock so concurrent `MakeVersion` calls serialize both `MAX_VERSIONS` (board 5554)
+        // and source-path bookkeeping without pruning a newer maker's record (board 15829,
+        // review 460 #2931).
+        self.at_rest(&admitted, async {
+            self.within_versions(keep_last).await?;
+            let id = self.commit_version(&admitted, keep_last, true).await?;
+            let named = self.versions().await.into_iter().map(|version| version.id).collect();
+            host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
+            Ok(id)
+        })
+        .await
     }
 
     /// cladefs: `Ok` if a version, keeping the newest `keep_last` if given, leaves the cell within
