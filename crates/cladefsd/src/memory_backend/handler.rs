@@ -1941,7 +1941,10 @@ struct ColdFaultDone {
 /// One VM's memory, served.
 struct Vm {
     /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
-    _live_guard: LiveGuard,
+    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
+    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
+    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
+    _live_guard: Option<LiveGuard>,
     /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
     swaps: Receiver<SwapRequest>,
     /// Frames to the VM process, from this thread and the reader.
@@ -2222,16 +2225,9 @@ impl Vm {
         let (vq_slow_tx, vq_slow_rx) = mpsc::sync_channel(4);
         let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
         let cell_key = crate::cells::cell_dir_key(cell.path());
-        let live_guard = tenant.daemon().memory_backends.register(
-            tenant.daemon(),
-            cell_key,
-            swaps_tx,
-            bell.clone(),
-            tenant.memory_arena().clone(),
-        );
         let mut vm = Self {
             tenant,
-            _live_guard: live_guard,
+            _live_guard: None,
             swaps,
             memory: Some(MemoryHandle { blocks, cell, embedded }),
             writer: writer.clone(),
@@ -2321,13 +2317,7 @@ impl Vm {
                 limits.connect,
                 vm.tenant.daemon(),
             )?;
-            match recv_within::<FromVmm>(
-                &stream,
-                connect_deadline,
-                limits.connect,
-                vm.tenant.daemon(),
-            )?
-            .0
+            match vm.recv_handshake_within::<FromVmm>(&stream, connect_deadline, limits.connect)?.0
             {
                 FromVmm::Mapped { id: answered } if answered == id => {}
                 answer => return Err(format!("{answer:?} in answer to listing region {index}")),
@@ -2363,8 +2353,70 @@ impl Vm {
                 vm.tenant.daemon(),
             )?;
         }
+        // Register in `daemon.memory_backends` only once handshake has completed and `Vm::run()`
+        // is about to start polling `self.swaps` (board 15775).
+        vm._live_guard = Some(vm.tenant.daemon().memory_backends.register(
+            vm.tenant.daemon(),
+            cell_key,
+            swaps_tx,
+            vm.bell.clone(),
+            vm.tenant.memory_arena().clone(),
+        ));
         vm.handshake_deadline = None;
         Ok(vm)
+    }
+
+    /// Receives a framed handshake response from `stream` before `deadline` while draining the
+    /// userfaultfd on Linux so a VMM applying initial `ToVmm::Map` entries via atomic `mremap`
+    /// under `UFFD_FEATURE_EVENT_REMAP` cannot deadlock in `userfaultfd_event_wait_completion`
+    /// (board 15775).
+    fn recv_handshake_within<T: serde::de::DeserializeOwned + protocol::Message>(
+        &mut self,
+        stream: &UnixStream,
+        deadline: Instant,
+        within: Duration,
+    ) -> Result<(T, Vec<File>), String> {
+        #[cfg(target_os = "linux")]
+        const MAX_PENDING_FAULTS: usize = 4096;
+
+        let daemon = self.tenant.daemon();
+        #[cfg(target_os = "linux")]
+        let filling = &self.filling;
+        #[cfg(target_os = "linux")]
+        let pending_faults = &mut self.pending_faults;
+
+        protocol::recv_nonblocking::<T>(stream, |need_poll| {
+            if !need_poll {
+                return check_within(deadline, within, daemon);
+            }
+            #[cfg(target_os = "linux")]
+            if let Filling::Faults(uffd) = filling {
+                loop {
+                    check_within(deadline, within, daemon)?;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let wait = left.min(Duration::from_millis(50)).as_millis().max(1) as i32;
+                    match uffd
+                        .next(wait, Some(stream.as_fd()))
+                        .map_err(|e| format!("its faults during handshake: {e}"))?
+                    {
+                        Next::Fault(fault) => {
+                            if pending_faults.len() >= MAX_PENDING_FAULTS {
+                                return Err(format!(
+                                    "too many pending faults ({MAX_PENDING_FAULTS}) during handshake"
+                                ));
+                            }
+                            pending_faults.push_back(fault);
+                        }
+                        Next::Also => {
+                            check_within(deadline, within, daemon)?;
+                            return Ok(());
+                        }
+                        Next::Nothing => {}
+                    }
+                }
+            }
+            poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
+        })
     }
 
     fn memory(&self) -> &MemoryHandle {
@@ -3171,6 +3223,78 @@ impl Vm {
         }
     }
 
+    /// Runs [`CopyTask::ReclaimVerify`] on the VM's persistent copy worker while continuing to
+    /// serve non-WP `userfaultfd` faults (`MISSING`/`MINOR`) so `process_vm_readv` on unpopulated
+    /// or evicted `/memfd` pages can never self-deadlock `Vm::run` (board 15781).
+    ///
+    /// Preserves the UFFD-WP write freeze across `protect_ranges` of region `index`:
+    /// - Any `WP` fault inside `protect_ranges` is appended to `deferred_wp` (staying stalled in
+    ///   the kernel until `reclaim_disk_private` finishes `send_map(Entry::Lazy)` or unprotects
+    ///   skipped ranges).
+    /// - Any `MISSING`/`MINOR` fault inside `protect_ranges` is resolved synchronously with
+    ///   `force_wp = true` (`UFFDIO_CONTINUE_MODE_WP` / `UFFDIO_COPY_MODE_WP`) so reads unblock
+    ///   immediately while concurrent guest writes remain write-protected.
+    #[cfg(target_os = "linux")]
+    fn run_copy_task_reclaim(
+        &mut self,
+        task: CopyTask,
+        base: u64,
+        protect_ranges: &[Range<u64>],
+        deferred_wp: &mut Vec<Fault>,
+    ) -> Result<Option<Result<ReclaimVerified, String>>, String> {
+        let Some(worker) = self.committer.as_ref() else {
+            return Ok(None);
+        };
+        let bell = worker.copy_bell.clone();
+        bell.answer();
+        if !worker.submit_copy(task) {
+            self.discard_dead_committer();
+            return Ok(None);
+        }
+        let in_protected = |addr: u64| {
+            let Some(off) = addr.checked_sub(base) else {
+                return false;
+            };
+            protect_ranges.iter().any(|r| r.contains(&off))
+        };
+        loop {
+            while let Some(fault) = self.pending_faults.pop_front() {
+                if fault.wp && in_protected(fault.address) {
+                    deferred_wp.push(fault);
+                } else {
+                    let force_wp = !fault.wp && in_protected(fault.address);
+                    self.fault_sync_wp(fault, force_wp)?;
+                }
+            }
+            let recv = match self.committer.as_ref() {
+                Some(worker) => worker.try_recv_copy(),
+                None => return Ok(None),
+            };
+            match recv {
+                Ok((CopyOutcome::ReclaimVerify(res), _)) => return Ok(Some(res)),
+                Ok((_, _)) => unreachable!("reclaim verify task returned unexpected outcome"),
+                Err(TryRecvError::Disconnected) => {
+                    self.discard_dead_committer();
+                    return Ok(None);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            match self.uffd().next(100, Some(bell.fd())) {
+                Ok(Next::Fault(fault)) => {
+                    if fault.wp && in_protected(fault.address) {
+                        deferred_wp.push(fault);
+                    } else {
+                        let force_wp = !fault.wp && in_protected(fault.address);
+                        self.fault_sync_wp(fault, force_wp)?;
+                    }
+                }
+                Ok(Next::Also) => bell.answer(),
+                Ok(Next::Nothing) => {}
+                Err(err) => return Err(format!("its faults: {err}")),
+            }
+        }
+    }
+
     /// Waits for `pred` on the async flush worker's shared state while continuing to serve
     /// `userfaultfd` faults synchronously (so nested barrier waits cannot admit new async cold
     /// faults after `drain_inflight_faults` and never strand buffered `pending_faults`; review 380
@@ -3359,10 +3483,12 @@ impl Vm {
         if total_private_pages <= budget_pages {
             return Ok(());
         }
-        // Fence: drain any queued async `Ordered` commits for this disk before reading
-        // `blocks.read(...)` to decide which private pages are clean and safe to reclaim.
+        // Fence: drain any queued async `Ordered` commits across all disks before reading
+        // `blocks.read(...)` and arming `protect_ranges`, so a concurrent `fault_sync_wp` on
+        // another disk region during `run_copy_task_reclaim` never re-enters
+        // `wait_for_flush_condition` while `protect_ranges` is write-protected (board 15781).
         bucket_cell::buggify::maybe_yield_sync("mem::reclaim_disk_private");
-        self.drain_disk(index)?;
+        self.drain_all_disks()?;
         let target = budget_pages - budget_pages / 4;
         let Some(disk) = self.regions[index].disk() else {
             return Ok(());
@@ -3411,10 +3537,18 @@ impl Vm {
             return Ok(());
         }
         let base = self.regions[index].described.base_host_virt_addr;
+        let pending_discards = self.regions[index]
+            .disk()
+            .map(|disk| disk.pending_discards.clone())
+            .unwrap_or_default();
+        if self.committer.is_none() {
+            self.committer = Some(CommitWorker::spawn(&self.peer)?);
+        }
         // Freeze candidate victim nodes with UFFD-WP before verifying via `pagemap` +
-        // `peer.read` that every present anonymous page matches the committed `BlockDevice`
-        // image. Any uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the
-        // node to be skipped and unprotected, while any post-WP write stalls in UFFD until
+        // `peer.read` (on `CommitWorker`, off the `Vm::run` UFFD thread; board 15781) that every
+        // present/swapped anonymous page matches the committed `BlockDevice` image. Any
+        // uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the node to be
+        // skipped and unprotected, while any post-WP write stalls in UFFD until
         // `mremap(Entry::Lazy)` + `uffd.wake` retries it on the new lazy VMA.
         let mut protect_ranges: Vec<Range<u64>> = Vec::new();
         for &(_, start, end, _) in &chosen {
@@ -3433,44 +3567,42 @@ impl Vm {
                 .writeprotect(base + r.start, r.end - r.start, true)
                 .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))?;
         }
-        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
-        let mut live_buf = Vec::new();
-        let mut committed_buf = Vec::new();
-        let mut clean = Vec::with_capacity(chosen.len());
-        let mut skipped = Vec::new();
-        for item @ (node, start, end, _) in chosen {
-            let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
-                .map_err(|err| format!("scanning reclaim node {node}: {err}"))?;
-            let mut modified = false;
-            for pr in priv_runs {
-                let len = (pr.end - pr.start) as usize;
-                if live_buf.len() < len {
-                    live_buf.resize(len, 0);
-                    committed_buf.resize(len, 0);
+        let mut deferred_wp: Vec<Fault> = Vec::new();
+        let verify_result = self.run_copy_task_reclaim(
+            CopyTask::ReclaimVerify { blocks, base, chosen, pending_discards },
+            base,
+            &protect_ranges,
+            &mut deferred_wp,
+        );
+        let verified = match verify_result {
+            Ok(Some(Ok(verified))) => verified,
+            other => {
+                // Best-effort release of UFFD-WP before propagating or skipping so no guest vCPU
+                // stays wedged on `protect_ranges`.
+                for r in &protect_ranges {
+                    let _ = self.uffd().writeprotect(base + r.start, r.end - r.start, false);
+                    for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                        let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
+                    }
                 }
-                self.peer
-                    .read(pr.start, &mut live_buf[..len])
-                    .map_err(|err| format!("reading reclaim {:#x}: {err}", pr.start))?;
-                let off = pr.start - base;
-                let read = blocks
-                    .read(off, &mut committed_buf[..len])
-                    .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
-                if let Some(disk) = self.regions[index].disk() {
-                    zero_discarded_bytes(off, &mut committed_buf[..len], &disk.pending_discards);
+                for fault in deferred_wp.into_iter().rev() {
+                    self.pending_faults.push_front(fault);
                 }
-                if read != len || live_buf[..len] != committed_buf[..len] {
-                    modified = true;
-                    break;
+                match other {
+                    Ok(Some(Err(err))) => return Err(err),
+                    Ok(None) => return Ok(()),
+                    Err(err) => return Err(err),
+                    Ok(Some(Ok(_))) => unreachable!(),
                 }
             }
-            if modified {
-                if let Some(disk) = self.regions[index].disk_mut() {
-                    disk.note_touched_node(node, commit_gen);
-                }
-                skipped.push(start..end);
-            } else {
-                clean.push(item);
+        };
+        let mut clean = verified.clean;
+        let mut skipped = Vec::with_capacity(verified.modified.len());
+        for (node, range) in verified.modified {
+            if let Some(disk) = self.regions[index].disk_mut() {
+                disk.note_touched_node(node, commit_gen);
             }
+            skipped.push(range);
         }
         // If skipping dirty victims split a contiguous range into more VMAs than budget allows,
         // move excess clean victims back to `skipped` so we unprotect & unregister them cleanly.
@@ -3492,6 +3624,9 @@ impl Vm {
             }
         }
         if clean.is_empty() {
+            for fault in deferred_wp.into_iter().rev() {
+                self.pending_faults.push_front(fault);
+            }
             return Ok(());
         }
         let (entries, ranges) = lazy_entries_for(&clean);
@@ -3507,6 +3642,9 @@ impl Vm {
                 disk.node_last_gen.remove(&node);
             }
             reclaimed_pages += page_count;
+        }
+        for fault in deferred_wp.into_iter().rev() {
+            self.pending_faults.push_front(fault);
         }
         if let Some(disk) = region.disk_mut() {
             let elapsed = t0.elapsed().as_nanos() as u64;
@@ -4731,7 +4869,8 @@ impl Vm {
                 let DeferredColdFault { wake, admitted_at, work } = deferred;
                 match work {
                     DeferredWork::Fault { fault, lookahead_observed } => {
-                        match self.fault_inner(fault, true, admitted_at, lookahead_observed) {
+                        match self.fault_inner(fault, true, admitted_at, lookahead_observed, false)
+                        {
                             Ok(FaultOutcome::Resolved(woken)) => {
                                 let wake_res = self.wake_uncovered(&wake, woken.as_ref());
                                 crate::metrics::record_uffd_fault_queue(
@@ -5223,7 +5362,7 @@ impl Vm {
     /// second of a node, before its map, on a page the map installed, or zeros.
     #[cfg(target_os = "linux")]
     fn fault(&mut self, fault: Fault) -> Result<(), String> {
-        let _ = self.fault_inner(fault, true, Instant::now(), false)?;
+        let _ = self.fault_inner(fault, true, Instant::now(), false, false)?;
         Ok(())
     }
 
@@ -5232,7 +5371,15 @@ impl Vm {
     /// barrier flush waits never admit new asynchronous cold faults (review 380 #2292 & #2294).
     #[cfg(target_os = "linux")]
     fn fault_sync(&mut self, fault: Fault) -> Result<(), String> {
-        let _ = self.fault_inner(fault, false, Instant::now(), true)?;
+        let _ = self.fault_inner(fault, false, Instant::now(), true, false)?;
+        Ok(())
+    }
+
+    /// Synchronous variant of [`Vm::fault`] that installs non-WP faults write-protected when
+    /// `force_wp` is true, preserving a UFFD-WP freeze during `reclaim_disk_private` (board 15781).
+    #[cfg(target_os = "linux")]
+    fn fault_sync_wp(&mut self, fault: Fault, force_wp: bool) -> Result<(), String> {
+        let _ = self.fault_inner(fault, false, Instant::now(), true, force_wp)?;
         Ok(())
     }
 
@@ -5243,6 +5390,7 @@ impl Vm {
         allow_async: bool,
         admitted_at: Instant,
         lookahead_observed: bool,
+        force_wp: bool,
     ) -> Result<FaultOutcome, String> {
         bucket_cell::buggify::maybe_yield_sync("mem::uffd_fault");
         let ps = page_size();
@@ -5342,7 +5490,7 @@ impl Vm {
                     other => return Ok(other),
                 }
             } else {
-                self.install_dontwake(index, offset, ps)?;
+                self.install_dontwake_wp(index, offset, ps, force_wp)?;
             }
             self.uffd().wake(address, ps).map_err(|err| format!("waking a fault: {err}"))?;
             return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
@@ -5385,7 +5533,7 @@ impl Vm {
                     }
                 } else {
                     self.check_image_healthy(index, "installing image pages")?;
-                    self.install_dontwake(index, offset, ps)?;
+                    self.install_dontwake_wp(index, offset, ps, force_wp)?;
                     self.check_image_healthy(index, "installing image pages")?;
                 }
             } else if !self.regions[index].layout.is_unregistered_zeros(offset) {
@@ -5427,7 +5575,7 @@ impl Vm {
                     index,
                     &format!("installing backing page at {offset:#x}"),
                 )?;
-                match self.uffd().copy_dontwake(address, &page, false) {
+                match self.uffd().copy_dontwake(address, &page, force_wp) {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                     Err(err) => {
@@ -6466,9 +6614,23 @@ impl Vm {
         allow(unused_variables, reason = "eager parts are paged in before send_map")
     )]
     fn install_dontwake(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+        self.install_dontwake_wp(index, offset, len, false)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "eager parts are paged in before send_map")
+    )]
+    fn install_dontwake_wp(
+        &self,
+        index: usize,
+        offset: u64,
+        len: u64,
+        wp: bool,
+    ) -> Result<(), String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len, true),
+            Filling::Faults(uffd) => self.install_with_wp(uffd, index, offset, len, true, wp),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -7762,7 +7924,7 @@ impl Vm {
         let DeferredColdFault { wake, admitted_at, work } = deferred;
         let res: Result<(), String> = match work {
             DeferredWork::Fault { fault, .. } => {
-                match self.fault_inner(fault, false, admitted_at, true) {
+                match self.fault_inner(fault, false, admitted_at, true, false) {
                     Ok(FaultOutcome::Resolved(woken)) => self.wake_uncovered(&wake, woken.as_ref()),
                     Ok(_) => Ok(()),
                     Err(err) => Err(err),
@@ -8360,7 +8522,7 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(uffd, index, offset, len, false, true)
+        self.install_inner(uffd, index, offset, len, false, true, false)
     }
 
     /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
@@ -8376,12 +8538,26 @@ impl Vm {
         len: u64,
         dontwake: bool,
     ) -> Result<(), String> {
-        let missing = self.install_inner(uffd, index, offset, len, true, dontwake)?;
+        self.install_with_wp(uffd, index, offset, len, dontwake, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_with_wp(
+        &self,
+        uffd: &Uffd,
+        index: usize,
+        offset: u64,
+        len: u64,
+        dontwake: bool,
+        wp: bool,
+    ) -> Result<(), String> {
+        let missing = self.install_inner(uffd, index, offset, len, true, dontwake, wp)?;
         debug_assert!(missing.is_none());
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn install_inner(
         &self,
         uffd: &Uffd,
@@ -8390,11 +8566,11 @@ impl Vm {
         len: u64,
         allow_sync_refetch: bool,
         dontwake: bool,
+        wp: bool,
     ) -> Result<Option<(u64, u64)>, String> {
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;
-        let wp = false;
         let mut at = offset;
         while at < offset + len {
             let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
@@ -9820,12 +9996,29 @@ enum CopyTask {
         discards: Vec<Range<u64>>,
         wp_ns: u64,
     },
+    /// Verify candidate cold-reclaim victim nodes off the `Vm::run` UFFD thread so
+    /// `process_vm_readv` on unpopulated or evicted `/memfd` pages cannot self-deadlock
+    /// `Vm::run` in `handle_userfault` (board 15781).
+    ReclaimVerify {
+        blocks: CellBlocks,
+        base: u64,
+        chosen: Vec<(u64, u64, u64, u64)>,
+        pending_discards: Vec<Range<u64>>,
+    },
+}
+
+/// Partitioned clean vs modified victim nodes returned by [`CopyTask::ReclaimVerify`] (board 15781).
+#[cfg(target_os = "linux")]
+struct ReclaimVerified {
+    clean: Vec<(u64, u64, u64, u64)>,
+    modified: Vec<(u64, Range<u64>)>,
 }
 
 #[cfg(target_os = "linux")]
 enum CopyOutcome {
     Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
     Sync(Result<DiskStats, String>),
+    ReclaimVerify(Result<ReclaimVerified, String>),
 }
 
 /// One guest `Ordered` commit whose dirty pages have already been copied out of guest RAM and are
@@ -10666,6 +10859,11 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                     let res = commit_runs(&peer, scratch, &blocks, base, &runs, &discards, wp_ns);
                     (CopyOutcome::Sync(res), runs)
                 }
+                CopyTask::ReclaimVerify { blocks, base, chosen, pending_discards } => {
+                    let res =
+                        verify_reclaim_candidates(&peer, &blocks, base, chosen, &pending_discards);
+                    (CopyOutcome::ReclaimVerify(res), Vec::new())
+                }
             },
             |coalesce_buf, batch| flush_queued_batch(batch, coalesce_buf),
         )
@@ -10978,6 +11176,54 @@ fn read_runs_snapshot(
         read_ns += t.elapsed().as_nanos() as u64;
     }
     Ok((slices, buf, read_ns))
+}
+
+/// Verifies candidate victim nodes for `reclaim_disk_private` off the `Vm::run` UFFD thread:
+/// scans private runs via `pagemap::private_runs`, reads live pages via `process_vm_readv`, and
+/// compares against the committed `BlockDevice` image (accounting for `pending_discards`;
+/// board 15781).
+#[cfg(target_os = "linux")]
+fn verify_reclaim_candidates(
+    peer: &Peer,
+    blocks: &CellBlocks,
+    base: u64,
+    chosen: Vec<(u64, u64, u64, u64)>,
+    pending_discards: &[Range<u64>],
+) -> Result<ReclaimVerified, String> {
+    let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+    let mut live_buf = Vec::new();
+    let mut committed_buf = Vec::new();
+    let mut clean = Vec::with_capacity(chosen.len());
+    let mut modified = Vec::new();
+    for item @ (node, start, end, _) in chosen {
+        let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
+            .map_err(|err| format!("scanning reclaim node {node}: {err}"))?;
+        let mut is_modified = false;
+        for pr in priv_runs {
+            let len = (pr.end - pr.start) as usize;
+            if live_buf.len() < len {
+                live_buf.resize(len, 0);
+                committed_buf.resize(len, 0);
+            }
+            peer.read(pr.start, &mut live_buf[..len])
+                .map_err(|err| format!("reading reclaim {:#x}: {err}", pr.start))?;
+            let off = pr.start - base;
+            let read = blocks
+                .read(off, &mut committed_buf[..len])
+                .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
+            zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
+            if read != len || live_buf[..len] != committed_buf[..len] {
+                is_modified = true;
+                break;
+            }
+        }
+        if is_modified {
+            modified.push((node, start..end));
+        } else {
+            clean.push(item);
+        }
+    }
+    Ok(ReclaimVerified { clean, modified })
 }
 
 /// Coalesces `batch` of FIFO-ordered [`QueuedCommit`]s for one disk (later commits overwriting

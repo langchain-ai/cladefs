@@ -6354,3 +6354,314 @@ fn quiesce_commit_queue_publish_drains_queued_and_inflight_faults() {
     drop(vm);
     drop(vmm);
 }
+
+/// board 15775: a VMM with `UFFD_FEATURE_EVENT_REMAP` applying the initial non-empty
+/// `ToVmm::Map(Entry::Lazy)` via atomic `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` blocks in kernel
+/// `userfaultfd_event_wait_completion` until `cladefsd` reads `UFFD_EVENT_REMAP`. `Vm::connect`
+/// must drain `uffd` while awaiting `FromVmm::Mapped` so handshake completes promptly instead of
+/// deadlocking until `connect_deadline`.
+#[test]
+fn handshake_drains_uffd_event_remap_during_initial_lazy_map() {
+    use std::time::{Duration, Instant};
+
+    let ps = page_size();
+    let ram_size = 4 * ps;
+    let payload = pattern(0x6b, ram_size as usize);
+    let versions = Versions::of(&payload, 0..0);
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        connect: Duration::from_secs(3),
+        ..super::Limits::default()
+    };
+    let (sock, serving) =
+        versions.serve_fork_limited(versions.version, "remap-handshake", limits, ram_size);
+
+    let uffd = userfaultfd_with(true);
+    let base_ptr = reserve(ram_size);
+    let stream = UnixStream::connect(&sock).unwrap();
+    let region = GuestRegion {
+        base_host_virt_addr: base_ptr.as_ptr() as u64,
+        size: ram_size as usize,
+        offset: 0,
+        page_size: ps as usize,
+        pmem_id: None,
+        guest_phys_addr: None,
+    };
+    protocol::send(&stream, &FromVmm::Handshake { regions: vec![region] }, &[uffd.as_raw_fd()])
+        .unwrap();
+
+    let started = Instant::now();
+    let mut saw_lazy = false;
+    loop {
+        let (msg, _fds) = protocol::recv::<ToVmm>(&stream).unwrap();
+        match msg {
+            ToVmm::Map { id, region: 0, entries } => {
+                for entry in entries {
+                    let Entry::Lazy { offset, len } = entry else {
+                        continue;
+                    };
+                    saw_lazy = true;
+                    let addr = base_ptr.as_ptr() as u64 + offset;
+                    // Stage + UFFDIO_REGISTER + atomic mremap, which blocks inside Linux
+                    // `userfaultfd_event_wait_completion` until `Vm::connect` drains `uffd`.
+                    // SAFETY: Private staging mapping unreachable by other threads.
+                    let tmp = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            len as usize,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                            -1,
+                            0,
+                        )
+                    };
+                    assert_ne!(tmp, libc::MAP_FAILED);
+                    #[repr(C)]
+                    struct Register {
+                        start: u64,
+                        len: u64,
+                        mode: u64,
+                        ioctls: u64,
+                    }
+                    let mut reg = Register { start: tmp as u64, len, mode: 1, ioctls: 0 };
+                    let req = (3u64 << 30)
+                        | ((std::mem::size_of::<Register>() as u64) << 16)
+                        | (0xaa << 8);
+                    // SAFETY: Registers the freshly mapped staging subrange on our uffd.
+                    assert_eq!(unsafe { libc::ioctl(uffd.as_raw_fd(), req as _, &mut reg) }, 0);
+                    // SAFETY: Atomically replaces `[addr, addr + len)` inside our reservation.
+                    let moved = unsafe {
+                        libc::mremap(
+                            tmp,
+                            len as usize,
+                            len as usize,
+                            libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                            addr as *mut libc::c_void,
+                        )
+                    };
+                    assert_ne!(
+                        moved,
+                        libc::MAP_FAILED,
+                        "mremap failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                protocol::send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+            }
+            ToVmm::Ready => break,
+            other => panic!("unexpected handshake message: {other:?}"),
+        }
+    }
+    assert!(saw_lazy, "expected initial non-empty RAM handshake to include Entry::Lazy");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "handshake with UFFD_EVENT_REMAP mremap took {:?} instead of completing promptly",
+        started.elapsed()
+    );
+
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    // SAFETY: `base_ptr` was reserved with `ram_size` bytes by `reserve`.
+    unsafe {
+        let _ = libc::munmap(base_ptr.as_ptr().cast(), ram_size as usize);
+    }
+    drop(uffd);
+    joined_within(serving, Duration::from_secs(10)).unwrap();
+}
+
+/// board 15775: `Vm::connect` must not register in `daemon.memory_backends` until after
+/// `ToVmm::Ready` is sent and `Vm::run()` is about to start polling `swaps`, so a concurrent
+/// `PromoteEphemeralCell` while a VMM is stalled mid-handshake fails fast with `EBUSY` instead of
+/// blocking inside `pause_for_swap()` for the full `connect_deadline`.
+#[test]
+fn promote_during_stalled_handshake_returns_ebusy_promptly() {
+    use std::time::{Duration, Instant};
+
+    let _ = crate::logging::to_stderr();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+    // the environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///handshake-promote-ebusy");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let ps = page_size();
+    let ram_size = 4 * ps;
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+
+    let eph_path = dir.path().join("stalled-handshake-eph");
+    let eph_id = runtime
+        .block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &eph_path,
+            ram_size,
+            0,
+            bucket_cell::cell::Kind::Memory,
+            &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+        ))
+        .unwrap();
+    let embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &eph_path, tenant.memory_arena().clone()))
+        .unwrap();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        connect: Duration::from_secs(10),
+        ..super::Limits::default()
+    };
+
+    let sock = dir.path().join("stalled-handshake.sock");
+    let serving = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock).unwrap(), socket: sock.clone() },
+        tenant.clone(),
+        embedded,
+        limits,
+    );
+
+    let uffd = userfaultfd();
+    let base_ptr = reserve(ram_size);
+    let stream = UnixStream::connect(&sock).unwrap();
+    let region = GuestRegion {
+        base_host_virt_addr: base_ptr.as_ptr() as u64,
+        size: ram_size as usize,
+        offset: 0,
+        page_size: ps as usize,
+        pmem_id: None,
+        guest_phys_addr: None,
+    };
+    protocol::send(&stream, &FromVmm::Handshake { regions: vec![region] }, &[uffd.as_raw_fd()])
+        .unwrap();
+
+    // Receive initial `ToVmm::Map` and intentionally stall BEFORE replying `FromVmm::Mapped`.
+    let (msg, _) = protocol::recv::<ToVmm>(&stream).unwrap();
+    let ToVmm::Map { id, .. } = msg else {
+        panic!("expected initial ToVmm::Map, got {msg:?}");
+    };
+
+    // Promote during stalled handshake must fail fast with EBUSY (not stall 10s in pause_for_swap).
+    let started = Instant::now();
+    let err = runtime
+        .block_on(crate::promote::promote_on(daemon, eph_path.clone(), 0))
+        .expect_err("promote during incomplete handshake must fail fast with EBUSY");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "unexpected error: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "promote during stalled handshake took {:?} instead of failing fast with EBUSY",
+        started.elapsed()
+    );
+
+    // Complete handshake -> `Vm::run()` registers live backend -> live promote now succeeds!
+    protocol::send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+    let (ready, _) = protocol::recv::<ToVmm>(&stream).unwrap();
+    assert!(matches!(ready, ToVmm::Ready), "expected ToVmm::Ready, got {ready:?}");
+
+    let promoted = runtime
+        .block_on(crate::promote::promote_on(daemon, eph_path.clone(), 0))
+        .expect("live promote after Ready must succeed");
+    assert_eq!(promoted.cell, eph_id);
+    assert!(!local_cell::host_ephemeral(&eph_path).unwrap());
+
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    // SAFETY: `base_ptr` was reserved with `ram_size` bytes by `reserve`.
+    unsafe {
+        let _ = libc::munmap(base_ptr.as_ptr().cast(), ram_size as usize);
+    }
+    drop(uffd);
+    joined_within(serving, Duration::from_secs(10)).unwrap();
+}
+
+/// Board 15781: `reclaim_disk_private` on a disk node backed by a `MAP_PRIVATE` `/memfd` VMA
+/// registered with `UFFD_MISSING | UFFD_WP | UFFD_MINOR` must never self-deadlock `Vm::run` in
+/// kernel `D` state (`process_vm_readv` -> `do_swap_page` -> `shmem_fault` -> `handle_userfault`)
+/// when `UFFDIO_WRITEPROTECT` installs `PTE_MARKER_UFFD_WP` on unpopulated/evicted `memfd` pages.
+#[test]
+fn reclaim_disk_private_on_unpopulated_memfd_does_not_self_deadlock() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let ram_image = pattern(0x41, (16 * ps) as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("reclaim-memfd-deadlock-disk");
+    let disk_size = 16 * ps;
+    let initial = pattern(0x5A, disk_size as usize);
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &initial).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // `disk_private_bytes = 0` forces `reclaim_disk_private` on every commit.
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-memfd-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Materialize the node's `/memfd` VMA by reading page 0, then CoW-write page 2 while leaving
+    // sibling pages (1, 3..15) unpopulated (and explicitly punching page 1's PTE with
+    // `MADV_DONTNEED` so `UFFDIO_WRITEPROTECT` installs `PTE_MARKER_UFFD_WP` on them).
+    assert_eq!(vmm.read_window(0, 0, ps), initial[..ps as usize]);
+    let written = pattern(0x9C, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            written.as_ptr(),
+            vmm.window_addr(0, 2 * ps) as *mut u8,
+            ps as usize,
+        );
+        assert_eq!(
+            libc::madvise(
+                vmm.window_addr(0, ps) as *mut libc::c_void,
+                ps as usize,
+                libc::MADV_DONTNEED
+            ),
+            0
+        );
+    }
+
+    // Commit + reclaim must complete promptly without deadlocking `Vm::run` (previously hung
+    // forever in `D` state inside `process_vm_readv` -> `shmem_fault` -> `handle_userfault`).
+    let commit_done = std::thread::spawn({
+        let runtime = runtime.clone();
+        let disk_cell = disk_cell.clone();
+        move || runtime.block_on(window.commit("root", disk_cell))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !commit_done.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "window.commit + reclaim_disk_private deadlocked on unpopulated memfd UFFD-WP pages"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(commit_done.join().unwrap(), Ok(()));
+
+    // Re-reading pages 0, 1, 2 after reclaim must fault them back cleanly with exact contents.
+    assert_eq!(vmm.read_window(0, 0, ps), initial[..ps as usize]);
+    assert_eq!(vmm.read_window(0, ps, 2 * ps), initial[ps as usize..(2 * ps) as usize]);
+    assert_eq!(vmm.read_window(0, 2 * ps, 3 * ps), written);
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}

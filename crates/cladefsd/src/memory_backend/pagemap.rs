@@ -27,11 +27,135 @@ const PAGE_IS_PFNZERO: u64 = 1 << 5;
 const PM_PRESENT: u64 = 1 << 63;
 const PM_SWAP: u64 = 1 << 62;
 const PM_FILE: u64 = 1 << 61;
+const PM_UFFD_WP: u64 = 1 << 57;
 const PM_MMAP_EXCLUSIVE: u64 = 1 << 56;
 const PM_PFN_MASK: u64 = (1 << 55) - 1;
+const PM_SWAP_TYPE_MASK: u64 = 0x1f;
+const PM_SWAP_OFFSET_SHIFT: u32 = 5;
+const PM_SWAP_OFFSET_MASK: u64 = (1 << 50) - 1;
+/// `PTE_MARKER_UFFD_WP` (`BIT(0)`) stored in the swap offset of a `SWP_PTE_MARKER` entry.
+const PTE_MARKER_UFFD_WP_OFFSET: u64 = 1;
 
 /// `/proc/kpageflags` bit 24 (`include/uapi/linux/kernel-page-flags.h`, Linux 2.6.29+).
 const KPF_ZERO_PAGE: u64 = 1 << 24;
+
+static PTE_MARKER_SWAP_TYPE: OnceLock<Option<u64>> = OnceLock::new();
+
+/// Dynamically discovers the running kernel's `SWP_PTE_MARKER` swap type (5-bit value, e.g. 31)
+/// by arming `UFFDIO_WRITEPROTECT` on an unpopulated 1-page `MAP_PRIVATE` memfd and reading its
+/// `/proc/self/pagemap` entry once per process (board 15781).
+///
+/// On Linux 6.x/7.x, `UFFDIO_WRITEPROTECT` installs `PTE_MARKER_UFFD_WP` swap entries on
+/// unpopulated `shmem`/`memfd` pages, and `PAGEMAP_SCAN` reports them with `PAGE_IS_SWAPPED`
+/// (`!PAGE_IS_FILE`). Identifying `SWP_PTE_MARKER` lets `private_runs` exclude these non-present
+/// markers without hardcoding Kconfig-dependent swap type numbers.
+fn pte_marker_swap_type() -> Option<u64> {
+    *PTE_MARKER_SWAP_TYPE.get_or_init(probe_pte_marker_swap_type)
+}
+
+fn probe_pte_marker_swap_type() -> Option<u64> {
+    #[repr(C)]
+    struct UffdApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+    #[repr(C)]
+    struct UffdRange {
+        start: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    struct UffdRegister {
+        range: UffdRange,
+        mode: u64,
+        ioctls: u64,
+    }
+    #[repr(C)]
+    struct UffdWriteProtect {
+        range: UffdRange,
+        mode: u64,
+    }
+    const UFFD_API: u64 = 0xaa;
+    const UFFDIO_API: u64 = (3 << 30) | ((size_of::<UffdApi>() as u64) << 16) | (0xaa << 8) | 0x3f;
+    const UFFDIO_REGISTER: u64 =
+        (3 << 30) | ((size_of::<UffdRegister>() as u64) << 16) | (0xaa << 8) | 0x00;
+    const UFFDIO_WRITEPROTECT: u64 =
+        (3 << 30) | ((size_of::<UffdWriteProtect>() as u64) << 16) | (0xaa << 8) | 0x06;
+    const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+    const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+
+    let ps = page_size() as usize;
+    // SAFETY: Creates a private 1-page memfd, maps it `MAP_PRIVATE`, arms UFFD-WP on its
+    // unpopulated page, reads our own pagemap entry, and closes/unmaps all resources before return.
+    unsafe {
+        let memfd = libc::memfd_create(c"cladefs-pm-probe".as_ptr(), libc::MFD_CLOEXEC);
+        if memfd < 0 {
+            return None;
+        }
+        let mut result = None;
+        if libc::ftruncate(memfd, ps as libc::off_t) == 0 {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                ps,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                memfd,
+                0,
+            );
+            if ptr != libc::MAP_FAILED {
+                let uffd = libc::syscall(
+                    libc::SYS_userfaultfd,
+                    (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long,
+                ) as libc::c_int;
+                if uffd >= 0 {
+                    let mut api = UffdApi { api: UFFD_API, features: 0, ioctls: 0 };
+                    if libc::ioctl(uffd, UFFDIO_API as _, &mut api) == 0 {
+                        let range = UffdRange { start: ptr as u64, len: ps as u64 };
+                        let mut reg =
+                            UffdRegister { range, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
+                        if libc::ioctl(uffd, UFFDIO_REGISTER as _, &mut reg) == 0 {
+                            let mut wp = UffdWriteProtect {
+                                range: UffdRange { start: ptr as u64, len: ps as u64 },
+                                mode: UFFDIO_WRITEPROTECT_MODE_WP,
+                            };
+                            if libc::ioctl(uffd, UFFDIO_WRITEPROTECT as _, &mut wp) == 0
+                                && let Ok(pm) = File::open("/proc/self/pagemap")
+                            {
+                                let mut raw = [0u8; size_of::<u64>()];
+                                let byte_off = (ptr as u64 / ps as u64) * size_of::<u64>() as u64;
+                                if read_at_to_eof(&pm, byte_off, &mut raw).ok()
+                                    == Some(size_of::<u64>())
+                                {
+                                    let entry = u64::from_ne_bytes(raw);
+                                    if (entry & (PM_PRESENT | PM_SWAP | PM_UFFD_WP))
+                                        == (PM_SWAP | PM_UFFD_WP)
+                                        && ((entry >> PM_SWAP_OFFSET_SHIFT) & PM_SWAP_OFFSET_MASK)
+                                            == PTE_MARKER_UFFD_WP_OFFSET
+                                    {
+                                        result = Some(entry & PM_SWAP_TYPE_MASK);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    libc::close(uffd);
+                }
+                libc::munmap(ptr, ps);
+            }
+        }
+        libc::close(memfd);
+        result
+    }
+}
+
+fn is_uffd_wp_marker(entry: u64, marker_type: Option<u64>) -> bool {
+    marker_type.is_some_and(|ty| {
+        (entry & (PM_PRESENT | PM_SWAP | PM_UFFD_WP)) == (PM_SWAP | PM_UFFD_WP)
+            && (entry & PM_SWAP_TYPE_MASK) == ty
+            && ((entry >> PM_SWAP_OFFSET_SHIFT) & PM_SWAP_OFFSET_MASK) == PTE_MARKER_UFFD_WP_OFFSET
+    })
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -120,6 +244,7 @@ fn private_runs_with(
 fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
     let mut runs: Vec<Range<u64>> = Vec::new();
     let mut regions = vec![PageRegion::default(); REGIONS];
+    let mut scratch: Vec<u8> = Vec::new();
     let mut at = start;
     while at < end {
         let mut arg = ScanArg {
@@ -141,7 +266,20 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
             return Err(io::Error::last_os_error());
         }
         for region in &regions[..found as usize] {
-            push_run(&mut runs, region.start, region.end);
+            if (region.categories & PAGE_IS_SWAPPED) != 0
+                && let Some(marker_type) = pte_marker_swap_type()
+            {
+                push_non_marker_swapped_runs(
+                    pagemap,
+                    region.start,
+                    region.end,
+                    marker_type,
+                    &mut scratch,
+                    &mut runs,
+                )?;
+            } else {
+                push_run(&mut runs, region.start, region.end);
+            }
         }
         if arg.walk_end <= at {
             return Err(io::Error::other(format!("a pagemap scan stuck at {at:#x}")));
@@ -151,8 +289,50 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
     Ok(runs)
 }
 
+/// Filters `PTE_MARKER_UFFD_WP` swap markers out of a `PAGEMAP_SCAN` `PAGE_IS_SWAPPED` region so
+/// unpopulated UFFD-WP-protected `shmem`/`memfd` pages are not mistaken for swapped-out private
+/// pages (board 15781).
+fn push_non_marker_swapped_runs(
+    pagemap: &File,
+    start: u64,
+    end: u64,
+    marker_type: u64,
+    raw: &mut Vec<u8>,
+    runs: &mut Vec<Range<u64>>,
+) -> io::Result<()> {
+    let ps = page_size();
+    let mut at = start;
+    while at < end {
+        let pages = ((end - at) / ps).min(PREAD_ENTRIES as u64) as usize;
+        let want = pages * size_of::<u64>();
+        if raw.len() < want {
+            raw.resize(want, 0);
+        }
+        let byte_off = (at / ps)
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let got = read_at_to_eof(pagemap, byte_off, &mut raw[..want])?;
+        let count = got / size_of::<u64>();
+        for (i, chunk) in raw[..count * size_of::<u64>()].chunks_exact(size_of::<u64>()).enumerate()
+        {
+            let entry = u64::from_ne_bytes(chunk.try_into().expect("8-byte pagemap entry"));
+            if is_uffd_wp_marker(entry, Some(marker_type)) {
+                continue;
+            }
+            let page_start = at + (i as u64) * ps;
+            push_run(runs, page_start, page_start + ps);
+        }
+        if got < want {
+            break;
+        }
+        at += (count as u64) * ps;
+    }
+    Ok(())
+}
+
 /// Fallback scanner for Linux < 6.7 (`ENOTTY` on `PAGEMAP_SCAN`): reads 8-byte entries from
-/// `/proc/<pid>/pagemap` in chunks and selects `(PM_PRESENT || PM_SWAP) && !PM_FILE && !zero_page`.
+/// `/proc/<pid>/pagemap` in chunks and selects `(PM_PRESENT || PM_SWAP) && !PM_FILE && !zero_page`
+/// while excluding `PTE_MARKER_UFFD_WP` swap markers (board 15781).
 fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
     let ps = page_size();
     if start >= end {
@@ -165,6 +345,7 @@ fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
     let mut raw = vec![0u8; PREAD_ENTRIES * size_of::<u64>()];
     let mut zero_pfns: HashSet<u64> = HashSet::new();
     let kpf = kpageflags();
+    let marker_type = pte_marker_swap_type();
     let mut at = start;
     while at < end {
         let pages = ((end - at) / ps).min(PREAD_ENTRIES as u64) as usize;
@@ -180,7 +361,7 @@ fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
             let present = (entry & PM_PRESENT) != 0;
             let swapped = (entry & PM_SWAP) != 0;
             let file = (entry & PM_FILE) != 0;
-            if (!present && !swapped) || file {
+            if (!present && !swapped) || file || is_uffd_wp_marker(entry, marker_type) {
                 continue;
             }
             let is_private = if swapped || (entry & PM_MMAP_EXCLUSIVE) != 0 {
@@ -392,5 +573,101 @@ mod tests {
 
         // SAFETY: Unmapping the region mapped above.
         unsafe { libc::munmap(ptr, 2 * ps) };
+    }
+
+    /// Board 15781: `UFFDIO_WRITEPROTECT` on an unpopulated `MAP_PRIVATE` memfd installs
+    /// `PTE_MARKER_UFFD_WP` swap markers (`PM_SWAP | PM_UFFD_WP`, `swp_type = SWP_PTE_MARKER`).
+    /// Both `PAGEMAP_SCAN` and the `/proc/<pid>/pagemap` pread fallback must exclude those
+    /// non-present markers and report only genuinely CoW-written private pages.
+    #[test]
+    fn uffd_wp_marker_on_unpopulated_memfd_is_not_reported_as_private() {
+        #[repr(C)]
+        struct UffdApi {
+            api: u64,
+            features: u64,
+            ioctls: u64,
+        }
+        #[repr(C)]
+        struct UffdRange {
+            start: u64,
+            len: u64,
+        }
+        #[repr(C)]
+        struct UffdRegister {
+            range: UffdRange,
+            mode: u64,
+            ioctls: u64,
+        }
+        #[repr(C)]
+        struct UffdWriteProtect {
+            range: UffdRange,
+            mode: u64,
+        }
+        const UFFD_API: u64 = 0xaa;
+        const UFFDIO_API: u64 =
+            (3 << 30) | ((size_of::<UffdApi>() as u64) << 16) | (0xaa << 8) | 0x3f;
+        const UFFDIO_REGISTER: u64 =
+            (3 << 30) | ((size_of::<UffdRegister>() as u64) << 16) | (0xaa << 8) | 0x00;
+        const UFFDIO_WRITEPROTECT: u64 =
+            (3 << 30) | ((size_of::<UffdWriteProtect>() as u64) << 16) | (0xaa << 8) | 0x06;
+        const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+        const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+
+        let ps = page_size() as usize;
+        let len = 4 * ps;
+        // SAFETY: Allocates a private 4-page memfd, writes page 2, arms UFFD-WP across all 4
+        // pages, verifies pagemap filtering, and cleans up all fds/mappings before returning.
+        unsafe {
+            let memfd = libc::memfd_create(c"cladefs-wp-marker-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(memfd >= 0);
+            assert_eq!(libc::ftruncate(memfd, len as libc::off_t), 0);
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                memfd,
+                0,
+            );
+            assert_ne!(ptr, libc::MAP_FAILED);
+            // Page 0, 1, 3: unpopulated memfd pages; Page 2: genuine CoW private page.
+            std::ptr::write_volatile((ptr as *mut u8).add(2 * ps), 0x77);
+
+            let uffd = libc::syscall(
+                libc::SYS_userfaultfd,
+                (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long,
+            ) as libc::c_int;
+            if uffd >= 0 {
+                let mut api = UffdApi { api: UFFD_API, features: 0, ioctls: 0 };
+                assert_eq!(libc::ioctl(uffd, UFFDIO_API as _, &mut api), 0);
+                let range = UffdRange { start: ptr as u64, len: len as u64 };
+                let mut reg = UffdRegister { range, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
+                assert_eq!(libc::ioctl(uffd, UFFDIO_REGISTER as _, &mut reg), 0);
+                let mut wp = UffdWriteProtect {
+                    range: UffdRange { start: ptr as u64, len: len as u64 },
+                    mode: UFFDIO_WRITEPROTECT_MODE_WP,
+                };
+                assert_eq!(libc::ioctl(uffd, UFFDIO_WRITEPROTECT as _, &mut wp), 0);
+
+                let pagemap = File::open("/proc/self/pagemap").unwrap();
+                let base = ptr as u64;
+                let expected = [base + 2 * ps as u64..base + 3 * ps as u64];
+                assert_eq!(
+                    private_runs_pread(&pagemap, base, base + len as u64).unwrap().as_slice(),
+                    &expected,
+                    "pread fallback must exclude PTE_MARKER_UFFD_WP entries"
+                );
+                if let Ok(ioctl_runs) = private_runs_ioctl(&pagemap, base, base + len as u64) {
+                    assert_eq!(
+                        ioctl_runs.as_slice(),
+                        &expected,
+                        "PAGEMAP_SCAN must exclude PTE_MARKER_UFFD_WP entries"
+                    );
+                }
+                libc::close(uffd);
+            }
+            libc::munmap(ptr, len);
+            libc::close(memfd);
+        }
     }
 }
