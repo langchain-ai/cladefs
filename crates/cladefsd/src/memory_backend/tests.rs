@@ -6752,3 +6752,179 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
+
+/// Board 15793: when a mapped `F_DISK` node's backing extent is compacted and freed by later
+/// `BlockDevice` commits (`OpenCell::free` retires its `CachedExtent` and deletes it from
+/// `local_cell`) and host memory pressure subsequently evicts its arena slab (zapping clean PTEs
+/// in the `MAP_PRIVATE` `/memfd` VMA), faulting an unmodified sibling page on both the async UFFD
+/// path (`ReadBackingPage`) and the sync `reclaim_disk_private` path (`fault_sync_wp`) must
+/// install the authoritative page from `BlockDevice` via `UFFDIO_COPY` rather than calling
+/// `bring_in` on the freed extent and killing the VM with `paging in: Errno(ENOENT)`.
+#[test]
+fn fault_on_evicted_retired_disk_piece_recovers_from_block_device() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let nb = 16 * ps; // 64 KiB node
+    let ram_image = pattern(0x41, nb as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("retired-piece-evict-disk");
+    // 3 nodes (48 pages); seed nodes 0..2 (32 pages) into a single extent `initial_e1`.
+    // `F_DISK` sets `sparse_denom = 8`, so overwriting 29/32 pages (3..32) leaves 3/32 live
+    // (`3 * 8 = 24 < 32`), triggering sparse compaction and freeing `initial_e1`.
+    let disk_size = 3 * nb;
+    let seeded_bytes = 2 * nb;
+    let mut initial = vec![0u8; seeded_bytes as usize];
+    for p in 0..(seeded_bytes / ps) {
+        let start = (p * ps) as usize;
+        let fill = pattern((p as u8).wrapping_add(0x11), ps as usize);
+        initial[start..start + ps as usize].copy_from_slice(&fill);
+    }
+    let initial_e1 = seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &initial).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(ps, ps).unwrap();
+        match runs.first() {
+            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+            }
+            other => panic!("expected initial extent at page 1, got {other:?}"),
+        }
+    });
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // Budget = 34 pages: the 29 dirty pages across nodes 0..2 stay below budget during compaction
+    // commits so node 0 stays mapped with its stale `region.pieces` entry (`initial_e1`), then
+    // dirtying 10 pages in node 2 pushes total private pages to 39 > 34 to exercise
+    // `reclaim_disk_private`.
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 34 * ps,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "retired-piece-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Step 1: Read page 0 of node 0 to map node 0 (`0..nb`) as `Entry::File` backed by `initial_e1`
+    // while leaving pages 1 and 2 unmodified (clean file-backed PTEs).
+    assert_eq!(vmm.read_window(0, 0, ps), initial[..ps as usize]);
+
+    // Step 2: Overwrite pages 3..32 (29/32 pages -> drops `initial_e1` below `1/8` live) and
+    // commit past `DYING_KEPT` (64) so `BlockDevice` compacts `initial_e1` into a new extent and
+    // frees `initial_e1` via `OpenCell::free`.
+    for round in 0u8..70 {
+        if round == 0 {
+            for p in 3..32u64 {
+                let data = pattern(0x80u8.wrapping_add(p as u8), ps as usize);
+                // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        vmm.window_addr(0, p * ps) as *mut u8,
+                        ps as usize,
+                    );
+                }
+            }
+        } else {
+            let data = pattern(0xA0u8.wrapping_add(round), ps as usize);
+            // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    vmm.window_addr(0, nb + ps) as *mut u8,
+                    ps as usize,
+                );
+            }
+        }
+        assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+    }
+
+    // Prove `initial_e1` is genuinely freed in `local_cell`, then run a durable uploaded commit
+    // (`disk_cell.commit(None)`) + one follow-up commit so the uploader acknowledges the free and
+    // `local_cell::State::trim_kept` drops `initial_e1` from `state.kept` too (mirroring segment
+    // sealing/upload acknowledgement in production, after which `read_kept` also returns `ENOENT`).
+    let mut probe = vec![0u8; ps as usize];
+    let probe_res = runtime.block_on(disk_cell.read(
+        initial_e1,
+        0,
+        &mut [cladefs_core::VolatileSliceMut::from(probe.as_mut_slice())],
+    ));
+    assert_eq!(
+        probe_res,
+        Err(cladefs_core::error::Errno::ENOENT),
+        "expected initial extent {initial_e1:?} to be freed by sparse compaction"
+    );
+    runtime.block_on(disk_cell.commit(None)).unwrap();
+    runtime.block_on(disk_cell.commit(None)).unwrap();
+    assert!(
+        disk_cell.local().read_kept(initial_e1, 0, &mut probe).is_err(),
+        "expected {initial_e1:?} to be trimmed from local_cell kept extents after uploaded commit"
+    );
+
+    // Step 3: Simulate host memory pressure evicting every evictable arena slab (punching the
+    // arena memfd hole and zapping clean PTEs for pages 1 and 2 in node 0's `MAP_PRIVATE` VMA).
+    let evicted = tenant.daemon().host.cache().evict_least_used(None, |_| false);
+    assert!(evicted > 0, "expected arena eviction to free cached slabs");
+
+    // Step 4 (async UFFD path): Reading clean page 1 of node 0 faults on the retired/evicted
+    // `Entry::File` piece and must recover its authoritative bytes from `BlockDevice` via
+    // `ReadBackingPage` + `UFFDIO_COPY` instead of failing with `paging in: Errno(ENOENT)`.
+    assert_eq!(vmm.read_window(0, ps, 2 * ps), initial[ps as usize..(2 * ps) as usize]);
+
+    // Step 5 (sync `reclaim_disk_private` / `fault_sync_wp` path): Evict again, leave page 2
+    // unpopulated, dirty 10 pages in node 2 to exceed `disk_private_bytes = 34 * ps`, wait past
+    // `RSS_SCAN_INTERVAL`, and commit so `reclaim_disk_private` verifies node 0 via
+    // `process_vm_readv` -> `fault_sync_wp(..., true)` and reclaims node 0 cleanly.
+    let _ = tenant.daemon().host.cache().evict_least_used(None, |_| false);
+    for p in 0..10u64 {
+        let data = pattern(0xD0u8.wrapping_add(p as u8), ps as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, 2 * nb + p * ps) as *mut u8,
+                ps as usize,
+            );
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+
+    // Step 6: Re-read unmodified pages 0, 1, 2 and overwritten page `nb + ps` to verify exact
+    // data integrity after both retired-piece recovery and reclaim.
+    for p in 0..3u64 {
+        let start = (p * ps) as usize;
+        assert_eq!(
+            vmm.read_window(0, p * ps, (p + 1) * ps),
+            initial[start..start + ps as usize],
+            "unmodified page {p} corrupted after retired-piece recovery & reclaim"
+        );
+    }
+    assert_eq!(
+        vmm.read_window(0, nb + ps, nb + 2 * ps),
+        pattern(0xA0u8.wrapping_add(69), ps as usize),
+        "latest committed page mismatch"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}

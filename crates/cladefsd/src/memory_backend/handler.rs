@@ -1906,9 +1906,23 @@ enum ColdWork {
 #[cfg(target_os = "linux")]
 enum ColdOutcome {
     BroughtIn,
-    PreparedListing { listing: Listing, tree_epoch: u64, lease: PinnedLease },
-    PreparedMaterialized { bytes: Vec<u8>, tree_epoch: u64 },
-    BackingPage { bytes: Vec<u8>, tree_epoch: u64 },
+    /// Unpinned `BringIn` on an already-mapped image node received `Errno::ENOENT` (concurrent
+    /// `BlockDevice` flush freed the mapped extent); `finish_cold_fault_inner` falls back to
+    /// reading the authoritative page from `BlockDevice` (board 15793).
+    BringInNotFound,
+    PreparedListing {
+        listing: Listing,
+        tree_epoch: u64,
+        lease: PinnedLease,
+    },
+    PreparedMaterialized {
+        bytes: Vec<u8>,
+        tree_epoch: u64,
+    },
+    BackingPage {
+        bytes: Vec<u8>,
+        tree_epoch: u64,
+    },
 }
 
 /// Exact deferred continuation queued when `inflight_faults` is at [`MAX_INFLIGHT_COLD_FAULTS`]
@@ -5580,11 +5594,7 @@ impl Vm {
             if allow_async && let Some(covered) = self.existing_cover_range(index, address) {
                 return Ok(FaultOutcome::Coalesced(covered));
             }
-            let has_piece = self.regions[index]
-                .pieces
-                .range(..=offset)
-                .next_back()
-                .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len);
+            let has_piece = self.has_live_piece(index, offset);
             if has_piece {
                 if allow_async {
                     let wake = address..address + ps;
@@ -5613,14 +5623,24 @@ impl Vm {
                     }
                 } else {
                     self.check_image_healthy(index, "installing image pages")?;
-                    self.install_dontwake_wp(index, offset, ps, force_wp)?;
-                    self.check_image_healthy(index, "installing image pages")?;
+                    let stale = self.install_dontwake_wp_or_stale(index, offset, ps, force_wp)?;
+                    if stale.is_some() {
+                        // Board 15793: `piece.cached` was retired or concurrently freed while
+                        // paging in; fall back to reading the authoritative page from
+                        // `BlockDevice` via `UFFDIO_COPY`.
+                        self.install_backing_page_sync(index, offset, force_wp)?;
+                    } else {
+                        self.check_image_healthy(index, "installing image pages")?;
+                    }
                 }
             } else if !self.regions[index].layout.is_unregistered_zeros(offset) {
-                // Node was materialized directly into its `Entry::Lazy` anonymous VMA (e.g.
-                // over-budget disk node or a persist-time fault, review 281 finding 1611) and
-                // this page was later discarded (`MADV_DONTNEED`): copy the single backing page
-                // rather than calling `map_node` over sibling guest-written pages.
+                // Either the node was materialized directly into its `Entry::Lazy` anonymous VMA
+                // (over-budget disk node or persist-time fault, review 281 finding 1611) and this
+                // page was later discarded (`MADV_DONTNEED`), OR an already-mapped `Entry::File`
+                // piece's extent was retired/freed by a later `BlockDevice` compaction and its
+                // arena slab was evicted under host memory pressure (board 15793): copy the single
+                // authoritative backing page rather than calling `map_node` over sibling
+                // guest-written pages.
                 if allow_async && !self.has_pending_disk_commits(index) {
                     return self.admit_or_defer_read_backing_page(
                         fault,
@@ -5630,42 +5650,7 @@ impl Vm {
                         admitted_at,
                     );
                 }
-                if self.has_pending_disk_commits(index) {
-                    self.drain_disk(index)?;
-                }
-                // Validate writeback/device/cell health AFTER `drain_disk` (which may harvest
-                // `disk.failed` while returning `Ok(())`) and again around `copy_dontwake` before
-                // waking the reader (review 398 findings 2430 & 2431).
-                self.check_image_healthy(index, &format!("reading backing page at {offset:#x}"))?;
-                let (blocks, from) = self.image_of(index);
-                let mut page = vec![0u8; ps as usize];
-                let read = blocks.read(from + offset, &mut page).map_err(|err| {
-                    format!("reading backing page at {:#x}: {err:#}", from + offset)
-                })?;
-                if read != ps as usize {
-                    return Err(format!(
-                        "short read ({read} of {ps}) for backing page at {:#x}",
-                        from + offset
-                    ));
-                }
-                if let Some(disk) = self.regions[index].disk() {
-                    zero_discarded_bytes(from + offset, &mut page, &disk.pending_discards);
-                }
-                self.check_image_healthy(
-                    index,
-                    &format!("installing backing page at {offset:#x}"),
-                )?;
-                match self.uffd().copy_dontwake(address, &page, force_wp) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                    Err(err) => {
-                        return Err(format!("installing backing page at {address:#x}: {err}"));
-                    }
-                }
-                self.check_image_healthy(
-                    index,
-                    &format!("installing backing page at {offset:#x}"),
-                )?;
+                self.install_backing_page_sync(index, offset, force_wp)?;
             }
             address..address + ps
         } else if allow_async {
@@ -6398,17 +6383,26 @@ impl Vm {
             return Ok(false);
         }
         let is_disk = self.regions[index].disk().is_some();
-        let has_piece = self.regions[index]
-            .pieces
-            .range(..=offset)
-            .next_back()
-            .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len);
+        let of_image = self.regions[index].of_an_image();
+        let has_piece = if of_image {
+            self.has_live_piece(index, offset)
+        } else {
+            self.regions[index]
+                .pieces
+                .range(..=offset)
+                .next_back()
+                .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len)
+        };
         if has_piece {
             self.check_image_healthy(index, "installing persist fault pages")?;
-            self.install_with(uffd, index, offset, ps, true)?;
-            self.check_image_healthy(index, "installing persist fault pages")?;
-            uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
-            return Ok(!is_disk);
+            let stale = self.install_inner(uffd, index, offset, ps, true, true, false, of_image)?;
+            if stale.is_none() {
+                self.check_image_healthy(index, "installing persist fault pages")?;
+                uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
+                return Ok(!is_disk);
+            }
+            // Board 15793: piece retired/freed concurrently; fall through to reading the
+            // authoritative backing page from `blocks` below.
         }
         if self.regions[index].of_an_image() {
             let (blocks, image_start, region_end) = match self.regions[index].disk() {
@@ -6714,6 +6708,81 @@ impl Vm {
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
+    }
+
+    /// Returns true if `offset` in region `index` is covered by a piece whose cached extent has
+    /// not been retired by `OpenCell::free` (board 15793).
+    #[cfg(target_os = "linux")]
+    fn has_live_piece(&self, index: usize, offset: u64) -> bool {
+        self.regions[index].pieces.range(..=offset).next_back().is_some_and(
+            |(&piece_off, piece)| offset < piece_off + piece.len && !piece.cached.is_retired(),
+        )
+    }
+
+    /// Like [`Vm::install_dontwake_wp`], but on an already-mapped image node returns
+    /// `Ok(Some((at, remaining_len)))` if a piece's cached extent is retired or `bring_in` fails
+    /// with `Errno::ENOENT` so the caller can install the authoritative backing page from
+    /// `BlockDevice` (board 15793).
+    #[cfg(target_os = "linux")]
+    fn install_dontwake_wp_or_stale(
+        &self,
+        index: usize,
+        offset: u64,
+        len: u64,
+        wp: bool,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let Filling::Faults(uffd) = &self.filling else {
+            return Ok(None);
+        };
+        self.install_inner(uffd, index, offset, len, true, true, wp, true)
+    }
+
+    /// Synchronously reads one authoritative backing page at `offset` from region `index`'s
+    /// `BlockDevice` (draining pending disk commits and overlaying `pending_discards`) and
+    /// installs it via `UFFDIO_COPY_MODE_DONTWAKE` (optionally write-protected when `force_wp` is
+    /// true). Used for both materialized anonymous nodes (review 281 finding 1611) and evicted
+    /// pages whose `Entry::File` piece was retired/freed by `BlockDevice` compaction (board
+    /// 15793).
+    #[cfg(target_os = "linux")]
+    fn install_backing_page_sync(
+        &mut self,
+        index: usize,
+        offset: u64,
+        force_wp: bool,
+    ) -> Result<(), String> {
+        let ps = page_size();
+        let address = self.regions[index].described.base_host_virt_addr + offset;
+        if self.has_pending_disk_commits(index) {
+            self.drain_disk(index)?;
+        }
+        // Validate writeback/device/cell health AFTER `drain_disk` (which may harvest
+        // `disk.failed` while returning `Ok(())`) and again around `copy_dontwake` before waking
+        // the reader (review 398 findings 2430 & 2431).
+        self.check_image_healthy(index, &format!("reading backing page at {offset:#x}"))?;
+        let (blocks, from) = self.image_of(index);
+        let mut page = vec![0u8; ps as usize];
+        let read = blocks
+            .read(from + offset, &mut page)
+            .map_err(|err| format!("reading backing page at {:#x}: {err:#}", from + offset))?;
+        if read != ps as usize {
+            return Err(format!(
+                "short read ({read} of {ps}) for backing page at {:#x}",
+                from + offset
+            ));
+        }
+        if let Some(disk) = self.regions[index].disk() {
+            zero_discarded_bytes(from + offset, &mut page, &disk.pending_discards);
+        }
+        self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
+        match self.uffd().copy_dontwake(address, &page, force_wp) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) => {
+                return Err(format!("installing backing page at {address:#x}: {err}"));
+            }
+        }
+        self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
+        Ok(())
     }
 
     /// Returns `bring_in` futures for every distinct part in `ranges` of region `index` that is
@@ -7371,6 +7440,40 @@ impl Vm {
                 let mut remaining = Vec::with_capacity(installs.len() - pos);
                 remaining.push((rem_off, rem_len));
                 remaining.extend_from_slice(&installs[pos + 1..]);
+                // Board 15793: if an unpinned image-node install hits a piece whose extent was
+                // retired after its slab was evicted, re-read the authoritative page through
+                // `BlockDevice` instead of calling `bring_in` on the freed extent.
+                if self.regions[index].of_an_image()
+                    && leases.is_empty()
+                    && remaining.len() == 1
+                    && remaining[0].1 == page_size()
+                    && !self.has_live_piece(index, remaining[0].0)
+                {
+                    let off = remaining[0].0;
+                    if self.regions[index].layout.is_unmapped(off)
+                        || self.regions[index].disk().is_some_and(|disk| off >= disk.size)
+                        || self.regions[index].layout.is_unregistered_zeros(off)
+                    {
+                        break;
+                    }
+                    if allow_defer && !self.has_pending_disk_commits(index) {
+                        let address = self.regions[index].described.base_host_virt_addr + off;
+                        return self.admit_or_defer_read_backing_page(
+                            Fault { address, wp: false, minor: false },
+                            index,
+                            off,
+                            wake,
+                            admitted_at,
+                        );
+                    }
+                    if !allow_defer {
+                        let pending_wake = wake.clone();
+                        self.spawn_read_backing_page(index, off, wake, admitted_at);
+                        return Ok(FaultOutcome::Pending(pending_wake));
+                    }
+                    self.install_backing_page_sync(index, off, false)?;
+                    break;
+                }
                 let mut fetches = self.missing_piece_fetches(index, &remaining);
                 if fetches.is_empty() && retries == 0 {
                     // Part raced back to present right after `try_install_present`; retry non-
@@ -7559,6 +7662,7 @@ impl Vm {
         admitted_at: Instant,
         leases: Vec<PinnedLease>,
     ) {
+        let allow_stale_fallback = self.regions[index].of_an_image() && leases.is_empty();
         self.insert_cold_task(
             index,
             wake,
@@ -7566,10 +7670,13 @@ impl Vm {
             admitted_at,
             move || {
                 Box::pin(async move {
-                    futures::future::try_join_all(fetches)
-                        .await
-                        .map_err(|errno| format!("paging in: {errno:?}"))?;
-                    Ok(ColdOutcome::BroughtIn)
+                    match futures::future::try_join_all(fetches).await {
+                        Ok(_) => Ok(ColdOutcome::BroughtIn),
+                        Err(Errno::ENOENT) if allow_stale_fallback => {
+                            Ok(ColdOutcome::BringInNotFound)
+                        }
+                        Err(errno) => Err(format!("paging in: {errno:?}")),
+                    }
                 })
             },
         );
@@ -7658,6 +7765,19 @@ impl Vm {
             FaultOutcome::Resolved(_) => {}
             other => return Ok(other),
         }
+        let pending_wake = wake.clone();
+        self.spawn_read_backing_page(index, offset, wake, admitted_at);
+        Ok(FaultOutcome::Pending(pending_wake))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_read_backing_page(
+        &mut self,
+        index: usize,
+        offset: u64,
+        wake: Range<u64>,
+        admitted_at: Instant,
+    ) {
         let ps = page_size();
         let (image, image_start) = self.image_of(index);
         let disk_id = self.regions[index].disk().map(|d| d.id);
@@ -7672,7 +7792,6 @@ impl Vm {
                     .collect()
             })
             .unwrap_or_default();
-        let pending_wake = wake.clone();
         self.insert_cold_task(
             index,
             wake,
@@ -7686,7 +7805,6 @@ impl Vm {
                 })
             },
         );
-        Ok(FaultOutcome::Pending(pending_wake))
     }
 
     /// Schedules single-flight deferred dying-extent reclamation off the demand-fault critical path
@@ -7774,6 +7892,28 @@ impl Vm {
                     }
                     FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                 }
+            }
+            (ColdWork::BringIn { installs, leases }, ColdOutcome::BringInNotFound) => {
+                drop(leases);
+                self.check_image_healthy(index, "reading retired image page")?;
+                // Board 15793: an unpinned `BringIn` on an already-mapped image node raced with
+                // `BlockDevice` freeing the old extent. Re-read the faulting page via
+                // `ReadBackingPage` (which acquires a `PinnedRuns` lease on the current tree): a
+                // superseded extent recovers cleanly, while a genuinely missing live extent still
+                // fails hard with `ENOENT`.
+                let ps = page_size();
+                if installs.len() == 1 && installs[0].1 == ps {
+                    let offset = installs[0].0;
+                    if self.regions[index].layout.is_unmapped(offset)
+                        || self.regions[index].disk().is_some_and(|disk| offset >= disk.size)
+                        || self.regions[index].layout.is_unregistered_zeros(offset)
+                    {
+                        return Ok(ColdFinishOutcome::Done);
+                    }
+                    self.spawn_read_backing_page(index, offset, pending.wake, pending.admitted_at);
+                    return Ok(ColdFinishOutcome::Requeued);
+                }
+                Err(format!("paging in: {:?}", Errno::ENOENT))
             }
             (
                 ColdWork::PrepareNode { node, disk_id, range, from_to, node_bytes },
@@ -8011,9 +8151,33 @@ impl Vm {
                 }
             }
             DeferredWork::BringIn { index, installs, leases } => (|| {
+                let ps = page_size();
+                let allow_stale = self.regions[index].of_an_image() && leases.is_empty();
                 self.check_image_healthy(index, "installing deferred pages")?;
                 for (offset, len) in installs {
-                    self.install_dontwake(index, offset, len)?;
+                    if !allow_stale {
+                        self.install_dontwake(index, offset, len)?;
+                        continue;
+                    }
+                    let mut cur_off = offset;
+                    let mut cur_len = len;
+                    while cur_len > 0 {
+                        let Some((stale_off, rem_len)) =
+                            self.install_dontwake_wp_or_stale(index, cur_off, cur_len, false)?
+                        else {
+                            break;
+                        };
+                        if !self.regions[index].layout.is_unmapped(stale_off)
+                            && !self.regions[index]
+                                .disk()
+                                .is_some_and(|disk| stale_off >= disk.size)
+                            && !self.regions[index].layout.is_unregistered_zeros(stale_off)
+                        {
+                            self.install_backing_page_sync(index, stale_off, false)?;
+                        }
+                        cur_off = stale_off + ps;
+                        cur_len = rem_len.saturating_sub(ps);
+                    }
                 }
                 self.check_image_healthy(index, "installing deferred pages")?;
                 drop(leases);
@@ -8602,7 +8766,7 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(uffd, index, offset, len, false, true, false)
+        self.install_inner(uffd, index, offset, len, false, true, false, false)
     }
 
     /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
@@ -8631,7 +8795,7 @@ impl Vm {
         dontwake: bool,
         wp: bool,
     ) -> Result<(), String> {
-        let missing = self.install_inner(uffd, index, offset, len, true, dontwake, wp)?;
+        let missing = self.install_inner(uffd, index, offset, len, true, dontwake, wp, false)?;
         debug_assert!(missing.is_none());
         Ok(())
     }
@@ -8647,6 +8811,7 @@ impl Vm {
         allow_sync_refetch: bool,
         dontwake: bool,
         wp: bool,
+        allow_stale_fallback: bool,
     ) -> Result<Option<(u64, u64)>, String> {
         let ps = page_size();
         let region = &self.regions[index];
@@ -8750,11 +8915,18 @@ impl Vm {
                         if !allow_sync_refetch {
                             return Ok(Some((at, (offset + len) - at)));
                         }
+                        if allow_stale_fallback && piece.cached.is_retired() {
+                            return Ok(Some((at, (offset + len) - at)));
+                        }
                         // cladefs: outside the simulation: a VM memory thread blocks on the
                         // runtime.
-                        (self.runtime)
-                            .block_on(piece.cached.clone().bring_in(page))
-                            .map_err(|errno| format!("paging in: {errno:?}"))?;
+                        match self.runtime.block_on(piece.cached.clone().bring_in(page)) {
+                            Ok(_) => {}
+                            Err(Errno::ENOENT) if allow_stale_fallback => {
+                                return Ok(Some((at, (offset + len) - at)));
+                            }
+                            Err(errno) => return Err(format!("paging in: {errno:?}")),
+                        }
                     }
                 }
             };
