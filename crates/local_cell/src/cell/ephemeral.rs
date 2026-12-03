@@ -1557,17 +1557,24 @@ impl<D: Dir> LocalCell<D> {
                     .map(move |(start, end)| (segment(num), start, end.saturating_sub(start)))
             })
             .collect();
-        self.give_back(to_punch);
+        let deferred = self.give_back(to_punch);
+        if !deferred.is_empty() {
+            self.lock().segments.requeue_punches(deferred);
+        }
         Ok(true)
     }
 
     /// cladefs: gives back `punches`, runs of acknowledged ephemeral segments that nothing reads
     /// any more ([`Segments::take_punches`], TASK-698.2, board 6905). Groups runs by segment and
     /// syncs each affected segment inode before marking its runs durably punched in
-    /// `ephemeral_punched` (review 460 #2925).
-    pub(crate) fn give_back(&self, punches: Vec<(SegmentId, u64, u64)>) {
+    /// `ephemeral_punched` (review 460 #2925). Defers any segment currently pinned by an in-flight
+    /// located read (board 15828, review 460 #2930) and returns all deferred/failed runs.
+    pub(crate) fn give_back(
+        &self,
+        punches: Vec<(SegmentId, u64, u64)>,
+    ) -> Vec<(SegmentId, u64, u64)> {
         if punches.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut by_segment: BTreeMap<SegmentId, Vec<(u64, u64)>> = BTreeMap::new();
         for (segment, offset, len) in punches {
@@ -1576,7 +1583,14 @@ impl<D: Dir> LocalCell<D> {
             }
         }
         let mut retired = Vec::new();
+        let mut deferred = Vec::new();
         for (segment, runs) in by_segment {
+            if self.punch_pins.is_pinned(segment.number) {
+                for (offset, len) in runs {
+                    deferred.push((segment, offset, len));
+                }
+                continue;
+            }
             let file = self.lock().segments.closed_file(&*self.dir, segment);
             let failed = punch_and_sync_segment(&*self.dir, file, segment, &runs);
             if self.ephemeral.is_some() {
@@ -1585,11 +1599,13 @@ impl<D: Dir> LocalCell<D> {
                         retired.push((segment.number, offset, len));
                     }
                 } else {
-                    let failed: std::collections::HashSet<(u64, u64)> =
-                        failed.into_iter().collect();
+                    let failed_set: std::collections::HashSet<(u64, u64)> =
+                        failed.iter().copied().collect();
                     for (offset, len) in runs {
-                        if !failed.contains(&(offset, len)) {
+                        if !failed_set.contains(&(offset, len)) {
                             retired.push((segment.number, offset, len));
+                        } else {
+                            deferred.push((segment, offset, len));
                         }
                     }
                 }
@@ -1600,5 +1616,6 @@ impl<D: Dir> LocalCell<D> {
                 self.ephemeral_punched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             punched.extend(retired);
         }
+        deferred
     }
 }

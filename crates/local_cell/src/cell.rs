@@ -288,6 +288,63 @@ pub struct LocalCell<D: Dir> {
     /// since the last checkpoint reconciled them, so deferred punches stay in every subsequent
     /// `LocalCheckpoint::punch` until punched (board 5432).
     ephemeral_punched: std::sync::Mutex<BTreeSet<(u64, u64, u64)>>,
+    /// Per-segment active read pins for ephemeral cells so `give_back` defers hole punches on
+    /// segments with in-flight located reads (board 15828, review 460 #2930).
+    punch_pins: Arc<PunchPins>,
+}
+
+/// Active read pins per ephemeral segment number (board 15828).
+#[derive(Default)]
+pub(crate) struct PunchPins {
+    active: Mutex<BTreeMap<u64, usize>>,
+}
+
+impl PunchPins {
+    pub(crate) fn is_pinned(&self, segment: u64) -> bool {
+        self.active.lock().unwrap().get(&segment).copied().unwrap_or(0) > 0
+    }
+
+    fn pin(&self, segment: u64) {
+        *self.active.lock().unwrap().entry(segment).or_default() += 1;
+    }
+
+    fn unpin(&self, segment: u64) {
+        let mut active = self.active.lock().unwrap();
+        if let Some(count) = active.get_mut(&segment) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&segment);
+            }
+        }
+    }
+}
+
+/// RAII guard holding read pins acquired while locating ephemeral segment extents under
+/// `LocalCell::state` until `read_parts` completes (board 15828).
+struct ReadPins {
+    pins: Arc<PunchPins>,
+    segments: Vec<u64>,
+}
+
+impl ReadPins {
+    fn new(pins: Arc<PunchPins>) -> Self {
+        Self { pins, segments: Vec::new() }
+    }
+
+    fn pin(&mut self, segment: u64) {
+        if !self.segments.contains(&segment) {
+            self.pins.pin(segment);
+            self.segments.push(segment);
+        }
+    }
+}
+
+impl Drop for ReadPins {
+    fn drop(&mut self) {
+        for &segment in &self.segments {
+            self.pins.unpin(segment);
+        }
+    }
 }
 
 /// A cell directory, taken for this process ([`Dir::take`]): let go of once dropped.
@@ -1675,6 +1732,7 @@ impl<D: Dir> LocalCell<D> {
             stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
+            punch_pins: Arc::new(PunchPins::default()),
         }
     }
 }
@@ -2894,21 +2952,25 @@ impl<D: Dir> LocalCell<D> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<Located<D::File>>, Error> {
-        self.locate_entry(extent, offset, len, Reader::Own)
+        Ok(self.locate_entry(extent, offset, len, Reader::Own)?.0)
     }
 
-    /// Where the bytes are, as [`LocalCell::locate`] says, of an extent `reader` may read.
+    /// Where the bytes are, as [`LocalCell::locate`] says, of an extent `reader` may read, along
+    /// with a [`ReadPins`] guard that pins every referenced ephemeral segment against hole
+    /// punching until the caller finishes reading (board 15828).
     fn locate_entry(
         &self,
         extent: ExtentId,
         offset: u64,
         len: u64,
         reader: Reader,
-    ) -> Result<Vec<Located<D::File>>, Error> {
+    ) -> Result<(Vec<Located<D::File>>, ReadPins), Error> {
         self.check_io(offset, len)?;
         let mut state = self.state()?;
         let entry = state.entry_for(extent, reader)?;
-        self.parts_locked(&mut state, extent, &entry, offset, len)
+        let mut pins = ReadPins::new(Arc::clone(&self.punch_pins));
+        let parts = self.parts_locked(&mut state, extent, &entry, offset, len, &mut pins)?;
+        Ok((parts, pins))
     }
 
     /// Where the `len` bytes at `offset` in `extent`, `entry` its entry, are, holding the state.
@@ -2919,6 +2981,7 @@ impl<D: Dir> LocalCell<D> {
         entry: &Extent,
         offset: u64,
         len: u64,
+        pins: &mut ReadPins,
     ) -> Result<Vec<Located<D::File>>, Error> {
         let end = offset + len;
         let held_end = end.min(entry.len).max(offset);
@@ -2948,6 +3011,9 @@ impl<D: Dir> LocalCell<D> {
                             for (start, end, source) in paint(&overlays, offset, held_end) {
                                 match source {
                                     Some((number, at)) => {
+                                        if self.ephemeral.is_some() {
+                                            pins.pin(number.number);
+                                        }
                                         let source = self.segment_file(state, number)?;
                                         source.locate(at, end - start, &unpacked, &mut parts)?;
                                     }
@@ -2982,6 +3048,9 @@ impl<D: Dir> LocalCell<D> {
                     match source {
                         None => parts.push(Located::Zeros(end - start)),
                         Some((number, at)) => {
+                            if self.ephemeral.is_some() {
+                                pins.pin(number.number);
+                            }
                             let source = self.segment_file(state, number)?;
                             source.locate(at, end - start, &unpacked, &mut parts)?;
                         }
@@ -3918,8 +3987,15 @@ impl<D: Dir> LocalCell<D> {
                 let overlays = state.uncommitted.own_overlays(extent);
                 if !overlays.is_empty() {
                     let size = self.write_own_framed(extent, entry.len, |at, buf| {
-                        let parts =
-                            self.parts_locked(state, extent, &entry, at, buf.len() as u64)?;
+                        let mut pins = ReadPins::new(Arc::clone(&self.punch_pins));
+                        let parts = self.parts_locked(
+                            state,
+                            extent,
+                            &entry,
+                            at,
+                            buf.len() as u64,
+                            &mut pins,
+                        )?;
                         self.read_parts(parts, buf)
                     })?;
                     staged.own.push(StagedOwn::CopyFromRaw {
@@ -3959,8 +4035,11 @@ impl<D: Dir> LocalCell<D> {
             bail!("{extent:?}, open, is in neither segments nor a file of its own")
         };
         let mut data = Aligned::new(entry.len as usize);
-        let parts = self.parts_locked(state, extent, &entry, 0, entry.len)?;
-        self.read_parts(parts, data.as_mut_slice())?;
+        {
+            let mut pins = ReadPins::new(Arc::clone(&self.punch_pins));
+            let parts = self.parts_locked(state, extent, &entry, 0, entry.len, &mut pins)?;
+            self.read_parts(parts, data.as_mut_slice())?;
+        }
         if large {
             let data = data.as_slice();
             let size = self.write_own_framed(extent, entry.len, |at, buf| {
@@ -5103,7 +5182,10 @@ impl<D: Dir> LocalCell<D> {
             if self.ephemeral.is_some() {
                 self.checkpoint(false).await?;
                 let punches = self.state()?.segments.take_punches();
-                self.give_back(punches);
+                let deferred = self.give_back(punches);
+                if !deferred.is_empty() {
+                    self.lock().segments.requeue_punches(deferred);
+                }
             }
             Ok(())
         })
@@ -5706,7 +5788,7 @@ impl<D: Dir> LocalCell<D> {
     ) -> Result<(), Error> {
         #[cfg(any(test, feature = "testing"))]
         let _active_read = test_hooks::ActiveReadGuard::enter();
-        let parts = self.locate_entry(extent, offset, buf.len() as u64, reader)?;
+        let (parts, _pins) = self.locate_entry(extent, offset, buf.len() as u64, reader)?;
         #[cfg(any(test, feature = "testing"))]
         if let Some((started_tx, release_rx)) = test_hooks::take_read_gate(extent) {
             let _ = started_tx.send(());

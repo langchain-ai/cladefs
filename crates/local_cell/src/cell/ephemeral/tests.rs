@@ -1507,3 +1507,65 @@ async fn open_ephemeral_rejects_corrupt_punch_overlapping_live_extent_or_past_da
     );
     drop(reopened);
 }
+
+/// Board 15828 (review 460 #2930): a read paused between `locate_entry` and `read_parts` must pin
+/// its ephemeral segment against hole punching during concurrent `free` + `commit` + `flush` +
+/// `checkpoint`, read the exact original extent bytes intact when resumed, and allow the deferred
+/// punch to reclaim disk space on the next flush once the read finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_flight_read_pins_ephemeral_segment_against_hole_punch() {
+    let dir = MemDir::new();
+    make(&dir);
+    let options = Options { segment_size: 4 * BLOCK as u64, ..Options::default() };
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let cell = Arc::new(recovering.open_ephemeral(options, opening).unwrap());
+    cell.made().unwrap();
+
+    // Write 8 segments (32 extents) so segment 0 (extents 0..4) is closed and checkpointed.
+    for sequence in 0..32 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    let alloc_before = allocated(&dir, 0);
+
+    // Gate a read of extent 1 (in partially live segment 0) between locate and file I/O.
+    let (started_rx, release_tx, _clear_gate) = crate::test_hooks::on_read(own(1));
+
+    let reader_cell = Arc::clone(&cell);
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![0u8; BLOCK];
+        reader_cell.read(own(1), 0, &mut buf).unwrap();
+        buf
+    });
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+
+    // Free extent 1 and commit + flush + advance through a full checkpoint while the reader is
+    // parked at the read gate: segment 0 must NOT be punched yet.
+    cell.free(own(1)).unwrap();
+    cell.commit(None).await.unwrap();
+    for sequence in 32..64 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert_eq!(
+        allocated(&dir, 0),
+        alloc_before,
+        "pinned segment 0 must not be punched while an in-flight read holds its pin"
+    );
+
+    // Release the reader: it must read the exact original bytes of extent 1 (byte 1u8), not zeros.
+    let _ = release_tx.send(());
+    let read_bytes = reader.join().unwrap();
+    assert_eq!(
+        read_bytes,
+        vec![1u8; BLOCK],
+        "in-flight read must observe original extent bytes rather than punched zeros"
+    );
+
+    // Now that the read pin has dropped, the next flush reclaims the deferred punch on segment 0.
+    commit(&cell, 64, 64).await;
+    assert!(
+        allocated(&dir, 0) < alloc_before,
+        "deferred punch on segment 0 must execute once the in-flight read drops its pin"
+    );
+}

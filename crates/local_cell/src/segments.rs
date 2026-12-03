@@ -571,6 +571,14 @@ impl<F: File> Segments<F> {
         std::mem::take(&mut self.punches)
     }
 
+    /// Re-queues punch runs that were deferred because an in-flight read pinned their segment
+    /// (board 15828, review 460 #2930) or failed to punch/sync, so the next flush or checkpoint
+    /// retries them.
+    pub fn requeue_punches(&mut self, punches: impl IntoIterator<Item = (SegmentId, u64, u64)>) {
+        self.punches
+            .extend(punches.into_iter().filter(|(seg, _, _)| self.tracked.contains_key(seg)));
+    }
+
     /// Appends `len` bytes of an extent's data, sealed in one run, to the open segment, which
     /// holds them: returns its raw file, and where in it they go. cladefs: written once its caller
     /// says so ([`Segments::appended`]); refused, nothing appended, unless they are whole sectors
