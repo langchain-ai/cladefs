@@ -104,9 +104,32 @@ impl<D: Dir> Dir for Metered<D> {
     }
 
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.shared.dir.replace(path, bytes)?;
-        self.shared.footprint.replaced(path, bytes.len() as u64);
-        Ok(())
+        let new = format!("{path}.new");
+        match self.shared.dir.replace(path, bytes) {
+            Ok(()) => {
+                // Uncount any crash-leftover `{path}.new` that an earlier relist counted before
+                // `replace` unlinked/renamed it (board 5448).
+                self.shared.footprint.removed(&new);
+                self.shared.footprint.replaced(path, bytes.len() as u64);
+                Ok(())
+            }
+            Err(err) => {
+                // Reconcile `{path}.new` with the footprint on failure: uncount if removed, or
+                // count its actual size if cleanup itself failed and left it on disk (board 5448).
+                match self.shared.dir.open(&new, false) {
+                    Ok(file) => {
+                        if let Ok(len) = file.size() {
+                            self.shared.footprint.replaced(&new, len);
+                        }
+                    }
+                    Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                        self.shared.footprint.removed(&new);
+                    }
+                    Err(_) => {}
+                }
+                Err(err)
+            }
+        }
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {

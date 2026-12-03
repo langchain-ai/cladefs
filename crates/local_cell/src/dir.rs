@@ -469,11 +469,19 @@ impl Dir for DiskDir {
             Err(err) if !not_found(&err) => return Err(err),
             _ => {}
         }
-        let file = self.create(&new, false)?;
-        file.write_at(bytes, 0)?;
-        file.sync()?;
-        let _renaming = self.renaming();
-        host_fs::rename(self.path.join(&new), self.path.join(path))
+        let replaced = (|| -> io::Result<()> {
+            let file = self.create(&new, false)?;
+            file.write_at(bytes, 0)?;
+            file.sync()?;
+            let _renaming = self.renaming();
+            host_fs::rename(self.path.join(&new), self.path.join(path))
+        })();
+        if replaced.is_err() {
+            // Remove the temporary `{path}.new` on write/sync/rename failure so it does not leak
+            // uncounted disk space (board 5448).
+            let _ = host_fs::remove_file(self.path.join(&new));
+        }
+        replaced
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {

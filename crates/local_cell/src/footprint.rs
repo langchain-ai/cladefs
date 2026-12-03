@@ -409,12 +409,34 @@ impl Footprint {
             bytes += state.len;
             unframed += if state.unframed() { state.len } else { 0 };
         }
-        // What it finds in place of what was counted, each count moved by the difference.
-        let (was, was_unframed) = (self.bytes(), self.unframed());
-        self.charge(bytes.saturating_sub(was), false);
-        self.discharge(was.saturating_sub(bytes), false);
-        self.reframe(unframed.saturating_sub(was_unframed), true);
-        self.reframe(was_unframed.saturating_sub(unframed), false);
+        // What it finds in place of what was counted, each count moved by the difference in one
+        // locked step under `self.charging` so a concurrent `allot()` calling `moved()` never
+        // observes `bytes < unframed` (board 5444).
+        {
+            let charging = self.charging.lock().unwrap();
+            let (was, was_unframed) = (self.tally.bytes(), self.tally.unframed());
+            let more_bytes = bytes.saturating_sub(was);
+            let less_bytes = was.saturating_sub(bytes);
+            let more_unframed = unframed.saturating_sub(was_unframed);
+            let less_unframed = was_unframed.saturating_sub(unframed);
+            self.counted(&charging, |tally| {
+                // Apply byte increases and unframed decreases first so `bytes >= unframed` holds
+                // even for lock-free observers between atomic updates.
+                if more_bytes > 0 {
+                    tally.charge(more_bytes, false);
+                }
+                if less_unframed > 0 {
+                    tally.reframe(less_unframed, false);
+                }
+                if less_bytes > 0 {
+                    tally.discharge(less_bytes, false);
+                }
+                if more_unframed > 0 {
+                    tally.reframe(more_unframed, true);
+                }
+            });
+        }
+        self.peak.fetch_max(bytes, Ordering::Relaxed);
         (files, dirs)
     }
 
@@ -1755,5 +1777,105 @@ mod tests {
         group2.set_limit(None);
         assert!(dir_a.footprint().admit(2 * GRANULE, 0).is_ok());
         assert!(dir_c.footprint().admit(2 * GRANULE, 0).is_ok());
+    }
+
+    /// Board 5444: `Footprint::found` must update `bytes` and `unframed` in one locked step under
+    /// `self.charging` so a concurrent `allot()` calling `moved()` never observes `bytes <
+    /// unframed` and panics.
+    #[test]
+    fn found_updates_bytes_and_unframed_atomically_under_concurrent_allot() {
+        let host = crate::Host::new();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let allot_a = allotment_on(&host, root_a.path()).unwrap();
+        let allot_b = allotment_on(&host, root_b.path()).unwrap();
+        let footprint = Footprint::new(None, None);
+        footprint.allot(&allot_a);
+
+        let large_unframed = || {
+            vec![DirFile {
+                path: format!("{OPEN_SEGMENTS}/1/0"),
+                len: 16 * GRANULE,
+                allocated: 16 * GRANULE,
+                inode: 1,
+                dir: false,
+            }]
+        };
+        let small_framed = || {
+            vec![DirFile {
+                path: "store".to_owned(),
+                len: GRANULE,
+                allocated: GRANULE,
+                inode: 2,
+                dir: false,
+            }]
+        };
+
+        let f1 = Arc::clone(&footprint);
+        let f2 = Arc::clone(&footprint);
+        let a = Arc::clone(&allot_a);
+        let b = Arc::clone(&allot_b);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..4_000 {
+                let _ = f1.found(if i % 2 == 0 { large_unframed() } else { small_framed() });
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..4_000 {
+                f2.allot(if i % 2 == 0 { &b } else { &a });
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        footprint.allot(&allot_a);
+        let _ = footprint.found(small_framed());
+        assert_eq!(footprint.bytes(), GRANULE);
+        assert_eq!(footprint.unframed(), 0);
+        assert_eq!(allot_a.bytes(), GRANULE);
+        assert_eq!(allot_b.bytes(), 0);
+    }
+
+    /// Board 5448: `DiskDir::replace` must remove `{path}.new` on failure, and `Metered::replace`
+    /// must uncount any relisted leftover `{path}.new` once removed or replaced.
+    #[test]
+    fn replace_cleans_up_new_file_on_failure_and_uncounts_relisted_leftover() {
+        let host = crate::Host::new();
+        let root = tempfile::tempdir().unwrap();
+        let cell = root.path().join("cell");
+        host_fs::create_dir(&cell).unwrap();
+        // Plant a crash-leftover `store.new` before opening so `attach` counts it.
+        std::fs::write(cell.join("store.new"), vec![0xAA; 2 * GRANULE as usize]).unwrap();
+
+        let dir = HostDir::new_on(&host, &cell).unwrap();
+        assert_eq!(dir.footprint().bytes(), 2 * GRANULE);
+
+        // Replacing `store` unlinks the leftover `store.new` and writes `store` (1 granule).
+        dir.replace("store", b"fresh").unwrap();
+        assert!(!cell.join("store.new").exists());
+        assert_eq!(
+            dir.footprint().bytes(),
+            GRANULE,
+            "successful replace must uncount a relisted leftover .new file"
+        );
+
+        // Replacing a directory path fails at `rename("sub.new", "sub")` with EISDIR; `sub.new`
+        // must be removed from disk and leave the footprint unchanged.
+        dir.create_dir("sub").unwrap();
+        let before = dir.footprint().bytes();
+        let err = dir.replace("sub", &vec![0xBB; 3 * GRANULE as usize]).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ENOTEMPTY | libc::EEXIST)),
+            "unexpected replace-over-dir error: {err}"
+        );
+        assert!(
+            !cell.join("sub.new").exists(),
+            "failed DiskDir::replace must remove leftover .new file"
+        );
+        assert_eq!(
+            dir.footprint().bytes(),
+            before,
+            "failed replace must not drift footprint accounting"
+        );
     }
 }
