@@ -426,20 +426,20 @@ impl Sweep {
         };
         if let Some(cell) = named {
             let cells = futures::stream::iter([Ok(cell)]);
-            return self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+            return self.over(bucket, copies, shredded, cells, &bounds, observe).await.0;
         }
         let scoped_to_own = own.is_some();
         let own_number = copies.as_ref().map(|(_, number)| *number);
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
         let cells = crate::cell::listed(&listing);
-        let mut swept = self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+        let (mut swept, mut refused_in_a_row) =
+            self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         swept.requests += listing.requests();
         if swept.stopped.is_none() && !limits.fast_buckets.is_empty() {
             let fast_started = Instant::now();
             let collector = Collector::new()
                 .budget(bounds.budget.clone())
                 .exclusive_fast_buckets(limits.exclusive_fast_buckets);
-            let mut refused_in_a_row = 0usize;
             let mut halted: Option<Stopped> = None;
             for (url, fast) in &limits.fast_buckets {
                 if let Some(halt) = bounds.halted(refused_in_a_row) {
@@ -539,7 +539,7 @@ impl Sweep {
         cells: impl futures::Stream<Item = Result<CellId, Refused>>,
         bounds: &Bounds<'_>,
         mut observe: impl FnMut(&Ran),
-    ) -> Swept {
+    ) -> (Swept, usize) {
         assert!(self.at_once >= 1, "a sweep of no passes at once");
         let started = Instant::now();
         // What another pass did after this, it leaves be: by the backend's clock, as every pass
@@ -634,7 +634,7 @@ impl Sweep {
         let halted = halted.lock().unwrap().take();
         swept.stopped = halted.or(refused.map(Stopped::Unlisted)).or(capped);
         swept.took = started.elapsed();
-        swept
+        (swept, refused_in_a_row.load(Ordering::Relaxed))
     }
 
     /// A pass over `cell`, of a sweep that began at `since`, as a holder of its own, deleting no
@@ -1761,6 +1761,7 @@ mod tests {
         let limits = Limits {
             requests_per_second: Some(20.0),
             fast_buckets: vec![("fast://z0".to_owned(), fast_noted)],
+            exclusive_fast_buckets: true,
             ..Limits::default()
         };
         let mut ran_requests = Requests::default();
@@ -1826,6 +1827,97 @@ mod tests {
         assert!(
             runtime.block_on(bucket::head(&*fast2, &wal2)).unwrap().is_some(),
             "second orphan cell must not be deleted after Stop::ask() mid-fast-sweep"
+        );
+
+        // #3065: Repeated fast-bucket delete refusals must accumulate `refused_in_a_row` even
+        // when cold `head::get` succeeds on every cell, stopping at `--max-refused-passes 2`.
+        struct RefusingFastDeletes {
+            inner: Arc<ObjectBucket>,
+            deletes: AtomicUsize,
+        }
+        impl Bucket for RefusingFastDeletes {
+            fn get(&self, key: &str) -> impl Future<Output = Result<Object, BucketError>> + Send {
+                self.inner.get(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                range: ByteRange,
+            ) -> impl Future<Output = Result<Vec<u8>, BucketError>> + Send {
+                self.inner.get_range(key, range)
+            }
+            fn head(&self, key: &str) -> impl Future<Output = Result<Meta, BucketError>> + Send {
+                self.inner.head(key)
+            }
+            fn list(
+                &self,
+                prefix: &str,
+            ) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
+                self.inner.list(prefix)
+            }
+            fn list_delimited(
+                &self,
+                prefix: &str,
+                page: Page<'_>,
+            ) -> impl Future<Output = Result<Listing, BucketError>> + Send {
+                let prefix = prefix.to_owned();
+                let after = page.after.map(str::to_owned);
+                let max = page.max;
+                let inner = self.inner.clone();
+                async move { inner.list_delimited(&prefix, Page { after: after.as_deref(), max }).await }
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: crate::Bytes,
+                mode: PutMode,
+            ) -> impl Future<Output = Result<Version, BucketError>> + Send {
+                self.inner.put(key, bytes, mode)
+            }
+            fn delete(&self, _key: &str) -> impl Future<Output = Result<(), BucketError>> + Send {
+                self.deletes.fetch_add(1, Ordering::Relaxed);
+                async { Err(BucketError::Refused(crate::bucket::Refusal::Denied)) }
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+        }
+
+        let cold3 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+        let fast3_inner = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+        runtime.block_on(async {
+            for id in 701..=704u64 {
+                let key = layout::wal(CellId { tenant: 1, id }, 1, 0);
+                fast3_inner.put(&key, vec![0xEE; 32].into(), PutMode::Create).await.unwrap();
+            }
+        });
+        let refusing_fast =
+            Arc::new(RefusingFastDeletes { inner: fast3_inner, deletes: AtomicUsize::new(0) });
+        let limits_refuse = Limits {
+            refused_in_a_row: Some(2),
+            fast_buckets: vec![(
+                "fast://refusing".to_owned(),
+                Arc::new(AnyBucket::new(refusing_fast.clone())),
+            )],
+            exclusive_fast_buckets: true,
+            ..Limits::default()
+        };
+        let refused_swept = runtime.block_on(sweep(1).run_limited(
+            &cold3,
+            None::<&Arc<Direct>>,
+            None,
+            &limits_refuse,
+            |_| {},
+        ));
+        assert_eq!(refused_swept.stopped, Some(Stopped::Refusing(2)));
+        assert_eq!(refused_swept.failed, 2);
+        assert_eq!(
+            refusing_fast.deletes.load(Ordering::Relaxed),
+            2,
+            "sweep must stop after 2 consecutive fast WAL delete refusals"
         );
     }
 }

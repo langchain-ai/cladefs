@@ -522,22 +522,27 @@ impl Collector {
         Ok(FastWalCandidates { buckets, active_reachable })
     }
 
-    /// Lists and deletes all `Kind::Wal` objects of `cell` in `fast`. Safe only once `cell`'s head
-    /// is deleted (`Head::FINAL`) or absent so no writer can append again (board 14460).
+    /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460).
     #[cfg(feature = "full")]
-    async fn delete_cell_wal_in(
-        &self,
-        fast: &impl Bucket,
-        cell: CellId,
-    ) -> Result<(usize, u64, bool), Error> {
+    async fn list_cell_wal_in(fast: &impl Bucket, cell: CellId) -> Result<Vec<Meta>, Error> {
         let prefix = layout::wal_prefix(cell);
         let listed = bucket::list(fast, &prefix).await?;
-        let wal: Vec<&Meta> = listed
-            .iter()
+        Ok(listed
+            .into_iter()
             .filter(
                 |meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell),
             )
-            .collect();
+            .collect())
+    }
+
+    /// Deletes a pre-listed set `wal` of `Kind::Wal` objects in `fast`, respecting `self.budget`
+    /// (board 14460).
+    #[cfg(feature = "full")]
+    async fn delete_listed_wal_in(
+        &self,
+        fast: &impl Bucket,
+        wal: &[Meta],
+    ) -> Result<(usize, u64, bool), Error> {
         if wal.is_empty() {
             return Ok((0, 0, true));
         }
@@ -567,27 +572,40 @@ impl Collector {
         }
     }
 
-    /// Whether `cold` is authoritative for deciding that an **absent** head (`Ok(None)`) proves
-    /// `cell` is dead when deleting from a potentially shared fast WAL bucket (review 483 #3042,
-    /// review 484 #3051, #3052).
+    /// Whether `cold` owns `cell` within its own bucket registry (review 483 #3042, review 484
+    /// #3051). Combined with `self.exclusive_fast_buckets` (review 484 #3052, review 485 #3062)
+    /// before an absent head may authorize fast WAL deletion.
     #[cfg(feature = "full")]
-    fn fast_sweep_absent_head_authoritative<B: Bucket>(
+    fn fast_sweep_bucket_owned<B: Bucket>(
         cold: &B,
         scoped_to_own: bool,
         own_number: Option<u16>,
         cell: CellId,
-        exclusive_fast_buckets: bool,
     ) -> bool {
         match (layout::routed_to(&cell.prefix()), own_number) {
-            // Numbered cell: authoritative only when `cold`'s verified identity matches `of`, or
-            // `cold` is an un-scoped routed bucket that resolves bucket `of` via the registry.
             (Some(of), Some(ours)) => of == ours,
             (Some(_), None) => !scoped_to_own && cold.mirrors().is_some(),
-            // Unnumbered cell: `layout::routed_to` keeps unnumbered IDs in whichever bucket is
-            // asked, so an absent head proves deletion only when fast buckets are explicitly
-            // exclusive to this cold bucket (review 484 #3052).
-            (None, _) => exclusive_fast_buckets,
+            (None, _) => true,
         }
+    }
+
+    /// Whether `cold` is authoritative for deciding that an **absent** head (`Ok(None)`) proves
+    /// `cell` is dead when deleting from `self.fast_buckets` (review 483 #3042, review 484 #3051,
+    /// #3052, review 485 #3062).
+    ///
+    /// A bucket number identifies a member only within its own registry (two independently
+    /// formatted roots both have number 1), so absent-head deletion ALWAYS requires explicit
+    /// `exclusive_fast_buckets` AND verified bucket ownership.
+    #[cfg(feature = "full")]
+    fn fast_sweep_absent_head_authoritative<B: Bucket>(
+        &self,
+        cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
+        cell: CellId,
+    ) -> bool {
+        self.exclusive_fast_buckets
+            && Self::fast_sweep_bucket_owned(cold, scoped_to_own, own_number, cell)
     }
 
     /// Whether `cell` is a numbered cell known not to belong to `cold` and therefore skipped
@@ -606,9 +624,97 @@ impl Collector {
         }
     }
 
+    /// Gathers dead-cell fast WAL candidates for a cell pass (`collect_held` or `dry_run_cell`),
+    /// enforcing positive fast-WAL evidence for shared fast buckets (review 485 #3063), explicit
+    /// exclusivity + bucket ownership for absent heads (review 485 #3062), and a post-list
+    /// authoritative head recheck whenever absence authorizes deletion (review 485 #3064).
+    #[cfg(feature = "full")]
+    async fn gather_pass_fast_wal<B: Bucket>(
+        &self,
+        cold: &B,
+        cell: CellId,
+        record: Option<&Head>,
+        treat_live_as_dead: bool,
+    ) -> Result<FastWalCandidates, Error> {
+        match record {
+            Some(record) if treat_live_as_dead || record.deleted() => {
+                if let Some(fast_wal) = &record.fast_wal {
+                    let active_url = fast_wal.active.as_ref().map(|active| active.bucket.as_str());
+                    self.gather_cell_fast_wal(cell, active_url).await
+                } else if self.exclusive_fast_buckets && !self.fast_buckets.is_empty() {
+                    self.gather_cell_fast_wal(cell, None).await
+                } else {
+                    Ok(FastWalCandidates::default())
+                }
+            }
+            Some(_) => Ok(FastWalCandidates::default()),
+            None => {
+                if self.fast_buckets.is_empty() {
+                    return Ok(FastWalCandidates::default());
+                }
+                let own_number = Self::fast_sweep_own_number(cold, false, None).await?;
+                if !self.fast_sweep_absent_head_authoritative(cold, false, own_number, cell) {
+                    return Ok(FastWalCandidates::default());
+                }
+                // List fast WAL candidates FIRST, then recheck the authoritative cold head so a
+                // cell created and committed concurrently after the first cold listing is never
+                // deleted (review 485 #3064).
+                let mut candidates = self.gather_cell_fast_wal(cell, None).await?;
+                if !candidates.buckets.is_empty()
+                    && crate::head::get(cold, cell).await?.is_some_and(|head| !head.deleted())
+                {
+                    candidates.buckets.clear();
+                }
+                Ok(candidates)
+            }
+        }
+    }
+
+    /// Processes a single cell during a fast-bucket orphan sweep, updating nothing if the cell is
+    /// live or not authorized for deletion, and rechecking the authoritative head AFTER listing
+    /// fast WAL whenever absence authorizes deletion (review 485 #3062, #3063, #3064, #3065).
+    #[cfg(feature = "full")]
+    async fn sweep_one_fast_cell<B: Bucket, F: Bucket>(
+        &self,
+        cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
+        fast: &F,
+        cell: CellId,
+    ) -> Result<(usize, u64, bool), Error> {
+        match crate::head::get(cold, cell).await? {
+            Some(head) => {
+                if !head.deleted() {
+                    return Ok((0, 0, true));
+                }
+                if head.fast_wal.is_none() && !self.exclusive_fast_buckets {
+                    return Ok((0, 0, true));
+                }
+                let wal = Self::list_cell_wal_in(fast, cell).await?;
+                self.delete_listed_wal_in(fast, &wal).await
+            }
+            None => {
+                if !self.fast_sweep_absent_head_authoritative(cold, scoped_to_own, own_number, cell)
+                {
+                    return Ok((0, 0, true));
+                }
+                // List fast WAL candidates FIRST, then recheck the authoritative cold head before
+                // deleting that fixed set (review 485 #3064).
+                let wal = Self::list_cell_wal_in(fast, cell).await?;
+                if wal.is_empty() {
+                    return Ok((0, 0, true));
+                }
+                if crate::head::get(cold, cell).await?.is_some_and(|head| !head.deleted()) {
+                    return Ok((0, 0, true));
+                }
+                self.delete_listed_wal_in(fast, &wal).await
+            }
+        }
+    }
+
     /// Sweeps a fast WAL bucket `fast`, removing `<cell>wal/` objects for any cell whose cold head
-    /// in `cold` is deleted (`Head::FINAL`) or, when `cold` is authoritative for `cell`, already
-    /// removed (board 14460).
+    /// in `cold` is deleted (`Head::FINAL` with fast WAL evidence) or, when
+    /// `exclusive_fast_buckets` is set and `cold` owns `cell`, already removed (board 14460).
     #[cfg(feature = "full")]
     pub async fn sweep_fast_bucket<B: Bucket, F: Bucket>(
         &self,
@@ -628,7 +734,7 @@ impl Collector {
 
     /// Sweeps a fast WAL bucket `fast` while consulting `halted(refused_in_a_row)` between cells
     /// so `SIGTERM`/`SIGINT` (`Stop`) and `--max-refused-passes` stop promptly inside a large fast
-    /// bucket (review 484 #3058).
+    /// bucket (review 484 #3058, review 485 #3065).
     #[cfg(feature = "full")]
     pub(crate) async fn sweep_fast_bucket_controlled<B: Bucket, F: Bucket>(
         &self,
@@ -657,36 +763,7 @@ impl Collector {
             if Self::fast_sweep_foreign_numbered(cold, scoped_to_own, own_number, cell) {
                 continue;
             }
-            let dead = match crate::head::get(cold, cell).await {
-                Ok(Some(head)) => {
-                    refused_in_a_row = 0;
-                    head.deleted()
-                }
-                Ok(None) => {
-                    refused_in_a_row = 0;
-                    Self::fast_sweep_absent_head_authoritative(
-                        cold,
-                        scoped_to_own,
-                        own_number,
-                        cell,
-                        self.exclusive_fast_buckets,
-                    )
-                }
-                Err(err) => {
-                    if matches!(err, Error::Refused(_)) {
-                        refused_in_a_row += 1;
-                    } else {
-                        refused_in_a_row = 0;
-                    }
-                    failed_count += 1;
-                    let _ = failed.get_or_insert(err);
-                    continue;
-                }
-            };
-            if !dead {
-                continue;
-            }
-            match self.delete_cell_wal_in(fast, cell).await {
+            match self.sweep_one_fast_cell(cold, scoped_to_own, own_number, fast, cell).await {
                 Ok((deleted, deleted_bytes, within_budget)) => {
                     refused_in_a_row = 0;
                     report.deleted += deleted;
@@ -723,17 +800,17 @@ impl Collector {
         fast: &F,
         mut on_cell: impl FnMut(&[(String, Meta)]) -> Result<(), E>,
     ) -> Result<Result<(), E>, Error> {
+        // Without `exclusive_fast_buckets`, absent-head cells never authorize fast WAL deletion
+        // (review 485 #3062), and any cell with a cold head was already previewed by
+        // `dry_run_cell`.
+        if !self.exclusive_fast_buckets {
+            return Ok(Ok(()));
+        }
         let own_number = Self::fast_sweep_own_number(cold, scoped_to_own, own_number).await?;
         let mut cells = std::pin::pin!(crate::cell::listed(fast));
         while let Some(cell) = cells.next().await {
             let cell = cell?;
-            if !Self::fast_sweep_absent_head_authoritative(
-                cold,
-                scoped_to_own,
-                own_number,
-                cell,
-                self.exclusive_fast_buckets,
-            ) {
+            if !self.fast_sweep_absent_head_authoritative(cold, scoped_to_own, own_number, cell) {
                 continue;
             }
             // Any cell with a cold head (live or deleted) or any remaining cold object under its
@@ -750,14 +827,13 @@ impl Collector {
             if !cold_page.objects.is_empty() || !cold_page.prefixes.is_empty() {
                 continue;
             }
-            let prefix = layout::wal_prefix(cell);
-            let cell_wal: Vec<(String, Meta)> = bucket::list(fast, &prefix)
+            let cell_wal: Vec<(String, Meta)> = Self::list_cell_wal_in(fast, cell)
                 .await?
                 .into_iter()
-                .filter(|meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell))
                 .map(|meta| (fast_url.to_owned(), meta))
                 .collect();
             if !cell_wal.is_empty()
+                && crate::head::get(cold, cell).await?.is_none_or(|head| head.deleted())
                 && let Err(err) = on_cell(&cell_wal)
             {
                 return Ok(Err(err));
@@ -1217,35 +1293,7 @@ impl Collector {
         // requires authoritative ownership for headless prefixes (board 14460, review 483 #3041,
         // #3043, review 484 #3051, #3052).
         #[cfg(feature = "full")]
-        let fast_wal = match &pass.record {
-            Some(record) if record.deleted() => {
-                let active_url = record
-                    .fast_wal
-                    .as_ref()
-                    .and_then(|fast_wal| fast_wal.active.as_ref())
-                    .map(|active| active.bucket.as_str());
-                self.gather_cell_fast_wal(cell, active_url).await?
-            }
-            Some(_) => FastWalCandidates::default(),
-            None => {
-                if self.fast_buckets.is_empty() {
-                    FastWalCandidates::default()
-                } else {
-                    let own_number = Self::fast_sweep_own_number(bucket, false, None).await?;
-                    if Self::fast_sweep_absent_head_authoritative(
-                        bucket,
-                        false,
-                        own_number,
-                        cell,
-                        self.exclusive_fast_buckets,
-                    ) {
-                        self.gather_cell_fast_wal(cell, None).await?
-                    } else {
-                        FastWalCandidates::default()
-                    }
-                }
-            }
-        };
+        let fast_wal = self.gather_pass_fast_wal(bucket, cell, pass.record.as_ref(), false).await?;
         #[cfg(feature = "full")]
         let active_reachable = fast_wal.active_reachable;
         #[cfg(not(feature = "full"))]
@@ -1466,7 +1514,18 @@ impl Collector {
         if Self::is_foreign_in_single_bucket(bucket, cell).await? {
             return Ok(DryRun::default());
         }
-        let epoch = passed::epoch(bucket, cell).await?;
+        // Match `Collector::take`'s passability precondition (review 484 #3056, review 485 #3066):
+        // a cell with neither a collector lease nor any cold object/subprefix (including
+        // reference-only/hold-only prefixes that `passed::list` separates out) is skipped by
+        // `collect_cell` and therefore also yields an empty dry run.
+        let found_lease = passed::found(bucket, cell).await?;
+        if found_lease.is_none() && !passable(bucket, cell).await? {
+            return Ok(DryRun::default());
+        }
+        let epoch = match &found_lease {
+            Some(object) => CollectorLease::decode(cell, &object.bytes)?.epoch,
+            None => 0,
+        };
         let listed = first_listing(bucket, cell).await?;
         let mut remembered = Remembered::default();
         let shredded_cell =
@@ -1476,39 +1535,12 @@ impl Collector {
         else {
             return Ok(DryRun { fenced: true, ..DryRun::default() });
         };
-        if pass.is_mirrored_copy() || pass.objects.is_empty() {
+        if pass.is_mirrored_copy() {
             return Ok(DryRun::default());
         }
         #[cfg(feature = "full")]
-        let candidates = match &pass.record {
-            Some(record) if shredded_cell || record.deleted() => {
-                let active_url = record
-                    .fast_wal
-                    .as_ref()
-                    .and_then(|fast_wal| fast_wal.active.as_ref())
-                    .map(|active| active.bucket.as_str());
-                self.gather_cell_fast_wal(cell, active_url).await?
-            }
-            Some(_) => FastWalCandidates::default(),
-            None => {
-                if self.fast_buckets.is_empty() {
-                    FastWalCandidates::default()
-                } else {
-                    let own_number = Self::fast_sweep_own_number(bucket, false, None).await?;
-                    if Self::fast_sweep_absent_head_authoritative(
-                        bucket,
-                        false,
-                        own_number,
-                        cell,
-                        self.exclusive_fast_buckets,
-                    ) {
-                        self.gather_cell_fast_wal(cell, None).await?
-                    } else {
-                        FastWalCandidates::default()
-                    }
-                }
-            }
-        };
+        let candidates =
+            self.gather_pass_fast_wal(bucket, cell, pass.record.as_ref(), shredded_cell).await?;
         #[cfg(feature = "full")]
         let active_reachable = candidates.active_reachable;
         #[cfg(not(feature = "full"))]
@@ -6208,6 +6240,239 @@ mod tests {
             assert_eq!(report_excl.deleted, 1);
             assert!(bucket::head(&*fast, &unnumbered_wal).await.unwrap().is_none());
             assert!(bucket::head(&*fast, &bucket1_wal).await.unwrap().is_some());
+        });
+    }
+
+    /// Review 485 #3062, #3063, #3064, #3066:
+    /// - #3062: Two independently formatted root buckets (both number 1) sharing a fast bucket do
+    ///   not delete each other's WAL on a missing head without explicit `exclusive_fast_buckets`.
+    /// - #3063: A synthetic `Head::FINAL` written by `force_delete` for a missing unnumbered cell
+    ///   (`fast_wal: None`) does not delete another bucket's WAL from a shared fast bucket.
+    /// - #3064: When absent head authorizes deletion (exclusive fast bucket), listing fast WAL
+    ///   happens BEFORE rechecking the cold head, so a cell that becomes live concurrently never
+    ///   loses its newly committed WAL.
+    /// - #3066: A reference/hold-only cold prefix (no head, empty `passed::list` `objects` map)
+    ///   is still passable, so `dry_run_cell` reports its eligible fast WAL matching
+    ///   `collect_cell`.
+    #[test]
+    fn fast_wal_shared_root_synthetic_head_live_race_and_hold_only_dry_run() {
+        use crate::any_bucket::AnyBucket;
+        use crate::bucket::{ByteRange, Listing, Object, Page, PutMode, Version};
+        use crate::object_bucket::ObjectBucket;
+        use object_store::memory::InMemory;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Wrapper around a fast bucket that creates `cell`'s live head in `cold` the first time
+        /// `list(wal_prefix)` is called, reproducing the #3064 absent-head-to-live race.
+        struct RaceOnFastList {
+            fast: Arc<ObjectBucket>,
+            cold: Arc<ObjectBucket>,
+            cell: CellId,
+            wal_prefix: String,
+            fired: AtomicBool,
+        }
+
+        impl Bucket for RaceOnFastList {
+            fn get(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<Object, bucket::Error>> + Send
+            {
+                self.fast.get(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                range: ByteRange,
+            ) -> impl std::future::Future<Output = Result<Vec<u8>, bucket::Error>> + Send
+            {
+                self.fast.get_range(key, range)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<Meta, bucket::Error>> + Send {
+                self.fast.head(key)
+            }
+            fn list(
+                &self,
+                prefix: &str,
+            ) -> impl std::future::Future<Output = Result<Vec<Meta>, bucket::Error>> + Send
+            {
+                let trigger = prefix == self.wal_prefix && !self.fired.swap(true, Ordering::AcqRel);
+                let cold = self.cold.clone();
+                let cell = self.cell;
+                let fast = self.fast.clone();
+                let prefix = prefix.to_owned();
+                async move {
+                    if trigger {
+                        lifecycle::create(&*cold, cell, 1).await.unwrap();
+                    }
+                    fast.list(&prefix).await
+                }
+            }
+            fn list_delimited(
+                &self,
+                prefix: &str,
+                page: Page<'_>,
+            ) -> impl std::future::Future<Output = Result<Listing, bucket::Error>> + Send
+            {
+                let prefix = prefix.to_owned();
+                let after = page.after.map(str::to_owned);
+                let max = page.max;
+                let fast = self.fast.clone();
+                async move { fast.list_delimited(&prefix, Page { after: after.as_deref(), max }).await }
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: crate::Bytes,
+                mode: PutMode,
+            ) -> impl std::future::Future<Output = Result<Version, bucket::Error>> + Send
+            {
+                self.fast.put(key, bytes, mode)
+            }
+            fn delete(
+                &self,
+                key: &str,
+            ) -> impl std::future::Future<Output = Result<(), bucket::Error>> + Send {
+                self.fast.delete(key)
+            }
+            fn now(&self) -> u64 {
+                self.fast.now()
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.fast.ratchet()
+            }
+        }
+
+        block_on(async {
+            // #3062: Two independent root buckets (both bucket number 1) sharing a fast bucket.
+            let root_a = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let root_b = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let details_a = crate::identity::Details {
+                url: Some("memory:///root-a".into()),
+                ..Default::default()
+            };
+            let details_b = crate::identity::Details {
+                url: Some("memory:///root-b".into()),
+                ..Default::default()
+            };
+            let id_a = crate::identity::format(&*root_a, &details_a).await.unwrap();
+            let id_b = crate::identity::format(&*root_b, &details_b).await.unwrap();
+            assert_eq!((id_a.number, id_b.number), (1, 1));
+            assert_ne!(id_a.id, id_b.id);
+
+            let shared_fast = Arc::new(AnyBucket::new(Arc::new(ObjectBucket::new(
+                Arc::new(InMemory::new()),
+                "",
+            ))));
+            let cell_a = CellId { tenant: 1, id: (1u64 << 48) | 0x77 };
+            let wal_a = layout::wal(cell_a, 1, 0);
+            bucket::create(&*shared_fast, &wal_a, vec![0xAA; 64]).await.unwrap();
+
+            let report_b = Collector::new()
+                .fast_buckets(vec![("fast://shared".to_owned(), shared_fast.clone())])
+                .collect(&*root_b, 30)
+                .await
+                .unwrap();
+            assert_eq!(report_b.deleted, 0);
+            assert!(
+                bucket::head(&*shared_fast, &wal_a).await.unwrap().is_some(),
+                "independent root B must not delete root A's live numbered WAL on missing head"
+            );
+
+            // #3063: Synthetic `Head::FINAL` (`force_delete` on a missing unnumbered cell in B)
+            // carries `fast_wal: None` and must not delete A's live WAL in shared fast storage.
+            let unnumbered = CellId { tenant: 1, id: 0x88 };
+            let wal_u = layout::wal(unnumbered, 1, 0);
+            bucket::create(&*shared_fast, &wal_u, vec![0xBB; 64]).await.unwrap();
+            lifecycle::force_delete(&*root_b, unnumbered, 99).await.unwrap();
+            let report_syn = Collector::new()
+                .fast_buckets(vec![("fast://shared".to_owned(), shared_fast.clone())])
+                .collect(&*root_b, 31)
+                .await
+                .unwrap();
+            assert_eq!(report_syn.deleted, 0);
+            assert!(
+                bucket::head(&*shared_fast, &wal_u).await.unwrap().is_some(),
+                "synthetic force_delete final head must not delete live WAL from shared fast bucket"
+            );
+
+            // #3064: Absent-head race (cell becomes live right as fast WAL is listed) must NOT
+            // delete the newly live cell's WAL in either `sweep_fast_bucket` or `collect_cell`.
+            let cold_race = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast_raw = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let race_cell = test_cell(144640);
+            let race_wal = layout::wal(race_cell, 1, 0);
+            bucket::create(&*fast_raw, &race_wal, vec![0xCC; 64]).await.unwrap();
+            let racing_fast = Arc::new(AnyBucket::new(Arc::new(RaceOnFastList {
+                fast: fast_raw.clone(),
+                cold: cold_race.clone(),
+                cell: race_cell,
+                wal_prefix: layout::wal_prefix(race_cell),
+                fired: AtomicBool::new(false),
+            })));
+            let report_race = Collector::new()
+                .fast_buckets(vec![("fast://race".to_owned(), racing_fast)])
+                .exclusive_fast_buckets(true)
+                .collect(&*cold_race, 32)
+                .await
+                .unwrap();
+            assert_eq!(report_race.deleted, 0);
+            assert!(
+                bucket::head(&*fast_raw, &race_wal).await.unwrap().is_some(),
+                "post-list head recheck must protect WAL of cell that became live concurrently"
+            );
+
+            // Also verify the #3064 race inside `collect_cell` on a headless cold prefix.
+            let cold_race2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast_raw2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let race_cell2 = test_cell(144641);
+            let race_wal2 = layout::wal(race_cell2, 1, 0);
+            bucket::create(&*cold_race2, &layout::legacy_hold(race_cell2, 1, 1), vec![1])
+                .await
+                .unwrap();
+            bucket::create(&*fast_raw2, &race_wal2, vec![0xDD; 64]).await.unwrap();
+            let racing_fast2 = Arc::new(AnyBucket::new(Arc::new(RaceOnFastList {
+                fast: fast_raw2.clone(),
+                cold: cold_race2.clone(),
+                cell: race_cell2,
+                wal_prefix: layout::wal_prefix(race_cell2),
+                fired: AtomicBool::new(false),
+            })));
+            let _ = Collector::new()
+                .fast_buckets(vec![("fast://race2".to_owned(), racing_fast2)])
+                .exclusive_fast_buckets(true)
+                .collect_cell(&*cold_race2, race_cell2, 33)
+                .await
+                .unwrap();
+            assert!(
+                bucket::head(&*fast_raw2, &race_wal2).await.unwrap().is_some(),
+                "collect_cell must recheck cold head after listing fast WAL on headless prefix"
+            );
+
+            // #3066: Hold-only headless prefix (empty `passed::list` `objects` map) is still
+            // passable, so `dry_run_cell` reports its eligible fast WAL matching `collect_cell`.
+            let cold_hold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast_hold = Arc::new(AnyBucket::new(Arc::new(ObjectBucket::new(
+                Arc::new(InMemory::new()),
+                "",
+            ))));
+            let hold_cell = test_cell(144642);
+            let hold_wal = layout::wal(hold_cell, 1, 0);
+            bucket::create(&*cold_hold, &layout::legacy_hold(hold_cell, 1, 1), vec![1])
+                .await
+                .unwrap();
+            bucket::create(&*fast_hold, &hold_wal, vec![0xEE; 56]).await.unwrap();
+            let dry_hold = Collector::new()
+                .fast_buckets(vec![("fast://hold".to_owned(), fast_hold.clone())])
+                .exclusive_fast_buckets(true)
+                .dry_run_cell(&*cold_hold, hold_cell)
+                .await
+                .unwrap();
+            assert_eq!(dry_hold.fast_wal.len(), 1, "hold-only prefix dry run must list fast WAL");
+            assert_eq!(dry_hold.fast_wal[0].1.key, hold_wal);
         });
     }
 }
