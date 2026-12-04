@@ -138,17 +138,18 @@ ephemeral_journal = "/data/ephemeral"
 part_cache = true
 TOML
     if [ "${CLADEFSD_USE_TOML:-0}" = "1" ]; then
+        JBOD_CAP="${CLADEFSD_JBOD_CAP_MIB:-48}MiB"
         cat >> /tmp/cladefsd.toml <<TOML
 
 [[disks]]
 id = "disk-0"
 path = "/data/jbod0"
-cap = "48MiB"
+cap = "${JBOD_CAP}"
 
 [[disks]]
 id = "disk-1"
 path = "/data/jbod1"
-cap = "48MiB"
+cap = "${JBOD_CAP}"
 TOML
     else
         cat >> /tmp/cladefsd.toml <<TOML

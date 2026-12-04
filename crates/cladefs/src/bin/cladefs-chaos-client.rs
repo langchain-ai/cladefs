@@ -5125,6 +5125,7 @@ mod linux_main {
         DiscardResize,
         MultiVmDensity,
         FullChaos,
+        PressureReclaimGc,
     }
 
     impl Suite {
@@ -5135,8 +5136,9 @@ mod linux_main {
                 "discard_resize" => Self::DiscardResize,
                 "multi_vm_density" => Self::MultiVmDensity,
                 "full_chaos" | "mixed" => Self::FullChaos,
+                "pressure_reclaim_gc" => Self::PressureReclaimGc,
                 other => bail!(
-                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|mixed)"
+                    "unknown --suite {other:?} (expected concurrent_control|same_path_crash|discard_resize|multi_vm_density|full_chaos|pressure_reclaim_gc|mixed)"
                 ),
             };
             Ok((suite, s.to_owned()))
@@ -5376,6 +5378,13 @@ mod linux_main {
                 Suite::DiscardResize => vec![CellMode::Fdisk, CellMode::Fdisk, CellMode::Fdisk],
                 Suite::MultiVmDensity => vec![CellMode::Fdisk; 6],
                 Suite::FullChaos => vec![CellMode::Extent, CellMode::Extent, CellMode::Fdisk],
+                Suite::PressureReclaimGc => vec![
+                    CellMode::Extent,
+                    CellMode::Extent,
+                    CellMode::Extent,
+                    CellMode::Fdisk,
+                    CellMode::Fdisk,
+                ],
                 Suite::ConcurrentControl | Suite::SamePathCrash => {
                     vec![CellMode::Extent, CellMode::Extent, CellMode::Extent]
                 }
@@ -5785,6 +5794,9 @@ mod linux_main {
                 }
                 Suite::FullChaos => {
                     step_full_chaos(&ctx, &mut clients, &mut rng).await;
+                }
+                Suite::PressureReclaimGc => {
+                    step_pressure_reclaim_gc(&ctx, &mut clients, &mut rng).await;
                 }
             }
             ctx.probes.inc_ops();
@@ -7099,6 +7111,322 @@ mod linux_main {
             .await;
         } else if roll < 95 {
             do_open_close_storm(ctx, clients, rng, slot_idx).await;
+        } else {
+            do_upload_or_sync(ctx, clients, rng, slot_idx).await;
+        }
+    }
+
+    /// High-churn extent write burst -> forced `ShrinkMemory(0)` reclaim/eviction -> cold readback
+    /// verification across up to 32 extents to catch evicted-piece `ENOENT` and stale-cache bugs.
+    async fn do_pressure_reclaim_burst(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+        slot_idx: usize,
+    ) {
+        let write_lock = {
+            let m = ctx.model.lock().await;
+            Arc::clone(&m.cells[slot_idx].fdisk_lock)
+        };
+        let _write_guard = write_lock.lock().await;
+        let Some(slot) = ensure_slot_created(ctx, clients, rng, slot_idx).await else {
+            return;
+        };
+        if slot.mode != CellMode::Extent {
+            return;
+        }
+        let Some((tenant, cell)) = slot.cladefs_id else {
+            return;
+        };
+
+        let uploaded = rng.chance(55);
+        let count = 4 + (rng.next_u64() % 5);
+        let blocks = 2 + (rng.next_u64() % 5);
+        let req = json!({
+            "op": "CommitExtents",
+            "tenant": tenant,
+            "cell": cell,
+            "count": count,
+            "blocks": blocks,
+            "seed": rng.next_u64().max(1),
+            "uploaded": uploaded,
+            "free_old": true,
+            "keep_open": false,
+        });
+        if let Some(resp) =
+            clients.call(ctx, slot.owner_host_idx, &req, Duration::from_secs(4)).await
+            && resp.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            let commits = req_u64(&resp, "commits", 0);
+            let committed_now = req_u64(&resp, "committed_now", 0);
+            let did_upload = req_bool(&resp, "uploaded", false);
+            ctx.probes.add_commits(committed_now);
+            bucket_cell::buggify::probe("pressure_reclaim_burst_ok");
+            let mut m = ctx.model.lock().await;
+            let c = &mut m.cells[slot_idx];
+            if c.cladefs_id == Some((tenant, cell)) && !c.deleted {
+                if did_upload {
+                    c.expected_min_commits = c.expected_min_commits.max(commits);
+                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
+                } else if c.owner_gen == slot.owner_gen {
+                    c.pending_ordered_commits = c.pending_ordered_commits.max(commits);
+                }
+            }
+        }
+
+        // Immediately pressure memory governor + part cache on the owner host to force reclaim/evict.
+        let _ = clients
+            .call(
+                ctx,
+                slot.owner_host_idx,
+                &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                Duration::from_secs(2),
+            )
+            .await;
+
+        // Cold-readback verify across up to 32 extents to fault reclaimed/evicted pieces back in.
+        let cur = {
+            let m = ctx.model.lock().await;
+            m.cells[slot_idx].clone()
+        };
+        if cur.deleted || cur.cladefs_id != Some((tenant, cell)) {
+            return;
+        }
+        let vreq = json!({
+            "op": "VerifyExtents",
+            "tenant": tenant,
+            "cell": cell,
+            "expected_min_commits": cur.expected_min_commits,
+            "expected_min_size": cur.expected_min_size,
+            "strict_min": false,
+            "max_extents": 32,
+            "keep_open": false,
+        });
+        if let Some(resp) =
+            clients.call(ctx, cur.owner_host_idx, &vreq, Duration::from_secs(4)).await
+            && resp.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            ctx.probes.inc_verifies();
+            bucket_cell::buggify::probe("pressure_reclaim_verify_ok");
+        }
+    }
+
+    /// Multi-hop fork chain (`root -> c1 -> c2 -> c3`) mixing `MakeVersion`, writes, uploads,
+    /// `ShrinkMemory(0)`, and deleting intermediate ancestors while verifying the deepest leaf
+    /// under concurrent `cladefs-gc` sweeps.
+    async fn do_deep_fork_chain(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+        slot_idx: usize,
+    ) {
+        let Some(slot) = ensure_slot_created(ctx, clients, rng, slot_idx).await else {
+            return;
+        };
+        if slot.deleted || slot.mode != CellMode::Extent {
+            return;
+        }
+        let Some((mut cur_t, mut cur_c)) = slot.cladefs_id else {
+            return;
+        };
+        let mut cur_host = slot.owner_host_idx;
+        let mut created: Vec<(usize, u64, u64)> = Vec::new();
+        let hops = 2 + rng.range(2); // 2 or 3 nested fork hops
+
+        for hop in 0..hops {
+            let use_ver = rng.chance(60);
+            let mut version = 0u64;
+            if use_ver
+                && let Some(vresp) = clients
+                    .call(
+                        ctx,
+                        cur_host,
+                        &json!({ "op": "MakeVersion", "tenant": cur_t, "cell": cur_c, "keep_last": 4 }),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                && vresp.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                version = req_u64(&vresp, "version", 0);
+            }
+            let ephemeral = hop + 1 == hops && version != 0 && rng.chance(50);
+            let next_host = if version != 0 && rng.chance(50) { 1 - cur_host } else { cur_host };
+            let freq = json!({
+                "op": "ForkCell",
+                "tenant": cur_t,
+                "cell": cur_c,
+                "version": version,
+                "ephemeral": ephemeral,
+                "warm": version != 0 && rng.chance(50),
+            });
+            let Some(fresp) = clients.call(ctx, next_host, &freq, Duration::from_secs(3)).await
+            else {
+                break;
+            };
+            if fresp.get("ok").and_then(Value::as_bool) != Some(true) {
+                break;
+            }
+            let nt = req_u64(&fresp, "tenant", 0);
+            let nc = req_u64(&fresp, "cell", 0);
+            if nc == 0 {
+                break;
+            }
+            created.push((next_host, nt, nc));
+            // Write + upload 2 extents on each generation so every layer owns segments.
+            let _ = clients
+                .call(
+                    ctx,
+                    next_host,
+                    &json!({
+                        "op": "CommitExtents",
+                        "tenant": nt,
+                        "cell": nc,
+                        "count": 2,
+                        "blocks": 2,
+                        "seed": rng.next_u64().max(1),
+                        "uploaded": !ephemeral,
+                        "free_old": true,
+                        "keep_open": false,
+                    }),
+                    Duration::from_secs(3),
+                )
+                .await;
+            cur_host = next_host;
+            cur_t = nt;
+            cur_c = nc;
+        }
+
+        if created.len() >= 2 {
+            bucket_cell::buggify::probe("pressure_deep_fork_chain");
+            // Delete intermediate ancestors first, shrink memory, then verify deepest leaf still reads!
+            let (leaf_host, leaf_t, leaf_c) = *created.last().unwrap();
+            for &(h, t, c) in &created[..created.len() - 1] {
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({ "op": "DeleteCell", "tenant": t, "cell": c, "close_first": true }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+            let _ = clients
+                .call(
+                    ctx,
+                    leaf_host,
+                    &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                    Duration::from_secs(2),
+                )
+                .await;
+            if let Some(vresp) = clients
+                .call(
+                    ctx,
+                    leaf_host,
+                    &json!({
+                        "op": "VerifyExtents",
+                        "tenant": leaf_t,
+                        "cell": leaf_c,
+                        "expected_min_commits": 0,
+                        "expected_min_size": 0,
+                        "strict_min": false,
+                        "max_extents": 24,
+                        "keep_open": false,
+                    }),
+                    Duration::from_secs(3),
+                )
+                .await
+                && vresp.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                ctx.probes.inc_verifies();
+                bucket_cell::buggify::probe("pressure_deep_fork_leaf_verified");
+            }
+            let _ = clients
+                .call(
+                    ctx,
+                    leaf_host,
+                    &json!({ "op": "DeleteCell", "tenant": leaf_t, "cell": leaf_c, "close_first": true }),
+                    Duration::from_secs(2),
+                )
+                .await;
+        } else {
+            for (h, t, c) in created {
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({ "op": "DeleteCell", "tenant": t, "cell": c, "close_first": true }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn step_pressure_reclaim_gc(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        let slot_count = ctx.model.lock().await.cells.len();
+        let slot_idx = rng.range(slot_count);
+        let mode = {
+            let m = ctx.model.lock().await;
+            m.cells[slot_idx].mode
+        };
+        if mode == CellMode::Fdisk {
+            let roll = rng.range(100);
+            if roll < 50 {
+                do_block_discard_resize(ctx, clients, rng, slot_idx).await;
+            } else if roll < 70 {
+                let host_idx = rng.range(2);
+                let _ = clients
+                    .call(
+                        ctx,
+                        host_idx,
+                        &json!({ "op": "ShrinkMemory", "target_bytes": 0 }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            } else if roll < 86 {
+                let fdisk_lock = {
+                    let m = ctx.model.lock().await;
+                    Arc::clone(&m.cells[slot_idx].fdisk_lock)
+                };
+                let _guard = fdisk_lock.lock().await;
+                do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+            } else {
+                do_cancel_mid_rpc(
+                    ctx,
+                    clients,
+                    rng,
+                    slot_idx,
+                    &["resize", "upload", "place_cell", "shrink_memory"],
+                )
+                .await;
+            }
+            return;
+        }
+
+        let roll = rng.range(100);
+        if roll < 32 {
+            do_pressure_reclaim_burst(ctx, clients, rng, slot_idx).await;
+        } else if roll < 52 {
+            do_deep_fork_chain(ctx, clients, rng, slot_idx).await;
+        } else if roll < 66 {
+            do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
+        } else if roll < 78 {
+            do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
+        } else if roll < 88 {
+            do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
+        } else if roll < 95 {
+            do_cancel_mid_rpc(
+                ctx,
+                clients,
+                rng,
+                slot_idx,
+                &["shrink_memory", "upload", "fork", "migrate", "promote", "warm_version"],
+            )
+            .await;
         } else {
             do_upload_or_sync(ctx, clients, rng, slot_idx).await;
         }

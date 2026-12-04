@@ -5367,13 +5367,18 @@ mod linux_main {
                     bucket_cell::buggify::probe("op_import_fuzz_xfs_ok");
                 }
                 AgentReply::Ok(rc, out) => {
-                    if rc == 98 || is_hard_corruption(&out) {
+                    let is_transient_timeout =
+                        rc == 98 && (out.contains("ETIMEDOUT") || out.contains("no answer within"));
+                    if is_transient_timeout {
+                        bucket_cell::buggify::probe("op_import_fuzz_xfs_net");
+                    } else if rc == 98 || is_hard_corruption(&out) {
                         chaos_fail(
                             "import_xfs_corrupt",
                             &format!("h{host} kind={kind} rc={rc}: {out}"),
                         );
+                    } else {
+                        bucket_cell::buggify::probe("op_import_fuzz_xfs_err");
                     }
-                    bucket_cell::buggify::probe("op_import_fuzz_xfs_err");
                 }
                 _ => bucket_cell::buggify::probe("op_import_fuzz_xfs_net"),
             }

@@ -174,6 +174,7 @@ FAST_DEFAULT_SUITES = frozenset({
     "uffd_commit_vq",
     "full_chaos",
     "multi_vm_density",
+    "pressure_reclaim_gc",
 })
 
 
@@ -342,10 +343,16 @@ async def run_explore(args: argparse.Namespace) -> int:
             if args.fast_wal:
                 env_map["CLADEFSD_FAST_WAL_BUCKET"] = "s3://cladefs/fastwal"
                 env_map["CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES"] = "16384"
-            if args.live_gc:
+            if args.live_gc or args.pressure or args.suite == "pressure_reclaim_gc":
                 env_map["CLADEFS_LIVE_GC"] = "1"
-            if args.toml_jbod:
+            if args.toml_jbod or args.pressure or args.suite == "pressure_reclaim_gc":
                 env_map["CLADEFSD_USE_TOML"] = "1"
+            if args.pressure or args.suite == "pressure_reclaim_gc":
+                env_map["DAEMON_MEM_BYTES"] = "16777216"
+                env_map["CLADEFSD_PART_CACHE_BYTES"] = "1048576"
+                env_map["CLADEFS_DISK_PRIVATE_BYTES"] = "8192"
+                env_map["CLADEFS_RSS_SCAN_MS"] = "25"
+                env_map["CLADEFSD_JBOD_CAP_MIB"] = "24"
             if args.two_bucket_nodes:
                 env_map["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
                 env_map["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"
@@ -532,6 +539,7 @@ def parse_args() -> argparse.Namespace:
             "uffd_commit_vq",
             "full_chaos",
             "multi_vm_density",
+            "pressure_reclaim_gc",
         ],
         default="mixed",
     )
@@ -608,6 +616,11 @@ def parse_args() -> argparse.Namespace:
         help="Run concurrent cladefs-gc --lease 2 sweeps on host-a and host-b during chaos",
     )
     p.add_argument("--toml-jbod", action="store_true")
+    p.add_argument(
+        "--pressure",
+        action="store_true",
+        help="Tighten daemon RAM (16 MiB), part cache (1 MiB), disk-private cap (8 KiB), JBOD (24 MiB), and enable live GC",
+    )
     p.add_argument("--mode", choices=["guided", "flat"], default="guided")
     p.add_argument("--ops", type=int, default=36)
     p.add_argument("--branches", type=int, default=500)

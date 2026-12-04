@@ -1433,8 +1433,12 @@ mod imp {
         key: &str,
         req: &HttpRequest,
     ) -> HttpResponse {
-        // Delayed PUT fault runs BEFORE acquiring the store write lock so concurrent writers race.
-        if state.faults && bucket_cell::buggify!(0.10) {
+        // Delayed / stalled PUT faults run BEFORE acquiring the store write lock so concurrent
+        // writers race and unuploaded commit/segment backlogs exercise lag bounds & reclaim.
+        if state.faults && bucket_cell::buggify!(0.03) {
+            bucket_cell::buggify::probe("s3_fault_stalled_put");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        } else if state.faults && bucket_cell::buggify!(0.10) {
             bucket_cell::buggify::probe("s3_fault_delayed_put");
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -1635,6 +1639,11 @@ mod imp {
         req: &HttpRequest,
         head_only: bool,
     ) -> HttpResponse {
+        // Slow GET fault holds in-flight part-cache fills open while ShrinkMemory/set_limit evicts.
+        if state.faults && !head_only && bucket_cell::buggify!(0.04) {
+            bucket_cell::buggify::probe("s3_fault_slow_get");
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
         let (meta, open_file) = {
             let store = state.store.read().await;
             let Some(bstate) = store.buckets.get(bucket) else {
