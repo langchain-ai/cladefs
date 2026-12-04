@@ -333,33 +333,41 @@ async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
 
     let cell = manager.spawn(crate::make_fast_wal_cell(1)).await.unwrap();
     // Write on host 1 (zone 0), then take over on host 2 (zone 1) and write again so fast WAL
-    // objects exist in BOTH zones before deletion.
+    // objects exist in BOTH zones before deletion (review 484 #3061).
     let handle = madsim::runtime::Handle::current();
     let node0 = handle.get_node(nodes[0].id()).unwrap();
     let node1 = handle.get_node(nodes[1].id()).unwrap();
-    node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap();
+    let wrote0 = node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap();
+    assert_eq!(wrote0, Some(cell), "zone 0 write_round must succeed");
     manager
         .spawn(async move { crate::try_take(2, cell, crate::token_of(1)).await })
         .await
         .unwrap()
         .unwrap();
-    node1.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap();
+    let wrote1 = node1.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap();
+    assert_eq!(wrote1, Some(cell), "zone 1 write_round must succeed");
 
     // Stop host daemons so no writer appends after deletion, then delete the cell.
     for node in &nodes {
         node_local::kill(node.id()).await;
     }
     let cid = CellId { tenant: 0, id: cell };
-    let mut wal_before = 0usize;
-    for (_, fast_bucket) in fast.named_buckets() {
-        for meta in bucket_cell::bucket::list(&*fast_bucket, "").await.unwrap() {
-            if matches!(bucket_cell::layout::kind(&meta.key), bucket_cell::layout::Kind::Wal { cell: of, .. } if of == cid)
-            {
-                wal_before += 1;
-            }
-        }
+    let named = fast.named_buckets();
+    assert!(named.len() >= 2, "expected at least 2 fast WAL zones");
+    for (url, fast_bucket) in &named {
+        let zone_wal = bucket_cell::bucket::list(&**fast_bucket, "")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|meta| {
+                matches!(
+                    bucket_cell::layout::kind(&meta.key),
+                    bucket_cell::layout::Kind::Wal { cell: of, .. } if of == cid
+                )
+            })
+            .count();
+        assert!(zone_wal > 0, "expected fast WAL objects for cell {cid} in {url} before deletion");
     }
-    assert!(wal_before > 0, "expected fast WAL objects in fast buckets before deletion");
     assert!(
         bucket_cell::lifecycle::delete_existing(&*bucket, cid, 99, u64::MAX).await.unwrap(),
         "expected fast WAL cell to be live before deletion"

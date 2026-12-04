@@ -142,8 +142,8 @@ fn usage() -> String {
     "usage: cladefs-gc URL [--cell TENANT/CELL] [--every SECONDS] \
      [--at-once PASSES] [--lease SECONDS] [--metrics FILE] [--report FILE] \
      [--max-delete-objects N] [--max-delete-bytes N] [--max-requests-per-second N] \
-     [--max-refused-passes N] [--fast-wal-bucket URL]... | \
-     cladefs-gc URL [--cell TENANT/CELL] [--fast-wal-bucket URL]... --dry-run | \
+     [--max-refused-passes N] [--fast-wal-bucket URL]... [--exclusive-fast-wal] | \
+     cladefs-gc URL [--cell TENANT/CELL] [--fast-wal-bucket URL]... [--exclusive-fast-wal] --dry-run | \
      cladefs-gc URL --cells [--cell TENANT/CELL] [--held FILE] | \
      cladefs-gc URL --delete-cell TENANT/CELL [--force-missing] | \
      cladefs-gc URL --delete-tenant TENANT | \
@@ -170,6 +170,7 @@ enum Command {
         cell: Option<CellId>,
         run: Run,
         fast_wal_buckets: Vec<String>,
+        exclusive_fast_wal: bool,
     },
     /// Lists the live cells, of every cell or one, but those a file names.
     Cells { held: Option<PathBuf>, cell: Option<CellId> },
@@ -297,12 +298,15 @@ fn parse_collect(flags: &[&str]) -> Result<Command, String> {
     let mut cell = None;
     let mut run = Run::default();
     let mut fast_wal_buckets = Vec::new();
+    let mut exclusive_fast_wal = false;
     let mut flags = flags.iter().copied();
     while let Some(flag) = flags.next() {
         let mut value = || flags.next().ok_or_else(usage);
         match flag {
             "--dry-run" if mode != Mode::Delete => return Err(usage()),
             "--dry-run" => mode = Mode::DryRun,
+            "--exclusive-fast-wal" if exclusive_fast_wal => return Err(usage()),
+            "--exclusive-fast-wal" => exclusive_fast_wal = true,
             "--cell" if cell.is_none() => cell = Some(value()?.parse().map_err(|_| usage())?),
             "--at-once" => run.at_once = count(value()?)?,
             "--metrics" if run.metrics.is_none() => run.metrics = Some(value()?.into()),
@@ -336,7 +340,7 @@ fn parse_collect(flags: &[&str]) -> Result<Command, String> {
     if mode == Mode::DryRun && (every.is_some() || run != Run::default()) {
         return Err(usage());
     }
-    Ok(Command::Collect { every, mode, cell, run, fast_wal_buckets })
+    Ok(Command::Collect { every, mode, cell, run, fast_wal_buckets, exclusive_fast_wal })
 }
 
 /// cladefs: a count of seconds, `text`, as `--every` and `--lease` take it (board 8511): finite,
@@ -556,6 +560,7 @@ async fn collect(
     mode: Mode,
     named: Option<CellId>,
     fast_buckets: Vec<(String, Arc<bucket_cell::any_bucket::AnyBucket>)>,
+    exclusive_fast_buckets: bool,
     (run, stop): (Run, Arc<Stop>),
 ) -> Result<(), String> {
     let swept_mode = match mode {
@@ -567,7 +572,16 @@ async fn collect(
             // (board 5532). On the root bucket (or an unformatted bucket), `own` holds `events`.
             let shredded = shredded_tenants_own(&*own).await?;
             let mut out = std::io::stdout().lock();
-            return dry_run_cells(&*own, own_num, named, shredded, &fast_buckets, &mut out).await;
+            return dry_run_cells(
+                &*own,
+                own_num,
+                named,
+                shredded,
+                &fast_buckets,
+                exclusive_fast_buckets,
+                &mut out,
+            )
+            .await;
         }
     };
     let sweep = Sweep {
@@ -602,6 +616,7 @@ async fn collect(
             observer,
             fast_buckets: fast_buckets.clone(),
             fast_wal_opener: None,
+            exclusive_fast_buckets,
         };
         let mut passes = Histogram::default();
         let observe = |ran: &Ran| {
@@ -927,18 +942,20 @@ async fn dry_run_cells(
     named: Option<CellId>,
     shredded: Arc<BTreeSet<u64>>,
     fast_buckets: &[(String, Arc<bucket_cell::any_bucket::AnyBucket>)],
+    exclusive_fast_buckets: bool,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let collector = Collector::new().shredded(shredded).fast_buckets(fast_buckets.to_vec());
+    let collector = Collector::new()
+        .shredded(shredded)
+        .fast_buckets(fast_buckets.to_vec())
+        .exclusive_fast_buckets(exclusive_fast_buckets);
     let mut sum = DrySum::default();
-    let mut visited = BTreeSet::new();
     let mut cells = std::pin::pin!(cells(bucket, named));
     while let Some(cell) = cells.next().await {
         let cell = cell?;
         if foreign_bucket(own_num, cell).is_some() {
             continue;
         }
-        visited.insert(cell);
         let found = collector.dry_run_cell(bucket, cell).await;
         let found = found.map_err(|err| format!("cell {cell}: {err}"))?;
         write!(out, "{}", dry_lines(&found)).map_err(|err| err.to_string())?;
@@ -946,15 +963,16 @@ async fn dry_run_cells(
     }
     if named.is_none() {
         for (url, fast) in fast_buckets {
-            let fast_wal = collector
-                .dry_run_fast_bucket(bucket, true, own_num, url, &**fast, &visited)
+            let streamed = collector
+                .dry_run_fast_bucket(bucket, true, own_num, url, &**fast, |cell_wal| {
+                    let extra = DryRun { fast_wal: cell_wal.to_vec(), ..DryRun::default() };
+                    write!(out, "{}", dry_lines(&extra)).map_err(|err| err.to_string())?;
+                    sum.add(&extra);
+                    Ok::<_, String>(())
+                })
                 .await
                 .map_err(|err| format!("fast WAL bucket {url}: {err}"))?;
-            if !fast_wal.is_empty() {
-                let extra = DryRun { fast_wal, ..DryRun::default() };
-                write!(out, "{}", dry_lines(&extra)).map_err(|err| err.to_string())?;
-                sum.add(&extra);
-            }
+            streamed?;
         }
     }
     eprintln!("{}", sum.line());
@@ -1556,7 +1574,7 @@ fn main() -> Result<(), String> {
             probe(&*own, rand::random()).await?;
         }
         match command {
-            Command::Collect { every, mode, cell, run, fast_wal_buckets } => {
+            Command::Collect { every, mode, cell, run, fast_wal_buckets, exclusive_fast_wal } => {
                 let fast_urls = resolve_fast_wal_urls(fast_wal_buckets);
                 let mut fast_buckets = Vec::with_capacity(fast_urls.len());
                 for fast_url in fast_urls {
@@ -1568,7 +1586,8 @@ fn main() -> Result<(), String> {
                         Arc::new(bucket_cell::any_bucket::AnyBucket::new(Arc::new(opened))),
                     ));
                 }
-                collect(&bucket, every, mode, cell, fast_buckets, (run, stop)).await
+                collect(&bucket, every, mode, cell, fast_buckets, exclusive_fast_wal, (run, stop))
+                    .await
             }
             Command::Cells { held, cell } => {
                 let held = match held {
@@ -2109,7 +2128,7 @@ allowed_buckets = ["memory:///gc-fast-az2", "memory:///gc-fast-az1"]
 
             let fast_buckets = vec![("memory:///gc-fast-az1".to_owned(), fast.clone())];
             let mut out = Vec::new();
-            dry_run_cells(&*cold, None, None, Arc::default(), &fast_buckets, &mut out)
+            dry_run_cells(&*cold, None, None, Arc::default(), &fast_buckets, true, &mut out)
                 .await
                 .unwrap();
             let printed = String::from_utf8(out).unwrap();
@@ -2130,7 +2149,7 @@ allowed_buckets = ["memory:///gc-fast-az2", "memory:///gc-fast-az1"]
                 slowest: 2,
                 spawned: false,
             };
-            let limits = Limits { fast_buckets, ..Limits::default() };
+            let limits = Limits { fast_buckets, exclusive_fast_buckets: true, ..Limits::default() };
             let swept = sweep.run_limited(&routed, Some(&cold), None, &limits, |_| {}).await;
             assert!(swept.complete(), "sweep failed: {swept:?}");
             assert!(bucket::head(&*fast, &wal_key).await.unwrap().is_none());

@@ -169,6 +169,22 @@ pub(crate) enum LogInit<F> {
     Missing,
 }
 
+/// Upper bound on bytes that one segment [`Window`] can add to an ephemeral cell's next
+/// `local-checkpoint` rewrite (board 14993, review 484 #3060).
+fn window_checkpoint_growth(window: &Window) -> u64 {
+    let extents = (window.sealed.len() as u64)
+        .saturating_add(window.continued.as_ref().map_or(0, |c| c.extents.len() as u64));
+    let frees = window.frees.len() as u64;
+    let root = window.root.as_ref().map_or(0, |r| r.len() as u64);
+    if extents == 0 && frees == 0 && root == 0 {
+        return 0;
+    }
+    crate::wal::CHECKPOINT_SEGMENT_BOUND
+        .saturating_add(extents.saturating_mul(crate::wal::CHECKPOINT_ENTRY_BOUND))
+        .saturating_add(frees.saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND))
+        .saturating_add(root)
+}
+
 /// A segment the cell tracks.
 struct Segment<F> {
     phase: Phase<F>,
@@ -316,6 +332,9 @@ pub(crate) struct Segments<F> {
     /// cladefs: those filled since the last commit, oldest first, which the next closes
     /// ([`Phase::Full`]): the first alone may hold commits, those made before it filled.
     full: Vec<SegmentId>,
+    /// Incremental sum of `window_checkpoint_growth` over all windows in `full` so
+    /// [`Segments::pending_checkpoint_growth`] is O(1) (board 14993, review 484 #3060).
+    full_checkpoint_growth: u64,
     /// When it opened.
     opened: Instant,
     /// When data was last written to the open segment (hotbed question 534).
@@ -457,6 +476,7 @@ impl<F: File> Segments<F> {
             open,
             committed_len: 0,
             full: Vec::new(),
+            full_checkpoint_growth: 0,
             opened: Instant::now(),
             last_written: None,
             close_wanted: false,
@@ -910,26 +930,9 @@ impl<F: File> Segments<F> {
 
     /// Upper bound on bytes that commits folded into the currently open and full (not yet
     /// enqueued) segments can add to an ephemeral cell's next `local-checkpoint` rewrite
-    /// (board 14993).
+    /// (board 14993, review 484 #3060).
     pub fn pending_checkpoint_growth(&self) -> u64 {
-        let of_window = |window: &Window| -> u64 {
-            let extents = (window.sealed.len() as u64)
-                .saturating_add(window.continued.as_ref().map_or(0, |c| c.extents.len() as u64));
-            let frees = window.frees.len() as u64;
-            let root = window.root.as_ref().map_or(0, |r| r.len() as u64);
-            if extents == 0 && frees == 0 && root == 0 {
-                return 0;
-            }
-            crate::wal::CHECKPOINT_SEGMENT_BOUND
-                .saturating_add(extents.saturating_mul(crate::wal::CHECKPOINT_ENTRY_BOUND))
-                .saturating_add(frees.saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND))
-                .saturating_add(root)
-        };
-        let mut total = of_window(&self.window);
-        for &number in &self.full {
-            total = total.saturating_add(of_window(self.full_window(number)));
-        }
-        total
+        self.full_checkpoint_growth.saturating_add(window_checkpoint_growth(&self.window))
     }
 
     /// Records commit `epoch`, which changed `changes`, and set its root and the cell's
@@ -960,7 +963,11 @@ impl<F: File> Segments<F> {
             else {
                 unreachable!("{number:?}, filled since the last commit, is full")
             };
+            let before = window_checkpoint_growth(window);
             window.fold(&record);
+            let after = window_checkpoint_growth(window);
+            self.full_checkpoint_growth =
+                self.full_checkpoint_growth.saturating_sub(before).saturating_add(after);
             records.push((number, record));
         }
         contents.commits = vec![commit];
@@ -1097,6 +1104,11 @@ impl<F: File> Segments<F> {
     pub fn close_first_full(&mut self, epoch: u64, next_sequence: u64) -> Unframed<F> {
         let number = self.full.remove(0);
         let window = self.take_full(number);
+        self.full_checkpoint_growth =
+            self.full_checkpoint_growth.saturating_sub(window_checkpoint_growth(&window));
+        if self.full.is_empty() {
+            self.full_checkpoint_growth = 0;
+        }
         let last = window.last;
         self.seal_off(number, (window, last), epoch, next_sequence, true)
     }
@@ -1107,6 +1119,7 @@ impl<F: File> Segments<F> {
     /// what the commits before made in them (TASK-92.41).
     pub fn close_full(&mut self, epoch: u64, next_sequence: u64) -> Vec<Unframed<F>> {
         let full = std::mem::take(&mut self.full);
+        self.full_checkpoint_growth = 0;
         if !full.is_empty() {
             SPANNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1200,6 +1213,7 @@ impl<F: File> Segments<F> {
         let (dek, key) = self.keys.try_encrypting()?;
         let (phase, encryption) = create_open(dir, next, (&dek, key))?;
         let window = std::mem::replace(&mut self.window, Window::starting(number.cell, epoch + 1));
+        let added_growth = window_checkpoint_growth(&window);
         let segment = self.tracked.get_mut(&number).unwrap();
         let Phase::Open { raw, .. } = &segment.phase else {
             unreachable!("the open segment is open")
@@ -1210,6 +1224,7 @@ impl<F: File> Segments<F> {
             slot.drop_handle();
         }
         self.full.push(number);
+        self.full_checkpoint_growth = self.full_checkpoint_growth.saturating_add(added_growth);
         // cladefs: keep at most `FULL_OPEN_LIMIT` full segments' raw handles open between commits
         // so unbounded writes between commits never exhaust `RLIMIT_NOFILE` (board 12887).
         // Fallibly write back dirty PageCache pages before closing the evicted raw handle; if

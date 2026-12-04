@@ -595,8 +595,9 @@ fn without_a_bucket_prints_its_usage() {
     let usage = "usage: cladefs-gc URL [--cell TENANT/CELL] [--every SECONDS] [--at-once PASSES] \
                  [--lease SECONDS] [--metrics FILE] [--report FILE] [--max-delete-objects N] \
                  [--max-delete-bytes N] [--max-requests-per-second N] [--max-refused-passes N] \
-                 [--fast-wal-bucket URL]... | \
-                 cladefs-gc URL [--cell TENANT/CELL] [--fast-wal-bucket URL]... --dry-run | \
+                 [--fast-wal-bucket URL]... [--exclusive-fast-wal] | \
+                 cladefs-gc URL [--cell TENANT/CELL] [--fast-wal-bucket URL]... \
+                 [--exclusive-fast-wal] --dry-run | \
                  cladefs-gc URL --cells [--cell \
                  TENANT/CELL] [--held FILE] | cladefs-gc URL --delete-cell TENANT/CELL \
                  [--force-missing] | cladefs-gc URL --delete-tenant TENANT | cladefs-gc URL \
@@ -1192,7 +1193,7 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let kms = keys::testing::host_kms();
+        let kms = host_kms(&cold);
         assert!(keys::make(&*cold, &kms, cell, 1).await.unwrap());
         let read = head::read(&*cold, cell).await.unwrap();
         let (held, k) = keys::taking(
@@ -1223,7 +1224,18 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         lifecycle::delete(&*cold, cell, 2, 1).await.unwrap();
     });
 
-    // 1. Unconfigured `cladefs-gc` retains the final head and leaves WAL untouched.
+    // 1. Unconfigured `cladefs-gc` retains the final head and leaves WAL untouched; its dry run
+    //    omits the retained final head (#3055).
+    let unconfigured_dry = gc(&[&cold_url, "--dry-run"]);
+    assert!(
+        unconfigured_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unconfigured_dry.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&unconfigured_dry.stdout).contains(&layout::head(cell)),
+        "unconfigured dry run must not list retained final head"
+    );
     let unconfigured = gc(&[&cold_url]);
     assert!(unconfigured.status.success(), "{}", String::from_utf8_lossy(&unconfigured.stderr));
     rt.block_on(async {
@@ -1231,25 +1243,41 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         assert!(bucket::head(&*fast, &wal_key).await.unwrap().is_some());
     });
 
-    // 2. `--dry-run --fast-wal-bucket` reports both WAL objects without deleting anything.
-    let dry = gc(&[&cold_url, "--dry-run", "--fast-wal-bucket", &fast_url]);
+    // 2. Shared `--dry-run --fast-wal-bucket` reports the deleted cell's WAL (positive evidence)
+    //    and leaves the absent-head unnumbered zombie untouched (#3052); `--exclusive-fast-wal`
+    //    reports both without deleting anything.
+    let shared_dry = gc(&[&cold_url, "--dry-run", "--fast-wal-bucket", &fast_url]);
+    assert!(shared_dry.status.success(), "{}", String::from_utf8_lossy(&shared_dry.stderr));
+    let shared_dry_out = String::from_utf8_lossy(&shared_dry.stdout);
+    assert!(
+        shared_dry_out
+            .contains(&format!("{}/{wal_key} wal 80 delete", fast_url.trim_end_matches('/'))),
+        "shared dry run stdout missing dead cell WAL: {shared_dry_out}"
+    );
+    assert!(
+        !shared_dry_out.contains(&zombie_key),
+        "shared dry run must not claim absent-head unnumbered orphan WAL: {shared_dry_out}"
+    );
+
+    let dry = gc(&[&cold_url, "--dry-run", "--fast-wal-bucket", &fast_url, "--exclusive-fast-wal"]);
     assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
     let dry_out = String::from_utf8_lossy(&dry.stdout);
     assert!(
         dry_out.contains(&format!("{}/{wal_key} wal 80 delete", fast_url.trim_end_matches('/'))),
-        "dry run stdout missing dead cell WAL: {dry_out}"
+        "exclusive dry run stdout missing dead cell WAL: {dry_out}"
     );
     assert!(
         dry_out.contains(&format!("{}/{zombie_key} wal 40 delete", fast_url.trim_end_matches('/'))),
-        "dry run stdout missing zombie WAL: {dry_out}"
+        "exclusive dry run stdout missing zombie WAL: {dry_out}"
     );
     rt.block_on(async {
         assert!(bucket::head(&*fast, &wal_key).await.unwrap().is_some());
         assert!(bucket::head(&*fast, &zombie_key).await.unwrap().is_some());
     });
 
-    // 3. Configured `cladefs-gc --fast-wal-bucket` deletes both WAL objects and the final head.
-    let swept = gc(&[&cold_url, "--fast-wal-bucket", &fast_url]);
+    // 3. Configured `cladefs-gc --fast-wal-bucket --exclusive-fast-wal` deletes both WAL objects
+    //    and the final head.
+    let swept = gc(&[&cold_url, "--fast-wal-bucket", &fast_url, "--exclusive-fast-wal"]);
     assert!(swept.status.success(), "{}", String::from_utf8_lossy(&swept.stderr));
     rt.block_on(async {
         assert!(bucket::head(&*fast, &wal_key).await.unwrap().is_none());
