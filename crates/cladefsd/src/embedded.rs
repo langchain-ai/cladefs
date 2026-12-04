@@ -59,13 +59,14 @@ struct OpeningGuard;
 #[cfg(not(madsim))]
 impl Drop for OpeningGuard {
     fn drop(&mut self) {
-        EMBEDDED_OPENING.fetch_sub(1, Ordering::AcqRel);
+        EMBEDDED_OPENING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// RAII reservation held for a wire connection between admission (`Counted::new`) and completion
-/// of `Connection::serve_open` (or connection teardown) so concurrent wire and embedded openings
-/// never double-spend the remaining live FD headroom (review 488 #3081).
+/// RAII reservation held for a wire connection between admission (`Counted::new`) and successful
+/// completion of `Connection::serve_open` (or connection teardown) so concurrent wire and embedded
+/// openings never double-spend the remaining live FD headroom (review 488 #3081, review 489
+/// #3087).
 #[cfg(not(madsim))]
 pub(crate) struct WireOpeningGuard;
 
@@ -73,7 +74,7 @@ pub(crate) struct WireOpeningGuard;
 impl WireOpeningGuard {
     /// Reserves one pending wire connection and returns `(guard, total_pending)`.
     pub(crate) fn begin() -> (Self, usize) {
-        let pending = WIRE_OPENING.fetch_add(1, Ordering::AcqRel) + 1;
+        let pending = WIRE_OPENING.fetch_add(1, Ordering::SeqCst) + 1;
         (Self, pending)
     }
 }
@@ -81,7 +82,7 @@ impl WireOpeningGuard {
 #[cfg(not(madsim))]
 impl Drop for WireOpeningGuard {
     fn drop(&mut self) {
-        WIRE_OPENING.fetch_sub(1, Ordering::AcqRel);
+        WIRE_OPENING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -135,7 +136,7 @@ pub(crate) fn count_open_fds() -> Result<usize, Errno> {
 /// Current number of concurrent in-flight embedded cell openings (review 487 #3069).
 #[cfg(not(madsim))]
 pub(crate) fn opening_count() -> usize {
-    EMBEDDED_OPENING.load(Ordering::Acquire)
+    EMBEDDED_OPENING.load(Ordering::SeqCst)
 }
 
 /// Reads the process's `RLIMIT_NOFILE` soft limit and returns `Some((files, budget))` where
@@ -163,14 +164,17 @@ pub(crate) fn nofile_budget() -> Result<Option<(usize, usize)>, Errno> {
 /// #3081).
 #[cfg(not(madsim))]
 fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
-    let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::AcqRel) + 1;
+    let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::SeqCst) + 1;
     let guard = OpeningGuard;
     let Some((files, budget)) = nofile_budget()? else {
         return Ok(guard);
     };
+    // Sample `WIRE_OPENING` before `count_open_fds()` so a wire opening that acquires its cell FDs
+    // and drops its reservation concurrently is counted in at least one of the two snapshots
+    // (review 489 #3088).
+    let wire_opening = WIRE_OPENING.load(Ordering::SeqCst);
     let open = count_open_fds()?;
     let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
-    let wire_opening = WIRE_OPENING.load(Ordering::Acquire);
     let needed = open
         .saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS))
         .saturating_add(wire_opening.saturating_mul(per_conn));

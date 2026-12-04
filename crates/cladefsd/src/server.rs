@@ -643,8 +643,11 @@ impl Counted {
         #[cfg(not(madsim))]
         let wire_opening = {
             let (guard, pending_wire) = crate::embedded::WireOpeningGuard::begin();
-            let embedded_now = tenant.daemon.embedded_work.count();
+            // Sample `EMBEDDED_OPENING` before `embedded_work.count()` and `count_open_fds()` so
+            // an embedded opening finishing concurrently is counted in at least one snapshot
+            // (review 489 #3088).
             let embedded_opening = crate::embedded::opening_count();
+            let embedded_now = tenant.daemon.embedded_work.count();
             if embedded_now > 0 || embedded_opening > 0 {
                 let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
                 let budget = crate::embedded::nofile_budget()
@@ -985,6 +988,7 @@ fn start_connection(
 ) -> mpsc::Receiver<()> {
     let daemon = Arc::clone(&tenant.daemon);
     let (done, finished) = mpsc::channel();
+    #[cfg_attr(madsim, allow(unused_mut))]
     let mut counted = match Counted::new(&tenant) {
         Ok(counted) => counted,
         Err(why) => {
@@ -2855,8 +2859,13 @@ impl Connection {
     ) {
         let mut reply = answer.reply_header();
         let opened = self.open(&path, how, &build).await;
-        #[cfg(not(madsim))]
-        self.wire_opening.lock().unwrap().take();
+        // Release the connection's pending-open FD reservation only once an OPEN succeeds and
+        // installs the cell's live descriptors; failed or EBUSY OPENs keep the reservation until a
+        // retry succeeds or the connection closes (review 489 #3087).
+        if opened.is_ok() {
+            #[cfg(not(madsim))]
+            self.wire_opening.lock().unwrap().take();
+        }
         let (payload, fds) = match &opened {
             Ok((cell, ephemeral, capacity)) => {
                 let (arena, max_map_count) = (self.arena_id(), max_map_count());

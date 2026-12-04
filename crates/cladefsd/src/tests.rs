@@ -11708,10 +11708,18 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
             .unwrap_or(0)
     };
 
+    struct RestoreNofile(libc::rlimit);
+    impl Drop for RestoreNofile {
+        fn drop(&mut self) {
+            // SAFETY: Restores the process's original RLIMIT_NOFILE on normal exit or panic.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
+        }
+    }
+
     // 1. Exercise a soft limit (2048 -> budget 1536) ABOVE the old static daemon-only fast path
     //    (OWN_OPEN_FILES=1024 + 16 = 1040) with 0 embedded cells open, while holding enough
-    //    non-cladefs FDs to push live usage over 1536. The live check must refuse with EMFILE and
-    //    create zero child directories under tenant 0.
+    //    non-cladefs FDs to push live usage over 1536. Install soft_2048 BEFORE opening filler
+    //    files so an inherited 1024 soft limit does not fail test setup (review 489 #3089).
     let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: Reads the process's open-file limits into `orig`.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
@@ -11720,22 +11728,24 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
         "test requires RLIMIT_NOFILE hard limit >= 2048, got {}",
         orig.rlim_max
     );
-    let base_open = std::fs::read_dir("/proc/self/fd").unwrap().count();
-    let mut extras = Vec::new();
-    while base_open + extras.len() < 1540 {
-        extras.push(std::fs::File::open("/dev/null").unwrap());
-    }
+    let _restore_nofile = RestoreNofile(orig);
     let soft_2048 = libc::rlimit { rlim_cur: 2048, ..orig };
-    // SAFETY: Temporarily lowers this test process's soft FD limit and restores it below.
+    // SAFETY: Temporarily sets this test process's soft FD limit to 2048; `_restore_nofile`
+    // restores `orig` after all filler files are dropped.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
-    let refused_create = futures::executor::block_on(daemon.create_embedded(
-        0,
-        1 << 20,
-        bucket_cell::cell::Kind::Sqlite,
-    ));
-    // SAFETY: Restores the original RLIMIT_NOFILE immediately.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
-    drop(extras);
+
+    let refused_create = {
+        let base_open = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let mut extras = Vec::new();
+        while base_open + extras.len() < 1540 {
+            extras.push(std::fs::File::open("/dev/null").unwrap());
+        }
+        futures::executor::block_on(daemon.create_embedded(
+            0,
+            1 << 20,
+            bucket_cell::cell::Kind::Sqlite,
+        ))
+    };
 
     assert_eq!(
         refused_create.err(),
@@ -11761,17 +11771,14 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     let before_fork_children = count_tenant0_cells();
     assert_eq!(before_fork_children, 1);
 
-    let open_now = std::fs::read_dir("/proc/self/fd").unwrap().count();
-    let mut fork_extras = Vec::new();
-    while open_now + fork_extras.len() < 1540 {
-        fork_extras.push(std::fs::File::open("/dev/null").unwrap());
-    }
-    // SAFETY: Temporarily lowers this test process's soft FD limit and restores it below.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
-    let refused_fork = futures::executor::block_on(daemon.fork_embedded(0, version, 1 << 20));
-    // SAFETY: Restores the original RLIMIT_NOFILE immediately.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
-    drop(fork_extras);
+    let refused_fork = {
+        let open_now = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let mut fork_extras = Vec::new();
+        while open_now + fork_extras.len() < 1540 {
+            fork_extras.push(std::fs::File::open("/dev/null").unwrap());
+        }
+        futures::executor::block_on(daemon.fork_embedded(0, version, 1 << 20))
+    };
 
     assert_eq!(
         refused_fork.err(),
@@ -11784,6 +11791,7 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
         "refused fork_embedded must not publish an orphan child under tenant 0"
     );
     drop(first);
+    drop(_restore_nofile);
 
     // Review 487 #3073: oversized gRPC status reasons are bounded while preserving code & errno.
     let huge = format!("no image is named \"{}\"", "a".repeat(8192));
