@@ -840,6 +840,18 @@ mod linux_main {
                 false
             }
         }
+
+        async fn close_all_cells(&self) -> usize {
+            let drained: Vec<Arc<CellClient>> = {
+                let mut open = self.open_cells.lock().await;
+                open.drain().map(|(_, c)| c).collect()
+            };
+            let count = drained.len();
+            if count > 0 {
+                let _ = tokio::task::spawn_blocking(move || drop(drained)).await;
+            }
+            count
+        }
     }
 
     fn run_agent(args: &[String]) -> Result<()> {
@@ -936,6 +948,10 @@ mod linux_main {
             "OpenCell" => op_open_cell(state, req).await,
             "AttachCell" => op_attach_cell(state, req).await,
             "CloseCell" => op_close_cell(state, req).await,
+            "CloseAllCells" => {
+                let closed = state.close_all_cells().await;
+                json!({ "ok": true, "closed": closed })
+            }
             "DeleteCell" => op_delete_cell(state, req).await,
             "ForkCell" => op_fork_cell(state, req).await,
             "MakeVersion" => op_make_version(state, req).await,
@@ -953,6 +969,8 @@ mod linux_main {
             "BlockDiscardAndResize" => op_block_discard_and_resize(state, req).await,
             "MultiVmBurst" => op_multi_vm_burst(state, req).await,
             "CancelMidRpc" => op_cancel_mid_rpc(state, req).await,
+            "SetDiskGovernance" => op_set_disk_governance(state, req).await,
+            "StreamAbuse" => op_stream_abuse(state, req).await,
             other => transient_reply(format!("unknown op {other:?}")),
         }
     }
@@ -5114,6 +5132,240 @@ mod linux_main {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // SetDiskGovernance: live disk cap / cache_cap / dirty_budget / headroom updates
+    // Exercises `disks.rs::update_governance` (`disk_pool_governance_update`).
+    // -------------------------------------------------------------------------
+
+    async fn op_set_disk_governance(state: &Arc<AgentState>, req: &Value) -> Value {
+        let id = req_str(req, "disk_id").unwrap_or("disk-0").to_owned();
+        let cap_bytes = req.get("cap_bytes").and_then(Value::as_u64);
+        let clear_cap = req_bool(req, "clear_cap", false);
+        let cache_cap_bytes = req.get("cache_cap_bytes").and_then(Value::as_u64);
+        let clear_cache_cap = req_bool(req, "clear_cache_cap", false);
+        let dirty_budget_bytes = req.get("dirty_budget_bytes").and_then(Value::as_u64);
+        let clear_dirty_budget = req_bool(req, "clear_dirty_budget", false);
+        let headroom_percent =
+            req.get("headroom_percent").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+        let clear_headroom = req_bool(req, "clear_headroom", false);
+
+        let mut client = match state.control_client().await {
+            Ok(c) => c,
+            Err(e) => return transient_reply(e),
+        };
+        let grpc_req = proto::SetDiskGovernanceRequest {
+            id: id.clone(),
+            cap_bytes,
+            clear_cap,
+            cache_cap_bytes,
+            clear_cache_cap,
+            headroom_bytes: None,
+            headroom_percent,
+            clear_headroom,
+            dirty_budget_bytes,
+            clear_dirty_budget,
+            placement: None,
+        };
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.set_disk_governance(grpc_req)).await
+        {
+            Ok(Ok(_)) => json!({ "ok": true, "disk_id": id }),
+            Ok(Err(status)) => {
+                if is_transport_status(&status) {
+                    state.invalidate_control().await;
+                }
+                if status.code() == Code::NotFound {
+                    return transient_reply(format!("SetDiskGovernance disk {id} not found"));
+                }
+                classify_tonic_status("SetDiskGovernance", &status)
+            }
+            Err(_) => {
+                state.invalidate_control().await;
+                transient_reply("SetDiskGovernance timeout")
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // StreamAbuse: exercise doc-4 guest Unix stream error/supersede/backpressure paths
+    // (`stream_bounds_err`, `stream_supersede`, `stream_credit_wait`, `stream_partial_write`).
+    // -------------------------------------------------------------------------
+
+    async fn op_stream_abuse(state: &Arc<AgentState>, req: &Value) -> Value {
+        let tenant = req_u64(req, "tenant", 0);
+        let cell = req_u64(req, "cell", 0);
+        let seed = req_u64(req, "seed", 1);
+        if cell == 0 {
+            return transient_reply("StreamAbuse requires non-zero cell");
+        }
+        let vms_sock = state.vms_sock.clone();
+        let pid = std::process::id();
+        static ABUSE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = ABUSE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stream_sock = PathBuf::from(format!("/tmp/cladefs-stream-abuse-{pid}-{seq}.sock"));
+
+        let res = tokio::task::spawn_blocking(move || -> Value {
+            let _ = std::fs::remove_file(&stream_sock);
+            let cid = CellId { tenant, id: cell };
+            let cell_client = match CellClient::connect_cell(&vms_sock, cid) {
+                Ok(c) => c,
+                Err(e) => return transient_reply(format!("StreamAbuse connect_cell: {e:#}")),
+            };
+            let listener = match UnixListener::bind(&stream_sock) {
+                Ok(l) => l,
+                Err(e) => return transient_reply(format!("StreamAbuse bind: {e}")),
+            };
+            let mut token = [0u8; doc4::STREAM_TOKEN_LEN];
+            for (idx, b) in token.iter_mut().enumerate() {
+                *b = ((seed.wrapping_add((idx as u64).wrapping_mul(31))) & 0xff) as u8;
+            }
+            if let Err(errno) = cell_client.guest_stream(
+                false,
+                false,
+                token,
+                None,
+                false,
+                false,
+                listener.as_fd(),
+            ) {
+                let _ = std::fs::remove_file(&stream_sock);
+                if is_fatal_errno(errno) {
+                    return json!({
+                        "ok": false,
+                        "fatal": true,
+                        "kind": "extent_corrupt",
+                        "error": format!("StreamAbuse guest_stream fatal errno {errno:?}"),
+                    });
+                }
+                return transient_reply(format!("StreamAbuse guest_stream: {errno:?}"));
+            }
+            drop(listener);
+
+            let info_req = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_INFO, 0, 1, &[], &[]);
+            let mut bounds_closed = false;
+            let mut superseded = false;
+            let mut pipelined_ok = 0u64;
+
+            // 1. Out-of-bounds StreamRequest header -> `stream_bounds_err`.
+            if let Ok(mut s1) = UnixStream::connect(&stream_sock) {
+                let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s1.set_write_timeout(Some(Duration::from_secs(2)));
+                if s1.write_all(&token).is_ok() {
+                    let mut bad_hdr = [0u8; 16];
+                    bad_hdr[0..8].copy_from_slice(&1u64.to_le_bytes());
+                    // readable=0, writable=0 -> violates `size_of::<RequestHeader>()..=MAX_READABLE`.
+                    let _ = s1.write_all(&bad_hdr);
+                    let mut probe_buf = [0u8; 16];
+                    match s1.read(&mut probe_buf) {
+                        Ok(0) | Err(_) => bounds_closed = true,
+                        Ok(n) => {
+                            let _ = std::fs::remove_file(&stream_sock);
+                            return json!({
+                                "ok": false,
+                                "fatal": true,
+                                "kind": "protocol_violation",
+                                "error": format!("StreamAbuse expected EOF on out-of-bounds header, got {n} bytes"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Concurrent second authenticated stream -> `stream_supersede`.
+            if let Ok(mut s2) = UnixStream::connect(&stream_sock) {
+                let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s2.set_write_timeout(Some(Duration::from_secs(2)));
+                if s2.write_all(&token).is_ok()
+                    && fdisk_send(&mut s2, 2, &info_req, 48 + 8).is_ok()
+                    && matches!(fdisk_recv(&mut s2), Ok((_, ref b, 0)) if b.len() == 48)
+                {
+                    // Keep `s2` open while opening `s3` with the same token to supersede `s2`.
+                    if let Ok(mut s3) = UnixStream::connect(&stream_sock) {
+                        let _ = s3.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = s3.set_write_timeout(Some(Duration::from_secs(3)));
+                        if s3.write_all(&token).is_ok()
+                            && fdisk_send(&mut s3, 3, &info_req, 48 + 8).is_ok()
+                            && matches!(fdisk_recv(&mut s3), Ok((_, ref b, 0)) if b.len() == 48)
+                        {
+                            superseded = true;
+                            let mut eof_buf = [0u8; 16];
+                            let _ = s2.read(&mut eof_buf);
+                            drop(s2);
+
+                            // 3. Shrink client SO_RCVBUF and pipeline INFO requests with large
+                            //    declared `writable` (512 KiB each; 280 * 512 KiB = 140 MiB >
+                            //    STREAM_BYTES 64 MiB and 280 > STREAM_REQUESTS 256) before
+                            //    draining replies -> `stream_partial_write` + `stream_credit_wait`.
+                            let small_buf: libc::c_int = 4096;
+                            // SAFETY: `s3` is a valid open UnixStream fd and `small_buf` is a
+                            // properly initialized `c_int` of size `size_of::<libc::c_int>()`.
+                            let _ = unsafe {
+                                libc::setsockopt(
+                                    s3.as_raw_fd(),
+                                    libc::SOL_SOCKET,
+                                    libc::SO_RCVBUF,
+                                    (&raw const small_buf).cast(),
+                                    size_of::<libc::c_int>() as libc::socklen_t,
+                                )
+                            };
+                            let burst: u64 = 280;
+                            let mut sent: u64 = 0;
+                            for k in 0..burst {
+                                let req_bytes = fdisk_doc4_req(
+                                    doc4::VIRTIO_EXTENT_T_INFO,
+                                    0,
+                                    100 + k,
+                                    &[],
+                                    &[],
+                                );
+                                if fdisk_send(&mut s3, 100 + k, &req_bytes, 512 * 1024).is_err() {
+                                    break;
+                                }
+                                sent += 1;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                            for _ in 0..sent {
+                                match fdisk_recv(&mut s3) {
+                                    Ok((_, body, 0)) if body.len() == 48 => {
+                                        pipelined_ok += 1;
+                                    }
+                                    Ok((_, body, status)) => {
+                                        let errno = Errno::from_raw(status as i32);
+                                        if is_fatal_errno(errno) {
+                                            let _ = std::fs::remove_file(&stream_sock);
+                                            return json!({
+                                                "ok": false,
+                                                "fatal": true,
+                                                "kind": "extent_corrupt",
+                                                "error": format!("StreamAbuse pipelined INFO fatal status={status} len={}", body.len()),
+                                            });
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = std::fs::remove_file(&stream_sock);
+            drop(cell_client);
+            json!({
+                "ok": true,
+                "bounds_closed": bounds_closed,
+                "superseded": superseded,
+                "pipelined_ok": pipelined_ok,
+            })
+        })
+        .await;
+
+        match res {
+            Ok(v) => v,
+            Err(e) => transient_reply(format!("StreamAbuse task join: {e}")),
+        }
+    }
+
     // =========================================================================
     // ORCHESTRATE subcommand
     // =========================================================================
@@ -7081,17 +7333,21 @@ mod linux_main {
         }
 
         let roll = rng.range(100);
-        if roll < 22 {
+        if roll < 20 {
             do_commit_extents(ctx, clients, rng, slot_idx, false).await;
-        } else if roll < 36 {
+        } else if roll < 34 {
             do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
-        } else if roll < 50 {
+        } else if roll < 46 {
             do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
-        } else if roll < 64 {
+        } else if roll < 58 {
             do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
-        } else if roll < 76 {
+        } else if roll < 70 {
             do_verify_extents(ctx, clients, rng, slot_idx, false).await;
-        } else if roll < 88 {
+        } else if roll < 76 {
+            do_set_disk_governance(ctx, clients, rng).await;
+        } else if roll < 82 {
+            do_stream_abuse(ctx, clients, rng, slot_idx).await;
+        } else if roll < 90 {
             do_cancel_mid_rpc(
                 ctx,
                 clients,
@@ -7362,6 +7618,58 @@ mod linux_main {
         }
     }
 
+    async fn do_set_disk_governance(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+    ) {
+        let host_idx = rng.range(2);
+        let disk_id = if rng.chance(50) { "disk-0" } else { "disk-1" };
+        let tight = rng.chance(55);
+        let req = if tight {
+            json!({
+                "op": "SetDiskGovernance",
+                "disk_id": disk_id,
+                "cap_bytes": if rng.chance(50) { 4 * 1024 * 1024 } else { 8 * 1024 * 1024 },
+                "cache_cap_bytes": 256 * 1024,
+                "dirty_budget_bytes": 256 * 1024,
+                "headroom_percent": 10,
+            })
+        } else {
+            json!({
+                "op": "SetDiskGovernance",
+                "disk_id": disk_id,
+                "cap_bytes": 48 * 1024 * 1024,
+                "cache_cap_bytes": 4 * 1024 * 1024,
+                "clear_dirty_budget": true,
+                "clear_headroom": true,
+            })
+        };
+        let _ = clients.call(ctx, host_idx, &req, Duration::from_secs(2)).await;
+    }
+
+    async fn do_stream_abuse(
+        ctx: &OrchestrateCtx,
+        clients: &mut AgentClients,
+        rng: &mut ChaosRng,
+        slot_idx: usize,
+    ) {
+        let Some(snap) = ensure_slot_created(ctx, clients, rng, slot_idx).await else {
+            return;
+        };
+        let Some((tenant, cell)) = snap.cladefs_id else {
+            return;
+        };
+        let seed = rng.next_u64().max(1);
+        let req = json!({
+            "op": "StreamAbuse",
+            "tenant": tenant,
+            "cell": cell,
+            "seed": seed,
+        });
+        let _ = clients.call(ctx, snap.owner_host_idx, &req, Duration::from_secs(4)).await;
+    }
+
     async fn step_pressure_reclaim_gc(
         ctx: &OrchestrateCtx,
         clients: &mut AgentClients,
@@ -7375,9 +7683,9 @@ mod linux_main {
         };
         if mode == CellMode::Fdisk {
             let roll = rng.range(100);
-            if roll < 50 {
+            if roll < 42 {
                 do_block_discard_resize(ctx, clients, rng, slot_idx).await;
-            } else if roll < 70 {
+            } else if roll < 58 {
                 let host_idx = rng.range(2);
                 let _ = clients
                     .call(
@@ -7387,7 +7695,11 @@ mod linux_main {
                         Duration::from_secs(2),
                     )
                     .await;
-            } else if roll < 86 {
+            } else if roll < 70 {
+                do_set_disk_governance(ctx, clients, rng).await;
+            } else if roll < 80 {
+                do_stream_abuse(ctx, clients, rng, slot_idx).await;
+            } else if roll < 90 {
                 let fdisk_lock = {
                     let m = ctx.model.lock().await;
                     Arc::clone(&m.cells[slot_idx].fdisk_lock)
@@ -7408,17 +7720,21 @@ mod linux_main {
         }
 
         let roll = rng.range(100);
-        if roll < 32 {
+        if roll < 26 {
             do_pressure_reclaim_burst(ctx, clients, rng, slot_idx).await;
-        } else if roll < 52 {
+        } else if roll < 42 {
             do_deep_fork_chain(ctx, clients, rng, slot_idx).await;
+        } else if roll < 54 {
+            do_set_disk_governance(ctx, clients, rng).await;
         } else if roll < 66 {
+            do_stream_abuse(ctx, clients, rng, slot_idx).await;
+        } else if roll < 76 {
             do_make_version_and_warm(ctx, clients, rng, slot_idx).await;
-        } else if roll < 78 {
+        } else if roll < 85 {
             do_fork_promote_migrate(ctx, clients, rng, slot_idx).await;
-        } else if roll < 88 {
+        } else if roll < 92 {
             do_place_or_failover(ctx, clients, rng, slot_idx, true).await;
-        } else if roll < 95 {
+        } else if roll < 96 {
             do_cancel_mid_rpc(
                 ctx,
                 clients,
@@ -7454,6 +7770,31 @@ mod linux_main {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Restore relaxed disk governance caps before final verification so a tight cap
+        // applied during chaos does not block quiescent reads/attaches.
+        for h in 0..2 {
+            if !up[h] {
+                continue;
+            }
+            for disk_id in ["disk-0", "disk-1"] {
+                let _ = clients
+                    .call(
+                        ctx,
+                        h,
+                        &json!({
+                            "op": "SetDiskGovernance",
+                            "disk_id": disk_id,
+                            "clear_cap": true,
+                            "cache_cap_bytes": 8 * 1024 * 1024,
+                            "clear_dirty_budget": true,
+                            "clear_headroom": true,
+                        }),
+                        Duration::from_secs(1),
+                    )
+                    .await;
+            }
         }
 
         let slots: Vec<TrackedCell> = {
@@ -7547,6 +7888,17 @@ mod linux_main {
                         ctx.probes.inc_verifies();
                     }
                 }
+            }
+        }
+
+        // Release all open `CellClient` connections (and their mapped `/memfd` pages) on both
+        // agents before `orchestrate` returns so a subsequent `cladefs-cluster-audit` SIGTERM
+        // drain test does not wait on long-lived agent `pidfd`s (TASK-79.100).
+        for h in 0..2 {
+            if up[h] {
+                let _ = clients
+                    .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
+                    .await;
             }
         }
     }

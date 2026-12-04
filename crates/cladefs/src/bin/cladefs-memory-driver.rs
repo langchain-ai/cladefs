@@ -2430,6 +2430,8 @@ mod imp {
         let mut seed: u64 = 42;
         let mut mem_bytes: u64 = 1024 * 1024;
         let mut window_bytes: u64 = 512 * 1024;
+        let mut promote_live = false;
+        let mut reclaim_nodes: usize = 0;
 
         let mut i = 0;
         while i < args.len() {
@@ -2475,8 +2477,16 @@ mod imp {
                         .parse()
                         .context("parsing --window-bytes")?;
                 }
+                "--promote-live" => {
+                    promote_live = true;
+                }
+                "--reclaim-nodes" => {
+                    reclaim_nodes = next_flag_val(args, &mut i, flag, inline_val)?
+                        .parse()
+                        .context("parsing --reclaim-nodes")?;
+                }
                 other => bail!(
-                    "unknown flag {other:?}; usage: commit-vq-stress [--vms PATH] [--control PATH] [--cell ID] [--disk-cell ID] [--rounds N] [--threads T] [--seed S] [--mem-bytes B] [--window-bytes B]"
+                    "unknown flag {other:?}; usage: commit-vq-stress [--vms PATH] [--control PATH] [--cell ID] [--disk-cell ID] [--rounds N] [--threads T] [--seed S] [--mem-bytes B] [--window-bytes B] [--promote-live] [--reclaim-nodes N]"
                 ),
             }
             i += 1;
@@ -2486,7 +2496,14 @@ mod imp {
         let threads = threads.clamp(1, 8);
         let rounds = rounds.max(1);
         mem_bytes = mem_bytes.max(32 * ps).next_multiple_of(ps);
-        let disk_init_bytes = ((threads as u64) * 4 * ps).max(256 * 1024).next_multiple_of(ps);
+        // `BlockDevice::node_bytes()` is `fanout(4096) * 4096 = 170 * 4096 = 696_320` bytes (~680 KiB).
+        let node_bytes_approx = (170u64 * 4096).next_multiple_of(ps);
+        let pages_per_node = (node_bytes_approx / ps).max(1) as usize;
+        let reclaim_disk_bytes = (reclaim_nodes as u64).saturating_mul(node_bytes_approx);
+        let disk_init_bytes = ((threads as u64) * 4 * ps)
+            .max(256 * 1024)
+            .max(reclaim_disk_bytes)
+            .next_multiple_of(ps);
         window_bytes = window_bytes.max(disk_init_bytes * 2).next_multiple_of(ps);
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -2595,8 +2612,42 @@ mod imp {
         let ram_base_page: usize = 4;
         let ram_per_thread = (total_ram_pages.saturating_sub(ram_base_page) / threads).clamp(1, 4);
         let disk_total_pages = if disk_active { (session.disk_size / ps) as usize } else { 0 };
-        let disk_per_thread =
-            if disk_total_pages >= threads { (disk_total_pages / threads).clamp(1, 4) } else { 0 };
+        // Build the mapping of worker disk slots -> actual disk page indices.
+        // When `--reclaim-nodes N` is enabled, spread slots across `N` distinct 64 KiB nodes
+        // (2 sibling pages per node) so committed clean nodes exceed `CLADEFS_DISK_PRIVATE_BYTES`
+        // and trigger `reclaim_disk_private` (`fdisk_reclaim_ran`) plus retired-piece recovery
+        // (`fdisk_retired_piece_recovered`) when sibling pages are re-read after compaction.
+        let (disk_per_thread, disk_slot_pages): (usize, Arc<Vec<u64>>) =
+            if reclaim_nodes > 0 && disk_total_pages >= pages_per_node {
+                let avail_nodes = (disk_total_pages / pages_per_node).min(reclaim_nodes).min(32);
+                let nodes_per_thread = (avail_nodes / threads).max(1);
+                let pages_per_owned_node =
+                    if pages_per_node >= 2 && threads * nodes_per_thread * 2 <= 64 {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                let dpt = (nodes_per_thread * pages_per_owned_node).min(64 / threads);
+                let mut map = Vec::with_capacity(threads * dpt);
+                for tid in 0..threads {
+                    for s in 0..dpt {
+                        let node_idx = (tid * nodes_per_thread + s / pages_per_owned_node)
+                            % avail_nodes.max(1);
+                        let sub = s % pages_per_owned_node;
+                        let page = (node_idx * pages_per_node + sub) as u64;
+                        map.push(page.min((disk_total_pages - 1) as u64));
+                    }
+                }
+                (dpt, Arc::new(map))
+            } else {
+                let dpt = if disk_total_pages >= threads {
+                    (disk_total_pages / threads).clamp(1, 4)
+                } else {
+                    0
+                };
+                let map: Vec<u64> = (0..(threads * dpt)).map(|p| p as u64).collect();
+                (dpt, Arc::new(map))
+            };
 
         // Attach direct F_COMMIT_VQ when UFFD + F_DISK are active.
         let mut vq = if uffd_active && disk_active {
@@ -2632,7 +2683,9 @@ mod imp {
             let pause_w = Arc::clone(&vcpu_pause_lock);
             let final_ram_w = Arc::clone(&final_ram_seeds);
             let final_disk_w = Arc::clone(&final_disk_seeds);
+            let disk_slot_pages_w = Arc::clone(&disk_slot_pages);
             let disk_size_w = session.disk_size;
+            let reclaim_mode = reclaim_nodes > 0;
 
             worker_handles.push(std::thread::spawn(move || -> Result<()> {
                 let ram_start = ram_base_page + tid * ram_per_thread;
@@ -2691,12 +2744,25 @@ mod imp {
                     if disk_per_thread > 0
                         && let Some((disk_ptr, _)) = disk_region
                     {
-                        for step in 0..disk_per_thread.min(2) {
+                        let writes_this_round = if reclaim_mode && r >= 2 {
+                            // After seeding both sibling pages per node in early rounds, overwrite
+                            // only even slots (sub_page 0) so odd sibling pages stay untouched on
+                            // compacted/retired extents and cold nodes stay clean for reclaim.
+                            1usize
+                        } else {
+                            disk_per_thread.min(2)
+                        };
+                        for step in 0..writes_this_round {
                             if stop_w.load(Ordering::Acquire) {
                                 break;
                             }
-                            let slot = ((r as usize) + step) % disk_per_thread;
-                            let page = (disk_start + slot) as u64;
+                            let slot = if reclaim_mode && r >= 2 {
+                                (((r as usize) * 2) % disk_per_thread) & !1usize
+                            } else {
+                                ((r as usize) * 2 + step) % disk_per_thread
+                            };
+                            let global_slot = disk_start + slot;
+                            let page = disk_slot_pages_w[global_slot];
                             let pseed = seed
                                 .wrapping_add(500_000)
                                 .wrapping_add(r.wrapping_mul(1024))
@@ -2705,8 +2771,8 @@ mod imp {
                             fill_page(&mut page_buf, page, pseed, disk_tag);
                             write_mapped_page(disk_ptr, disk_size_w, page, ps, &page_buf)?;
                             local_disk[slot] = Some(pseed);
-                            if page < 64 {
-                                dirty_w.fetch_or(1u64 << page, Ordering::Release);
+                            if global_slot < 64 {
+                                dirty_w.fetch_or(1u64 << global_slot, Ordering::Release);
                             }
 
                             let got = read_mapped_page(disk_ptr, disk_size_w, page, ps)?;
@@ -2718,23 +2784,34 @@ mod imp {
                             bucket_cell::buggify::probe("uffd_vq_faults");
                             faults_w.fetch_add(1, Ordering::Relaxed);
                         }
-                        for (slot, expected) in local_disk.iter().enumerate() {
-                            if stop_w.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if let Some(pseed) = *expected {
-                                let page = (disk_start + slot) as u64;
-                                let got = read_mapped_page(disk_ptr, disk_size_w, page, ps)?;
-                                if let Err(err) = verify_page(&got, page, pseed, disk_tag) {
-                                    report_uffd_corrupt(&format!(
-                                        "live F_DISK re-read mismatch tid={tid} round={r} page={page}: {err}"
-                                    ));
+                        // In reclaim mode, skip re-reading cold nodes on most rounds so they stay
+                        // clean across `CLADEFS_RSS_SCAN_MS` and get reclaimed back to `Entry::Lazy`;
+                        // then re-read and strictly verify them every 4th round and on the last round
+                        // to exercise retired-piece recovery (`fdisk_retired_piece_recovered`).
+                        let verify_cold = !reclaim_mode || r.is_multiple_of(4) || r + 1 == rounds;
+                        if verify_cold {
+                            for (slot, expected) in local_disk.iter().enumerate() {
+                                if stop_w.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Some(pseed) = *expected {
+                                    let page = disk_slot_pages_w[disk_start + slot];
+                                    let got = read_mapped_page(disk_ptr, disk_size_w, page, ps)?;
+                                    if let Err(err) = verify_page(&got, page, pseed, disk_tag) {
+                                        report_uffd_corrupt(&format!(
+                                            "live F_DISK re-read mismatch tid={tid} round={r} page={page}: {err}"
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                     drop(_vcpu_running);
-                    std::thread::yield_now();
+                    if reclaim_mode && r.is_multiple_of(3) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
 
                 {
@@ -2749,7 +2826,8 @@ mod imp {
                     let mut out =
                         final_disk_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     for (slot, val) in local_disk.into_iter().enumerate() {
-                        if let Some(dst) = out.get_mut(disk_start + slot) {
+                        let page = disk_slot_pages_w[disk_start + slot] as usize;
+                        if let Some(dst) = out.get_mut(page) {
                             *dst = val;
                         }
                     }
@@ -2758,7 +2836,7 @@ mod imp {
             }));
         }
 
-        // Spawn concurrent commit + persist + governor reclaim thread.
+        // Spawn concurrent commit + persist + governor reclaim + optional live promote thread.
         let vmm_c = Arc::clone(&session.vmm);
         let stop_c = Arc::clone(&session.stop);
         let workers_done_c = Arc::clone(&workers_done);
@@ -2767,25 +2845,30 @@ mod imp {
         let commits_c = Arc::clone(&total_commits);
         let reclaims_c = Arc::clone(&total_reclaims);
         let control_sock_c = control_sock.clone();
-        let owned_disk_pages = (threads * disk_per_thread).min(64);
+        let disk_slot_pages_c = Arc::clone(&disk_slot_pages);
+        let owned_disk_slots = (threads * disk_per_thread).min(64);
+        let reclaim_mode_c = reclaim_nodes > 0;
+        let mut disk_stream_c = session.disk_stream.take();
 
         let commit_thread = std::thread::spawn(move || {
             let commit_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
             let mut iter = 0u64;
+            let mut promoted = false;
             while !workers_done_c.load(Ordering::Acquire) && !stop_c.load(Ordering::Acquire) {
                 if let Some(ring) = vq.as_mut() {
                     let mut mask = dirty_c.swap(0, Ordering::AcqRel);
-                    if mask == 0 && owned_disk_pages > 0 {
-                        let p = (iter as usize) % owned_disk_pages;
-                        mask = 1u64 << p;
+                    if mask == 0 && owned_disk_slots > 0 {
+                        let s = (iter as usize) % owned_disk_slots;
+                        mask = 1u64 << s;
                     }
                     // Split dirty pages into up to 3 overlapping pipelined VQ batches.
                     let mut batches: Vec<Vec<Range<u64>>> =
                         vec![Vec::new(), Vec::new(), Vec::new()];
                     let mut bidx = 0usize;
-                    for p in 0..owned_disk_pages {
-                        if (mask & (1u64 << p)) != 0 {
-                            let off = (p as u64) * ps;
+                    for s in 0..owned_disk_slots {
+                        if (mask & (1u64 << s)) != 0 {
+                            let page = disk_slot_pages_c[s];
+                            let off = page * ps;
                             batches[bidx % 3].push(off..off + ps);
                             bidx += 1;
                         }
@@ -2805,14 +2888,34 @@ mod imp {
                         }
                     }
 
-                    // Periodically exercise SyncCommitQueue + paused-vCPU UFFD Persist.
-                    if iter.is_multiple_of(4) && !stop_c.load(Ordering::Acquire) {
+                    // Periodically exercise SyncCommitQueue + paused-vCPU UFFD Persist, and in
+                    // reclaim mode also issue a `VIRTIO_EXTENT_T_COMMIT` over `disk_stream_c`
+                    // (which invokes `reclaim_disk_private` -> `fdisk_reclaim_ran` mid-session
+                    // while workers are still alive to re-read reclaimed/retired sibling pages).
+                    if iter.is_multiple_of(3) && !stop_c.load(Ordering::Acquire) {
                         let _vcpus_paused =
                             pause_c.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if ring.sync(&cq_rx).is_err() {
                             break;
                         }
-                        if vmm_c.has_uffd() {
+                        if reclaim_mode_c
+                            && iter > 0
+                            && let Some(ref mut gs) = disk_stream_c
+                        {
+                            let c_mid = fdisk_doc4_req(
+                                doc4::VIRTIO_EXTENT_T_COMMIT,
+                                doc4::VIRTIO_EXTENT_COMMIT_UPLOADED,
+                                100 + iter,
+                                &[0u8; 8],
+                                &[],
+                            );
+                            if fdisk_send(gs, 100 + iter, &c_mid, 8).is_ok()
+                                && let Ok((_, _, 0)) = fdisk_recv(gs)
+                            {
+                                commits_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if iter.is_multiple_of(6) && vmm_c.has_uffd() {
                             if vmm_c.send_uffd_persist().is_err() {
                                 break;
                             }
@@ -2838,6 +2941,47 @@ mod imp {
                     }
                 }
 
+                // Live ephemeral->bucket promotion while `ServeMemory` + UFFD workers are actively
+                // faulting and committing (`memory_backend::handle_swap` / `mem_handle_swap`).
+                if promote_live
+                    && !promoted
+                    && (iter == 1 || iter == 5)
+                    && !stop_c.load(Ordering::Acquire)
+                    && let Some(ref crt) = commit_rt
+                {
+                    let ok = crt.block_on(async {
+                        let Ok(mut daemon) = control::connect(&control_sock_c).await else {
+                            return false;
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            daemon.prepare_ephemeral_promotion(
+                                proto::PrepareEphemeralPromotionRequest {
+                                    tenant: mem_cell.tenant,
+                                    cell: mem_cell.id,
+                                    token: 0,
+                                },
+                            ),
+                        )
+                        .await;
+                        matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(3),
+                                daemon.promote_ephemeral_cell(proto::PromoteEphemeralCellRequest {
+                                    tenant: mem_cell.tenant,
+                                    cell: mem_cell.id,
+                                    token: 0,
+                                },),
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        )
+                    });
+                    if ok {
+                        promoted = true;
+                    }
+                }
+
                 // Periodically trigger governor eviction/reclaim concurrently with faults & commits.
                 if iter.is_multiple_of(3)
                     && !stop_c.load(Ordering::Acquire)
@@ -2850,9 +2994,13 @@ mod imp {
                 }
 
                 iter += 1;
-                std::thread::sleep(Duration::from_millis(2));
+                if reclaim_mode_c && iter.is_multiple_of(3) {
+                    std::thread::sleep(Duration::from_millis(18));
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
-            (vq, persisted_rx, cq_rx)
+            (vq, disk_stream_c, persisted_rx, cq_rx)
         });
 
         for h in worker_handles {
@@ -2879,8 +3027,9 @@ mod imp {
             }
         }
         workers_done.store(true, Ordering::Release);
-        let (mut vq, persisted_rx, cq_rx) =
+        let (mut vq, disk_stream_back, persisted_rx, cq_rx) =
             commit_thread.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))?;
+        session.disk_stream = disk_stream_back;
 
         if session.daemon_gone.load(Ordering::Acquire) {
             session.close();

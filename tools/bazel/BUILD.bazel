@@ -56,6 +56,11 @@ config_setting(
 )
 
 config_setting(
+    name = "failpoints_enabled",
+    flag_values = {":failpoints": "true"},
+)
+
+config_setting(
     name = "opt_without_failpoints",
     flag_values = {":failpoints": "false"},
     values = {"compilation_mode": "opt"},

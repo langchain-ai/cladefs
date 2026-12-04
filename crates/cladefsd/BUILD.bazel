@@ -63,6 +63,10 @@ cladefs_rust_library(
     name = "cladefsd",
     srcs = _LIB_SRCS,
     aliases = _DAEMON_ALIASES,
+    crate_features = select({
+        "//tools/bazel:failpoints_enabled": ["failpoints"],
+        "//conditions:default": [],
+    }),
     proc_macro_deps = _PROC_MACROS,
     target_compatible_with = _COMPAT,
     deps = _PROD_DEPS + all_crate_deps(normal = True),

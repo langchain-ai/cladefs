@@ -110,16 +110,13 @@ run_uffd_commit_vq() {
         ORCH_PID=$!
     fi
 
-    # Concurrently hammer host-a with governor shrink-memory eviction pressure AND live
-    # ephemeral->bucket-backed promotion (`PromoteEphemeralCell` -> `memory_backend::handle_swap`
-    # / `mem_handle_swap`) while UFFD + F_COMMIT_VQ is actively faulting and committing!
+    # Concurrently hammer host-a with governor shrink-memory eviction pressure while UFFD +
+    # F_COMMIT_VQ + live `--promote-live` (`mem_handle_swap`) + `--reclaim-nodes 12`
+    # (`fdisk_reclaim_ran` / `fdisk_retired_piece_recovered`) are actively running.
     (
         sleep 0.04
         _i=0
         while [ "$_i" -lt 8 ]; do
-            if [ "$_i" -eq 0 ] || [ "$_i" -eq 2 ]; then
-                agent_exec 10.0.0.2 3000 "/bin/cladefsctl --timeout 2 promote-ephemeral ${MEM_CELL}" > /dev/null 2>&1 || true
-            fi
             agent_exec 10.0.0.2 1500 "/bin/cladefsctl --timeout 1 shrink-memory 0" > /dev/null 2>&1 || true
             _i=$((_i + 1))
             sleep 0.08
@@ -127,10 +124,11 @@ run_uffd_commit_vq() {
     ) &
     SHRINK_PID=$!
 
-    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + reopen integrity stress on host-a.
+    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + live promotion + clean-node
+    # reclaim + reopen integrity stress on host-a.
     _vq_rounds="${CHAOS_VQ_ROUNDS}"
-    [ "$_vq_rounds" -lt 6 ] && _vq_rounds=6
-    _stress_out=$(agent_exec 10.0.0.2 4500 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS}")
+    [ "$_vq_rounds" -lt 10 ] && _vq_rounds=10
+    _stress_out=$(agent_exec 10.0.0.2 6000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --promote-live --reclaim-nodes 4")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
     wait "$SHRINK_PID" || true

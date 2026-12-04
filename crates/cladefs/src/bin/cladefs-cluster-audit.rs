@@ -156,6 +156,16 @@ mod imp {
                 || line.contains("SIGSEGV")
                 || line.contains("SIGABRT")
                 || line.contains("fatal runtime error")
+                || line.contains("placed in another tenant's arena")
+                || line.contains("an object's part, by its tag")
+                || line.contains("an object's part, by its CRC")
+                || line.contains("an object's part, by zstd")
+                || line.contains("an object's part, cut short")
+                || line.contains("an object's trailer, by its magic")
+                || line.contains("has invalid frame trailer")
+                || line.contains("checksum mismatch")
+                || line.contains("MAC mismatch")
+                || line.contains("fatal error persisting a VM's memory")
             {
                 return Some(line.to_owned());
             }
