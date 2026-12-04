@@ -1045,8 +1045,11 @@ impl ExtentCache {
         }
         let mut evicted = 0u64;
         for cached in &gone {
-            cached.extent.mark_slabs_for_punch();
-            evicted += cached.extent.revoke();
+            // Board 15861: use `retire_owned()` instead of cryptographic `revoke()` so any part
+            // still pinned by a live or exit-fenced `Filling::Eager` VM (`place_pinned`, board
+            // 15421) stays intact in the arena memfd until `unplace_pinned`, when it is
+            // immediately evicted and punched.
+            evicted += cached.extent.retire_owned();
         }
         (evicted, gone.len() as u64)
     }
@@ -2084,6 +2087,12 @@ struct Parts {
     /// in-flight `Filling` page-in discards its slab instead of publishing it, and every waiter
     /// fails with `EACCES` (TASK-630, board 2658, board 5544, board 2704).
     revoked: bool,
+    /// cladefs: set by [`CachedExtent::retire_owned`] when [`ExtentCache::evict_owned_cell`]
+    /// removes a closing or deleted cell's sole-owned extent (board 15816, board 15861). Unlike
+    /// `revoked` (cryptographic shred), parts with `pins > 0` remain intact in the arena memfd
+    /// while a `Filling::Eager` VM is exit-fenced (board 15421), and are immediately evicted and
+    /// punched once their final pin drops in `unplace_pinned`.
+    evict_on_unpin: bool,
     /// cladefs: per part, how many lists place it ([`CachedExtent::place`], board 14629): while
     /// any does, it is paged in at one place, its home, kept as it is evicted.
     placements: Vec<u32>,
@@ -2186,6 +2195,7 @@ impl CachedExtent {
             windows: HashMap::new(),
             next: None,
             revoked: false,
+            evict_on_unpin: false,
             placements: vec![0; count],
             pins: vec![0; count],
             evictable: 0,
@@ -2872,6 +2882,50 @@ impl CachedExtent {
         }
     }
 
+    /// cladefs: retires a closing/deleted cell's sole-owned extent (`ExtentCache::evict_owned_cell`,
+    /// board 15816, board 15861): marks all slabs `listed` so they are punched on drop rather than
+    /// parked in arena spares, immediately evicts and punches all unpinned (`pins == 0`) parts and
+    /// homes, and defers evicting/punching any pinned (`pins > 0`) part until `unplace_pinned` so
+    /// an out-of-process `Filling::Eager` VM fenced by `fence_eager_pinned_until_exit` (board
+    /// 15421) never observes zeroed/reused arena pages while still alive.
+    pub fn retire_owned(&self) -> u64 {
+        let homes: Vec<PartSlab> = {
+            let mut parts = self.parts.with(Mutex::lock);
+            parts.evict_on_unpin = true;
+            for slot in &parts.slots {
+                if let PartSlot::Present(slab) = slot {
+                    slab.list();
+                }
+            }
+            let parts = &mut *parts;
+            parts
+                .homes
+                .iter_mut()
+                .zip(&parts.pins)
+                .filter_map(|(home, &pins)| {
+                    if let Some(slab) = home.as_ref() {
+                        slab.list();
+                    }
+                    (pins == 0).then(|| home.take()).flatten()
+                })
+                .collect()
+        };
+        drop(homes);
+        let promoted_targets: Vec<Arc<Self>> = {
+            let promoted = self.promoted_from.with(Mutex::lock);
+            promoted
+                .tracked
+                .iter()
+                .filter_map(|(id, weak)| {
+                    promoted.resident.get(id).cloned().or_else(|| weak.upgrade())
+                })
+                .collect()
+        };
+        let promoted_evicted: u64 =
+            promoted_targets.into_iter().map(|from| from.retire_owned()).sum();
+        self.evict() + promoted_evicted
+    }
+
     /// cladefs: permanently revokes this cached extent on `cache::forget`, evicting all present
     /// pages, unmapping any composed DAX pages derived from this extent even if its parts were
     /// already evicted, and ensuring any in-flight `Filling` page-in drops its slab without
@@ -3026,14 +3080,16 @@ impl CachedExtent {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
-                        if parts.revoked {
-                            // Revoked slabs must always be punched on drop, never parked unpunched
-                            // in `ArenaState::spares` (board 15087).
+                        if parts.revoked || parts.evict_on_unpin {
+                            // Revoked and closed-cell-retired slabs must always be punched on drop,
+                            // never parked unpunched in `ArenaState::spares` (board 15087, 15861).
                             eviction.slab.list();
                         }
                         let staged = eviction.slab.is_staged();
-                        let depopulate_non_revoked =
-                            !staged && parts.placements[eviction.part] > 0 && !parts.revoked;
+                        let depopulate_non_revoked = !staged
+                            && parts.placements[eviction.part] > 0
+                            && !parts.revoked
+                            && !parts.evict_on_unpin;
                         let depopulate_revoked_pinned =
                             parts.revoked && parts.pins[eviction.part] > 0;
                         let keep_home = depopulate_non_revoked || depopulate_revoked_pinned;
@@ -3056,7 +3112,7 @@ impl CachedExtent {
             for (eviction, &(_, depopulate_revoked_pinned, keep_home)) in
                 evictions.into_iter().zip(&homing)
             {
-                if parts.revoked {
+                if parts.revoked || parts.evict_on_unpin {
                     eviction.slab.list();
                 }
                 let slot = &mut parts.slots[eviction.part];
@@ -3139,6 +3195,7 @@ impl CachedExtent {
         let mut became_resident = false;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
+        let evict_on_unpin = table.evict_on_unpin;
         let pinned = table.pins[part] > 0;
         let has_home = table.homes[part].is_some();
         let slot = &mut table.slots[part];
@@ -3158,13 +3215,21 @@ impl CachedExtent {
                 }
             }
             *slot = PartSlot::Failed(Errno::EACCES);
+        } else if evict_on_unpin && !pinned {
+            // Owned cell closed/deleted while this unpinned fill was in flight: punch and drop the
+            // filled slab immediately instead of leaking it past `evict_owned_cell` (board 15861).
+            if let Ok(Some(slab)) = read {
+                slab.list();
+                revoked_drop_slab = Some(slab);
+            }
+            *slot = PartSlot::Absent;
         } else {
             match read {
                 Ok(Some(slab)) => {
-                    if pinned {
+                    if pinned || evict_on_unpin {
                         // A pinned part's arena offset is directly mapped by an eager VM process:
                         // mark it listed so freeing it always punches it instead of keeping it as
-                        // an unpunched spare (board 15086).
+                        // an unpunched spare (board 15086, board 15861).
                         slab.list();
                     }
                     *slot = PartSlot::Present(slab);
@@ -3519,21 +3584,26 @@ impl CachedExtent {
             self.unplace_parts(parts);
             return;
         }
-        let freed: Vec<PartSlab> = {
+        let (freed, evict_retired): (Vec<PartSlab>, bool) = {
             let mut table = self.parts.with(Mutex::lock);
             let was_evictable = table.evictable;
             let mut freed = Vec::new();
+            let mut evict_retired = false;
             for part in parts {
                 let pins = &mut table.pins[part];
                 *pins = pins.checked_sub(1).expect("a part unpinned, not pinned");
                 if *pins == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
                     table.evictable += 1;
+                    if table.evict_on_unpin {
+                        evict_retired = true;
+                    }
                 }
                 let placements = &mut table.placements[part];
                 *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
-                // Free the reserved home when unplaced completely, or when a revoked extent loses
-                // its last eager-VM pin (board 15260).
-                if (*placements == 0 || (table.revoked && table.pins[part] == 0))
+                // Free the reserved home when unplaced completely, or when a revoked/retired extent
+                // loses its last eager-VM pin (board 15260, board 15861).
+                if (*placements == 0
+                    || ((table.revoked || table.evict_on_unpin) && table.pins[part] == 0))
                     && let Some(home) = table.homes[part].take()
                 {
                     freed.push(home);
@@ -3542,6 +3612,7 @@ impl CachedExtent {
             if was_evictable == 0
                 && table.evictable > 0
                 && !table.revoked
+                && !table.evict_on_unpin
                 && let Some(cache) = self.cache.upgrade()
             {
                 table.windows.retain(|_, window| window.strong_count() > 0);
@@ -3555,10 +3626,13 @@ impl CachedExtent {
                     Arc::downgrade(self),
                 );
             }
-            freed
+            (freed, evict_retired)
         };
         // Freed past the extent's lock.
         drop(freed);
+        if evict_retired {
+            let _ = self.evict();
+        }
     }
 
     /// cladefs: ends a [`CachedExtent::place`] of its pages `pages` (board 14629): a part no list
@@ -4242,6 +4316,77 @@ mod placement {
                 "shredded plaintext bytes (first byte {:#04x}) survived unpunched in the arena \
                  memfd after CachedExtent::revoke()",
                 page[0]
+            );
+        });
+    }
+
+    /// Board 15861: `CachedExtent::retire_owned()` (invoked by `ExtentCache::evict_owned_cell` on
+    /// ephemeral cell close / cell delete) must NOT punch slabs that still have `pins > 0`
+    /// (`place_pinned` held by a live or exit-fenced `Filling::Eager` VM; board 15421), and must
+    /// immediately evict and punch those slabs once `unplace_pinned` drops the final pin (board
+    /// 15816).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retire_owned_preserves_pinned_eager_slab_until_unplace_then_punches() {
+        use std::os::unix::fs::FileExt as _;
+
+        let (arena, cached) = two_parts();
+        let ps = page_size() as usize;
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // Pin part 0 (eager VM mapping) and also bring in unpinned part 1.
+            let _ = cached.place_pinned(0..part_pages).await.unwrap();
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            let loc0 = present_at(&cached, 0).expect("part 0 present");
+            let loc1 = present_at(&cached, part_pages).expect("part 1 present");
+            assert_eq!(slabs::arena_bytes(arena), 2 * extent_frame::PART);
+
+            let fd = slabs::arena_fd(arena).expect("arena memfd");
+            let file = std::fs::File::from(fd.try_clone().unwrap());
+            let mut before0 = vec![0u8; ps];
+            file.read_exact_at(&mut before0, loc0.offset).unwrap();
+            assert!(before0.iter().any(|&b| b != 0), "part 0 should hold non-zero data");
+
+            // Retire the owned extent while part 0 is still pinned (as happens when Vm::drop
+            // spawns `fence_eager_pinned_until_exit` and then closes the ephemeral OpenCell).
+            let evicted_now = cached.retire_owned();
+            assert_eq!(
+                evicted_now,
+                extent_frame::PART,
+                "unpinned part 1 should be evicted immediately while pinned part 0 stays"
+            );
+            assert_eq!(present_at(&cached, 0), Some(loc0), "pinned part 0 must remain resident");
+            assert!(present_at(&cached, part_pages).is_none(), "unpinned part 1 must be evicted");
+            assert_eq!(slabs::arena_bytes(arena), extent_frame::PART);
+
+            let mut after_retire0 = vec![0u8; ps];
+            file.read_exact_at(&mut after_retire0, loc0.offset).unwrap();
+            assert_eq!(
+                after_retire0, before0,
+                "board 15861: retire_owned punched pinned eager-VM arena page out from under live VM"
+            );
+            let mut after_retire1 = vec![0u8; ps];
+            file.read_exact_at(&mut after_retire1, loc1.offset).unwrap();
+            assert!(after_retire1.iter().all(|&b| b == 0), "unpinned part 1 must be punched");
+
+            // Now simulate `fence_eager_pinned_until_exit` dropping `Placed` after the VM exits.
+            cached.unplace_pinned(0..part_pages);
+            assert!(
+                present_at(&cached, 0).is_none(),
+                "part 0 must be evicted immediately on final unplace_pinned"
+            );
+            assert_eq!(
+                slabs::arena_bytes(arena),
+                0,
+                "pinned part 0 must be punched and reclaimed on final unplace_pinned"
+            );
+            let mut after_unpin0 = vec![0u8; ps];
+            file.read_exact_at(&mut after_unpin0, loc0.offset).unwrap();
+            assert!(
+                after_unpin0.iter().all(|&b| b == 0),
+                "pinned part 0 must be punched (not parked in spares) after unplace_pinned"
             );
         });
     }
