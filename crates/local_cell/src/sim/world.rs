@@ -326,6 +326,11 @@ impl FastBuckets {
         let region = FAST_REGION + u16::try_from(zone).unwrap();
         Arc::new(AnyBucket::new(self.0.at(region).own()))
     }
+
+    /// All zones' fast buckets `(url, bucket)` for collector cleanup (board 14460).
+    fn all(&self) -> Vec<(String, Arc<AnyBucket>)> {
+        (0..FAST_ZONES).map(|zone| (fast_url(zone), self.of(zone))).collect()
+    }
 }
 
 impl FastWalOpener for FastBuckets {
@@ -613,11 +618,17 @@ impl Drop for Running {
 
 /// A sweep of the collector over every cell of `bucket`, as `id`. cladefs: of a region's bucket, by
 /// a collector of its region, its own cell's copies of other buckets' cells passed over as such
-/// (TASK-633.8).
-async fn sweep(bucket: &SimBucket, id: u64) -> Result<collector::Report, Error> {
+/// (TASK-633.8); with fast WAL worlds, also reclaiming deleted cells' fast WAL objects across all
+/// zonal fast buckets (board 14460).
+async fn sweep(
+    bucket: &SimBucket,
+    id: u64,
+    fast_buckets: Vec<(String, Arc<AnyBucket>)>,
+) -> Result<collector::Report, Error> {
+    let mut collector = collector::Collector::new().fast_buckets(fast_buckets);
     match bucket.home() {
-        0 => collector::collect(bucket, id).await,
-        _ => collector::collect_with_own(bucket, &*bucket.own(), id).await,
+        0 => collector.collect(bucket, id).await,
+        _ => collector.collect_with_own(bucket, Some(&*bucket.own()), id).await,
     }
 }
 
@@ -2023,6 +2034,11 @@ impl World {
         let one_cell = self.profile.one_cell;
         let cell = (!cells.is_empty() && one_cell > 0.0 && self.rng.random_bool(one_cell))
             .then(|| sim_cell(cells[self.rng.random_range(0..cells.len())]));
+        let fast_buckets = if self.profile.fast_wal > 0.0 {
+            FastBuckets(self.bucket.clone()).all()
+        } else {
+            Vec::new()
+        };
         let handle = self.spawn(async move {
             let result = match cell {
                 // cladefs: a region's collector passes over copies of other buckets' cells as
@@ -2036,8 +2052,13 @@ impl World {
                         .collect_copy(&*bucket, &*bucket.own(), bucket.home(), cell)
                         .await
                 }
-                Some(cell) => collector::collect_cell(&*bucket, cell, id).await,
-                None => sweep(&bucket, id).await,
+                Some(cell) => {
+                    collector::Collector::new()
+                        .fast_buckets(fast_buckets)
+                        .collect_cell(&*bucket, cell, id)
+                        .await
+                }
+                None => sweep(&bucket, id, fast_buckets).await,
             };
             events.borrow_mut().push(Event::Collected { id, result });
         });
@@ -2338,6 +2359,25 @@ impl World {
                 (Direct(self.bucket.at(region)), Direct(self.bucket.at(region).own()));
             for left in block_on(bucket_cell::testing::uncollected_copies(&routed, &own, region)) {
                 self.violation(left);
+            }
+        }
+        // cladefs: no fast bucket may hold `<cell>wal/` objects of a deleted cell (board 14460).
+        if self.profile.fast_wal > 0.0 {
+            for zone in 0..FAST_ZONES {
+                let fast = Direct(self.bucket.at(FAST_REGION + u16::try_from(zone).unwrap()).own());
+                let objects = block_on(bucket_cell::bucket::list(&fast, "")).unwrap();
+                for meta in objects {
+                    let layout::Kind::Wal { cell, .. } = layout::kind(&meta.key) else { continue };
+                    let live = block_on(bucket_cell::head::get(&direct, cell))
+                        .unwrap()
+                        .is_some_and(|head| !head.deleted());
+                    if !live {
+                        self.violation(format!(
+                            "fast bucket zone {zone} still holds {} of deleted cell {cell}",
+                            meta.key
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2860,8 +2900,13 @@ impl World {
         let report = reported.clone();
         // Every region's objects, by where each is kept.
         let before = self.bucket.sizes();
+        let fast_buckets = if self.profile.fast_wal > 0.0 {
+            FastBuckets(self.bucket.clone()).all()
+        } else {
+            Vec::new()
+        };
         self.spawn(async move {
-            *report.borrow_mut() = Some(sweep(&bucket, id).await);
+            *report.borrow_mut() = Some(sweep(&bucket, id, fast_buckets).await);
         });
         self.settle();
         let reported = reported.take();

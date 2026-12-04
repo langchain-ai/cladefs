@@ -1266,8 +1266,7 @@ pub use full_ops::{
     delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral,
     fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
     has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral,
-    unrefer_ephemeral_tracked,
+    unrefer_ephemeral, unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1343,7 +1342,9 @@ fn ended(mut head: Head, holder: u64) -> Head {
         versions: Vec::new(),
         deks,
         inherited,
-        fast_wal: None,
+        // Keep `head.fast_wal` on the ended head so the collector knows which fast WAL bucket URL
+        // the cell last used and can reclaim its `<cell>wal/` objects before removing the head
+        // (board 14460).
         promoting: None,
         ..head
     }

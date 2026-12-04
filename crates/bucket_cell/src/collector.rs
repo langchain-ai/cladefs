@@ -248,6 +248,18 @@ pub async fn collect_cell(
     Collector::new().collect_cell(bucket, cell, holder).await
 }
 
+/// Opens a fast WAL bucket by its URL for dead-cell WAL cleanup ([`Collector::fast_wal_opener`],
+/// board 14460).
+#[cfg(feature = "full")]
+pub type FastWalOpener = Arc<
+    dyn Fn(
+            &str,
+        )
+            -> futures::future::BoxFuture<'static, Result<Arc<crate::any_bucket::AnyBucket>, String>>
+        + Send
+        + Sync,
+>;
+
 /// The collector. cladefs: it remembers nothing from one pass to the next (TASK-395.4): what a pass
 /// read of its cell goes with it, so that a sweep over millions of cells holds no more than the
 /// cells it is passing over. A pass reads a record again only once it changed, as it lists the
@@ -264,6 +276,14 @@ pub struct Collector {
     shredded: Arc<BTreeSet<u64>>,
     /// Optional streaming metrics observer notified once per completed cell pass (zero extra I/O).
     observer: Option<Arc<dyn Observer>>,
+    /// Fast WAL buckets (keyed by bucket URL) whose `<cell>wal/` objects are reclaimed once their
+    /// owning cell is deleted (board 14460).
+    #[cfg(feature = "full")]
+    fast_buckets: Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
+    /// Optional opener for fast WAL bucket URLs named in a deleted cell's `head.fast_wal.active`
+    /// that are not already in `fast_buckets` (board 14460).
+    #[cfg(feature = "full")]
+    fast_wal_opener: Option<FastWalOpener>,
 }
 
 impl Default for Collector {
@@ -273,6 +293,10 @@ impl Default for Collector {
             budget: None,
             shredded: Arc::new(BTreeSet::new()),
             observer: None,
+            #[cfg(feature = "full")]
+            fast_buckets: Vec::new(),
+            #[cfg(feature = "full")]
+            fast_wal_opener: None,
         }
     }
 }
@@ -310,6 +334,23 @@ impl Collector {
     /// gathered from the pass's existing listings and reads (zero extra bucket requests).
     pub fn observer(self, observer: Option<Arc<dyn Observer>>) -> Self {
         Self { observer, ..self }
+    }
+
+    /// Configures fast WAL buckets `(url, bucket)` whose `<cell>wal/` objects are reclaimed for
+    /// deleted cells (board 14460).
+    #[cfg(feature = "full")]
+    pub fn fast_buckets(
+        self,
+        fast_buckets: Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
+    ) -> Self {
+        Self { fast_buckets, ..self }
+    }
+
+    /// Configures an opener for fast WAL bucket URLs named in a deleted cell's `head.fast_wal`
+    /// that are not already in [`Self::fast_buckets`] (board 14460).
+    #[cfg(feature = "full")]
+    pub fn fast_wal_opener(self, opener: FastWalOpener) -> Self {
+        Self { fast_wal_opener: Some(opener), ..self }
     }
 
     /// cladefs: whether a pass may delete `objects` objects of `bytes` bytes, as its budget says,
@@ -374,6 +415,130 @@ impl Collector {
                 Ok(done) => report += done,
                 Err(Error::Left(_)) => {}
                 Err(error) => drop(failed.get_or_insert(error)),
+            }
+        }
+        #[cfg(feature = "full")]
+        for (_, fast) in &self.fast_buckets {
+            match self.sweep_fast_bucket(bucket, own.is_some(), number, fast).await {
+                Ok(done) => report += done,
+                Err(error) => drop(failed.get_or_insert(error)),
+            }
+        }
+        failed.map_or(Ok(report), Err)
+    }
+
+    /// Reclaims `<cell>wal/` objects in configured fast buckets (plus `active_url`, if named by
+    /// the deleted cell's head and not already in `self.fast_buckets`) for a cell whose head is
+    /// already deleted or absent (board 14460). Returns `(deleted, deleted_bytes, within_budget)`.
+    #[cfg(feature = "full")]
+    async fn collect_cell_fast_wal(
+        &self,
+        cell: CellId,
+        active_url: Option<&str>,
+    ) -> Result<(usize, u64, bool), Error> {
+        let mut extra: Option<Arc<crate::any_bucket::AnyBucket>> = None;
+        if let Some(url) = active_url
+            && !self.fast_buckets.iter().any(|(known, _)| known == url)
+            && let Some(opener) = &self.fast_wal_opener
+        {
+            extra = Some(
+                opener(url)
+                    .await
+                    .map_err(|err| Error::Read(format!("opening fast WAL bucket {url}: {err}")))?,
+            );
+        }
+        let mut deleted = 0usize;
+        let mut deleted_bytes = 0u64;
+        for fast in self.fast_buckets.iter().map(|(_, b)| b).chain(extra.iter()) {
+            let (count, bytes, ok) = self.delete_cell_wal_in(&**fast, cell).await?;
+            deleted += count;
+            deleted_bytes += bytes;
+            if !ok {
+                return Ok((deleted, deleted_bytes, false));
+            }
+        }
+        Ok((deleted, deleted_bytes, true))
+    }
+
+    /// Lists and deletes all `Kind::Wal` objects of `cell` in `fast`. Safe only once `cell`'s head
+    /// is deleted (`Head::FINAL`) or absent so no writer can append again (board 14460).
+    #[cfg(feature = "full")]
+    async fn delete_cell_wal_in(
+        &self,
+        fast: &impl Bucket,
+        cell: CellId,
+    ) -> Result<(usize, u64, bool), Error> {
+        let prefix = layout::wal_prefix(cell);
+        let listed = bucket::list(fast, &prefix).await?;
+        let wal: Vec<&Meta> = listed
+            .iter()
+            .filter(
+                |meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell),
+            )
+            .collect();
+        if wal.is_empty() {
+            return Ok((0, 0, true));
+        }
+        let bytes: u64 = wal.iter().map(|meta| meta.size).sum();
+        if !self.may_delete(wal.len(), bytes) {
+            return Ok((0, 0, false));
+        }
+        let keys: Vec<&str> = wal.iter().map(|meta| meta.key.as_str()).collect();
+        bucket::delete_all(fast, &keys).await?;
+        Ok((keys.len(), bytes, true))
+    }
+
+    /// Sweeps a fast WAL bucket `fast`, removing `<cell>wal/` objects for any cell whose cold head
+    /// in `cold` is deleted (`Head::FINAL`) or already removed (board 14460). Catches fast WAL
+    /// objects left in earlier zones' fast buckets as well as late zombie creates landing after a
+    /// deleted cell's cold head was already reaped.
+    #[cfg(feature = "full")]
+    async fn sweep_fast_bucket<B: Bucket>(
+        &self,
+        cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
+        fast: &Arc<crate::any_bucket::AnyBucket>,
+    ) -> Result<Report, Error> {
+        let mut cells = std::pin::pin!(crate::cell::listed(&**fast));
+        let mut report = Report::default();
+        let mut failed = None;
+        while let Some(cell) = cells.next().await {
+            let cell = match cell {
+                Ok(cell) => cell,
+                Err(refused) => {
+                    failed = failed.or(Some(refused.into()));
+                    break;
+                }
+            };
+            if scoped_to_own
+                && let Some(number) = own_number
+                && layout::routed_to(&cell.prefix()).is_some_and(|of| of != number)
+            {
+                continue;
+            }
+            if !scoped_to_own && Self::is_foreign_in_single_bucket(cold, cell).await? {
+                continue;
+            }
+            let live = match crate::head::get(cold, cell).await {
+                Ok(Some(head)) => !head.deleted(),
+                Ok(None) => false,
+                Err(err) => {
+                    let _ = failed.get_or_insert(err);
+                    continue;
+                }
+            };
+            if live {
+                continue;
+            }
+            match self.delete_cell_wal_in(&**fast, cell).await {
+                Ok((deleted, deleted_bytes, _)) => {
+                    report.deleted += deleted;
+                    report.deleted_bytes += deleted_bytes;
+                }
+                Err(err) => {
+                    let _ = failed.get_or_insert(err);
+                }
             }
         }
         failed.map_or(Ok(report), Err)
@@ -877,6 +1042,25 @@ impl Collector {
             bucket::delete_all(bucket, &idx_keys).await?;
         }
         report.retired += marked.len() + unmarked.len() + stale.len() + retired_ephemeral.len();
+        // cladefs: once a cell's head is deleted (`Head::FINAL`) or absent, no writer can ever
+        // take it again; reclaim its fast WAL objects before removing the final head so a crash
+        // mid-pass cannot orphan fast WAL objects (board 14460).
+        #[cfg(feature = "full")]
+        if pass.record.as_ref().is_none_or(|record| record.deleted()) {
+            let active_url = pass
+                .record
+                .as_ref()
+                .and_then(|record| record.fast_wal.as_ref())
+                .and_then(|fast_wal| fast_wal.active.as_ref())
+                .map(|active| active.bucket.as_str());
+            let (wal_deleted, wal_bytes, within_budget) =
+                self.collect_cell_fast_wal(cell, active_url).await?;
+            report.deleted += wal_deleted;
+            report.deleted_bytes += wal_bytes;
+            if !within_budget {
+                return Ok((report, None));
+            }
+        }
         // cladefs: a dead cell nothing will need again goes whole, its retirements made: its head,
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
@@ -5299,6 +5483,154 @@ mod tests {
                 .map(|m| m.key)
                 .collect();
             assert_eq!(after2, data_before, "unformatted mirrored copy data must stay intact");
+        });
+    }
+
+    /// board 14460: deleting a fast WAL cell preserves `head.fast_wal` on the ended head and
+    /// collector passes reclaim its `<cell>wal/` objects from both the active fast bucket named in
+    /// the head and earlier zones' fast buckets (as well as late zombie objects landing after the
+    /// cold head was removed), while leaving live cells' fast WAL objects untouched.
+    #[test]
+    fn deleted_fast_wal_cell_reclaims_fast_wal_objects_across_buckets() {
+        use crate::any_bucket::AnyBucket;
+        use crate::object_bucket::ObjectBucket;
+        use object_store::memory::InMemory;
+
+        block_on(async {
+            let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast_zone0 = Arc::new(AnyBucket::new(Arc::new(ObjectBucket::new(
+                Arc::new(InMemory::new()),
+                "",
+            ))));
+            let fast_zone1 = Arc::new(AnyBucket::new(Arc::new(ObjectBucket::new(
+                Arc::new(InMemory::new()),
+                "",
+            ))));
+            let kms = crate::keys::testing::host_kms();
+            let live_cell = test_cell(144601);
+            let dead_cell = test_cell(144602);
+            for cell in [live_cell, dead_cell] {
+                assert!(crate::keys::make(&*cold, &kms, cell, 1).await.unwrap());
+                let read = crate::head::read(&*cold, cell).await.unwrap();
+                let (held, keys) = crate::keys::taking(
+                    &*cold,
+                    &kms,
+                    cell,
+                    read,
+                    crate::head::Taking {
+                        holder: 1,
+                        token: 1,
+                        fast_wal: Some(Some(layout::Fsync::FastWal)),
+                        ..crate::head::Taking::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let ring = crate::keys::ring(&*cold, &keys, cell, &held.head, true).await.unwrap();
+                let writer = crate::writer::Writer::holding(cold.clone(), cell, held, None, ring)
+                    .await
+                    .unwrap();
+                writer
+                    .activate_fast_wal(Some(layout::FastWal {
+                        fsync: layout::Fsync::FastWal,
+                        active: Some(layout::ActiveWal {
+                            epoch: writer.epoch(),
+                            bucket: "fast://zone1".to_owned(),
+                        }),
+                    }))
+                    .await
+                    .unwrap();
+            }
+
+            // Populate WAL objects in BOTH zone0 (earlier zone) and zone1 (active zone).
+            let live_z1 = layout::wal(live_cell, 1, 0);
+            let dead_z0 = layout::wal(dead_cell, 1, 0);
+            let dead_z1 = layout::wal(dead_cell, 2, 0);
+            bucket::create(&*fast_zone1, &live_z1, vec![0xAA; 64]).await.unwrap();
+            bucket::create(&*fast_zone0, &dead_z0, vec![0xBB; 36]).await.unwrap();
+            bucket::create(&*fast_zone1, &dead_z1, vec![0xCC; 128]).await.unwrap();
+
+            let opener: FastWalOpener = {
+                let z1 = fast_zone1.clone();
+                Arc::new(move |url: &str| {
+                    let z1 = z1.clone();
+                    let url = url.to_owned();
+                    Box::pin(async move {
+                        if url == "fast://zone1" {
+                            Ok(z1)
+                        } else {
+                            Err(format!("unknown fast bucket {url}"))
+                        }
+                    })
+                })
+            };
+
+            // While dead_cell is still live, collecting deletes no fast WAL objects.
+            let before_delete = Collector::new()
+                .fast_buckets(vec![
+                    ("fast://zone0".to_owned(), fast_zone0.clone()),
+                    ("fast://zone1".to_owned(), fast_zone1.clone()),
+                ])
+                .collect(&*cold, 10)
+                .await
+                .unwrap();
+            assert_eq!(before_delete.deleted, 0);
+            assert!(bucket::head(&*fast_zone0, &dead_z0).await.unwrap().is_some());
+            assert!(bucket::head(&*fast_zone1, &dead_z1).await.unwrap().is_some());
+
+            // Delete dead_cell: ended head must preserve fast_wal so collect_cell can reach zone1
+            // even via opener alone.
+            lifecycle::delete(&*cold, dead_cell, 2, 1).await.unwrap();
+            let ended_head = crate::head::get(&*cold, dead_cell).await.unwrap().unwrap();
+            assert!(ended_head.deleted());
+            assert_eq!(
+                ended_head
+                    .fast_wal
+                    .as_ref()
+                    .and_then(|fw| fw.active.as_ref())
+                    .map(|a| a.bucket.as_str()),
+                Some("fast://zone1"),
+            );
+
+            // Per-cell pass with opener removes zone1's WAL object named by the ended head.
+            let cell_pass = Collector::new()
+                .fast_wal_opener(opener)
+                .collect_cell(&*cold, dead_cell, 11)
+                .await
+                .unwrap();
+            assert!(cell_pass.deleted >= 1);
+            assert!(bucket::head(&*fast_zone1, &dead_z1).await.unwrap().is_none());
+
+            // Full sweep with configured fast buckets removes zone0's earlier WAL object and
+            // leaves live_cell's WAL object untouched.
+            let sweep_pass = Collector::new()
+                .fast_buckets(vec![
+                    ("fast://zone0".to_owned(), fast_zone0.clone()),
+                    ("fast://zone1".to_owned(), fast_zone1.clone()),
+                ])
+                .collect(&*cold, 12)
+                .await
+                .unwrap();
+            assert_eq!(sweep_pass.deleted, 1);
+            assert_eq!(sweep_pass.deleted_bytes, 36);
+            assert!(bucket::head(&*fast_zone0, &dead_z0).await.unwrap().is_none());
+            assert!(bucket::head(&*fast_zone1, &live_z1).await.unwrap().is_some());
+
+            // A late zombie WAL object landing after deletion is also swept on the next pass.
+            let zombie = layout::wal(dead_cell, 1, 9);
+            bucket::create(&*fast_zone0, &zombie, vec![0xDD; 48]).await.unwrap();
+            let zombie_pass = Collector::new()
+                .fast_buckets(vec![
+                    ("fast://zone0".to_owned(), fast_zone0.clone()),
+                    ("fast://zone1".to_owned(), fast_zone1.clone()),
+                ])
+                .collect(&*cold, 13)
+                .await
+                .unwrap();
+            assert_eq!(zombie_pass.deleted, 1);
+            assert_eq!(zombie_pass.deleted_bytes, 48);
+            assert!(bucket::head(&*fast_zone0, &zombie).await.unwrap().is_none());
+            assert!(bucket::head(&*fast_zone1, &live_z1).await.unwrap().is_some());
         });
     }
 }
