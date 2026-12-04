@@ -856,25 +856,22 @@ impl States {
     /// base cannot pin that base's shared persistent map nodes in `self.states` after the base
     /// closes (board 11554).
     fn kept_bytes(&self) -> u64 {
-        let mut maps: Vec<(&Arc<State>, Changes)> = Vec::new();
-        for (key, state) in &self.states {
-            let len = state.extents.len();
-            let made_of =
-                self.live.get(key).and_then(|live| live.made_of.as_ref()).filter(|(made_of, _)| {
-                    made_of.strong_count() > 0
-                        && self
-                            .states
-                            .values()
-                            .any(|kept| std::ptr::eq(Arc::as_ptr(kept), made_of.as_ptr()))
-                });
-            let own = made_of.map_or(Changes::all(len), |(_, changes)| changes.within(len));
-            match maps.iter_mut().find(|(other, _)| other.extents.ptr_eq(&state.extents)) {
-                Some((_, most)) if own.bytes() > most.bytes() => *most = own,
-                Some(_) => {}
-                None => maps.push((state, own)),
-            }
-        }
-        maps.iter().map(|(_, own)| own.bytes()).sum()
+        let items: Vec<(&Arc<State>, Option<&Rebased>)> = self
+            .states
+            .iter()
+            .map(|(key, state)| {
+                let rebased =
+                    self.live.get(key).and_then(|live| live.made_of.as_ref()).filter(|made_of| {
+                        made_of.base.strong_count() > 0
+                            && self
+                                .states
+                                .values()
+                                .any(|kept| std::ptr::eq(Arc::as_ptr(kept), made_of.base.as_ptr()))
+                    });
+                (state, rebased)
+            })
+            .collect();
+        account_held(items).bytes()
     }
 
     /// Evicts oldest strong entries from `self.states` until both `order.len() <= Decoded::KEEP`
@@ -953,13 +950,104 @@ impl CachedAuth {
     }
 }
 
+/// Relationship between a rebased [`State`] and the live base it shares persistent map nodes with:
+/// `extents` and `lengths` deltas are tracked separately so independent `lengths` maps attached to
+/// a shared `extents` map (e.g. parent checkpoints rebased onto a fork with empty `lengths`,
+/// review 496 #3121) are always accounted accurately.
+#[derive(Clone)]
+struct Rebased {
+    base: Weak<State>,
+    extents: Changes,
+    lengths: Changes,
+}
+
+/// Computes [`Held`] for a collection of live or idle-cached `(state, active_rebased)` pairs,
+/// deduplicating shared `extents` maps by `ptr_eq` AND charging every distinct non-empty `lengths`
+/// map that is not pointer-shared with an already-counted `lengths` map (review 496 #3121).
+fn account_held<'a>(
+    items: impl IntoIterator<Item = (&'a Arc<State>, Option<&'a Rebased>)>,
+) -> Held {
+    let mut extent_groups: Vec<(&'a Arc<State>, Changes)> = Vec::new();
+    // `(sample State for ptr_eq, owning extent_group index, worst-case own_len)`
+    let mut length_maps: Vec<(&'a Arc<State>, usize, Changes)> = Vec::new();
+
+    for (state, rebased) in items {
+        let ext_len = state.extents.len();
+        let own_ext = rebased.map_or(Changes::all(ext_len), |r| r.extents.within(ext_len));
+        let group_idx = match extent_groups
+            .iter_mut()
+            .enumerate()
+            .find(|(_, (other, _))| other.extents.ptr_eq(&state.extents))
+        {
+            Some((idx, (_, most))) => {
+                if own_ext.bytes() > most.bytes() {
+                    *most = own_ext;
+                }
+                idx
+            }
+            None => {
+                let idx = extent_groups.len();
+                extent_groups.push((state, own_ext));
+                idx
+            }
+        };
+
+        if !state.lengths.is_empty() {
+            let len_len = state.lengths.len();
+            let own_len = rebased.map_or(Changes::all(len_len), |r| r.lengths.within(len_len));
+            match length_maps.iter_mut().find(|(other, _, _)| other.lengths.ptr_eq(&state.lengths))
+            {
+                Some((_, owner_group, most)) => {
+                    if own_len.bytes() > most.bytes()
+                        || (own_len.bytes() == most.bytes()
+                            && extent_groups[group_idx].1.bytes()
+                                > extent_groups[*owner_group].1.bytes())
+                    {
+                        *most = own_len;
+                        *owner_group = group_idx;
+                    }
+                }
+                None => length_maps.push((state, group_idx, own_len)),
+            }
+        }
+    }
+
+    // One non-empty `lengths` map per distinct `extents` group is covered by `ENTRY_BYTES` (384 B
+    // >= 261 B/extent for 1 extent + 1 segment-length entry) up to the group's `own_ext.entries`;
+    // any excess entries, any `lengths` delta runs, and EVERY additional distinct `lengths` map
+    // attached to the same `extents` group are charged in full.
+    let mut paired = vec![false; extent_groups.len()];
+    let mut len_order: Vec<usize> = (0..length_maps.len()).collect();
+    len_order.sort_unstable_by(|&a, &b| length_maps[b].2.bytes().cmp(&length_maps[a].2.bytes()));
+
+    let mut entries = 0usize;
+    let mut runs = 0usize;
+    for (_, own_ext) in &extent_groups {
+        entries += own_ext.entries;
+        runs += own_ext.runs;
+    }
+    for idx in len_order {
+        let (_, group_idx, own_len) = length_maps[idx];
+        if !paired[group_idx] {
+            paired[group_idx] = true;
+            let own_ext = extent_groups[group_idx].1;
+            entries += own_len.entries.saturating_sub(own_ext.entries);
+            runs += own_len.runs;
+        } else {
+            entries += own_len.entries;
+            runs += own_len.runs;
+        }
+    }
+    Held { states: extent_groups.len(), entries, runs }
+}
+
 /// A state decoded, which others may hold still ([`Decoded`]): how many of its extents each cell
 /// has, by its ID, which its likeness to another's is reckoned by; and, if it was made of another
 /// ([`rebased`]), that one and what it changed of it.
 struct Live {
     state: Weak<State>,
     cells: BTreeMap<u64, usize>,
-    made_of: Option<(Weak<State>, Changes)>,
+    made_of: Option<Rebased>,
     auth: CachedAuth,
 }
 
@@ -1111,27 +1199,31 @@ impl Decoded {
                 common.sum()
             };
             // Never rebase onto the entry at `key` itself, which this insert may replace and
-            // remove from `kept.live` (review 272 #1523).
+            // remove from `kept.live` (review 272 #1523). Prefer same-cell states on equal extent
+            // likeness so parent checkpoints share both `extents` and `lengths` instead of rebasing
+            // onto a higher-`through` fork whose `lengths` is empty (review 496 #3121).
             (kept.live.iter())
                 .filter(|(other_key, _)| other_key.as_str() != key)
                 .filter_map(|(_, live)| Some((likeness(live), live.state.upgrade()?)))
                 .filter(|(likeness, _)| *likeness > 0)
-                .max_by_key(|(likeness, held)| (*likeness, held.through))
+                .max_by_key(|(likeness, held)| (*likeness, held.cell == state.cell, held.through))
                 .map(|(_, held)| held)
         };
         let mut made_of = None;
         if let Some(alike) = alike
-            && let Some((extents, mut changes)) = rebased(&state.extents, &alike.extents)
+            && let Some((extents, extents_changes)) = rebased(&state.extents, &alike.extents)
         {
             state.extents = extents;
             // Rebase `state.lengths` onto `alike.lengths` as well so rebased checkpoints share
             // unchanged segment-length nodes and `Arc<str>` keys instead of retaining an uncharged
-            // copy per checkpoint (review 495 #3115).
-            let (lengths, length_changes) = rebased_lengths(&state.lengths, &alike.lengths);
+            // copy per checkpoint (review 495 #3115, review 496 #3121).
+            let (lengths, lengths_changes) = rebased_lengths(&state.lengths, &alike.lengths);
             state.lengths = lengths;
-            changes.entries = changes.entries.max(length_changes.entries);
-            changes.runs = changes.runs.max(length_changes.runs);
-            made_of = Some((Arc::downgrade(&alike), changes));
+            made_of = Some(Rebased {
+                base: Arc::downgrade(&alike),
+                extents: extents_changes,
+                lengths: lengths_changes,
+            });
         }
         let (state, replaced, evicted) = {
             let mut kept = self.kept.lock().unwrap();
@@ -1168,33 +1260,20 @@ impl Decoded {
         kept.live.retain(|_, live| live.state.strong_count() > 0);
         // Only discount a `made_of` base if that base is itself accounted for in `kept.live`
         // (so replacing a keyless entry never hides live extent memory, review 272 #1523).
-        let live_states: Vec<(Arc<State>, Option<(Weak<State>, Changes)>)> = kept
+        let live_states: Vec<(Arc<State>, Option<Rebased>)> = kept
             .live
             .values()
             .filter_map(|live| Some((live.state.upgrade()?, live.made_of.clone())))
             .collect();
         let live_ptrs: std::collections::HashSet<*const State> =
             live_states.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
-        // Each map, with the most of what its states hold of their own: one made of none, or of
-        // one held no more, all of it.
-        let mut maps: Vec<(Arc<State>, Changes)> = Vec::new();
-        for (state, made_of) in live_states {
-            let len = state.extents.len();
-            let made_of = made_of
-                .as_ref()
-                .filter(|(base, _)| base.strong_count() > 0 && live_ptrs.contains(&base.as_ptr()));
-            let own = made_of.map_or(Changes::all(len), |(_, changes)| changes.within(len));
-            match maps.iter_mut().find(|(other, _)| other.extents.ptr_eq(&state.extents)) {
-                Some((_, most)) if own.bytes() > most.bytes() => *most = own,
-                Some(_) => {}
-                None => maps.push((state, own)),
-            }
-        }
-        let (entries, runs) = maps
-            .iter()
-            .map(|(_, own)| (own.entries, own.runs))
-            .fold((0, 0), |(entries, runs), (more, others)| (entries + more, runs + others));
-        Held { states: maps.len(), entries, runs }
+        let items = live_states.iter().map(|(state, made_of)| {
+            let active = made_of.as_ref().filter(|rebased| {
+                rebased.base.strong_count() > 0 && live_ptrs.contains(&rebased.base.as_ptr())
+            });
+            (state, active)
+        });
+        account_held(items)
     }
 }
 
@@ -1256,9 +1335,17 @@ fn rebased(fresh: &Extents, alike: &Extents) -> Option<(Extents, Changes)> {
 
 /// Rebuilds `fresh` by applying only the differences from `alike` onto a clone of `alike`, so
 /// unchanged segment-length entries share both `imbl::OrdMap` nodes and `Arc<str>` keys with
-/// `alike` (review 495 #3115).
+/// `alike` (review 495 #3115, review 496 #3121).
 fn rebased_lengths(fresh: &Lengths, alike: &Lengths) -> (Lengths, Changes) {
     use std::cmp::Ordering;
+    if fresh.is_empty() {
+        return (Lengths::new(), Changes::default());
+    }
+    let all = Changes::all(fresh.len());
+    if alike.is_empty() {
+        return (fresh.clone(), all);
+    }
+    let most = fresh.len() / 2;
     let mut made = alike.clone();
     let mut changes = Changes::default();
     let mut changing = false;
@@ -1291,8 +1378,11 @@ fn rebased_lengths(fresh: &Lengths, alike: &Lengths) -> (Lengths, Changes) {
         changes.runs += usize::from(!changing);
         changing = true;
         changes.entries += 1;
+        if changes.entries > most {
+            return (fresh.clone(), all);
+        }
     }
-    (made, changes)
+    (made, changes.within(fresh.len()))
 }
 
 /// The state of the cell `before` recovered, forked from `origin`, recovered on from it to what
@@ -2710,7 +2800,93 @@ mod tests {
             held <= bound,
             "two 1-extent-per-segment rebased checkpoints held {held} bytes, past counted {bound}",
         );
-        drop((kept_a, kept_b, decoded));
+
+        // Review 496 #3121 (case 1): a fork checkpoint with higher `through` and empty `lengths`
+        // must not hijack rebase selection away from the parent's own checkpoint, so subsequent
+        // root-only parent checkpoints still share both `extents` and `lengths`.
+        let fork_cell = test_cell(4);
+        let mut fork = State::new(fork_cell);
+        fork.extents = base.extents.clone();
+        fork.root = Some(b"fork-root".to_vec());
+        fork.through = Some(9999);
+        let enc_fork = crate::checkpoint::encode(&fork, crate::testing::encrypting(fork_cell));
+        let kept_fork = decoded.keep(
+            "cp/fork",
+            crate::checkpoint::decode(&enc_fork).unwrap(),
+            fork_cell,
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
+        let mut root_only_c = base.clone();
+        root_only_c.root = Some(b"root-3".to_vec());
+        root_only_c.through = Some(2049);
+        let enc_c = crate::checkpoint::encode(&root_only_c, crate::testing::encrypting(cell));
+        let kept_c = decoded.keep(
+            "cp/c",
+            crate::checkpoint::decode(&enc_c).unwrap(),
+            cell,
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
+        assert!(kept_a.extents.ptr_eq(&kept_c.extents), "extents must remain shared");
+        assert!(
+            kept_a.lengths.ptr_eq(&kept_c.lengths),
+            "parent checkpoint must share parent lengths instead of rebasing onto empty-lengths fork",
+        );
+        let held_with_fork = (crate::heap::held() - before) as u64;
+        let bound_with_fork = decoded.held().bytes();
+        assert_eq!(bound_with_fork, decoded.kept_bytes());
+        assert!(
+            held_with_fork <= bound_with_fork,
+            "parent+fork+parent checkpoints held {held_with_fork} bytes, past counted {bound_with_fork}",
+        );
+        drop((kept_a, kept_b, kept_fork, kept_c, decoded));
+
+        // Review 496 #3121 (case 2): even when multiple checkpoints DO share the exact same
+        // `extents` map pointer while retaining independent non-empty `lengths` maps (e.g.
+        // rebased onto a fork with empty `lengths` whose `lengths` differ), BOTH `Decoded::held()`
+        // and `States::kept_bytes()` must charge every distinct `lengths` map and bound actual heap.
+        let decoded2 = Decoded::default();
+        let before2 = crate::heap::held();
+        let kept_f = decoded2.keep(
+            "cp/f",
+            crate::checkpoint::decode(&enc_fork).unwrap(),
+            fork_cell,
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
+        let mut p1 = State::new(test_cell(5));
+        p1.extents = base.extents.clone();
+        for seq in 0..2048u64 {
+            p1.lengths.insert(Arc::from(layout::segment(test_cell(5), seq, 1)), 4096);
+        }
+        p1.through = Some(10);
+        let mut p2 = State::new(test_cell(6));
+        p2.extents = base.extents.clone();
+        for seq in 0..2048u64 {
+            p2.lengths.insert(Arc::from(layout::segment(test_cell(6), seq, 1)), 4096);
+        }
+        p2.through = Some(11);
+        let kept_p1 =
+            decoded2.keep("cp/p1", p1, test_cell(5), &no_keys, CachedAuth::Unauthenticated);
+        let kept_p2 =
+            decoded2.keep("cp/p2", p2, test_cell(6), &no_keys, CachedAuth::Unauthenticated);
+        assert!(kept_f.extents.ptr_eq(&kept_p1.extents));
+        assert!(kept_f.extents.ptr_eq(&kept_p2.extents));
+        assert!(!kept_p1.lengths.ptr_eq(&kept_p2.lengths));
+        let held2 = (crate::heap::held() - before2) as u64;
+        let summary2 = decoded2.held();
+        assert!(
+            summary2.entries >= 2 * 2048,
+            "two independent 2048-entry length maps sharing extents must both be charged: {summary2:?}",
+        );
+        assert_eq!(summary2.bytes(), decoded2.kept_bytes());
+        assert!(
+            held2 <= summary2.bytes(),
+            "shared-extents independent-lengths checkpoints held {held2} bytes, past counted {}",
+            summary2.bytes(),
+        );
+        drop((kept_f, kept_p1, kept_p2, decoded2));
     }
 
     /// A segment's object holds the segment its key names: of its cell, of its number, by the

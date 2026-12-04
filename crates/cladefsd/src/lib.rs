@@ -237,49 +237,67 @@ pub(crate) struct OwnedListener {
 }
 
 /// Binds a daemon-owned socket (VM or control socket) at `socket` with mode `0600`, holding an
-/// exclusive non-blocking `flock` on `.{name}.lock` from before stale-socket cleanup through
-/// publication and listener teardown (board 5227 / TASK-727, review 494 #3100/#3101/#3102/#3110,
-/// review 495 #3112/#3113/#3114/#3117).
+/// exclusive non-blocking `flock` on an owner-only (`0700`) sidecar directory `.{name}.lock` from
+/// before stale-socket cleanup through publication and listener teardown (board 5227 / TASK-727,
+/// review 494 #3100/#3101/#3102/#3110, review 495 #3112/#3113/#3114/#3117, review 496
+/// #3118/#3119/#3120).
 ///
-/// Ownership is established strictly via `.{name}.lock` and the bound socket's `(st_dev, st_ino)`
-/// recorded inside that lockfile — never by `connect()`-probing unknown sockets:
+/// Ownership is established strictly via `.{name}.lock` and a private hard link `.{name}.lock/pin`
+/// pinning the published socket inode — never by `connect()`-probing unknown sockets and never by
+/// reading/truncating a text sidecar:
+/// - `.{name}.lock` is opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+///   and verified via `fstat` (`is_dir`, owned by `geteuid()`, `mode & 0o077 == 0`), so an
+///   unrelated regular file, FIFO, symlink, or shared directory is rejected immediately without
+///   blocking or truncating anything (#3120).
 /// - If another live daemon owns `.{name}.lock`, `flock(LOCK_EX | LOCK_NB)` fails immediately with
 ///   `AlreadyExists` without touching `socket`.
-/// - If an existing non-symlink Unix socket at `socket` matches the `(st_dev, st_ino)` recorded by
-///   the previous daemon that owned `.{name}.lock` (now dead because we hold `flock`), it is
-///   unlinked under the lock and replaced atomically.
+/// - `.{name}.lock/pin` stays hard-linked to the published socket inode across restarts so the
+///   filesystem cannot recycle that inode number if a supervisor removes `socket` and another
+///   listener binds there (#3118).
+/// - An existing non-symlink Unix socket at `socket` is unlinked ONLY when its `(st_dev, st_ino)`
+///   matches the live pinned socket inode at `.{name}.lock/pin` under our exclusive `flock`.
 /// - Any other path (unowned/legacy sockets, one-shot `ServeMemory` sockets, regular files,
 ///   symlinks) is left completely untouched and fails with `AlreadyExists`.
 #[cfg(not(madsim))]
 pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
     let socket = socket.as_ref();
-    let (mut lock, recorded) = lock_daemon_socket(socket)?;
-    let listener = bind_given_inner(socket, 0o600, None, None, Some((&mut lock, recorded)))?;
+    let (lock, pin_path) = lock_daemon_socket(socket)?;
+    let listener = bind_given_inner(socket, 0o600, None, None, Some(&pin_path))?;
     Ok(OwnedListener { listener, _lock: lock })
 }
 
-/// Acquires an exclusive non-blocking `flock` on `.{name}.lock` beside `socket` (retrying on
-/// `EINTR`), returning `AlreadyExists` if another live owner already holds it, together with any
-/// `(st_dev, st_ino)` recorded by the previous owner.
+/// Acquires an exclusive non-blocking `flock` on the owner-only `0700` directory `.{name}.lock`
+/// beside `socket` (retrying on `EINTR`), returning `AlreadyExists` if another live owner already
+/// holds it, together with the path of the inode-pinning hard link `.{name}.lock/pin`.
 #[cfg(not(madsim))]
-fn lock_daemon_socket(socket: &Path) -> std::io::Result<(std::fs::File, Option<(u64, u64)>)> {
-    use std::io::Read as _;
+fn lock_daemon_socket(socket: &Path) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
     let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
-    let lock_path = socket.with_file_name(lock_name);
-    let mut file = std::fs::OpenOptions::new()
+    let lock_dir = socket.with_file_name(lock_name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&lock_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let file = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)?;
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&lock_dir)?;
+    let fd_meta = file.metadata()?;
+    // SAFETY: `geteuid()` is always safe to call and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !fd_meta.is_dir() || fd_meta.uid() != euid || (fd_meta.mode() & 0o077) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a private 0700 daemon lock directory", lock_dir.display()),
+        ));
+    }
     loop {
-        // SAFETY: `file` is a valid open file descriptor owned by this function.
+        // SAFETY: `file` is a valid open directory descriptor owned by this function.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
             break;
@@ -296,33 +314,51 @@ fn lock_daemon_socket(socket: &Path) -> std::io::Result<(std::fs::File, Option<(
         }
         return Err(err);
     }
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-    let recorded = contents
-        .trim()
-        .split_once(':')
-        .and_then(|(dev, ino)| Some((dev.parse::<u64>().ok()?, ino.parse::<u64>().ok()?)));
-    Ok((file, recorded))
+    let path_meta = std::fs::symlink_metadata(&lock_dir)?;
+    if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} was replaced while locking", lock_dir.display()),
+        ));
+    }
+    Ok((file, lock_dir.join("pin")))
 }
 
-/// Records the bound socket inode `(dev, ino)` in `.{name}.lock` before `hard_link` publishes it,
-/// so even a `SIGKILL` immediately after `hard_link` leaves the exact inode recorded for the next
-/// restart.
-#[cfg(not(madsim))]
-fn record_bound_inode(lock: &mut std::fs::File, dev: u64, ino: u64) -> std::io::Result<()> {
-    use std::io::{Seek as _, SeekFrom, Write as _};
-    lock.seek(SeekFrom::Start(0))?;
-    lock.set_len(0)?;
-    writeln!(lock, "{dev}:{ino}")?;
-    lock.flush()
+/// Monotonic sequence mixed with PID to allocate per-bind private staging directories so
+/// concurrent `bind_given` / `bind_daemon_socket` calls on the same target path never interfere
+/// with one another's staging socket (review 496 #3119).
+static BIND_STAGING_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Creates a unique `0700` staging directory beside `socket` (`.XXXX`, 7 bytes with `/s`) so
+/// concurrent binds never share or unlink each other's staging path while staying well within the
+/// 104/108-byte `sun_path` limit.
+fn create_private_staging_dir(socket: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::atomic::Ordering;
+    let pid = std::process::id();
+    let base = ((pid ^ (pid >> 16)) as u16).wrapping_mul(0x9e37);
+    for _ in 0..1024 {
+        let seq = BIND_STAGING_SEQ.fetch_add(1, Ordering::Relaxed) as u16;
+        let tag = base.wrapping_add(seq);
+        let private = socket.with_file_name(format!(".{tag:04x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&private) {
+            Ok(()) => return Ok(private),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("could not create unique staging directory for {}", socket.display()),
+    ))
 }
 
 /// A listener at `socket`, of mode `mode` and given to `uid` and `gid` where given, from the moment
 /// it is there, whatever the process's umask and whatever its other threads do (TASK-159): bound
-/// in a directory beside it that this process's user alone may enter, given its mode and owner
-/// there, and only then linked at `socket`, which fails with `EEXIST` if anything is there already,
-/// as a running daemon's socket or a one-shot VM memory socket (`ServeMemory`, review 494 #3102).
-/// A directory a process stopped mid-way left goes first.
+/// in a unique private directory beside it that this process's user alone may enter, given its mode
+/// and owner there, and only then linked at `socket`, which fails with `EEXIST` if anything is
+/// there already, as a running daemon's socket or a one-shot VM memory socket (`ServeMemory`,
+/// review 494 #3102).
 ///
 /// Not under a umask set around the bind, which is the process's, all its threads': another
 /// thread's file would take it, and a grant comes while they serve.
@@ -340,48 +376,59 @@ fn bind_given_inner(
     mode: u32,
     uid: Option<u32>,
     gid: Option<u32>,
-    owned: Option<(&mut std::fs::File, Option<(u64, u64)>)>,
+    pin_path: Option<&Path>,
 ) -> std::io::Result<UnixListener> {
-    use std::os::unix::fs::{
-        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
-    };
-    let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-    // `socket`'s path and 3 bytes more, as a socket's path is short (108 bytes, with its NUL).
-    let mut hidden = std::ffi::OsString::from(".");
-    hidden.push(name);
-    let private = socket.with_file_name(hidden);
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    let _name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let private = create_private_staging_dir(socket)?;
     let bound = private.join("s");
-    remove_unfinished(&private, &bound)?;
-    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
     let listener = UnixListener::bind(&bound).and_then(|listener| {
         std::os::unix::fs::chown(&bound, uid, gid)?;
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
-        let bound_meta = std::fs::symlink_metadata(&bound)?;
-        let (bound_dev, bound_ino) = (bound_meta.dev(), bound_meta.ino());
-        let publish = |bound: &Path, socket: &Path, lock: Option<&mut std::fs::File>| {
-            #[cfg(not(madsim))]
-            if let Some(lock) = lock {
-                record_bound_inode(lock, bound_dev, bound_ino)?;
-            }
-            #[cfg(madsim)]
-            let _ = (lock, bound_dev, bound_ino);
-            std::fs::hard_link(bound, socket)
-        };
-        if let Some((lock, recorded)) = owned {
+        if let Some(pin_path) = pin_path {
+            let pinned = match std::fs::symlink_metadata(pin_path) {
+                Ok(meta) if meta.file_type().is_socket() => Some((meta.dev(), meta.ino())),
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} is not a daemon socket pin", pin_path.display()),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            let publish_pinned = |had_pin: bool| -> std::io::Result<()> {
+                if had_pin {
+                    match std::fs::remove_file(pin_path) {
+                        Ok(()) => {}
+                        Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(rm) => return Err(rm),
+                    }
+                }
+                // Pin the new socket inode inside our private `.lock` directory BEFORE linking at
+                // `socket` so even a `SIGKILL` right after `hard_link(&bound, socket)` leaves the
+                // published inode pinned against recycling (review 496 #3118).
+                std::fs::hard_link(&bound, pin_path)?;
+                if let Err(err) = std::fs::hard_link(&bound, socket) {
+                    let _ = std::fs::remove_file(pin_path);
+                    return Err(err);
+                }
+                Ok(())
+            };
             match std::fs::symlink_metadata(socket) {
                 Ok(meta)
-                    if meta.file_type().is_socket()
-                        && recorded == Some((meta.dev(), meta.ino())) =>
+                    if meta.file_type().is_socket() && pinned == Some((meta.dev(), meta.ino())) =>
                 {
-                    // Board 5227 (TASK-727, review 495 #3112/#3113): `socket` is the exact
-                    // socket inode previously published under this `.lock`, and its daemon is
-                    // dead because we hold `flock(LOCK_EX)`. Unlink it before linking the new one.
+                    // Board 5227 (TASK-727, review 495 #3112/#3113, review 496 #3118): `socket` is
+                    // the exact still-pinned socket inode previously published under this `.lock`,
+                    // and its daemon is dead because we hold `flock(LOCK_EX)`. Unlink it before
+                    // rotating the pin and linking the new socket.
                     match std::fs::remove_file(socket) {
                         Ok(()) => {}
                         Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
                         Err(rm) => return Err(rm),
                     }
-                    publish(&bound, socket, Some(lock))?;
+                    publish_pinned(true)?;
                 }
                 Ok(_) => {
                     return Err(std::io::Error::new(
@@ -390,18 +437,18 @@ fn bind_given_inner(
                     ));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    publish(&bound, socket, Some(lock))?;
+                    publish_pinned(pinned.is_some())?;
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            publish(&bound, socket, None)?;
+            std::fs::hard_link(&bound, socket)?;
         }
         // The moment it is at `socket`, which tests look at.
         fail::fail_point!("cladefsd::bound");
         Ok(listener)
     });
-    // At `socket` alone, or nowhere if it failed: where it was bound goes.
+    // At `socket` (and `.lock/pin` for daemon sockets), or nowhere if it failed: staging goes.
     if let Err(err) = remove_unfinished(&private, &bound) {
         log::warn!("cladefsd: removing {}: {err}", private.display());
     }

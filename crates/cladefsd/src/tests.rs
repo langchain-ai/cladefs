@@ -8473,6 +8473,121 @@ fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused()
     let err = crate::bind_daemon_socket(&link).err().expect("symlink must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read_link(&link).unwrap(), vm_socket);
+
+    // Review 496 #3118: `.{name}.lock/pin` pins the published socket inode across restarts so even
+    // if a supervisor removes the socket path and a legacy/one-shot listener binds there, the
+    // inode number cannot be recycled and daemon startup leaves the live listener untouched.
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let pinned_sock = dir.path().join("pinned.sock");
+        let pin = dir.path().join(".pinned.sock.lock").join("pin");
+        let first = crate::bind_daemon_socket(&pinned_sock).unwrap();
+        let sock_meta = std::fs::symlink_metadata(&pinned_sock).unwrap();
+        let pin_meta = std::fs::symlink_metadata(&pin).unwrap();
+        assert_eq!((sock_meta.dev(), sock_meta.ino()), (pin_meta.dev(), pin_meta.ino()));
+        assert!(sock_meta.nlink() >= 2, "published socket inode must be pinned by .lock/pin");
+        drop(first);
+        std::fs::remove_file(&pinned_sock).unwrap();
+        let pin_after = std::fs::symlink_metadata(&pin).unwrap();
+        assert_eq!((sock_meta.dev(), sock_meta.ino()), (pin_after.dev(), pin_after.ino()));
+        let legacy = crate::bind_given(&pinned_sock, 0o600, None, None).unwrap();
+        legacy.set_nonblocking(true).unwrap();
+        let legacy_meta = std::fs::symlink_metadata(&pinned_sock).unwrap();
+        assert_ne!(
+            (legacy_meta.dev(), legacy_meta.ino()),
+            (pin_after.dev(), pin_after.ino()),
+            "pinned inode must prevent inode reuse by a subsequent listener"
+        );
+        let err = crate::bind_daemon_socket(&pinned_sock)
+            .err()
+            .expect("daemon bind must refuse a live listener with a different inode");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(legacy.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(legacy);
+    }
+
+    // Review 496 #3119: concurrent `bind_daemon_socket` and `bind_given` on the same path use
+    // isolated staging directories so the winning bind always publishes and returns its own
+    // reachable listener.
+    for round in 0..20 {
+        let race_sock = dir.path().join(format!("race-{round}.sock"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (daemon_res, given_res) = std::thread::scope(|scope| {
+            let b1 = std::sync::Arc::clone(&barrier);
+            let s1 = &race_sock;
+            let h1 = scope.spawn(move || {
+                b1.wait();
+                crate::bind_daemon_socket(s1)
+            });
+            let b2 = std::sync::Arc::clone(&barrier);
+            let s2 = &race_sock;
+            let h2 = scope.spawn(move || {
+                b2.wait();
+                crate::bind_given(s2, 0o600, None, None)
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        let winner = match (daemon_res, given_res) {
+            (Ok(owned), Err(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+                owned.listener
+            }
+            (Err(err), Ok(listener)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+                listener
+            }
+            (Ok(_), Ok(_)) => panic!("both concurrent binds succeeded on round {round}"),
+            (Err(e1), Err(e2)) => {
+                panic!("both concurrent binds failed on round {round}: {e1}, {e2}")
+            }
+        };
+        winner.set_nonblocking(true).unwrap();
+        let _client = UnixStream::connect(&race_sock).unwrap();
+        let (_accepted, _) = winner.accept().expect("winning listener must receive connect()");
+    }
+
+    // Review 496 #3120: unrelated regular files, FIFOs, symlinks, non-private directories, and
+    // non-socket `pin` files at `.{name}.lock` are rejected immediately without blocking or
+    // truncating them.
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let reg_sock = dir.path().join("reg-sidecar.sock");
+        let reg_lock = dir.path().join(".reg-sidecar.sock.lock");
+        std::fs::write(&reg_lock, b"keep-sidecar").unwrap();
+        assert!(crate::bind_daemon_socket(&reg_sock).is_err());
+        assert_eq!(std::fs::read(&reg_lock).unwrap(), b"keep-sidecar");
+
+        let fifo_sock = dir.path().join("fifo-sidecar.sock");
+        let fifo_lock = dir.path().join(".fifo-sidecar.sock.lock");
+        let fifo_c = std::ffi::CString::new(fifo_lock.to_str().unwrap()).unwrap();
+        // SAFETY: Valid NUL-terminated path for mkfifo inside tempdir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(crate::bind_daemon_socket(&fifo_sock).is_err());
+
+        let sym_sock = dir.path().join("sym-sidecar.sock");
+        let sym_lock = dir.path().join(".sym-sidecar.sock.lock");
+        std::os::unix::fs::symlink(dir.path(), &sym_lock).unwrap();
+        assert!(crate::bind_daemon_socket(&sym_sock).is_err());
+
+        let perm_sock = dir.path().join("perm-sidecar.sock");
+        let perm_lock = dir.path().join(".perm-sidecar.sock.lock");
+        std::fs::DirBuilder::new().mode(0o755).create(&perm_lock).unwrap();
+        std::fs::set_permissions(&perm_lock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = crate::bind_daemon_socket(&perm_sock)
+            .err()
+            .expect("0755 lock directory must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let badpin_sock = dir.path().join("badpin.sock");
+        let badpin_lock = dir.path().join(".badpin.sock.lock");
+        std::fs::DirBuilder::new().mode(0o700).create(&badpin_lock).unwrap();
+        let badpin = badpin_lock.join("pin");
+        std::fs::write(&badpin, b"keep-pin").unwrap();
+        let err =
+            crate::bind_daemon_socket(&badpin_sock).err().expect("non-socket pin must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&badpin).unwrap(), b"keep-pin");
+    }
 }
 
 /// TASK-141.4: a drain closes every VM process's connection, its VM told its daemon went, and its
