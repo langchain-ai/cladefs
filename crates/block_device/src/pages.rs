@@ -132,7 +132,6 @@ impl Node {
 enum ChunkSource {
     Dirty(usize),
     Rewritten(usize),
-    Hole,
 }
 
 /// Maximum per-vector capacity retained in [`PlanScratch`] across flushes so a large discard or
@@ -148,10 +147,11 @@ struct PlanScratch {
     level_next: Vec<u64>,
     left: Vec<Place>,
     parents: Vec<Place>,
+    touched_map: HashMap<ExtentId, (u32, u32)>,
     touched: Vec<(ExtentId, u32, u32)>,
     live_rem: Vec<u32>,
     uncached: Vec<(ExtentId, u32)>,
-    chunk_refs: Vec<(u64, Option<Ref>)>,
+    chunk_refs: Vec<(u64, Ref)>,
     rebuilt_nodes: Vec<(Place, Option<usize>)>,
     patches: Vec<(usize, usize)>,
 }
@@ -170,6 +170,10 @@ impl PlanScratch {
         reset(&mut self.level_next);
         reset(&mut self.left);
         reset(&mut self.parents);
+        self.touched_map.clear();
+        if self.touched_map.capacity() > MAX_SCRATCH_CAP {
+            self.touched_map.shrink_to(MAX_SCRATCH_CAP);
+        }
         reset(&mut self.touched);
         reset(&mut self.live_rem);
         reset(&mut self.uncached);
@@ -902,6 +906,12 @@ impl Region {
     }
 }
 
+/// Whether `index` lies inside a sorted, disjoint list of chunk ranges.
+fn holes_contain(holes: &[Range<u64>], index: u64) -> bool {
+    let at = holes.partition_point(|range| range.end <= index);
+    holes.get(at).is_some_and(|range| range.start <= index)
+}
+
 /// `ranges`, sorted and merged where they meet.
 fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     ranges.retain(|range| !range.is_empty());
@@ -1242,8 +1252,7 @@ impl Pages {
 
     /// Whether chunk `index` was discarded since the last commit, which held data there.
     fn discarded(&self, index: u64) -> bool {
-        let at = self.holes.partition_point(|range| range.end <= index);
-        self.holes.get(at).is_some_and(|range| range.start <= index)
+        holes_contain(&self.holes, index)
     }
 
     /// Takes chunk `index` out of what was discarded since, to be written.
@@ -2405,22 +2414,15 @@ impl Pages {
                 scratch.written.push((index, ChunkSource::Rewritten(idx)));
             }
         }
-        if !self.holes.is_empty() {
-            needs_sort = true;
-            for range in &self.holes {
-                for index in range.clone() {
-                    scratch.written.push((index, ChunkSource::Hole));
-                }
-            }
-        }
         if needs_sort {
             scratch.written.sort_unstable_by_key(|&(index, _)| index);
         }
 
-        // The nodes to write: above each chunk written, along the end's path if the tree's shape
-        // changed, above chunks the last commit had that are cut, and the live nodes of sparse
-        // extents, with what is above them. Built level by level from unique indices so large
-        // discards never materialize duplicate ancestor paths (review 299).
+        // The nodes to write: above each chunk written, above each punched hole range in O(tree
+        // nodes) without expanding holes per page (board 2564 / TASK-584 AC2), along the end's
+        // path if the tree's shape changed, above chunks the last commit had that are cut, and the
+        // live nodes of sparse extents, with what is above them. Built level by level from unique
+        // indices so large discards never materialize duplicate ancestor paths (review 299).
         scratch.rebuilt.clear();
         scratch.level_cur.clear();
         for &(index, _) in &scratch.written {
@@ -2428,6 +2430,12 @@ impl Pages {
             if scratch.level_cur.last().copied() != Some(parent) {
                 scratch.level_cur.push(parent);
             }
+        }
+        for range in &self.holes {
+            debug_assert!(!range.is_empty() && range.end <= self.cut);
+            let first_leaf = range.start / fanout;
+            let last_leaf = (range.end - 1) / fanout;
+            scratch.level_cur.extend(first_leaf..=last_leaf);
         }
         if n > 0 && (n != old_n || height != old_height || self.cut < old_n) {
             scratch.level_cur.push((n - 1) / fanout);
@@ -2468,8 +2476,9 @@ impl Pages {
             std::mem::swap(&mut scratch.level_cur, &mut scratch.level_next);
         }
 
-        // What the commit replaces or leaves: everything it places, the chunks cut, and the nodes
-        // past its shape. Read, with what the nodes rewritten name now.
+        // What the commit replaces or leaves: everything it writes, the chunks cut, and the nodes
+        // rewritten (punched hole ranges are accounted directly from their level-1 nodes below so
+        // `left`, `parents`, and `touched` stay O(tree nodes + extents), board 2564 / TASK-584).
         scratch.left.extend(scratch.written.iter().map(|&(index, _)| (0, index)));
         scratch.left.extend(scratch.rebuilt.iter().copied());
         scratch.left.sort_unstable();
@@ -2485,26 +2494,54 @@ impl Pages {
         // The extents it leaves blocks of, and how many of their blocks live on after it: when an
         // extent's exact live count is tracked in `self.live_counts`, subtract the blocks released
         // in O(1); otherwise fall back to scanning its owners in the tree once and cache the result
-        // on `apply`.
-        scratch.touched.clear();
+        // on `apply`. Coalesce per-extent directly in `touched_map` so large hole punches stay
+        // O(distinct extents) rather than O(punched chunks).
+        let old_has =
+            |(level, index): Place| level <= old_height && index < old_counts[level as usize];
+        scratch.touched_map.clear();
         for &place in &scratch.left {
             if let Some(at) = self.tree.at(place) {
-                scratch.touched.push((at.extent, at.blocks, 1));
+                scratch
+                    .touched_map
+                    .entry(at.extent)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert((at.blocks, 1));
             }
+        }
+        for range in &self.holes {
+            let first_leaf = range.start / fanout;
+            let last_leaf = (range.end - 1) / fanout;
+            for leaf in first_leaf..=last_leaf {
+                if !old_has((1, leaf)) {
+                    continue;
+                }
+                let Some((_, node)) = self.tree.nodes.get(&(1, leaf)) else {
+                    continue;
+                };
+                if node.is_empty() {
+                    continue;
+                }
+                let leaf_start = leaf * fanout;
+                let slot_start = range.start.saturating_sub(leaf_start) as usize;
+                let slot_end =
+                    range.end.min(leaf_start + fanout).saturating_sub(leaf_start) as usize;
+                for slot in slot_start..slot_end {
+                    if let Some(at) = node.get(slot) {
+                        scratch
+                            .touched_map
+                            .entry(at.extent)
+                            .and_modify(|(_, count)| *count += 1)
+                            .or_insert((at.blocks, 1));
+                    }
+                }
+            }
+        }
+        scratch.touched.clear();
+        scratch.touched.reserve(scratch.touched_map.len());
+        for (extent, (blocks, count)) in scratch.touched_map.drain() {
+            scratch.touched.push((extent, blocks, count));
         }
         scratch.touched.sort_unstable_by_key(|&(extent, _, _)| extent);
-        // Coalesce duplicate extents in place into unique `(extent, blocks, released_n)`.
-        let mut write_at = 0usize;
-        for read_at in 0..scratch.touched.len() {
-            let (extent, blocks, count) = scratch.touched[read_at];
-            if write_at > 0 && scratch.touched[write_at - 1].0 == extent {
-                scratch.touched[write_at - 1].2 += count;
-            } else {
-                scratch.touched[write_at] = (extent, blocks, count);
-                write_at += 1;
-            }
-        }
-        scratch.touched.truncate(write_at);
 
         scratch.live_rem.clear();
         scratch.live_rem.reserve(scratch.touched.len());
@@ -2534,7 +2571,10 @@ impl Pages {
                         .zip(owners.iter())
                         .map(move |(block, owner)| (extent, block, (owner.level(), owner.index())))
                 })
-                .filter(|(_, _, place)| scratch.left.binary_search(place).is_err())
+                .filter(|(_, _, place)| {
+                    scratch.left.binary_search(place).is_err()
+                        && !(place.0 == 0 && self.discarded(place.1))
+                })
                 .collect();
             let places: Vec<Place> = survivors.iter().map(|(_, _, place)| *place).collect();
             let rebuilt_set: BTreeSet<Place> = scratch.rebuilt.iter().copied().collect();
@@ -2602,8 +2642,7 @@ impl Pages {
         // nodes die on the very next commit; separating them keeps small data-chunk extents from
         // dropping below 50% live and triggering sparse read-back/rewrite ping-pong.
         let max_blocks = max_blocks as usize;
-        let chunks_written =
-            scratch.written.iter().filter(|&&(_, src)| !matches!(src, ChunkSource::Hole)).count();
+        let chunks_written = scratch.written.len();
         let chunk_extents = chunks_written.div_ceil(max_blocks);
         let mut extents: Vec<(ExtentId, u32)> =
             Vec::with_capacity(chunk_extents + scratch.rebuilt.len().div_ceil(max_blocks));
@@ -2617,28 +2656,28 @@ impl Pages {
         owners.clear();
         owners.reserve(chunks_written + scratch.rebuilt.len());
         scratch.chunk_refs.clear();
-        scratch.chunk_refs.reserve(scratch.written.len());
-        let mut changed_chunks: Vec<u64> = Vec::with_capacity(scratch.written.len());
-        let mut next = 0usize;
-        for &(index, src) in &scratch.written {
-            changed_chunks.push(index);
+        scratch.chunk_refs.reserve(chunks_written);
+        let mut changed_ranges: Vec<Range<u64>> = Vec::with_capacity(self.holes.len());
+        for (next, &(index, src)) in scratch.written.iter().enumerate() {
+            match changed_ranges.last_mut() {
+                Some(range) if range.end == index => range.end += 1,
+                _ => changed_ranges.push(index..index + 1),
+            }
             let slice: &[u8] = match src {
                 ChunkSource::Dirty(off) => &self.dirty_buf[off..off + block_size],
                 ChunkSource::Rewritten(idx) => &rewritten_chunks[idx],
-                ChunkSource::Hole => {
-                    scratch.chunk_refs.push((index, None));
-                    continue;
-                }
             };
             data.extend_from_slice(slice);
             let (extent, blocks) = extents[next / max_blocks];
             scratch
                 .chunk_refs
-                .push((index, Some(Ref { extent, block: (next % max_blocks) as u32, blocks })));
+                .push((index, Ref { extent, block: (next % max_blocks) as u32, blocks }));
             owners.push(Owner::new(0, index));
-            next += 1;
         }
-        debug_assert_eq!(next, chunks_written);
+        if !self.holes.is_empty() {
+            changed_ranges.extend(self.holes.iter().cloned());
+            changed_ranges = merged(changed_ranges);
+        }
 
         // Rebuild affected tree nodes bottom-up in a single pass: copy each cached encoded 4 KiB
         // node into a pooled buffer and patch only changed slots in place via monotonic cursors,
@@ -2649,20 +2688,40 @@ impl Pages {
         let tree_nodes = &self.tree.nodes;
         let pool_cap = self.tree.max_nodes.min(MAX_NODE_POOL);
         let node_pool = &mut self.tree.node_pool;
-        let old_has =
-            |(level, index): Place| level <= old_height && index < old_counts[level as usize];
         scratch.rebuilt_nodes.clear();
         scratch.rebuilt_nodes.reserve(scratch.rebuilt.len());
         scratch.patches.clear();
-        let mut held_nodes: Vec<(Place, Node, Range<usize>)> =
-            Vec::with_capacity(scratch.rebuilt.len());
+        let mut held_nodes: Vec<(Place, Node, Range<usize>)> = Vec::new();
         let mut empty_nodes: Vec<Place> = Vec::new();
         let mut chunk_cursor = 0usize;
+        let mut hole_cursor = 0usize;
         let mut child_cursor = 0usize;
         for &(level, index) in &scratch.rebuilt {
             let start = index * fanout;
             let end = ((index + 1) * fanout).min(counts[level as usize - 1]);
             let child_count = (end - start) as usize;
+            if level == 1 {
+                while hole_cursor < self.holes.len() && self.holes[hole_cursor].end <= start {
+                    hole_cursor += 1;
+                }
+                while chunk_cursor < scratch.chunk_refs.len()
+                    && scratch.chunk_refs[chunk_cursor].0 < start
+                {
+                    chunk_cursor += 1;
+                }
+                let no_writes_here = chunk_cursor >= scratch.chunk_refs.len()
+                    || scratch.chunk_refs[chunk_cursor].0 >= end;
+                let wholly_cleared = cut <= start
+                    || self
+                        .holes
+                        .get(hole_cursor)
+                        .is_some_and(|h| h.start <= start && h.end >= end);
+                if no_writes_here && wholly_cleared {
+                    scratch.rebuilt_nodes.push(((level, index), None));
+                    empty_nodes.push((level, index));
+                    continue;
+                }
+            }
             let mut node = match tree_nodes.get(&(level, index)) {
                 Some((_, existing)) if old_has((level, index)) => existing.clone_pooled(node_pool),
                 _ => Node::empty(block_size, level, index, format_version, node_pool),
@@ -2678,16 +2737,22 @@ impl Pages {
             }
             let patch_start = scratch.patches.len();
             if level == 1 {
-                while chunk_cursor < scratch.chunk_refs.len()
-                    && scratch.chunk_refs[chunk_cursor].0 < start
-                {
-                    chunk_cursor += 1;
+                let mut h_idx = hole_cursor;
+                while h_idx < self.holes.len() && self.holes[h_idx].start < end {
+                    let h = &self.holes[h_idx];
+                    let lo = h.start.saturating_sub(start) as usize;
+                    let hi = (h.end.min(end) - start) as usize;
+                    node.clear_range(lo..hi);
+                    if h.end <= end {
+                        hole_cursor = h_idx + 1;
+                    }
+                    h_idx += 1;
                 }
                 while chunk_cursor < scratch.chunk_refs.len()
                     && scratch.chunk_refs[chunk_cursor].0 < end
                 {
                     let (child, new_ref) = scratch.chunk_refs[chunk_cursor];
-                    node.set((child - start) as usize, new_ref);
+                    node.set((child - start) as usize, Some(new_ref));
                     chunk_cursor += 1;
                 }
             } else {
@@ -2775,7 +2840,7 @@ impl Pages {
             data,
             owners,
             extents,
-            changed: changed_chunks,
+            changed: changed_ranges,
             nodes,
             counts,
             root: TreeRoot { size: self.size, height, top, sparse },
@@ -2795,7 +2860,7 @@ impl Pages {
             mut data,
             mut owners,
             extents,
-            changed: placed_chunks,
+            mut changed,
             nodes,
             counts,
             root,
@@ -2831,13 +2896,6 @@ impl Pages {
         self.plan_owners = owners;
         let cut = self.cut;
         let old_n = self.tree.counts[0];
-        let mut changed: Vec<Range<u64>> = Vec::new();
-        for index in placed_chunks {
-            match changed.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => changed.push(index..index + 1),
-            }
-        }
         // Cut, or past the end.
         if cut < old_n {
             changed.push(cut..old_n);
@@ -2889,9 +2947,6 @@ impl Pages {
         // chunks it holds a copy of already, and others while it holds fewer than REMAP_BATCH.
         self.recent.retain(|index, _| *index < cut.min(n));
         let bs = self.tree.block_size;
-        let zeros = || vec![0; bs].into_boxed_slice();
-        let discarded = holes.into_iter().flatten().filter(|index| self.is_stale(*index));
-        let discarded: Vec<_> = discarded.map(|index| (index, zeros())).collect();
         for (index, off) in dirty {
             let kept = self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
             if index < n && self.is_stale(index) && kept {
@@ -2899,10 +2954,27 @@ impl Pages {
                 self.recent.insert(index, chunk);
             }
         }
-        for (index, chunk) in discarded {
-            let kept = self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
-            if index < n && self.is_stale(index) && kept {
-                self.recent.insert(index, chunk);
+        // Update already-cached `recent` entries covered by `holes` in O(REMAP_BATCH), then fill
+        // remaining budget up to `REMAP_BATCH` without ever allocating a Vec over all punched
+        // chunks (board 2564 / TASK-584 AC2).
+        if !holes.is_empty() {
+            for (&index, chunk) in &mut self.recent {
+                if index < n && holes_contain(&holes, index) {
+                    chunk.fill(0);
+                }
+            }
+            if self.recent.len() < REMAP_BATCH as usize {
+                'fill: for range in &holes {
+                    let end = range.end.min(n);
+                    for index in range.start..end {
+                        if self.recent.len() >= REMAP_BATCH as usize {
+                            break 'fill;
+                        }
+                        if self.is_stale(index) && !self.recent.contains_key(&index) {
+                            self.recent.insert(index, vec![0; bs].into_boxed_slice());
+                        }
+                    }
+                }
             }
         }
         self.dirty_buf.clear();
@@ -3197,8 +3269,8 @@ pub(crate) struct Plan {
     owners: Vec<Owner>,
     /// The extents to write, and the blocks each holds.
     extents: Vec<(ExtentId, u32)>,
-    /// The chunks it writes.
-    changed: Vec<u64>,
+    /// The chunk ranges it writes or discards.
+    changed: Vec<Range<u64>>,
     /// The nodes it writes, their children; or none, a node of holes.
     nodes: Vec<(Place, Option<Node>)>,
     /// The counts of the tree's levels.
@@ -3880,6 +3952,58 @@ mod tests {
             assert!(
                 !remaining.contains(ext),
                 "sparse extent #{i} ({ext:?}) beyond SPARSE_KEPT must be compacted on next commit"
+            );
+        }
+        model.check();
+    }
+
+    /// Board 2564 (TASK-584 AC2): discarding across reopened committed data (empty `live_counts`,
+    /// exercising `survivors` filtering without per-chunk `left` entries), mixed with a partial
+    /// overwrite and a mapped region larger than `REMAP_BATCH`, frees dead extents, zeroes
+    /// previously cached `recent` chunks inside the hole, and keeps `recent.len() <= REMAP_BATCH`.
+    #[test]
+    fn discard_reopened_and_mapped_region_keeps_recent_bounded_and_frees_extents() {
+        let mut model = Model::new(16);
+        let total_chunks = REMAP_BATCH as usize + 512; // 1536 chunks across ~10 leaves
+        let payload = vec![0x5Au8; total_chunks * BLOCK];
+        model.write(0, &payload);
+        model.commit();
+        let old_extents: BTreeSet<ExtentId> = model.device.extents().into_iter().collect();
+        assert!(!old_extents.is_empty());
+
+        // Reopen with empty `live_counts` and empty `Tree.nodes` cache so `plan` takes the
+        // uncached `survivors` path and reloads leaf nodes from `device`.
+        model.reopen();
+        let mut memory = vec![0u8; total_chunks * BLOCK];
+        let base = std::ptr::NonNull::new(memory.as_mut_ptr()).unwrap();
+        model.pages.set_region(Some((base, memory.len() as u64)));
+        model.pages.mark_mapped([(0..total_chunks as u64, true)]);
+        // Seed chunk 0 into `recent` by rewriting + committing it first.
+        model.write(0, &vec![0x77u8; BLOCK]);
+        model.commit();
+        assert!(model.pages.recent.contains_key(&0));
+
+        // Discard almost the entire image (spanning > REMAP_BATCH chunks) while overwriting one
+        // middle chunk so a partial leaf and full-hole leaves are both exercised in one commit.
+        model.discard(0..total_chunks as u64);
+        model.write(200 * BLOCK as u64, &vec![0xCCu8; BLOCK]);
+        model.commit();
+
+        assert!(
+            model.pages.recent.len() <= REMAP_BATCH as usize,
+            "recent len {} exceeded REMAP_BATCH ({REMAP_BATCH})",
+            model.pages.recent.len()
+        );
+        assert_eq!(
+            model.pages.recent.get(&0).map(|b| &b[..]),
+            Some(&vec![0u8; BLOCK][..]),
+            "discarded chunk already in recent must be zeroed"
+        );
+        let remaining: BTreeSet<ExtentId> = model.device.extents().into_iter().collect();
+        for ext in &old_extents {
+            assert!(
+                !remaining.contains(ext),
+                "discarded extent {ext:?} was not freed after reopen"
             );
         }
         model.check();

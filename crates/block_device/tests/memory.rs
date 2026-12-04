@@ -99,9 +99,10 @@ fn a_flush_copies_its_data_once() {
     assert_eq!(read[1], 5 ^ 1);
 }
 
-/// TASK-584: discarding 1 GiB of holes, whole, holds nothing and leaves nothing to flush;
-/// discarding 64 MiB of data notes it as one range, not a page at a time, and reads as zeros once
-/// flushed.
+/// TASK-584 (board 2564): discarding 1 GiB of holes, whole, holds nothing and leaves nothing to
+/// flush; discarding 64 MiB of committed data notes it as one range AND flushes in O(tree nodes)
+/// rather than O(chunks), keeping peak heap well below per-page expansion (~10+ MiB for 64 MiB),
+/// and reads as zeros once flushed.
 #[test]
 fn discarding_holds_what_holds_data_alone() {
     let blocks = blocks();
@@ -120,7 +121,13 @@ fn discarding_holds_what_holds_data_alone() {
     let (peak, _) = measure(|| blocks.discard(0, size).unwrap());
     // The nodes naming its 16384 pages, read already, and the range: not 16384 entries.
     assert!(peak < 64 << 10, "discarding 64 MiB of data held {peak} bytes");
-    blocks.flush().unwrap();
+    // AC2: flushing the 64 MiB discard (16,384 chunks across 97 leaf nodes) stays O(tree nodes),
+    // not O(chunks) (previously >2 MiB of per-chunk arrays for 64 MiB and >32 MiB for 1 GiB).
+    let (flush_peak, _) = measure(|| blocks.flush().unwrap());
+    assert!(
+        flush_peak < 256 << 10,
+        "flushing 64 MiB discard held {flush_peak} bytes (expected O(tree nodes) < 256 KiB)"
+    );
     let mut read = vec![1; PAGE];
     blocks.read(4096 * PAGE as u64, &mut read).unwrap();
     assert_eq!(read, vec![0; PAGE]);
