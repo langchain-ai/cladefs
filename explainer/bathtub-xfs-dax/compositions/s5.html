@@ -1,0 +1,28 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s5" data-width="1920" data-height="1080">
+    <div id="s5-title" class="rail-title">Less code. <span class="accent">Faster disk.</span></div>
+    <div id="s5-m1" class="metric-block" style="top:295px">
+      <div class="metric-val">−209,669 lines</div>
+      <div id="s5-m1-sub" class="metric-label">726 Fxfs &amp; FUSE files deleted</div>
+    </div>
+    <div id="s5-m2" class="metric-block" style="top:520px">
+      <div class="metric-val">Stock Linux XFS</div>
+      <div class="metric-label">reflinks, O_DIRECT, mmap, online resize</div>
+    </div>
+    <div id="s5-m3" class="metric-block" style="top:745px;border-bottom:none">
+      <div class="metric-val">46.5 s → 17.2 s</div>
+      <div class="metric-label">pgbench init · 2.7× faster than Fxfs</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s5-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 0.08);
+    tl.fromTo("#s5-m1", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.42, ease: "back.out(1.4)" }, 0.7);
+    tl.fromTo("#s5-m1-sub", { opacity: 0, x: 20 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 2.35);
+    tl.fromTo("#s5-m2", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.42, ease: "power2.out" }, 3.9);
+    tl.fromTo("#s5-m3", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.4)" }, 6.0);
+    window.__timelines["s5"] = tl;
+  </script>
+</template>

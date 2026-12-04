@@ -1,0 +1,54 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s4" data-width="1920" data-height="1080">
+    <div id="s4-a">
+      <div id="s4-a-title" class="rail-title">Reads: <span class="accent">one copy in RAM.</span></div>
+      <div id="s4-vm1" class="vm-chip" style="left:1200px;top:330px">VM 1</div>
+      <div id="s4-vm2" class="vm-chip" style="left:1410px;top:330px">VM 2</div>
+      <div id="s4-vm100" class="vm-chip" style="left:1620px;top:330px">VM 100</div>
+      <svg id="s4-fan" width="590" height="190" viewBox="0 0 590 190" style="position:absolute;left:1200px;top:418px" data-layout-ignore>
+        <path d="M85 0 L295 178" fill="none" stroke="#D7B56D" stroke-width="5"/>
+        <path d="M295 0 L295 178" fill="none" stroke="#D7B56D" stroke-width="5"/>
+        <path d="M505 0 L295 178" fill="none" stroke="#D7B56D" stroke-width="5"/>
+      </svg>
+      <div id="s4-memfd" class="memfd-box">
+        <div class="memfd-name">host memfd</div>
+        <div class="memfd-copy">sealed extents mapped read-only via DAX</div>
+      </div>
+      <div id="s4-zero" class="rail-note" style="top:850px">Zero guest page cache.</div>
+    </div>
+
+    <div id="s4-b">
+      <div id="s4-b-title" class="rail-title">Writes: <span class="accent">CoW + commit queue.</span></div>
+      <div id="s4-w1" class="step-row" style="top:320px">
+        <div class="step-num">1</div>
+        <div><div class="step-name">Private CoW pages</div><div class="step-sub">guest writes copy into VM RAM</div></div>
+      </div>
+      <div id="s4-w2" class="step-row" style="top:500px">
+        <div class="step-num">2</div>
+        <div><div class="step-name">Dirty bitmap</div><div class="step-sub">lock-free dirty-run tracking</div></div>
+      </div>
+      <div id="s4-w3" class="step-row" style="top:680px">
+        <div class="step-num">3</div>
+        <div><div class="step-name">Direct commit queue</div><div class="step-sub">F_COMMIT_VQ → new sealed extent</div></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s4-a-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 0.08);
+    tl.fromTo("#s4-memfd", { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.42, ease: "back.out(1.4)" }, 1.1);
+    tl.fromTo(["#s4-vm1", "#s4-vm2", "#s4-vm100"], { opacity: 0, y: -20 }, { opacity: 1, y: 0, duration: 0.35, stagger: 0.14, ease: "power2.out" }, 3.35);
+    tl.fromTo("#s4-fan", { opacity: 0, scaleY: 0, transformOrigin: "50% 0%" }, { opacity: 1, scaleY: 1, duration: 0.35, ease: "power2.out" }, 3.85);
+    tl.fromTo("#s4-zero", { opacity: 0, x: 24 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 5.5);
+    tl.to("#s4-a", { opacity: 0, x: -24, duration: 0.25, ease: "power2.in" }, 7.15);
+
+    tl.fromTo("#s4-b", { opacity: 0 }, { opacity: 1, duration: 0.05 }, 7.4);
+    tl.fromTo("#s4-b-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 7.45);
+    tl.fromTo("#s4-w1", { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.4, ease: "power2.out" }, 8.1);
+    tl.fromTo("#s4-w2", { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.4, ease: "power2.out" }, 10.15);
+    tl.fromTo("#s4-w3", { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.42, ease: "back.out(1.4)" }, 11.4);
+    window.__timelines["s4"] = tl;
+  </script>
+</template>

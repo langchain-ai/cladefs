@@ -1,0 +1,26 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s1" data-width="1920" data-height="1080">
+    <div id="s1-title" class="rail-title">We built a <span class="accent">Linux filesystem.</span></div>
+    <div id="s1-fxfs" class="layer-card" style="top:300px">
+      <div class="layer-name">Fxfs</div>
+      <div class="layer-sub">Fuchsia's Rust FS · in guest kernel</div>
+    </div>
+    <div id="s1-arrow" class="layer-arrow" style="top:468px"></div>
+    <div id="s1-dax" class="layer-card hero" style="top:532px">
+      <div class="layer-name">cladefsd + DAX</div>
+      <div class="layer-sub">sealed extents in shared host RAM</div>
+    </div>
+    <div id="s1-note" class="rail-note" style="top:770px">Guest metadata.<br>Shared host memory over DAX.</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s1-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.5, ease: "power2.out" }, 0.1);
+    tl.fromTo("#s1-fxfs", { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.4)" }, 2.2);
+    tl.fromTo("#s1-arrow", { opacity: 0, scaleY: 0, transformOrigin: "50% 0%" }, { opacity: 1, scaleY: 1, duration: 0.3, ease: "power2.out" }, 5.6);
+    tl.fromTo("#s1-dax", { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.45, ease: "back.out(1.4)" }, 5.85);
+    tl.fromTo("#s1-note", { opacity: 0, x: 24 }, { opacity: 1, x: 0, duration: 0.38, ease: "power2.out" }, 8.4);
+    window.__timelines["s1"] = tl;
+  </script>
+</template>

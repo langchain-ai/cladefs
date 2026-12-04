@@ -1,0 +1,938 @@
+[
+  {
+    "text": "Let's",
+    "start": 0.02,
+    "end": 0.35,
+    "id": "w0"
+  },
+  {
+    "text": "talk",
+    "start": 0.35,
+    "end": 0.63,
+    "id": "w1"
+  },
+  {
+    "text": "about",
+    "start": 0.63,
+    "end": 0.98,
+    "id": "w2"
+  },
+  {
+    "text": "your",
+    "start": 0.98,
+    "end": 1.26,
+    "id": "w3"
+  },
+  {
+    "text": "file",
+    "start": 1.26,
+    "end": 1.5,
+    "id": "w4"
+  },
+  {
+    "text": "system.",
+    "start": 1.5,
+    "end": 2.08,
+    "id": "w5"
+  },
+  {
+    "text": "CladeFS",
+    "start": 2.1,
+    "end": 2.71,
+    "id": "w6"
+  },
+  {
+    "text": "started",
+    "start": 2.71,
+    "end": 3.35,
+    "id": "w7"
+  },
+  {
+    "text": "by",
+    "start": 3.35,
+    "end": 3.56,
+    "id": "w8"
+  },
+  {
+    "text": "porting",
+    "start": 3.56,
+    "end": 3.8,
+    "id": "w9"
+  },
+  {
+    "text": "Fuchsia's",
+    "start": 3.96,
+    "end": 4.47,
+    "id": "w10"
+  },
+  {
+    "text": "Rust",
+    "start": 4.54,
+    "end": 4.74,
+    "id": "w11"
+  },
+  {
+    "text": "file",
+    "start": 4.74,
+    "end": 4.99,
+    "id": "w12"
+  },
+  {
+    "text": "system,",
+    "start": 5.17,
+    "end": 5.66,
+    "id": "w13"
+  },
+  {
+    "text": "FXFS,",
+    "start": 5.68,
+    "end": 6.17,
+    "id": "w14"
+  },
+  {
+    "text": "into",
+    "start": 6.17,
+    "end": 6.52,
+    "id": "w15"
+  },
+  {
+    "text": "the",
+    "start": 6.52,
+    "end": 6.78,
+    "id": "w16"
+  },
+  {
+    "text": "Linux",
+    "start": 6.78,
+    "end": 7.2,
+    "id": "w17"
+  },
+  {
+    "text": "kernel.",
+    "start": 7.25,
+    "end": 8.07,
+    "id": "w18"
+  },
+  {
+    "text": "Guest",
+    "start": 8.42,
+    "end": 8.48,
+    "id": "w19"
+  },
+  {
+    "text": "metadata,",
+    "start": 8.54,
+    "end": 9.28,
+    "id": "w20"
+  },
+  {
+    "text": "shared",
+    "start": 9.28,
+    "end": 9.76,
+    "id": "w21"
+  },
+  {
+    "text": "host",
+    "start": 9.76,
+    "end": 9.83,
+    "id": "w22"
+  },
+  {
+    "text": "memory",
+    "start": 10.45,
+    "end": 10.56,
+    "id": "w23"
+  },
+  {
+    "text": "over",
+    "start": 10.56,
+    "end": 10.8,
+    "id": "w24"
+  },
+  {
+    "text": "DAX.",
+    "start": 10.89,
+    "end": 11.38,
+    "id": "w25"
+  },
+  {
+    "text": "Clever,",
+    "start": 11.72,
+    "end": 12,
+    "id": "w26"
+  },
+  {
+    "text": "except",
+    "start": 12,
+    "end": 12.36,
+    "id": "w27"
+  },
+  {
+    "text": "now",
+    "start": 12.47,
+    "end": 12.69,
+    "id": "w28"
+  },
+  {
+    "text": "you",
+    "start": 12.75,
+    "end": 12.92,
+    "id": "w29"
+  },
+  {
+    "text": "own",
+    "start": 12.97,
+    "end": 13.1,
+    "id": "w30"
+  },
+  {
+    "text": "a",
+    "start": 13.2,
+    "end": 13.27,
+    "id": "w31"
+  },
+  {
+    "text": "whole",
+    "start": 13.28,
+    "end": 13.62,
+    "id": "w32"
+  },
+  {
+    "text": "Linux",
+    "start": 13.76,
+    "end": 13.96,
+    "id": "w33"
+  },
+  {
+    "text": "file",
+    "start": 13.96,
+    "end": 14.23,
+    "id": "w34"
+  },
+  {
+    "text": "system.",
+    "start": 14.23,
+    "end": 14.88,
+    "id": "w35"
+  },
+  {
+    "text": "200,000",
+    "start": 15.22,
+    "end": 16.08,
+    "id": "w36"
+  },
+  {
+    "text": "lines",
+    "start": 16.08,
+    "end": 16.37,
+    "id": "w37"
+  },
+  {
+    "text": "of",
+    "start": 16.37,
+    "end": 16.52,
+    "id": "w38"
+  },
+  {
+    "text": "custom",
+    "start": 16.52,
+    "end": 16.63,
+    "id": "w39"
+  },
+  {
+    "text": "kernel",
+    "start": 17.26,
+    "end": 17.36,
+    "id": "w40"
+  },
+  {
+    "text": "and",
+    "start": 17.36,
+    "end": 17.52,
+    "id": "w41"
+  },
+  {
+    "text": "fuse",
+    "start": 17.52,
+    "end": 17.79,
+    "id": "w42"
+  },
+  {
+    "text": "code,",
+    "start": 18.02,
+    "end": 18.36,
+    "id": "w43"
+  },
+  {
+    "text": "chasing",
+    "start": 18.7,
+    "end": 18.93,
+    "id": "w44"
+  },
+  {
+    "text": "POSIX",
+    "start": 18.95,
+    "end": 19.34,
+    "id": "w45"
+  },
+  {
+    "text": "edge",
+    "start": 19.45,
+    "end": 19.66,
+    "id": "w46"
+  },
+  {
+    "text": "cases",
+    "start": 19.68,
+    "end": 20.07,
+    "id": "w47"
+  },
+  {
+    "text": "forever.",
+    "start": 20.07,
+    "end": 20.94,
+    "id": "w48"
+  },
+  {
+    "text": "So",
+    "start": 20.96,
+    "end": 21.09,
+    "id": "w49"
+  },
+  {
+    "text": "we",
+    "start": 21.09,
+    "end": 21.28,
+    "id": "w50"
+  },
+  {
+    "text": "moved",
+    "start": 21.28,
+    "end": 21.63,
+    "id": "w51"
+  },
+  {
+    "text": "the",
+    "start": 21.63,
+    "end": 21.86,
+    "id": "w52"
+  },
+  {
+    "text": "seam",
+    "start": 21.86,
+    "end": 22.17,
+    "id": "w53"
+  },
+  {
+    "text": "one",
+    "start": 22.17,
+    "end": 22.4,
+    "id": "w54"
+  },
+  {
+    "text": "layer",
+    "start": 22.4,
+    "end": 22.66,
+    "id": "w55"
+  },
+  {
+    "text": "down.",
+    "start": 22.79,
+    "end": 23.35,
+    "id": "w56"
+  },
+  {
+    "text": "Why",
+    "start": 23.49,
+    "end": 23.5,
+    "id": "w57"
+  },
+  {
+    "text": "build",
+    "start": 23.7,
+    "end": 24.01,
+    "id": "w58"
+  },
+  {
+    "text": "a",
+    "start": 24.04,
+    "end": 24.1,
+    "id": "w59"
+  },
+  {
+    "text": "file",
+    "start": 24.12,
+    "end": 24.34,
+    "id": "w60"
+  },
+  {
+    "text": "system",
+    "start": 24.45,
+    "end": 24.96,
+    "id": "w61"
+  },
+  {
+    "text": "when",
+    "start": 24.96,
+    "end": 25.08,
+    "id": "w62"
+  },
+  {
+    "text": "Linux",
+    "start": 25.43,
+    "end": 25.44,
+    "id": "w63"
+  },
+  {
+    "text": "already",
+    "start": 25.74,
+    "end": 26.28,
+    "id": "w64"
+  },
+  {
+    "text": "has",
+    "start": 26.45,
+    "end": 26.56,
+    "id": "w65"
+  },
+  {
+    "text": "XFS?",
+    "start": 26.56,
+    "end": 27.12,
+    "id": "w66"
+  },
+  {
+    "text": "Now,",
+    "start": 27.14,
+    "end": 27.5,
+    "id": "w67"
+  },
+  {
+    "text": "CladeFS",
+    "start": 27.5,
+    "end": 28.03,
+    "id": "w68"
+  },
+  {
+    "text": "gives",
+    "start": 28.03,
+    "end": 28.41,
+    "id": "w69"
+  },
+  {
+    "text": "the",
+    "start": 28.41,
+    "end": 28.62,
+    "id": "w70"
+  },
+  {
+    "text": "guest",
+    "start": 28.62,
+    "end": 28.84,
+    "id": "w71"
+  },
+  {
+    "text": "a",
+    "start": 29.02,
+    "end": 29.08,
+    "id": "w72"
+  },
+  {
+    "text": "custom",
+    "start": 29.49,
+    "end": 29.53,
+    "id": "w73"
+  },
+  {
+    "text": "DAX",
+    "start": 29.58,
+    "end": 29.77,
+    "id": "w74"
+  },
+  {
+    "text": "block",
+    "start": 29.77,
+    "end": 30.04,
+    "id": "w75"
+  },
+  {
+    "text": "device",
+    "start": 30.26,
+    "end": 30.84,
+    "id": "w76"
+  },
+  {
+    "text": "and",
+    "start": 30.97,
+    "end": 30.98,
+    "id": "w77"
+  },
+  {
+    "text": "runs",
+    "start": 31.18,
+    "end": 31.49,
+    "id": "w78"
+  },
+  {
+    "text": "stock",
+    "start": 31.49,
+    "end": 31.96,
+    "id": "w79"
+  },
+  {
+    "text": "XFS",
+    "start": 31.96,
+    "end": 32.22,
+    "id": "w80"
+  },
+  {
+    "text": "right",
+    "start": 32.22,
+    "end": 32.55,
+    "id": "w81"
+  },
+  {
+    "text": "on",
+    "start": 32.7,
+    "end": 32.88,
+    "id": "w82"
+  },
+  {
+    "text": "top.",
+    "start": 32.9,
+    "end": 33.48,
+    "id": "w83"
+  },
+  {
+    "text": "Read",
+    "start": 33.61,
+    "end": 33.62,
+    "id": "w84"
+  },
+  {
+    "text": "still",
+    "start": 33.82,
+    "end": 34.13,
+    "id": "w85"
+  },
+  {
+    "text": "map",
+    "start": 34.16,
+    "end": 34.39,
+    "id": "w86"
+  },
+  {
+    "text": "sealed",
+    "start": 34.39,
+    "end": 34.78,
+    "id": "w87"
+  },
+  {
+    "text": "extents",
+    "start": 34.85,
+    "end": 35.2,
+    "id": "w88"
+  },
+  {
+    "text": "straight",
+    "start": 35.54,
+    "end": 35.75,
+    "id": "w89"
+  },
+  {
+    "text": "from",
+    "start": 35.86,
+    "end": 36.03,
+    "id": "w90"
+  },
+  {
+    "text": "host",
+    "start": 36.03,
+    "end": 36.3,
+    "id": "w91"
+  },
+  {
+    "text": "memory.",
+    "start": 36.3,
+    "end": 36.76,
+    "id": "w92"
+  },
+  {
+    "text": "One",
+    "start": 36.89,
+    "end": 36.93,
+    "id": "w93"
+  },
+  {
+    "text": "copy",
+    "start": 37.1,
+    "end": 37.32,
+    "id": "w94"
+  },
+  {
+    "text": "across",
+    "start": 37.35,
+    "end": 37.74,
+    "id": "w95"
+  },
+  {
+    "text": "100",
+    "start": 37.85,
+    "end": 38.47,
+    "id": "w96"
+  },
+  {
+    "text": "VMs,",
+    "start": 38.58,
+    "end": 38.92,
+    "id": "w97"
+  },
+  {
+    "text": "zero",
+    "start": 39.14,
+    "end": 39.26,
+    "id": "w98"
+  },
+  {
+    "text": "guest",
+    "start": 39.26,
+    "end": 39.66,
+    "id": "w99"
+  },
+  {
+    "text": "page",
+    "start": 39.68,
+    "end": 40.02,
+    "id": "w100"
+  },
+  {
+    "text": "cache.",
+    "start": 40.02,
+    "end": 40.7,
+    "id": "w101"
+  },
+  {
+    "text": "Rights",
+    "start": 41.06,
+    "end": 41.18,
+    "id": "w102"
+  },
+  {
+    "text": "land",
+    "start": 41.18,
+    "end": 41.49,
+    "id": "w103"
+  },
+  {
+    "text": "on",
+    "start": 41.49,
+    "end": 41.64,
+    "id": "w104"
+  },
+  {
+    "text": "private",
+    "start": 41.64,
+    "end": 42.18,
+    "id": "w105"
+  },
+  {
+    "text": "copy",
+    "start": 42.18,
+    "end": 42.43,
+    "id": "w106"
+  },
+  {
+    "text": "on",
+    "start": 42.48,
+    "end": 42.49,
+    "id": "w107"
+  },
+  {
+    "text": "write",
+    "start": 42.78,
+    "end": 43.02,
+    "id": "w108"
+  },
+  {
+    "text": "pages,",
+    "start": 43.1,
+    "end": 43.44,
+    "id": "w109"
+  },
+  {
+    "text": "tracked",
+    "start": 43.78,
+    "end": 43.94,
+    "id": "w110"
+  },
+  {
+    "text": "in",
+    "start": 43.94,
+    "end": 44.08,
+    "id": "w111"
+  },
+  {
+    "text": "a",
+    "start": 44.08,
+    "end": 44.15,
+    "id": "w112"
+  },
+  {
+    "text": "bitmap,",
+    "start": 44.15,
+    "end": 44.69,
+    "id": "w113"
+  },
+  {
+    "text": "and",
+    "start": 44.69,
+    "end": 44.83,
+    "id": "w114"
+  },
+  {
+    "text": "flushed",
+    "start": 44.83,
+    "end": 45.15,
+    "id": "w115"
+  },
+  {
+    "text": "straight",
+    "start": 45.2,
+    "end": 45.52,
+    "id": "w116"
+  },
+  {
+    "text": "over",
+    "start": 45.81,
+    "end": 45.84,
+    "id": "w117"
+  },
+  {
+    "text": "a",
+    "start": 45.84,
+    "end": 45.9,
+    "id": "w118"
+  },
+  {
+    "text": "direct",
+    "start": 45.9,
+    "end": 46.16,
+    "id": "w119"
+  },
+  {
+    "text": "commit",
+    "start": 46.25,
+    "end": 46.53,
+    "id": "w120"
+  },
+  {
+    "text": "queue.",
+    "start": 46.58,
+    "end": 47.16,
+    "id": "w121"
+  },
+  {
+    "text": "Result,",
+    "start": 47.5,
+    "end": 47.85,
+    "id": "w122"
+  },
+  {
+    "text": "209,000",
+    "start": 47.85,
+    "end": 49.57,
+    "id": "w123"
+  },
+  {
+    "text": "lines",
+    "start": 49.62,
+    "end": 50.01,
+    "id": "w124"
+  },
+  {
+    "text": "deleted.",
+    "start": 50.01,
+    "end": 50.92,
+    "id": "w125"
+  },
+  {
+    "text": "Full",
+    "start": 51.26,
+    "end": 51.32,
+    "id": "w126"
+  },
+  {
+    "text": "stock",
+    "start": 51.38,
+    "end": 51.84,
+    "id": "w127"
+  },
+  {
+    "text": "XFS",
+    "start": 51.84,
+    "end": 52.14,
+    "id": "w128"
+  },
+  {
+    "text": "out",
+    "start": 52.14,
+    "end": 52.42,
+    "id": "w129"
+  },
+  {
+    "text": "of",
+    "start": 52.43,
+    "end": 52.63,
+    "id": "w130"
+  },
+  {
+    "text": "the",
+    "start": 52.63,
+    "end": 52.64,
+    "id": "w131"
+  },
+  {
+    "text": "box.",
+    "start": 52.99,
+    "end": 53.28,
+    "id": "w132"
+  },
+  {
+    "text": "And",
+    "start": 53.3,
+    "end": 53.48,
+    "id": "w133"
+  },
+  {
+    "text": "Postgres",
+    "start": 53.62,
+    "end": 54.02,
+    "id": "w134"
+  },
+  {
+    "text": "init",
+    "start": 54.02,
+    "end": 54.26,
+    "id": "w135"
+  },
+  {
+    "text": "dropped",
+    "start": 54.37,
+    "end": 54.74,
+    "id": "w136"
+  },
+  {
+    "text": "from",
+    "start": 54.74,
+    "end": 54.99,
+    "id": "w137"
+  },
+  {
+    "text": "46",
+    "start": 55.03,
+    "end": 55.36,
+    "id": "w138"
+  },
+  {
+    "text": "seconds",
+    "start": 55.66,
+    "end": 55.89,
+    "id": "w139"
+  },
+  {
+    "text": "to",
+    "start": 55.91,
+    "end": 56,
+    "id": "w140"
+  },
+  {
+    "text": "17.",
+    "start": 56.09,
+    "end": 56.67,
+    "id": "w141"
+  },
+  {
+    "text": "Same",
+    "start": 56.81,
+    "end": 56.82,
+    "id": "w142"
+  },
+  {
+    "text": "shared",
+    "start": 57.02,
+    "end": 57.54,
+    "id": "w143"
+  },
+  {
+    "text": "memory",
+    "start": 57.54,
+    "end": 57.98,
+    "id": "w144"
+  },
+  {
+    "text": "magic.",
+    "start": 58.04,
+    "end": 58.76,
+    "id": "w145"
+  },
+  {
+    "text": "Zero",
+    "start": 58.89,
+    "end": 58.9,
+    "id": "w146"
+  },
+  {
+    "text": "custom",
+    "start": 59.1,
+    "end": 59.5,
+    "id": "w147"
+  },
+  {
+    "text": "file",
+    "start": 59.52,
+    "end": 59.74,
+    "id": "w148"
+  },
+  {
+    "text": "system.",
+    "start": 59.85,
+    "end": 60.47,
+    "id": "w149"
+  },
+  {
+    "text": "Got",
+    "start": 60.65,
+    "end": 60.66,
+    "id": "w150"
+  },
+  {
+    "text": "it?",
+    "start": 60.86,
+    "end": 61.17,
+    "id": "w151"
+  },
+  {
+    "text": "Good.",
+    "start": 61.2,
+    "end": 61.72,
+    "id": "w152"
+  },
+  {
+    "text": "Now",
+    "start": 61.72,
+    "end": 61.98,
+    "id": "w153"
+  },
+  {
+    "text": "fuck",
+    "start": 61.98,
+    "end": 62.24,
+    "id": "w154"
+  },
+  {
+    "text": "off.",
+    "start": 62.58,
+    "end": 62.88,
+    "id": "w155"
+  }
+]

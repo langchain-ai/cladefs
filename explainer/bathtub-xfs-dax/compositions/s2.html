@@ -1,0 +1,20 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s2" data-width="1920" data-height="1080">
+    <div id="s2-title" class="rail-title">Clever. Until you <span class="accent">own it.</span></div>
+    <div id="s2-kernel" class="storage-row" style="top:305px"><div class="storage-place">guest kernel</div><div class="storage-state"><strong>custom Fxfs</strong></div></div>
+    <div id="s2-code" class="storage-row" style="top:450px"><div class="storage-place">codebase</div><div class="storage-state"><strong>200k+ lines</strong></div></div>
+    <div id="s2-fuse" class="storage-row" style="top:595px"><div class="storage-place">host mounts</div><div class="storage-state"><strong>custom FUSE</strong></div></div>
+    <div id="s2-note" class="rail-note" style="top:795px">Chasing POSIX edge cases forever.</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s2-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 0.08);
+    tl.fromTo("#s2-kernel", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.38, ease: "power2.out" }, 1.45);
+    tl.fromTo("#s2-code", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.38, ease: "power2.out" }, 3.65);
+    tl.fromTo("#s2-fuse", { opacity: 0, x: 40 }, { opacity: 1, x: 0, duration: 0.38, ease: "power2.out" }, 5.9);
+    tl.fromTo("#s2-note", { opacity: 0, x: 24 }, { opacity: 1, x: 0, duration: 0.38, ease: "power2.out" }, 7.15);
+    window.__timelines["s2"] = tl;
+  </script>
+</template>
