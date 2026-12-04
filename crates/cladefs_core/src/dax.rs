@@ -951,6 +951,29 @@ fn read_composed_slices(
     Ok(Some((buf, deps, arena)))
 }
 
+/// Maximum number of composed host pages queued for eager assembly per mapping call so large
+/// cold mappings cannot accumulate unbounded slice plans in memory; remaining composed pages
+/// resolve lazily on fault (board 11685, review 491 #3091).
+const EAGER_COMPOSED_LIMIT: usize = 64;
+
+#[cfg(test)]
+std::thread_local! {
+    static COMPOSED_SLAB_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPOSED_SLAB_WRITE_WHILE_LOCKED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn write_composed_slab(slab: &PartSlab, buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        COMPOSED_SLAB_WRITES.with(|n| n.set(n.get() + 1));
+        if local_cell::shared::held().contains(&"window") {
+            COMPOSED_SLAB_WRITE_WHILE_LOCKED.with(|flag| flag.set(true));
+        }
+    }
+    slab.write(0, buf)
+}
+
 /// Whether two composed host-page slice plans refer to the exact same sources and byte ranges.
 fn same_compose_slices(a: &[ComposeSlice], b: &[ComposeSlice]) -> bool {
     a.len() == b.len()
@@ -1271,7 +1294,7 @@ impl Window {
                         Ok(slab) => slab,
                         Err(_) => self.cache.alloc_composed(arena).await?,
                     };
-                    if let Err(err) = slab.write(0, &buf) {
+                    if let Err(err) = write_composed_slab(&slab, &buf) {
                         log::error!("cladefs: writing composed DAX page at {offset:#x}: {err}");
                         return Err(Errno::EIO);
                     }
@@ -1329,11 +1352,11 @@ impl Window {
         if pending.is_empty() {
             return;
         }
-        let mut ready = Vec::with_capacity(pending.len());
+        let mut ready = Vec::new();
         for (h_page, slices) in pending {
             if let Ok(Some((buf, deps, arena))) = read_composed_slices(&slices, self.arena)
                 && let Ok(slab) = self.slabs.alloc(arena, 1, crate::slabs::Wait::No)
-                && slab.write(0, &buf).is_ok()
+                && write_composed_slab(&slab, &buf).is_ok()
             {
                 ready.push((h_page, slices, slab, deps));
             }
@@ -1967,10 +1990,13 @@ impl Window {
                     h_page += run_pages * ps;
                 }
                 HostPagePlan::Composed(slices) => {
-                    // Board 11685: defer composed-page `pread`, allocation, and `pwrite` until
-                    // after `Window::state` is released (`install_eager_composed`), or resolve
-                    // lazily on fault if no eager batch was requested.
-                    if let Some(pending) = pending_composed.as_deref_mut() {
+                    // Board 11685 / review 491 #3091: defer composed-page `pread`, allocation, and
+                    // `pwrite` until after `Window::state` is released (`install_eager_composed`),
+                    // capped per mapping call so large cold mappings cannot accumulate unbounded
+                    // eager plans; any remaining pages resolve lazily on fault.
+                    if let Some(pending) = pending_composed.as_deref_mut()
+                        && pending.len() < EAGER_COMPOSED_LIMIT
+                    {
                         pending.insert(h_page, slices);
                     }
                     h_page += ps;
@@ -3636,16 +3662,16 @@ pub mod tests {
         assert_eq!(dax.map_zeros_over_extent(ext_b), Vec::<Range<u64>>::new());
     }
 
-    /// Board 11685: composed host-page assembly (`read_composed_slices`) and slab writes run
-    /// outside `Window::state` on both eager `map` and lazy `fault` paths so concurrent faults
-    /// and evictions on the window are not blocked during `pread`/`pwrite`.
+    /// Board 11685: composed host-page assembly (`read_composed_slices`) and slab writes
+    /// (`write_composed_slab`) run outside `Window::state` on both eager `map` and lazy `fault`
+    /// paths so concurrent faults and evictions on the window are not blocked during
+    /// `pread`/`pwrite`, and large composed mappings bound eager work to `EAGER_COMPOSED_LIMIT`.
     #[test]
     fn composed_page_assembly_and_write_do_not_hold_window_state_lock() {
-        use std::sync::OnceLock;
         use std::sync::atomic::AtomicBool;
         struct LockCheckingSource {
             inner: Arc<dyn Source>,
-            window: OnceLock<Arc<Window>>,
+            armed: AtomicBool,
             checks: AtomicUsize,
             locked_during_read: AtomicBool,
         }
@@ -3663,7 +3689,7 @@ pub mod tests {
                 self.inner.is_revoked()
             }
             fn each_present(&self, pages: Range<u64>, at: &mut dyn FnMut(Present<'_>)) {
-                if self.window.get().is_some() {
+                if self.armed.load(Ordering::SeqCst) {
                     self.checks.fetch_add(1, Ordering::SeqCst);
                     if local_cell::shared::held().contains(&"window") {
                         self.locked_during_read.store(true, Ordering::SeqCst);
@@ -3678,50 +3704,108 @@ pub mod tests {
 
         let ps = page_size();
         let unit = ps / 4;
-        let slab =
-            crate::slabs::alloc(crate::slabs::ArenaId::DEFAULT, 1, crate::slabs::Wait::No).unwrap();
-        let mut bytes = vec![0u8; ps as usize];
-        for slot in 0..4 {
-            bytes[slot * unit as usize..(slot + 1) * unit as usize].fill(0x40 + slot as u8);
+        let page_count = EAGER_COMPOSED_LIMIT + 4;
+        let mut slabs = Vec::with_capacity(page_count + 1);
+        for p in 0..=page_count {
+            let slab =
+                crate::slabs::alloc(crate::slabs::ArenaId::DEFAULT, 1, crate::slabs::Wait::No)
+                    .unwrap();
+            let mut bytes = vec![0u8; ps as usize];
+            for slot in 0..4 {
+                bytes[slot * unit as usize..(slot + 1) * unit as usize]
+                    .fill(((p * 4 + slot) & 0xff) as u8);
+            }
+            slab.write(0, &bytes).unwrap();
+            slabs.push(Some(slab));
         }
-        slab.write(0, &bytes).unwrap();
-        let base = TestSource::new(Kind::Filled, vec![Some(slab)]);
+        let base = TestSource::new(Kind::Filled, slabs);
 
-        let (mut dax, window) = Dax::new_with_unit(2 * ps, unit, None).unwrap();
+        let (mut dax, window) =
+            Dax::new_with_unit((page_count as u64 + 1) * ps, unit, None).unwrap();
         let probe = Arc::new(LockCheckingSource {
             inner: base.source(),
-            window: OnceLock::new(),
+            armed: AtomicBool::new(true),
             checks: AtomicUsize::new(0),
             locked_during_read: AtomicBool::new(false),
         });
-        probe.window.set(Arc::clone(&window.0)).ok().unwrap();
         let probe_dyn: Arc<dyn Source> = probe.clone();
 
+        COMPOSED_SLAB_WRITES.with(|n| n.set(0));
+        COMPOSED_SLAB_WRITE_WHILE_LOCKED.with(|flag| flag.set(false));
+
         // 1. Eager composition on `map` (unaligned source offset forces HostPagePlan::Composed).
-        dax.map(0, &probe_dyn, unit, unit);
+        // Mapping `page_count > EAGER_COMPOSED_LIMIT` pages must cap eager work at
+        // `EAGER_COMPOSED_LIMIT` and run both `pread` and `pwrite` with `Window::state` unlocked.
+        dax.map(0, &probe_dyn, unit, page_count as u64 * ps);
+        let eager_writes = COMPOSED_SLAB_WRITES.with(|n| n.get());
+        assert_eq!(
+            eager_writes, EAGER_COMPOSED_LIMIT,
+            "eager composition must be capped at EAGER_COMPOSED_LIMIT ({EAGER_COMPOSED_LIMIT})"
+        );
         assert!(probe.checks.load(Ordering::SeqCst) > 0, "expected eager composed read");
         assert!(
             !probe.locked_during_read.load(Ordering::SeqCst),
-            "Window::state must not be held during eager composed read/write"
+            "Window::state must not be held during eager composed read"
+        );
+        assert!(
+            !COMPOSED_SLAB_WRITE_WHILE_LOCKED.with(|flag| flag.get()),
+            "Window::state must not be held during eager composed slab write"
         );
         // SAFETY: Host page 0 was eagerly composed and mapped.
         let eager_byte = unsafe { *window.host_base() };
-        assert_eq!(eager_byte, 0x41);
+        assert_eq!(eager_byte, 1);
 
-        // 2. Evict the composed page so `window.fault` re-assembles via `Window::resolve`.
-        assert!(window.0.evict_composed(None, |evicted| evicted > 0) >= ps);
-        let checks_before_fault = probe.checks.load(Ordering::SeqCst);
-        futures::executor::block_on(window.fault(0, Access::Read)).unwrap();
+        // 2. A page beyond `EAGER_COMPOSED_LIMIT` was deferred and resolves lazily on `fault`,
+        // also with `Window::state` unlocked across both read and slab write.
+        let deferred_off = EAGER_COMPOSED_LIMIT as u64 * ps;
+        let checks_before_deferred = probe.checks.load(Ordering::SeqCst);
+        let writes_before_deferred = COMPOSED_SLAB_WRITES.with(|n| n.get());
+        futures::executor::block_on(window.fault(deferred_off, Access::Read)).unwrap();
         assert!(
-            probe.checks.load(Ordering::SeqCst) > checks_before_fault,
-            "expected lazy composed read on fault"
+            probe.checks.load(Ordering::SeqCst) > checks_before_deferred,
+            "expected lazy composed read for page past EAGER_COMPOSED_LIMIT"
+        );
+        assert_eq!(
+            COMPOSED_SLAB_WRITES.with(|n| n.get()),
+            writes_before_deferred + 1,
+            "expected lazy composed slab write for page past EAGER_COMPOSED_LIMIT"
         );
         assert!(
             !probe.locked_during_read.load(Ordering::SeqCst),
-            "Window::state must not be held during lazy composed fault read/write"
+            "Window::state must not be held during lazy composed fault read"
+        );
+        assert!(
+            !COMPOSED_SLAB_WRITE_WHILE_LOCKED.with(|flag| flag.get()),
+            "Window::state must not be held during lazy composed fault slab write"
+        );
+        // SAFETY: `deferred_off` is mapped after fault.
+        let deferred_byte = unsafe { *window.host_base().add(deferred_off as usize) };
+        assert_eq!(deferred_byte, ((EAGER_COMPOSED_LIMIT * 4 + 1) & 0xff) as u8);
+
+        // 3. Evict all composed pages so `window.fault` on page 0 re-assembles via `Window::resolve`.
+        assert!(window.0.evict_composed(None, |_| false) >= ps);
+        let checks_before_fault = probe.checks.load(Ordering::SeqCst);
+        let writes_before_fault = COMPOSED_SLAB_WRITES.with(|n| n.get());
+        futures::executor::block_on(window.fault(0, Access::Read)).unwrap();
+        assert!(
+            probe.checks.load(Ordering::SeqCst) > checks_before_fault,
+            "expected lazy composed read on fault after eviction"
+        );
+        assert_eq!(
+            COMPOSED_SLAB_WRITES.with(|n| n.get()),
+            writes_before_fault + 1,
+            "expected lazy composed slab write on fault after eviction"
+        );
+        assert!(
+            !probe.locked_during_read.load(Ordering::SeqCst),
+            "Window::state must not be held during post-eviction lazy composed fault read"
+        );
+        assert!(
+            !COMPOSED_SLAB_WRITE_WHILE_LOCKED.with(|flag| flag.get()),
+            "Window::state must not be held during post-eviction lazy composed fault slab write"
         );
         // SAFETY: Host page 0 is mapped after fault.
         let lazy_byte = unsafe { *window.host_base() };
-        assert_eq!(lazy_byte, 0x41);
+        assert_eq!(lazy_byte, 1);
     }
 }

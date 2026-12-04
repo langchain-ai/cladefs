@@ -91,9 +91,9 @@ async fn hot_paths() {
     );
 }
 
-/// Board 2654 (TASK-628): `LocalCell::wal_bytes()` stays O(1) across 20,000 one-block ordered
-/// commits in one open segment, and its running total matches exact sealed bytes across seals and
-/// frees.
+/// Board 2654 (TASK-628) & review 491 #3094: `LocalCell::wal_bytes()` stays O(1) across 20,000
+/// one-block ordered commits in one open segment, and its running total matches exact sealed bytes
+/// across seals and frees.
 #[tokio::test]
 async fn wal_bytes_stays_o1_across_twenty_thousand_ordered_commits() {
     use local_cell::MemDir;
@@ -109,28 +109,43 @@ async fn wal_bytes_stays_o1_across_twenty_thousand_ordered_commits() {
     let cell = LocalCell::create(dir, description, options).unwrap();
     let data = vec![0x42u8; BLOCK];
 
+    // Seed past `AUDITED_EXTENTS` (4,096) in one batch commit and rotate to a fresh open segment
+    // (0 sealed extents) so both Cargo (which enables `audit`) and Bazel compare the first and
+    // last 1,000 `wal_bytes()` samples under identical unaudited conditions (review 491 #3094).
+    const SEED: u64 = 4_100;
+    for seq in 1..=SEED {
+        cell.write(extent(seq), 0, &data).await.unwrap();
+    }
+    cell.commit_ordered(None).await.unwrap();
+    cell.close_segment().unwrap();
+    let seed_end = SEED + 1;
+    cell.write(extent(seed_end), 0, &data).await.unwrap();
+    cell.commit_ordered(None).await.unwrap();
+    let mut expected_bytes = cell.wal_bytes().unwrap();
+    assert_eq!(expected_bytes, seed_end * BLOCK as u64);
+
     const COMMITS: u64 = 20_000;
     const SAMPLE: usize = 1_000;
-    let mut expected_bytes = 0u64;
     let mut first_sample_ns = 0u128;
     let mut last_sample_ns = 0u128;
 
-    for seq in 1..=COMMITS {
+    for i in 1..=COMMITS {
+        let seq = seed_end + i;
         cell.write(extent(seq), 0, &data).await.unwrap();
         expected_bytes += BLOCK as u64;
         // Periodically free an earlier sealed extent in the same open segment to exercise
         // `Window::sealed_bytes` subtraction as well as addition.
-        if seq > 10 && seq % 5 == 0 {
+        if i > 10 && i % 5 == 0 {
             cell.free(extent(seq - 10)).unwrap();
             expected_bytes -= BLOCK as u64;
         }
         cell.commit_ordered(None).await.unwrap();
-        if seq <= SAMPLE as u64 {
+        if i <= SAMPLE as u64 {
             let t0 = Instant::now();
             let got = cell.wal_bytes().unwrap();
             first_sample_ns += t0.elapsed().as_nanos();
             assert_eq!(got, expected_bytes);
-        } else if seq > COMMITS - SAMPLE as u64 {
+        } else if i > COMMITS - SAMPLE as u64 {
             let t0 = Instant::now();
             let got = cell.wal_bytes().unwrap();
             last_sample_ns += t0.elapsed().as_nanos();
@@ -139,10 +154,9 @@ async fn wal_bytes_stays_o1_across_twenty_thousand_ordered_commits() {
     }
     let first_avg_ns = (first_sample_ns as f64 / SAMPLE as f64).max(1.0);
     let last_avg_ns = last_sample_ns as f64 / SAMPLE as f64;
-    // An O(k) scan of 16,000 BTreeMap entries takes tens of microseconds (>20x first 1,000);
-    // O(1) stays flat (well under 8x + 10 us even in unoptimized debug builds).
+    // An O(k) scan of 16,000 BTreeMap entries vs 500 entries is >16x slower; O(1) stays flat.
     assert!(
-        last_avg_ns < first_avg_ns * 8.0 + 10_000.0,
+        last_avg_ns < first_avg_ns * 4.0 + 5_000.0,
         "wal_bytes grew linearly with open segment extents: first avg {first_avg_ns:.0} ns, \
          last avg {last_avg_ns:.0} ns"
     );

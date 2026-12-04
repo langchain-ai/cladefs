@@ -1742,38 +1742,41 @@ impl<B: Bucket> Fetcher<B> {
         let opened = tail.opened(&self.shared.memory.keys, key)?;
         let numbers = tail.parts().frame.parts_of(start..end);
         let mut bytes = Vec::with_capacity((end - start) as usize);
+        enum LocalPart {
+            Memory(Fetched),
+            Disk(Vec<u8>),
+        }
         for number in numbers {
             let opened_part = part_of(&opened, key, number)?;
-            let (fetched, from_part_cache) =
-                if let Some(recent) = self.shared.recent_part(key, number) {
-                    self.shared.memory.found_part(
-                        Source::Memory,
-                        tail.part(key, number)?.stored.len,
-                        Priority::Ahead,
-                    );
-                    (recent, false)
-                } else if let Some(stored) = self.shared.kept(key, number)? {
-                    // Review 477 #3014: treat unverified `PartCache` entries as cache misses for
-                    // keyless `Authenticated` readers (preserving zero remote I/O in
-                    // `read_local_cached`).
-                    if opened_part.is_unchecked() {
-                        return Ok(None);
-                    }
-                    self.shared.memory.found_part(
-                        Source::PartCache,
-                        tail.part(key, number)?.stored.len,
-                        Priority::Ahead,
-                    );
-                    (Fetched::Stored { bytes: Arc::from(stored) }, true)
-                } else {
+            let local = if let Some(recent) = self.shared.recent_part(key, number) {
+                self.shared.memory.found_part(
+                    Source::Memory,
+                    tail.part(key, number)?.stored.len,
+                    Priority::Ahead,
+                );
+                LocalPart::Memory(recent)
+            } else if let Some(stored) = self.shared.kept(key, number)? {
+                // Review 477 #3014: treat unverified `PartCache` entries as cache misses for
+                // keyless `Authenticated` readers (preserving zero remote I/O in
+                // `read_local_cached`).
+                if opened_part.is_unchecked() {
                     return Ok(None);
-                };
-            let plain = match fetched {
-                Fetched::Unpacked(plain) => {
+                }
+                self.shared.memory.found_part(
+                    Source::PartCache,
+                    tail.part(key, number)?.stored.len,
+                    Priority::Ahead,
+                );
+                LocalPart::Disk(stored)
+            } else {
+                return Ok(None);
+            };
+            let plain = match local {
+                LocalPart::Memory(Fetched::Unpacked(plain)) => {
                     opened_part.check_open()?;
                     plain
                 }
-                Fetched::Stored { bytes: stored } => {
+                LocalPart::Memory(Fetched::Stored { bytes: stored }) => {
                     if opened_part.is_unchecked() {
                         return Ok(None);
                     }
@@ -1795,12 +1798,37 @@ impl<B: Bucket> Fetcher<B> {
                                 PartBytes::from_box(out)
                             }
                             Err(extent_frame::Error::Corrupt(err)) => {
+                                return Err(Error::Corrupt(format!(
+                                    "part {number} of {key}: {err}"
+                                )));
+                            }
+                            Err(err) => return Err(Error::from(err)),
+                        }
+                    };
+                    if self.shared.cache.is_some() {
+                        self.shared.memory.recent.put_bucket_at_gen(
+                            key,
+                            number,
+                            Fetched::Unpacked(plain.clone()),
+                            forget_gen,
+                        );
+                    }
+                    plain
+                }
+                // Review 491 #3092: unpack owned `PartCache` `Vec<u8>` in place without copying
+                // into `Arc<[u8]>` first (zero extra copy for Raw, zero ciphertext copy for Zstd).
+                LocalPart::Disk(stored) => {
+                    let plain = if opened_part.as_is() {
+                        PartBytes::from_box(stored.into_boxed_slice())
+                    } else {
+                        match unpack_owned_checked(&opened_part, stored, &self.shared.memory.recent)
+                        {
+                            Ok(plain) => plain,
+                            Err(extent_frame::Error::Corrupt(err)) => {
                                 // Review 477 #3014: evict detected bad `PartCache` entry even on
                                 // the local-only read path so subsequent reads don't repeat the
                                 // corruption error.
-                                if from_part_cache {
-                                    self.shared.forget_kept(key, number);
-                                }
+                                self.shared.forget_kept(key, number);
                                 return Err(Error::Corrupt(format!(
                                     "part {number} of {key}: {err}"
                                 )));

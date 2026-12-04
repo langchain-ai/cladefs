@@ -86,16 +86,14 @@ fn pseudo_noise(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-fn compressible_part(seed: u8) -> Vec<u8> {
-    // Semi-compressible (~50% ratio with zstd) so `Packing` selects `Encoding::Zstd`.
-    let mut out = vec![0u8; PART as usize];
-    for (i, chunk) in out.chunks_mut(64).enumerate() {
-        let tag = seed.wrapping_add((i & 0xff) as u8);
-        chunk[..32].fill(tag);
-        for (j, b) in chunk[32..].iter_mut().enumerate() {
-            *b = tag.wrapping_mul(31).wrapping_add(j as u8);
-        }
-    }
+fn compressible_part(seed: u64) -> Vec<u8> {
+    // Half incompressible pseudo-random bytes + half zeros (~50% ratio with zstd) so `Packing`
+    // selects `Encoding::Zstd` while keeping stored ciphertext large (~512 KiB/part) to catch
+    // extra ciphertext copies.
+    let half = (PART / 2) as usize;
+    let mut out = Vec::with_capacity(PART as usize);
+    out.extend_from_slice(&pseudo_noise(half, 0x200 + seed));
+    out.resize(PART as usize, 0u8);
     out
 }
 
@@ -110,58 +108,100 @@ fn part_read_allocations_and_crc_stay_within_budget() {
     let kms = CachingKms::new(Arc::new(BucketKms::new(bucket.clone(), master)));
     let cell = CellId { tenant: 1, id: 42 };
 
+    const WARMUP: usize = 2;
     const PARTS: usize = 8;
-    // Object 1: part 0 is compressible (so parts 1..=PARTS start at unaligned file offsets),
-    // followed by `PARTS` incompressible Raw-encrypted 1 MiB parts.
-    let mut raw_data = Vec::with_capacity((PARTS + 1) * PART as usize);
+    // Object 1: part 0 is compressible (so parts 1.. start at unaligned file offsets), part 1
+    // warms up `PartMemory`'s 1-part recycled spare buffer and the thread-local 1 MiB direct-I/O
+    // bounce buffer, followed by `PARTS` measured incompressible Raw-encrypted 1 MiB parts.
+    let mut raw_data = Vec::with_capacity((WARMUP + PARTS) * PART as usize);
     raw_data.extend_from_slice(&vec![0x11u8; PART as usize]);
-    for p in 0..PARTS {
+    for p in 0..(PARTS + 1) {
         raw_data.extend_from_slice(&pseudo_noise(PART as usize, 0x100 + p as u64));
     }
-    // Object 2: 1 warmup part + `PARTS` Zstd-compressed encrypted 1 MiB parts.
-    let mut zstd_data = Vec::with_capacity((PARTS + 1) * PART as usize);
-    zstd_data.extend_from_slice(&compressible_part(0));
-    for p in 0..PARTS {
-        zstd_data.extend_from_slice(&compressible_part((p + 1) as u8));
+    // Object 2: 2 warmup parts + `PARTS` measured Zstd-compressed encrypted 1 MiB parts.
+    let mut zstd_data = Vec::with_capacity((WARMUP + PARTS) * PART as usize);
+    for p in 0..(WARMUP + PARTS) {
+        zstd_data.extend_from_slice(&compressible_part(p as u64));
     }
 
-    let (raw_ext, raw_loc, zstd_ext, zstd_loc, ring) = rt.block_on(async {
-        bucket_cell::lifecycle::create(&*bucket, cell, 0).await.unwrap();
-        let writer = Writer::open_under(bucket.clone(), cell, (10, 1), &kms).await.unwrap();
-        let raw_ext = ExtentId::new(cell.id, 1);
-        let raw_commit =
-            Commit { tag: 1, extents: vec![(raw_ext, raw_data.clone())], ..Commit::default() };
-        let framed1 = SegmentBuilder::from(raw_commit)
-            .close(&mut writer.chain())
-            .frame(writer.keys().encrypting());
-        let raw_own = framed1.footer.own().find(|(e, _)| *e == raw_ext).map(|(_, loc)| loc.clone());
-        let seg1 = writer.add_segment(framed1).unwrap();
-        writer.upload(seg1).await.unwrap();
-        let raw_loc = raw_own.unwrap_or_else(|| Location {
-            key: bucket_cell::layout::segment(cell, seg1, writer.epoch()),
-            offset: 0,
-            len: raw_data.len() as u64,
-        });
+    let (raw_ext, raw_loc, raw_stored_total, zstd_ext, zstd_loc, zstd_stored_total, ring) = rt
+        .block_on(async {
+            bucket_cell::lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let writer = Writer::open_under(bucket.clone(), cell, (10, 1), &kms).await.unwrap();
+            let raw_ext = ExtentId::new(cell.id, 1);
+            let raw_commit =
+                Commit { tag: 1, extents: vec![(raw_ext, raw_data.clone())], ..Commit::default() };
+            let framed1 = SegmentBuilder::from(raw_commit)
+                .close(&mut writer.chain())
+                .frame_as(writer.keys().encrypting(), bucket_cell::layout::FORMAT.current);
+            let raw_bytes = framed1.segment.read().unwrap();
+            let raw_parts = extent_frame::Parts::of(&raw_bytes, &extent_frame::NoKeys).unwrap();
+            let mut raw_stored_total = 0u64;
+            for p in WARMUP..(WARMUP + PARTS) {
+                assert_eq!(
+                    raw_parts.stored[p].encoding,
+                    extent_frame::Encoding::Raw,
+                    "part {p} of raw object must use Encoding::Raw"
+                );
+                raw_stored_total += raw_parts.stored[p].len;
+            }
+            let raw_own =
+                framed1.footer.own().find(|(e, _)| *e == raw_ext).map(|(_, loc)| loc.clone());
+            let seg1 = writer.add_segment(framed1).unwrap();
+            writer.upload(seg1).await.unwrap();
+            let raw_loc = raw_own.unwrap_or_else(|| Location {
+                key: bucket_cell::layout::segment(cell, seg1, writer.epoch()),
+                offset: 0,
+                len: raw_data.len() as u64,
+            });
 
-        let zstd_ext = ExtentId::new(cell.id, 2);
-        let zstd_commit =
-            Commit { tag: 2, extents: vec![(zstd_ext, zstd_data.clone())], ..Commit::default() };
-        let framed2 = SegmentBuilder::from(zstd_commit)
-            .close(&mut writer.chain())
-            .frame(writer.keys().encrypting());
-        let zstd_own =
-            framed2.footer.own().find(|(e, _)| *e == zstd_ext).map(|(_, loc)| loc.clone());
-        let seg2 = writer.add_segment(framed2).unwrap();
-        writer.upload(seg2).await.unwrap();
-        let zstd_loc = zstd_own.unwrap_or_else(|| Location {
-            key: bucket_cell::layout::segment(cell, seg2, writer.epoch()),
-            offset: 0,
-            len: zstd_data.len() as u64,
-        });
-        writer.acknowledge().await.unwrap();
+            let zstd_ext = ExtentId::new(cell.id, 2);
+            let zstd_commit = Commit {
+                tag: 2,
+                extents: vec![(zstd_ext, zstd_data.clone())],
+                ..Commit::default()
+            };
+            let framed2 = SegmentBuilder::from(zstd_commit)
+                .close(&mut writer.chain())
+                .frame_as(writer.keys().encrypting(), bucket_cell::layout::FORMAT.current);
+            let zstd_bytes = framed2.segment.read().unwrap();
+            let zstd_parts = extent_frame::Parts::of(&zstd_bytes, &extent_frame::NoKeys).unwrap();
+            let mut zstd_stored_total = 0u64;
+            for p in WARMUP..(WARMUP + PARTS) {
+                let stored = &zstd_parts.stored[p];
+                assert_eq!(
+                    stored.encoding,
+                    extent_frame::Encoding::Zstd,
+                    "part {p} of zstd object must use Encoding::Zstd"
+                );
+                assert!(
+                    (350 * 1024..=750 * 1024).contains(&stored.len),
+                    "zstd part {p} stored length {} must be ~512 KiB (350..=750 KiB)",
+                    stored.len
+                );
+                zstd_stored_total += stored.len;
+            }
+            let zstd_own =
+                framed2.footer.own().find(|(e, _)| *e == zstd_ext).map(|(_, loc)| loc.clone());
+            let seg2 = writer.add_segment(framed2).unwrap();
+            writer.upload(seg2).await.unwrap();
+            let zstd_loc = zstd_own.unwrap_or_else(|| Location {
+                key: bucket_cell::layout::segment(cell, seg2, writer.epoch()),
+                offset: 0,
+                len: zstd_data.len() as u64,
+            });
+            writer.acknowledge().await.unwrap();
 
-        (raw_ext, raw_loc, zstd_ext, zstd_loc, writer.keys().clone())
-    });
+            (
+                raw_ext,
+                raw_loc,
+                raw_stored_total,
+                zstd_ext,
+                zstd_loc,
+                zstd_stored_total,
+                writer.keys().clone(),
+            )
+        });
 
     let cache = Arc::new(Cache::open(cache_dir.path(), 64 * PART).unwrap());
     // 1-part PartMemory ensures each distinct part read misses RECENT while recycling the spare
@@ -172,26 +212,32 @@ fn part_read_allocations_and_crc_stay_within_budget() {
     let fetcher = Fetcher::new(bucket.clone(), Budget::new(limits), mem, Some(cache.clone()));
 
     let delivered = (PARTS as u64) * PART;
-    // Acceptance criterion #1: at most ~2 MiB allocated per MiB delivered (stored + unpacked/out),
-    // leaving a small margin for metadata, paths, and futures while catching any extra 1 MiB copy
-    // or per-part unaligned bounce allocation.
-    let max_alloc = delivered * 2 + delivered / 4;
+    // Acceptance criterion #1: at most 1 stored copy + 1 delivered output copy (<= ~2 MiB/MiB for
+    // Raw, <= ~1.5 MiB/MiB for ~50%-compressed Zstd), leaving a small margin for metadata, paths,
+    // and futures while catching any extra ciphertext/plaintext copy or per-part bounce allocation.
+    let raw_max_alloc = delivered + raw_stored_total + delivered / 8;
+    let zstd_max_alloc = delivered + zstd_stored_total + delivered / 8;
 
-    for (label, ext, loc, expected) in
-        [("raw-unaligned", raw_ext, &raw_loc, &raw_data), ("zstd", zstd_ext, &zstd_loc, &zstd_data)]
-    {
-        // Warm up part 0 so the object's tail is loaded into Memory::tails and the thread-local
-        // direct-I/O bounce buffer is initialized once.
+    for (label, ext, loc, expected, max_alloc) in [
+        ("raw-unaligned", raw_ext, &raw_loc, &raw_data, raw_max_alloc),
+        ("zstd", zstd_ext, &zstd_loc, &zstd_data, zstd_max_alloc),
+    ] {
+        // Warm up parts 0..WARMUP so `Memory::tails`, `PartMemory`'s recycled spare buffer, and
+        // the thread-local 1 MiB direct-I/O bounce buffer are initialized before measuring steady
+        // state.
         rt.block_on(async {
-            let got = fetcher.read(ext, loc, 0, PART, Priority::Demand).await.unwrap();
-            assert_eq!(got, expected[..PART as usize]);
+            for p in 0..WARMUP {
+                let off = (p as u64) * PART;
+                let got = fetcher.read(ext, loc, off, PART, Priority::Demand).await.unwrap();
+                assert_eq!(got, expected[off as usize..off as usize + PART as usize]);
+            }
         });
 
         // 1. Read PARTS parts from the bucket (RECENT miss, written into PartCache).
         let crc_before = extent_frame::crc_checks();
         let ((), alloc_bucket) = measure_allocs(|| {
             rt.block_on(async {
-                for p in 1..=PARTS {
+                for p in WARMUP..(WARMUP + PARTS) {
                     let off = (p as u64) * PART;
                     let got = fetcher.read(ext, loc, off, PART, Priority::Demand).await.unwrap();
                     assert_eq!(got, expected[off as usize..off as usize + PART as usize]);
@@ -221,7 +267,7 @@ fn part_read_allocations_and_crc_stay_within_budget() {
         let crc_before = extent_frame::crc_checks();
         let ((), alloc_cache) = measure_allocs(|| {
             rt.block_on(async {
-                for p in 1..=PARTS {
+                for p in WARMUP..(WARMUP + PARTS) {
                     let off = (p as u64) * PART;
                     let got = fetcher.read(ext, loc, off, PART, Priority::Demand).await.unwrap();
                     assert_eq!(got, expected[off as usize..off as usize + PART as usize]);
@@ -239,6 +285,43 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             alloc_cache <= max_alloc,
             "{label} warm PartCache reads allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
             alloc_cache as f64 / (1024.0 * 1024.0),
+            delivered as f64 / (1024.0 * 1024.0),
+            max_alloc as f64 / (1024.0 * 1024.0),
+        );
+
+        // Push the last part out of RECENT again before testing `read_local_cached`.
+        rt.block_on(async {
+            let _ = fetcher.read(ext, loc, 0, PART, Priority::Demand).await.unwrap();
+        });
+
+        // 3. Read PARTS parts from the warm PartCache via `read_local_cached` (0 bucket GETs,
+        // in-place unpack without cloning cached bytes).
+        let gets_before = bucket.stats().requests(Request::GetRange);
+        let crc_before = extent_frame::crc_checks();
+        let ((), alloc_local) = measure_allocs(|| {
+            rt.block_on(async {
+                for p in WARMUP..(WARMUP + PARTS) {
+                    let off = (p as u64) * PART;
+                    let got = fetcher
+                        .read_local_cached(ext, loc, off, PART)
+                        .await
+                        .unwrap()
+                        .expect("part must remain locally cached");
+                    assert_eq!(got, expected[off as usize..off as usize + PART as usize]);
+                }
+            });
+        });
+        let crc_local = extent_frame::crc_checks() - crc_before;
+        let gets_local = bucket.stats().requests(Request::GetRange) - gets_before;
+        assert_eq!(gets_local, 0, "{label} read_local_cached must make 0 bucket GETs");
+        assert_eq!(
+            crc_local, PARTS as u64,
+            "{label} read_local_cached must run CRC32 exactly once per part, got {crc_local}"
+        );
+        assert!(
+            alloc_local <= max_alloc,
+            "{label} read_local_cached allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
+            alloc_local as f64 / (1024.0 * 1024.0),
             delivered as f64 / (1024.0 * 1024.0),
             max_alloc as f64 / (1024.0 * 1024.0),
         );
