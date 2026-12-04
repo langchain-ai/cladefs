@@ -27,6 +27,8 @@ mod firecracker;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
 #[cfg(target_os = "linux")]
+pub(crate) mod jail;
+#[cfg(target_os = "linux")]
 mod net_linux;
 
 /// How a machine ended.
@@ -91,6 +93,8 @@ pub(crate) struct StartContext {
     pub(crate) cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) allow_ungoverned_cgroup: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) uid_pool: std::sync::Arc<jail::UidPool>,
 }
 
 #[cfg(target_os = "linux")]

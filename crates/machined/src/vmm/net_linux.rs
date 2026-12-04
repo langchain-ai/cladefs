@@ -45,6 +45,8 @@ const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_VNET_HDR: libc::c_short = 0x4000;
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const TUNSETOWNER: libc::c_ulong = 0x4004_54cc;
+const TUNSETGROUP: libc::c_ulong = 0x4004_54ce;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 
 /// Fixed TAP name inside each VM's private `CLONE_NEWNET` network namespace.
@@ -69,13 +71,15 @@ pub(crate) struct LinuxNetwork {
 }
 
 impl LinuxNetwork {
-    /// Creates an isolated per-VM network namespace with `tap0`, binds an `AF_PACKET` socket to
-    /// it, and starts the async `machine_net` pump task in `machined`'s host network namespace.
-    pub(crate) fn start(config: NetworkConfig) -> io::Result<Self> {
+    /// Creates an isolated per-VM network namespace with `tap0` owned by `(owner_uid, owner_gid)`
+    /// (so an unprivileged jailed Firecracker process can attach without `CAP_NET_ADMIN`), binds
+    /// an `AF_PACKET` socket to it, and starts the async `machine_net` pump task in `machined`'s
+    /// host network namespace.
+    pub(crate) fn start(config: NetworkConfig, owner_uid: u32, owner_gid: u32) -> io::Result<Self> {
         let shared =
             Shared::new(config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let tap_name = ISOLATED_TAP_NAME.to_owned();
-        let (packet_fd, netns_fd) = create_isolated_netns_tap(&tap_name)?;
+        let (packet_fd, netns_fd) = create_isolated_netns_tap(&tap_name, owner_uid, owner_gid)?;
         let epoll_fd = create_epoll()?;
         epoll_add(epoll_fd.as_raw_fd(), packet_fd.as_raw_fd(), libc::EPOLLIN, TAP_TOKEN)?;
         // SAFETY: `epoll_fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd`
@@ -125,7 +129,11 @@ impl Drop for LinuxNetwork {
 /// Spawns a tiny short-lived helper thread that enters a fresh `CLONE_NEWNET` namespace, creates
 /// `tap_name` inside it, brings it UP (`IFF_UP | IFF_NOARP`, IPv6 disabled), binds an `AF_PACKET`
 /// socket to it, opens `/proc/thread-self/ns/net`, and exits immediately.
-fn create_isolated_netns_tap(tap_name: &str) -> io::Result<(OwnedFd, OwnedFd)> {
+fn create_isolated_netns_tap(
+    tap_name: &str,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> io::Result<(OwnedFd, OwnedFd)> {
     let name = tap_name.to_owned();
     let handle = std::thread::Builder::new()
         .name("machined-netns".into())
@@ -134,7 +142,7 @@ fn create_isolated_netns_tap(tap_name: &str) -> io::Result<(OwnedFd, OwnedFd)> {
             if unsafe { libc::unshare(libc::CLONE_NEWNET) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            create_persistent_tap(&name)?;
+            create_persistent_tap(&name, owner_uid, owner_gid)?;
             bring_tap_up(&name)?;
             let packet_fd = open_packet_socket(&name)?;
             // SAFETY: constant NUL-terminated path to this thread's new netns.
@@ -382,7 +390,7 @@ fn build_ifreq(name: &str, flags: libc::c_short) -> io::Result<libc::ifreq> {
     Ok(ifr)
 }
 
-fn create_persistent_tap(name: &str) -> io::Result<()> {
+fn create_persistent_tap(name: &str, owner_uid: u32, owner_gid: u32) -> io::Result<()> {
     // SAFETY: constant C string path to /dev/net/tun.
     let raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if raw < 0 {
@@ -393,6 +401,18 @@ fn create_persistent_tap(name: &str) -> io::Result<()> {
     let mut ifr = build_ifreq(name, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)?;
     // SAFETY: valid tun fd and ifreq pointer.
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Grant ownership of this per-VM TAP device exclusively to the VM's isolated UID/GID so the
+    // unprivileged jailed Firecracker process can attach without `CAP_NET_ADMIN`.
+    // SAFETY: valid tun fd and unsigned-long uid/gid values (matches kernel `TUNSETOWNER`/`TUNSETGROUP`).
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOWNER as _, libc::c_ulong::from(owner_uid)) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid tun fd and unsigned-long gid value.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETGROUP as _, libc::c_ulong::from(owner_gid)) } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: valid tun fd and integer persist flag. Because the TAP lives inside an anonymous

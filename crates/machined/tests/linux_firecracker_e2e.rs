@@ -123,9 +123,10 @@ async fn linux_firecracker_e2e_dax_cgroup_net_and_cold_park() {
         tcp: None,
         images: image_dir,
         helper: fc,
-        state,
+        state: state.clone(),
         cgroup_base: None,
         allow_ungoverned_cgroup: false,
+        vm_uid_base: None,
     })
     .await
     .unwrap();
@@ -256,6 +257,17 @@ done
     assert_ne!(started.pid, 0);
     assert!(!started.vsock_socket.is_empty());
     assert!(!started.cpu_fingerprint.is_empty());
+
+    // Verify per-VM Firecracker process isolation (board 15772): non-root/non-machined UID+GID,
+    // empty supplementary groups, zero capabilities, NoNewPrivs=1, PID 1 in its own PID namespace,
+    // distinct mount/pid/ipc/net/uts namespaces from machined, empty environ, and pivoted root
+    // hiding machined's control socket and state directory.
+    let vm1_isolation = inspect_vm_isolation(started.pid, &socket, &state);
+    assert!(
+        vm1_isolation.uid >= 100_000 && vm1_isolation.uid != uid,
+        "VM1 must run as an unprivileged non-machined UID: {vm1_isolation:?}"
+    );
+    assert_eq!(vm1_isolation.uid, vm1_isolation.gid);
 
     // When running as root on cgroup v2, verify machined placed Firecracker into a valid per-VM
     // cgroup v2 leaf that passes `cladefsd --doctor --vm <pid>`'s leaf/controller/PSI checks.
@@ -456,18 +468,20 @@ done
     assert!(restored_spec.balloon);
 
     // Verify restored VM is alive and retained BOTH in-RAM state (/tmp/ram_marker) and disk state!
+    let restored_isolation = inspect_vm_isolation(restored.pid, &socket, &state);
+    assert!(
+        restored_isolation.uid >= 100_000 && restored_isolation.uid != uid,
+        "restored VM must run isolated: {restored_isolation:?}"
+    );
     let restored_console =
         console_has(&mut client, "fc2", "ALIVE_RAM=kept-in-ram ALIVE_DISK=kept-on-disk").await;
     assert!(restored_console.contains("ALIVE_RAM=kept-in-ram ALIVE_DISK=kept-on-disk"));
 
-    client
-        .delete_machine(proto::DeleteMachineRequest { name: "fc2".into(), force: true })
-        .await
-        .unwrap();
-
-    // Also exercise the default auto-ephemeral memory cell path (memory_backend_socket omitted),
-    // which hotbed uses for normal workspace VMs: machined creates a Kind::Memory cell, serves it,
-    // mounts backend-served pmem DAX over it, and deletes the ephemeral cell on VM teardown.
+    // Start a concurrent sibling VM while `fc2` is STILL running to verify:
+    // 1. Auto-ephemeral memory cell path (memory_backend_socket omitted) works inside the jail,
+    // 2. Concurrent sibling VMs receive distinct UIDs/GIDs and distinct namespaces,
+    // 3. `vsock_listen_ports` guest-to-host relay works across the jail boundary (allowed port
+    //    succeeds, undeclared port fails).
     let eph_fork = cfs
         .fork_cell(ForkCellRequest {
             tenant: imported.tenant,
@@ -478,7 +492,29 @@ done
         .await
         .unwrap()
         .into_inner();
-    let eph_script = "#!/bin/sh\nmount | grep vext0\necho EPH_OK\nsleep 60\n";
+    let eph_script = r#"#!/bin/sh
+mount | grep vext0
+python3 -c '
+import socket
+s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect((2, 9123))
+s.sendall(b"hello-vsock-jail")
+resp = s.recv(64)
+s.close()
+assert resp == b"ack-vsock-jail", resp
+print("VSOCK_ALLOW=0")
+' || echo VSOCK_ALLOW=1
+python3 -c '
+import socket
+s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+s.settimeout(2)
+s.connect((2, 9124))
+s.close()
+' 2>/dev/null && echo VSOCK_DENY=0 || echo VSOCK_DENY=1
+echo EPH_OK
+sleep 60
+"#;
     let eph_b64 = b64_encode(eph_script.as_bytes());
     client
         .create_machine(proto::CreateMachineRequest {
@@ -497,6 +533,7 @@ done
                     ),
                 }),
                 root: Some(proto::Cell { tenant: eph_fork.tenant, cell: eph_fork.cell }),
+                vsock_listen_ports: vec![9123],
                 // Exercise the full 512 GiB Firecracker `past_mmio64_memory` pmem DAX window
                 // end-to-end on real KVM + Linux guest kernel (board 15798).
                 root_dax_window_bytes: 512 << 30,
@@ -506,13 +543,173 @@ done
         })
         .await
         .unwrap();
-    client.start_machine(proto::StartMachineRequest { name: "fc-eph".into() }).await.unwrap();
+    let eph_started = client
+        .start_machine(proto::StartMachineRequest { name: "fc-eph".into() })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+
+    // Bind both an allowed (`9123`) and an undeclared (`9124`) host vsock listener AFTER
+    // StartMachine returns `vsock_socket`, verifying the jailed relay serves only declared ports.
+    let allowed_vsock_sock = format!("{}_9123", eph_started.vsock_socket);
+    let denied_vsock_sock = format!("{}_9124", eph_started.vsock_socket);
+    let allowed_vsock_listener = tokio::net::UnixListener::bind(&allowed_vsock_sock).unwrap();
+    let _denied_vsock_listener = tokio::net::UnixListener::bind(&denied_vsock_sock).unwrap();
+    let vsock_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, _) = allowed_vsock_listener.accept().await.unwrap();
+        let mut buf = [0u8; 16];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello-vsock-jail");
+        stream.write_all(b"ack-vsock-jail").await.unwrap();
+    });
+
+    // Compare isolation domains of the two concurrently running sibling VMs (`fc2` vs `fc-eph`).
+    let eph_isolation = inspect_vm_isolation(eph_started.pid, &socket, &state);
+    assert_ne!(
+        restored_isolation.uid, eph_isolation.uid,
+        "concurrent sibling VMs must have distinct UIDs"
+    );
+    assert_ne!(
+        restored_isolation.gid, eph_isolation.gid,
+        "concurrent sibling VMs must have distinct GIDs"
+    );
+    assert_ne!(
+        restored_isolation.mnt_ns, eph_isolation.mnt_ns,
+        "concurrent sibling VMs must have distinct mount namespaces"
+    );
+    assert_ne!(
+        restored_isolation.pid_ns, eph_isolation.pid_ns,
+        "concurrent sibling VMs must have distinct PID namespaces"
+    );
+    assert_ne!(
+        restored_isolation.ipc_ns, eph_isolation.ipc_ns,
+        "concurrent sibling VMs must have distinct IPC namespaces"
+    );
+    assert_ne!(
+        restored_isolation.net_ns, eph_isolation.net_ns,
+        "concurrent sibling VMs must have distinct network namespaces"
+    );
+
     let eph_console = console_has(&mut client, "fc-eph", "EPH_OK").await;
     assert!(eph_console.contains("dax=always"), "ephemeral VM missing DAX:\n{eph_console}");
+    assert!(
+        eph_console.contains("VSOCK_ALLOW=0"),
+        "declared vsock_listen_ports relay failed:\n{eph_console}"
+    );
+    assert!(
+        eph_console.contains("VSOCK_DENY=1"),
+        "undeclared vsock port must be refused:\n{eph_console}"
+    );
+    vsock_srv.await.unwrap();
+    let _ = std::fs::remove_file(&allowed_vsock_sock);
+    let _ = std::fs::remove_file(&denied_vsock_sock);
+
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc2".into(), force: true })
+        .await
+        .unwrap();
     client
         .delete_machine(proto::DeleteMachineRequest { name: "fc-eph".into(), force: true })
         .await
         .unwrap();
 
     server.shutdown().await.unwrap();
+}
+
+#[derive(Debug)]
+struct VmIsolationInfo {
+    uid: u32,
+    gid: u32,
+    mnt_ns: String,
+    pid_ns: String,
+    ipc_ns: String,
+    net_ns: String,
+}
+
+fn read_ns_link(pid: &str, ns: &str) -> String {
+    std::fs::read_link(format!("/proc/{pid}/ns/{ns}"))
+        .unwrap_or_else(|e| panic!("reading /proc/{pid}/ns/{ns}: {e}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn status_field(status: &str, key: &str) -> String {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_owned()))
+        .unwrap_or_else(|| panic!("missing {key} in /proc/<pid>/status:\n{status}"))
+}
+
+fn inspect_vm_isolation(pid: u32, machined_sock: &Path, state_dir: &Path) -> VmIsolationInfo {
+    let pid_str = pid.to_string();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+
+    // All 4 UID slots (real, effective, saved, fs) must match a single unprivileged non-zero UID.
+    let uids: Vec<u32> =
+        status_field(&status, "Uid:").split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert_eq!(uids.len(), 4, "Uid line: {uids:?}");
+    assert!(uids.iter().all(|&u| u == uids[0] && u != 0), "VM UIDs must be non-root: {uids:?}");
+
+    let gids: Vec<u32> =
+        status_field(&status, "Gid:").split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert_eq!(gids.len(), 4, "Gid line: {gids:?}");
+    assert!(gids.iter().all(|&g| g == gids[0] && g != 0), "VM GIDs must be non-root: {gids:?}");
+
+    let groups = status_field(&status, "Groups:");
+    assert!(groups.is_empty(), "VM must have no supplementary groups, got {groups:?}");
+
+    for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+        let val = status_field(&status, cap);
+        assert_eq!(val, "0000000000000000", "VM must drop {cap}, got {val}");
+    }
+    assert_eq!(status_field(&status, "NoNewPrivs:"), "1", "VM must set PR_SET_NO_NEW_PRIVS");
+
+    let nspid: Vec<u32> =
+        status_field(&status, "NSpid:").split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(
+        nspid.len() >= 2 && *nspid.last().unwrap() == 1,
+        "VM must be PID 1 inside its own PID namespace, got NSpid={nspid:?}"
+    );
+
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    assert!(environ.is_empty(), "VM environ must be cleared, got {} bytes", environ.len());
+
+    // Every isolation namespace must differ from machined's own.
+    let mnt_ns = read_ns_link(&pid_str, "mnt");
+    let pid_ns = read_ns_link(&pid_str, "pid");
+    let ipc_ns = read_ns_link(&pid_str, "ipc");
+    let net_ns = read_ns_link(&pid_str, "net");
+    let uts_ns = read_ns_link(&pid_str, "uts");
+    assert_ne!(mnt_ns, read_ns_link("self", "mnt"), "VM shares machined mount namespace");
+    assert_ne!(pid_ns, read_ns_link("self", "pid"), "VM shares machined PID namespace");
+    assert_ne!(ipc_ns, read_ns_link("self", "ipc"), "VM shares machined IPC namespace");
+    assert_ne!(net_ns, read_ns_link("self", "net"), "VM shares machined net namespace");
+    assert_ne!(uts_ns, read_ns_link("self", "uts"), "VM shares machined UTS namespace");
+
+    // Verify pivot_root isolated the filesystem: machined's control socket, state dir, and host
+    // files must not exist under `/proc/<pid>/root`.
+    let proc_root = PathBuf::from(format!("/proc/{pid}/root"));
+    let rel_sock = machined_sock.strip_prefix("/").unwrap();
+    let rel_state = state_dir.strip_prefix("/").unwrap();
+    assert!(
+        !proc_root.join(rel_sock).exists(),
+        "machined control socket must not be reachable inside VM jail"
+    );
+    assert!(
+        !proc_root.join(rel_state).exists(),
+        "machined state dir must not be reachable inside VM jail"
+    );
+    assert!(
+        !proc_root.join("etc/passwd").exists(),
+        "host /etc must not be reachable inside VM jail"
+    );
+    assert!(!proc_root.join("proc/1").exists(), "host /proc must not be mounted inside VM jail");
+    assert!(proc_root.join("firecracker").is_file(), "jailed /firecracker missing");
+    assert!(proc_root.join("run/c.sock").exists(), "jailed /run/c.sock missing");
+    assert!(proc_root.join("dev/kvm").exists(), "jailed /dev/kvm missing");
+
+    VmIsolationInfo { uid: uids[0], gid: gids[0], mnt_ns, pid_ns, ipc_ns, net_ns }
 }

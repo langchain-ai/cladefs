@@ -205,6 +205,8 @@ pub(crate) struct Machines {
     cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     allow_ungoverned_cgroup: bool,
+    #[cfg(target_os = "linux")]
+    uid_pool: Arc<crate::vmm::jail::UidPool>,
     entries: Mutex<Entries>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
@@ -230,6 +232,7 @@ impl Machines {
         cladefs: libcladefs::Daemon,
         #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
         #[cfg(target_os = "linux")] allow_ungoverned_cgroup: bool,
+        #[cfg(target_os = "linux")] vm_uid_base: Option<u32>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         if !images.is_dir() {
@@ -273,10 +276,12 @@ impl Machines {
         }
         fresh(&vsock_dir)?;
         #[cfg(target_os = "linux")]
-        {
+        let uid_pool = {
             fresh(&state.join("fc"))?;
             crate::vmm::cgroup::VmCgroup::sweep_stale_leaves(cgroup_base.as_deref());
-        }
+            let base = vm_uid_base.unwrap_or(crate::vmm::jail::DEFAULT_VM_UID_BASE);
+            Arc::new(crate::vmm::jail::UidPool::new(base, crate::vmm::jail::DEFAULT_VM_UID_COUNT)?)
+        };
         // Beside the vsock sockets, in a directory only machined's user may enter, made afresh.
         #[cfg(not(target_os = "linux"))]
         let cladefs_socket = {
@@ -300,6 +305,8 @@ impl Machines {
             cgroup_base,
             #[cfg(target_os = "linux")]
             allow_ungoverned_cgroup,
+            #[cfg(target_os = "linux")]
+            uid_pool,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         })
@@ -326,6 +333,8 @@ impl Machines {
             cgroup_base: self.cgroup_base.clone(),
             #[cfg(target_os = "linux")]
             allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
+            #[cfg(target_os = "linux")]
+            uid_pool: Arc::clone(&self.uid_pool),
         })
     }
 
@@ -731,6 +740,14 @@ mod tests {
             cgroup_base: None,
             #[cfg(target_os = "linux")]
             allow_ungoverned_cgroup: false,
+            #[cfg(target_os = "linux")]
+            uid_pool: Arc::new(
+                crate::vmm::jail::UidPool::new(
+                    crate::vmm::jail::DEFAULT_VM_UID_BASE,
+                    crate::vmm::jail::DEFAULT_VM_UID_COUNT,
+                )
+                .unwrap(),
+            ),
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         }

@@ -42,6 +42,8 @@ async fn linux_api_validation_mtls_and_drain() {
 
     let tls = tls_dir();
     let state = dir.path().join("state");
+    // SAFETY: plain syscall.
+    let euid = unsafe { libc::geteuid() };
     let config = machined::Config {
         cladefs: common::cladefs(&state),
         socket: Some(dir.path().join("machined.sock")),
@@ -56,6 +58,7 @@ async fn linux_api_validation_mtls_and_drain() {
         state: state.clone(),
         cgroup_base: None,
         allow_ungoverned_cgroup: false,
+        vm_uid_base: None,
     };
     let server = machined::start(config).await.unwrap();
     let socket = server.socket().unwrap().to_owned();
@@ -352,7 +355,9 @@ async fn linux_api_validation_mtls_and_drain() {
         .await
         .unwrap();
     // With a 512 GiB root cell, StartMachine must pass the DAX window check and fail only later
-    // (dummy helper / cgroup), never with InvalidArgument.
+    // (isolation privilege precondition when non-root, or dummy helper / cgroup when root), never
+    // with InvalidArgument. When running non-root, isolation must fail hard with
+    // FailedPrecondition rather than silently spawning an unisolated Firecracker process.
     let max_err = client
         .start_machine(proto::StartMachineRequest { name: "dax-inferred-512g".into() })
         .await
@@ -362,6 +367,17 @@ async fn linux_api_validation_mtls_and_drain() {
         Code::InvalidArgument,
         "512 GiB inferred window rejected: {max_err}"
     );
+    if euid != 0 {
+        assert_eq!(
+            max_err.code(),
+            Code::FailedPrecondition,
+            "non-root StartMachine must fail hard on isolation precondition: {max_err}"
+        );
+        assert!(
+            max_err.message().contains("per-VM Firecracker isolation requires root"),
+            "unexpected non-root isolation error: {max_err}"
+        );
+    }
 
     // 5. Linux does not expose a shared wildcard default-tenant VM socket (each VM receives a
     // cell-scoped socket), and shutdown still drains embedded cladefsd even if machined's Unix

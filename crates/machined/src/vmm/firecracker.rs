@@ -4,10 +4,13 @@
 
 //! Linux Firecracker VMM backend for `machined`.
 //!
-//! Spawns `firecracker` directly (`--api-sock`, `--enable-pci`), places each VM into its own
-//! cgroup v2 leaf ([`super::cgroup`]) for `cladefsd`'s TMO+zram governor, isolates each VM in an
-//! anonymous `CLONE_NEWNET` network namespace with a cell-scoped `cladefsd` Unix socket, enforces
-//! `vsock_listen_ports` via private allowlist symlinks, configures `F_DISK` XFS-DAX (`cladefs` +
+//! Spawns each Firecracker process inside an isolated per-VM protection domain ([`super::jail`]):
+//! a unique unprivileged `(uid, gid)` pair, `CLONE_NEWNS` + `pivot_root` + `umount2(MNT_DETACH)`
+//! root filesystem containing only this VM's sockets/devices/artifacts, `CLONE_NEWPID`,
+//! `CLONE_NEWIPC`, `CLONE_NEWUTS`, and `CLONE_NEWNET`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG`,
+//! and a cell-scoped `cladefsd` Unix socket. Places each VM into its own cgroup v2 leaf
+//! ([`super::cgroup`]) for `cladefsd`'s TMO+zram governor, enforces `vsock_listen_ports` via
+//! per-port peer-checked Unix relays into the jail, configures `F_DISK` XFS-DAX (`cladefs` +
 //! backend-served `pmem` + `Mappings` memory backend), optional `virtio-balloon`
 //! (`free_page_reporting: true`), optional userspace TAP networking ([`super::net_linux`]), and
 //! full `PauseMachine` / `ResumeMachine` / `SnapshotMachine` / `ReleaseCells` / `ReopenCells` /
@@ -35,6 +38,7 @@ use crate::checks;
 use crate::proto;
 use crate::vmm::cgroup::VmCgroup;
 use crate::vmm::fc_http;
+use crate::vmm::jail::{self, CallerSocketGrant, JailSpawnPlan, VmJail};
 use crate::vmm::net_linux::LinuxNetwork;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
 
@@ -185,6 +189,7 @@ fn format_sha256_hex(digest: impl AsRef<[u8]>) -> String {
     hex
 }
 
+#[cfg(test)]
 fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, Status> {
     let (file, meta) = open_regular_nofollow(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -525,21 +530,21 @@ impl AutoMemCell {
     }
 }
 
-/// Manages Firecracker's private vsock UDS (`<fc_dir>/<seq>.v`) and the symlinks that enforce
-/// `vsock_listen_ports`:
-/// - `public_vsock` (`<vsock_dir>/<n>`) -> relative target `../fc/<seq>.v` (host-to-guest
-///   `CONNECT <port>\n`)
-/// - `<private_vsock>_<port>` -> relative target `../vsock/<n>_<port>` ONLY for ports declared in
-///   `vsock_listen_ports`. Any undeclared port has no entry in `0700` `fc_dir` and is refused by
-///   Firecracker with `ENOENT` -> vsock RST even if a host listener exists at
-///   `<public_vsock>_<port>`.
-///
-/// Using relative targets under the shared `<state>` parent ensures links resolve identically when
-/// `machined --state` is passed as a relative path.
-struct VsockLinks {
+/// Bridges Firecracker's jailed vsock UDS (`<jail>/r/run/v`) to the host-side `vsock_socket`
+/// (`<state>/vsock/<n>`) and enforces `vsock_listen_ports` without exposing `<state>/vsock/`
+/// inside the VM's `pivot_root` jail:
+/// - `public_vsock` (`<state>/vsock/<n>`) -> relative symlink `../fc/<seq>/r/run/v` (host-to-guest
+///   `CONNECT <port>\n` resolved by host callers in `machined`'s mount namespace).
+/// - For each declared port in `vsock_listen_ports`, `machined` binds a Unix listener at
+///   `<jail>/r/run/v_<port>` (`0600`, owned by `(vm_uid, vm_gid)`), verifies `SO_PEERCRED.uid ==
+///   vm_uid` on accept, and relays connections to `<state>/vsock/<n>_<port>` on the host (which
+///   the VM manager may bind before or after `StartMachine`). Any undeclared port has no socket
+///   inside the jail and fails in Firecracker with `ENOENT` -> vsock RST.
+struct VsockBridge {
     public_vsock: PathBuf,
-    private_vsock: PathBuf,
-    port_links: Vec<PathBuf>,
+    port_sockets: Vec<PathBuf>,
+    stop: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 fn symlink_target_from(link_path: &Path, target_path: &Path) -> Result<PathBuf, Status> {
@@ -555,10 +560,10 @@ fn symlink_target_from(link_path: &Path, target_path: &Path) -> Result<PathBuf, 
     if link_parent == target_parent {
         return Ok(PathBuf::from(target_name));
     }
-    if link_parent.parent() == target_parent.parent()
-        && let Some(target_dir_name) = target_parent.file_name()
+    if let Some(common) = link_parent.parent()
+        && let Ok(rel) = target_path.strip_prefix(common)
     {
-        return Ok(PathBuf::from("..").join(target_dir_name).join(target_name));
+        return Ok(PathBuf::from("..").join(rel));
     }
     let abs_parent = std::fs::canonicalize(target_parent).map_err(|e| {
         Status::internal(format!("canonicalizing vsock dir {}: {e}", target_parent.display()))
@@ -566,15 +571,19 @@ fn symlink_target_from(link_path: &Path, target_path: &Path) -> Result<PathBuf, 
     Ok(abs_parent.join(target_name))
 }
 
-impl VsockLinks {
+impl VsockBridge {
     fn create(
         public_vsock: PathBuf,
-        private_vsock: PathBuf,
+        private_vsock: &Path,
         listen_ports: &[u32],
+        vm_uid: u32,
+        vm_gid: u32,
     ) -> Result<Self, Status> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
         let _ = std::fs::remove_file(&public_vsock);
-        let _ = std::fs::remove_file(&private_vsock);
-        let public_target = symlink_target_from(&public_vsock, &private_vsock)?;
+        let public_target = symlink_target_from(&public_vsock, private_vsock)?;
         symlink(&public_target, &public_vsock).map_err(|e| {
             Status::internal(format!(
                 "creating vsock symlink {} -> {}: {e}",
@@ -582,66 +591,142 @@ impl VsockLinks {
                 public_target.display()
             ))
         })?;
-        let mut links = Self { public_vsock, private_vsock, port_links: Vec::new() };
+
+        let (stop, _) = watch::channel(false);
+        let mut bridge = Self { public_vsock, port_sockets: Vec::new(), stop, tasks: Vec::new() };
+
         for &port in listen_ports {
-            let mut target_os = OsString::from(links.public_vsock.as_os_str());
-            target_os.push(format!("_{port}"));
-            let target_path = PathBuf::from(target_os);
+            let mut host_os = OsString::from(bridge.public_vsock.as_os_str());
+            host_os.push(format!("_{port}"));
+            let host_target = PathBuf::from(host_os);
 
-            let mut link_os = OsString::from(links.private_vsock.as_os_str());
-            link_os.push(format!("_{port}"));
-            let link_path = PathBuf::from(link_os);
+            let mut jail_os = OsString::from(private_vsock.as_os_str());
+            jail_os.push(format!("_{port}"));
+            let jail_sock = PathBuf::from(jail_os);
 
-            let rel_target = symlink_target_from(&link_path, &target_path)?;
-            let _ = std::fs::remove_file(&link_path);
-            symlink(&rel_target, &link_path).map_err(|e| {
+            let _ = std::fs::remove_file(&jail_sock);
+            let listener = tokio::net::UnixListener::bind(&jail_sock).map_err(|e| {
                 Status::internal(format!(
-                    "creating vsock allowlist symlink {} -> {}: {e}",
-                    link_path.display(),
-                    rel_target.display()
+                    "binding jailed vsock port proxy {}: {e}",
+                    jail_sock.display()
                 ))
             })?;
-            links.port_links.push(link_path);
-        }
-        Ok(links)
-    }
+            let c_sock =
+                std::ffi::CString::new(jail_sock.as_os_str().as_bytes()).map_err(|_| {
+                    Status::internal(format!(
+                        "vsock proxy path contains NUL: {}",
+                        jail_sock.display()
+                    ))
+                })?;
+            // SAFETY: valid NUL-terminated path to the socket we just bound in our exclusive dir.
+            if unsafe { libc::lchown(c_sock.as_ptr(), vm_uid, vm_gid) } < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = std::fs::remove_file(&jail_sock);
+                return Err(Status::internal(format!(
+                    "chown jailed vsock port proxy {}: {err}",
+                    jail_sock.display()
+                )));
+            }
+            if let Err(e) =
+                std::fs::set_permissions(&jail_sock, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&jail_sock);
+                return Err(Status::internal(format!(
+                    "chmod jailed vsock port proxy {}: {e}",
+                    jail_sock.display()
+                )));
+            }
 
-    fn private_path(&self) -> &Path {
-        &self.private_vsock
+            let mut stop_rx = bridge.stop.subscribe();
+            let task = tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                return;
+                            }
+                            continue;
+                        }
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut from_fc, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let allowed = from_fc.peer_cred().ok().is_some_and(|cred| cred.uid() == vm_uid);
+                    if !allowed {
+                        continue;
+                    }
+                    let target = host_target.clone();
+                    let mut conn_stop = stop_rx.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut to_host) = tokio::net::UnixStream::connect(&target).await else {
+                            return;
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = conn_stop.wait_for(|&stopped| stopped) => {}
+                            _ = tokio::io::copy_bidirectional(&mut from_fc, &mut to_host) => {}
+                        }
+                    });
+                }
+            });
+            bridge.port_sockets.push(jail_sock);
+            bridge.tasks.push(task);
+        }
+
+        Ok(bridge)
     }
 }
 
-impl Drop for VsockLinks {
+impl Drop for VsockBridge {
     fn drop(&mut self) {
-        for link in &self.port_links {
-            let _ = std::fs::remove_file(link);
+        let _ = self.stop.send(true);
+        for task in &self.tasks {
+            task.abort();
         }
-        let mut stream_os = OsString::from(self.private_vsock.as_os_str());
-        stream_os.push(format!("_{CLADEFS_VSOCK_PORT}"));
-        let _ = std::fs::remove_file(PathBuf::from(stream_os));
+        for sock in &self.port_sockets {
+            let _ = std::fs::remove_file(sock);
+        }
         let _ = std::fs::remove_file(&self.public_vsock);
-        let _ = std::fs::remove_file(&self.private_vsock);
+    }
+}
+
+/// Unlinks a temporary file path on drop (best effort; ignores `NotFound`).
+struct RemoveFileOnDrop(PathBuf);
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
 /// Bundles all per-VM resources cleaned up together once Firecracker exits (or if startup fails).
 struct VmCleanup {
-    api_sock: PathBuf,
-    fc_log: PathBuf,
-    verified_snap: Option<PathBuf>,
-    vsock_links: Option<VsockLinks>,
+    vsock_bridge: Option<VsockBridge>,
     cgroup: Option<VmCgroup>,
     network: Option<LinuxNetwork>,
     vm_cladefs_guard: Option<libcladefs::VmSocketGuard>,
+    caller_mem_grant: Option<CallerSocketGrant>,
     auto_mem: Option<AutoMemCell>,
+    jail: Option<VmJail>,
 }
 
 impl VmCleanup {
     async fn finish(mut self, aborted_before_connect: bool) {
-        // Drop network, vsock links, cell-scoped cladefs listener, and cgroup first.
+        // Drop network, vsock bridge, cell-scoped cladefs listener, and cgroup first.
         drop(self.network.take());
-        drop(self.vsock_links.take());
+        drop(self.vsock_bridge.take());
         drop(self.vm_cladefs_guard.take());
+        if let Some(grant) = self.caller_mem_grant.take() {
+            if aborted_before_connect {
+                grant.restore();
+            } else {
+                let mut g = grant;
+                g.disarm();
+            }
+        }
         if let Some(cg) = self.cgroup.take() {
             let _ = tokio::task::spawn_blocking(move || cg.cleanup()).await;
         }
@@ -652,20 +737,21 @@ impl VmCleanup {
                 auto_mem.join_and_delete().await;
             }
         }
-        if let Some(snap) = self.verified_snap.take() {
-            let _ = std::fs::remove_file(snap);
+        // Remove the per-VM jail directory and release the UID/GID lease LAST, only after
+        // Firecracker is reaped and all socket listeners inside the jail have stopped.
+        if let Some(jail) = self.jail.take() {
+            let _ = tokio::task::spawn_blocking(move || jail.cleanup()).await;
         }
-        let _ = std::fs::remove_file(&self.api_sock);
-        let _ = std::fs::remove_file(&self.fc_log);
     }
 }
 
 /// A running (or suspended) Linux Firecracker VM. Dropping stops it and cleans up its cgroup,
-/// isolated-netns TAP, cell-scoped `cladefsd` socket, vsock symlinks, API socket, and any
-/// auto-managed ephemeral memory cell.
+/// isolated-netns TAP, cell-scoped `cladefsd` socket, vsock bridge, per-VM jail + UID/GID lease,
+/// and any auto-managed ephemeral memory cell.
 pub(crate) struct Vm {
     pid: u32,
     api_sock: PathBuf,
+    jail_run_dir: PathBuf,
     vsock_socket: PathBuf,
     cpu_fingerprint: String,
     /// Root cell attached to this VM (recorded in snapshot metadata).
@@ -728,63 +814,93 @@ impl Vm {
         let mem_mib = u64::from(plan.mem_size_mib);
         let memory_bytes = mem_mib.saturating_mul(1 << 20);
 
+        jail::require_isolation_privileges()?;
+
         let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let fc_dir = ctx.state.join("fc");
         std::fs::create_dir_all(&fc_dir)
             .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
-        let api_sock = fc_dir.join(format!("{seq}.api.sock"));
-        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
-        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
-        let private_vsock = fc_dir.join(format!("{seq}.v"));
-        let _ = std::fs::remove_file(&api_sock);
-        let _ = std::fs::remove_file(&fc_log);
-        let _ = std::fs::remove_file(&vm_cladefs_sock);
+
+        let has_network = plan.network.is_some();
+        let uid_lease = ctx.uid_pool.allocate()?;
+        let mut jail = VmJail::create(&fc_dir, seq, uid_lease, has_network)?;
+        let (vm_uid, vm_gid) = (jail.uid(), jail.gid());
+        let api_sock = jail.host_api_sock();
+        let fc_log = jail.host_fc_log();
+        let vm_cladefs_sock = jail.host_cladefs_sock();
+        let private_vsock = jail.host_vsock_path();
+        let jail_run_dir = jail.host_run_dir();
 
         let mut cleanup = VmCleanup {
-            api_sock: api_sock.clone(),
-            fc_log: fc_log.clone(),
-            verified_snap: None,
-            vsock_links: None,
+            vsock_bridge: None,
             cgroup: None,
             network: None,
             vm_cladefs_guard: None,
+            caller_mem_grant: None,
             auto_mem: None,
+            jail: None,
         };
+
+        if let Err(e) = jail.stage_binary(&ctx.helper) {
+            jail.cleanup();
+            return Err(e);
+        }
+        if let Err(e) = jail.stage_boot_artifact(&plan.kernel, "vmlinux") {
+            jail.cleanup();
+            return Err(e);
+        }
+        if let Some(initrd) = &plan.initrd
+            && let Err(e) = jail.stage_boot_artifact(initrd, "initrd")
+        {
+            jail.cleanup();
+            return Err(e);
+        }
 
         // Scope Firecracker's cladefsd VM socket exclusively to this VM's authorized root cell
-        // (sharing the cell's owning tenant arena & DAX windows).
-        let vm_cladefs_guard = match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock).await {
-            Ok(g) => g,
-            Err(e) => {
-                cleanup.finish(true).await;
-                return Err(errno_status(
-                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
-                    e,
-                ));
-            }
-        };
+        // and own it `0600` by `(vm_uid, vm_gid)` inside the VM's jail.
+        let vm_cladefs_guard =
+            match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid).await {
+                Ok(g) => g,
+                Err(e) => {
+                    cleanup.jail = Some(jail);
+                    cleanup.finish(true).await;
+                    return Err(errno_status(
+                        &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                        e,
+                    ));
+                }
+            };
         cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
 
-        // Set up private vsock UDS + allowlist symlinks for `vsock_listen_ports`.
-        let vsock_links = match VsockLinks::create(
+        // Bridge host vsock symlink and peer-checked port relays for `vsock_listen_ports`.
+        let vsock_bridge = match VsockBridge::create(
             ctx.vsock_socket.clone(),
-            private_vsock,
+            &private_vsock,
             &spec.vsock_listen_ports,
+            vm_uid,
+            vm_gid,
         ) {
-            Ok(l) => l,
+            Ok(b) => b,
             Err(e) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
                 return Err(e);
             }
         };
-        let fc_vsock_path = vsock_links.private_path().to_owned();
-        cleanup.vsock_links = Some(vsock_links);
+        cleanup.vsock_bridge = Some(vsock_bridge);
 
-        // Prepare memory backend: either caller-provided ServeMemory socket, or an auto-managed
-        // ephemeral Kind::Memory cell deleted automatically on VM exit or startup failure.
+        // Prepare memory backend: either bind-mount caller-provided ServeMemory socket into the
+        // jail, or create an auto-managed ephemeral Kind::Memory cell served inside the jail.
         let caller_memory_backend = plan.memory_backend_socket.is_some();
-        let mem_sock = match plan.memory_backend_socket {
-            Some(sock) => sock,
+        match plan.memory_backend_socket {
+            Some(sock) => match jail.stage_caller_mem_socket(&sock) {
+                Ok(grant) => cleanup.caller_mem_grant = Some(grant),
+                Err(e) => {
+                    cleanup.jail = Some(jail);
+                    cleanup.finish(true).await;
+                    return Err(e);
+                }
+            },
             None => {
                 let mem_cell = match ctx
                     .cladefs
@@ -793,29 +909,29 @@ impl Vm {
                 {
                     Ok(c) => c,
                     Err(e) => {
+                        cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(errno_status("creating ephemeral memory cell", e));
                     }
                 };
-                let mem_sock = fc_dir.join(format!("{seq}.mem.sock"));
-                let _ = std::fs::remove_file(&mem_sock);
-                let served = match ctx.cladefs.serve_memory(mem_cell, &mem_sock).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
-                        cleanup.finish(true).await;
-                        return Err(errno_status("serving ephemeral memory cell", e));
-                    }
-                };
+                let mem_sock = jail.host_mem_sock();
+                let served =
+                    match ctx.cladefs.serve_memory(mem_cell, &mem_sock, vm_uid, vm_gid).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                            cleanup.jail = Some(jail);
+                            cleanup.finish(true).await;
+                            return Err(errno_status("serving ephemeral memory cell", e));
+                        }
+                    };
                 cleanup.auto_mem =
                     Some(AutoMemCell { cladefs: ctx.cladefs.clone(), cell: mem_cell, served });
-                mem_sock
             }
-        };
+        }
 
-        let has_network = plan.network.is_some();
         let (tap_info, netns_fd) = match plan.network {
-            Some(net_cfg) => match LinuxNetwork::start(net_cfg) {
+            Some(net_cfg) => match LinuxNetwork::start(net_cfg, vm_uid, vm_gid) {
                 Ok(net) => {
                     let info = (net.tap_name().to_owned(), net.guest_mac().to_owned());
                     let fd = net.netns_fd();
@@ -823,6 +939,7 @@ impl Vm {
                     (Some(info), Some(fd))
                 }
                 Err(e) => {
+                    cleanup.jail = Some(jail);
                     cleanup.finish(true).await;
                     return Err(Status::internal(format!(
                         "setting up isolated Linux TAP network for {}: {e}",
@@ -833,15 +950,24 @@ impl Vm {
             None => (None, None),
         };
 
+        let spawn_plan = match jail.build_spawn_plan() {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
+        cleanup.jail = Some(jail);
+
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match spawn_firecracker(&ctx.helper, &fc_id, &api_sock, &fc_log, netns_fd).await {
-                Ok(c) => ChildKillOnDrop::new(c),
-                Err(e) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd).await {
+            Ok(c) => ChildKillOnDrop::new(c),
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
@@ -885,11 +1011,11 @@ impl Vm {
             .await?;
 
             let mut boot_body = json!({
-                "kernel_image_path": plan.kernel.to_string_lossy(),
+                "kernel_image_path": jail::JAIL_KERNEL_PATH,
                 "boot_args": plan.boot_args,
             });
-            if let Some(initrd) = &plan.initrd {
-                boot_body["initrd_path"] = json!(initrd.to_string_lossy());
+            if plan.initrd.is_some() {
+                boot_body["initrd_path"] = json!(jail::JAIL_INITRD_PATH);
             }
             fc_http::request(&api_sock, "PUT", "/boot-source", Some(&boot_body), API_TIMEOUT)
                 .await?;
@@ -900,7 +1026,7 @@ impl Vm {
                 "/vsock",
                 Some(&json!({
                     "guest_cid": GUEST_VSOCK_CID,
-                    "uds_path": fc_vsock_path.to_string_lossy(),
+                    "uds_path": jail::JAIL_VSOCK_PATH,
                 })),
                 API_TIMEOUT,
             )
@@ -912,20 +1038,20 @@ impl Vm {
                 "/memory-backend",
                 Some(&json!({
                     "backend_type": "Mappings",
-                    "backend_path": mem_sock.to_string_lossy(),
+                    "backend_path": jail::JAIL_MEM_SOCK,
                 })),
                 API_TIMEOUT,
             )
             .await?;
 
-            let stream_listener = format!("{}_{}", fc_vsock_path.display(), CLADEFS_VSOCK_PORT);
+            let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
             fc_http::request(
                 &api_sock,
                 "PUT",
                 "/cladefs/root",
                 Some(&json!({
                     "id": checks::ROOT_TAG,
-                    "cladefsd_socket": vm_cladefs_sock.to_string_lossy(),
+                    "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
                     "path_on_host": root_cell.to_string(),
                     "capacity": cell_cap,
                     "tag": checks::ROOT_TAG,
@@ -1000,10 +1126,15 @@ impl Vm {
             cleanup.finish(true).await;
             return Err(err);
         }
+        if let Some(grant) = cleanup.caller_mem_grant.as_mut() {
+            grant.disarm();
+        }
 
         Ok(Self::finish_spawn(
             pid,
             api_sock,
+            fc_log,
+            jail_run_dir,
             ctx.vsock_socket,
             cpu_fingerprint,
             root_cell,
@@ -1038,35 +1169,37 @@ impl Vm {
 
         let snapshot_path = PathBuf::from(&restore.snapshot_path);
         let host_fp = host_cpu_fingerprint()?;
+        jail::require_isolation_privileges()?;
 
         let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let fc_dir = ctx.state.join("fc");
         std::fs::create_dir_all(&fc_dir)
             .map_err(|e| Status::internal(format!("creating {}: {e}", fc_dir.display())))?;
-        let api_sock = fc_dir.join(format!("{seq}.api.sock"));
-        let fc_log = fc_dir.join(format!("{seq}.fc.log"));
-        let vm_cladefs_sock = fc_dir.join(format!("{seq}.cladefs.sock"));
-        let private_vsock = fc_dir.join(format!("{seq}.v"));
-        let verified_snap = fc_dir.join(format!("{seq}.snap"));
-        let _ = std::fs::remove_file(&api_sock);
-        let _ = std::fs::remove_file(&fc_log);
-        let _ = std::fs::remove_file(&vm_cladefs_sock);
-        let _ = std::fs::remove_file(&verified_snap);
+
+        let has_network = restore.network.is_some();
+        let uid_lease = ctx.uid_pool.allocate()?;
+        let mut jail = VmJail::create(&fc_dir, seq, uid_lease, has_network)?;
+        let (vm_uid, vm_gid) = (jail.uid(), jail.gid());
+        let api_sock = jail.host_api_sock();
+        let fc_log = jail.host_fc_log();
+        let vm_cladefs_sock = jail.host_cladefs_sock();
+        let private_vsock = jail.host_vsock_path();
+        let verified_snap = jail.host_snap_load_path();
+        let jail_run_dir = jail.host_run_dir();
 
         let mut cleanup = VmCleanup {
-            api_sock: api_sock.clone(),
-            fc_log: fc_log.clone(),
-            verified_snap: Some(verified_snap.clone()),
-            vsock_links: None,
+            vsock_bridge: None,
             cgroup: None,
             network: None,
             vm_cladefs_guard: None,
+            caller_mem_grant: None,
             auto_mem: None,
+            jail: None,
         };
 
-        // Stream the snapshot into a private `0700`-directory copy while computing its SHA-256
+        // Stream the snapshot into the jail's read-only `/boot/snap` while computing its SHA-256
         // digest and verifying the metadata sidecar (with O_NOFOLLOW | O_NONBLOCK + regular-file +
-        // byte-limit checks) BEFORE spawning Firecracker. Passing `verified_snap` to Firecracker
+        // byte-limit checks) BEFORE spawning Firecracker. Passing `/boot/snap` to Firecracker
         // guarantees it loads the exact bytes hashed, eliminating any pathname swap TOCTOU.
         let verify_src = snapshot_path.clone();
         let verify_dst = verified_snap.clone();
@@ -1094,10 +1227,12 @@ impl Vm {
         {
             Ok(Ok(meta)) => meta,
             Ok(Err(err)) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
                 return Err(err);
             }
             Err(e) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
                 return Err(Status::internal(format!(
                     "verifying snapshot metadata task failed: {e}"
@@ -1105,15 +1240,22 @@ impl Vm {
             }
         };
 
+        if let Err(err) = jail.finalize_snap_load_permissions() {
+            cleanup.jail = Some(jail);
+            cleanup.finish(true).await;
+            return Err(err);
+        }
+
         if meta.cpu_fingerprint != host_fp {
+            cleanup.jail = Some(jail);
             cleanup.finish(true).await;
             return Err(Status::failed_precondition(format!(
                 "snapshot cpu_fingerprint {:?} does not match this host {:?}",
                 meta.cpu_fingerprint, host_fp
             )));
         }
-        let has_network = restore.network.is_some();
         if meta.has_network != has_network {
+            cleanup.jail = Some(jail);
             cleanup.finish(true).await;
             return Err(Status::invalid_argument(if meta.has_network {
                 "snapshot has a network interface; RestoreMachine must supply a network policy"
@@ -1130,41 +1272,60 @@ impl Vm {
         let net_cfg = match restore.network.as_ref().map(checks::network).transpose() {
             Ok(cfg) => cfg,
             Err(err) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
                 return Err(err);
             }
         };
         let mem_sock = PathBuf::from(&restore.memory_backend_socket);
 
-        // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
-        let vm_cladefs_guard = match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock).await {
-            Ok(g) => g,
-            Err(e) => {
+        if let Err(err) = jail.stage_binary(&ctx.helper) {
+            cleanup.jail = Some(jail);
+            cleanup.finish(true).await;
+            return Err(err);
+        }
+        match jail.stage_caller_mem_socket(&mem_sock) {
+            Ok(grant) => cleanup.caller_mem_grant = Some(grant),
+            Err(err) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
-                return Err(errno_status(
-                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
-                    e,
-                ));
+                return Err(err);
             }
-        };
+        }
+
+        // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
+        let vm_cladefs_guard =
+            match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid).await {
+                Ok(g) => g,
+                Err(e) => {
+                    cleanup.jail = Some(jail);
+                    cleanup.finish(true).await;
+                    return Err(errno_status(
+                        &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                        e,
+                    ));
+                }
+            };
         cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
 
-        let vsock_links = match VsockLinks::create(
+        let vsock_bridge = match VsockBridge::create(
             ctx.vsock_socket.clone(),
-            private_vsock,
+            &private_vsock,
             &restore.vsock_listen_ports,
+            vm_uid,
+            vm_gid,
         ) {
-            Ok(l) => l,
+            Ok(b) => b,
             Err(e) => {
+                cleanup.jail = Some(jail);
                 cleanup.finish(true).await;
                 return Err(e);
             }
         };
-        let fc_vsock_path = vsock_links.private_path().to_owned();
-        cleanup.vsock_links = Some(vsock_links);
+        cleanup.vsock_bridge = Some(vsock_bridge);
 
         let (tap_name, netns_fd) = match net_cfg {
-            Some(cfg) => match LinuxNetwork::start(cfg) {
+            Some(cfg) => match LinuxNetwork::start(cfg, vm_uid, vm_gid) {
                 Ok(net) => {
                     let name = net.tap_name().to_owned();
                     let fd = net.netns_fd();
@@ -1172,6 +1333,7 @@ impl Vm {
                     (Some(name), Some(fd))
                 }
                 Err(e) => {
+                    cleanup.jail = Some(jail);
                     cleanup.finish(true).await;
                     return Err(Status::internal(format!(
                         "setting up isolated Linux TAP network for restore of {}: {e}",
@@ -1182,15 +1344,24 @@ impl Vm {
             None => (None, None),
         };
 
+        let spawn_plan = match jail.build_spawn_plan() {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
+        cleanup.jail = Some(jail);
+
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match spawn_firecracker(&ctx.helper, &fc_id, &api_sock, &fc_log, netns_fd).await {
-                Ok(c) => ChildKillOnDrop::new(c),
-                Err(e) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd).await {
+            Ok(c) => ChildKillOnDrop::new(c),
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         let cgroup = match VmCgroup::attach(
@@ -1217,10 +1388,10 @@ impl Vm {
         let load_res: Result<proto::MachineSpec, Status> = async {
             wait_for_socket(&api_sock, child.as_mut()).await?;
 
-            let stream_listener = format!("{}_{}", fc_vsock_path.display(), CLADEFS_VSOCK_PORT);
+            let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
             let mut cladefs_override = json!({
                 "id": checks::ROOT_TAG,
-                "cladefsd_socket": vm_cladefs_sock.to_string_lossy(),
+                "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
                 "stream": {
                     "port": CLADEFS_VSOCK_PORT,
                     "listener": stream_listener,
@@ -1237,18 +1408,18 @@ impl Vm {
                 }]),
                 None => json!([]),
             };
-            // Always load paused (`resume_vm: false`) from our private verified copy so we load
-            // the exact hashed bytes and validate `/vm/config` (network, storage topology, root
-            // cell, hardware config) before any vCPU runs.
+            // Always load paused (`resume_vm: false`) from our private read-only copy inside the
+            // jail so we load the exact hashed bytes and validate `/vm/config` (network, storage
+            // topology, root cell, hardware config) before any vCPU runs.
             let mut body = json!({
-                "snapshot_path": verified_snap.to_string_lossy(),
+                "snapshot_path": jail::JAIL_SNAP_LOAD_PATH,
                 "mem_backend": {
                     "backend_type": "Mappings",
-                    "backend_path": mem_sock.to_string_lossy(),
+                    "backend_path": jail::JAIL_MEM_SOCK,
                 },
                 "resume_vm": false,
                 "vsock_override": {
-                    "uds_path": fc_vsock_path.to_string_lossy(),
+                    "uds_path": jail::JAIL_VSOCK_PATH,
                 },
                 "network_overrides": network_overrides,
                 "cladefs_overrides": [cladefs_override],
@@ -1274,7 +1445,7 @@ impl Vm {
             let restored_cfg = validate_restored_vm_config(
                 &vm_cfg,
                 root_cell,
-                &vm_cladefs_sock.to_string_lossy(),
+                jail::JAIL_CLADEFS_SOCK,
                 has_network,
                 tap_name.as_deref(),
             )?;
@@ -1314,10 +1485,15 @@ impl Vm {
                 return Err(err);
             }
         };
+        if let Some(grant) = cleanup.caller_mem_grant.as_mut() {
+            grant.disarm();
+        }
 
         let vm = Self::finish_spawn(
             pid,
             api_sock,
+            fc_log,
+            jail_run_dir,
             ctx.vsock_socket,
             host_fp,
             root_cell,
@@ -1333,6 +1509,8 @@ impl Vm {
     fn finish_spawn(
         pid: u32,
         api_sock: PathBuf,
+        fc_log: PathBuf,
+        jail_run_dir: PathBuf,
         vsock_socket: PathBuf,
         cpu_fingerprint: String,
         root_cell: libcladefs::CellId,
@@ -1347,7 +1525,7 @@ impl Vm {
 
         let waiter_child = child_slot.clone();
         let waiter_stop = stop_requested.clone();
-        let waiter_log = cleanup.fc_log.clone();
+        let waiter_log = fc_log;
         tokio::spawn(async move {
             let status = loop {
                 let maybe_exit = {
@@ -1394,6 +1572,7 @@ impl Vm {
         Self {
             pid,
             api_sock,
+            jail_run_dir,
             vsock_socket,
             cpu_fingerprint,
             root_cell,
@@ -1431,9 +1610,14 @@ impl Vm {
                 };
                 let pid = child.id();
                 if let Ok(pid) = libc::pid_t::try_from(pid) {
+                    // Firecracker runs as PID 1 in its own PID namespace and registers a handler
+                    // for `SIGHUP` (not `SIGTERM`). Send both `SIGHUP` (immediate Firecracker exit)
+                    // and `SIGTERM` (for helpers handling `SIGTERM`), falling back to `SIGKILL`
+                    // after `STOP_GRACE`.
                     // SAFETY: `child_slot` is locked while still owning the unreaped child handle,
                     // so the kernel cannot have recycled `pid`.
                     unsafe {
+                        libc::kill(pid, libc::SIGHUP);
                         libc::kill(pid, libc::SIGTERM);
                     }
                 }
@@ -1516,14 +1700,21 @@ impl Vm {
         }
 
         // Allocate an exclusive `0700` scratch directory in the destination's parent directory
-        // without unlinking any pre-existing neighboring file. Dropping `scratch` removes only
-        // files created inside this directory.
+        // (owned by `machined`, outside the VM's jail), and a private temporary output filename
+        // inside the VM's jailed `/run`. Firecracker writes the state inside its jail, then
+        // `machined` copies & hashes the verified regular file into `scratch` before publishing so
+        // Firecracker never accesses the host destination directory and cannot modify the bytes
+        // after hashing.
         let scratch = ScratchDir::create_in(parent_dir(&snapshot_path))?;
-        let scratch_state = scratch.path().join("state");
+        let snap_seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let jail_snap_name = format!("snap-out-{snap_seq}");
+        let jail_snap_host = self.jail_run_dir.join(&jail_snap_name);
+        let jail_snap_guard = RemoveFileOnDrop(jail_snap_host.clone());
+        let jail_snap_guest_path = format!("/run/{jail_snap_name}");
 
         let body = json!({
             "snapshot_type": "Full",
-            "snapshot_path": scratch_state.to_string_lossy(),
+            "snapshot_path": jail_snap_guest_path,
             "for_migration": cmd.for_migration,
         });
         let resp = fc_http::request(
@@ -1548,10 +1739,14 @@ impl Vm {
         let root_tenant = self.root_cell.tenant;
         let root_cell = self.root_cell.id;
         let has_network = self.has_network;
+        let scratch_state = scratch.path().join("state");
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
             let scratch = scratch;
+            let jail_snap_guard = jail_snap_guard;
             scratch.verify_same_dir()?;
-            let state_sha256 = sha256_file_bounded(&scratch_state, MAX_SNAPSHOT_STATE_BYTES)?;
+            let state_sha256 =
+                copy_and_sha256_bounded(&jail_snap_host, &scratch_state, MAX_SNAPSHOT_STATE_BYTES)?;
+            drop(jail_snap_guard);
             let (state_file, _) = open_regular_nofollow(&scratch_state).map_err(|e| {
                 Status::internal(format!(
                     "opening staged snapshot state {} for sync: {e}",
@@ -1888,17 +2083,16 @@ impl Drop for ChildKillOnDrop {
 }
 
 struct SpawnRequest {
-    binary: PathBuf,
     fc_id: String,
-    api_sock: PathBuf,
-    fc_log: PathBuf,
+    jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
     reply: oneshot::Sender<std::io::Result<std::process::Child>>,
 }
 
 /// Process-lifetime spawner thread so `PR_SET_PDEATHSIG(SIGKILL)` is tied to a thread that lives
 /// for the entire lifetime of `machined` (never a transient Tokio worker/blocking thread whose
-/// idle exit would spuriously kill running Firecracker VMs).
+/// idle exit would spuriously kill running Firecracker VMs), and so `unshare(CLONE_NEWPID)` +
+/// `setns(orig_pidns, CLONE_NEWPID)` is serialized on one dedicated thread.
 fn firecracker_spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
     static SPAWNER: OnceLock<std::sync::mpsc::Sender<SpawnRequest>> = OnceLock::new();
     SPAWNER.get_or_init(|| {
@@ -1906,12 +2100,16 @@ fn firecracker_spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
         std::thread::Builder::new()
             .name("machined-fc-spawner".into())
             .spawn(move || {
+                let orig_pidns = std::fs::File::open("/proc/self/ns/pid")
+                    .expect("opening /proc/self/ns/pid for machined Firecracker spawner");
+                let parent_pidfd = jail::open_self_pidfd()
+                    .expect("opening self pidfd for machined Firecracker spawner");
                 while let Ok(req) = rx.recv() {
                     let res = spawn_firecracker_sync(
-                        &req.binary,
+                        &orig_pidns,
+                        parent_pidfd.as_raw_fd(),
                         &req.fc_id,
-                        &req.api_sock,
-                        &req.fc_log,
+                        req.jail_plan,
                         req.netns_fd,
                     );
                     let _ = req.reply.send(res);
@@ -1951,83 +2149,74 @@ fn reset_oom_score_adj_in_child() {
 }
 
 fn spawn_firecracker_sync(
-    binary: &Path,
+    orig_pidns: &std::fs::File,
+    parent_pidfd: libc::c_int,
     fc_id: &str,
-    api_sock: &Path,
-    fc_log: &Path,
+    jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
 ) -> std::io::Result<std::process::Child> {
-    // Ensure log file exists so Firecracker's `--log-path` opens it cleanly.
-    let _ = std::fs::File::create(fc_log);
-    // SAFETY: plain syscall returning the current process ID before fork.
-    let parent_pid = unsafe { libc::getpid() };
-
-    let mut cmd = std::process::Command::new(binary);
+    let mut cmd = std::process::Command::new(jail::JAIL_BINARY);
     cmd.args([
         "--id",
         fc_id,
         "--api-sock",
-        &api_sock.to_string_lossy(),
+        jail::JAIL_API_SOCK,
         "--enable-pci",
         "--log-path",
-        &fc_log.to_string_lossy(),
+        jail::JAIL_LOG_PATH,
         "--level",
         "Warning",
     ])
+    .env_clear()
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`prctl`, `getppid`, `_exit`,
-    // `open`/`write`/`close`, `setns` / `unshare`) in the child right before `exec`. Because this
-    // always runs on the process-lifetime `machined-fc-spawner` thread, `PR_SET_PDEATHSIG(SIGKILL)`
-    // fires if and only if `machined` itself dies (including pre-boot before `InstanceStart` or
-    // cgroup attach).
+    // SAFETY: `jail_plan.enter_in_child` runs only async-signal-safe syscalls on pre-allocated
+    // CStrings and stack data in the forked child right before `execve("/firecracker")`. Because
+    // this always runs on the process-lifetime `machined-fc-spawner` thread and sets
+    // `PR_SET_PDEATHSIG(SIGKILL)` after dropping UID/GID, `SIGKILL` fires if and only if
+    // `machined` itself dies.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            reset_oom_score_adj_in_child();
-            if let Some(ref ns_fd) = netns_fd {
-                if libc::setns(ns_fd.as_raw_fd(), libc::CLONE_NEWNET) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if libc::unshare(libc::CLONE_NEWNET) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+            jail_plan.enter_in_child(
+                parent_pidfd,
+                netns_fd.as_deref(),
+                reset_oom_score_adj_in_child,
+            )
         });
     }
 
-    cmd.spawn()
+    // Place the forked Firecracker child as PID 1 of a fresh PID namespace (`CLONE_NEWPID`),
+    // then unconditionally restore this spawner thread's `pid_ns_for_children` back to
+    // `machined`'s active PID namespace so every subsequent VM gets its own PID namespace.
+    // SAFETY: `unshare(CLONE_NEWPID)` affects only `pid_ns_for_children` of this dedicated
+    // spawner thread; `orig_pidns` is this thread's active PID namespace descriptor.
+    if unsafe { libc::unshare(libc::CLONE_NEWPID) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let spawned = cmd.spawn();
+    // SAFETY: restores `pid_ns_for_children` to this thread's active PID namespace.
+    if unsafe { libc::setns(orig_pidns.as_raw_fd(), libc::CLONE_NEWPID) } < 0 {
+        let err = std::io::Error::last_os_error();
+        panic!("machined-fc-spawner: failed to restore PID namespace via setns: {err}");
+    }
+    spawned
 }
 
 async fn spawn_firecracker(
-    binary: &Path,
     fc_id: &str,
-    api_sock: &Path,
-    fc_log: &Path,
+    jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
 ) -> Result<Child, Status> {
     let (reply_tx, reply_rx) = oneshot::channel();
     firecracker_spawner()
-        .send(SpawnRequest {
-            binary: binary.to_owned(),
-            fc_id: fc_id.to_owned(),
-            api_sock: api_sock.to_owned(),
-            fc_log: fc_log.to_owned(),
-            netns_fd,
-            reply: reply_tx,
-        })
+        .send(SpawnRequest { fc_id: fc_id.to_owned(), jail_plan, netns_fd, reply: reply_tx })
         .map_err(|_| Status::internal("machined Firecracker spawner thread exited"))?;
     reply_rx
         .await
         .map_err(|_| Status::internal("machined Firecracker spawner dropped reply"))?
-        .map_err(|e| Status::internal(format!("spawning Firecracker {}: {e}", binary.display())))
+        .map_err(|e| Status::internal(format!("spawning isolated Firecracker {fc_id}: {e}")))
 }
 
 async fn wait_for_socket(api_sock: &Path, child: &mut Child) -> Result<(), Status> {
@@ -2067,7 +2256,8 @@ fn spawn_console_pump(
             let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
-    let Ok(async_fd) = AsyncFd::new(fd) else {
+    // SAFETY: `fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd` is dropped.
+    let Ok(async_fd) = (unsafe { AsyncFd::register(fd) }) else {
         return;
     };
     tokio::spawn(async move {
@@ -2415,36 +2605,52 @@ mod tests {
         assert!(validate_restored_vm_config(&huge_pmem, cell, sock, true, Some("tap0")).is_err());
     }
 
-    #[test]
-    fn vsock_links_resolve_with_relative_state_dir() {
+    #[tokio::test]
+    async fn vsock_bridge_resolves_relative_state_dir_and_relays_allowed_ports() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
         let dir = tempfile::tempdir().unwrap();
         let vsock_dir = dir.path().join("vsock");
-        let fc_dir = dir.path().join("fc");
-        std::fs::create_dir(&vsock_dir).unwrap();
-        std::fs::create_dir(&fc_dir).unwrap();
+        let run_dir = dir.path().join("fc/7/r/run");
+        std::fs::create_dir_all(&vsock_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
 
-        // Construct relative sibling paths using a fake relative base prefix (without mutating
-        // process cwd) to verify symlink_target_from emits clean `../fc/...` and `../vsock/...`.
+        // Construct relative nested paths using a fake relative base prefix (without mutating
+        // process cwd) to verify symlink_target_from emits clean `../fc/7/r/run/v`.
         let rel_pub = PathBuf::from("rel-state/vsock/1");
-        let rel_priv = PathBuf::from("rel-state/fc/7.v");
-        assert_eq!(symlink_target_from(&rel_pub, &rel_priv).unwrap(), PathBuf::from("../fc/7.v"));
+        let rel_priv = PathBuf::from("rel-state/fc/7/r/run/v");
         assert_eq!(
-            symlink_target_from(
-                &PathBuf::from("rel-state/fc/7.v_8080"),
-                &PathBuf::from("rel-state/vsock/1_8080")
-            )
-            .unwrap(),
-            PathBuf::from("../vsock/1_8080")
+            symlink_target_from(&rel_pub, &rel_priv).unwrap(),
+            PathBuf::from("../fc/7/r/run/v")
         );
 
-        // And on disk inside `dir`, both symlinks actually resolve to their sibling targets.
+        // SAFETY: plain syscalls.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let pub_path = vsock_dir.join("1");
-        let priv_path = fc_dir.join("7.v");
-        let _links = VsockLinks::create(pub_path.clone(), priv_path.clone(), &[8080]).unwrap();
+        let priv_path = run_dir.join("v");
+        let _bridge = VsockBridge::create(pub_path.clone(), &priv_path, &[8080], uid, gid).unwrap();
         std::fs::write(&priv_path, b"fc").unwrap();
-        std::fs::write(vsock_dir.join("1_8080"), b"host").unwrap();
         assert_eq!(std::fs::read(&pub_path).unwrap(), b"fc");
-        assert_eq!(std::fs::read(fc_dir.join("7.v_8080")).unwrap(), b"host");
+
+        // Declared port 8080 relays from `<jail>/r/run/v_8080` to `<state>/vsock/1_8080` even when
+        // the host listener is bound AFTER VsockBridge::create.
+        let host_listener = tokio::net::UnixListener::bind(vsock_dir.join("1_8080")).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut s, _) = host_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").await.unwrap();
+        });
+        let mut client = tokio::net::UnixStream::connect(run_dir.join("v_8080")).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        server_task.await.unwrap();
+
+        // Undeclared port 9090 has no socket inside the jail run dir.
+        assert!(!run_dir.join("v_9090").exists());
     }
 
     #[test]

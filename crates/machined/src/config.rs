@@ -41,6 +41,11 @@ pub struct Config {
     /// silently run outside `cladefsd`'s TMO+zram governor.
     #[cfg(target_os = "linux")]
     pub allow_ungoverned_cgroup: bool,
+    /// Optional base UID/GID for per-VM isolated Firecracker processes on Linux (allocates a
+    /// distinct unprivileged `(uid, gid)` pair per live VM starting at `vm_uid_base`, defaulting
+    /// to `100_000`). Ignored on macOS.
+    #[cfg(target_os = "linux")]
+    pub vm_uid_base: Option<u32>,
 }
 
 /// cladefs's daemon's configuration: cladefsd's TOML (`cladefsd --config`), or built.

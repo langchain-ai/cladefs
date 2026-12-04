@@ -344,32 +344,39 @@ impl Daemon {
     }
 
     /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
-    /// at `socket`, accessible to the current process's effective user and group, returning a
-    /// [`ServedMemory`] handle that allows cancelling an unconnected listener or waiting for its
-    /// open cell reference to drop before deleting an ephemeral cell.
+    /// at `socket`, owned by `(uid, gid)`, returning a [`ServedMemory`] handle that allows
+    /// cancelling an unconnected listener or waiting for its open cell reference to drop before
+    /// deleting an ephemeral cell.
     pub async fn serve_memory(
         &self,
         cell: CellId,
         socket: impl AsRef<Path>,
+        uid: u32,
+        gid: u32,
     ) -> std::result::Result<ServedMemory, Errno> {
-        // SAFETY: plain syscalls that cannot fail.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let daemon = Arc::clone(&self.daemon);
         let socket = socket.as_ref().to_owned();
         self.daemon.run(async move { daemon.serve_memory_cell(cell, socket, uid, gid).await }).await
     }
 
     /// Serves VM processes connecting to `socket` scoped exclusively to the single managed cell
-    /// `cell` under its owning tenant (sharing that tenant's arena and DAX windows). Dropping the
-    /// returned [`VmSocketGuard`] stops the listener and unlinks `socket`.
+    /// `cell` under its owning tenant (sharing that tenant's arena and DAX windows), mode `0600`
+    /// owned by `(uid, gid)`. Dropping the returned [`VmSocketGuard`] stops the listener and
+    /// unlinks `socket`.
     pub async fn serve_vm_cell(
         &self,
         cell: CellId,
         socket: impl AsRef<Path>,
+        uid: u32,
+        gid: u32,
     ) -> std::result::Result<VmSocketGuard, Errno> {
         let daemon = Arc::clone(&self.daemon);
         let socket = socket.as_ref().to_owned();
-        self.daemon.run(async move { daemon.serve_vm_socket_for_cell(cell, socket).await }).await
+        self.daemon
+            .run(async move {
+                daemon.serve_vm_socket_for_cell(cell, socket, Some(uid), Some(gid)).await
+            })
+            .await
     }
 
     /// Deletes the managed cell `cell` from this host (and its bucket if persistent).

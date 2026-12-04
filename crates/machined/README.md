@@ -12,9 +12,17 @@ the Cladefsd service make one, and a cell is one machine's at a time.
 
 ## Linux Firecracker density & lifecycle features
 
-On Linux, `machined` drives Firecracker directly (`--api-sock`, `--enable-pci`) with zero wrapper
-helper processes per VM and enables the full CladeFS high-density stack out of the box:
+On Linux, `machined` spawns each Firecracker process (`--api-sock`, `--enable-pci`) inside an
+isolated per-VM protection domain with zero wrapper helper processes per VM and enables the full
+CladeFS high-density stack out of the box:
 
+- **Per-VM process isolation (`--vm-uid-base`, default `100000`):** every Firecracker process runs
+  under its own unique unprivileged `(uid, gid)` pair (distinct from `machined` and every sibling
+  VM), `CLONE_NEWNS` + `pivot_root` + `umount2(MNT_DETACH)` root containing only its own staged
+  sockets/devices/artifacts, `CLONE_NEWPID`, `CLONE_NEWIPC`, `CLONE_NEWUTS`, and `CLONE_NEWNET`,
+  `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`, `PR_SET_PDEATHSIG(SIGKILL)`, cleared environment,
+  and a cell-scoped `cladefsd` Unix socket (`0600`, owned by the VM's UID/GID). Fails hard if
+  `machined` lacks root privileges rather than silently running unisolated.
 - **Per-VM cgroup v2 leaf (`--cgroup-base`, default `/sys/fs/cgroup/machined-vms`):** places every
   Firecracker child into its own leaf cgroup v2 outside `machined`'s own cgroup with `+memory`
   enabled before `InstanceStart` / `/snapshot/load`, so `machined`'s embedded `cladefsd` TMO+zram
@@ -63,6 +71,8 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   leaves (defaults to `/sys/fs/cgroup/machined-vms`). Placement fails hard by default so VMs never
   silently run outside `cladefsd`'s TMO+zram governor; pass `--allow-ungoverned-cgroup` to opt out
   in unprivileged dev/test environments.
+- `--vm-uid-base UID` (Linux only): base unprivileged UID/GID for per-VM isolated Firecracker
+  processes (defaults to `100000`, allocating a unique `(uid, gid)` per live VM).
 - Linux snapshots with backend-served `pmem` DAX require a caller-owned `memory_backend_socket`
   (`ServeMemory`); `SnapshotMachine` writes `<snapshot_path>.machined-meta.json` beside
   `snapshot_path` so `RestoreMachine` enforces matching `cpu_fingerprint` and network contracts

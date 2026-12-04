@@ -21,7 +21,19 @@ if [[ ! -e /dev/kvm ]]; then
     exit 2
 fi
 
-bazel build //vendor:firecracker //crates/machined:machined_linux_e2e_test
+bazel build //vendor:firecracker //crates/machined:machined_unit_test //crates/machined:machined_linux_e2e_test
+
+unit_bin="$root/bazel-bin/crates/machined/machined_unit_test"
+if [[ ! -x "$unit_bin" ]]; then
+    echo "Unit test binary not found at $unit_bin" >&2
+    exit 2
+fi
+# Run the root adversarial jail-breakout unit test inside a real pivot_root + CLONE_NEWPID jail.
+if [[ $(id -u) -eq 0 ]]; then
+    "$unit_bin" --exact vmm::jail::tests::jail_blocks_breakout_and_allows_own_resources --nocapture
+else
+    sudo "$unit_bin" --exact vmm::jail::tests::jail_blocks_breakout_and_allows_own_resources --nocapture
+fi
 
 firecracker=${CLADEFS_FIRECRACKER:-$root/bazel-bin/vendor/firecracker}
 if [[ ! -f "$firecracker" ]]; then

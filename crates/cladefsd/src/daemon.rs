@@ -496,13 +496,17 @@ impl Daemon {
 
     /// Serves VM processes connecting to a new per-VM Unix socket at `socket`, scoped exclusively
     /// to the single managed cell `cell` under its owning tenant (sharing that tenant's arena and
-    /// DAX `Windows`, and refusing any other cell ID or cell creation with `EACCES`). Dropping the
-    /// returned [`VmSocketGuard`] stops accepting new connections and unlinks `socket`.
+    /// DAX `Windows`, and refusing any other cell ID or cell creation with `EACCES`). Mode `0600`,
+    /// owned by `(uid, gid)` when given (for an isolated per-VM user) or this process's user
+    /// otherwise. Dropping the returned [`VmSocketGuard`] stops accepting new connections and
+    /// unlinks `socket`.
     #[cfg(not(madsim))]
     pub async fn serve_vm_socket_for_cell(
         self: &Arc<Self>,
         cell: cladefs_core::CellId,
         socket: PathBuf,
+        uid: Option<u32>,
+        gid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         if cell.id == 0 {
             return Err(cladefs_core::Errno::EINVAL);
@@ -522,7 +526,7 @@ impl Daemon {
         let stop = server::StopAccepting::new().map_err(|err| {
             err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
         })?;
-        let listener = crate::bind_owner_only(&socket).map_err(|err| {
+        let listener = crate::bind_given(&socket, 0o600, uid, gid).map_err(|err| {
             err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
         })?;
         let serving = Arc::clone(self);

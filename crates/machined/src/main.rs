@@ -63,6 +63,10 @@ mod run {
         #[cfg(target_os = "linux")]
         #[arg(long)]
         allow_ungoverned_cgroup: bool,
+        /// Base UID/GID for per-VM isolated Firecracker processes on Linux (default: 100000).
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        vm_uid_base: Option<u32>,
     }
 
     /// A logger writing to standard error: what machined says, at `RUST_LOG`'s level (`info`
@@ -118,6 +122,8 @@ mod run {
             cgroup_base: flags.cgroup_base,
             #[cfg(target_os = "linux")]
             allow_ungoverned_cgroup: flags.allow_ungoverned_cgroup,
+            #[cfg(target_os = "linux")]
+            vm_uid_base: flags.vm_uid_base,
         };
         tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
             let server = machined::start(config).await?;
