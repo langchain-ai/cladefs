@@ -341,6 +341,10 @@ pub struct Recovered<S = State> {
     /// what it recovered holds it, so that what reads through the bucket after finds it decoded
     /// while it does ([`Decoded`]), and shares it too.
     pub layer: Option<Arc<State>>,
+    /// Highest replayed segment number past the starting checkpoint that freed any extent
+    /// (board 14284), so a subsequent clean close checkpoints frees uploaded by an earlier
+    /// uncleanly stopped opening.
+    pub freed: Option<u64>,
 }
 
 impl<S> Recovered<S> {
@@ -363,9 +367,9 @@ impl<S> Recovered<S> {
 impl Recovered<Layers> {
     /// The cell's state, its layers in one.
     pub(crate) fn flatten(self) -> Recovered {
-        let Self { state, head, touched, layer } = self;
+        let Self { state, head, touched, layer, freed } = self;
         let state = state.placed(Layered::flatten);
-        Recovered { state, head, touched, layer }
+        Recovered { state, head, touched, layer, freed }
     }
 }
 
@@ -630,7 +634,13 @@ pub async fn recover_version_with_head(
             Ok((state, exact_checkpoint)) => {
                 let recovered = State::clone(&state);
                 return Ok((
-                    Recovered { state: recovered, head: None, touched, layer: Some(state) },
+                    Recovered {
+                        state: recovered,
+                        head: None,
+                        touched,
+                        layer: Some(state),
+                        freed: None,
+                    },
                     exact_checkpoint,
                 ));
             }
@@ -1237,7 +1247,7 @@ pub async fn recover_on(
     head: Option<Head>,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
-    let Recovered { state, head: was, touched, layer } = before;
+    let Recovered { state, head: was, touched, layer, freed } = before;
     let cell = state.cell;
     let from = was.as_ref().map_or(0, |was| was.end);
     // A checkpoint since, covering what it would follow on from: the collector, going by it, may
@@ -1245,7 +1255,8 @@ pub async fn recover_on(
     if head.as_ref().and_then(|head| head.checkpoint).is_some_and(|(segment, _)| segment >= from) {
         return recover_from(bucket, cell, origin, head, ring).await;
     }
-    let mut recovered = Recovered { state: Layered::of(state), head: head.clone(), touched, layer };
+    let mut recovered =
+        Recovered { state: Layered::of(state), head: head.clone(), touched, layer, freed };
     match follow((bucket, ring), &mut recovered, from).await {
         Ok(()) => Ok(recovered.flatten()),
         Err(Attempt::Restart) => recover_from(bucket, cell, origin, head, ring).await,
@@ -1306,7 +1317,7 @@ async fn attempt<B: Bucket>(
             Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
         })?,
     };
-    let mut recovered = Recovered { state, head, touched, layer };
+    let mut recovered = Recovered { state, head, touched, layer, freed: None };
     follow((bucket, checkpoints.keys), &mut recovered, from).await?;
     Ok(recovered)
 }
@@ -1319,7 +1330,7 @@ async fn follow<B: Bucket>(
     recovered: &mut Recovered<Layers>,
     from: u64,
 ) -> Result<(), Attempt> {
-    let Recovered { state, head, touched, .. } = recovered;
+    let Recovered { state, head, touched, freed, .. } = recovered;
     let Some(named) = head.as_ref() else { return Ok(()) };
     let cell = state.cell;
     let mut footers = futures::stream::iter(named.segments(from))
@@ -1334,6 +1345,9 @@ async fn follow<B: Bucket>(
             drop(footers);
             return Err(moved(bucket, cell, head.as_ref()).await);
         };
+        if !footer.contents.frees.is_empty() {
+            *freed = (*freed).max(Some(footer.segment));
+        }
         state.apply(&footer, len);
         touched.insert(key);
     }

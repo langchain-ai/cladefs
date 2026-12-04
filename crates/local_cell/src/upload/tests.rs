@@ -1272,6 +1272,77 @@ async fn clean_close_checkpoints_a_free_a_periodic_checkpoint_missed() {
     assert_eq!(checkpoint, Some(head.end - 1), "the clean close must checkpoint the free");
 }
 
+/// Board 14284: if an opening uploads a segment that frees extents and then stops uncleanly
+/// (cut short before a checkpoint covers that segment), a later opening that replays the free
+/// and closes cleanly below `checkpoint_min_on_close` still checkpoints the free so `cladefs-gc`
+/// can reclaim it.
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_close_checkpoints_frees_uploaded_before_cut_short() {
+    let base = Options {
+        interval: Duration::from_secs(3600),
+        ack_coalesce: Duration::ZERO,
+        checkpoint_min_on_close: 8,
+        relocate: false,
+        ..Options::default()
+    };
+
+    // 1. Opening 1 writes an extent, closes cleanly to establish an initial checkpoint at seg 0.
+    let doc = Doc27::open(base.clone()).await;
+    doc.segment(1..2, &[]).await;
+    let bucket = doc.bucket.clone();
+    let dir = doc.dir.clone();
+    let host = doc.host.clone();
+    doc.uploader.close().await;
+    doc.cell.close().await.unwrap();
+    drop(doc.cell);
+    let initial = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().checkpoint;
+    assert!(initial.is_some(), "expected initial checkpoint");
+
+    let reopen = |holder: u64, token: u64| {
+        let dir = dir.clone();
+        let bucket = bucket.clone();
+        let host = host.clone();
+        let opts = Options { token, ..base.clone() };
+        async move {
+            let recovering = LocalCell::recover(dir).unwrap();
+            open(recovering, crate::Options::default(), bucket, (holder, opts), &host)
+                .await
+                .unwrap()
+        }
+    };
+
+    // 2. Opening 2 uploads a segment freeing extent 1, then stops cut short (no clean-close
+    // checkpoint) so the head's checkpoint stays behind the free.
+    let (cell, uploader) = reopen(2, 6).await;
+    cell.free(Doc27::extent(1)).unwrap();
+    cell.commit(None).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    let free_end = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().end;
+    uploader.cut_short()();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+    let after_cut = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().checkpoint;
+    assert_eq!(after_cut, initial, "cut-short opening must leave checkpoint before the free");
+
+    // 3. Opening 3 replays the uncheckpointed free, uploads 1 append-only segment (< 8), and
+    // closes cleanly: it must checkpoint past the recovered free segment.
+    let (cell, uploader) = reopen(3, 7).await;
+    cell.write(Doc27::extent(2), 0, &[2; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+
+    let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
+    let checkpoint = head.checkpoint.map(|(segment, _)| segment);
+    assert!(
+        checkpoint.is_some_and(|at| at >= free_end - 1),
+        "clean close must checkpoint recovered free (free_end={free_end}, checkpoint={checkpoint:?})"
+    );
+}
+
 /// Batched WAL acknowledgement updates the start file once for a contiguous prefix, rejects a
 /// non-prefix batch, and recovers cleanly on reopen.
 #[tokio::test(flavor = "multi_thread")]

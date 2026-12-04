@@ -105,6 +105,9 @@ pub struct Writer<B: Bucket> {
     /// cladefs: the decoded state its recovery started from, if any ([`Recovered::layer`]), which
     /// its state's map shares, as the cell opened with its state does (TASK-453).
     layer: Option<Arc<State>>,
+    /// Highest segment past the starting checkpoint that freed extents during recovery
+    /// (board 14284).
+    recovered_freed: Option<u64>,
     /// Active storage gate version for `cell`'s owning bucket (board 15200).
     storage: std::sync::atomic::AtomicU32,
 }
@@ -220,7 +223,7 @@ impl<B: Bucket> Writer<B> {
             None => recovery::recover_from(&*bucket, cell, origin, named, &keys).await,
             Some(before) => recovery::recover_on(&*bucket, origin, before, named, &keys).await,
         };
-        let Recovered { state, layer, .. } = recovered?;
+        let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;
         // Its sequences minted from its epoch's range, past every earlier writer's: what it
         // recovered is what the head it took names, no later writer's segment among it.
         let floor = if rules().epoch_sequences { epoch << EPOCH_SHIFT } else { 0 };
@@ -248,6 +251,7 @@ impl<B: Bucket> Writer<B> {
             }),
             keys,
             layer,
+            recovered_freed,
             storage: std::sync::atomic::AtomicU32::new(storage),
         };
         Ok(writer)
@@ -275,6 +279,12 @@ impl<B: Bucket> Writer<B> {
     /// (doc-28, board 15048, board 15200).
     pub fn bucket_format(&self) -> u32 {
         layout::format_for_storage(self.storage())
+    }
+
+    /// Highest segment replayed past the starting checkpoint during takeover that freed extents
+    /// (board 14284).
+    pub fn recovered_freed(&self) -> Option<u64> {
+        self.recovered_freed
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {

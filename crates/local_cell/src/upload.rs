@@ -2259,7 +2259,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // checkpoint clears, as one begun before that segment was acknowledged covers it not
         // (board 13938).
         let (mut segments, mut checkpointed) = (0u64, 0u64);
-        let mut freed: Option<u64> = None;
+        // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so a
+        // clean close below `checkpoint_min_on_close` still checkpoints frees uploaded by an
+        // earlier uncleanly stopped opening (board 14284).
+        let mut freed: Option<u64> = writer.recovered_freed();
         let mut in_flight = InFlight::default();
         // cladefs: head acknowledgements (`Writer::acknowledge`) and periodic checkpoint uploads
         // (`Writer::checkpoint`) run in separate slots beside segment uploads: checkpoint PUTs
