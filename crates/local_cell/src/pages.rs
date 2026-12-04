@@ -529,6 +529,7 @@ impl PageCache {
                 failed = failed.and(Err(err));
             }
         }
+        self.dirty_files.lock().unwrap().retain(|_, file| file.strong_count() > 0);
         failed
     }
 
@@ -540,6 +541,7 @@ impl PageCache {
     fn files(&self) -> Vec<Weak<dyn Paged>> {
         let mut files = self.files.lock().unwrap();
         files.retain(|file| file.strong_count() > 0);
+        self.files_pruned.store(files.len() as u64, Ordering::Relaxed);
         files.clone()
     }
 
@@ -586,15 +588,18 @@ impl PageCache {
         dirty.into_iter().filter_map(|(_, _, file)| file.upgrade())
     }
 
-    /// Tracks `file`, one more of its files: the files gone pruned once there are twice as many as
-    /// when last pruned, so that what they hold, their `Shared`s' allocations, never adds up.
+    /// Tracks `file`, one more of its files: dead `Weak` entries are pruned before the backing
+    /// `Vec` would reallocate (or once twice as many accumulate since last prune) so closed files
+    /// neither pin `Shared` allocations nor force sporadic 4 KiB `Vec` doublings (board 7078).
     fn track(&self, file: Weak<dyn Paged>) {
         let mut files = self.files.lock().unwrap();
-        files.push(file);
-        if files.len() as u64 > 2 * self.files_pruned.load(Ordering::Relaxed) + 64 {
+        if files.len() == files.capacity()
+            || files.len() as u64 >= 2 * self.files_pruned.load(Ordering::Relaxed) + 64
+        {
             files.retain(|file| file.strong_count() > 0);
             self.files_pruned.store(files.len() as u64, Ordering::Relaxed);
         }
+        files.push(file);
     }
 
     /// cladefs: lists `file` under `id` as one with dirty pages ([`PageCache::dirty_files`]):
@@ -1026,6 +1031,10 @@ pub(crate) struct Shared<F: File> {
     /// Whether the file is at no name any more ([`Cached::unlink`]): its last opening drops its
     /// pages unwritten.
     unlinked: AtomicBool,
+    /// Whether this file was ever inserted into `cache.dirty_files`, so [`Shared::drop`] removes
+    /// its dead `Weak` immediately without touching the mutex for clean read-only files (board
+    /// 7078).
+    listed_dirty: AtomicBool,
     /// cladefs: how many openings ([`Cached`]) hold it, which the flusher's and the evictor's
     /// passing holds of it are not. The last to go writes its dirty pages back still holding it,
     /// so that an opening of its name meanwhile ([`WeakCached::upgrade`]) shares them, rather than
@@ -1127,6 +1136,7 @@ impl<F: File> Cached<F> {
             backing: RwLock::new(()),
             used: AtomicU64::new(cache.used()),
             unlinked: AtomicBool::new(false),
+            listed_dirty: AtomicBool::new(false),
             openings: AtomicUsize::new(0),
         });
         let paged: Arc<dyn Paged> = shared.clone();
@@ -1585,6 +1595,13 @@ impl<F: File> Drop for Shared<F> {
         {
             self.cache.active_disks.fetch_sub(1, Ordering::AcqRel);
         }
+        if *self.listed_dirty.get_mut() {
+            self.cache
+                .dirty_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
         self.cache.drained();
     }
 }
@@ -1804,6 +1821,7 @@ impl<F: File> File for Cached<F> {
             if pages.dirtied.is_none() {
                 let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
                 pages.dirtied = Some((Instant::now(), dirty_order));
+                shared.listed_dirty.store(true, Ordering::Relaxed);
                 let paged: Arc<dyn Paged> = self.shared.clone();
                 shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
             }
@@ -1902,6 +1920,7 @@ impl<F: File> File for Cached<F> {
         if at > offset && pages.dirtied.is_none() {
             let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
             pages.dirtied = Some((Instant::now(), dirty_order));
+            shared.listed_dirty.store(true, Ordering::Relaxed);
             let paged: Arc<dyn Paged> = self.shared.clone();
             shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
         }
@@ -2235,12 +2254,17 @@ mod tests {
         files[500].write_at(&pattern(3, PAGE as usize), 0).unwrap();
         assert_eq!(listed(), 1);
         drop(files);
+        // Board 7078: dropping a dirtied file removes its weak entry from `dirty_files`
+        // immediately rather than pinning `ArcInner<Shared>` until the next flusher pass.
+        assert_eq!(listed(), 0);
         assert_eq!((cache.dirty_files_by_age().count(), listed()), (0, 0));
     }
 
     /// cladefs: a cache's list of files holds those gone no longer than until it doubles: a
     /// thousand files opened and closed, one at a time, leave no more than 66 (review 162: every
-    /// one, for good, once flush passes walked the dirty files alone).
+    /// one, for good, once flush passes walked the dirty files alone); and repeated open/close
+    /// waves prune before `Vec::push` can reallocate so `files` capacity stays bounded (board
+    /// 7078).
     #[test]
     fn files_gone_are_pruned_as_more_open() {
         let dir = MemDisk::new();
@@ -2249,6 +2273,27 @@ mod tests {
             drop(Cached::new(dir.create(&format!("f{at}"), true).unwrap(), &cache).unwrap());
         }
         assert!(cache.files.lock().unwrap().len() <= 66, "{}", cache.files.lock().unwrap().len());
+        // Board 7078: repeated waves of 100 live files must not grow `files` capacity past 256.
+        let mut wave_cap = None;
+        for round in 0..5 {
+            let open: Vec<_> = (0..100)
+                .map(|at| {
+                    Cached::new(dir.create(&format!("w{round}-{at}"), true).unwrap(), &cache)
+                        .unwrap()
+                })
+                .collect();
+            drop(open);
+            cache.write_back_all().unwrap();
+            let cap = cache.files.lock().unwrap().capacity();
+            if let Some(prev) = wave_cap {
+                assert_eq!(
+                    cap, prev,
+                    "files Vec capacity grew across identical waves on round {round}"
+                );
+            } else {
+                wave_cap = Some(cap);
+            }
+        }
     }
 
     /// Sized to a governor's room, the cache's bounds are a tenth, a fifth and all of it, the first

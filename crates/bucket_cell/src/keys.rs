@@ -1611,10 +1611,14 @@ impl CachingKms {
             match existing {
                 Some((Ok(secret), asked)) => {
                     // Transition Pending -> Done(Weak) so the KEK is released when CellKeys drops.
+                    // Also prune dead Done(Weak) entries here (not only on the unwrap miss path)
+                    // so closed parent/base KEK `ArcInner<Secret>`s (24 B each) do not linger
+                    // across first-open rounds (board 7078).
                     if matches!(
                         takings.entries.get(&(cell, generation)),
                         Some(TakingEntry::Pending { .. })
                     ) {
+                        takings.prune_dead();
                         takings.entries.insert(
                             (cell, generation),
                             TakingEntry::Done {
@@ -4172,5 +4176,47 @@ mod tests {
             kms.refuses(TEST_CELL).is_some(),
             "displaced revocation must record tenant refusal on host"
         );
+    }
+
+    /// Board 7078: transitioning a `Pending` cell KEK to `Done(Weak)` in `CachingKms::kek` must
+    /// prune dead `Done(Weak)` entries from previously closed cells so stale 24-byte
+    /// `ArcInner<Secret>` allocations do not linger across open/close rounds.
+    #[test]
+    fn pending_kek_transition_prunes_dead_done_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let kms = CachingKms::new(Arc::new(local));
+        let bucket = Direct(SimBucket::new());
+
+        let base = TEST_CELL;
+        let child = CellId { tenant: TEST_CELL.tenant, id: TEST_CELL.id + 1 };
+        block_on(lifecycle::create(&bucket, base, 1)).unwrap();
+
+        // Take `base` so its taking entry is `Done(Weak)`, register a `Pending` KEK for `child`
+        // (as `CachingKms::made` does on fork), then drop `base` so `base` becomes a dead
+        // `Done(Weak)`.
+        let (base_held, base_keys) = taken(&bucket, &kms, base, 5, None);
+        let base_ring = block_on(ring(&bucket, &base_keys, base, &base_held.head, true)).unwrap();
+        kms.takings.lock().unwrap().insert_pending((child, 1), Arc::new(Secret::random()));
+        drop((base_ring, base_keys, base_held));
+        {
+            let takings = kms.takings.lock().unwrap();
+            assert!(matches!(takings.entries.get(&(base, 1)), Some(TakingEntry::Done { .. })));
+            assert!(matches!(takings.entries.get(&(child, 1)), Some(TakingEntry::Pending { .. })));
+        }
+
+        // Open `child`: transitioning `child` from `Pending -> Done` must prune `base`'s dead
+        // `Done(Weak)` entry immediately.
+        let child_secret = block_on(kms.kek(child, (&[], (1, 6)), 1)).unwrap();
+        {
+            let takings = kms.takings.lock().unwrap();
+            assert!(
+                !takings.entries.contains_key(&(base, 1)),
+                "dead Done(Weak) for closed base must be pruned on Pending -> Done transition"
+            );
+            assert!(matches!(takings.entries.get(&(child, 1)), Some(TakingEntry::Done { .. })));
+        }
+        drop(child_secret);
     }
 }

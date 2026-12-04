@@ -421,6 +421,24 @@ impl DiskDir {
     }
 }
 
+impl Drop for DiskDir {
+    fn drop(&mut self) {
+        // Release the per-directory `replacing` weak slot immediately when the last `DiskDir` for
+        // `self.id` drops so closed cells do not retain dead `ArcInner<Mutex<()>>` entries on the
+        // host (board 7078). Checking `strong_count == 1` under `dirs.replacing` mutex is race-free
+        // because `replace_lock` only upgrades weak pointers under the same lock.
+        let mut replacing =
+            self.host.dirs.replacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.replacing) == 1
+            && replacing
+                .get(&self.id)
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.replacing)))
+        {
+            replacing.remove(&self.id);
+        }
+    }
+}
+
 impl Dir for DiskDir {
     type File = DiskFile;
 
@@ -918,5 +936,33 @@ impl File for DiskFile {
         use host_fs::MetadataExt as _;
         let _writes = self.tail.lock().unwrap();
         Ok(self.file.metadata()?.blocks() * 512)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Board 7078: dropping the last `DiskDir` for a directory immediately removes its entry from
+    /// `host.dirs.replacing` while keeping it alive as long as another handle remains open.
+    #[test]
+    fn disk_dir_drop_clears_replacing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::Host::new());
+        let first = DiskDir::new_on(&host, dir.path()).unwrap();
+        let id = first.id;
+        let second = DiskDir::new_on(&host, dir.path()).unwrap();
+        assert!(Arc::ptr_eq(&first.replacing, &second.replacing));
+        assert!(host.dirs.replacing.lock().unwrap().contains_key(&id));
+        drop(first);
+        assert!(
+            host.dirs.replacing.lock().unwrap().contains_key(&id),
+            "replacing entry must stay while second handle is open"
+        );
+        drop(second);
+        assert!(
+            !host.dirs.replacing.lock().unwrap().contains_key(&id),
+            "replacing entry must be cleared when last handle drops"
+        );
     }
 }
