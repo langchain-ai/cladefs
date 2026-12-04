@@ -3480,12 +3480,25 @@ impl Held {
     fn now() -> Self {
         let threads = thread_comms().filter(|comm| comm != "cladefsd client").count();
         let files = std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let kib = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))
-            .and_then(|kib| kib.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .unwrap();
+        // Sum resident memory across all VMAs except the in-process clients' pre-populated 2 MiB
+        // `/memfd:cladefs-transfer` shared transfer areas, which belong to each VM process's
+        // cgroup in production (board 11707, hotbed question 575), just as client threads are
+        // excluded above.
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut skip_transfer = false;
+        let mut kib = 0u64;
+        for line in smaps.lines() {
+            if line.split_whitespace().next().is_some_and(|tok| {
+                tok.contains('-') && tok.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            }) {
+                skip_transfer = line.contains("/memfd:cladefs-transfer");
+            } else if !skip_transfer
+                && let Some(rest) = line.strip_prefix("Rss:")
+                && let Some(val) = rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
+            {
+                kib += val;
+            }
+        }
         Self { threads, files, resident: kib << 10 }
     }
 }
@@ -3538,12 +3551,11 @@ fn thread_names() -> std::collections::BTreeMap<String, usize> {
     names
 }
 
-/// TASK-34: the daemon serves 300 cells, forks of one base, open at once, each reading its base,
-/// on threads they share: the daemon's threads do not grow with them, and each holds a few files
-/// open and a little memory, the base's state and its files' handles shared.
+/// TASK-34 / board 10671: the daemon serves 300 cells, forks of one base, open at once, each
+/// reading its base, on threads they share: the daemon's threads do not grow with them, and each
+/// holds a few files open (at most 10 a fork, holding its cell directory once) and a little
+/// memory, the base's state and its files' handles shared.
 #[test]
-#[ignore = "board 10671: each fork holds 11 files, past the 10 this bounds: its directory twice, \
-            DiskDir's handle and the dup its flock holds (local_cell::dir::try_take_from_others)"]
 #[cfg(target_os = "linux")]
 fn serves_hundreds_of_forks_of_a_base() {
     const FORKS: usize = 300;
