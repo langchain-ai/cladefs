@@ -1190,3 +1190,56 @@ fn fatal_accept_error_returns_immediately_with_active_rpc() {
     assert_eq!(err.raw_os_error(), Some(libc::EBADF), "{err}");
     store.hold(false);
 }
+
+/// Board 15860: a partitioned or unresponsive peer holding an open TCP connection to the peer
+/// listener (never reading/ACKing HTTP/2 GOAWAY or closing) must not wedge `daemon.peer_transport`
+/// for the full drain bound once all in-flight peer RPCs have finished.
+#[test]
+fn drain_completes_within_grace_when_peer_stalls_after_goaway() {
+    let daemon = Daemon::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, bucket, _location) = holding_gated(&noise(layout::PART));
+    let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
+    let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
+    let server =
+        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let served = runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        serve_on(admitting(incoming, Arc::default()), server).await
+    });
+
+    // Open a raw TCP socket that completes the TCP handshake but never completes TLS/HTTP2 or
+    // closes on server shutdown — simulating a partitioned/crashed peer whose TCP socket stays
+    // open while `serve_with_incoming_shutdown` tries to drain it.
+    let stalled_socket = std::net::TcpStream::connect(&address).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while daemon.peer_transport.count() == 0 {
+        assert!(Instant::now() < deadline, "peer server never registered peer_transport");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Give the accept loop a moment to hand the socket to tonic's TLS handshake / H2 driver.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let began = Instant::now();
+    runtime
+        .block_on(crate::drain::drain_daemon(&daemon, Duration::from_secs(5)))
+        .expect("board 15860: drain must complete within grace despite stalled peer socket");
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "board 15860: drain took {:?}, expected within transport grace window",
+        began.elapsed()
+    );
+    assert_eq!(daemon.peer_transport.count(), 0);
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), served).await })
+        .expect("serve_on hung after drain completed")
+        .unwrap()
+        .expect("serve_on should return Ok(()) on bounded drain exit");
+    drop(stalled_socket);
+}

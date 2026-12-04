@@ -1016,6 +1016,18 @@ where
         }
     })));
 
+    // Bound HTTP/2 transport teardown once all in-flight peer RPC handlers finish so a partitioned
+    // or crashed peer that never ACKs GOAWAY cannot wedge `daemon.peer_transport.done()` for the
+    // entire 60s drain bound, while healthy peers still flush responses immediately (board 15860,
+    // preserving review 463 #2954).
+    const PEER_TRANSPORT_DRAIN_GRACE: Duration = Duration::from_secs(1);
+    let transport_grace = async {
+        crate::drain::started(&daemon).await;
+        daemon.accepting_work.done().await;
+        daemon.peers_work.done().await;
+        tokio::time::sleep(PEER_TRANSPORT_DRAIN_GRACE).await;
+    };
+
     let served = tokio::select! {
         biased;
         Ok(err) = fatal_rx => {
@@ -1028,11 +1040,21 @@ where
         served = router.serve_with_incoming_shutdown(
             tokio_stream::wrappers::ReceiverStream::new(rx),
             crate::drain::started(&daemon),
-        ) => served,
+        ) => Some(served),
+        () = transport_grace => {
+            log::info!(
+                "cladefsd: peer transport still open {PEER_TRANSPORT_DRAIN_GRACE:?} after all \
+                 in-flight peer RPCs drained; closing remaining peer connections"
+            );
+            None
+        }
     };
     if let Some(handle) = accept_task.0.take() {
         let _ = handle.await;
     }
+    let Some(served) = served else {
+        return Ok(());
+    };
     if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
         return Ok(());
     }

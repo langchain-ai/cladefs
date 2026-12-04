@@ -844,6 +844,7 @@ pub(super) async fn migrate_on(
 }
 
 /// Starts the rounds of `outgoing`, the migration of the cell at `path`, noting their task in it.
+/// Exits promptly once `daemon` begins draining (board 15860).
 fn start_rounds(
     daemon: &Arc<Daemon>,
     outgoing: &Arc<Outgoing>,
@@ -851,22 +852,40 @@ fn start_rounds(
 ) -> Result<(), Errno> {
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host).map_err(|_| Errno::EIO)?;
     let moving = outgoing.clone();
+    let drain_daemon = Arc::clone(daemon);
     let rounds = runtime.spawn(async move {
         let mut renewed = tokio::time::Instant::now();
         loop {
+            if crate::drain::draining(&drain_daemon) {
+                break;
+            }
             // Failed, a request of it unanswered within its bound among them: what it did not
             // send, sent at the next (board 8577).
-            if let Err(err) = round(&moving, &path).await {
+            let round_res = tokio::select! {
+                biased;
+                () = crate::drain::started(&drain_daemon) => break,
+                res = round(&moving, &path) => res,
+            };
+            if let Err(err) = round_res {
                 log::warn!("cladefsd: migration {:x}'s round: {err}", moving.migration);
             }
             count(&COUNTS.rounds, 1);
             if renewed.elapsed() >= RENEW {
-                if !renew(&moving).await {
+                let keep_going = tokio::select! {
+                    biased;
+                    () = crate::drain::started(&drain_daemon) => break,
+                    ok = renew(&moving) => ok,
+                };
+                if !keep_going {
                     break;
                 }
                 renewed = tokio::time::Instant::now();
             }
-            tokio::time::sleep(ROUND).await;
+            tokio::select! {
+                biased;
+                () = crate::drain::started(&drain_daemon) => break,
+                () = tokio::time::sleep(ROUND) => {}
+            }
         }
     });
     *outgoing.rounds.lock().unwrap() = Some(rounds);
@@ -8499,6 +8518,45 @@ pub(super) mod target {
                 .await
                 .expect_err("returning cell Prepare must be refused after ambiguous let_go DELETE");
                 assert_eq!(returning_err.code(), tonic::Code::Unavailable, "{returning_err:?}");
+            });
+        }
+
+        /// Board 15860: an active outbound migration's `start_rounds` loop must stop promptly once
+        /// the daemon begins draining instead of continuing to run rounds and renew against peers.
+        #[test]
+        fn start_rounds_exits_promptly_on_drain() {
+            let daemon = crate::Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let cell_path = dir.path().join("cell");
+            std::fs::create_dir_all(&cell_path).unwrap();
+            let rt = cladefs_core::bucket::bucket_runtime_on(&daemon.host).unwrap();
+            rt.block_on(async {
+                let (client, channel) = super::super::client(&daemon, "127.0.0.1:1").unwrap();
+                let outgoing = Arc::new(super::super::Outgoing::new(
+                    super::super::Marker {
+                        migration: 0xdead_beef,
+                        peer: "127.0.0.1:1".into(),
+                        incarnation: 1,
+                        token: 1,
+                    },
+                    (client, channel),
+                ));
+                super::super::start_rounds(&daemon, &outgoing, cell_path).unwrap();
+                let handle = outgoing
+                    .rounds
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("start_rounds should store task handle");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(!handle.is_finished(), "rounds task should stay running before drain");
+
+                let drained = daemon.drain(Duration::from_secs(2)).await;
+                assert_eq!(drained, Ok(()));
+                tokio::time::timeout(Duration::from_secs(2), handle)
+                    .await
+                    .expect("board 15860: start_rounds did not exit promptly after drain started")
+                    .expect("start_rounds task panicked");
             });
         }
     }
