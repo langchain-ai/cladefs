@@ -36,27 +36,37 @@ use extent_frame::spent::Spent;
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use storage_device::{ExtentId, NoExtent};
 
 /// Lock-free atomic snapshot of `LocalCell` fields scraped by `/metrics` and `Uploader` lag checks
 /// so scrapes and lag checks never stall behind a commit holding `LocalCell::state` across disk
-/// I/O (board 7416).
+/// I/O, even after a permanent cell failure (board 7416, review 494 #3103/#3104).
 pub(crate) struct StateSnapshot {
     pub wal_bytes: AtomicU64,
     pub granted: AtomicU64,
-    pub failed: AtomicBool,
+    pub epoch: AtomicU64,
+    pub failed: OnceLock<String>,
 }
 
 impl StateSnapshot {
-    pub(crate) fn new(wal_bytes: u64) -> Self {
+    pub(crate) fn new(wal_bytes: u64, epoch: u64) -> Self {
         Self {
             wal_bytes: AtomicU64::new(wal_bytes),
             granted: AtomicU64::new(0),
-            failed: AtomicBool::new(false),
+            epoch: AtomicU64::new(epoch),
+            failed: OnceLock::new(),
         }
+    }
+
+    /// Fails with the same error as [`Standing::whole`] if the cell failed, without locking state.
+    pub(crate) fn check_whole(&self) -> Result<(), Error> {
+        if let Some(cause) = self.failed.get() {
+            return Err(anyhow::anyhow!("the extent store failed: {cause}"));
+        }
+        Ok(())
     }
 }
 
@@ -682,16 +692,19 @@ impl<F: File> DerefMut for Locked<'_, F> {
 }
 
 impl<F: File> State<F> {
-    /// Mirrors `wal_bytes`, `granted` ceiling, and `failed` status into [`Self::snapshot`] before
-    /// releasing `LocalCell::state` (board 7416).
+    /// Mirrors `wal_bytes`, `granted` ceiling, `epoch`, and permanent failure cause into
+    /// [`Self::snapshot`] before releasing `LocalCell::state` (board 7416, review 494 #3103/#3104).
     pub(crate) fn sync_snapshot(&self) {
+        if let Standing::Failed { cause, .. } = &self.standing {
+            let _ = self.snapshot.failed.set(cause.clone());
+        }
         self.snapshot
             .wal_bytes
             .store(self.wal.bytes() + self.segments.open_bytes(), Ordering::Release);
         self.snapshot
             .granted
             .store(self.granted.as_ref().map_or(0, |g| g.ceiling), Ordering::Release);
-        self.snapshot.failed.store(self.standing.failed(), Ordering::Release);
+        self.snapshot.epoch.store(self.epoch, Ordering::Release);
     }
 }
 

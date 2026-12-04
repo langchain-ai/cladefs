@@ -364,13 +364,18 @@ fn serve_control(
 ) -> anyhow::Result<()> {
     #[cfg(not(madsim))]
     {
-        // It can do everything: its user's alone, as the VM socket (TASK-159).
-        let control = crate::bind_owner_only(control)
+        // It can do everything: its user's alone, as the VM socket (TASK-159); holds exclusive
+        // `.lock` ownership so stale sockets from a SIGKILLed daemon are reclaimed safely without
+        // racing concurrent restarts (board 5227 / TASK-727, review 494 #3100/#3101).
+        let control = crate::bind_daemon_socket(control)
             .with_context(|| format!("listening at {}", control.display()))?;
-        control.set_nonblocking(true)?;
+        control.listener.set_nonblocking(true)?;
         let serving = Arc::clone(daemon);
         crate::run::service(daemon, "cladefsd ctl", move || async move {
-            if let Err(err) = crate::control::serve_control_async(serving, control, tenants).await {
+            let crate::OwnedListener { listener, _lock } = control;
+            let res = crate::control::serve_control_async(serving, listener, tenants).await;
+            drop(_lock);
+            if let Err(err) = res {
                 log::error!("cladefsd: serving the control API: {err}");
                 std::process::exit(1);
             }

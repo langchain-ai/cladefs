@@ -140,8 +140,19 @@ pub(crate) fn decode_under_with_key(
     }
     state.extents.extend(entries.into_iter().map(located));
     let numbered = decode_appendix(&appendix)?;
+    // Reuse the footer's already-interned `Arc<str>` keys for `state.lengths` so one-extent
+    // segments do not allocate a second copy of every segment key (review 494 #3107).
+    let by_key: std::collections::HashMap<&str, &std::sync::Arc<str>> =
+        footer.keys.iter().map(|key| (&**key, key)).collect();
     state.lengths = (numbered.into_iter())
-        .map(|(segment, epoch, len)| (layout::segment(state.cell, segment, epoch), len))
+        .map(|(segment, epoch, len)| {
+            let key = layout::segment(state.cell, segment, epoch);
+            let key = by_key
+                .get(key.as_str())
+                .map(|&k| std::sync::Arc::clone(k))
+                .unwrap_or_else(|| std::sync::Arc::from(key));
+            (key, len)
+        })
         .collect();
     Ok((state, auth_key))
 }
@@ -230,7 +241,10 @@ mod tests {
             state.extents.insert(ExtentId::new(3, sequence), location);
         }
         for object in 0..extents.div_ceil(per_object) {
-            state.lengths.insert(layout::segment(test_cell(3), object, 1), per_object * 4096);
+            state.lengths.insert(
+                std::sync::Arc::from(layout::segment(test_cell(3), object, 1)),
+                per_object * 4096,
+            );
         }
         state.root = Some(b"root".to_vec());
         state.through = Some(7);
@@ -244,20 +258,39 @@ mod tests {
             let state = state(extents);
             let decoded = decode(&encode(&state, encrypting())).unwrap();
             assert_eq!(decoded, state);
-            // Board 2272 (TASK-472): extents in the same segment share one interned `Arc<str>`.
+            // Board 2272 (TASK-472, review 494 #3107): extents in the same segment share one
+            // interned `Arc<str>`, and `state.lengths` reuses that same allocation.
             if extents >= 2 {
                 let first = &decoded.extents[&ExtentId::new(3, 0)].key;
                 let second = &decoded.extents[&ExtentId::new(3, 1)].key;
                 assert!(std::sync::Arc::ptr_eq(first, second));
+                let (len_key, _) = decoded.lengths.get_key_value(first).unwrap();
+                assert!(std::sync::Arc::ptr_eq(first, len_key));
             }
             // cladefs: and the length of a segment it holds nothing in, freed, goes (doc-27).
             let mut freed = state.clone();
-            freed.lengths.insert(layout::segment(test_cell(3), 99, 1), 4096);
+            freed.lengths.insert(std::sync::Arc::from(layout::segment(test_cell(3), 99, 1)), 4096);
             assert_eq!(decode(&encode(&freed, encrypting())).unwrap(), state);
         }
         let mut bytes = encode(&state(3000), encrypting());
         bytes[100] ^= 1;
         assert!(decode(&bytes).is_err());
+
+        // Review 494 #3107: worst-case 1 live extent per segment (distinct segment keys plus
+        // `state.lengths` entries) must still fit within `ENTRY_BYTES` per extent.
+        let one_per_seg = state_in(2048, 1);
+        let encoded = encode(&one_per_seg, encrypting());
+        let before = crate::heap::held();
+        let decoded = decode(&encoded).unwrap();
+        let held = (crate::heap::held() - before) as u64;
+        let bound = decoded.extents.len() as u64 * crate::recovery::ENTRY_BYTES;
+        assert!(
+            held <= bound,
+            "1-extent-per-segment decode held {held} bytes ({} B/extent), past {bound} ({} B/extent)",
+            held / decoded.extents.len() as u64,
+            crate::recovery::ENTRY_BYTES,
+        );
+        drop(decoded);
     }
 
     /// A bucket that counts the requests made of it, and the bytes read from it.

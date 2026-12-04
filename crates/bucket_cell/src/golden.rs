@@ -426,7 +426,7 @@ fn checkpoint_table_footer() -> TableFooter {
     });
     TableFooter {
         rest: layout::encode_versioned(&state),
-        keys: vec![layout::segment(CELL, 8, 4), layout::segment(CELL, 9, 4)],
+        keys: vec![layout::segment(CELL, 8, 4).into(), layout::segment(CELL, 9, 4).into()],
         blocks: vec![Block {
             first: ExtentId::new(CELL.id, 5),
             offset: 0,

@@ -1894,4 +1894,67 @@ mod tests {
             assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
         }
     }
+
+    /// Board 7416 (review 494 #3103/#3105): `metrics::render_on` must complete without locking
+    /// `LocalCell::state` on any open cell (exercising `upload_statuses`, `disk_charges`,
+    /// `OpenCell::cell`, `Uploader::status`, and `Charged::of`) and must not invoke `statvfs` on
+    /// an unsampled host disk (omitting only unavailable space gauges while keeping atomic gauges).
+    #[test]
+    fn render_on_does_not_lock_open_cells_or_statvfs_cold_disks() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let cell_path = dir.path().join("cell");
+        let daemon = crate::Daemon::new();
+        daemon.host.set_token(1);
+        let bucket = Arc::new(
+            bucket_cell::object_bucket::ObjectBucket::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "",
+            )
+            .unrouted(),
+        );
+        crate::storage::use_bucket_on(&daemon, bucket);
+        let rendered = daemon.block_on(async {
+            let cell = crate::cells::open_cell_at(
+                &daemon,
+                &cell_path,
+                Some(crate::cells::New {
+                    capacity: 1 << 20,
+                    kind: bucket_cell::cell::Kind::Disk,
+                    tenant: 7,
+                    cell: None,
+                    ephemeral: false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+            cell.grant(64 * 1024).unwrap();
+            cell.commit(Some(b"root-7416")).await.unwrap();
+            let open_cell = Arc::new(cell);
+            let hold = daemon.table.hold_async(&cell_path, Duration::from_secs(5)).await.unwrap();
+            hold.open(&open_cell).unwrap();
+
+            // Hold `LocalCell::state` on the current thread: if `render_on` locked
+            // `LocalCell::state` anywhere (via `OpenCell::cell`, `Uploader::status`,
+            // `last_commit`, `wal_bytes`, or `granted`), `SharedLock` would deadlock/panic.
+            let _guard = open_cell.hold_state_for_test();
+            let rendered = render_on(&daemon);
+            drop(_guard);
+            drop(hold);
+            Arc::into_inner(open_cell).unwrap().close().await;
+            rendered
+        });
+
+        parsed(&rendered).unwrap();
+        assert!(rendered.contains("cladefsd_cell_disk_granted_bytes{"), "{rendered}");
+        assert!(rendered.contains("cladefsd_upload_pending_bytes{"), "{rendered}");
+        // Cold filesystem disk: atomic health/pressure gauges are present; space gauges omitted
+        // until the governor records a sample.
+        assert!(rendered.contains("cladefsd_host_disk_state{"), "{rendered}");
+        assert!(
+            !rendered.contains("cladefsd_host_disk_size_bytes{"),
+            "unsampled disk must not trigger statvfs during scrape:\n{rendered}"
+        );
+    }
 }

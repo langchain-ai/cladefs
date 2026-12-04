@@ -2371,18 +2371,22 @@ mod tests {
         let cell = open_cells[0].cell();
         let record = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
         let state = recover(&*bucket, cell, record.origin()).await.unwrap().state;
-        let mut seen_keys = std::collections::HashSet::new();
-        let keys: usize = state
-            .extents
-            .iter()
-            .filter(|(_, at)| seen_keys.insert(Arc::as_ptr(&at.key) as *const () as usize))
-            .map(|(_, at)| at.key.len())
-            .sum();
+        // Independently intern distinct segment keys into `rebuilt` so `unshared` measures both
+        // the map nodes and every interned `Arc<str>` allocation (headers and rounding included;
+        // review 494 #3107).
         let weighed = held();
         let mut rebuilt = bucket_cell::State::new(cell).extents;
+        let mut interned: std::collections::HashMap<&str, Arc<str>> =
+            std::collections::HashMap::new();
         for (extent, at) in &state.extents {
-            rebuilt.insert(*extent, at.clone());
+            let key = interned.entry(&*at.key).or_insert_with(|| Arc::from(&*at.key)).clone();
+            rebuilt.insert(
+                *extent,
+                extent_frame::segment::Location { key, offset: at.offset, len: at.len },
+            );
         }
+        let keys: usize = interned.keys().map(|k| k.len()).sum();
+        drop(interned);
         let unshared = held() - weighed;
         drop(rebuilt);
         let bound = state.extents.len() as u64 * bucket_cell::recovery::ENTRY_BYTES;
@@ -2434,7 +2438,7 @@ mod tests {
              held={written} per-write={} own-entries={own_written} counted={counted}; a map of \
              the base's unshared={unshared} (unique-keys={keys} per-extent={})",
             written / writes,
-            (unshared + keys as u64) / extents,
+            unshared / extents,
         );
         assert_eq!(own_written, writes, "the entries its writes hold of its own");
         assert!(written <= counted, "its writes: {written} bytes held, counted {counted}");

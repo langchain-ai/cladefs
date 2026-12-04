@@ -345,13 +345,25 @@ impl HostDisk {
     pub(crate) fn of_disks(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
         use host_fs::MetadataExt as _;
         let dev = host_fs::metadata(path)?.dev();
+        {
+            let mut live = disks.disks.lock().unwrap();
+            live.retain(|disk| disk.strong_count() > 0);
+            if let Some(disk) =
+                live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
+            {
+                return Ok(disk);
+            }
+        }
+        // Open outside `disks.disks` so a stalled filesystem registration never blocks
+        // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
+        let dir = host_fs::File::open(path)?;
         let mut live = disks.disks.lock().unwrap();
         live.retain(|disk| disk.strong_count() > 0);
-        let found = live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev));
-        if let Some(disk) = found {
+        if let Some(disk) =
+            live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
+        {
             return Ok(disk);
         }
-        let dir = host_fs::File::open(path)?;
         let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
         live.push(Arc::downgrade(&disk));
         Ok(disk)
@@ -421,23 +433,41 @@ impl HostDisk {
     }
 
     /// The filesystem's space now, updating the cached snapshot returned by
-    /// [`HostDisk::cached_sample`].
+    /// [`HostDisk::cached_sample`] (and clearing it on error so stale capacity gauges are never
+    /// published as current; review 494 #3105).
     pub fn sample(&self) -> io::Result<Sample> {
-        let sample = match &self.sampler {
+        let result = match &self.sampler {
             Sampler::Fs { dir, .. } => fs_sample(dir),
             Sampler::Memory(sample) => Ok(sample()),
-        }?;
-        *self.last_sample.lock().unwrap() = Some(sample);
-        Ok(sample)
+        };
+        match result {
+            Ok(sample) => {
+                *self.last_sample.lock().unwrap() = Some(sample);
+                Ok(sample)
+            }
+            Err(err) => {
+                *self.last_sample.lock().unwrap() = None;
+                Err(err)
+            }
+        }
     }
 
-    /// Returns the most recent cached [`Sample`] without issuing a `statvfs` syscall, sampling
-    /// once only if no sample has been recorded yet (board 7416).
-    pub fn cached_sample(&self) -> io::Result<Sample> {
+    /// Returns the most recent cached [`Sample`] without ever issuing a `statvfs` syscall
+    /// (board 7416, review 494 #3105). For filesystem disks this returns `None` until the
+    /// background governor records a successful [`HostDisk::sample`] (and returns `None` again if
+    /// sampling fails).
+    pub fn cached_sample(&self) -> Option<Sample> {
         if let Some(sample) = *self.last_sample.lock().unwrap() {
-            return Ok(sample);
+            return Some(sample);
         }
-        self.sample()
+        match &self.sampler {
+            Sampler::Fs { .. } => None,
+            Sampler::Memory(sample) => {
+                let fresh = sample();
+                *self.last_sample.lock().unwrap() = Some(fresh);
+                Some(fresh)
+            }
+        }
     }
 
     /// What the daemon keeps on it: its cells' and its part cache's.
@@ -733,8 +763,9 @@ mod tests {
         assert_eq!([0, 1, GRANULE, GRANULE + 1].map(counted), [0, GRANULE, GRANULE, 2 * GRANULE]);
     }
 
-    /// Board 7416: `cached_sample` reuses the last recorded sample without invoking the sampler
-    /// again so `/metrics` scrapes never block on `statvfs` against a saturated filesystem.
+    /// Board 7416 (review 494 #3105): `cached_sample` never invokes `statvfs` on a cold
+    /// filesystem disk, reuses the last recorded sample once sampled, and clears stale samples
+    /// after a failed `sample()`.
     #[test]
     fn cached_sample_reuses_last_sample_without_resampling() {
         let calls = Arc::new(AtomicU64::new(0));
@@ -759,5 +790,14 @@ mod tests {
         assert_eq!(refreshed.used, 2 * GRANULE);
         assert_eq!(disk.cached_sample().unwrap(), refreshed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A cold filesystem disk returns `None` from `cached_sample()` without issuing `statvfs`,
+        // then returns `Some` after an explicit `sample()`.
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::Host::new();
+        let fs_disk = HostDisk::of_on(&host, dir.path()).unwrap();
+        assert_eq!(fs_disk.cached_sample(), None, "cold FS disk must not statvfs on scrape");
+        let sampled = fs_disk.sample().unwrap();
+        assert_eq!(fs_disk.cached_sample(), Some(sampled));
     }
 }

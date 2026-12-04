@@ -73,7 +73,7 @@ pub struct State<P = Extents> {
 }
 
 /// cladefs: the length of the data of each of a cell's own segments, by key ([`State::lengths`]).
-pub type Lengths = imbl::OrdMap<String, u64>;
+pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 
 /// cladefs: the runs a commit sealed in segments applied that a later segment ends
 /// (`extent_frame::segment::Continued`, TASK-92.41): sealed with it, where they are, once it does;
@@ -154,12 +154,11 @@ pub trait Places {
     fn seal(&mut self, extent: ExtentId, seal: Seal);
 
     /// Seals all `extents` stored inside the segment object `key` (board 14553, board 2272 /
-    /// TASK-472): interns `key` into one shared `Arc<str>` per segment instead of cloning per
-    /// extent.
-    fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
-        let key: Arc<str> = Arc::from(key);
+    /// TASK-472, review 494 #3111): shares one pre-interned `Arc<str>` across every extent in the
+    /// segment (and any continued commit or length entry from the same segment).
+    fn seal_segment(&mut self, key: &Arc<str>, extents: &[(ExtentId, u64, u64)]) {
         for &(extent, offset, len) in extents {
-            self.seal(extent, Seal::Run(Location { key: Arc::clone(&key), offset, len }));
+            self.seal(extent, Seal::Run(Location { key: Arc::clone(key), offset, len }));
         }
     }
 
@@ -254,8 +253,8 @@ impl State {
     /// keeps ([`State::lengths`]).
     pub fn named_lengths(&self) -> Lengths {
         let named: HashSet<&str> = self.extents.values().map(|at| &*at.key).collect();
-        let lengths = self.lengths.iter().filter(|(key, _)| named.contains(key.as_str()));
-        lengths.map(|(key, len)| (key.clone(), *len)).collect()
+        let lengths = self.lengths.iter().filter(|(key, _)| named.contains(&***key));
+        lengths.map(|(key, len)| (Arc::clone(key), *len)).collect()
     }
 }
 
@@ -263,9 +262,9 @@ impl<P: Places> State<P> {
     /// Applies `footer`'s segment, the next its head names, its data `len` bytes long.
     pub fn apply(&mut self, footer: &Footer, len: u64) {
         self.through = Some(footer.segment);
-        self.apply_contents(footer.segment, footer.epoch, &footer.contents);
+        let key = self.apply_contents_interned(footer.segment, footer.epoch, &footer.contents);
         if P::TRACK_METADATA {
-            self.lengths.insert(layout::segment(self.cell, footer.segment, footer.epoch), len);
+            self.lengths.insert(key, len);
         }
     }
 
@@ -279,7 +278,16 @@ impl<P: Places> State<P> {
     /// on if it goes on with it; then, after its own, holding those of the commit it goes on with,
     /// if any (TASK-92.41).
     pub fn apply_contents(&mut self, segment: u64, epoch: u64, contents: &Contents) {
-        let key = layout::segment(self.cell, segment, epoch);
+        let _ = self.apply_contents_interned(segment, epoch, contents);
+    }
+
+    fn apply_contents_interned(
+        &mut self,
+        segment: u64,
+        epoch: u64,
+        contents: &Contents,
+    ) -> Arc<str> {
+        let key: Arc<str> = Arc::from(layout::segment(self.cell, segment, epoch));
         match self.begun.take() {
             Some(begun) if contents.ends(begun.commit) => {
                 for (extent, location) in begun.runs {
@@ -312,9 +320,8 @@ impl<P: Places> State<P> {
             self.capacity = contents.capacity;
         }
         if let Some(continued) = &contents.continued {
-            let key_arc: Arc<str> = Arc::from(key.as_str());
             let runs = continued.extents.iter().map(|&(extent, offset, len)| {
-                (extent, Location { key: Arc::clone(&key_arc), offset, len })
+                (extent, Location { key: Arc::clone(&key), offset, len })
             });
             match &mut self.begun {
                 Some(begun) => begun.runs.extend(runs),
@@ -324,6 +331,7 @@ impl<P: Places> State<P> {
                 }
             }
         }
+        key
     }
 }
 
@@ -988,10 +996,12 @@ impl std::ops::Add for Held {
 
 /// The most bytes of the process's heap an entry of a decoded state's map of its extents holds, its
 /// share of the persistent map's nodes and its interned location key (`Arc<str>`, board 2272 /
-/// TASK-472), or of the nodes a change of a map made of another's copies: what [`Held::bytes`]
-/// counts each as. A bound, measured by cladefs's `bench_fork_extent_memory` (TASK-453, 107 bytes
-/// an extent unshared at 32,768 extents), which fails past it.
-pub const ENTRY_BYTES: u64 = 256;
+/// TASK-472), plus any `lengths` entry sharing that key (review 494 #3107), or of the nodes a
+/// change of a map made of another's copies: what [`Held::bytes`] counts each as. A bound, measured
+/// by cladefs's `bench_fork_extent_memory` (107 B/extent at 32,768 extents) and `bucket_cell`'s
+/// `checkpoints_hold_states` (261 B/extent worst case at 1 live extent per segment), which fail
+/// past it.
+pub const ENTRY_BYTES: u64 = 384;
 
 /// The most bytes of the process's heap a run of changes to a map of extents shared with another
 /// copies, past [`ENTRY_BYTES`] for each entry changed: a persistent map's change copies the path
@@ -1941,7 +1951,7 @@ impl Places for KeyReplay {
         self.insert_extent(extent, id);
     }
 
-    fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
+    fn seal_segment(&mut self, key: &Arc<str>, extents: &[(ExtentId, u64, u64)]) {
         if extents.is_empty() {
             return;
         }
@@ -2017,7 +2027,7 @@ async fn checkpoint_live_keys(
     shadowed: &Shadowed,
 ) -> Result<Option<Vec<String>>, Error> {
     if shadowed.is_empty() || footer.keys.is_empty() {
-        return Ok(Some(footer.keys.clone()));
+        return Ok(Some(footer.keys.iter().map(|k| k.to_string()).collect()));
     }
     let mut alive = vec![false; footer.keys.len()];
     let mut remaining = footer.keys.len();
@@ -2096,7 +2106,7 @@ async fn checkpoint_live_keys(
         .keys
         .iter()
         .enumerate()
-        .filter_map(|(idx, k)| alive[idx].then(|| k.clone()))
+        .filter_map(|(idx, k)| alive[idx].then(|| k.to_string()))
         .collect();
     Ok(Some(kept))
 }
@@ -2271,7 +2281,7 @@ async fn attempt_keys_at<B: Bucket>(
             }
             Some((_, cp_footer, _)) => {
                 touched.insert(key);
-                named.extend(cp_footer.keys);
+                named.extend(cp_footer.keys.into_iter().map(|k| k.to_string()));
             }
             None => unread.push(at),
         }
@@ -2324,7 +2334,7 @@ async fn walk_keys<B: Bucket>(
             };
             touched.insert(meta.key.clone());
             if cp_state.through == Some(first) {
-                named.extend(footer.keys);
+                named.extend(footer.keys.into_iter().map(|k| k.to_string()));
                 ats_iter.next();
                 if ats_iter.peek().is_none() {
                     return Ok(());

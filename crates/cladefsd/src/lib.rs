@@ -222,16 +222,76 @@ pub(crate) fn shut_down(listener: std::os::fd::BorrowedFd<'_>) {
 
 /// A listener at `socket`, which only this process's user may connect to (TASK-155): mode 0600
 /// from the moment it is there, whatever the process's umask, rather than open until it is
-/// changed. The daemon's own VM socket and its control socket (TASK-159) are.
+/// changed, strictly exclusive-create (fails with `EEXIST` if anything is at `socket`).
 pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener> {
     bind_given(socket.as_ref(), 0o600, None, None)
+}
+
+/// A daemon-owned Unix socket listener paired with its exclusive `.{name}.lock` file lock
+/// (board 5227 / TASK-727, review 494 #3100/#3101). Field order guarantees `listener` is closed
+/// before `_lock` releases `flock`.
+#[cfg(not(madsim))]
+pub(crate) struct OwnedListener {
+    pub listener: UnixListener,
+    pub _lock: std::fs::File,
+}
+
+/// Binds a daemon-owned socket (VM or control socket) at `socket` with mode `0600`, holding an
+/// exclusive non-blocking `flock` on `.{name}.lock` from before stale-socket cleanup through
+/// publication and listener teardown (board 5227 / TASK-727, review 494 #3100/#3101/#3102/#3110).
+///
+/// - If another live daemon owns `.{name}.lock`, fails immediately with `AlreadyExists` without
+///   probing or touching `socket` (avoiding concurrent-restart unlinks and Darwin's full-backlog
+///   `ECONNREFUSED` ambiguity).
+/// - Otherwise, if an existing non-symlink Unix socket at `socket` refuses connections
+///   (`ECONNREFUSED`, e.g. from a SIGKILLed daemon), unlinks it under the lock and rebinds.
+#[cfg(not(madsim))]
+pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
+    let socket = socket.as_ref();
+    let lock = lock_daemon_socket(socket)?;
+    let listener = bind_given_inner(socket, 0o600, None, None, true)?;
+    Ok(OwnedListener { listener, _lock: lock })
+}
+
+/// Acquires an exclusive non-blocking `flock` on `.{name}.lock` beside `socket`, returning
+/// `AlreadyExists` if another live owner already holds it.
+#[cfg(not(madsim))]
+fn lock_daemon_socket(socket: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".lock");
+    let lock_path = socket.with_file_name(lock_name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    // SAFETY: `file` is a valid open file descriptor owned by this function.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} is already served by a live daemon", socket.display()),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(file)
 }
 
 /// A listener at `socket`, of mode `mode` and given to `uid` and `gid` where given, from the moment
 /// it is there, whatever the process's umask and whatever its other threads do (TASK-159): bound
 /// in a directory beside it that this process's user alone may enter, given its mode and owner
 /// there, and only then linked at `socket`, which fails with `EEXIST` if anything is there already,
-/// as a running daemon's socket. A directory a process stopped mid-way left goes first.
+/// as a running daemon's socket or a one-shot VM memory socket (`ServeMemory`, review 494 #3102).
+/// A directory a process stopped mid-way left goes first.
 ///
 /// Not under a umask set around the bind, which is the process's, all its threads': another
 /// thread's file would take it, and a grant comes while they serve.
@@ -240,6 +300,16 @@ pub(crate) fn bind_given(
     mode: u32,
     uid: Option<u32>,
     gid: Option<u32>,
+) -> std::io::Result<UnixListener> {
+    bind_given_inner(socket, mode, uid, gid, false)
+}
+
+fn bind_given_inner(
+    socket: &Path,
+    mode: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    reclaim_stale: bool,
 ) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -255,18 +325,20 @@ pub(crate) fn bind_given(
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
         match std::fs::hard_link(&bound, socket) {
             Ok(()) => {}
-            Err(err)
-                if err.kind() == std::io::ErrorKind::AlreadyExists && is_stale_socket(socket) =>
-            {
-                // Board 5227 (TASK-727): a dead daemon (e.g. SIGKILL) left a stale socket at
-                // `socket`; probe confirmed no live listener (`ConnectionRefused`), so remove it
-                // and link our freshly bound socket atomically.
-                match std::fs::remove_file(socket) {
-                    Ok(()) => {}
-                    Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(rm) => return Err(rm),
+            Err(err) if reclaim_stale && err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_stale_socket(socket)? {
+                    // Board 5227 (TASK-727): a dead daemon (e.g. SIGKILL) left a stale socket at
+                    // `socket`; probe confirmed no live listener (`ConnectionRefused`), so remove
+                    // it under the daemon socket lock and link our freshly bound socket atomically.
+                    match std::fs::remove_file(socket) {
+                        Ok(()) => {}
+                        Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(rm) => return Err(rm),
+                    }
+                    std::fs::hard_link(&bound, socket)?;
+                } else {
+                    return Err(err);
                 }
-                std::fs::hard_link(&bound, socket)?;
             }
             Err(err) => return Err(err),
         }
@@ -281,28 +353,32 @@ pub(crate) fn bind_given(
     listener
 }
 
-/// Returns true only when `socket` is an existing Unix domain socket with no live listener
-/// (`connect` fails with `ConnectionRefused`), leaving live sockets and non-socket files untouched
-/// (board 5227 / TASK-727). Uses a non-blocking socket so a wedged live listener with a full accept
-/// queue fails fast with `EAGAIN`/`EINPROGRESS` instead of blocking startup.
-fn is_stale_socket(socket: &Path) -> bool {
+/// Returns `Ok(true)` only when `socket` is an existing non-symlink Unix domain socket with no
+/// live listener (`connect` fails with `ConnectionRefused`), or was already removed (`NotFound`),
+/// leaving live sockets and non-socket files untouched (`Ok(false)`) and propagating unexpected
+/// operational errors such as `EMFILE` (board 5227 / TASK-727, review 494 #3110). Uses a
+/// non-blocking socket so a wedged live listener with a full accept queue fails fast instead of
+/// blocking startup.
+fn is_stale_socket(socket: &Path) -> std::io::Result<bool> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::FileTypeExt as _;
-    let Ok(meta) = std::fs::symlink_metadata(socket) else {
-        return false;
+    let meta = match std::fs::symlink_metadata(socket) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err),
     };
     if !meta.file_type().is_socket() {
-        return false;
+        return Ok(false);
     }
     let path_bytes = socket.as_os_str().as_bytes();
     if path_bytes.contains(&0) {
-        return false;
+        return Ok(false);
     }
     // SAFETY: `sockaddr_un` is a plain C struct where all-zero bytes are valid before filling.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if path_bytes.len() >= addr.sun_path.len() {
-        return false;
+        return Ok(false);
     }
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
@@ -315,7 +391,7 @@ fn is_stale_socket(socket: &Path) -> bool {
     // SAFETY: Creates an unconnected AF_UNIX SOCK_STREAM fd immediately wrapped in `OwnedFd`.
     let raw = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
     if raw < 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw` is a newly created valid fd owned exclusively by this function.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -329,7 +405,7 @@ fn is_stale_socket(socket: &Path) -> bool {
             // SAFETY: `fd` is valid and `FD_CLOEXEC` prevents leaking across concurrent execs.
             || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
         {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
     }
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
@@ -339,9 +415,20 @@ fn is_stale_socket(socket: &Path) -> bool {
         libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len)
     };
     if rc == 0 {
-        return false;
+        return Ok(false);
     }
-    std::io::Error::last_os_error().kind() == std::io::ErrorKind::ConnectionRefused
+    let err = std::io::Error::last_os_error();
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => Ok(true),
+        std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ConnectionReset => Ok(false),
+        _ => match err.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EPROTOTYPE) => Ok(false),
+            _ => Err(err),
+        },
+    }
 }
 
 /// Removes the directory `private` that [`bind_given`] binds in, and the socket `bound` in it,

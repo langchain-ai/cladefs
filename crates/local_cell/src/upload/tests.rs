@@ -240,7 +240,10 @@ async fn cells_opened_again_know_their_segments_lengths() {
     let key = bucket_cell::layout::checkpoint(CELL, 2, 1);
     let checkpoint = bucket_cell::bucket::get(&*cell.bucket, &key).await.unwrap().unwrap();
     let lengths = bucket_cell::checkpoint::decode(&checkpoint.bytes).unwrap().lengths;
-    let named = [(segment_key(0), 8 * block), (segment_key(2), block)];
+    let named = [
+        (std::sync::Arc::from(segment_key(0)), 8 * block),
+        (std::sync::Arc::from(segment_key(2)), block),
+    ];
     assert_eq!(lengths, named.into_iter().collect(), "the checkpoint's lengths");
     cell.segment(17..21, &[]).await;
     cell.segment(21..21, &[0, 1, 2, 3, 4, 17, 18, 19]).await;

@@ -641,7 +641,7 @@ mod tests {
     /// side in its order, each a path its writer's map, the bucket's layer's shared, copies as it
     /// removes or places them anew; its own entries, acknowledged, one more; and as many as copy
     /// the map whole at most: 1,000 entries, of [`ENTRY_BYTES`] bytes, `1000 * ENTRY_BYTES / RUN_BYTES`
-    /// runs of 4 KiB (62 with `ENTRY_BYTES = 256`).
+    /// runs of 4 KiB (93 with `ENTRY_BYTES = 384`).
     #[test]
     fn cells_count_the_runs_their_writers_change() {
         let base: bucket_cell::recovery::Extents =

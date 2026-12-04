@@ -1086,9 +1086,17 @@ impl OpenCell {
         self.read_cached(extent, offset, data).await
     }
 
-    /// The cell whose extents the guest mints, by its ID, in its cell.
+    /// The cell whose extents the guest mints, by its ID, in its cell (lock-free, review 494
+    /// #3103).
     pub fn cell(&self) -> CellId {
-        self.local.description().cell
+        self.local.cell()
+    }
+
+    /// Holds the underlying `LocalCell::state` lock for tests verifying lock-free metrics paths
+    /// (review 494 #3103).
+    #[cfg(feature = "tests-kms")]
+    pub fn hold_state_for_test(&self) -> impl Drop + '_ {
+        self.local.hold_state_for_test()
     }
 
     /// The initial taking's holder ID of this open cell's bucket uploader, if any (review 444

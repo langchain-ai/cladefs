@@ -1711,7 +1711,7 @@ impl<D: Dir> LocalCell<D> {
             replay
         };
         let punch_pins = dir.punch_pins();
-        let snapshot = Arc::new(StateSnapshot::new(queue.bytes() + segments.open_bytes()));
+        let snapshot = Arc::new(StateSnapshot::new(queue.bytes() + segments.open_bytes(), epoch));
         LocalCell {
             dir,
             block_size,
@@ -2277,6 +2277,17 @@ impl<D: Dir> LocalCell<D> {
     /// TASK-400).
     pub fn held_parts(&self) -> &Arc<HeldParts> {
         &self.held
+    }
+
+    /// The cell's immutable ID, read without acquiring `LocalCell::state` (review 494 #3103).
+    pub fn cell(&self) -> CellId {
+        self.cell
+    }
+
+    /// Holds `LocalCell::state` for tests verifying lock-free metrics paths (review 494 #3103).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_state_for_test(&self) -> impl Drop + '_ {
+        self.lock()
     }
 
     /// The cell, as its user sees it.
@@ -3198,9 +3209,7 @@ impl<D: Dir> LocalCell<D> {
     /// snapshot updated on every state lock release so `/metrics` scrapes never block behind
     /// commits holding `LocalCell::state` (board 7416).
     pub fn granted(&self) -> Result<Option<u64>, Error> {
-        if self.snapshot.failed.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = self.state()?;
-        }
+        self.snapshot.check_whole()?;
         let ceiling = self.snapshot.granted.load(std::sync::atomic::Ordering::Acquire);
         Ok((ceiling > 0).then_some(ceiling))
     }
@@ -6036,9 +6045,7 @@ impl<D: Dir> LocalCell<D> {
     /// lock-free snapshot updated on every state lock release so `/metrics` scrapes and lag checks
     /// never block behind commits holding `LocalCell::state` (board 7416).
     pub fn wal_bytes(&self) -> Result<u64, Error> {
-        if self.snapshot.failed.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = self.state()?;
-        }
+        self.snapshot.check_whole()?;
         Ok(self.snapshot.wal_bytes.load(std::sync::atomic::Ordering::Acquire))
     }
 
@@ -6130,9 +6137,11 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
-    /// The number of the last commit.
+    /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494
+    /// #3103/#3104).
     pub fn last_commit(&self) -> Result<u64, Error> {
-        Ok(self.state()?.epoch)
+        self.snapshot.check_whole()?;
+        Ok(self.snapshot.epoch.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -7430,9 +7439,10 @@ mod tests {
         reopened.close().await.unwrap();
     }
 
-    /// Board 7416: `wal_bytes()` and `granted()` (scraped by `cladefsd` `/metrics`) read lock-free
-    /// snapshots updated on every `Locked` release so scrapes never block while a commit holds
-    /// `LocalCell::state` across slow disk I/O.
+    /// Board 7416 (review 494 #3103/#3104): `cell()`, `wal_bytes()`, `granted()`, and
+    /// `last_commit()` (scraped by `cladefsd` `/metrics` and `Uploader::status`) read lock-free
+    /// fields/snapshots updated on every `Locked` release so scrapes never block while a commit
+    /// holds `LocalCell::state` across slow disk I/O — including after a permanent cell failure.
     #[tokio::test]
     async fn wal_bytes_and_granted_do_not_block_on_state_lock() {
         let cell_id = CellId { tenant: 7, id: 7416 };
@@ -7444,18 +7454,38 @@ mod tests {
         cell.write(ext, 0, &vec![0xab; 8192]).await.unwrap();
         cell.commit(None).await.unwrap();
         cell.grant(64 * 1024).unwrap();
+        assert_eq!(cell.cell(), cell_id);
         assert_eq!(cell.wal_bytes().unwrap(), 8192);
         assert_eq!(cell.granted().unwrap(), Some(64 * 1024));
+        assert_eq!(cell.last_commit().unwrap(), 1);
 
-        // Hold `LocalCell::state` on the current thread: if either `wal_bytes()` or `granted()`
-        // attempted to lock `self.state`, `SharedLock` would immediately panic/deadlock.
+        // Hold `LocalCell::state` on the current thread: if any of these attempted to lock
+        // `self.state`, `SharedLock` would immediately panic/deadlock.
         let _guard = cell.lock();
+        assert_eq!(cell.cell(), cell_id);
         assert_eq!(cell.wal_bytes().unwrap(), 8192);
         assert_eq!(cell.granted().unwrap(), Some(64 * 1024));
+        assert_eq!(cell.last_commit().unwrap(), 1);
         drop(_guard);
 
         cell.grant(0).unwrap();
         assert_eq!(cell.granted().unwrap(), None);
+
+        // After a permanent failure, readers still return the failure cause without locking state.
+        {
+            let mut state = cell.lock();
+            state.fail(&anyhow::anyhow!("injected disk failure"));
+        }
+        let _guard = cell.lock();
+        for err in [
+            cell.wal_bytes().unwrap_err(),
+            cell.granted().unwrap_err(),
+            cell.last_commit().unwrap_err(),
+        ] {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("the extent store failed: injected disk failure"), "{msg}");
+        }
+        drop(_guard);
         cell.close().await.unwrap();
     }
 }

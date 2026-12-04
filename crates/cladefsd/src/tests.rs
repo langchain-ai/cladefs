@@ -8369,10 +8369,12 @@ fn sockets_are_not_bound_over_another() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
-/// Board 5227 (TASK-727): a daemon starting over sockets a dead daemon (SIGKILL) left behind
-/// probes them with `connect`, sees `ConnectionRefused`, unlinks them, and binds cleanly for both
-/// the VM socket and the control socket (`<socket>.control`), while refusing live sockets and
-/// non-socket files with `EEXIST`.
+/// Board 5227 (TASK-727, review 494 #3100/#3101/#3102/#3110): a daemon starting over sockets a
+/// dead daemon (SIGKILL) left behind reclaims them under exclusive `.lock` ownership for both the
+/// VM socket and the control socket (`<socket>.control`), refuses live sockets without sending
+/// probe connections, serializes concurrent restarts so the winning listener is never unlinked,
+/// leaves `bind_given` strictly exclusive (never probing one-shot `ServeMemory` listeners), and
+/// leaves regular files and symlinks untouched.
 #[test]
 fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -8380,36 +8382,89 @@ fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused()
     let control_socket = dir.path().join("cladefsd.sock.control");
 
     for path in [&vm_socket, &control_socket] {
-        let listener = crate::bind_owner_only(path).unwrap();
-        // Live listener: binding again fails with EEXIST and leaves the live listener serving.
-        let err = crate::bind_owner_only(path).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        UnixStream::connect(path).unwrap();
+        let bound = crate::bind_daemon_socket(path).unwrap();
+        bound.listener.set_nonblocking(true).unwrap();
 
-        // Simulate SIGKILL: drop the listener without removing the socket file on disk.
-        drop(listener);
+        // Live listener: binding again fails immediately with EEXIST via `.lock` WITHOUT sending
+        // any probe connection to the live listener.
+        let err = crate::bind_daemon_socket(path).err().expect("live socket must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            bound.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "live daemon socket must not receive a probe connection"
+        );
+        let _conn = UnixStream::connect(path).unwrap();
+
+        // Simulate SIGKILL: drop listener and lock without removing the socket file on disk.
+        drop(bound);
         assert_eq!(
             UnixStream::connect(path).unwrap_err().kind(),
             std::io::ErrorKind::ConnectionRefused
         );
 
-        // Restarting at the same socket path rebinds cleanly and accepts connections.
-        let rebound = crate::bind_owner_only(path).unwrap();
+        // Concurrent restarts racing over the stale socket: exactly one wins, the rest fail with
+        // AlreadyExists, and the winning listener remains reachable at `path`.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let winners: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        crate::bind_daemon_socket(path)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ok = Vec::new();
+        for res in winners {
+            match res {
+                Ok(owned) => ok.push(owned),
+                Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists),
+            }
+        }
+        assert_eq!(ok.len(), 1, "exactly one concurrent restart must win");
         UnixStream::connect(path).unwrap();
-        drop(rebound);
+        drop(ok);
     }
+
+    // Legacy socket (no `.lock` file): live listener is refused; dead socket is reclaimed.
+    let legacy = dir.path().join("legacy.sock");
+    let legacy_live = UnixListener::bind(&legacy).unwrap();
+    let err = crate::bind_daemon_socket(&legacy).err().expect("legacy live socket must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    drop(legacy_live);
+    let reclaimed = crate::bind_daemon_socket(&legacy).unwrap();
+    UnixStream::connect(&legacy).unwrap();
+    drop(reclaimed);
+
+    // `bind_given` (`ServeMemory` / one-shot per-VM socket path) is strictly exclusive-create and
+    // never probes an existing live listener (review 494 #3102).
+    let memory_sock = dir.path().join("mem.sock");
+    let mem_listener = crate::bind_given(&memory_sock, 0o600, None, None).unwrap();
+    mem_listener.set_nonblocking(true).unwrap();
+    let err = crate::bind_given(&memory_sock, 0o600, None, None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        mem_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "bind_given must not probe-connect a live ServeMemory listener"
+    );
+    drop(mem_listener);
 
     // A regular file at the socket path is never treated as a stale socket.
     let regular = dir.path().join("not-a-socket");
     std::fs::write(&regular, b"keep").unwrap();
-    let err = crate::bind_owner_only(&regular).unwrap_err();
+    let err = crate::bind_daemon_socket(&regular).err().expect("regular file must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
 
     // A symlink pointing to a stale socket is never unlinked either (`symlink_metadata`).
     let link = dir.path().join("link.sock");
     std::os::unix::fs::symlink(&vm_socket, &link).unwrap();
-    let err = crate::bind_owner_only(&link).unwrap_err();
+    let err = crate::bind_daemon_socket(&link).err().expect("symlink must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read_link(&link).unwrap(), vm_socket);
 }

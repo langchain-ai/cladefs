@@ -485,11 +485,13 @@ impl Daemon {
         };
         let stop =
             server::StopAccepting::new().context("making stop pipe for VM socket listener")?;
-        let listener = crate::bind_owner_only(socket)
+        let bound = crate::bind_daemon_socket(socket)
             .with_context(|| format!("listening at {}", socket.display()))?;
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
+            let crate::OwnedListener { listener, _lock } = bound;
             server::serve_default_guarded(&serving, listener, stop, accepting);
+            drop(_lock);
         })?;
         Ok(())
     }

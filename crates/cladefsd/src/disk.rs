@@ -523,80 +523,84 @@ fn govern_disks(
 pub(super) fn host_disks_on(
     daemon: &Daemon,
 ) -> Vec<(&'static str, &'static str, Vec<(String, u64)>)> {
-    type Gauge = (&'static str, &'static str, fn(&HostDisk, &host_disk::Sample) -> u64);
+    type Gauge =
+        (&'static str, &'static str, fn(&HostDisk, Option<&host_disk::Sample>) -> Option<u64>);
     let gauges: [Gauge; 16] = [
-        ("cladefsd_host_disk_size_bytes", "A disk's filesystem's size.", |_, sample| sample.size),
+        ("cladefsd_host_disk_size_bytes", "A disk's filesystem's size.", |_, sample| {
+            sample.map(|s| s.size)
+        }),
         ("cladefsd_host_disk_free_bytes", "What a disk's filesystem has free.", |_, sample| {
-            sample.free
+            sample.map(|s| s.free)
         }),
         (
             "cladefsd_host_disk_headroom_bytes",
             "What the disk governor leaves free of a disk.",
-            |disk, _| disk.headroom(),
+            |disk, _| Some(disk.headroom()),
         ),
         (
             "cladefsd_host_disk_allowance_bytes",
             "What the disk governor allows the daemon on a disk.",
-            |disk, _| disk.allowance(),
+            |disk, _| Some(disk.allowance()),
         ),
         (
             "cladefsd_host_disk_cap_bytes",
             "Configured per-disk hard byte cap (0 if uncapped).",
-            |disk, _| disk.cap().unwrap_or(0),
+            |disk, _| Some(disk.cap().unwrap_or(0)),
         ),
         (
             "cladefsd_host_disk_cache_cap_bytes",
             "Configured per-disk part-cache byte cap (0 if uncapped).",
-            |disk, _| disk.cache_cap().unwrap_or(0),
+            |disk, _| Some(disk.cache_cap().unwrap_or(0)),
         ),
         ("cladefsd_host_disk_stores_bytes", "What the cells on a disk take.", |disk, _| {
-            disk.cells.bytes()
+            Some(disk.cells.bytes())
         }),
         (
             "cladefsd_host_disk_unframed_bytes",
             "Of that, their files whose framing is to come.",
-            |disk, _| disk.cells.unframed(),
+            |disk, _| Some(disk.cells.unframed()),
         ),
         (
             "cladefsd_host_disk_reserved_bytes",
             "What the cells' own work on a disk may still add.",
-            |disk, _| disk.cells.reserved(),
+            |disk, _| Some(disk.cells.reserved()),
         ),
         ("cladefsd_host_disk_pledged_bytes", "What writes admitted on a disk hold.", |disk, _| {
-            disk.cells.pledged()
+            Some(disk.cells.pledged())
         }),
         ("cladefsd_host_disk_cache_bytes", "What the part cache keeps on a disk.", |disk, _| {
-            disk.cache.get()
+            Some(disk.cache.get())
         }),
         (
             "cladefsd_host_disk_spare_bytes",
             "What the cells on a disk leave of its allowance.",
-            |disk, _| disk.allowance().saturating_sub(disk.cells.charged()),
+            |disk, _| Some(disk.allowance().saturating_sub(disk.cells.charged())),
         ),
         (
             "cladefsd_host_disk_other_bytes",
             "What a disk's filesystem holds that the daemon counts as none of its own.",
-            |disk, sample| sample.used.saturating_sub(disk.held()),
+            |disk, sample| sample.map(|s| s.used.saturating_sub(disk.held())),
         ),
         ("cladefsd_host_disk_pressure", "Whether a disk is under pressure: 1 if so.", |disk, _| {
-            u64::from(disk.under_pressure())
+            Some(u64::from(disk.under_pressure()))
         }),
         (
             "cladefsd_host_disk_state",
             "Disk runtime health state (0=online, 1=suspect, 2=offline, 3=returning).",
-            |disk, _| u64::from(disk.health().as_u8()),
+            |disk, _| Some(u64::from(disk.health().as_u8())),
         ),
         (
             "cladefsd_host_disk_placement",
             "Disk placement policy (0=read_write, 1=drain, 2=read_only).",
-            |disk, _| u64::from(disk.placement().as_u8()),
+            |disk, _| Some(u64::from(disk.placement().as_u8())),
         ),
     ];
     let sampled: Vec<_> = (HostDisk::all_on(daemon.host.bucket_host()).into_iter())
         .filter_map(|disk| {
-            // Board 7416: use the cached sample so `/metrics` scrapes never block on `statvfs`
-            // against a saturated filesystem; a disk unsampled falls back to sampling once.
-            let sample = disk.cached_sample().ok()?;
+            // Board 7416 (review 494 #3105): use only the governor-published cached sample so
+            // `/metrics` scrapes never block on `statvfs`; unavailable space gauges are omitted
+            // while atomic counter/health gauges stay visible.
+            let sample = disk.cached_sample();
             let dev = disk.dev()?;
             let device =
                 format!("{}:{}", libc::major(dev as libc::dev_t), libc::minor(dev as libc::dev_t));
@@ -605,9 +609,13 @@ pub(super) fn host_disks_on(
         .collect();
     (gauges.into_iter())
         .map(|(name, help, of)| {
-            let values =
-                sampled.iter().map(|(device, disk, sample)| (device.clone(), of(disk, sample)));
-            (name, help, values.collect())
+            let values = sampled
+                .iter()
+                .filter_map(|(device, disk, sample)| {
+                    of(disk, sample.as_ref()).map(|v| (device.clone(), v))
+                })
+                .collect();
+            (name, help, values)
         })
         .collect()
 }
