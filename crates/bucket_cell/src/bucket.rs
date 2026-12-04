@@ -770,7 +770,28 @@ pub(crate) async fn delete_tracked(
 ) -> Result<(), Refused> {
     let mut failures = 0;
     loop {
-        match bucket.delete(key).await {
+        #[cfg(feature = "full")]
+        let attempt = {
+            let http_ambiguous = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Sync any HTTP-layer ambiguity into `ambiguous` even if this future is dropped or
+            // cancelled mid-retry (review 479 #3029).
+            struct SyncOnDrop<'a> {
+                src: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                dst: &'a std::sync::atomic::AtomicBool,
+            }
+            impl Drop for SyncOnDrop<'_> {
+                fn drop(&mut self) {
+                    if self.src.load(std::sync::atomic::Ordering::Acquire) {
+                        self.dst.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            let _sync = SyncOnDrop { src: std::sync::Arc::clone(&http_ambiguous), dst: ambiguous };
+            crate::client::tracking_delete_ambiguity(http_ambiguous, bucket.delete(key)).await
+        };
+        #[cfg(not(feature = "full"))]
+        let attempt = bucket.delete(key).await;
+        match attempt {
             Ok(()) => return Ok(()),
             Err(error) => {
                 ambiguous.store(true, std::sync::atomic::Ordering::Release);

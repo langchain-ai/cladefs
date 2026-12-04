@@ -115,6 +115,25 @@ tokio::task_local! {
     /// The write-offset header of the append [`appending`] runs: what its PUT requests carry
     /// (doc-29).
     static APPEND: AppendHeader;
+
+    /// Ambiguity flag for an active tracked bucket DELETE (`crate::bucket::delete_tracked`): set
+    /// whenever any HTTP attempt to the bucket fails (transport/stall error, non-2xx/404 status,
+    /// or response body read error) so internal `object_store` SDK retries (e.g. S3
+    /// `bulk_delete_request` retrying a 504) never hide an ambiguous attempt (review 479 #3029).
+    static TRACKED_DELETE_AMBIGUOUS: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// cladefs: runs `fut` while marking `ambiguous` if any HTTP request to the bucket through
+/// [`Connector`] fails, stalls, or returns a non-2xx/404 response (review 479 #3029).
+pub(crate) async fn tracking_delete_ambiguity<T>(
+    ambiguous: Arc<std::sync::atomic::AtomicBool>,
+    fut: impl Future<Output = T>,
+) -> T {
+    TRACKED_DELETE_AMBIGUOUS.scope(ambiguous, fut).await
+}
+
+fn note_tracked_delete_ambiguous() {
+    let _ = TRACKED_DELETE_AMBIGUOUS.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
 /// cladefs: runs `put`, an append PUT through a [`Connector`]'s client of the object at `path`,
@@ -609,15 +628,35 @@ impl object_store::client::HttpService for Watched {
         let response = std::pin::pin!(self.client.execute(sent));
         let stalls = std::pin::pin!(progress.stalls(self.stall));
         let response = match futures::future::select(response, stalls).await {
-            Either::Left((response, _)) => response.map_err(http_error)?,
-            Either::Right(((), _)) => return Err(stalled(self.stall)),
+            Either::Left((Ok(response), _)) => response,
+            Either::Left((Err(err), _)) => {
+                if dated {
+                    note_tracked_delete_ambiguous();
+                }
+                return Err(http_error(err));
+            }
+            Either::Right(((), _)) => {
+                if dated {
+                    note_tracked_delete_ambiguous();
+                }
+                return Err(stalled(self.stall));
+            }
         };
+        if dated
+            && !response.status().is_success()
+            && response.status() != reqwest::StatusCode::NOT_FOUND
+        {
+            note_tracked_delete_ambiguous();
+        }
         // As it arrived, headers read: a failure's response is dated as well as any.
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
         }
+        let tracked_ambiguous =
+            if dated { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let (parts, body) = hyper::Response::<reqwest::Body>::from(response).into_parts();
-        let body = Receiving { body, stall: self.stall, waiting: None };
+        let body =
+            Receiving { body, stall: self.stall, waiting: None, ambiguous: tracked_ambiguous };
         Ok(HttpResponse::from_parts(parts, HttpResponseBody::new(body)))
     }
 }
@@ -747,6 +786,8 @@ struct Receiving {
     stall: Duration,
     /// Since the read waiting began, if one is waiting.
     waiting: Option<Pin<Box<Sleep>>>,
+    /// Set if reading a tracked bucket DELETE response body fails or stalls (review 479 #3029).
+    ambiguous: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Body for Receiving {
@@ -760,12 +801,22 @@ impl Body for Receiving {
         let this = &mut *self;
         if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
             this.waiting = None;
-            return Poll::Ready(frame.map(|frame| frame.map_err(http_error)));
+            return Poll::Ready(frame.map(|frame| {
+                frame.map_err(|err| {
+                    if let Some(flag) = &this.ambiguous {
+                        flag.store(true, Ordering::Release);
+                    }
+                    http_error(err)
+                })
+            }));
         }
         let stall = this.stall;
         let waiting = this.waiting.get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
         ready!(waiting.as_mut().poll(cx));
         this.waiting = None;
+        if let Some(flag) = &this.ambiguous {
+            flag.store(true, Ordering::Release);
+        }
         Poll::Ready(Some(Err(stalled(stall))))
     }
 
@@ -856,7 +907,12 @@ mod tests {
     fn responses_stall_once_nothing_came_for_the_stall_time() {
         runtime().block_on(async {
             let stall = Duration::from_secs(30);
-            let mut body = Receiving { body: reqwest::Body::wrap(Never), stall, waiting: None };
+            let mut body = Receiving {
+                body: reqwest::Body::wrap(Never),
+                stall,
+                waiting: None,
+                ambiguous: None,
+            };
             let start = Instant::now();
             let error = body.frame().await.unwrap().unwrap_err();
             assert_eq!(start.elapsed(), stall);
@@ -929,6 +985,136 @@ mod tests {
             let err = replacement.await.err().expect("stopped error");
             assert!(err.to_string().contains("stopped"), "{err}");
             drop(live);
+        });
+    }
+
+    /// Review 479 #3029: an internal S3 `object_store` retry after an HTTP 504 on
+    /// `bulk_delete_request` must still surface `ambiguous == true` to `bucket::delete_tracked`,
+    /// whereas a clean first-attempt HTTP 200 leaves `ambiguous == false`.
+    #[test]
+    fn tracked_delete_detects_internal_s3_504_retry() {
+        use http_body_util::Full;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let reqs_srv = Arc::clone(&requests);
+            let fail_srv = Arc::clone(&fail_first);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let reqs = Arc::clone(&reqs_srv);
+                    let fail = Arc::clone(&fail_srv);
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let reqs = Arc::clone(&reqs);
+                            let fail = Arc::clone(&fail);
+                            async move {
+                                let method = req.method().clone();
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                reqs.fetch_add(1, Ordering::AcqRel);
+                                let resp = if fail.swap(false, Ordering::AcqRel) {
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::GATEWAY_TIMEOUT)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                } else if method == hyper::Method::POST {
+                                    let req_text = String::from_utf8_lossy(&body_bytes);
+                                    let mut xml = String::from(
+                                        r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult>"#,
+                                    );
+                                    for key in req_text.split("<Key>").skip(1) {
+                                        if let Some((key, _)) = key.split_once("</Key>") {
+                                            xml.push_str(&format!(
+                                                "<Deleted><Key>{key}</Key></Deleted>"
+                                            ));
+                                        }
+                                    }
+                                    xml.push_str("</DeleteResult>");
+                                    hyper::Response::new(Full::new(Bytes::from(xml)))
+                                } else {
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::NO_CONTENT)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        },
+                    );
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let retry = object_store::RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(5),
+                backoff: object_store::BackoffConfig {
+                    init_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    base: 2.0,
+                },
+            };
+            let s3 = object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(format!("http://{addr}"))
+                .with_bucket_name("test-bucket")
+                .with_region("us-east-1")
+                .with_skip_signature(true)
+                .with_virtual_hosted_style_request(false)
+                .with_retry(retry)
+                .with_client_options(Client::DEFAULT.options().with_allow_http(true))
+                .with_http_connector(Connector {
+                    client: Client::DEFAULT,
+                    clock: Arc::new(crate::clock::Served::default()),
+                    bucket: "test-bucket".to_owned(),
+                })
+                .build()
+                .unwrap();
+            let bucket = crate::object_bucket::ObjectBucket::new(Arc::new(s3), "");
+
+            // 1. First HTTP attempt returns 504; SDK retries internally and returns Ok(()),
+            //    yet `ambiguous` MUST be set to true.
+            let ambiguous1 = std::sync::atomic::AtomicBool::new(false);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::bucket::delete_tracked(&bucket, "ref-1", &ambiguous1),
+            )
+            .await
+            .expect("delete_tracked timed out")
+            .unwrap();
+            assert!(
+                ambiguous1.load(Ordering::Acquire),
+                "internal S3 504 retry must set delete_tracked ambiguity flag"
+            );
+            assert_eq!(requests.load(Ordering::Acquire), 2);
+
+            // 2. Clean first-attempt HTTP 200 leaves `ambiguous == false`.
+            let ambiguous2 = std::sync::atomic::AtomicBool::new(false);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::bucket::delete_tracked(&bucket, "ref-2", &ambiguous2),
+            )
+            .await
+            .expect("clean delete_tracked timed out")
+            .unwrap();
+            assert!(
+                !ambiguous2.load(Ordering::Acquire),
+                "clean first-attempt HTTP 200 delete must leave ambiguity flag false"
+            );
+            assert_eq!(requests.load(Ordering::Acquire), 3);
+
+            server.abort();
         });
     }
 }

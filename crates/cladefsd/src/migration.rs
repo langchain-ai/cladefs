@@ -1938,7 +1938,30 @@ async fn let_go(
     }
     cladefs_core::faults::crashpoint!("migration::let_go");
     release(daemon, peer, *migration).await;
-    let retired = host.retire_reference(entry).await;
+    // Track per-attempt remote DELETE ambiguity (and mid-flight cancellation) so a returning cell
+    // cannot reuse the same bucket reference key after an ambiguous/retried `let_go` DELETE
+    // (review 479 #3030).
+    let ambiguous = std::sync::atomic::AtomicBool::new(false);
+    struct TaintOnDrop<'a> {
+        daemon: &'a Daemon,
+        ref_key: Option<(CellId, CellId, u64, String)>,
+    }
+    impl Drop for TaintOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(ref_key) = self.ref_key.take() {
+                self.daemon.migrations.tainted_refs.lock().unwrap().insert(ref_key);
+            }
+        }
+    }
+    let mut taint = TaintOnDrop {
+        daemon,
+        ref_key: Some((child, entry.origin.parent, entry.origin.at, entry.bucket.clone())),
+    };
+    let retired = host.retire_reference_tracked(entry, &ambiguous).await;
+    if retired.is_ok() && !ambiguous.load(std::sync::atomic::Ordering::Acquire) {
+        taint.ref_key = None;
+    }
+    drop(taint);
     let journal = host.clone();
     let retired = crate::cells::blocking(move || {
         let retired = retired.and_then(|()| journal.forget(child));
@@ -2698,7 +2721,34 @@ pub(super) mod target {
                 let older_id = *older;
                 let older_path = found.path.clone();
                 let older_staged = staging(&older_path, older_id);
-                let retired_now = supersede(&daemon, &host, found, origin, &bucket).await?;
+                let retired_now = match supersede(&daemon, &host, found, origin, &bucket).await {
+                    Ok(retired_now) => retired_now,
+                    Err(err) => {
+                        // Review 479 #3031: if `retire` unlinked the old journal entry and then
+                        // failed syncing the journal directory, the reaper can no longer enumerate
+                        // it. Publish the superseded outcome and remove its staging directory once
+                        // the old entry is confirmed absent (and not still actively retiring in
+                        // the background), while preserving the durability error for `Prepare`.
+                        if !daemon.migrations.is_retiring(child)
+                            && matches!(
+                                local_cell::upload::blocking(|| host.entry(child)),
+                                Ok(None)
+                            )
+                        {
+                            forget(&daemon, older_id);
+                            daemon.migrations.note_incoming_superseded(child, older_id);
+                            if let Err(drop_err) = local_cell::upload::blocking(|| {
+                                drop_staged(daemon.host.local(), &older_staged)
+                            }) {
+                                log::warn!(
+                                    "cladefsd: dropping {}, superseded: {drop_err}",
+                                    older_staged.display()
+                                );
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 if retired_now {
                     // `retire` already durably removed the old journal entry: publish the
                     // superseded terminal outcome and remove its staging directory immediately so
@@ -2955,16 +3005,26 @@ pub(super) mod target {
             if remote.is_err() || ambiguous.load(std::sync::atomic::Ordering::Acquire) {
                 daemon_bg.migrations.tainted_refs.lock().unwrap().insert(ref_key);
             }
+            let remote_ok = remote.is_ok();
             let retired = match remote {
                 Ok(()) => local_cell::upload::blocking(|| host_bg.forget(entry_bg.child)),
                 Err(err) => Err(err),
             };
-            if let Err(Ok(())) = tx.send(retired)
+            let entry_gone = retired.is_ok()
+                || (remote_ok
+                    && matches!(
+                        local_cell::upload::blocking(|| host_bg.entry(entry_bg.child)),
+                        Ok(None)
+                    ));
+            let caller_dropped = tx.send(retired).is_err();
+            if caller_dropped
+                && entry_gone
                 && let Some((migration, _)) = entry_bg.receiving()
             {
-                // The caller already timed out before retirement completed: finish bookkeeping
-                // and clean up the orphaned staging directory while still holding `_guard`
-                // (review 473 #2986, #2987).
+                // The caller already timed out before retirement completed and the journal entry
+                // is gone (even if `sync_dir` failed after unlink): finish bookkeeping and clean
+                // up the orphaned staging directory while still holding `_guard` (review 473
+                // #2986, #2987, review 479 #3031).
                 if matches!(kind, RetireKind::Supersede) {
                     forget(&daemon_bg, migration);
                     daemon_bg.migrations.note_incoming_superseded(child, migration);
@@ -8421,6 +8481,45 @@ pub(super) mod target {
                     local_cell::upload::blocking(|| host.entry(child_b)).unwrap().is_none(),
                     "reap_idle must still reap other idle children when one child is fenced"
                 );
+
+                // 5. `let_go` for a `HandedOver` entry whose remote DELETE suffers an ambiguous
+                //    retry must also taint `(child, origin.parent, origin.at, bucket)` so a
+                //    returning `Prepare` is refused (review 479 #3030).
+                let child_e = CellId { tenant: 7, id: 29855 };
+                let entry_e = Entry {
+                    child: child_e,
+                    path: dir.path().join("cell-e-absent"),
+                    origin,
+                    bucket: bucket_url.to_owned(),
+                    epoch: 1,
+                    migrating: Some(Migrating::HandedOver {
+                        id: 0x301,
+                        peer: "http://127.0.0.1:1".to_owned(),
+                    }),
+                };
+                local_cell::upload::blocking(|| host.note(&entry_e)).unwrap();
+                fail_remaining.store(1, Ordering::Release);
+                super::super::let_go(&daemon, &host, &entry_e)
+                    .await
+                    .expect("let_go succeeds after single DELETE retry");
+                assert!(
+                    daemon.migrations.is_ref_tainted(child_e, origin, bucket_url),
+                    "ambiguous retry in let_go must taint reference key"
+                );
+                let returning_err = super::super::target::take(
+                    Arc::clone(&daemon),
+                    super::super::target::Prepare {
+                        migration: 0x302,
+                        child: child_e,
+                        origin,
+                        bucket: bucket_url.to_owned(),
+                        path: dir.path().join("cell-e-return"),
+                        epoch: 2,
+                    },
+                )
+                .await
+                .expect_err("returning cell Prepare must be refused after ambiguous let_go DELETE");
+                assert_eq!(returning_err.code(), tonic::Code::Unavailable, "{returning_err:?}");
             });
         }
     }
