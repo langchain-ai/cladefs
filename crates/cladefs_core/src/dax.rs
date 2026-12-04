@@ -1232,19 +1232,7 @@ impl Window {
                         let mapped = left.min(source.brought_in_with(src_page));
                         ResolveStep::Direct { source, src_page, mapped }
                     }
-                    HostPagePlan::Composed(slices) => {
-                        match read_composed_slices(&slices, self.arena)? {
-                            Some((buf, deps, arena)) => {
-                                if let Ok(slab) = self.slabs.alloc(arena, 1, crate::slabs::Wait::No)
-                                {
-                                    self.install_composed(&mut state, offset, slab, &buf, deps)?;
-                                    return Ok(waited);
-                                }
-                                ResolveStep::Compose { slices, ready: Some((buf, deps, arena)) }
-                            }
-                            None => ResolveStep::Compose { slices, ready: None },
-                        }
-                    }
+                    HostPagePlan::Composed(slices) => ResolveStep::Compose { slices },
                 }
             };
             match step {
@@ -1267,8 +1255,10 @@ impl Window {
                         }
                     }
                 }
-                ResolveStep::Compose { slices, ready } => {
-                    let (buf, deps, arena) = match ready {
+                ResolveStep::Compose { slices } => {
+                    // Board 11685: keep all composed-page `pread`, allocation, and `pwrite` work
+                    // outside `Window::state` so concurrent faults and evictions are not blocked.
+                    let (buf, deps, arena) = match read_composed_slices(&slices, self.arena)? {
                         Some(composed) => composed,
                         None => {
                             let (composed, slice_waited) =
@@ -1277,7 +1267,14 @@ impl Window {
                             composed
                         }
                     };
-                    let slab = self.cache.alloc_composed(arena).await?;
+                    let slab = match self.slabs.alloc(arena, 1, crate::slabs::Wait::No) {
+                        Ok(slab) => slab,
+                        Err(_) => self.cache.alloc_composed(arena).await?,
+                    };
+                    if let Err(err) = slab.write(0, &buf) {
+                        log::error!("cladefs: writing composed DAX page at {offset:#x}: {err}");
+                        return Err(Errno::EIO);
+                    }
                     let mut state = self.state.with(Mutex::lock);
                     if state.has_pte(offset) {
                         drop(state);
@@ -1294,7 +1291,7 @@ impl Window {
                             drop(slab);
                             return Err(Errno::EACCES);
                         }
-                        self.install_composed(&mut state, offset, slab, &buf, deps)?;
+                        self.install_composed(&mut state, offset, slab, deps);
                         return Ok(waited);
                     }
                     drop(state);
@@ -1304,21 +1301,16 @@ impl Window {
         }
     }
 
-    /// Writes `buf` into `slab`, stages it to the VM process if any, records the composed host page
-    /// at `offset` in `state`, and maps it in the second stage.
+    /// Stages an already-populated composed `slab` to the VM process if any, records the composed
+    /// host page at `offset` in `state`, and maps it in the second stage.
     fn install_composed(
         &self,
         state: &mut WindowState,
         offset: u64,
         slab: PartSlab,
-        buf: &[u8],
         deps: Vec<(usize, PhysLocation)>,
-    ) -> Result<()> {
+    ) {
         let ps = page_size();
-        if let Err(err) = slab.write(0, buf) {
-            log::error!("cladefs: writing composed DAX page at {offset:#x}: {err}");
-            return Err(Errno::EIO);
-        }
         if let Some(vm) = self.stage().and_then(|stage| stage.vm_process()) {
             slab.stage_to(vm);
         }
@@ -1328,7 +1320,59 @@ impl Window {
         state.insert_composed(offset, ComposedPage { slab, deps, touch });
         state.insert_run(offset, phys, ps, true);
         self.map_runs(&[(offset, phys, ps)]);
-        Ok(())
+    }
+
+    /// Best-effort eager composition for host pages collected while mapping: runs `pread`,
+    /// allocation, and `pwrite` outside `Window::state`, then re-validates each page's mapping
+    /// plan and revocation state under `Window::state` before publishing (board 11685).
+    fn install_eager_composed(&self, pending: BTreeMap<u64, Vec<ComposeSlice>>) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut ready = Vec::with_capacity(pending.len());
+        for (h_page, slices) in pending {
+            if let Ok(Some((buf, deps, arena))) = read_composed_slices(&slices, self.arena)
+                && let Ok(slab) = self.slabs.alloc(arena, 1, crate::slabs::Wait::No)
+                && slab.write(0, &buf).is_ok()
+            {
+                ready.push((h_page, slices, slab, deps));
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let ps = page_size();
+        let vm = self.stage().and_then(|stage| stage.vm_process());
+        let unused = {
+            let mut state = self.state.with(Mutex::lock);
+            let _change = self.change();
+            let mut runs = Vec::with_capacity(ready.len());
+            let mut unused = Vec::new();
+            for (h_page, slices, slab, deps) in ready {
+                let valid = !state.has_pte(h_page)
+                    && matches!(
+                        self.host_page_plan(&state, h_page),
+                        HostPagePlan::Composed(ref now) if same_compose_slices(&slices, now)
+                    )
+                    && !slices.iter().any(|slice| slice.source.is_revoked());
+                if !valid {
+                    unused.push(slab);
+                    continue;
+                }
+                if let Some(vm) = vm {
+                    slab.stage_to(vm);
+                }
+                let phys = slab.location();
+                state.composed_clock += 1;
+                let touch = state.composed_clock;
+                state.insert_composed(h_page, ComposedPage { slab, deps, touch });
+                state.insert_run(h_page, phys, ps, true);
+                runs.push((h_page, phys, ps));
+            }
+            self.map_runs(&runs);
+            unused
+        };
+        drop(unused);
     }
 
     /// Evicts least-recently-used composed host pages of `arena` (or any arena if `None`) until
@@ -1403,19 +1447,31 @@ impl Window {
         len: u64,
         private: Private,
     ) {
+        let mut pending_composed = BTreeMap::new();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);
             let _change = self.change();
-            self.map_locked(&mut state, offset, source, source_offset, len, private)
+            self.map_locked(
+                &mut state,
+                offset,
+                source,
+                source_offset,
+                len,
+                private,
+                &mut pending_composed,
+            )
         };
         // Dropped after `_change` sends the stage unmaps and releases the lock, so quarantine parks
-        // behind those unmaps.
+        // behind those unmaps and freed slabs are available before eager composition.
         drop(dropped);
+        self.install_eager_composed(pending_composed);
     }
 
     /// Maps as [`Window::map_as`] says, from `source`'s byte `source_offset`, with the window's
     /// lock held and its stage's change begun; returns composed slabs removed, to be dropped only
-    /// once the stage change has been sent.
+    /// once the stage change has been sent, and records any composed host pages in
+    /// `pending_composed` for unlocked eager installation.
+    #[allow(clippy::too_many_arguments)]
     fn map_locked(
         self: &Arc<Self>,
         state: &mut WindowState,
@@ -1424,6 +1480,7 @@ impl Window {
         source_offset: u64,
         len: u64,
         private: Private,
+        pending_composed: &mut BTreeMap<u64, Vec<ComposeSlice>>,
     ) -> Vec<PartSlab> {
         let ps = page_size();
         let end = offset + len;
@@ -1434,7 +1491,7 @@ impl Window {
         }
         // Its pages in memory are mapped now, so that the guest's first accesses to them do not
         // fault. cladefs: but where a private page stays.
-        self.install(state, h_start, h_end);
+        self.install_collecting_composed(state, h_start, h_end, Some(pending_composed));
         self.unmapped(state, forgotten);
         dropped
     }
@@ -1450,6 +1507,7 @@ impl Window {
         private: Private,
     ) {
         let ps = page_size();
+        let mut pending_composed = BTreeMap::new();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);
             let _change = self.change();
@@ -1483,12 +1541,19 @@ impl Window {
             }
             let mut runs = Vec::new();
             for run in &anew {
-                self.present(&mut state, run.start, run.end, &mut runs);
+                self.present(
+                    &mut state,
+                    run.start,
+                    run.end,
+                    &mut runs,
+                    Some(&mut pending_composed),
+                );
             }
             self.map_runs(&runs);
             dropped
         };
         drop(dropped);
+        self.install_eager_composed(pending_composed);
     }
 
     /// cladefs: puts the mapping of `len` bytes of `source` from `source_offset` at `offset` in
@@ -1525,6 +1590,7 @@ impl Window {
     /// nothing to map. cladefs: the private pages there stay, the guest's, which only its own `MAP`
     /// or `UNMAP` ends (backlog doc-13).
     fn map_zeros_over(self: &Arc<Self>, source: usize, zeros: &Arc<dyn Source>) -> Vec<Range<u64>> {
+        let mut pending_composed = BTreeMap::new();
         let (ranges, dropped) = {
             let mut state = self.state.with(Mutex::lock);
             let _change = self.change();
@@ -1542,6 +1608,7 @@ impl Window {
                         0,
                         len,
                         Private::Keep,
+                        &mut pending_composed,
                     ));
                 } else {
                     dropped.extend(self.unmap_locked(&mut state, range.start, len, Private::Keep));
@@ -1550,6 +1617,7 @@ impl Window {
             (ranges, dropped)
         };
         drop(dropped);
+        self.install_eager_composed(pending_composed);
         ranges
     }
 
@@ -1562,6 +1630,7 @@ impl Window {
         extent: ExtentId,
         zeros: &Arc<dyn Source>,
     ) -> Vec<Range<u64>> {
+        let mut pending_composed = BTreeMap::new();
         let (ranges, dropped) = {
             let mut state = self.state.with(Mutex::lock);
             let _change = self.change();
@@ -1589,6 +1658,7 @@ impl Window {
                         0,
                         len,
                         Private::Keep,
+                        &mut pending_composed,
                     ));
                 } else {
                     dropped.extend(self.unmap_locked(&mut state, range.start, len, Private::Keep));
@@ -1597,6 +1667,7 @@ impl Window {
             (ranges, dropped)
         };
         drop(dropped);
+        self.install_eager_composed(pending_composed);
         ranges
     }
 
@@ -1785,20 +1856,33 @@ impl Window {
     /// (host-page-aligned): in runs of pages consecutive in the window and in an arena's object,
     /// each one change of the second stage.
     fn install(&self, state: &mut WindowState, start: u64, end: u64) {
+        self.install_collecting_composed(state, start, end, None);
+    }
+
+    fn install_collecting_composed(
+        &self,
+        state: &mut WindowState,
+        start: u64,
+        end: u64,
+        pending_composed: Option<&mut BTreeMap<u64, Vec<ComposeSlice>>>,
+    ) {
         let mut runs = Vec::new();
-        self.present(state, start, end, &mut runs);
+        self.present(state, start, end, &mut runs, pending_composed);
         self.map_runs(&runs);
     }
 
     /// Adds to `runs`, in order, the contiguous host-page runs in memory of the mappings of
     /// `start..end` (host-page-aligned) where nothing is mapped, each `(window_offset, phys, len)`,
-    /// recording them as mapped from now on for [`Window::map_runs`].
+    /// recording them as mapped from now on for [`Window::map_runs`]. Composed host pages are
+    /// recorded in `pending_composed` (if provided) so their `pread`/allocation/`pwrite` runs
+    /// outside `Window::state` (board 11685).
     fn present(
         &self,
         state: &mut WindowState,
         start: u64,
         end: u64,
         runs: &mut Vec<(u64, PhysLocation, u64)>,
+        mut pending_composed: Option<&mut BTreeMap<u64, Vec<ComposeSlice>>>,
     ) {
         let ps = page_size();
         let vm = self.stage().and_then(|stage| stage.vm_process());
@@ -1883,21 +1967,11 @@ impl Window {
                     h_page += run_pages * ps;
                 }
                 HostPagePlan::Composed(slices) => {
-                    // Best-effort eager composition when all source pages are in memory and a
-                    // budgeted slab is immediately available; otherwise resolved lazily on fault.
-                    if let Ok(Some((buf, deps, arena))) = read_composed_slices(&slices, self.arena)
-                        && let Ok(slab) = self.slabs.alloc(arena, 1, crate::slabs::Wait::No)
-                        && slab.write(0, &buf).is_ok()
-                    {
-                        if let Some(vm) = vm {
-                            slab.stage_to(vm);
-                        }
-                        let phys = slab.location();
-                        state.composed_clock += 1;
-                        let touch = state.composed_clock;
-                        state.insert_composed(h_page, ComposedPage { slab, deps, touch });
-                        state.insert_run(h_page, phys, ps, true);
-                        runs.push((h_page, phys, ps));
+                    // Board 11685: defer composed-page `pread`, allocation, and `pwrite` until
+                    // after `Window::state` is released (`install_eager_composed`), or resolve
+                    // lazily on fault if no eager batch was requested.
+                    if let Some(pending) = pending_composed.as_deref_mut() {
+                        pending.insert(h_page, slices);
                     }
                     h_page += ps;
                 }
@@ -2045,7 +2119,7 @@ impl Window {
 /// Next async action for [`Window::resolve`].
 enum ResolveStep {
     Direct { source: Arc<dyn Source>, src_page: u64, mapped: u64 },
-    Compose { slices: Vec<ComposeSlice>, ready: Option<ComposedBytes> },
+    Compose { slices: Vec<ComposeSlice> },
 }
 
 impl Drop for Window {
@@ -3560,5 +3634,94 @@ pub mod tests {
         // Freeing `ext_a_new` left `b` intact.
         assert_eq!(dax.map_zeros_over_extent(ext_b), vec![ps..2 * ps]);
         assert_eq!(dax.map_zeros_over_extent(ext_b), Vec::<Range<u64>>::new());
+    }
+
+    /// Board 11685: composed host-page assembly (`read_composed_slices`) and slab writes run
+    /// outside `Window::state` on both eager `map` and lazy `fault` paths so concurrent faults
+    /// and evictions on the window are not blocked during `pread`/`pwrite`.
+    #[test]
+    fn composed_page_assembly_and_write_do_not_hold_window_state_lock() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        struct LockCheckingSource {
+            inner: Arc<dyn Source>,
+            window: OnceLock<Arc<Window>>,
+            checks: AtomicUsize,
+            locked_during_read: AtomicBool,
+        }
+        impl Source for LockCheckingSource {
+            fn origin(&self) -> Origin {
+                self.inner.origin()
+            }
+            fn mapped(&self, window: &Arc<Window>) {
+                self.inner.mapped(window);
+            }
+            fn unmapped(&self, window: &Window) {
+                self.inner.unmapped(window);
+            }
+            fn is_revoked(&self) -> bool {
+                self.inner.is_revoked()
+            }
+            fn each_present(&self, pages: Range<u64>, at: &mut dyn FnMut(Present<'_>)) {
+                if self.window.get().is_some() {
+                    self.checks.fetch_add(1, Ordering::SeqCst);
+                    if local_cell::shared::held().contains(&"window") {
+                        self.locked_during_read.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.inner.each_present(pages, at);
+            }
+            fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+                self.inner.clone().bring_in(page)
+            }
+        }
+
+        let ps = page_size();
+        let unit = ps / 4;
+        let slab =
+            crate::slabs::alloc(crate::slabs::ArenaId::DEFAULT, 1, crate::slabs::Wait::No).unwrap();
+        let mut bytes = vec![0u8; ps as usize];
+        for slot in 0..4 {
+            bytes[slot * unit as usize..(slot + 1) * unit as usize].fill(0x40 + slot as u8);
+        }
+        slab.write(0, &bytes).unwrap();
+        let base = TestSource::new(Kind::Filled, vec![Some(slab)]);
+
+        let (mut dax, window) = Dax::new_with_unit(2 * ps, unit, None).unwrap();
+        let probe = Arc::new(LockCheckingSource {
+            inner: base.source(),
+            window: OnceLock::new(),
+            checks: AtomicUsize::new(0),
+            locked_during_read: AtomicBool::new(false),
+        });
+        probe.window.set(Arc::clone(&window.0)).ok().unwrap();
+        let probe_dyn: Arc<dyn Source> = probe.clone();
+
+        // 1. Eager composition on `map` (unaligned source offset forces HostPagePlan::Composed).
+        dax.map(0, &probe_dyn, unit, unit);
+        assert!(probe.checks.load(Ordering::SeqCst) > 0, "expected eager composed read");
+        assert!(
+            !probe.locked_during_read.load(Ordering::SeqCst),
+            "Window::state must not be held during eager composed read/write"
+        );
+        // SAFETY: Host page 0 was eagerly composed and mapped.
+        let eager_byte = unsafe { *window.host_base() };
+        assert_eq!(eager_byte, 0x41);
+
+        // 2. Evict the composed page so `window.fault` re-assembles via `Window::resolve`.
+        assert!(window.0.evict_composed(None, |evicted| evicted > 0) >= ps);
+        let checks_before_fault = probe.checks.load(Ordering::SeqCst);
+        futures::executor::block_on(window.fault(0, Access::Read)).unwrap();
+        assert!(
+            probe.checks.load(Ordering::SeqCst) > checks_before_fault,
+            "expected lazy composed read on fault"
+        );
+        assert!(
+            !probe.locked_during_read.load(Ordering::SeqCst),
+            "Window::state must not be held during lazy composed fault read/write"
+        );
+        // SAFETY: Host page 0 is mapped after fault.
+        let lazy_byte = unsafe { *window.host_base() };
+        assert_eq!(lazy_byte, 0x41);
     }
 }
