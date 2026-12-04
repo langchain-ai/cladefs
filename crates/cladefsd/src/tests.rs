@@ -8369,6 +8369,51 @@ fn sockets_are_not_bound_over_another() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// Board 5227 (TASK-727): a daemon starting over sockets a dead daemon (SIGKILL) left behind
+/// probes them with `connect`, sees `ConnectionRefused`, unlinks them, and binds cleanly for both
+/// the VM socket and the control socket (`<socket>.control`), while refusing live sockets and
+/// non-socket files with `EEXIST`.
+#[test]
+fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let vm_socket = dir.path().join("cladefsd.sock");
+    let control_socket = dir.path().join("cladefsd.sock.control");
+
+    for path in [&vm_socket, &control_socket] {
+        let listener = crate::bind_owner_only(path).unwrap();
+        // Live listener: binding again fails with EEXIST and leaves the live listener serving.
+        let err = crate::bind_owner_only(path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        UnixStream::connect(path).unwrap();
+
+        // Simulate SIGKILL: drop the listener without removing the socket file on disk.
+        drop(listener);
+        assert_eq!(
+            UnixStream::connect(path).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+
+        // Restarting at the same socket path rebinds cleanly and accepts connections.
+        let rebound = crate::bind_owner_only(path).unwrap();
+        UnixStream::connect(path).unwrap();
+        drop(rebound);
+    }
+
+    // A regular file at the socket path is never treated as a stale socket.
+    let regular = dir.path().join("not-a-socket");
+    std::fs::write(&regular, b"keep").unwrap();
+    let err = crate::bind_owner_only(&regular).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+
+    // A symlink pointing to a stale socket is never unlinked either (`symlink_metadata`).
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&vm_socket, &link).unwrap();
+    let err = crate::bind_owner_only(&link).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_link(&link).unwrap(), vm_socket);
+}
+
 /// TASK-141.4: a drain closes every VM process's connection, its VM told its daemon went, and its
 /// cell, closed, opens elsewhere; the daemon's VM socket and its tenants' take no more
 /// connections, refused, their threads serving them returning; and the control API takes no more

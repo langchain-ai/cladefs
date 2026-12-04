@@ -253,7 +253,23 @@ pub(crate) fn bind_given(
     let listener = UnixListener::bind(&bound).and_then(|listener| {
         std::os::unix::fs::chown(&bound, uid, gid)?;
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
-        std::fs::hard_link(&bound, socket)?;
+        match std::fs::hard_link(&bound, socket) {
+            Ok(()) => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists && is_stale_socket(socket) =>
+            {
+                // Board 5227 (TASK-727): a dead daemon (e.g. SIGKILL) left a stale socket at
+                // `socket`; probe confirmed no live listener (`ConnectionRefused`), so remove it
+                // and link our freshly bound socket atomically.
+                match std::fs::remove_file(socket) {
+                    Ok(()) => {}
+                    Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(rm) => return Err(rm),
+                }
+                std::fs::hard_link(&bound, socket)?;
+            }
+            Err(err) => return Err(err),
+        }
         // The moment it is at `socket`, which tests look at.
         fail::fail_point!("cladefsd::bound");
         Ok(listener)
@@ -263,6 +279,69 @@ pub(crate) fn bind_given(
         log::warn!("cladefsd: removing {}: {err}", private.display());
     }
     listener
+}
+
+/// Returns true only when `socket` is an existing Unix domain socket with no live listener
+/// (`connect` fails with `ConnectionRefused`), leaving live sockets and non-socket files untouched
+/// (board 5227 / TASK-727). Uses a non-blocking socket so a wedged live listener with a full accept
+/// queue fails fast with `EAGAIN`/`EINPROGRESS` instead of blocking startup.
+fn is_stale_socket(socket: &Path) -> bool {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(socket) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    let path_bytes = socket.as_os_str().as_bytes();
+    if path_bytes.contains(&0) {
+        return false;
+    }
+    // SAFETY: `sockaddr_un` is a plain C struct where all-zero bytes are valid before filling.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return false;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+    // SAFETY: Creates an unconnected AF_UNIX SOCK_STREAM fd immediately wrapped in `OwnedFd`.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a newly created valid fd owned exclusively by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fd` is a valid open socket descriptor owned by this function.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            // SAFETY: `fd` is valid and `flags | O_NONBLOCK` sets non-blocking mode portably.
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            // SAFETY: `fd` is valid and `FD_CLOEXEC` prevents leaking across concurrent execs.
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        {
+            return false;
+        }
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    // SAFETY: `addr` is a NUL-terminated `sockaddr_un` of length `addr_len`.
+    let rc = unsafe {
+        libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len)
+    };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::ConnectionRefused
 }
 
 /// Removes the directory `private` that [`bind_given`] binds in, and the socket `bound` in it,
