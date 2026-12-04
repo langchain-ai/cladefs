@@ -1438,6 +1438,10 @@ pub(crate) struct Queue {
     /// cladefs: those acknowledged that go on with a commit the next end, held until the one ending
     /// it is acknowledged too ([`Queue::acknowledge`], TASK-338).
     held: Vec<Queued>,
+    /// Incremental sum of [`Queued::bytes`] across `segments` (tracked in `u128` so saturation on
+    /// `push` still decrements accurately on `acknowledge`) so [`Queue::bytes`] is O(1) (board
+    /// 2654 / TASK-628).
+    bytes: u128,
     /// Incremental sum of [`Queued::checkpoint_growth`] across `segments` and `held` so
     /// [`Queue::checkpoint_growth`] is O(1) (board 14993, review 483 #3046).
     checkpoint_growth: u64,
@@ -1447,15 +1451,17 @@ impl Queue {
     /// A queue of `segments`, after `start`.
     pub fn new(start: Option<u64>, segments: impl IntoIterator<Item = Queued>) -> Self {
         let segments: VecDeque<Queued> = segments.into_iter().collect();
+        let bytes = segments.iter().fold(0u128, |acc, queued| acc + u128::from(queued.bytes));
         let checkpoint_growth =
             segments.iter().fold(0u64, |acc, queued| acc.saturating_add(queued.checkpoint_growth));
-        Self { segments, start, held: Vec::new(), checkpoint_growth }
+        Self { segments, start, held: Vec::new(), bytes, checkpoint_growth }
     }
 
     /// Segment `number`, closed, whose footer is `footer`, holding `bytes` of data with the
     /// extents stored on their own its footer names, as its writer's chain stamped it as it closed.
     pub fn push(&mut self, number: u64, footer: Footer, bytes: u64) {
         let queued = Queued::new(number, footer, false, bytes);
+        self.bytes += u128::from(queued.bytes);
         self.checkpoint_growth = self.checkpoint_growth.saturating_add(queued.checkpoint_growth);
         self.segments.push_back(queued);
     }
@@ -1468,7 +1474,7 @@ impl Queue {
 
     /// The bytes of the segments not yet acknowledged: what the uploader's lag counts.
     pub fn bytes(&self) -> u64 {
-        self.segments.iter().fold(0u64, |acc, queued| acc.saturating_add(queued.bytes))
+        self.bytes.min(u128::from(u64::MAX)) as u64
     }
 
     /// Upper bound on bytes that queued segments not yet covered by a local checkpoint can add to
@@ -1584,6 +1590,7 @@ impl Queue {
             return None;
         }
         let queued = self.segments.pop_front().unwrap();
+        self.bytes = self.bytes.saturating_sub(u128::from(queued.bytes));
         self.start = queued.footer.contents.commits.last().copied().or(self.start);
         let continues = queued.footer.contents.continued.is_some();
         self.held.push(queued);
@@ -2757,9 +2764,10 @@ mod tests {
         let rec = Contents { commits: vec![tag(1, 1)], ..Contents::default() };
         assert!(closed_again(CELL, Some(&prev), &[rec]).is_err());
 
-        // #2347: `Queue::bytes()` saturates rather than panicking on large queued charges.
+        // #2347: `Queue::bytes()` saturates rather than panicking on large queued charges, and
+        // stays exact once saturated segments are acknowledged (board 2654 / TASK-628).
         let dummy = Footer { cell: CELL, segment: 0, epoch: 1, contents: Contents::default() };
-        let queue = Queue::new(
+        let mut queue = Queue::new(
             None,
             [
                 Queued::new(0, dummy.clone(), false, u64::MAX - 10),
@@ -2767,5 +2775,76 @@ mod tests {
             ],
         );
         assert_eq!(queue.bytes(), u64::MAX);
+        assert!(queue.acknowledge(0).is_some());
+        assert_eq!(queue.bytes(), 100);
+        assert!(queue.acknowledge(1).is_some());
+        assert_eq!(queue.bytes(), 0);
+    }
+
+    /// Board 2654 (TASK-628): `Queue::bytes()` running total matches a full recount across random
+    /// pushes, continuations, and acknowledgements.
+    #[test]
+    fn queue_bytes_running_total_matches_recount() {
+        let mut queue = Queue::new(None, []);
+        let mut next_seg = 1u64;
+        let mut head_seg = 1u64;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..500u64 {
+            let push = queue.segments.is_empty() || (next() % 3 != 0);
+            if push {
+                let continued = (next() % 5 == 0)
+                    .then(|| Continued { commit: tag(1, step + 1), extents: Vec::new() });
+                let footer = Footer {
+                    cell: CELL,
+                    segment: next_seg,
+                    epoch: 1,
+                    contents: Contents {
+                        commits: if continued.is_none() { vec![tag(1, step + 1)] } else { vec![] },
+                        continued,
+                        ..Contents::default()
+                    },
+                };
+                let bytes = (next() % 65_536) * 4096;
+                queue.push(next_seg, footer, bytes);
+                next_seg += 1;
+            } else {
+                assert!(queue.acknowledge(head_seg).is_some());
+                head_seg += 1;
+            }
+            let recount = queue.segments.iter().fold(0u64, |acc, q| acc.saturating_add(q.bytes));
+            assert_eq!(queue.bytes(), recount, "step {step}");
+        }
+        while head_seg < next_seg {
+            assert!(queue.acknowledge(head_seg).is_some());
+            head_seg += 1;
+            let recount = queue.segments.iter().fold(0u64, |acc, q| acc.saturating_add(q.bytes));
+            assert_eq!(queue.bytes(), recount);
+        }
+        assert_eq!(queue.bytes(), 0);
+
+        // Verify `Queue::bytes()` stays O(1) as the unacknowledged queue grows to 10,000 segments.
+        let mut big = Queue::new(None, []);
+        let dummy = Footer { cell: CELL, segment: 0, epoch: 1, contents: Contents::default() };
+        for seg in 1..=10_000u64 {
+            big.push(seg, dummy.clone(), 4096);
+        }
+        let started = std::time::Instant::now();
+        let mut sum = 0u64;
+        for _ in 0..10_000 {
+            sum = sum.wrapping_add(std::hint::black_box(big.bytes()));
+        }
+        assert_eq!(big.bytes(), 10_000 * 4096);
+        assert_ne!(sum, 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "10,000 Queue::bytes() calls over 10,000 segments took {:?} (expected O(1))",
+            started.elapsed()
+        );
     }
 }

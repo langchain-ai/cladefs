@@ -205,7 +205,7 @@ cladefs_rust_test(
         proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
         shard_count = 4 if test_name == "cell" else None,
         deps = [
-            ":local_cell_for_test",
+            ":local_cell_unkept" if test_name == "hot_path" else ":local_cell_for_test",
         ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
     )
     for test_name in [
