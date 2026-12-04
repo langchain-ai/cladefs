@@ -5465,18 +5465,33 @@ impl<D: Dir> LocalCell<D> {
                 for &(sequence, logical_len) in &contents.own {
                     let extent = ExtentId { cell: self.cell.id, sequence };
                     let path = extent_path(extent);
-                    let file =
-                        self.dir.open(&path, true).with_context(|| format!("opening {path}"))?;
-                    // Validate frame structure and every part's stored CRC before staging for
-                    // Fast WAL pre-upload so damaged own-extent data can never be acknowledged
-                    // (board 12295).
-                    let framed_bytes = crate::framed::read_object(&file)
-                        .with_context(|| format!("reading {path}"))?;
+                    // Defer reading the framed large own-extent until `FastWalWriter::flush_batch`
+                    // uploads it under `Writer::budget` so `flush_locked` does not hold the flush
+                    // lock across reading whole large extents and `FastWalSink` does not hold
+                    // unbounded large-extent heap bytes (board 14444). Frame structure and part
+                    // CRCs are still validated inside `read_object` and `Writer::create_own_once`
+                    // before WAL acknowledgement (board 12295).
+                    let framed_len = match self.state()?.own_files.size(extent) {
+                        Some(size) => size,
+                        None => self
+                            .dir
+                            .open(&path, true)
+                            .with_context(|| format!("opening {path}"))?
+                            .size()
+                            .with_context(|| format!("stat {path}"))?,
+                    };
+                    let dir = self.dir.clone();
+                    let body = bucket_cell::writer::Body::new(framed_len, move || {
+                        crate::upload::blocking(|| {
+                            let file = dir.open(&path, true)?;
+                            crate::framed::read_object(&file)
+                        })
+                    });
                     large_extents.push(crate::fast_wal::StagedLargeExtent {
                         sequence,
                         logical_len,
                         bucket_segment: *bucket_segment,
-                        framed_bytes,
+                        data: crate::fast_wal::StagedLargeData::Deferred(body),
                     });
                 }
                 frees.extend_from_slice(&contents.frees);

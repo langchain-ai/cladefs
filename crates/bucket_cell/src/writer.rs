@@ -444,8 +444,9 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::EXTENTS, own.len() as u64);
         let bytes = framed.len + own.iter().map(|(_, body)| body.len).sum::<u64>();
         span.set_count(trace::BYTES, bytes);
-        let creates = futures::stream::iter(own)
-            .map(|(key, body)| async move { self.create_own_once(&key, body).await });
+        let creates = futures::stream::iter(own).map(|(key, body)| async move {
+            self.create_own_once(&key, Some(segment), body).await
+        });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
         let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
@@ -487,8 +488,16 @@ impl<B: Bucket> Writer<B> {
 
     /// Creates own-extent `key` at most once across concurrent cold segment uploads and Fast WAL
     /// large-extent pre-uploads (doc-29): reserves `key` in `preuploading_own` with a drop guard so
-    /// neither cold-first nor fast-WAL-first uploads can race on the same key.
-    async fn create_own_once(&self, key: &str, body: Body) -> Result<(), Error> {
+    /// neither cold-first nor fast-WAL-first uploads can race on the same key. When `bucket_segment`
+    /// is provided and already acknowledged in the cold head (`inner.state.through`), skips reading
+    /// `body` so a lazy Fast WAL upload racing with local segment acknowledgement never fails with
+    /// `ENOENT` or poisons the writer (board 14444).
+    async fn create_own_once(
+        &self,
+        key: &str,
+        bucket_segment: Option<u64>,
+        body: Body,
+    ) -> Result<(), Error> {
         struct InFlightGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             key: String,
@@ -505,6 +514,11 @@ impl<B: Bucket> Writer<B> {
                 let mut inner = self.inner();
                 if let Some(error) = &inner.stopped {
                     return Err(error.clone());
+                }
+                if bucket_segment
+                    .is_some_and(|seg| inner.state.through.is_some_and(|through| seg <= through))
+                {
+                    return Ok(());
                 }
                 if inner.preuploaded_own.contains(key) {
                     return Ok(());
@@ -543,7 +557,19 @@ impl<B: Bucket> Writer<B> {
     /// metadata-only in the fast WAL (doc-29, `largeBeforeWal`), and records `key` so the later
     /// cold segment upload skips re-uploading it (zero double upload).
     pub async fn put_large_extent(&self, key: &str, bytes: Vec<u8>) -> Result<(), Error> {
-        self.create_own_once(key, Body::from(bytes)).await.map_err(|err| self.stop(err))
+        self.create_own_once(key, None, Body::from(bytes)).await.map_err(|err| self.stop(err))
+    }
+
+    /// cladefs: uploads a lazily-read large own-extent belonging to `bucket_segment` under this
+    /// writer's upload [`Budget`], skipping the read if `bucket_segment` was already acknowledged
+    /// in the cold head (board 14444).
+    pub async fn put_large_extent_for_segment(
+        &self,
+        key: &str,
+        bucket_segment: u64,
+        body: Body,
+    ) -> Result<(), Error> {
+        self.create_own_once(key, Some(bucket_segment), body).await.map_err(|err| self.stop(err))
     }
 
     /// cladefs: swaps `head.fast_wal` immediately to `fast_wal` (doc-29), used when a writer

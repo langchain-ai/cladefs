@@ -208,6 +208,41 @@ pub struct FastWalStatus {
     pub durable: u64,
 }
 
+/// Framed payload of a [`StagedLargeExtent`]: either held in memory (unit tests) or read lazily
+/// from the cell's directory when `FastWalWriter::flush_batch` uploads it under `Writer::budget`
+/// so staging holds zero large-extent heap bytes and `LocalCell::flush_locked` never reads whole
+/// large extents under the flush lock (board 14444).
+#[derive(Clone)]
+pub enum StagedLargeData {
+    Bytes(Vec<u8>),
+    Deferred(bucket_cell::writer::Body),
+}
+
+impl std::fmt::Debug for StagedLargeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => f.debug_tuple("Bytes").field(&bytes.len()).finish(),
+            Self::Deferred(_) => f.write_str("Deferred(..)"),
+        }
+    }
+}
+
+impl StagedLargeData {
+    fn staged_heap_bytes(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Deferred(_) => 0,
+        }
+    }
+
+    fn into_body(self) -> bucket_cell::writer::Body {
+        match self {
+            Self::Bytes(bytes) => bucket_cell::writer::Body::from(bytes),
+            Self::Deferred(body) => body,
+        }
+    }
+}
+
 /// A large own-extent staged by `LocalCell::flush_locked` for direct cold-bucket upload before
 /// writing a metadata-only [`LargeRef`] to the fast WAL.
 #[derive(Clone, Debug)]
@@ -215,7 +250,7 @@ pub struct StagedLargeExtent {
     pub sequence: u64,
     pub logical_len: u64,
     pub bucket_segment: u64,
-    pub framed_bytes: Vec<u8>,
+    pub data: StagedLargeData,
 }
 
 /// A single committed transaction staged by `LocalCell::flush_locked` for the fast WAL writer.
@@ -241,10 +276,10 @@ impl StagedCommit {
         inline + large + frees + root + 64
     }
 
-    /// Total heap bytes held by this staged commit (inline extents + pre-framed large extents),
-    /// charged against the host's upload [`Budget`] until flushed (Hotbed review 118).
+    /// Total heap bytes held by this staged commit (inline extents + any eager large extents),
+    /// charged against the host's [`HotBudget`] until flushed (Hotbed review 118, board 14444).
     fn staged_heap_bytes(&self) -> u64 {
-        let large: usize = self.large_extents.iter().map(|l| l.framed_bytes.len()).sum();
+        let large: usize = self.large_extents.iter().map(|l| l.data.staged_heap_bytes()).sum();
         self.estimated_wal_bytes().saturating_add(large) as u64
     }
 
@@ -1241,12 +1276,18 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
     }
 
     async fn flush_batch(&mut self, batch: Vec<(StagedCommit, Holding)>) -> Result<(), Failure> {
-        let batch_len = batch.len();
         let (mut commits, _holdings): (Vec<StagedCommit>, Vec<Holding>) = batch.into_iter().unzip();
+        let acked = self.sink.head_acked.load(Ordering::Acquire);
+        commits.retain(|c| c.epoch > acked);
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let batch_len = commits.len();
         let last_epoch = commits.last().map_or(0, |c| c.epoch);
 
-        // Step 1 (`largeBeforeWal`): move (never clone) all large own-extents straight to the cold
-        // regional bucket before writing their metadata-only `LargeRef`s to the fast WAL.
+        // Step 1 (`largeBeforeWal`): hand deferred/eager large own-extents straight to the cold
+        // regional bucket (read lazily under `Writer::budget`, board 14444) before writing their
+        // metadata-only `LargeRef`s to the fast WAL.
         let mut large_uploads = Vec::new();
         for commit in &mut commits {
             for large in &mut commit.large_extents {
@@ -1256,7 +1297,8 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                     large.bucket_segment,
                     ExtentId::new(self.cell.id, large.sequence),
                 );
-                large_uploads.push((key, std::mem::take(&mut large.framed_bytes)));
+                let data = std::mem::replace(&mut large.data, StagedLargeData::Bytes(Vec::new()));
+                large_uploads.push((key, large.bucket_segment, data.into_body()));
             }
         }
         if !large_uploads.is_empty() {
@@ -1264,6 +1306,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         }
         if rules().wal_after_large {
             put_large(&self.cold_writer, std::mem::take(&mut large_uploads)).await?;
+            if self.sink.head_acked.load(Ordering::Acquire) >= last_epoch {
+                return Ok(());
+            }
         }
 
         let wire_commits: Vec<FastWalCommit> =
@@ -1615,13 +1660,16 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
     }
 }
 
-/// Uploads `uploads`, large own-extents framed under their keys, to the cold bucket by `writer`.
+/// Uploads `uploads`, large own-extents framed under their keys, to the cold bucket by `writer`,
+/// reading each lazily under `writer`'s upload [`Budget`] (board 14444).
 async fn put_large<C: Bucket>(
     writer: &Arc<Writer<C>>,
-    uploads: Vec<(String, Vec<u8>)>,
+    uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
 ) -> Result<(), Failure> {
     let results: Vec<Result<(), bucket_cell::Error>> = futures::stream::iter(uploads)
-        .map(|(key, bytes)| async move { writer.put_large_extent(&key, bytes).await })
+        .map(|(key, segment, body)| async move {
+            writer.put_large_extent_for_segment(&key, segment, body).await
+        })
         .buffer_unordered(LARGE_PUTS_AT_ONCE)
         .collect()
         .await;
@@ -2133,7 +2181,7 @@ mod tests {
                         sequence: e2_seq,
                         logical_len: large_data.len() as u64,
                         bucket_segment: 0,
-                        framed_bytes: large_framed,
+                        data: StagedLargeData::Bytes(large_framed),
                     }],
                     frees: Vec::new(),
                     root: Some(b"root2".to_vec()),
@@ -3297,7 +3345,7 @@ mod tests {
                             sequence: seq,
                             logical_len: 8192,
                             bucket_segment: 0,
-                            framed_bytes: framed,
+                            data: StagedLargeData::Bytes(framed),
                         }],
                         frees: Vec::new(),
                         root: Some(b"r1".to_vec()),
@@ -3905,6 +3953,164 @@ mod tests {
                     "Fast WAL recovery segment {seg_num} footer must be v35 at storage 1 (#1239, #1327)"
                 );
             }
+        });
+    }
+
+    /// Board 14444: `LocalCell::stage_fast_wal` must NOT read large own-extents under the flush
+    /// lock or hold their bytes in `FastWalSink`/`HotBudget`; instead `FastWalWriter` reads them
+    /// lazily under `Writer::budget` when uploading the batch, and skips reading if the cold head
+    /// already acknowledged the segment.
+    #[test]
+    fn deferred_large_extents_read_lazily_under_upload_budget_not_flush_lock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let cell = CellId { tenant: 0, id: 144441 };
+            let blocker_cell = CellId { tenant: 0, id: 144442 };
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+            lifecycle::create(&*cold, blocker_cell, 1).await.unwrap();
+
+            // Tight upload budget: 1 request at a time, 16 KiB max bytes so a held upload on
+            // `blocker_cell` blocks reading the deferred large extent until the budget has room.
+            let upload_budget = bucket_cell::fetch::Budget::new(bucket_cell::fetch::Limits {
+                requests: 1,
+                bytes: 16 * 1024,
+            });
+            let w1 = Arc::new(
+                Writer::open(cold.clone(), cell, 10, 1)
+                    .await
+                    .unwrap()
+                    .uploading_within(upload_budget.clone()),
+            );
+            let w_blocker = Arc::new(
+                Writer::open(cold.clone(), blocker_cell, 10, 1)
+                    .await
+                    .unwrap()
+                    .uploading_within(upload_budget.clone()),
+            );
+            let active = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            w1.activate_fast_wal(Some(FastWal { fsync: Fsync::FastWal, active: Some(active) }))
+                .await
+                .unwrap();
+
+            let seq = w1.chain().next_sequence();
+            let extent = ExtentId::new(cell.id, seq);
+            let framed =
+                layout::own_extent(extent, &[0x5Au8; 8192], w1.keys().try_encrypting().unwrap());
+            let framed_len = framed.len() as u64;
+
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads_for_body = reads.clone();
+            let framed_for_body = framed.clone();
+            let body = bucket_cell::writer::Body::new(framed_len, move || {
+                reads_for_body.fetch_add(1, Ordering::AcqRel);
+                Ok(framed_for_body.clone())
+            });
+
+            let hot_budget = crate::hot_budget::HotBudget::new();
+            let changed = Arc::new(event_listener::Event::new());
+            let sink = FastWalSink::new(
+                "memory:///fast".into(),
+                0,
+                changed,
+                Arc::new(|| {}),
+                Some(hot_budget.clone()),
+            );
+
+            sink.push(
+                vec![StagedCommit {
+                    epoch: 1,
+                    tag: layout::tag(w1.epoch(), 1),
+                    inline_extents: Vec::new(),
+                    large_extents: vec![StagedLargeExtent {
+                        sequence: seq,
+                        logical_len: 8192,
+                        bucket_segment: 0,
+                        data: StagedLargeData::Deferred(body),
+                    }],
+                    frees: Vec::new(),
+                    root: Some(b"r-lazy".to_vec()),
+                    capacity: None,
+                    next_sequence: seq + 1,
+                    versions: Vec::new(),
+                }],
+                1,
+            );
+
+            // Staging a deferred large extent must NOT read it and must NOT charge its framed
+            // bytes to `HotBudget`.
+            assert_eq!(reads.load(Ordering::Acquire), 0, "staging must not read large extent");
+            assert!(
+                hot_budget.bytes() < framed_len,
+                "deferred large extent bytes must not be held in HotBudget (held={}, framed={framed_len})",
+                hot_budget.bytes()
+            );
+
+            // Occupy the single upload-budget slot with another writer's in-flight upload so
+            // `FastWalWriter` must wait for room before calling `body.read()`.
+            let blocker_seq = w_blocker.chain().next_sequence();
+            let blocker_ext = ExtentId::new(blocker_cell.id, blocker_seq);
+            let blocker_framed = layout::own_extent(
+                blocker_ext,
+                &[0x11u8; 4096],
+                w_blocker.keys().try_encrypting().unwrap(),
+            );
+            let blocker_key = layout::extent(blocker_cell, w_blocker.epoch(), 0, blocker_ext);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let blocker_body =
+                bucket_cell::writer::Body::new(blocker_framed.len() as u64, move || {
+                    crate::upload::blocking(|| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                        Ok(blocker_framed.clone())
+                    })
+                });
+            let blocker_task = tokio::spawn(async move {
+                w_blocker.put_large_extent_for_segment(&blocker_key, 0, blocker_body).await.unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocker acquired upload budget");
+
+            let writer = FastWalWriter::new(
+                w1.clone(),
+                fast.clone(),
+                sink.clone(),
+                DEFAULT_MAX_WRITER_APPENDS,
+                DEFAULT_MAX_SEGMENT_BYTES,
+                tokio_clock(),
+            );
+            let task = tokio::spawn(writer.run());
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                reads.load(Ordering::Acquire),
+                0,
+                "FastWalWriter must wait for upload budget room before reading deferred extent"
+            );
+
+            // Release the upload budget slot: now the writer reads and uploads the extent once.
+            let _ = release_tx.send(());
+            blocker_task.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sink.durable() < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("fast WAL commit should become durable once upload budget frees up");
+
+            assert_eq!(reads.load(Ordering::Acquire), 1, "deferred extent should be read once");
+            let own_key = layout::extent(cell, w1.epoch(), 0, extent);
+            assert!(bucket::head(&*cold, &own_key).await.unwrap().is_some());
+
+            sink.stop();
+            task.await.unwrap();
         });
     }
 }
