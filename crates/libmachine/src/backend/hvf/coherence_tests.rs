@@ -353,13 +353,19 @@ fn read_only_arena_dax_window_maps_and_reads_under_hvf() {
     }
 
     impl cladefs::GuestMemory for WindowGuest {
-        unsafe fn map(&self, offset: u64, host: std::ptr::NonNull<u8>, len: u64, write: bool) {
+        unsafe fn map(
+            &self,
+            offset: u64,
+            host: std::ptr::NonNull<u8>,
+            len: u64,
+            write: bool,
+        ) -> std::io::Result<()> {
             // SAFETY: As `HvfSecondStage` promises; unmapped before the backing `HostRun` drops.
-            unsafe { self.vm.map_window(self.start + offset, host, len, write) };
+            unsafe { self.vm.map_window(self.start + offset, host, len, write) }
         }
 
-        fn unmap(&self, offset: u64, len: u64) {
-            self.vm.unmap_window(self.start + offset, len);
+        fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            self.vm.unmap_window(self.start + offset, len)
         }
     }
 
@@ -442,4 +448,223 @@ fn read_only_arena_dax_window_maps_and_reads_under_hvf() {
     assert_eq!(check_byte[0], 0x11, "arena backing file must remain unmodified");
     stage.release();
     drop(vm);
+}
+
+/// Board 14210: a real HVF vCPU parked inside `Vcpu::exception` -> `virtio_extent::window_fault_until`
+/// -> `HvfSecondStage::fault_until` on a stalled daemon fault must be unblocked promptly by
+/// `StopHandle::stop()`, allowing `Vcpus::wait` to return `ExitReason::Stopped` instead of hanging.
+#[test]
+fn stop_unblocks_vcpu_parked_in_stalled_dax_fault() {
+    use crate::arch::aarch64::layout::PCI_MMIO64_ADDR;
+    use crate::devices::pci::BarAllocator;
+    use crate::devices::virtio::VirtioDevice as _;
+    use crate::devices::virtio::extent::{ExtentDevice, ExtentVm, Failing};
+    use crate::extent::{ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore};
+    use crate::stop::{StopHandle, StopShared};
+    use crate::vcpus::{RunControl, VcpuLoop, Vcpus};
+    use std::ops::ControlFlow;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Forwards one `recvmsg` message (including `SCM_RIGHTS` fds) from `src` to `dst`.
+    /// When `stall` is `Some((flag, entered, release))` and `flag` is true, holds the message
+    /// without forwarding after signalling `entered`. Returns `Ok(false)` on EOF.
+    #[allow(clippy::type_complexity)]
+    fn forward_with_fds(
+        src: &UnixStream,
+        dst: &UnixStream,
+        stall: Option<(&AtomicBool, &mpsc::Sender<()>, &mpsc::Receiver<()>)>,
+    ) -> std::io::Result<bool> {
+        let mut buf = [0u8; 64 << 10];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // Room for up to 4 fds in SCM_RIGHTS.
+        let mut cmsg_buf = [0u8; 128];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.len() as _;
+        // SAFETY: `msg` points to live stack buffers; `src` is a valid open Unix socket.
+        let n = unsafe { libc::recvmsg(src.as_raw_fd(), &raw mut msg, 0) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        let mut received_fds = Vec::new();
+        if msg.msg_controllen > 0 {
+            // Collect received fds so we close our duplicates after forwarding (or stalling).
+            // SAFETY: Walking validated `cmsg` entries populated by `recvmsg`.
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let data = libc::CMSG_DATA(cmsg);
+                        let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                        let count = len / size_of::<libc::c_int>();
+                        for i in 0..count {
+                            let fd = std::ptr::read_unaligned(data.cast::<libc::c_int>().add(i));
+                            received_fds.push(fd);
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                }
+            }
+        }
+        if let Some((flag, entered, release)) = stall
+            && flag.load(Ordering::SeqCst)
+        {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(10));
+            for fd in received_fds {
+                // SAFETY: Closing fds duplicated into our process by `recvmsg`.
+                unsafe { libc::close(fd) };
+            }
+            return Ok(false);
+        }
+        let mut send_iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: n as usize };
+        let mut send_msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        send_msg.msg_iov = &raw mut send_iov;
+        send_msg.msg_iovlen = 1;
+        if msg.msg_controllen > 0 {
+            send_msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            send_msg.msg_controllen = msg.msg_controllen;
+        }
+        // SAFETY: `send_msg` points to live buffers and open fds; `dst` is a valid Unix socket.
+        let sent = unsafe { libc::sendmsg(dst.as_raw_fd(), &raw const send_msg, 0) };
+        for fd in received_fds {
+            // SAFETY: Closing fds duplicated into our process by `recvmsg`.
+            unsafe { libc::close(fd) };
+        }
+        if sent < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+
+    struct FaultVcpu(Vcpu);
+
+    impl VcpuLoop for FaultVcpu {
+        fn kick_target(&mut self) -> crate::backend::kick::KickTarget {
+            self.0.kick_target()
+        }
+
+        fn run(&mut self, ctl: &RunControl<'_>) -> Option<crate::Result<ExitReason>> {
+            loop {
+                self.0.clear_immediate_exit();
+                if let ControlFlow::Break(outcome) = ctl.check() {
+                    return outcome;
+                }
+                match self.0.run_once() {
+                    Ok(Exit::Handled(_) | Exit::Interrupted) => {}
+                    Ok(Exit::Done(reason)) => return Some(Ok(reason)),
+                    Ok(_) => return Some(Ok(ExitReason::Other("unexpected exit".into()))),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::Builder::new().prefix("cladefs-hvf-").tempdir_in("/tmp").unwrap();
+    let proxy_sock = dir.path().join("proxy.sock");
+    let daemon = ExtentDaemon::start(
+        ExtentDaemonConfig::local(dir.path()).memory(64 << 20).disk_headroom(1 << 20),
+    )
+    .expect("start embedded daemon");
+    let real_sock = daemon.vm_socket().expect("serve vm processes");
+
+    let stall = Arc::new(AtomicBool::new(false));
+    let (fault_entered_tx, fault_entered_rx) = mpsc::channel::<()>();
+    let (release_proxy_tx, release_proxy_rx) = mpsc::channel::<()>();
+    let listener = UnixListener::bind(&proxy_sock).unwrap();
+    let proxy = std::thread::spawn({
+        let stall = Arc::clone(&stall);
+        move || {
+            let (client, _) = listener.accept().unwrap();
+            let real = UnixStream::connect(&real_sock).unwrap();
+            let client_w = client.try_clone().unwrap();
+            let real_r = real.try_clone().unwrap();
+            let s2c = std::thread::spawn(move || {
+                while let Ok(true) = forward_with_fds(&real_r, &client_w, None) {}
+            });
+            while let Ok(true) = forward_with_fds(
+                &client,
+                &real,
+                Some((&stall, &fault_entered_tx, &release_proxy_rx)),
+            ) {}
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            let _ = real.shutdown(std::net::Shutdown::Both);
+            let _ = s2c.join();
+        }
+    });
+
+    let (vm, mut vcpus) = Vm::new(64 << 20, Platform::Bare, 1, Ram::Anonymous).expect("the VM");
+    let stop = Arc::new(StopShared::default());
+    let stop_handle = StopHandle::new(stop.clone());
+    let mut bars = BarAllocator::new();
+    let mut store = ExtentStore::new("root", ExtentCell::New { tenant: 1 }, 4 << 20);
+    store.dax_window_size = Some(4 << 20);
+    let mut device = ExtentDevice::new(
+        &store,
+        &ExtentDaemon::at_socket(&proxy_sock),
+        &mut bars,
+        |at| Arc::new(ExtentVm { vm: vm.shared().clone(), at }),
+        None,
+        Failing::new(&stop),
+        None,
+        virtio_extent::StreamConfig {
+            port: 5000,
+            listener: dir.path().join("stream.sock").display().to_string(),
+        },
+    )
+    .expect("ExtentDevice::new");
+    let window_gpa = device.placed_shm().expect("placed DAX window").guest_addr;
+    assert!(window_gpa >= PCI_MMIO64_ADDR);
+    let features = device.features() | (1u64 << 32); // VIRTIO_F_VERSION_1
+    device.activate_with_config(features, None).expect("activate ExtentDevice");
+
+    // Now stall all subsequent client -> daemon traffic so the guest's first DAX load parks in
+    // `HvfSecondStage::fault_until`.
+    stall.store(true, Ordering::SeqCst);
+
+    let mut ops =
+        dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
+    dynasm!(ops
+        ; .arch aarch64
+        ; ldr w4, [x1]
+        ; b 0
+    );
+    vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
+    vcpus[0].set_boot_cpu(&BootCpu { pc: RAM_ADDR, x: [0, window_gpa, 0, 0] }).unwrap();
+
+    let mut running =
+        Vcpus::spawn(vcpus.into_iter().map(FaultVcpu).collect(), stop).expect("spawn vcpu");
+    assert!(running.start(None).is_none());
+
+    fault_entered_rx.recv_timeout(Duration::from_secs(5)).expect("guest did not issue a DAX fault");
+
+    let stop_start = Instant::now();
+    stop_handle.stop();
+    let outcome = running
+        .wait(Some(Instant::now() + Duration::from_secs(5)))
+        .expect("StopHandle::stop failed to unblock vCPU parked in stalled DAX fault");
+    assert_eq!(outcome.unwrap(), ExitReason::Stopped);
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(2),
+        "stopping a vCPU parked in a stalled DAX fault took {:?}",
+        stop_start.elapsed()
+    );
+
+    let _ = release_proxy_tx.send(());
+    drop(running);
+    drop(device);
+    drop(vm);
+    let _ = proxy.join();
+    drop(daemon);
 }

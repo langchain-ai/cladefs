@@ -225,8 +225,9 @@ pub(crate) struct Shared {
 impl Shared {
     /// Maps the `len` bytes of host memory at `host` into the VM at `guest_addr`, readable and
     /// executable, and writable if `write`: a page of an extent store device's DAX window, as
-    /// cladefs's stage maps it (board 13069); nothing once the VM is gone. The VM's guest memory
-    /// no longer matches the window if the framework refuses: a panic.
+    /// cladefs's stage maps it (board 13069); nothing once the VM is gone. Returns `Err` if the
+    /// framework refuses so the wire receiver can tear down cleanly without hanging pending faults
+    /// (board 14210).
     ///
     /// # Safety
     ///
@@ -238,31 +239,31 @@ impl Shared {
         host: std::ptr::NonNull<u8>,
         len: u64,
         write: bool,
-    ) {
+    ) -> std::io::Result<()> {
         let live = self.live.read().unwrap_or_else(|e| e.into_inner());
         if !*live {
-            return;
+            return Ok(());
         }
         let flags = HV_MEMORY_READ | HV_MEMORY_EXEC | if write { HV_MEMORY_WRITE } else { 0 };
         // SAFETY: As the caller promises; the VM exists while `live` is held.
         let ret = unsafe { hv_vm_map(host.as_ptr().cast(), guest_addr, len as usize, flags) };
-        if let Err(err) = check("map a DAX window's page", ret) {
-            panic!("{len:#x} bytes at {guest_addr:#x}: {err}");
-        }
+        check("map a DAX window's page", ret).map_err(|err| {
+            std::io::Error::other(format!("{len:#x} bytes at {guest_addr:#x}: {err}"))
+        })
     }
 
     /// Unmaps the `len` bytes at `guest_addr` that [`Shared::map_window`] mapped; nothing once the
     /// VM is gone, which took them with it.
-    pub(crate) fn unmap_window(&self, guest_addr: u64, len: u64) {
+    pub(crate) fn unmap_window(&self, guest_addr: u64, len: u64) -> std::io::Result<()> {
         let live = self.live.read().unwrap_or_else(|e| e.into_inner());
         if !*live {
-            return;
+            return Ok(());
         }
         // SAFETY: Unmaps what `map_window` mapped; the VM exists while `live` is held.
         let ret = unsafe { hv_vm_unmap(guest_addr, len as usize) };
-        if let Err(err) = check("unmap a DAX window's page", ret) {
-            panic!("{len:#x} bytes at {guest_addr:#x}: {err}");
-        }
+        check("unmap a DAX window's page", ret).map_err(|err| {
+            std::io::Error::other(format!("{len:#x} bytes at {guest_addr:#x}: {err}"))
+        })
     }
     /// Gives the host back the `len` bytes of guest RAM at `guest_addr`, at `host` in this
     /// process, whose contents the guest gave up (the balloon's): out of the VM, their host pages
@@ -1079,9 +1080,19 @@ impl Vcpu {
                 let write = class == EC_DATA_ABORT_LOWER
                     && syndrome & ESR_WNR != 0
                     && syndrome & ESR_CM == 0;
-                match virtio_extent::window_fault(e.physical_address, write) {
+                match virtio_extent::window_fault_until(
+                    e.physical_address,
+                    write,
+                    self.slot.kicked(),
+                ) {
                     // The page mapped, the access is retried.
-                    Some(Ok(())) => Ok(Exit::Handled(ExitKind::AccessRetried)),
+                    Some(Ok(virtio_extent::FaultOutcome::Resolved)) => {
+                        Ok(Exit::Handled(ExitKind::AccessRetried))
+                    }
+                    // The vCPU was kicked while waiting on the daemon (stop/pause/timeout): leave
+                    // PC on the faulting instruction so a resumed run retries it cleanly (board
+                    // 14210).
+                    Some(Ok(virtio_extent::FaultOutcome::Interrupted)) => Ok(Exit::Interrupted),
                     Some(Err(errno)) => {
                         let why = format!(
                             "a guest access to its DAX window at {:#x} ({}) failed: {errno}",

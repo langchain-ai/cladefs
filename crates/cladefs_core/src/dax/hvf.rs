@@ -143,6 +143,47 @@ impl HvfStage {
             Self::Ram(stage) => stage.release(),
         }
     }
+
+    /// Fallible second-stage map for wire receiver callers (`Client::make`), returning `Err`
+    /// instead of panicking on HVF/mmap errors so the receiver tears down cleanly without
+    /// acknowledging the stage op (board 14210).
+    pub fn try_map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
+        match self {
+            Self::Window(stage) => stage.try_map(offset, phys, len),
+            Self::Ram(stage) => {
+                stage.map(offset, phys, len);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fallible second-stage unmap for wire receiver callers (board 14210).
+    pub fn try_unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()> {
+        match self {
+            Self::Window(stage) => stage.try_unmap(offset, len, private),
+            Self::Ram(stage) => {
+                stage.unmap(offset, len, private);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fallible second-stage remap for wire receiver callers (board 14210).
+    pub fn try_remap(
+        &self,
+        offset: u64,
+        len: u64,
+        private: Private,
+        anew: &[Anew],
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Window(stage) => stage.try_remap(offset, len, private, anew),
+            Self::Ram(stage) => {
+                stage.remap(offset, len, private, anew);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl SecondStage for HvfStage {
@@ -168,21 +209,36 @@ impl SecondStage for HvfStage {
     }
 }
 
+/// Outcome of a cancellable guest fault on [`HvfSecondStage::fault_until`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultOutcome {
+    /// The faulted unit is mapped (or privatized) and the guest may retry its access.
+    Resolved,
+    /// The wait was cancelled (for example by a vCPU stop/kick); the guest's PC was not advanced
+    /// and the access can be retried if the machine runs again.
+    Interrupted,
+}
+
 /// What only the VMM can do for the window: map host memory into its guest at the window's
 /// offsets, and unmap it, as Hypervisor.framework's `hv_vm_map` and `hv_vm_unmap` do.
 pub trait GuestMemory: Send + Sync {
     /// Maps the `len` bytes of host memory at `host` into the window at `offset`, readable and
-    /// executable, and writable if `write`. A failure leaves the guest's memory unlike the
-    /// window's: the VMM panics.
+    /// executable, and writable if `write`.
     ///
     /// # Safety
     ///
     /// The memory stays mapped in this process until [`unmap`](Self::unmap) takes it out of the
     /// guest.
-    unsafe fn map(&self, offset: u64, host: NonNull<u8>, len: u64, write: bool);
+    unsafe fn map(
+        &self,
+        offset: u64,
+        host: NonNull<u8>,
+        len: u64,
+        write: bool,
+    ) -> std::io::Result<()>;
 
     /// Unmaps the `len` bytes at `offset` from the guest, which [`map`](Self::map) mapped.
-    fn unmap(&self, offset: u64, len: u64);
+    fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()>;
 }
 
 /// A run of an arena's memory object mapped into this process, read-only, which the guest maps
@@ -385,11 +441,26 @@ impl HvfSecondStage {
     /// or once what resolves its faults went ([`Faults::lost`]): nothing refused, the VM can't go
     /// on without its daemon.
     pub fn fault(&self, offset: u64, access: Access) -> Result<(), Errno> {
+        match self.fault_until(offset, access, std::future::pending())? {
+            FaultOutcome::Resolved => Ok(()),
+            FaultOutcome::Interrupted => unreachable!("pending future never resolves"),
+        }
+    }
+
+    /// As [`Self::fault`], but returns [`FaultOutcome::Interrupted`] promptly if `cancel` resolves
+    /// while waiting for the daemon to fault in the page (board 14210).
+    pub fn fault_until<F: std::future::Future<Output = ()>>(
+        &self,
+        offset: u64,
+        access: Access,
+        cancel: F,
+    ) -> Result<FaultOutcome, Errno> {
         if offset >= self.size {
             return Err(Errno::EINVAL);
         }
         let at = offset - offset % self.unit;
         let faults = self.faults.get().ok_or(Errno::ENOTCONN)?;
+        let mut cancel = std::pin::pin!(cancel);
         // The unmaps made as the daemon was last asked to name the unit. The guest's next change
         // may take a unit away after the daemon named it, before its fault's reply comes back,
         // as the window then lets go of it too (a MAP of a unit beside it, board 14436): asked
@@ -398,41 +469,75 @@ impl HvfSecondStage {
         let mut asked = None;
         loop {
             {
-                let mut state = self.state.lock().unwrap();
+                let Ok(mut state) = self.state.lock() else {
+                    return Err(Errno::ENOTCONN);
+                };
                 if state.released {
                     return Err(Errno::ENOTCONN);
                 }
                 match (state.units.get(&at), access) {
                     (Some(Unit::Private), _)
                     | (Some(Unit::Named { .. } | Unit::CleanPrivate), Access::Read) => {
-                        return Ok(());
+                        return Ok(FaultOutcome::Resolved);
                     }
                     (Some(Unit::CleanPrivate), Access::Write) => {
                         let Some((memory, _)) = self.private.get() else {
                             return Err(Errno::EROFS);
                         };
-                        self.guest.unmap(at, self.unit);
+                        if let Err(err) = self.guest.unmap(at, self.unit) {
+                            log::error!(
+                                "unmapping clean private DAX unit at {at:#x} for write: {err}"
+                            );
+                            return Err(Errno::EIO);
+                        }
                         // SAFETY: The private memory, mapped as long as the stage, which unmaps
                         // every unit from the guest before it goes.
-                        unsafe {
+                        let mapped = unsafe {
                             let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                            self.guest.map(at, ptr, self.unit, true);
+                            self.guest.map(at, ptr, self.unit, true)
+                        };
+                        if let Err(err) = mapped {
+                            log::error!(
+                                "remapping clean private DAX unit at {at:#x} writable: {err}"
+                            );
+                            state.units.remove(&at);
+                            self.end_private(&mut state, &[at]);
+                            return Err(Errno::EIO);
                         }
                         state.units.insert(at, Unit::Private);
-                        return Ok(());
+                        return Ok(FaultOutcome::Resolved);
                     }
                     (Some(Unit::Named { .. }), Access::Write) => {
                         let start = std::time::Instant::now();
                         self.privatize(&mut state, at..at + self.unit)?;
                         self.count_copies(1, start);
-                        return Ok(());
+                        return Ok(FaultOutcome::Resolved);
                     }
                     (None, _) if asked == Some(state.unmaps) => return Err(Errno::ENOENT),
                     (None, _) => asked = Some(state.unmaps),
                 }
             }
-            if let Err(err) = futures::executor::block_on(faults.fault_page(at)) {
-                return Err(if faults.lost() { Errno::ENOTCONN } else { err });
+            // Poll `cancel` first inside `block_on` before creating/polling the fault RPC future,
+            // so a vCPU that has already been kicked returns `Interrupted` without even sending a
+            // fault request, and a kick arriving mid-fault wakes `block_on` immediately.
+            let mut fault_fut = None;
+            let outcome = futures::executor::block_on(std::future::poll_fn(|cx| {
+                if cancel.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Ok(FaultOutcome::Interrupted));
+                }
+                let fut = fault_fut.get_or_insert_with(|| faults.fault_page(at));
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        std::task::Poll::Ready(Ok(FaultOutcome::Resolved))
+                    }
+                    std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }));
+            match outcome {
+                Ok(FaultOutcome::Resolved) => {}
+                Ok(FaultOutcome::Interrupted) => return Ok(FaultOutcome::Interrupted),
+                Err(err) => return Err(if faults.lost() { Errno::ENOTCONN } else { err }),
             }
         }
     }
@@ -526,17 +631,29 @@ impl HvfSecondStage {
             return Err(Errno::ENOMEM);
         }
         for at in clean {
-            self.guest.unmap(at, self.unit);
+            if let Err(err) = self.guest.unmap(at, self.unit) {
+                log::error!("unmapping clean private DAX unit at {at:#x}: {err}");
+                return Err(Errno::EIO);
+            }
             // SAFETY: The private memory, mapped as long as the stage, which unmaps every unit
             // from the guest before it goes.
-            unsafe {
+            let mapped = unsafe {
                 let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                self.guest.map(at, ptr, self.unit, true);
+                self.guest.map(at, ptr, self.unit, true)
+            };
+            if let Err(err) = mapped {
+                log::error!("remapping clean private DAX unit at {at:#x} writable: {err}");
+                state.units.remove(&at);
+                self.end_private(state, &[at]);
+                return Err(Errno::EIO);
             }
             state.units.insert(at, Unit::Private);
         }
         for (at, phys) in named {
-            let (fd, _) = self.memory(phys.arena).expect("a window's page is of its arenas");
+            let Some((fd, _)) = self.memory(phys.arena) else {
+                log::error!("privatizing DAX unit at {at:#x}: unknown arena {:?}", phys.arena);
+                return Err(Errno::EIO);
+            };
             // SAFETY: The unit's bytes of the private memory, within the window's size, which only
             // the guest reads, through the mapping made below once they are written.
             let bytes = unsafe {
@@ -546,11 +663,18 @@ impl HvfSecondStage {
                 )
             };
             super::read_at(fd, bytes, phys.offset);
-            self.guest.unmap(at, self.unit);
+            if let Err(err) = self.guest.unmap(at, self.unit) {
+                log::error!("unmapping shared DAX unit at {at:#x} for copy-on-write: {err}");
+                return Err(Errno::EIO);
+            }
             // SAFETY: The private memory, mapped as long as the stage, which unmaps every unit
             // from the guest before it goes.
-            unsafe {
-                self.guest.map(at, NonNull::from(&mut bytes[0]), self.unit, true);
+            let mapped =
+                unsafe { self.guest.map(at, NonNull::from(&mut bytes[0]), self.unit, true) };
+            if let Err(err) = mapped {
+                log::error!("mapping private DAX unit at {at:#x}: {err}");
+                state.units.remove(&at);
+                return Err(Errno::EIO);
             }
             state.units.insert(at, Unit::Private);
             *state.private.entry(host_page_of(at)).or_insert(0) += 1;
@@ -603,12 +727,38 @@ impl HvfSecondStage {
     /// are written by the daemon before `StageOp::Map` and stay immutable while mapped, and every
     /// `StageOp::Map` installs a fresh `HostRun` mapped `PROT_READ` and stage-2 read-only
     /// (`write = false`), so neither host nor guest writes through `HostRun`.
-    fn host_run(&self, phys: PhysLocation, len: u64) -> (Arc<HostRun>, NonNull<u8>) {
-        let (fd, _) = self.memory(phys.arena).expect("a window's page is of its arenas");
+    fn host_run(
+        &self,
+        phys: PhysLocation,
+        len: u64,
+    ) -> std::io::Result<(Arc<HostRun>, NonNull<u8>)> {
+        let Some((fd, _)) = self.memory(phys.arena) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mapping {len:#x} bytes: arena {:?} is not among the window's", phys.arena),
+            ));
+        };
         let host_page = page_size();
         let from = phys.offset - phys.offset % host_page;
         let delta = (phys.offset - from) as usize;
-        let mapped = (delta + len as usize).next_multiple_of(host_page as usize);
+        let len_usize = usize::try_from(len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mapping length {len:#x} overflows usize"),
+            )
+        })?;
+        let mapped = delta
+            .checked_add(len_usize)
+            .and_then(|n| n.checked_next_multiple_of(host_page as usize))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "mapping {len:#x} bytes at {:#x} overflows host mapping size",
+                        phys.offset
+                    ),
+                )
+            })?;
         // SAFETY: A new read-only private mapping of an open descriptor's object, whose result is
         // checked.
         let addr = unsafe {
@@ -621,24 +771,27 @@ impl HvfSecondStage {
                 from as libc::off_t,
             )
         };
-        assert!(
-            addr != libc::MAP_FAILED,
-            "mapping {len:#x} bytes of arena {:?} at {:#x}: {}",
-            phys.arena,
-            phys.offset,
-            std::io::Error::last_os_error()
-        );
-        let run = Arc::new(HostRun {
-            addr: NonNull::new(addr.cast()).expect("mmap's address"),
-            len: mapped,
-        });
+        if addr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "mapping {len:#x} bytes of arena {:?} at {:#x}: {err}",
+                    phys.arena, phys.offset
+                ),
+            ));
+        }
+        let Some(non_null) = NonNull::new(addr.cast()) else {
+            return Err(std::io::Error::other("mmap returned null address"));
+        };
+        let run = Arc::new(HostRun { addr: non_null, len: mapped });
         // SAFETY: Within the run just mapped.
         let start = unsafe { NonNull::new_unchecked(run.addr.as_ptr().add(delta)) };
-        (run, start)
+        Ok((run, start))
     }
 
-    /// Unmaps from the guest, in runs, the units of `units`, consecutive or not, in order.
-    fn unmap_units(&self, units: &[u64]) {
+    /// Coalesces sorted `units` into contiguous `(start, len)` byte runs.
+    fn unit_runs(&self, units: &[u64]) -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for &at in units {
             match runs.last_mut() {
@@ -646,14 +799,12 @@ impl HvfSecondStage {
                 _ => runs.push((at, self.unit)),
             }
         }
-        for (start, len) in runs {
-            self.guest.unmap(start, len);
-        }
+        runs
     }
 
     /// The private units' runs, by window offset.
     pub fn private_runs(&self) -> Result<Vec<std::ops::Range<u64>>> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
         for (&at, unit) in &state.units {
             if !matches!(unit, Unit::Private) {
@@ -669,7 +820,7 @@ impl HvfSecondStage {
 
     /// How many host pages hold private units: what `private_max` bounds.
     pub fn private_pages(&self) -> u64 {
-        self.state.lock().unwrap().private.len() as u64
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).private.len() as u64
     }
 
     /// What making units private cost: runs, units and nanoseconds.
@@ -692,7 +843,7 @@ impl HvfSecondStage {
 
     /// How many units are mapped into the guest.
     pub fn installed(&self) -> u64 {
-        self.state.lock().unwrap().units.len() as u64
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).units.len() as u64
     }
 
     /// Runs overwritten and left out to keep within a budget: none, as it has no budget to keep.
@@ -748,12 +899,21 @@ impl HvfSecondStage {
         let mut transitioned = Vec::with_capacity(dirty.len());
         let rollback = |state: &mut State, transitioned: &[u64]| {
             for &at in transitioned {
-                self.guest.unmap(at, self.unit);
+                if let Err(err) = self.guest.unmap(at, self.unit) {
+                    log::error!("rolling back snapshot_dirty_disk unmap at {at:#x}: {err}");
+                    continue;
+                }
                 // SAFETY: `at + unit_len <= memory.len` because every unit offset in `state.units`
                 // is unit-aligned within `self.size == memory.len`, and `memory` outlives the stage.
-                unsafe {
+                let mapped = unsafe {
                     let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                    self.guest.map(at, ptr, self.unit, true);
+                    self.guest.map(at, ptr, self.unit, true)
+                };
+                if let Err(err) = mapped {
+                    log::error!("rolling back snapshot_dirty_disk map at {at:#x}: {err}");
+                    state.units.remove(&at);
+                    self.end_private(state, &[at]);
+                    continue;
                 }
                 state.units.insert(at, Unit::Private);
             }
@@ -761,12 +921,23 @@ impl HvfSecondStage {
         for &at in &dirty {
             // Re-arm read-only BEFORE reading the bytes so any concurrent guest store traps and
             // waits for `self.state` rather than slipping past this commit.
-            self.guest.unmap(at, self.unit);
+            if let Err(err) = self.guest.unmap(at, self.unit) {
+                log::error!("snapshot_dirty_disk unmap at {at:#x}: {err}");
+                rollback(&mut state, &transitioned);
+                return Err(Errno::EIO);
+            }
             // SAFETY: `at + unit_len <= memory.len` because every unit offset in `state.units` is
             // unit-aligned within `self.size == memory.len`, and `memory` outlives the stage.
-            unsafe {
+            let mapped = unsafe {
                 let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                self.guest.map(at, ptr, self.unit, false);
+                self.guest.map(at, ptr, self.unit, false)
+            };
+            if let Err(err) = mapped {
+                log::error!("snapshot_dirty_disk map RO at {at:#x}: {err}");
+                state.units.remove(&at);
+                self.end_private(&mut state, &[at]);
+                rollback(&mut state, &transitioned);
+                return Err(Errno::EIO);
             }
             state.units.insert(at, Unit::CleanPrivate);
             transitioned.push(at);
@@ -792,13 +963,17 @@ impl HvfSecondStage {
     /// Lets go of every page: each unmapped from the guest, which reaches nothing in the window
     /// after, as the cell's connection goes.
     pub fn release(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.released {
             return;
         }
         state.released = true;
         let units: Vec<u64> = state.units.keys().copied().collect();
-        self.unmap_units(&units);
+        for (start, len) in self.unit_runs(&units) {
+            if let Err(err) = self.guest.unmap(start, len) {
+                log::warn!("releasing DAX window run {len:#x} bytes at {start:#x}: {err}");
+            }
+        }
         state.units.clear();
         let pages = std::mem::take(&mut state.private);
         if let Some((memory, _)) = self.private.get() {
@@ -807,94 +982,167 @@ impl HvfSecondStage {
             }
         }
     }
-}
 
-impl SecondStage for HvfSecondStage {
-    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
-        assert!(
-            offset.is_multiple_of(self.unit)
-                && len.is_multiple_of(self.unit)
-                && phys.offset.is_multiple_of(self.unit)
-                && offset + len <= self.size,
-            "a map of {len:#x} bytes at {offset:#x} from {phys:?}, units of {:#x}",
-            self.unit
-        );
-        let mut state = self.state.lock().unwrap();
+    /// Maps `len` bytes from `phys` at `offset`, returning `Err` instead of panicking on bounds,
+    /// arena, `mmap`, or `GuestMemory` failures while keeping `state.units` consistent with the
+    /// guest's stage-2 mappings (board 14210).
+    pub fn try_map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
+        let Some(end) = offset.checked_add(len) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a map of {len:#x} bytes at {offset:#x} overflows u64"),
+            ));
+        };
+        if !offset.is_multiple_of(self.unit)
+            || !len.is_multiple_of(self.unit)
+            || !phys.offset.is_multiple_of(self.unit)
+            || end > self.size
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "a map of {len:#x} bytes at {offset:#x} from {phys:?}, units of {:#x}",
+                    self.unit
+                ),
+            ));
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return Err(std::io::Error::other("HVF DAX stage state poisoned"));
+        };
         if state.released {
-            return;
+            return Ok(());
         }
         // What the window mapped there before is taken away first, as `dax::uffd` takes it away:
         // a map names the range anew, whatever it named. A private unit stays the guest's copy.
-        let replaced: Vec<u64> = (state.units.range(offset..offset + len))
+        let replaced: Vec<u64> = (state.units.range(offset..end))
             .filter(|(_, unit)| matches!(unit, Unit::Named { .. }))
             .map(|(&at, _)| at)
             .collect();
-        self.unmap_units(&replaced);
-        for at in &replaced {
-            state.units.remove(at);
-        }
-        let (run, host) = self.host_run(phys, len);
-        // The units mapped anew, in runs: a private unit there stays the guest's copy.
-        let mut mapping: Option<(u64, u64)> = None;
-        let flush = |mapping: &mut Option<(u64, u64)>| {
-            if let Some((start, len)) = mapping.take() {
-                // SAFETY: Of the run, which each unit mapped holds until it is unmapped.
-                unsafe {
-                    let at = NonNull::new_unchecked(host.as_ptr().add((start - offset) as usize));
-                    self.guest.map(start, at, len, false);
-                }
+        for (start, run_len) in self.unit_runs(&replaced) {
+            self.guest.unmap(start, run_len)?;
+            for at in (start..start + run_len).step_by(self.unit as usize) {
+                state.units.remove(&at);
             }
-        };
-        for at in (offset..offset + len).step_by(self.unit as usize) {
+        }
+        let (run, host) = self.host_run(phys, len)?;
+        // Collect contiguous runs of non-private units to map, then insert into `state.units` only
+        // after each `guest.map` call succeeds so a failure leaves `state.units` accurate.
+        let mut to_map: Vec<(u64, u64)> = Vec::new();
+        for at in (offset..end).step_by(self.unit as usize) {
             if matches!(state.units.get(&at), Some(Unit::Private | Unit::CleanPrivate)) {
-                flush(&mut mapping);
                 continue;
             }
-            let unit_phys = PhysLocation { arena: phys.arena, offset: phys.offset + (at - offset) };
-            state.units.insert(at, Unit::Named { _run: run.clone(), phys: unit_phys });
-            match &mut mapping {
-                Some((start, len)) if *start + *len == at => *len += self.unit,
-                _ => {
-                    flush(&mut mapping);
-                    mapping = Some((at, self.unit));
-                }
+            match to_map.last_mut() {
+                Some((start, run_len)) if *start + *run_len == at => *run_len += self.unit,
+                _ => to_map.push((at, self.unit)),
             }
         }
-        flush(&mut mapping);
+        for (start, run_len) in to_map {
+            // SAFETY: Of the run, which each unit mapped holds until it is unmapped.
+            unsafe {
+                let at = NonNull::new_unchecked(host.as_ptr().add((start - offset) as usize));
+                self.guest.map(start, at, run_len, false)?;
+            }
+            for at in (start..start + run_len).step_by(self.unit as usize) {
+                let unit_phys =
+                    PhysLocation { arena: phys.arena, offset: phys.offset + (at - offset) };
+                state.units.insert(at, Unit::Named { _run: run.clone(), phys: unit_phys });
+            }
+        }
+        Ok(())
     }
 
-    fn unmap(&self, offset: u64, len: u64, private: Private) {
-        let mut state = self.state.lock().unwrap();
+    /// Unmaps `len` bytes at `offset`, returning `Err` instead of panicking on bounds or
+    /// `GuestMemory` failures while keeping `state.units` consistent (board 14210).
+    pub fn try_unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()> {
+        let Some(end) = offset.checked_add(len) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("an unmap of {len:#x} bytes at {offset:#x} overflows u64"),
+            ));
+        };
+        if end > self.size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "an unmap of {len:#x} bytes at {offset:#x} exceeds window {:#x}",
+                    self.size
+                ),
+            ));
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return Err(std::io::Error::other("HVF DAX stage state poisoned"));
+        };
         if state.released {
-            return;
+            return Ok(());
         }
         // The window maps and unmaps whole host pages: an unmap of some units of one takes its
         // other units away too, which the window has let go of (a composed page's slab freed),
         // keeping their private copies, as `dax::uffd`'s replaced memory does. Only the units
         // asked end their private copies (board 14436).
         let host_page = page_size();
-        let end = offset + len;
         let whole = offset - offset % host_page..end.next_multiple_of(host_page).min(self.size);
         let mut gone = Vec::new();
-        let mut ended = Vec::new();
         for (&at, unit) in state.units.range(whole) {
             match (unit, private) {
-                (Unit::Named { .. }, _) => gone.push(at),
+                (Unit::Named { .. }, _) => gone.push((at, false)),
                 (Unit::Private | Unit::CleanPrivate, Private::End)
                     if (offset..end).contains(&at) =>
                 {
-                    gone.push(at);
-                    ended.push(at);
+                    gone.push((at, true));
                 }
                 (Unit::Private | Unit::CleanPrivate, _) => {}
             }
         }
-        self.unmap_units(&gone);
-        for at in &gone {
-            state.units.remove(at);
+        let gone_offsets: Vec<u64> = gone.iter().map(|&(at, _)| at).collect();
+        let mut idx = 0;
+        let mut ended = Vec::new();
+        for (start, run_len) in self.unit_runs(&gone_offsets) {
+            if let Err(err) = self.guest.unmap(start, run_len) {
+                self.end_private(&mut state, &ended);
+                return Err(err);
+            }
+            let run_end = start + run_len;
+            while idx < gone.len() && gone[idx].0 < run_end {
+                let (at, was_private) = gone[idx];
+                state.units.remove(&at);
+                if was_private {
+                    ended.push(at);
+                }
+                idx += 1;
+            }
         }
         self.end_private(&mut state, &ended);
         state.unmaps += 1;
+        Ok(())
+    }
+
+    /// Unmaps `offset..offset + len` and applies `anew`, returning `Err` on failure (board 14210).
+    pub fn try_remap(
+        &self,
+        offset: u64,
+        len: u64,
+        private: Private,
+        anew: &[Anew],
+    ) -> std::io::Result<()> {
+        self.try_unmap(offset, len, private)?;
+        for anew in anew {
+            match *anew {
+                Anew::Mapped { offset, len } => self.window_mapped(offset, len),
+                Anew::Map { offset, phys, len } => self.try_map(offset, phys, len)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SecondStage for HvfSecondStage {
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+        self.try_map(offset, phys, len).unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fn unmap(&self, offset: u64, len: u64, private: Private) {
+        self.try_unmap(offset, len, private).unwrap_or_else(|err| panic!("{err}"));
     }
 }
 
@@ -919,13 +1167,21 @@ mod tests {
     struct Recorded(Mutex<Vec<String>>);
 
     impl GuestMemory for Recorded {
-        unsafe fn map(&self, offset: u64, _host: NonNull<u8>, len: u64, write: bool) {
+        unsafe fn map(
+            &self,
+            offset: u64,
+            _host: NonNull<u8>,
+            len: u64,
+            write: bool,
+        ) -> std::io::Result<()> {
             let kind = if write { "map rw" } else { "map ro" };
             self.0.lock().unwrap().push(format!("{kind} {offset:#x} {len:#x}"));
+            Ok(())
         }
 
-        fn unmap(&self, offset: u64, len: u64) {
+        fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
             self.0.lock().unwrap().push(format!("unmap {offset:#x} {len:#x}"));
+            Ok(())
         }
     }
 
@@ -1357,5 +1613,125 @@ mod tests {
             "snapshot_dirty_disk silently lost dirty units on EIO (converted Unit::Private to CleanPrivate before write/flush succeeded)"
         );
         assert!(fd.is_some());
+    }
+
+    /// Board 14210: `fault_until` must unblock immediately when cancelled while waiting on a
+    /// stalled daemon fault, and must return `Interrupted` without calling `fault_page` when
+    /// already cancelled.
+    #[test]
+    fn fault_until_unblocks_promptly_when_cancelled() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct StalledFaults {
+            entered: mpsc::Sender<u64>,
+            calls: AtomicU64,
+        }
+
+        impl Faults for StalledFaults {
+            fn size(&self) -> u64 {
+                1 << 20
+            }
+
+            fn fault_page(&self, offset: u64) -> futures::future::BoxFuture<'_, Result<(), Errno>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _ = self.entered.send(offset);
+                Box::pin(std::future::pending())
+            }
+
+            fn probe(&self, offset: u64) -> futures::future::BoxFuture<'_, Result<(), Errno>> {
+                self.fault_page(offset)
+            }
+        }
+
+        let (stage, _guest) = stage();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let faults = Arc::new(StalledFaults { entered: entered_tx, calls: AtomicU64::new(0) });
+        let _serving = stage.serve(faults.clone()).unwrap();
+
+        // Already-cancelled fault returns `Interrupted` without issuing a fault RPC.
+        assert_eq!(
+            stage.fault_until(0, Access::Read, std::future::ready(())),
+            Ok(FaultOutcome::Interrupted)
+        );
+        assert_eq!(faults.calls.load(Ordering::SeqCst), 0);
+
+        // In-flight stalled fault unblocks promptly once the cancel future resolves.
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stage_t = stage.clone();
+        let worker = std::thread::spawn(move || {
+            let res = stage_t.fault_until(0, Access::Read, async move {
+                let _ = cancel_rx.await;
+            });
+            let _ = done_tx.send(res);
+        });
+
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        cancel_tx.send(()).unwrap();
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fault_until hung after cancel fired");
+        assert_eq!(res, Ok(FaultOutcome::Interrupted));
+        worker.join().unwrap();
+    }
+
+    /// Board 14210: `try_map` returns `Err` instead of panicking when `GuestMemory::map` fails,
+    /// leaves `state.units` consistent with what actually mapped, and allows clean `release()`.
+    #[test]
+    fn try_map_failure_returns_err_without_poisoning_state() {
+        struct FailOnSecondMap {
+            maps: AtomicU64,
+            unmapped: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl GuestMemory for FailOnSecondMap {
+            unsafe fn map(
+                &self,
+                _offset: u64,
+                _host: NonNull<u8>,
+                _len: u64,
+                _write: bool,
+            ) -> std::io::Result<()> {
+                if self.maps.fetch_add(1, Ordering::SeqCst) == 2 {
+                    return Err(std::io::Error::other("simulated hv_vm_map HV_ERROR"));
+                }
+                Ok(())
+            }
+
+            fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+                self.unmapped.lock().unwrap().push((offset, len));
+                Ok(())
+            }
+        }
+
+        let mut arena = tempfile::tempfile().unwrap();
+        arena.write_all(&[7; 256 << 10]).unwrap();
+        let guest =
+            Arc::new(FailOnSecondMap { maps: AtomicU64::new(0), unmapped: Mutex::new(Vec::new()) });
+        let stage = HvfSecondStage::new(
+            1 << 20,
+            vec![(ArenaId::DEFAULT, OwnedFd::from(arena))],
+            guest.clone(),
+        )
+        .unwrap();
+        stage.copy_on_write(4).unwrap();
+        let unit = map_unit();
+
+        // Map and privatize `unit` (maps #0 and #1), splitting a 3-unit map into two guest.map
+        // calls: `[0, unit)` (map #2 -> fails!) and `[2*unit, 3*unit)`.
+        stage.try_map(unit, at(unit), unit).unwrap();
+        {
+            let mut state = stage.state.lock().unwrap();
+            stage.privatize(&mut state, unit..2 * unit).unwrap();
+        }
+        let err = stage.try_map(0, at(0), 3 * unit).unwrap_err();
+        assert!(err.to_string().contains("HV_ERROR"), "{err}");
+        // Only the previously privatized unit at `unit` should remain tracked (no failed unit 0).
+        assert_eq!(stage.installed(), 1);
+        guest.unmapped.lock().unwrap().clear();
+        stage.release();
+        assert_eq!(*guest.unmapped.lock().unwrap(), vec![(unit, unit)]);
+        assert_eq!(stage.installed(), 0);
     }
 }

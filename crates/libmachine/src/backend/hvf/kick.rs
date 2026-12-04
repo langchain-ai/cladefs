@@ -9,8 +9,11 @@
 //! the guest to power its vCPU on (PSCI CPU_ON) or for an interrupt (WFI), and a kick wakes
 //! those waits too. Its [`CpuSlot`] holds what each needs.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use super::ffi::{hv_vcpu_t, hv_vcpus_exit};
@@ -36,6 +39,9 @@ struct State {
     power: Powered,
     /// An interrupt was sent since the vCPU last waited for one.
     interrupted: bool,
+    /// Waker for an async host wait (e.g. a DAX window fault) currently parked on this vCPU
+    /// thread so [`CpuSlot::kick`] interrupts it immediately (board 14210).
+    fault_waker: Option<Waker>,
 }
 
 /// What a vCPU thread found when it asked whether its vCPU is on.
@@ -70,6 +76,7 @@ impl CpuSlot {
             state: Mutex::new(State {
                 power: if boot { Powered::On } else { Powered::Off },
                 interrupted: false,
+                fault_waker: None,
             }),
             wake: Condvar::new(),
         }
@@ -93,8 +100,20 @@ impl CpuSlot {
             // SAFETY: reads one ID from a live local; any thread may ask a vCPU to exit.
             unsafe { hv_vcpus_exit(&id, 1) };
         }
-        let _state = self.lock();
-        self.wake.notify_all();
+        let waker = {
+            let mut state = self.lock();
+            self.wake.notify_all();
+            state.fault_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// A future that resolves as soon as this vCPU is kicked (or immediately if already kicked),
+    /// for cancelling a blocking DAX window fault wait on [`StopHandle::stop`] (board 14210).
+    pub(crate) fn kicked(&self) -> Kicked<'_> {
+        Kicked { slot: self }
     }
 
     /// Clears the kick: the run loop is about to check why it might stop.
@@ -191,6 +210,35 @@ impl CpuSlot {
             Power::Starting { entry, context } => Powered::Starting { entry, context },
             Power::On => Powered::On,
         };
+    }
+}
+
+/// Future returned by [`CpuSlot::kicked`], waking on [`CpuSlot::kick`].
+pub(crate) struct Kicked<'a> {
+    slot: &'a CpuSlot,
+}
+
+impl Future for Kicked<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.slot.kicked.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        let mut state = self.slot.lock();
+        // Re-check under the lock after `kick()`'s SeqCst store so a concurrent `kick()` either
+        // sees our registered waker or we observe `kicked == true`.
+        if self.slot.kicked.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        state.fault_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for Kicked<'_> {
+    fn drop(&mut self) {
+        self.slot.lock().fault_waker = None;
     }
 }
 

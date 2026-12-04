@@ -66,18 +66,23 @@ pub trait WindowVm: Send + Sync {
     fn remove_slot(&self, slot: u32);
 
     /// Maps the `len` bytes of host memory at `host` into the guest at `guest_addr`, readable and
-    /// executable, and writable if `write` (Hypervisor.framework's `hv_vm_map`). A failure leaves
-    /// the guest's memory unlike the window's: the VMM panics.
+    /// executable, and writable if `write` (Hypervisor.framework's `hv_vm_map`).
     ///
     /// # Safety
     ///
     /// The memory stays mapped in this process until [`WindowVm::unmap`] takes it out of the guest.
     #[cfg(not(target_os = "linux"))]
-    unsafe fn map(&self, guest_addr: u64, host: NonNull<u8>, len: u64, write: bool);
+    unsafe fn map(
+        &self,
+        guest_addr: u64,
+        host: NonNull<u8>,
+        len: u64,
+        write: bool,
+    ) -> io::Result<()>;
 
     /// Unmaps the `len` bytes at `guest_addr` from the guest, which [`WindowVm::map`] mapped.
     #[cfg(not(target_os = "linux"))]
-    fn unmap(&self, guest_addr: u64, len: u64);
+    fn unmap(&self, guest_addr: u64, len: u64) -> io::Result<()>;
 }
 
 /// Maps guest memory for the guest ahead of its accesses, as KVM's `KVM_PRE_FAULT_MEMORY` does,
@@ -354,13 +359,13 @@ struct GuestAt {
 
 #[cfg(not(target_os = "linux"))]
 impl cladefs::GuestMemory for GuestAt {
-    unsafe fn map(&self, offset: u64, host: NonNull<u8>, len: u64, write: bool) {
+    unsafe fn map(&self, offset: u64, host: NonNull<u8>, len: u64, write: bool) -> io::Result<()> {
         // SAFETY: As the stage promises: the memory stays mapped until it unmaps it.
         unsafe { self.vm.map(self.start + offset, host, len, write) }
     }
 
-    fn unmap(&self, offset: u64, len: u64) {
-        self.vm.unmap(self.start + offset, len);
+    fn unmap(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.vm.unmap(self.start + offset, len)
     }
 }
 
@@ -386,6 +391,22 @@ pub fn is_window(gpa: u64) -> bool {
 /// errno of a fault the guest can't go on from.
 #[cfg(not(target_os = "linux"))]
 pub fn window_fault(gpa: u64, write: bool) -> Option<Result<(), cladefs::Errno>> {
+    window_fault_until(gpa, write, std::future::pending()).map(|res| {
+        res.map(|outcome| match outcome {
+            cladefs::FaultOutcome::Resolved => (),
+            cladefs::FaultOutcome::Interrupted => unreachable!("pending future never resolves"),
+        })
+    })
+}
+
+/// As [`window_fault`], but returns `Some(Ok(FaultOutcome::Interrupted))` promptly if `cancel`
+/// resolves while waiting on the extent daemon (board 14210).
+#[cfg(not(target_os = "linux"))]
+pub fn window_fault_until(
+    gpa: u64,
+    write: bool,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Option<Result<cladefs::FaultOutcome, cladefs::Errno>> {
     let stage = {
         let stages = STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let within = |(start, len, _): &&(u64, u64, _)| {
@@ -396,7 +417,7 @@ pub fn window_fault(gpa: u64, write: bool) -> Option<Result<(), cladefs::Errno>>
     };
     let access = if write { cladefs::Access::Write } else { cladefs::Access::Read };
     Some(match stage {
-        (start, Some(stage)) => stage.fault(gpa - start, access),
+        (start, Some(stage)) => stage.fault_until(gpa - start, access, cancel),
         // The window's cell let go of it: nothing is there for the guest any more.
         (_, None) => Err(cladefs::Errno::ENOTCONN),
     })
@@ -567,9 +588,19 @@ mod macos_tests {
 
         fn release(&self, _start: u64, _len: u64) {}
 
-        unsafe fn map(&self, _guest_addr: u64, _host: NonNull<u8>, _len: u64, _write: bool) {}
+        unsafe fn map(
+            &self,
+            _guest_addr: u64,
+            _host: NonNull<u8>,
+            _len: u64,
+            _write: bool,
+        ) -> io::Result<()> {
+            Ok(())
+        }
 
-        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+        fn unmap(&self, _guest_addr: u64, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

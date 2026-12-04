@@ -344,13 +344,19 @@ impl virtio_extent::WindowVm for ExtentVm {
     // The BAR is the machine's for its life, as every BAR is: nothing to release.
     fn release(&self, _start: u64, _len: u64) {}
 
-    unsafe fn map(&self, guest_addr: u64, host: std::ptr::NonNull<u8>, len: u64, write: bool) {
+    unsafe fn map(
+        &self,
+        guest_addr: u64,
+        host: std::ptr::NonNull<u8>,
+        len: u64,
+        write: bool,
+    ) -> std::io::Result<()> {
         // SAFETY: As the stage promises: the memory stays mapped until it unmaps it.
-        unsafe { self.vm.map_window(guest_addr, host, len, write) };
+        unsafe { self.vm.map_window(guest_addr, host, len, write) }
     }
 
-    fn unmap(&self, guest_addr: u64, len: u64) {
-        self.vm.unmap_window(guest_addr, len);
+    fn unmap(&self, guest_addr: u64, len: u64) -> std::io::Result<()> {
+        self.vm.unmap_window(guest_addr, len)
     }
 }
 
@@ -366,8 +372,18 @@ mod tests {
             Err("unused".into())
         }
         fn release(&self, _start: u64, _len: u64) {}
-        unsafe fn map(&self, _guest_addr: u64, _host: std::ptr::NonNull<u8>, _len: u64, _w: bool) {}
-        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+        unsafe fn map(
+            &self,
+            _guest_addr: u64,
+            _host: std::ptr::NonNull<u8>,
+            _len: u64,
+            _w: bool,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn unmap(&self, _guest_addr: u64, _len: u64) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

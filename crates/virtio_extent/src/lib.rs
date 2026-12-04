@@ -50,6 +50,8 @@ pub use notices::{ConfigInterrupt, Notices, Resizing, StatsAsks};
 pub use persist::SnapshotMode;
 // cladefs: doc-4's protocol, its buffers, backends and interpreter, which a local process's ring to
 // the extent daemon shares (board 14378).
+#[cfg(not(target_os = "linux"))]
+pub use cladefs::FaultOutcome;
 pub use cladefs::extent_requests::{
     Backend, Buffers, BuffersError, Dialect, Guest, GuestBackend, GuestNotices, handle, protocol,
 };
@@ -57,7 +59,7 @@ pub use cladefs::extent_requests::{
 pub use window::dax_window_at;
 pub use window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowVm};
 #[cfg(not(target_os = "linux"))]
-pub use window::{is_window, window_fault};
+pub use window::{is_window, window_fault, window_fault_until};
 
 /// An error of the VMM's, which the device passes on.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

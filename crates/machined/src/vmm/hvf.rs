@@ -10,16 +10,23 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Code, Status};
 
 use crate::helper::wire::{self, Command, Event, How, Reply, command, event};
 use crate::proto;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
+
+/// How long [`Vm::stop`] waits for a cooperative `Stop` before escalating to `SIGTERM` (matching
+/// Linux Firecracker's `STOP_GRACE`; board 14210).
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// Additional grace after `SIGTERM` before escalating to unconditional `SIGKILL`.
+const KILL_GRACE: Duration = Duration::from_millis(250);
 
 /// A running (or suspended) machine, in its helper. Dropping it stops it, and kills its helper.
 pub(crate) struct Vm {
@@ -30,14 +37,23 @@ pub(crate) struct Vm {
     shared: Arc<Shared>,
     ended: watch::Receiver<Option<Ended>>,
     next_cmd: AtomicU64,
+    stop_grace: Duration,
+    kill_grace: Duration,
 }
 
 /// What a [`Vm`] and the task reading its helper share.
 struct Shared {
+    pid: u32,
     /// machined's end of the helper's socket; None once the helper is gone.
     to: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
     /// In-flight commands awaiting their [`Reply`] from the helper.
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    /// Set once [`Vm::stop`] is called so escalation runs once and signal termination reports
+    /// [`Ended::Stopped`] (matching Linux Firecracker's `stop_requested`).
+    stop_requested: AtomicBool,
+    /// Sends escalation signals (`SIGTERM` / `SIGKILL`) to the helper's owning task so signals are
+    /// delivered only while `child` is still unreaped (no PID-reuse race).
+    signal_tx: mpsc::UnboundedSender<libc::c_int>,
 }
 
 /// The helper binary of this machined: `machined-vm`, beside machined's own.
@@ -101,6 +117,17 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
+        Self::spawn_with_grace(helper, start, vsock_socket, console, STOP_GRACE, KILL_GRACE).await
+    }
+
+    async fn spawn_with_grace(
+        helper: &Path,
+        start: wire::Start,
+        vsock_socket: PathBuf,
+        console: impl Write + Send + 'static,
+        stop_grace: Duration,
+        kill_grace: Duration,
+    ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
         // Prepare and register the parent end of the socket pair BEFORE spawning the helper so no
@@ -121,9 +148,14 @@ impl Vm {
                 Status::internal(format!("starting the helper {}: {e}", helper.display()))
             })?;
         let pid = child.id().unwrap_or(0);
+        let child_pid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<libc::c_int>();
         let shared = Arc::new(Shared {
+            pid,
             to: tokio::sync::Mutex::new(Some(to)),
             pending: Mutex::new(HashMap::new()),
+            stop_requested: AtomicBool::new(false),
+            signal_tx,
         });
         let sent = async {
             let mut to = shared.to.lock().await;
@@ -141,22 +173,55 @@ impl Vm {
         let (ended_tx, ended) = watch::channel(None);
         let reading = shared.clone();
         tokio::spawn(async move {
-            let how = read_events(&mut from, started_tx, &reading, console).await;
-            let how = match how {
-                Some(how) => how,
-                None => {
-                    let status = child.wait().await;
-                    Ended::Failed(format!(
-                        "its helper process ended with no word of the machine ({})",
-                        status.map_or_else(|e| e.to_string(), |s| s.to_string())
-                    ))
+            let how = {
+                let read_fut = read_events(&mut from, started_tx, &reading, console);
+                tokio::pin!(read_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        how = &mut read_fut => break how,
+                        Some(sig) = signal_rx.recv() => {
+                            if let Some(pid) = child_pid {
+                                // SAFETY: `child` is owned exclusively by this task and has not
+                                // been reaped yet, so the kernel cannot have recycled `pid`.
+                                unsafe { libc::kill(pid, sig) };
+                            }
+                        }
+                    }
                 }
             };
             reading.to.lock().await.take();
             reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            if let Err(e) = child.wait().await {
-                log::warn!("machined: waiting for a helper: {e}");
-            }
+            let status = {
+                let wait_fut = child.wait();
+                tokio::pin!(wait_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        status = &mut wait_fut => break status,
+                        Some(sig) = signal_rx.recv() => {
+                            if let Some(pid) = child_pid {
+                                // SAFETY: `wait_fut` is polled first (`biased`) and has not reaped
+                                // `child` yet, so the kernel cannot have recycled `pid`.
+                                unsafe { libc::kill(pid, sig) };
+                            }
+                        }
+                    }
+                }
+            };
+            let how = match how {
+                Some(how) => {
+                    if let Err(e) = status {
+                        log::warn!("machined: waiting for a helper: {e}");
+                    }
+                    how
+                }
+                None if reading.stop_requested.load(Ordering::Acquire) => Ended::Stopped,
+                None => Ended::Failed(format!(
+                    "its helper process ended with no word of the machine ({})",
+                    status.map_or_else(|e| e.to_string(), |s| s.to_string())
+                )),
+            };
             ended_tx.send_replace(Some(how));
         });
         let started = match started.await {
@@ -165,15 +230,24 @@ impl Vm {
                 // Close our write half so the helper cannot block on stdin, and wait until the
                 // reader task finishes reaping `child.wait()` before returning `Err(status)` so
                 // `Machines::restore` never releases its reservation while the helper is still
-                // alive (board 15699, review 437 #2766).
+                // alive (board 15699, review 437 #2766). Escalate to SIGKILL if it hangs on exit.
                 shared.to.lock().await.take();
                 let mut ended = ended.clone();
-                let _ = ended.wait_for(Option::is_some).await;
+                if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
+                {
+                    let _ = shared.signal_tx.send(libc::SIGKILL);
+                    let _ = ended.wait_for(Option::is_some).await;
+                }
                 return Err(status);
             }
             Err(_) => {
                 let mut ended = ended.clone();
-                let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
+                if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
+                {
+                    let _ = shared.signal_tx.send(libc::SIGKILL);
+                    let _ = ended.wait_for(Option::is_some).await;
+                }
+                let how = ended.borrow().clone();
                 return Err(Status::failed_precondition(match how {
                     Some(Ended::Failed(why)) => why,
                     other => format!("the machine ended as it started: {other:?}"),
@@ -188,6 +262,8 @@ impl Vm {
                 shared,
                 ended,
                 next_cmd: AtomicU64::new(1),
+                stop_grace,
+                kill_grace,
             },
             started.restored_spec,
         ))
@@ -208,10 +284,43 @@ impl Vm {
         &self.cpu_fingerprint
     }
 
-    /// Stops the machine (its helper then frees it and ends): [`wait`](Self::wait) says when.
+    /// Stops the machine (cooperative `Stop`, escalating to `SIGTERM` after [`STOP_GRACE`] and
+    /// `SIGKILL` after [`KILL_GRACE`] if the helper does not exit): [`wait`](Self::wait) says when.
     pub(crate) fn stop(&self) {
+        if self.shared.stop_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let shared = self.shared.clone();
-        tokio::spawn(async move { send_stop(&shared).await });
+        let mut ended = self.ended.clone();
+        let stop_grace = self.stop_grace;
+        let kill_grace = self.kill_grace;
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + stop_grace;
+            // Bound the cooperative `Stop` write within `stop_grace` so a wedged helper with a
+            // full stdin socket buffer cannot delay signal escalation.
+            let _ = tokio::time::timeout_at(deadline, send_stop(&shared)).await;
+            if tokio::time::timeout_at(deadline, ended.wait_for(Option::is_some)).await.is_ok() {
+                return;
+            }
+            log::warn!(
+                "machined: helper pid {} did not exit within {:?} after Stop; escalating to SIGTERM",
+                shared.pid,
+                stop_grace,
+            );
+            if let Ok(mut to) = shared.to.try_lock() {
+                to.take();
+            }
+            let _ = shared.signal_tx.send(libc::SIGTERM);
+            if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_ok() {
+                return;
+            }
+            log::warn!(
+                "machined: helper pid {} did not exit within {:?} after SIGTERM; escalating to SIGKILL",
+                shared.pid,
+                kill_grace,
+            );
+            let _ = shared.signal_tx.send(libc::SIGKILL);
+        });
     }
 
     /// Pauses the machine's vCPUs and device thread.
@@ -360,5 +469,97 @@ async fn read_events(
                 return Some(how);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Board 14210: an unresponsive `machined-vm` helper that ignores cooperative `Stop` and
+    /// `SIGTERM` must be escalated to `SIGKILL` and reaped promptly so `Vm::wait`,
+    /// `DeleteMachine{force}`, and `machined` shutdown never hang.
+    #[tokio::test]
+    async fn stop_escalates_to_sigkill_on_unresponsive_helper() {
+        const CHILD_ENV: &str = "CLADEFS_MACHINED_STUCK_HELPER";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Act as a wedged helper: speak the start handshake on fd 0, ignore SIGTERM, never
+            // react to Command::Stop, and block forever until SIGKILL terminates us.
+            use std::os::fd::FromRawFd as _;
+            // SAFETY: Ignoring SIGTERM in this isolated test child process to force SIGKILL.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+            // SAFETY: Parent spawned us with a Unix socket on fd 0.
+            let std_sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
+            std_sock.set_nonblocking(true).unwrap();
+            let (mut from, mut to) =
+                tokio::net::UnixStream::from_std(std_sock).unwrap().into_split();
+            let _start = wire::read::<_, wire::Start>(&mut from).await.unwrap().unwrap();
+            let started = Event {
+                kind: Some(event::Kind::Started(wire::Started {
+                    cpu_fingerprint: "test-fp".into(),
+                    restored_spec: None,
+                })),
+            };
+            wire::write(&mut to, &started).await.unwrap();
+            // Intentionally never read `Command::Stop` and never exit.
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().expect("current test executable");
+        let wrapper = dir.path().join("stuck-helper.sh");
+        let script = format!(
+            "#!/bin/sh\nexport {CHILD_ENV}=1\nexec {:?} --exact \
+             vmm::hvf::tests::stop_escalates_to_sigkill_on_unresponsive_helper --nocapture\n",
+            exe
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let start = wire::Start {
+            protocol: wire::PROTOCOL,
+            spec: None,
+            images: dir.path().to_string_lossy().into_owned(),
+            vsock_socket: dir.path().join("vsock").to_string_lossy().into_owned(),
+            cladefs_socket: dir.path().join("cladefs").to_string_lossy().into_owned(),
+            restore: None,
+        };
+        let (vm, _) = Vm::spawn_with_grace(
+            &wrapper,
+            start,
+            dir.path().join("vsock"),
+            std::io::sink(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("spawn stuck helper");
+        let pid = vm.pid();
+        assert_ne!(pid, 0);
+
+        let started_stop = tokio::time::Instant::now();
+        vm.stop();
+        let ended = tokio::time::timeout(Duration::from_secs(5), vm.wait())
+            .await
+            .expect("Vm::stop failed to escalate and reap unresponsive helper");
+        assert!(matches!(ended, Ended::Stopped), "expected Ended::Stopped, got {ended:?}");
+        assert!(
+            started_stop.elapsed() < Duration::from_secs(3),
+            "escalation took {:?}",
+            started_stop.elapsed()
+        );
+        // Helper must be completely gone (not zombie or alive).
+        // SAFETY: `kill(pid, 0)` only probes process existence.
+        let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert_eq!(probe, -1, "helper pid {pid} still alive after Vm::wait returned");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH for reaped helper"
+        );
     }
 }

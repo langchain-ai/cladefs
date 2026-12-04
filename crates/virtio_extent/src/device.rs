@@ -1056,11 +1056,19 @@ mod tests {
         #[cfg(target_os = "linux")]
         fn remove_slot(&self, _slot: u32) {}
         #[cfg(not(target_os = "linux"))]
-        unsafe fn map(&self, _guest_addr: u64, _host: NonNull<u8>, _len: u64, _write: bool) {
+        unsafe fn map(
+            &self,
+            _guest_addr: u64,
+            _host: NonNull<u8>,
+            _len: u64,
+            _write: bool,
+        ) -> std::io::Result<()> {
             panic!("invalid snapshot placement must fail before mapping guest memory");
         }
         #[cfg(not(target_os = "linux"))]
-        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+        fn unmap(&self, _guest_addr: u64, _len: u64) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     fn base_state(

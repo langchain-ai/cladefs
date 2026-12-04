@@ -195,10 +195,18 @@ impl WindowStage {
     }
 
     fn on_daemon_lost(&self) {
-        if let Self::Custom(slot) = self
-            && let Some(stage) = slot.current()
-        {
-            stage.on_daemon_lost();
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Platform(PlatformStage::Window(stage)) => stage.release(),
+            #[cfg(target_os = "macos")]
+            Self::Platform(PlatformStage::Ram(_)) => {}
+            #[cfg(target_os = "linux")]
+            Self::Platform(_) => {}
+            Self::Custom(slot) => {
+                if let Some(stage) = slot.current() {
+                    stage.on_daemon_lost();
+                }
+            }
         }
     }
 
@@ -230,6 +238,9 @@ impl WindowStage {
 
     fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Platform(s) => s.try_map(offset, phys, len),
+            #[cfg(target_os = "linux")]
             Self::Platform(s) => {
                 s.map(offset, phys, len);
                 Ok(())
@@ -246,6 +257,9 @@ impl WindowStage {
 
     fn unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Platform(s) => s.try_unmap(offset, len, private),
+            #[cfg(target_os = "linux")]
             Self::Platform(s) => {
                 s.unmap(offset, len, private);
                 Ok(())
@@ -262,6 +276,9 @@ impl WindowStage {
 
     fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) -> std::io::Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Platform(s) => s.try_remap(offset, len, private, anew),
+            #[cfg(target_os = "linux")]
             Self::Platform(s) => {
                 s.remap(offset, len, private, anew);
                 Ok(())
@@ -1808,7 +1825,7 @@ impl Client {
     /// Closes the connection itself: its end is no daemon's going.
     fn close(&self) {
         self.closing.store(true, Ordering::Release);
-        self.window_work.lock().unwrap().take();
+        self.window_work.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.sender.shutdown();
     }
 
@@ -1895,12 +1912,12 @@ impl Client {
         let bytes = stream_bytes(&header);
         let (reply, replied) = oneshot::channel();
         {
-            let mut waiting = self.waiting.lock().unwrap();
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
             while !RECEIVING.get()
                 && let Some(full) = waiting.as_mut().filter(|w| !w.has_room(bytes))
             {
                 full.for_room += 1;
-                waiting = self.room.wait(waiting).unwrap();
+                waiting = self.room.wait(waiting).unwrap_or_else(|e| e.into_inner());
                 // Unless the connection went meanwhile, and what waited with it.
                 if let Some(waiting) = waiting.as_mut() {
                     waiting.for_room -= 1;
@@ -1924,7 +1941,7 @@ impl Client {
     /// reply of every request.
     fn answered(&self, id: u64) -> Option<oneshot::Sender<Reply>> {
         let (answered, told) = {
-            let mut waiting = self.waiting.lock().unwrap();
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
             let waiting = waiting.as_mut();
             let told = waiting.as_ref().is_some_and(|w| w.for_room > 0);
             (waiting.and_then(|w| w.remove(id)), told)
@@ -1940,7 +1957,60 @@ impl Client {
     /// with each acknowledgement, and otherwise once [`STAGE_COUNTS_EVERY`] has passed since it
     /// last did, as it makes them (TASK-91.16).
     fn receive(&self, mut receiver: Receiver) {
+        /// RAII teardown guard so normal loop exit AND any panic inside `Client::receive` (such as
+        /// a panicking stage op or callback) always marks the daemon lost, drains `waiting`
+        /// (waking all pending fault/request futures), notifies `room`, and shuts down `sender`
+        /// without double-panicking on poisoned locks (board 14210).
+        struct ReceiveCleanup<'a>(&'a Client);
+
+        impl Drop for ReceiveCleanup<'_> {
+            fn drop(&mut self) {
+                let client = self.0;
+                // The daemon went, unless the VM process closed the connection itself: no request
+                // is served, nor the window's faults, from now on, and the VM can't go on. Said
+                // before the requests waiting fail, so that what their failures do knows why, as
+                // the window's faults do, which wait for the VM process to stop then rather than
+                // abort it (TASK-231); and told of then too, so that a VMM stops its VM for it,
+                // rather than for what fails, a cell's open as its VM is created among them
+                // (TASK-232).
+                if !client.closing.load(Ordering::Acquire) {
+                    if std::thread::panicking() {
+                        log::error!(
+                            "the extent daemon client receiver panicked: failing pending requests"
+                        );
+                    } else {
+                        log::error!("the extent daemon went: the cell's requests fail from now on");
+                    }
+                    if let Some(stage) = client.stage.get()
+                        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            stage.on_daemon_lost();
+                        }))
+                        .is_err()
+                    {
+                        log::error!("window stage on_daemon_lost panicked during receiver cleanup");
+                    }
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        client.lost.happen();
+                    }))
+                    .is_err()
+                    {
+                        log::error!("on_daemon_lost listener panicked during receiver cleanup");
+                    }
+                }
+                // The requests waiting fail, as do those made from now on.
+                client.window_work.lock().unwrap_or_else(|e| e.into_inner()).take();
+                client.waiting.lock().unwrap_or_else(|e| e.into_inner()).take();
+                client.room.notify_all();
+                // cladefs: and a send under way, waiting for room in the socket, fails too: its
+                // end shut down here, as the daemon's shutting down its own fails no send on macOS
+                // (a BSD's), where it waited for good, a daemon that let the VM process go reading
+                // nothing more (board 13065). On Linux the daemon's shutdown failed it already.
+                client.sender.shutdown();
+            }
+        }
+
         RECEIVING.set(true);
+        let cleanup = ReceiveCleanup(self);
         // What a reply to MAPPINGS or an atomic STAGE_REMAP holds at most, past a message's most
         // otherwise: up to one mapping (or Mapped+Map pair) per logical block of its window
         // (TASK-79.43, board 11673).
@@ -2125,28 +2195,7 @@ impl Client {
                 told_private = told;
             }
         }
-        // The daemon went, unless the VM process closed the connection itself: no request is
-        // served, nor the window's faults, from now on, and the VM can't go on. Said before the
-        // requests waiting fail, so that what their failures do knows why, as the window's faults
-        // do, which wait for the VM process to stop then rather than abort it (TASK-231); and told
-        // of then too, so that a VMM stops its VM for it, rather than for what fails, a cell's
-        // open as its VM is created among them (TASK-232).
-        if !self.closing.load(Ordering::Acquire) {
-            log::error!("the extent daemon went: the cell's requests fail from now on");
-            if let Some(stage) = self.stage.get() {
-                stage.on_daemon_lost();
-            }
-            self.lost.happen();
-        }
-        // The requests waiting fail, as do those made from now on.
-        self.window_work.lock().unwrap().take();
-        self.waiting.lock().unwrap().take();
-        self.room.notify_all();
-        // cladefs: and a send under way, waiting for room in the socket, fails too: its end shut
-        // down here, as the daemon's shutting down its own fails no send on macOS (a BSD's), where
-        // it waited for good, a daemon that let the VM process go reading nothing more (board
-        // 13065). On Linux the daemon's shutdown failed it already.
-        self.sender.shutdown();
+        drop(cleanup);
         // Where a test has what the failing requests do come before the rest of the connection's
         // end (TASK-231, TASK-232).
         fail::fail_point!("client::requests_failed");
@@ -2184,7 +2233,7 @@ impl Client {
     /// cladefs: tells the daemon what the window's second stage is now ([`STAGE_COUNTS`]), its
     /// budget and private-page costs among it: the last told, of every thread's, as it is last.
     fn tell_counts(&self) -> std::io::Result<()> {
-        let _telling = self.telling.lock().unwrap();
+        let _telling = self.telling.lock().unwrap_or_else(|e| e.into_inner());
         let (header, payload) = Made::Counts {
             stage: self.stage_counts(),
             private: self.stage_counts.private(self.stage.get()),
@@ -2827,5 +2876,127 @@ mod tests {
             "in-process window must not park faults even when an on_daemon_lost callback exists"
         );
         assert!(vmm.lost(), "VMM window must still park faults until the exit handler runs");
+    }
+
+    /// Board 14210: if `Client::receive` panics while applying a stage operation (e.g., `make`),
+    /// its RAII cleanup guard must still mark the daemon lost, fire `on_daemon_lost`, drain
+    /// `waiting` so pending `fault_page` / `fault_in` futures resolve promptly instead of hanging
+    /// forever, and shut down `sender`.
+    #[test]
+    fn receiver_panic_wakes_pending_fault_and_marks_daemon_lost() {
+        use crate::codec::Stage;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct PanickingStage(u64);
+
+        impl CustomStage for PanickingStage {
+            fn size(&self) -> u64 {
+                self.0
+            }
+
+            fn map(&self, _offset: u64, _phys: PhysLocation, _len: u64) -> std::io::Result<()> {
+                panic!("simulated stage map panic");
+            }
+
+            fn unmap(&self, _offset: u64, _len: u64, _private: Private) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn remap(
+                &self,
+                _offset: u64,
+                _len: u64,
+                _private: Private,
+                _anew: &[Anew],
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let unit = cladefs_core::dax::map_unit();
+        let window_size = 1 << 20;
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let sender = Sender::new(server_stream.try_clone().unwrap()).unwrap();
+            let mut receiver = Receiver::new(server_stream);
+
+            let open = receiver.receive(|| 0).unwrap().unwrap();
+            assert_eq!(open.header.kind, OPEN);
+            let opened = Opened {
+                cell: 7,
+                tenant: 1,
+                arena: ArenaId::DEFAULT,
+                max_map_count: None,
+                ephemeral: false,
+                capacity: 2 << 20,
+            };
+            let reply = Header::new(REPLY, open.header.id).with_body(&opened.to_body());
+            let own = tempfile::tempfile().unwrap();
+            let public = tempfile::tempfile().unwrap();
+            sender.send(reply, &opened.capacity_bytes(), &[own.as_fd(), public.as_fd()]).unwrap();
+
+            let window = receiver.receive(|| 0).unwrap().unwrap();
+            assert_eq!(window.header.kind, WINDOW);
+            sender.send(Header::new(REPLY, window.header.id), &[], &[]).unwrap();
+
+            // Wait for the client's FAULT request (skipping any STAGE_COUNTS telemetry).
+            loop {
+                let msg = receiver.receive(|| 0).unwrap().unwrap();
+                if msg.header.kind == FAULT {
+                    break;
+                }
+            }
+            // Send STAGE_MAP (which panics inside `PanickingStage::map`), and deliberately do NOT
+            // reply to FAULT — if `ReceiveCleanup` does not run on unwind, `fault_in` hangs forever.
+            let (stage_hdr, stage_payload) = Told::Stage(Stage {
+                id: 1,
+                op: StageOp::Map {
+                    offset: 0,
+                    phys: PhysLocation { arena: ArenaId::DEFAULT, offset: 0 },
+                    len: unit,
+                },
+            })
+            .encode();
+            sender.send(stage_hdr, &stage_payload, &[]).unwrap();
+            // Keep the server end open until the client finishes verifying teardown so the client
+            // cannot rely on socket EOF from the server dropping.
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let client = Arc::new(
+            CellClient::over(client_stream, Path::new("store"), Opening::Existing).unwrap(),
+        );
+        let (lost_tx, lost_rx) = mpsc::channel();
+        client.on_daemon_lost(move || {
+            let _ = lost_tx.send(());
+        });
+        client.attach_custom_window(Arc::new(PanickingStage(window_size))).unwrap();
+
+        let (fault_tx, fault_rx) = mpsc::channel();
+        let faulting = Arc::clone(&client);
+        let faulter = std::thread::spawn(move || {
+            let _ = fault_tx.send(faulting.fault_in(0));
+        });
+
+        let fault_res = fault_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending fault_in hung after Client::receive panicked");
+        assert_eq!(fault_res, Err(Errno::EIO));
+        lost_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_daemon_lost was not fired when Client::receive panicked");
+        assert!(client.daemon_lost());
+        assert_eq!(
+            client.fault_in(0),
+            Err(Errno::EIO),
+            "subsequent faults after receiver panic must fail immediately"
+        );
+
+        let _ = done_tx.send(());
+        faulter.join().unwrap();
+        drop(client);
+        server.join().unwrap();
     }
 }

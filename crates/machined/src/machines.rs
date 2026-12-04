@@ -883,4 +883,67 @@ mod tests {
             .expect("Machines::close should complete once the in-flight restore releases")
             .unwrap();
     }
+
+    /// Board 14210: `DeleteMachine{force}` (`Machines::delete(..., true)`) must escalate and
+    /// complete promptly even if a macOS `machined-vm` helper is wedged and ignores `Stop` and
+    /// `SIGTERM`.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn delete_force_completes_promptly_on_unresponsive_helper() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD_ENV: &str = "CLADEFS_MACHINED_DELETE_FORCE_STUCK_HELPER";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use crate::helper::wire;
+            use std::os::fd::FromRawFd as _;
+            // SAFETY: Isolated test child process ignoring SIGTERM so SIGKILL escalation is exercised.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+            // SAFETY: Parent passed Unix socket on fd 0.
+            let std_sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
+            std_sock.set_nonblocking(true).unwrap();
+            let (mut from, mut to) =
+                tokio::net::UnixStream::from_std(std_sock).unwrap().into_split();
+            let _start = wire::read::<_, wire::Start>(&mut from).await.unwrap().unwrap();
+            let started = wire::Event {
+                kind: Some(wire::event::Kind::Started(wire::Started {
+                    cpu_fingerprint: "test-fp".into(),
+                    restored_spec: None,
+                })),
+            };
+            wire::write(&mut to, &started).await.unwrap();
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let dir = tempfile::Builder::new().prefix("machined-del-").tempdir_in("/tmp").unwrap();
+        let vsock_dir = dir.path().join("vsock");
+        std::fs::create_dir_all(&vsock_dir).unwrap();
+        let exe = std::env::current_exe().expect("current test executable");
+        let wrapper = dir.path().join("stuck-helper.sh");
+        let script = format!(
+            "#!/bin/sh\nexport {CHILD_ENV}=1\nexec {:?} --exact \
+             machines::tests::delete_force_completes_promptly_on_unresponsive_helper --nocapture\n",
+            exe
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut machines = test_machines(dir.path());
+        machines.helper = wrapper;
+        let entry = machines.insert("stuck-vm", proto::MachineSpec::default()).unwrap();
+        machines.start(&entry).await.expect("start stuck helper");
+
+        let started_delete = tokio::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(8), machines.delete(&entry, true))
+            .await
+            .expect("DeleteMachine{force} hung on unresponsive helper")
+            .expect("delete with force should succeed");
+        assert!(
+            started_delete.elapsed() < std::time::Duration::from_secs(6),
+            "DeleteMachine{{force}} took {:?}",
+            started_delete.elapsed()
+        );
+        assert!(machines.list().is_empty());
+    }
 }
