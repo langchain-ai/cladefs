@@ -86,8 +86,9 @@ impl HttpConnector for Connector {
 /// its account), and at no link-local address, an instance's metadata service's (whose paths begin
 /// `/latest/`, a bucket's name as well as any). Its credentials' requests, to services of their
 /// own, name it nowhere.
-pub(crate) fn names(bucket: &str, url: &reqwest::Url) -> bool {
-    let local = match url.host() {
+/// Whether `url` points at a link-local address (e.g. EC2/GCE/Azure instance metadata).
+fn is_link_local(url: &reqwest::Url) -> bool {
+    match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_link_local(),
         // EC2's metadata service's, fd00:ec2::254, and link-local addresses.
         Some(url::Host::Ipv6(ip)) => {
@@ -95,10 +96,31 @@ pub(crate) fn names(bucket: &str, url: &reqwest::Url) -> bool {
             segments[..2] == [0xfd00, 0xec2] || segments[0] & 0xffc0 == 0xfe80
         }
         _ => false,
-    };
+    }
+}
+
+pub(crate) fn names(bucket: &str, url: &reqwest::Url) -> bool {
+    let local = is_link_local(url);
     let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
     let pathed = url.path_segments().is_some_and(|path| path.take(2).any(|at| at == bucket));
     !local && (labelled || pathed)
+}
+
+/// Whether an HTTP request inside `tracking_delete_ambiguity` targets the bucket itself (covering
+/// S3 `POST ?delete`, Azure/S3 `DELETE`, and GCS `DELETE /storage/v1/b/<percent-encoded-bucket>/o/...`
+/// while excluding IMDS/STS/OAuth credential requests, review 479 #3029, review 482 #3039).
+fn is_tracked_bucket_delete(bucket: &str, method: &reqwest::Method, url: &reqwest::Url) -> bool {
+    if is_link_local(url) {
+        return false;
+    }
+    if *method == reqwest::Method::DELETE {
+        return true;
+    }
+    let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
+    let pathed = url
+        .path_segments()
+        .is_some_and(|mut path| path.any(|seg| percent_decode_path(seg) == bucket));
+    labelled || pathed
 }
 
 /// cladefs: the write-offset header of an append PUT through a [`Connector`]'s client (doc-29):
@@ -618,6 +640,7 @@ impl object_store::client::HttpService for Watched {
         let url = reqwest::Url::parse(&parts.uri.to_string())
             .map_err(|error| HttpError::new(HttpErrorKind::Unknown, error))?;
         let dated = names(&self.bucket, &url);
+        let track_delete = is_tracked_bucket_delete(&self.bucket, &parts.method, &url);
         let mut sent = reqwest::Request::new(parts.method, url);
         *sent.headers_mut() = parts.headers;
         // cladefs: attach write-offset header for unsigned local/test S3 append endpoints (doc-29).
@@ -630,19 +653,19 @@ impl object_store::client::HttpService for Watched {
         let response = match futures::future::select(response, stalls).await {
             Either::Left((Ok(response), _)) => response,
             Either::Left((Err(err), _)) => {
-                if dated {
+                if track_delete {
                     note_tracked_delete_ambiguous();
                 }
                 return Err(http_error(err));
             }
             Either::Right(((), _)) => {
-                if dated {
+                if track_delete {
                     note_tracked_delete_ambiguous();
                 }
                 return Err(stalled(self.stall));
             }
         };
-        if dated
+        if track_delete
             && !response.status().is_success()
             && response.status() != reqwest::StatusCode::NOT_FOUND
         {
@@ -653,7 +676,7 @@ impl object_store::client::HttpService for Watched {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
         }
         let tracked_ambiguous =
-            if dated { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
+            if track_delete { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let (parts, body) = hyper::Response::<reqwest::Body>::from(response).into_parts();
         let body =
             Receiving { body, stall: self.stall, waiting: None, ambiguous: tracked_ambiguous };
@@ -1113,6 +1136,24 @@ mod tests {
                 "clean first-attempt HTTP 200 delete must leave ambiguity flag false"
             );
             assert_eq!(requests.load(Ordering::Acquire), 3);
+
+            // 3. Review 482 #3039: GCS percent-encoded bucket names (e.g. `team%2Ddata`) in
+            //    `/storage/v1/b/<bucket>/o/...` must match `is_tracked_bucket_delete`, while IMDS
+            //    and STS credential POSTs must not.
+            let gcs_delete = reqwest::Url::parse(
+                "https://storage.googleapis.com/storage/v1/b/team%2Ddata/o/ref%2D1",
+            )
+            .unwrap();
+            assert!(is_tracked_bucket_delete("team-data", &reqwest::Method::DELETE, &gcs_delete));
+            let gcs_post = reqwest::Url::parse(
+                "https://storage.googleapis.com/storage/v1/b/team%2Ddata/o?delete",
+            )
+            .unwrap();
+            assert!(is_tracked_bucket_delete("team-data", &reqwest::Method::POST, &gcs_post));
+            let sts_post = reqwest::Url::parse("https://sts.us-east-1.amazonaws.com/").unwrap();
+            assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::POST, &sts_post));
+            let imds = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/iam/").unwrap();
+            assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::DELETE, &imds));
 
             server.abort();
         });

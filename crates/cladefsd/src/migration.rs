@@ -2721,50 +2721,14 @@ pub(super) mod target {
                 let older_id = *older;
                 let older_path = found.path.clone();
                 let older_staged = staging(&older_path, older_id);
-                let retired_now = match supersede(&daemon, &host, found, origin, &bucket).await {
-                    Ok(retired_now) => retired_now,
-                    Err(err) => {
-                        // Review 479 #3031: if `retire` unlinked the old journal entry and then
-                        // failed syncing the journal directory, the reaper can no longer enumerate
-                        // it. Publish the superseded outcome and remove its staging directory once
-                        // the old entry is confirmed absent (and not still actively retiring in
-                        // the background), while preserving the durability error for `Prepare`.
-                        if !daemon.migrations.is_retiring(child)
-                            && matches!(
-                                local_cell::upload::blocking(|| host.entry(child)),
-                                Ok(None)
-                            )
-                        {
-                            forget(&daemon, older_id);
-                            daemon.migrations.note_incoming_superseded(child, older_id);
-                            if let Err(drop_err) = local_cell::upload::blocking(|| {
-                                drop_staged(daemon.host.local(), &older_staged)
-                            }) {
-                                log::warn!(
-                                    "cladefsd: dropping {}, superseded: {drop_err}",
-                                    older_staged.display()
-                                );
-                            }
-                        }
-                        return Err(err);
-                    }
-                };
-                if retired_now {
-                    // `retire` already durably removed the old journal entry: publish the
-                    // superseded terminal outcome and remove its staging directory immediately so
-                    // a later failure in `take` (e.g. destination path exists or journal write
-                    // fails) never strands hand-over waiters or leaks staging (review 477 #3018).
-                    forget(&daemon, older_id);
-                    daemon.migrations.note_incoming_superseded(child, older_id);
-                    if let Err(err) = local_cell::upload::blocking(|| {
-                        drop_staged(daemon.host.local(), &older_staged)
-                    }) {
-                        log::warn!(
-                            "cladefsd: dropping {}, superseded: {err}",
-                            older_staged.display()
-                        );
-                    }
-                } else {
+                // When `supersede` runs `retire` (different origin/bucket), `retire`'s background
+                // worker finishes `forget` + `note_incoming_superseded` + `drop_staged` while
+                // holding `RetiringChildGuard` BEFORE signaling completion, so neither a later
+                // `take` failure nor a post-unlink `sync_dir` failure can strand waiters (review
+                // 477 #3018, review 479 #3031, review 482 #3040). Only the same-origin shortcut
+                // (`retired_now == false`) defers cleanup until `host.note` overwrites the entry.
+                let retired_now = supersede(&daemon, &host, found, origin, &bucket).await?;
+                if !retired_now {
                     superseded = Some((older_id, older_path, older_staged));
                 }
                 None
@@ -3016,19 +2980,34 @@ pub(super) mod target {
                         local_cell::upload::blocking(|| host_bg.entry(entry_bg.child)),
                         Ok(None)
                     ));
+            // For `RetireKind::Supersede`, complete supersession bookkeeping and drop staging
+            // BEFORE signaling `tx.send` (while still holding `_guard`) whenever the old journal
+            // entry is confirmed absent—even if `sync_dir` failed after unlink—eliminating any
+            // handoff race between the worker and `Prepare` (review 482 #3040).
+            let superseded_cleaned = entry_gone
+                && matches!(kind, RetireKind::Supersede)
+                && if let Some((migration, _)) = entry_bg.receiving() {
+                    forget(&daemon_bg, migration);
+                    daemon_bg.migrations.note_incoming_superseded(child, migration);
+                    let staged = staging(&entry_bg.path, migration);
+                    if let Err(err) = local_cell::upload::blocking(|| {
+                        drop_staged(daemon_bg.host.local(), &staged)
+                    }) {
+                        log::warn!("cladefsd: dropping {}, superseded: {err}", staged.display());
+                    }
+                    true
+                } else {
+                    false
+                };
             let caller_dropped = tx.send(retired).is_err();
             if caller_dropped
                 && entry_gone
+                && !superseded_cleaned
                 && let Some((migration, _)) = entry_bg.receiving()
             {
-                // The caller already timed out before retirement completed and the journal entry
-                // is gone (even if `sync_dir` failed after unlink): finish bookkeeping and clean
-                // up the orphaned staging directory while still holding `_guard` (review 473
-                // #2986, #2987, review 479 #3031).
-                if matches!(kind, RetireKind::Supersede) {
-                    forget(&daemon_bg, migration);
-                    daemon_bg.migrations.note_incoming_superseded(child, migration);
-                }
+                // The caller already timed out before a non-superseding retirement completed and
+                // the journal entry is gone: clean up the orphaned staging directory while still
+                // holding `_guard` (review 473 #2986, review 479 #3031).
                 let staged = staging(&entry_bg.path, migration);
                 let _ =
                     local_cell::upload::blocking(|| drop_staged(daemon_bg.host.local(), &staged));
