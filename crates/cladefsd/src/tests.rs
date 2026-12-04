@@ -11689,61 +11689,99 @@ fn refused_connection_reports_cell_and_reason_even_after_early_close() {
     );
 }
 
-/// Board 13871 (review 487 #3068, #3070): embedded cell openings enforce live process open-file
-/// headroom under `RLIMIT_NOFILE` (including non-cladefs process FDs), refuse cleanly with
-/// `EMFILE` before allocating any managed cell directory, and leave no orphan directory on disk.
+/// Board 13871 (review 487 #3068, #3070; review 488 #3084): embedded cell openings enforce live
+/// process open-file headroom under `RLIMIT_NOFILE` (even when the old daemon-only static estimate
+/// of `OWN_OPEN_FILES + 16` would have admitted), refuse cleanly with `EMFILE` before allocating
+/// any managed child directory for `create_embedded` or `fork_embedded`, and bound gRPC reasons.
 #[cfg(target_os = "linux")]
 #[test]
 fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let disk_dir = dir.path().join("disk");
-    let daemon = crate::Daemon::new();
+    let daemon = crate::Daemon::process();
     daemon.configure_disks(std::slice::from_ref(&disk_dir)).unwrap();
-    // Create one embedded cell cleanly while FD limit is normal.
-    let first = daemon
-        .block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite))
-        .expect("first embedded cell must open cleanly");
-
-    let cells_dir = disk_dir.join("cells");
-    let count_cells = || {
-        std::fs::read_dir(&cells_dir)
+    let tenant0_dir = disk_dir.join("cells").join(base32_id::Padded(0u64).to_string());
+    let count_tenant0_cells = || {
+        std::fs::read_dir(&tenant0_dir)
             .map(|entries| entries.filter_map(Result::ok).count())
             .unwrap_or(0)
     };
-    let before = count_cells();
 
-    // Lower RLIMIT_NOFILE soft limit while holding extra non-cladefs FDs so live open FDs exceed
-    // 75% of the soft limit. Even when the old static daemon-only estimate would have passed, the
-    // live check refuses with EMFILE before creating any new managed cell directory.
-    let mut extras = Vec::new();
-    for _ in 0..64 {
-        extras.push(std::fs::File::open("/dev/null").unwrap());
-    }
-    let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+    // 1. Exercise a soft limit (2048 -> budget 1536) ABOVE the old static daemon-only fast path
+    //    (OWN_OPEN_FILES=1024 + 16 = 1040) with 0 embedded cells open, while holding enough
+    //    non-cladefs FDs to push live usage over 1536. The live check must refuse with EMFILE and
+    //    create zero child directories under tenant 0.
     let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: Reads the process's open-file limits into `orig`.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
-    // Keep enough FDs to open `/proc/self/fd` itself while placing `open + 16` above `files - files / 4`.
-    let tight = open + 16;
-    let lowered = libc::rlimit { rlim_cur: tight.min(orig.rlim_max), ..orig };
+    assert!(
+        orig.rlim_max >= 2048,
+        "test requires RLIMIT_NOFILE hard limit >= 2048, got {}",
+        orig.rlim_max
+    );
+    let base_open = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let mut extras = Vec::new();
+    while base_open + extras.len() < 1540 {
+        extras.push(std::fs::File::open("/dev/null").unwrap());
+    }
+    let soft_2048 = libc::rlimit { rlim_cur: 2048, ..orig };
     // SAFETY: Temporarily lowers this test process's soft FD limit and restores it below.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-    let refused =
-        daemon.block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite));
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
+    let refused_create = futures::executor::block_on(daemon.create_embedded(
+        0,
+        1 << 20,
+        bucket_cell::cell::Kind::Sqlite,
+    ));
     // SAFETY: Restores the original RLIMIT_NOFILE immediately.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
     drop(extras);
 
     assert_eq!(
-        refused.err(),
+        refused_create.err(),
         Some(Errno::EMFILE),
-        "embedded cell opening past 75% of RLIMIT_NOFILE must fail with EMFILE"
+        "live process FDs above 75% of 2048 must refuse create_embedded with EMFILE"
     );
     assert_eq!(
-        count_cells(),
-        before,
-        "refused create_embedded must not create an orphan managed cell directory on disk"
+        count_tenant0_cells(),
+        0,
+        "refused create_embedded must not create any child directory under tenant 0"
+    );
+
+    // 2. Create one cell, cut a version, then verify a refused `fork_embedded` returns EMFILE
+    //    without publishing any orphan child directory under tenant 0.
+    let first = futures::executor::block_on(daemon.create_embedded(
+        0,
+        1 << 20,
+        bucket_cell::cell::Kind::Sqlite,
+    ))
+    .expect("first embedded cell must open cleanly");
+    let version =
+        futures::executor::block_on(first.make_version(None)).expect("make_version must succeed");
+    let before_fork_children = count_tenant0_cells();
+    assert_eq!(before_fork_children, 1);
+
+    let open_now = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let mut fork_extras = Vec::new();
+    while open_now + fork_extras.len() < 1540 {
+        fork_extras.push(std::fs::File::open("/dev/null").unwrap());
+    }
+    // SAFETY: Temporarily lowers this test process's soft FD limit and restores it below.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
+    let refused_fork = futures::executor::block_on(daemon.fork_embedded(0, version, 1 << 20));
+    // SAFETY: Restores the original RLIMIT_NOFILE immediately.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
+    drop(fork_extras);
+
+    assert_eq!(
+        refused_fork.err(),
+        Some(Errno::EMFILE),
+        "fork_embedded past 75% of RLIMIT_NOFILE must refuse with EMFILE"
+    );
+    assert_eq!(
+        count_tenant0_cells(),
+        before_fork_children,
+        "refused fork_embedded must not publish an orphan child under tenant 0"
     );
     drop(first);
 

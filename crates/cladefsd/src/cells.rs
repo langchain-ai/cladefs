@@ -1705,11 +1705,16 @@ async fn take_cell_detailed(
 ) -> Result<OpenCell, CellError> {
     let cell = match cell {
         Some(cell) => cell,
-        None => local_cell::upload::blocking(|| {
+        None => local_cell::upload::blocking(|| -> Result<CellId, CellError> {
             if !exists(path)? {
-                return Err(Errno::ENOENT);
+                return Err(Errno::ENOENT.into());
             }
-            local_cell::host_cell(path).map_err(|_| Errno::ENOENT)
+            local_cell::host_cell(path).map_err(|err| {
+                error_of(
+                    format_args!("reading cell description {}", path.display()),
+                    cladefs_core::Error::new(err),
+                )
+            })
         })?,
     };
     bucket_cell::buggify::maybe_yield("cells::take_cell").await;
@@ -1870,12 +1875,14 @@ fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result<PathBuf, E
 /// mutating host directories (TASK-664, board 2770, review 417 #2594). Returns `Ok(None)` for
 /// same-tenant requests, `Ok(Some(head))` for an authorized shared cross-tenant version, and
 /// `Err(Errno::EACCES)` for any missing cell, un-uploaded local version, or unshared version.
-pub(super) async fn authorize_cross_tenant_version(
+/// Like [`authorize_cross_tenant_version`], preserving storage error reasons in [`CellError`]
+/// (review 488 #3083).
+async fn authorize_cross_tenant_version_detailed(
     daemon: &Arc<Daemon>,
     cell: CellId,
     version: u64,
     tenant: Option<u64>,
-) -> Result<Option<bucket_cell::layout::Head>, Errno> {
+) -> Result<Option<bucket_cell::layout::Head>, CellError> {
     if !tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) {
         return Ok(None);
     }
@@ -1885,18 +1892,31 @@ pub(super) async fn authorize_cross_tenant_version(
         .ok_or(Errno::ECONNABORTED)?;
     let Some(object) = found.map_err(|err| {
         log::warn!("cladefsd: reading head of {cell}: {err}");
-        cladefs_core::bucket::errno(&local_cell::upload::Failure::Bucket(err)).unwrap_or(Errno::EIO)
+        let failure = local_cell::upload::Failure::Bucket(err);
+        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+        CellError { errno, reason: Some(failure.to_string()) }
     })?
     else {
-        return Err(Errno::EACCES);
+        return Err(Errno::EACCES.into());
     };
     let Some(named) = object.version(version) else {
-        return Err(Errno::EACCES);
+        return Err(Errno::EACCES.into());
     };
     if !named.shared {
-        return Err(Errno::EACCES);
+        return Err(Errno::EACCES.into());
     }
     Ok(Some(object))
+}
+
+pub(super) async fn authorize_cross_tenant_version(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+    version: u64,
+    tenant: Option<u64>,
+) -> Result<Option<bucket_cell::layout::Head>, Errno> {
+    authorize_cross_tenant_version_detailed(daemon, cell, version, tenant)
+        .await
+        .map_err(|err| err.errno)
 }
 
 /// cladefs: the directory the version `version` of `cell` is kept open in for forks here, for a fork
@@ -1911,7 +1931,8 @@ async fn opened_version(
     tenant: Option<u64>,
 ) -> Result<(PathBuf, Option<bucket_cell::head::Read>), CellError> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
-    let preloaded_head = authorize_cross_tenant_version(daemon, cell, version, tenant).await?;
+    let preloaded_head =
+        authorize_cross_tenant_version_detailed(daemon, cell, version, tenant).await?;
     let dir = version_dir(daemon, cell, version)?;
     let key = cell_dir_key(&dir);
     // Fast path: if the version store is already kept open, its directory exists and is made
@@ -1985,8 +2006,9 @@ async fn opened_version(
                     .await
                     .ok_or(Errno::ECONNABORTED)?
                     .map_err(|err| {
-                        log::warn!("cladefsd: waiting for {} to close: {err}", of.display());
-                        Errno::EBUSY
+                        let reason = format!("waiting for {} to close: {err}", of.display());
+                        log::warn!("cladefsd: {reason}");
+                        CellError { errno: Errno::EBUSY, reason: Some(reason) }
                     })?;
             }
             let bucket = daemon_bucket_on(daemon)?;
@@ -2173,7 +2195,10 @@ pub(super) async fn fork_of_version(
     let _child = hold_to_fork(daemon, &to).await?;
     fork_version_detailed(daemon, (cell, version), 0, (&to, tenant, None)).await?;
     local_cell::upload::blocking(|| local_cell::host_cell(&to)).map_err(|err| {
-        error_of(format_args!("reading forked cell {}", to.display()), cladefs_core::Error::new(err))
+        error_of(
+            format_args!("reading forked cell {}", to.display()),
+            cladefs_core::Error::new(err),
+        )
     })
 }
 

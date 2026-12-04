@@ -604,6 +604,8 @@ pub(super) static TENANT_CONNECTIONS_GIVEN: OnceLock<usize> = OnceLock::new();
 struct Counted {
     daemon: Arc<Daemon>,
     connections: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(not(madsim))]
+    wire_opening: Option<crate::embedded::WireOpeningGuard>,
 }
 
 impl Counted {
@@ -634,11 +636,13 @@ impl Counted {
                 *total
             ));
         }
-        // Share the process's 75% RLIMIT_NOFILE headroom with embedded cells and in-flight
-        // embedded openings so wire connections cannot consume headroom reserved for embedded
-        // cells (board 13871, review 487 #3069).
+        // Share the process's 75% RLIMIT_NOFILE headroom with embedded cells, in-flight embedded
+        // openings, and other pending wire connections not yet past `OPEN` so neither side can
+        // double-spend remaining live FD headroom (board 13871, review 487 #3069, review 488
+        // #3081).
         #[cfg(not(madsim))]
-        {
+        let wire_opening = {
+            let (guard, pending_wire) = crate::embedded::WireOpeningGuard::begin();
             let embedded_now = tenant.daemon.embedded_work.count();
             let embedded_opening = crate::embedded::opening_count();
             if embedded_now > 0 || embedded_opening > 0 {
@@ -650,7 +654,7 @@ impl Counted {
                         .map_err(|err| format!("counting open files: {err}"))?;
                     let reserved = embedded_opening
                         .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS)
-                        .saturating_add(per_conn);
+                        .saturating_add(pending_wire.saturating_mul(per_conn));
                     let static_used =
                         total.saturating_add(1).saturating_mul(per_conn).saturating_add(
                             embedded_now
@@ -660,16 +664,23 @@ impl Counted {
                     if open.saturating_add(reserved) > budget || static_used > budget {
                         return Err(format!(
                             "the daemon holds {open} open files ({embedded_now} embedded, {} \
-                             wire), past the {budget} budget of {files} RLIMIT_NOFILE",
+                             wire, {pending_wire} wire opening), past the {budget} budget of \
+                             {files} RLIMIT_NOFILE",
                             *total
                         ));
                     }
                 }
             }
-        }
+            Some(guard)
+        };
         *total += 1;
         connections.fetch_add(1, Ordering::AcqRel);
-        Ok(Self { daemon: Arc::clone(&tenant.daemon), connections: connections.clone() })
+        Ok(Self {
+            daemon: Arc::clone(&tenant.daemon),
+            connections: connections.clone(),
+            #[cfg(not(madsim))]
+            wire_opening,
+        })
     }
 }
 
@@ -974,7 +985,7 @@ fn start_connection(
 ) -> mpsc::Receiver<()> {
     let daemon = Arc::clone(&tenant.daemon);
     let (done, finished) = mpsc::channel();
-    let counted = match Counted::new(&tenant) {
+    let mut counted = match Counted::new(&tenant) {
         Ok(counted) => counted,
         Err(why) => {
             log::error!(
@@ -993,7 +1004,12 @@ fn start_connection(
         crate::wire::try_send_frame(&stream, header, &payload);
         return finished;
     };
+    #[cfg(not(madsim))]
+    let wire_opening = counted.wire_opening.take();
     daemon.spawn(async move {
+        #[cfg(not(madsim))]
+        run_connection(stream, tenant, connector, wire_opening).await;
+        #[cfg(madsim)]
         run_connection(stream, tenant, connector).await;
         drop((connected, counted));
         // Its waiter gone: nothing to tell.
@@ -1015,7 +1031,12 @@ pub(super) fn connections() -> usize {
 
 /// Receives the VM process's messages, serving its requests ([`receive`]), until it is gone; then,
 /// once its requests are done, lets its cell go.
-async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connector: Connector) {
+async fn run_connection(
+    stream: crate::wire::Stream,
+    tenant: Arc<Tenant>,
+    connector: Connector,
+    #[cfg(not(madsim))] wire_opening: Option<crate::embedded::WireOpeningGuard>,
+) {
     let daemon = Arc::clone(&tenant.daemon);
     let sender = match stream.try_clone().and_then(|clone| {
         clone.set_nonblocking(true)?;
@@ -1048,6 +1069,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         this: this.clone(),
         tenant,
         peer: peer.clone(),
+        #[cfg(not(madsim))]
+        wire_opening: Mutex::new(wire_opening),
         open_cell: OnceLock::new(),
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
@@ -1790,6 +1813,10 @@ pub(super) struct Connection {
     tenant: Arc<Tenant>,
     /// Its VM process, which it sends to: cladefs: as the daemon depends on it (TASK-79.9).
     peer: Arc<Peer>,
+    /// Pending-wire FD reservation released once `serve_open` completes (or connection drops;
+    /// review 488 #3081).
+    #[cfg(not(madsim))]
+    wire_opening: Mutex<Option<crate::embedded::WireOpeningGuard>>,
     /// Its cell, once open: set once, as its `OPEN` is, before its phase says how it has it;
     /// read by its every request, without a lock.
     open_cell: OnceLock<Arc<OpenCell>>,
@@ -2828,6 +2855,8 @@ impl Connection {
     ) {
         let mut reply = answer.reply_header();
         let opened = self.open(&path, how, &build).await;
+        #[cfg(not(madsim))]
+        self.wire_opening.lock().unwrap().take();
         let (payload, fds) = match &opened {
             Ok((cell, ephemeral, capacity)) => {
                 let (arena, max_map_count) = (self.arena_id(), max_map_count());

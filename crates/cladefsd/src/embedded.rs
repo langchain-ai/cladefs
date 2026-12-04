@@ -48,6 +48,11 @@ pub(crate) const EMBEDDED_CELL_FDS: usize = 16;
 #[cfg(not(madsim))]
 static EMBEDDED_OPENING: AtomicUsize = AtomicUsize::new(0);
 
+/// Concurrent wire connections admitted by `Counted::new` that have not yet finished opening their
+/// cells (so their cell FDs are not yet reflected in `/proc/self/fd`; review 488 #3081).
+#[cfg(not(madsim))]
+static WIRE_OPENING: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(not(madsim))]
 struct OpeningGuard;
 
@@ -58,19 +63,51 @@ impl Drop for OpeningGuard {
     }
 }
 
-/// Maps a host `io::Error` from `getrlimit` or FD-directory enumeration to a Linux [`Errno`]
-/// without collapsing unrelated errors like `EIO` into `EMFILE` (review 487 #3071).
+/// RAII reservation held for a wire connection between admission (`Counted::new`) and completion
+/// of `Connection::serve_open` (or connection teardown) so concurrent wire and embedded openings
+/// never double-spend the remaining live FD headroom (review 488 #3081).
+#[cfg(not(madsim))]
+pub(crate) struct WireOpeningGuard;
+
+#[cfg(not(madsim))]
+impl WireOpeningGuard {
+    /// Reserves one pending wire connection and returns `(guard, total_pending)`.
+    pub(crate) fn begin() -> (Self, usize) {
+        let pending = WIRE_OPENING.fetch_add(1, Ordering::AcqRel) + 1;
+        (Self, pending)
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for WireOpeningGuard {
+    fn drop(&mut self) {
+        WIRE_OPENING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Maps a host `io::Error` from `getrlimit` or FD-directory enumeration to its Linux [`Errno`],
+/// preserving raw Linux errnos verbatim and translating Darwin errnos to Linux equivalents (review
+/// 487 #3071, review 488 #3082).
 #[cfg(not(madsim))]
 fn io_errno(err: &std::io::Error) -> Errno {
-    match err.raw_os_error() {
-        Some(libc::EMFILE | libc::ENFILE) => Errno::EMFILE,
-        Some(libc::EACCES) => Errno::EACCES,
-        Some(libc::EPERM) => Errno::EPERM,
-        Some(libc::ENOENT) => Errno::ENOENT,
-        Some(libc::ENOMEM) => Errno::ENOMEM,
-        Some(libc::EINVAL) => Errno::EINVAL,
-        Some(libc::EBADF) => Errno::EBADF,
-        _ => Errno::EIO,
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error().map(Errno::from_raw).unwrap_or(Errno::EIO)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match err.raw_os_error() {
+            Some(libc::EMFILE) => Errno::EMFILE,
+            Some(libc::ENFILE) => Errno::from_raw(23),
+            Some(libc::EACCES) => Errno::EACCES,
+            Some(libc::EPERM) => Errno::EPERM,
+            Some(libc::ENOENT) => Errno::ENOENT,
+            Some(libc::ENOTDIR) => Errno::ENOTDIR,
+            Some(libc::ENOMEM) => Errno::ENOMEM,
+            Some(libc::EINVAL) => Errno::EINVAL,
+            Some(libc::EBADF) => Errno::EBADF,
+            _ => Errno::EIO,
+        }
     }
 }
 
@@ -121,8 +158,9 @@ pub(crate) fn nofile_budget() -> Result<Option<(usize, usize)>, Errno> {
 }
 
 /// Admits one embedded cell opening if the process retains at least 25% of `RLIMIT_NOFILE`
-/// headroom for daemon sockets, bucket clients, embedder descriptors, wire connections, and
-/// already-open cells (board 13871, review 487 #3068/#3069/#3070).
+/// headroom for daemon sockets, bucket clients, embedder descriptors, wire connections (including
+/// pending wire openings), and already-open cells (board 13871, review 487 #3068-#3070, review 488
+/// #3081).
 #[cfg(not(madsim))]
 fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
     let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::AcqRel) + 1;
@@ -131,9 +169,12 @@ fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
         return Ok(guard);
     };
     let open = count_open_fds()?;
-    let needed = open.saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS));
-    let wire_total = *daemon.connected.lock().unwrap();
     let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+    let wire_opening = WIRE_OPENING.load(Ordering::Acquire);
+    let needed = open
+        .saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS))
+        .saturating_add(wire_opening.saturating_mul(per_conn));
+    let wire_total = *daemon.connected.lock().unwrap();
     let embedded_now = daemon.embedded_work.count();
     let static_used = wire_total
         .saturating_mul(per_conn)
@@ -141,7 +182,8 @@ fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
     if needed > budget || static_used > budget {
         log::warn!(
             "cladefsd: refusing embedded cell opening: {open} open FDs ({embedded_now} embedded, \
-             {in_flight} opening, {wire_total} wire) would exceed {budget} of {files} RLIMIT_NOFILE"
+             {in_flight} opening, {wire_total} wire, {wire_opening} wire opening) would exceed \
+             {budget} of {files} RLIMIT_NOFILE"
         );
         return Err(Errno::EMFILE);
     }

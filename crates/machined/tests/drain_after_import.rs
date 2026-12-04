@@ -131,24 +131,24 @@ async fn separate_machined_process_drains_promptly_after_import_image() {
     let mut child = ChildGuard::new(cmd.spawn().expect("spawning machined child process"));
     let read_log = || std::fs::read_to_string(&log_path).unwrap_or_default();
 
-    // Wait for machined's Unix socket to become connectable within a strict deadline.
-    let wait_deadline = Instant::now() + Duration::from_secs(15);
-    let channel = loop {
-        if let Some(status) = child.as_mut().try_wait().unwrap() {
-            panic!("machined exited prematurely ({status}):\n{}", read_log());
+    // Wait for machined's Unix socket to become connectable within one strict deadline covering
+    // both socket readiness and the connection attempt itself (review 488 #3085).
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let channel = tokio::time::timeout_at(wait_deadline, async {
+        loop {
+            if let Some(status) = child.as_mut().try_wait().unwrap() {
+                panic!("machined exited prematurely ({status}):\n{}", read_log());
+            }
+            if socket.exists()
+                && let Ok(ch) = machined::client::channel_unix(&socket).await
+            {
+                break ch;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if socket.exists()
-            && let Ok(ch) = machined::client::channel_unix(&socket).await
-        {
-            break ch;
-        }
-        assert!(
-            Instant::now() < wait_deadline,
-            "timed out waiting for machined socket:\n{}",
-            read_log()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for machined socket:\n{}", read_log()));
 
     let mut cladefs = CladefsdClient::new(channel);
     let imported_raw = tokio::time::timeout(
@@ -231,7 +231,7 @@ async fn separate_machined_process_drains_promptly_after_import_image() {
     let logs = read_log();
     assert!(status.success(), "machined failed to exit cleanly on SIGTERM ({status}):\n{logs}");
     assert!(
-        logs.contains("drained in ") || !logs.contains("timed out"),
-        "machined drain log unexpected:\n{logs}"
+        logs.contains("machined: draining cladefs's daemon") && !logs.contains("timed out"),
+        "machined drain log missing expected drain marker:\n{logs}"
     );
 }
