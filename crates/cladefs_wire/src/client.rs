@@ -1416,8 +1416,12 @@ impl CellClient {
         }
         let size = stage.size();
         let budget = stage.budget() as u64;
-        let faults_of =
-            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
+        let faults_of = Arc::new(DaemonFaults {
+            client: self.client.clone(),
+            size,
+            unmapped: None,
+            wait_on_lost: true,
+        });
         let fault_thread = match &stage {
             PlatformStage::Window(window) => window.serve(faults_of.clone())?,
             // Its faults are the VMM's to serve, every page there before the guest runs.
