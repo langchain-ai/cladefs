@@ -12,6 +12,7 @@ go_test(
     data = [
         "//crates/cladefs/proto/cladefs/cladefsd/v1:cladefsd.proto",
         "//crates/cladefs/proto/cladefs/peer/v1:peer.proto",
+        "//crates/cladefs/proto/cladefs/cas/v1:cas.proto",
         "//crates/cladefs:proto_buf_yaml",
         "//crates/machined/proto",
         "//go:buf.sh",

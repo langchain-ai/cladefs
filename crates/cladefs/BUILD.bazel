@@ -276,6 +276,7 @@ _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 _INTEGRATION_TESTS = {
     "arenas": {"linux": False, "common": False, "bins": [], "data": []},
     "bucket_logging": {"linux": True, "common": False, "bins": [], "data": []},
+    "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "cells": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": []},
     "cladefsctl": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": []},
     "control": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},

@@ -77,6 +77,28 @@ service Peer {
   // Forgets this host accepted the migration: its source let the cell go, and asks no more
   // (board 5734).
   rpc MigrateRelease(MigrateReleaseRequest) returns (MigrateReleaseResponse);
+
+  // The content-addressed blob store's (cladefs.cas.v1, board 15894): what hosts sharing a bucket
+  // tell each other of the blobs each was given, and give each other. Each blob has an owner among
+  // them, by rendezvous hashing of its SHA-256 (as parts have, `cladefs_core::bucket::peers`). Every
+  // call names its asker ([CasAsker]): its region's checked as GetPart's is (FAILED_PRECONDITION of
+  // another region, or bucket), and its address checked `HOST:PORT`. FAILED_PRECONDITION too from a
+  // host keeping no blobs (no `[cas]`). Digests are 32 bytes each (INVALID_ARGUMENT otherwise), 4096
+  // of them at most a call.
+  //
+  // The blobs of those named this host holds, on its disk or in its memory, their bytes, checked
+  // against their digests: 48 MiB of them at most, the asker asking again for the rest.
+  rpc CasRead(CasReadRequest) returns (CasReadResponse);
+  // What this host knows, as their owner, of where each blob named is: the peers that hold it, where
+  // in the bucket it is, and its bytes, if small. None for one it knows nothing of.
+  rpc CasLocate(CasLocateRequest) returns (CasLocateResponse);
+  // Tells the owner of each blob named that the asker holds it (as `asker.address`), and, once it
+  // is, where in the bucket it is; with its bytes if small (below 64 KiB): 8 MiB of them at most.
+  rpc CasAnnounce(CasAnnounceRequest) returns (CasAnnounceResponse);
+  // The result of an action, from its owner: none if it holds none.
+  rpc CasGetAction(CasGetActionRequest) returns (CasGetActionResponse);
+  // Keeps the result of an action at its owner: 8 MiB at most, its outputs 65536 at most.
+  rpc CasPutAction(CasPutActionRequest) returns (CasPutActionResponse);
 }
 
 // The versions of the format families a peer's calls carry (doc-28, board 10054): each family
@@ -265,3 +287,139 @@ message GetPartResponse {
   // Its stored bytes.
   bytes bytes = 1;
 }
+
+// Who asks a CAS call (board 15894): its region, as GetPart's asker names it, and the address it
+// serves its peers at.
+message CasAsker {
+  // The URL of the asker's bucket (CLADEFSD_BUCKET): compared with this host's only while either
+  // has no region.
+  string bucket = 1;
+  // The asker's home bucket's number, 0 if it has none yet.
+  uint32 home = 2;
+  // The asker's root bucket's identity's ID, 0 if it has none yet.
+  fixed64 root = 3;
+  // The address the asker serves its peers at (`HOST:PORT`): where the blobs it announces are.
+  string address = 4;
+}
+
+// Where in the bucket a blob is: a range of a pack of the CAS prefix, its bytes stored as the
+// pack's table says.
+message CasPackLocation {
+  // The pack's key in the bucket.
+  string key = 1;
+  // Where the blob's stored bytes are in it.
+  uint64 offset = 2;
+  // How many bytes are stored.
+  uint64 stored_len = 3;
+  // How they are stored: 0 raw, 1 zstd.
+  uint32 encoding = 4;
+  // The CRC32C of the stored bytes.
+  uint32 crc = 5;
+}
+
+// Blobs to read from a peer.
+message CasReadRequest {
+  // Who asks.
+  CasAsker asker = 1;
+  // The SHA-256 of each.
+  repeated bytes digests = 2;
+}
+
+// A blob's bytes.
+message CasBlob {
+  // Its SHA-256.
+  bytes digest = 1;
+  // Its bytes.
+  bytes data = 2;
+}
+
+// The blobs asked that the peer holds.
+message CasReadResponse {
+  // Each it holds, of those asked, as many as fit.
+  repeated CasBlob blobs = 1;
+}
+
+// What a blob's owner knows of where it is, or what a host tells it.
+message CasLocation {
+  // Its SHA-256.
+  bytes digest = 1;
+  // Its length.
+  uint64 size = 2;
+  // The peers holding it (`HOST:PORT`): an owner's answer alone names them.
+  repeated string peers = 3;
+  // Where in the bucket it is, once it is.
+  CasPackLocation pack = 4;
+  // Its bytes, if small.
+  bytes data = 5;
+  // Whether `data` holds its bytes (an empty blob's are none).
+  bool has_data = 6;
+}
+
+// Blobs to locate.
+message CasLocateRequest {
+  // Who asks.
+  CasAsker asker = 1;
+  // The SHA-256 of each.
+  repeated bytes digests = 2;
+}
+
+// What the owner knows of them.
+message CasLocateResponse {
+  // Each of those asked it knows of.
+  repeated CasLocation locations = 1;
+}
+
+// Blobs a host holds, told to their owner.
+message CasAnnounceRequest {
+  // Who holds them.
+  CasAsker asker = 1;
+  // Each: its digest, length, where in the bucket if it is, and its bytes if small. `peers` is
+  // ignored: the asker's address is where they are.
+  repeated CasLocation locations = 2;
+}
+
+// Blobs noted.
+message CasAnnounceResponse {}
+
+// An output of an action's result: a blob, and where in the bucket it is, once it is.
+message CasOutput {
+  // Its SHA-256.
+  bytes digest = 1;
+  // Its length.
+  uint64 size = 2;
+  // Where in the bucket it is, if known.
+  CasPackLocation pack = 3;
+}
+
+// An action whose result to read from its owner.
+message CasGetActionRequest {
+  // Who asks.
+  CasAsker asker = 1;
+  // The action's SHA-256.
+  bytes action = 2;
+}
+
+// An action's result, or none.
+message CasGetActionResponse {
+  // Whether the owner holds one.
+  bool found = 1;
+  // The result.
+  bytes result = 2;
+  // Its outputs.
+  repeated CasOutput outputs = 3;
+}
+
+// An action's result to keep at its owner.
+message CasPutActionRequest {
+  // Who asks.
+  CasAsker asker = 1;
+  // The action's SHA-256.
+  bytes action = 2;
+  // The result.
+  bytes result = 3;
+  // Its outputs.
+  repeated CasOutput outputs = 4;
+}
+
+// An action's result kept.
+message CasPutActionResponse {}

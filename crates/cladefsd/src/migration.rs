@@ -7858,6 +7858,46 @@ pub(super) mod target {
                 {
                     Err(Status::unimplemented("unused in test"))
                 }
+
+                async fn cas_read(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasReadRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasReadResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_locate(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasLocateRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasLocateResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_announce(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasAnnounceRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasAnnounceResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_get_action(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasGetActionRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasGetActionResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_put_action(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasPutActionRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasPutActionResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
             }
 
             let daemon = Daemon::new();

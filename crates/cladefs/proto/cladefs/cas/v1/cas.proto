@@ -1,0 +1,195 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// The extent daemon's content-addressed blob store and action cache (board 15894): what a build
+// farm's remote-execution front end (hotbed's REAPI service) asks the cladefsd of its host to keep,
+// so that the hundreds of thousands of small blobs of a build cost the bucket hundreds of objects,
+// not one each. Served on the daemon's control socket, beside cladefs.cladefsd.v1.Cladefsd, to the
+// same caller, the host's own (mode 0600). Not configured (`[cas]` in the daemon's TOML), its calls
+// fail UNIMPLEMENTED.
+//
+// A blob is named by its digest: the SHA-256 of its bytes and its length (REAPI's Digest, SHA-256
+// alone). The daemon checks every blob against its digest as it takes it (INVALID_ARGUMENT if it is
+// not that blob's), and again as it reads it from anywhere but its own memory: its disk, a peer, the
+// bucket. A blob put is kept on the host's disk, durably, before its call answers: nothing waits for
+// the bucket. The hosts sharing the bucket (`[peers]`) find it at once: each blob has an owner among
+// them, by rendezvous hashing of its digest, whom its writer tells where it is (and gives it, if it
+// is small) before the put answers. In the background, every couple of seconds or 16 MiB, the blobs
+// a host was given are packed, each compressed alone, into one object of the bucket, under the
+// daemon's CAS prefix (`_cas/` by default), which nothing else of cladefs reads, writes or collects
+// (no tenant's, no cell's, no key's, unencrypted: content addressing is its integrity, and what it
+// holds is a build's, as public as its sources). A blob of 2 MiB or more is an object of its own.
+//
+// A blob is read from, in order: the host's memory and disk; the peer the caller hints (`hint_peer`,
+// the host that put it, say a worker's); its owner, which gives it or says who has it, or where in
+// the bucket; and the bucket itself, through what the host knows of its packs (their tables, read
+// as it starts and as hosts write them). A blob found nowhere is NOT_FOUND: the caller puts it again.
+//
+// An action result (REAPI's ActionResult, opaque to the daemon) is kept under its action's digest's
+// SHA-256 at the action's owner, served from there at once, and written to the bucket only once
+// every output it names is in the bucket: so that an action result in the bucket never names a blob
+// the bucket lacks. It names where in the bucket each output is, so that a host reading it from the
+// bucket finds them without looking anything up. Results are a cache: one lost (its owner gone
+// before its outputs reached the bucket) is a miss, and the caller runs the action again.
+//
+// Wire compatibility: this proto only grows, enforced by `buf breaking` (go/compat.sh, doc-28).
+
+syntax = "proto3";
+
+package cladefs.cas.v1;
+
+option go_package = "github.com/semistrict/cladefs/go/cas/v1;casv1";
+
+service Cas {
+  // Keeps a blob: on the host's disk, durably, before it answers, and in the bucket soon after.
+  // INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes'),
+  // OUT_OF_RANGE past the largest blob a call carries (48 MiB), RESOURCE_EXHAUSTED while the host's
+  // disk holds as much as it may of blobs not yet in the bucket (`[cas].disk_bytes`). A blob kept
+  // already is kept again at no cost.
+  rpc PutBlob(PutBlobRequest) returns (PutBlobResponse);
+  // Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
+  rpc BatchPutBlobs(BatchPutBlobsRequest) returns (BatchPutBlobsResponse);
+  // The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere.
+  rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
+  // The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
+  // 48 MiB at most (OUT_OF_RANGE past it, asking for none).
+  rpc BatchGetBlobs(BatchGetBlobsRequest) returns (BatchGetBlobsResponse);
+  // The blobs of those named that no host has, nor the bucket, as far as this host, and each
+  // blob's owner, know: those to put.
+  rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
+  // The result of an action, from its owner, or the bucket: NOT_FOUND if neither has it, or if an
+  // output it names is nowhere to be found (a result whose outputs are lost is no result).
+  rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
+  // Keeps the result of an action at its owner, served from there at once, and writes it to the
+  // bucket once its outputs are there. FAILED_PRECONDITION if an output it names is nowhere to be
+  // found: its caller puts the outputs first.
+  rpc PutActionResult(PutActionResultRequest) returns (PutActionResultResponse);
+  // Returns once every blob this host was given before the call, and every action result whose
+  // outputs those are, is in the bucket: packs closed and uploaded now, not at their interval.
+  rpc Flush(FlushRequest) returns (FlushResponse);
+}
+
+// A blob's name: its SHA-256 and its length.
+message Digest {
+  // The SHA-256 of its bytes: 32 bytes.
+  bytes sha256 = 1;
+  // Its length.
+  uint64 size = 2;
+}
+
+// A blob to keep.
+message PutBlobRequest {
+  // Its name.
+  Digest digest = 1;
+  // Its bytes.
+  bytes data = 2;
+}
+
+// A blob kept.
+message PutBlobResponse {}
+
+// Blobs to keep.
+message BatchPutBlobsRequest {
+  // Each, as PutBlob takes it: their bytes together 48 MiB at most.
+  repeated PutBlobRequest blobs = 1;
+}
+
+// Blobs kept, or not.
+message BatchPutBlobsResponse {
+  // For each blob asked, in order: its digest, and whether it was kept.
+  repeated BlobStatus statuses = 1;
+}
+
+// What became of a blob of a batch.
+message BlobStatus {
+  // Its name.
+  Digest digest = 1;
+  // The gRPC status code its own call would have answered with: 0 (OK) if it was kept, or found.
+  int32 code = 2;
+  // Why not, if not.
+  string message = 3;
+}
+
+// A blob to read.
+message GetBlobRequest {
+  // Its name.
+  Digest digest = 1;
+  // A peer likely to hold it (`HOST:PORT`, as `[peers]` names it): the host that put it, say. Asked
+  // after this host, before the blob's owner. Empty for none.
+  string hint_peer = 2;
+}
+
+// A blob's bytes.
+message GetBlobResponse {
+  // Its bytes.
+  bytes data = 1;
+}
+
+// Blobs to read.
+message BatchGetBlobsRequest {
+  // Their names.
+  repeated Digest digests = 1;
+  // A peer likely to hold them, as GetBlobRequest's.
+  string hint_peer = 2;
+}
+
+// Blobs read, or not.
+message BatchGetBlobsResponse {
+  // For each blob asked, in order.
+  repeated BlobData blobs = 1;
+}
+
+// A blob of a batch read, or why not.
+message BlobData {
+  // What became of it: its digest, and its status.
+  BlobStatus status = 1;
+  // Its bytes, if found.
+  bytes data = 2;
+}
+
+// Blobs to look for.
+message FindMissingBlobsRequest {
+  // Their names: 16384 at most.
+  repeated Digest digests = 1;
+}
+
+// Blobs found nowhere.
+message FindMissingBlobsResponse {
+  // Those of the blobs asked found nowhere, in the order asked.
+  repeated Digest missing = 1;
+}
+
+// An action whose result to read.
+message GetActionResultRequest {
+  // The SHA-256 of the action's digest's bytes (REAPI's Action message): 32 bytes.
+  bytes action = 1;
+}
+
+// An action's result.
+message GetActionResultResponse {
+  // The result, as it was put.
+  bytes result = 1;
+  // The outputs it names, as it was put.
+  repeated Digest outputs = 2;
+}
+
+// An action's result to keep.
+message PutActionResultRequest {
+  // The SHA-256 of the action: 32 bytes.
+  bytes action = 1;
+  // The result: 8 MiB at most.
+  bytes result = 2;
+  // Every blob the result names (its outputs, their trees, its standard output and error): 65536 at
+  // most. Each must be found somewhere.
+  repeated Digest outputs = 3;
+}
+
+// An action's result kept.
+message PutActionResultResponse {}
+
+// A flush to wait for.
+message FlushRequest {}
+
+// Everything given before it is in the bucket.
+message FlushResponse {}

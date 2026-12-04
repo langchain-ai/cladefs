@@ -145,6 +145,9 @@ pub struct Config {
     /// `cladefs-gc` garbage collector settings.
     #[serde(default)]
     pub gc: GcConfig,
+    /// The daemon's content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
+    #[serde(default)]
+    pub cas: CasConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -498,6 +501,113 @@ pub struct GcConfig {
     pub max_refused_passes: Option<usize>,
 }
 
+/// `[cas]` section: the daemon's content-addressed blob store and action cache (`cladefs.cas.v1`,
+/// board 15894), kept under its own prefix of the home bucket, apart from every cell's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CasConfig {
+    /// Whether the daemon serves `cladefs.cas.v1` (and its peers' CAS calls).
+    #[serde(default)]
+    pub enabled: bool,
+    /// The prefix of the home bucket its objects go under (default [`CasConfig::DEFAULT_PREFIX`]):
+    /// ending with `/`, of letters, digits, `_`, `-`, `.` and `/` alone, and none of cladefs's
+    /// cells' (`tenants/`), nor the bucket's own records'.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// The managed disk (`[[disks]]` ID) its packs are kept on: the first one if unset.
+    #[serde(default)]
+    pub disk: Option<String>,
+    /// The most its packs take of that disk (default 16 GiB): those in the bucket already are given
+    /// back past it, and puts refused while those not yet uploaded fill it.
+    #[serde(default)]
+    pub disk_bytes: Option<ByteSize>,
+    /// The most memory its recent blobs take (default 256 MiB), within the daemon's governed
+    /// memory.
+    #[serde(default)]
+    pub memory_bytes: Option<ByteSize>,
+    /// A pack is closed and uploaded once its blobs take this much (default 16 MiB; 1 MiB to 256
+    /// MiB).
+    #[serde(default)]
+    pub pack_bytes: Option<ByteSize>,
+    /// A pack is closed and uploaded at most this long after its first blob (default 2000 ms).
+    #[serde(default)]
+    pub flush_ms: Option<u64>,
+    /// Blobs of this many bytes or more are packs of their own, uploaded at once (default 2 MiB).
+    #[serde(default)]
+    pub large_blob_bytes: Option<ByteSize>,
+    /// Blobs below this many bytes are given to their owner with their location (default 64 KiB;
+    /// 0 for none).
+    #[serde(default)]
+    pub push_below_bytes: Option<ByteSize>,
+    /// The most blobs whose locations the daemon keeps in memory (default 1048576).
+    #[serde(default)]
+    pub index_entries: Option<u64>,
+    /// How often the daemon writes the index manifest of the packs it uploaded since its last
+    /// (default 30 s).
+    #[serde(default)]
+    pub manifest_secs: Option<u64>,
+}
+
+impl CasConfig {
+    /// The prefix of the home bucket the CAS's objects go under unless `prefix` says another.
+    pub const DEFAULT_PREFIX: &'static str = "_cas/";
+
+    /// The prefix its objects go under.
+    pub fn prefix(&self) -> &str {
+        self.prefix.as_deref().unwrap_or(Self::DEFAULT_PREFIX)
+    }
+
+    /// Checks what it says, if enabled.
+    fn validate(&self) -> Result<(), String> {
+        let prefix = self.prefix();
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
+        if !self.enabled {
+            return Ok(());
+        }
+        if prefix.len() < 2
+            || !prefix.ends_with('/')
+            || prefix.starts_with('/')
+            || !prefix.bytes().all(allowed)
+            || prefix.split('/').any(|part| part == "." || part == "..")
+            || prefix.contains("//")
+        {
+            return Err(format!(
+                "cas.prefix {prefix:?}: a relative key prefix ending with `/`, of letters, digits, \
+                 `_`, `-`, `.` and `/` alone"
+            ));
+        }
+        // What cladefs keeps at the bucket's root (`bucket_cell::layout`): its tenants' cells, its
+        // buckets' record, its events, its gates, its identity, its object IDs' blocks, and its
+        // ephemeral cells' references.
+        let first = prefix.split('/').next().unwrap_or_default();
+        let ours = ["tenants", "buckets", "events", "formats", "identity", "objectid"];
+        if ours.contains(&first) || first.starts_with("ephemeral") {
+            return Err(format!("cas.prefix {prefix:?}: cladefs's own objects are under {first}/"));
+        }
+        let bytes = |name: &str, value: Option<ByteSize>, (least, most): (u64, u64)| match value {
+            Some(value) if !(least..=most).contains(&value.bytes()) => {
+                Err(format!("cas.{name} must be {least} to {most} bytes, got {}", value.bytes()))
+            }
+            _ => Ok(()),
+        };
+        bytes("disk_bytes", self.disk_bytes, (64 << 20, u64::MAX))?;
+        bytes("memory_bytes", self.memory_bytes, (0, u64::MAX))?;
+        bytes("pack_bytes", self.pack_bytes, (1 << 20, 256 << 20))?;
+        bytes("large_blob_bytes", self.large_blob_bytes, (64 << 10, 48 << 20))?;
+        bytes("push_below_bytes", self.push_below_bytes, (0, 1 << 20))?;
+        if let Some(0) = self.flush_ms {
+            return Err("cas.flush_ms must be positive".to_owned());
+        }
+        if let Some(0) = self.manifest_secs {
+            return Err("cas.manifest_secs must be positive".to_owned());
+        }
+        if self.index_entries.is_some_and(|entries| entries < 1024) {
+            return Err("cas.index_entries must be 1024 or more".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// Byte count deserialized from either an integer (`1073741824`) or a suffixed string
 /// (`"500GiB"`, `"1.5TiB"`, `"256MiB"`, `"64KiB"`, `"100GB"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -806,6 +916,7 @@ impl Config {
                 "gc.max_requests_per_second must be finite and positive, got {rps:?}"
             ));
         }
+        self.cas.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }
@@ -1003,9 +1114,19 @@ log_format = "json"
 report_file = "/var/lib/cladefs/gc-report.json"
 max_requests_per_second = 250.5
 max_refused_passes = 3
+
+[cas]
+enabled = true
+prefix = "builds/cas/"
+disk = "scratch-nvme"
+disk_bytes = "64GiB"
+pack_bytes = "16MiB"
+flush_ms = 2000
 "#;
         let cfg = Config::from_toml_str(raw).unwrap();
         cfg.validate_for_daemon().unwrap();
+        assert_eq!(cfg.cas.prefix(), "builds/cas/");
+        assert_eq!(cfg.cas.disk_bytes, Some(ByteSize(64 << 30)));
         assert_eq!(cfg.daemon.token, Some(42));
         assert_eq!(cfg.daemon.pager_threads, Some(4));
         assert_eq!(cfg.bucket.threads, Some(8));
@@ -1153,5 +1274,52 @@ disk_private_bytes = "0"
         )
         .unwrap();
         assert_eq!(eager.memory.disk_private_bytes, Some(ByteSize(0)));
+    }
+
+    /// board 15894: a CAS prefix is a relative key prefix of its own, apart from cladefs's cells
+    /// and records; its sizes within what a pack and a call carry.
+    #[test]
+    fn cas_prefixes_and_sizes_are_checked() {
+        let with = |cas: &str| Config::from_toml_str(&format!("[cas]\nenabled = true\n{cas}"));
+        for refused in [
+            "prefix = \"\"",
+            "prefix = \"/\"",
+            "prefix = \"cas\"",
+            "prefix = \"/cas/\"",
+            "prefix = \"a//b/\"",
+            "prefix = \"../cas/\"",
+            "prefix = \"cas/./x/\"",
+            "prefix = \"ca s/\"",
+            "prefix = \"tenants/\"",
+            "prefix = \"tenants/cas/\"",
+            "prefix = \"ephemeral-cas/\"",
+            "prefix = \"formats/\"",
+            "pack_bytes = 1048575",
+            "pack_bytes = 268435457",
+            "large_blob_bytes = 65535",
+            "large_blob_bytes = 50331649",
+            "disk_bytes = 67108863",
+            "flush_ms = 0",
+            "manifest_secs = 0",
+            "index_entries = 1023",
+        ] {
+            assert!(with(refused).and_then(|cfg| cfg.validate()).is_err(), "{refused}");
+        }
+        for taken in [
+            "",
+            "prefix = \"_cas/\"",
+            "prefix = \"a/b-c.d_e/\"",
+            "pack_bytes = 1048576",
+            "pack_bytes = 268435456",
+            "large_blob_bytes = 50331648",
+            "push_below_bytes = 0",
+            "index_entries = 1024",
+        ] {
+            let cfg = with(taken).unwrap();
+            cfg.validate().unwrap_or_else(|err| panic!("{taken}: {err}"));
+        }
+        // Not enabled, nothing of it is checked: a section kept for later.
+        let off = Config::from_toml_str("[cas]\nprefix = \"tenants/\"\n").unwrap();
+        off.validate().unwrap();
     }
 }

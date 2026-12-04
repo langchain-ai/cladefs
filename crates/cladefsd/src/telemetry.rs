@@ -63,6 +63,8 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
                     buckets_line(&bucket),
                     crate::disk::line_on(&daemon),
                     crate::peers::line_on(&daemon).unwrap_or_else(|| "peers: none".to_owned()),
+                    crate::cas::on(&daemon)
+                        .map_or_else(|| "cas: none".to_owned(), |cas| cas.line()),
                     crate::process::line_on(&daemon),
                 ];
                 // cladefs: the process's line, its CPU time changing each poll, every

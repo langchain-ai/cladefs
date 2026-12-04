@@ -60,6 +60,10 @@ const SMALL_MOST: usize = 64 << 10;
 const FILE_MOST: usize = crate::migration::PIECE + (12 << 20);
 #[cfg(not(madsim))]
 const HAND_OVER_MOST: usize = MESSAGE_MOST;
+/// cladefs: the CAS's calls (board 15894): 4096 digests, or the small blobs an announcement
+/// carries (8 MiB), or an action's result (8 MiB) and its outputs, with room for the rest.
+#[cfg(not(madsim))]
+const CAS_MOST: usize = 24 << 20;
 
 /// cladefs: the most streams a peer's connection carries at once (board 8437).
 #[cfg(not(madsim))]
@@ -305,6 +309,8 @@ pub(super) async fn prepare_on(
         region = cladefs_core::bucket::peers::region(&*bucket) => region,
     };
     let region = region.map_err(|err| failed(&err.to_string()))?;
+    // What the CAS's calls of peers say of this host (board 15894): set once, at its boot.
+    let _ = daemon.peer_region.set((url.clone(), region));
     let linked = url.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
         .map_err(|err| failed(&err.to_string()))?;
@@ -573,6 +579,7 @@ struct Limited {
     small: crate::control::Drained<PeerServer<Server>>,
     file: crate::control::Drained<PeerServer<Server>>,
     hand_over: crate::control::Drained<PeerServer<Server>>,
+    cas: crate::control::Drained<PeerServer<Server>>,
 }
 
 #[cfg(not(madsim))]
@@ -592,6 +599,8 @@ impl Limited {
             small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
             file: crate::control::Drained::peers_cancellable(daemon, limited(FILE_MOST)),
             hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
+            // The CAS's calls change only what the daemon holds in memory: cancellable inline.
+            cas: crate::control::Drained::peers_cancellable(daemon, limited(CAS_MOST)),
         }
     }
 }
@@ -630,6 +639,7 @@ where
             "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
             "/cladefs.peer.v1.Peer/MigrateFile" => &mut self.file,
             "/cladefs.peer.v1.Peer/MigrateHandOver" => &mut self.hand_over,
+            path if path.starts_with("/cladefs.peer.v1.Peer/Cas") => &mut self.cas,
             _ => &mut self.small,
         };
         service.call(request)
@@ -1074,8 +1084,72 @@ struct Server {
     serving: cladefs_core::bucket::Serving,
 }
 
+impl Server {
+    /// The daemon's CAS, to serve a call of `asker`'s (board 15894): its region checked as
+    /// GetPart's asker's is (FAILED_PRECONDITION of another), its address checked `HOST:PORT`
+    /// (INVALID_ARGUMENT); FAILED_PRECONDITION if this host keeps no blobs.
+    fn cas(&self, asker: Option<&proto::CasAsker>) -> Result<Arc<crate::cas::Cas>, Status> {
+        let asker = asker.ok_or_else(|| Status::invalid_argument("no asker"))?;
+        let home = u16::try_from(asker.home)
+            .map_err(|_| Status::invalid_argument(format!("home {}: past a u16", asker.home)))?;
+        let theirs = (asker.root != 0).then_some(Region { home, root: asker.root });
+        if let Err(refused) = admits((self.region, &self.bucket), (theirs, &asker.bucket)) {
+            return Err(Status::failed_precondition(refused));
+        }
+        check_address(&asker.address).map_err(Status::invalid_argument)?;
+        crate::cas::on(&self.daemon).cloned().ok_or_else(|| {
+            Status::failed_precondition("this host keeps no blobs: its [cas] is not enabled")
+        })
+    }
+}
+
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    async fn cas_read(
+        &self,
+        request: Request<proto::CasReadRequest>,
+    ) -> Result<Response<proto::CasReadResponse>, Status> {
+        let request = request.into_inner();
+        let cas = self.cas(request.asker.as_ref())?;
+        Ok(Response::new(crate::cas::peer::serve_read(&cas, request).await?))
+    }
+
+    async fn cas_locate(
+        &self,
+        request: Request<proto::CasLocateRequest>,
+    ) -> Result<Response<proto::CasLocateResponse>, Status> {
+        let request = request.into_inner();
+        let cas = self.cas(request.asker.as_ref())?;
+        Ok(Response::new(crate::cas::peer::serve_locate(&cas, request)?))
+    }
+
+    async fn cas_announce(
+        &self,
+        request: Request<proto::CasAnnounceRequest>,
+    ) -> Result<Response<proto::CasAnnounceResponse>, Status> {
+        let request = request.into_inner();
+        let cas = self.cas(request.asker.as_ref())?;
+        Ok(Response::new(crate::cas::peer::serve_announce(&cas, request)?))
+    }
+
+    async fn cas_get_action(
+        &self,
+        request: Request<proto::CasGetActionRequest>,
+    ) -> Result<Response<proto::CasGetActionResponse>, Status> {
+        let request = request.into_inner();
+        let cas = self.cas(request.asker.as_ref())?;
+        Ok(Response::new(crate::cas::peer::serve_get_action(&cas, request)?))
+    }
+
+    async fn cas_put_action(
+        &self,
+        request: Request<proto::CasPutActionRequest>,
+    ) -> Result<Response<proto::CasPutActionResponse>, Status> {
+        let request = request.into_inner();
+        let cas = self.cas(request.asker.as_ref())?;
+        Ok(Response::new(crate::cas::peer::serve_put_action(&cas, request)?))
+    }
+
     async fn migrate_prepare(
         &self,
         request: Request<proto::MigratePrepareRequest>,

@@ -10,7 +10,11 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let proto_root = manifest_dir.join("../cladefs/proto");
-    let rel_protos = ["cladefs/cladefsd/v1/cladefsd.proto", "cladefs/peer/v1/peer.proto"];
+    let rel_protos = [
+        "cladefs/cladefsd/v1/cladefsd.proto",
+        "cladefs/peer/v1/peer.proto",
+        "cladefs/cas/v1/cas.proto",
+    ];
     let proto_paths: Vec<PathBuf> = rel_protos.iter().map(|p| proto_root.join(p)).collect();
     for proto in &proto_paths {
         println!("cargo:rerun-if-changed={}", proto.display());

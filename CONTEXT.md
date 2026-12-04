@@ -427,6 +427,31 @@ A pass over every cell of a bucket.
 What fences one cell's passes from each other.
 _Avoid_: lease alone (cells' writers have no lease), gc lease
 
+### The CAS
+
+**CAS**:
+The extent daemon's content-addressed blob store and action cache for build farms
+(`cladefs.cas.v1`, board 15894), kept under its own prefix of the home bucket (`[cas].prefix`,
+`_cas/`), apart from every cell, tenant, key and collector pass.
+_Avoid_: object store, cache alone
+
+**Blob** (the CAS's):
+Bytes named by their SHA-256 and length, as remote execution names them: never an extent.
+
+**Pack**:
+Blobs in one object of the CAS's prefix, each stored alone (zstd or raw), its table at its end; on
+the host's disk as it fills, then uploaded byte for byte.
+_Avoid_: segment (a cell's)
+
+**Blob's owner**:
+The host of those sharing the bucket a blob's SHA-256 ranks first by rendezvous hashing, which the
+host given it tells where it is, and which others ask.
+_Avoid_: owner alone (no cell has one; a cell has a writer)
+
+**Action result**:
+What remote execution caches for an action, kept by the action's owner at once and in the bucket
+once every output it names is there.
+
 ### Durability
 
 A commit's **levels**, each including the one before:
@@ -589,6 +614,8 @@ code does not have yet are said so.
 - **lease**: only the collector's; writers have none since TASK-407.
 - **durable**: names no level; say **local** or **uploaded**, in code too (`COMMIT_UPLOADED`,
   the `local_lag` stats, the trace's `cladefs.level`).
+- **blob**: the CAS's alone (bytes named by their SHA-256); an extent is never a blob, nor a
+  bucket's object.
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache. Name it,
   env vars too (`CLADEFSD_PART_CACHE`, `CLADEFSD_PART_CACHE_BYTES`).
 - **region**: the guest's; virtio's is a **shared memory region**.

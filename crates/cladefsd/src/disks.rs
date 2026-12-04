@@ -394,6 +394,21 @@ impl DiskPool {
         self.disks.iter().map(|d| d.cells_dir.clone()).collect()
     }
 
+    /// cladefs: the root of the managed disk the CAS keeps its packs on (board 15894): the one
+    /// whose ID is `id`, or the first.
+    pub(crate) fn cas_root(&self, id: Option<&str>) -> Result<PathBuf, String> {
+        let disk = match id {
+            Some(id) => self.disks.iter().find(|disk| disk.id == id),
+            None => self.disks.first(),
+        };
+        let disk = disk.ok_or_else(|| match id {
+            Some(id) => format!("cas.disk {id:?}: no managed disk of that ID is open"),
+            None => "no managed disk is open".to_owned(),
+        })?;
+        let root = disk.cells_dir.parent().ok_or("a managed disk with no root")?;
+        Ok(root.to_owned())
+    }
+
     /// All `<disk>/part-cache` directories (including offline disks during degraded boot).
     pub(crate) fn part_cache_dirs(&self) -> Vec<PathBuf> {
         self.part_cache_dirs.clone()

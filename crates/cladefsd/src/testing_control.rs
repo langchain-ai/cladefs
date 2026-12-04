@@ -41,6 +41,41 @@ impl Control {
     }
 }
 
+/// The runtime and channel owned by a synchronous test of a daemon's CAS (`cladefs.cas.v1`,
+/// board 15894), served on its control socket.
+pub struct Cas {
+    runtime: tokio::runtime::Runtime,
+    client: crate::cas::proto::cas_client::CasClient<Channel>,
+}
+
+impl Cas {
+    /// Connects the test to the CAS of the daemon whose control socket is `socket`, taking
+    /// messages as large as the daemon sends.
+    pub fn connect(socket: impl AsRef<Path>) -> Result<Self, cladefs_core::Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(cladefs_core::Error::new)?;
+        let channel =
+            runtime.block_on(control::channel(socket)).map_err(cladefs_core::Error::new)?;
+        let client = crate::cas::proto::cas_client::CasClient::new(channel)
+            .max_decoding_message_size(control::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(control::MAX_MESSAGE_BYTES);
+        Ok(Self { runtime, client })
+    }
+
+    /// Drives the test's call of the CAS: its answer, or its status.
+    pub fn call<T>(
+        &self,
+        call: impl AsyncFnOnce(
+            &mut crate::cas::proto::cas_client::CasClient<Channel>,
+        ) -> Result<tonic::Response<T>, tonic::Status>,
+    ) -> Result<T, tonic::Status> {
+        let mut client = self.client.clone();
+        self.runtime.block_on(call(&mut client)).map(tonic::Response::into_inner)
+    }
+}
+
 /// A fixture's path as a control request names it.
 pub fn control_path(path: &Path) -> String {
     path.to_str().expect("a test control path is UTF-8").to_owned()

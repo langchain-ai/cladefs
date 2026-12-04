@@ -31,7 +31,7 @@ pub use cladefsd;
 pub mod testing {
     pub use cladefs_core::testing::*;
     #[cfg(not(madsim))]
-    pub use cladefsd::testing_control::{Control, control_path};
+    pub use cladefsd::testing_control::{Cas, Control, control_path};
 }
 
 /// A DAX window's second stage in a guest's memory that its VMM maps, Hypervisor.framework's

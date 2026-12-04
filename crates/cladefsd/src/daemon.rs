@@ -155,6 +155,12 @@ pub struct Daemon {
     pub(super) peers_generation: Mutex<Option<(u32, u64)>>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
+    /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
+    /// (`peers::prepare_on`): what its CAS's calls of peers say of it (board 15894).
+    pub(super) peer_region: OnceLock<(String, Option<cladefs_core::bucket::peers::Region>)>,
+    /// cladefs: its content-addressed blob store and action cache, if `[cas]` enables it
+    /// (`crate::cas`, board 15894).
+    pub(super) cas: OnceLock<Arc<crate::cas::Cas>>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -247,6 +253,8 @@ impl Daemon {
             peer_channels: OnceLock::new(),
             peers_generation: Mutex::new(None),
             peers_served: peers::PartsServed::default(),
+            peer_region: OnceLock::new(),
+            cas: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),

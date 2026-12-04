@@ -2,13 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Generated gRPC and protobuf stubs for cladefs's control and peer services.
+//! Generated gRPC and protobuf stubs for cladefs's control, CAS and peer services.
 
 #![allow(clippy::all)]
 
 /// Control API (`cladefs.cladefsd.v1`).
 pub mod cladefsd_v1 {
     tonic::include_proto!("cladefs.cladefsd.v1");
+}
+
+/// Content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
+pub mod cas_v1 {
+    tonic::include_proto!("cladefs.cas.v1");
 }
 
 /// Daemon-to-daemon peer API (`cladefs.peer.v1`).

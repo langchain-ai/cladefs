@@ -160,7 +160,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    tonic::service::Routes::new(health)
+    let routes = tonic::service::Routes::new(health)
         // cladefs: no answer encoded past MAX_MESSAGE_BYTES (board 8581): what grows refuses
         // first, saying what to leave out (`bounded`); any other, OUT_OF_RANGE, tonic's. Its
         // calls counted and traced, refusals as the daemon drains among them (board 8565,
@@ -168,7 +168,23 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         .add_service(Served::new(Drained::new(
             &daemon,
             CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
-        )))
+        )));
+    match crate::cas::on(&daemon) {
+        Some(cas) => routes.add_service(cas_service(&daemon, cas)),
+        None => routes,
+    }
+}
+
+/// cladefs: the CAS's service (board 15894), its calls counted, traced and drained as the API's
+/// are, its messages as large as the API's answers in both ways: a batch of blobs is put whole.
+fn cas_service(
+    daemon: &Arc<Daemon>,
+    cas: &Arc<crate::cas::Cas>,
+) -> Served<Drained<crate::cas::CasServer<crate::cas::Service>>> {
+    let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
+    Served::new(Drained::new(daemon, service))
 }
 
 /// cladefs: serves `daemon`'s control API, as [`serve_control`] does, on the simulated network at
@@ -195,11 +211,13 @@ pub(super) async fn serve_control_on(
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
+    let cas = crate::cas::on(&daemon).map(|cas| cas_service(&daemon, cas));
     tonic::transport::Server::builder()
         .add_service(Served::new(Drained::new(
             &daemon,
             CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
         )))
+        .add_optional_service(cas)
         .serve(address)
         .await
         .map_err(std::io::Error::other)

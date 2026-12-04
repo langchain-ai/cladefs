@@ -2,9 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# What go/generate.sh generates from the extent daemon's .proto and machined's: the Go packages
-# cladefsdv1 and machinedv1, their messages and their gRPC clients and servers, with the generators
-# go.mod pins (its `tool`s). Not the peers' service (cladefs/peer), which only Rust speaks, Rust
+# What go/generate.sh generates from the extent daemon's .protos and machined's: the Go packages
+# cladefsdv1, casv1 (board 15894) and machinedv1, their messages and their gRPC clients and
+# servers, with the generators go.mod pins (its `tool`s). Not the peers' service (cladefs/peer), which only Rust speaks, Rust
 # to Rust (board 10608).
 version: v2
 inputs:

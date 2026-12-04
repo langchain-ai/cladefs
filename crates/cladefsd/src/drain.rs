@@ -152,6 +152,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
+            // cladefs: every blob its CAS was given in the bucket, and every action result whose
+            // outputs are (board 15894): no call puts more now.
+            if let Some(cas) = crate::cas::on(daemon) {
+                cas.drain().await;
+            }
             crate::promote::stop_all(daemon).await;
             // cladefs: before the versions kept open, which mounted disks pin (board 15893).
             crate::mounted::unmount_all(daemon).await;

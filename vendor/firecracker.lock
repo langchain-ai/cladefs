@@ -1249,12 +1249,14 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "storage_device",
  "tokio-stream",
  "tonic-health",
  "tower",
  "url",
  "zerocopy",
+ "zstd",
 ]
 
 [[package]]

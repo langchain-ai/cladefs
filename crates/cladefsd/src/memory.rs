@@ -252,6 +252,14 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
         fetch_mem.evict_tails_to(room);
     }
     let room = room.saturating_sub(fetch_mem.tails_bytes());
+    // cladefs: the CAS's blobs and action results in memory (board 15894).
+    let room = match crate::cas::on(daemon) {
+        Some(cas) => {
+            cas.trim_memory(room);
+            room.saturating_sub(cas.memory_bytes())
+        }
+        None => room,
+    };
     let pages = daemon.host.local().pages();
     // Sized to what it may hold, as Linux's page cache to the memory free (TASK-433.8, board 6001).
     pages.size_to(room);

@@ -1265,6 +1265,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "storage_device",
  "tempfile",
  "tokio-stream",
@@ -1272,6 +1273,7 @@ dependencies = [
  "tower",
  "url",
  "zerocopy",
+ "zstd",
 ]
 
 [[package]]
