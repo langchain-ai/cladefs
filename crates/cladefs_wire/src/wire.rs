@@ -1090,6 +1090,14 @@ impl Sender {
         // Shut down already, or never connected (`ENOTCONN`): nothing more to end.
         let _ = unsafe { libc::shutdown(self.raw, libc::SHUT_RDWR) };
     }
+
+    /// Shuts down only the write half so unread bytes already buffered in the receive queue (such
+    /// as a daemon [`REFUSED`] notice) remain readable while signaling EOF to the peer (review 487
+    /// #3074).
+    pub fn shutdown_write(&self) {
+        // SAFETY: A plain system call on the stream's descriptor, open as long as `self` is.
+        let _ = unsafe { libc::shutdown(self.raw, libc::SHUT_WR) };
+    }
 }
 
 /// cladefs: the sending half of one of the daemon's connections, which any thread sends whole
@@ -1557,11 +1565,13 @@ fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> i
 
 /// Best-effort, non-blocking write of one small header + payload frame onto `stream` before
 /// closing it (used for [`REFUSED`] notices on rejected connections so hostile or stalled peers
-/// never block the accept loop; board 13873).
+/// never block the accept loop; board 13873, review 487 #3075).
 pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
     header.len = payload.len() as u64;
     header.fds = 0;
-    let _ = stream.set_nonblocking(true);
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
     #[cfg(not(madsim))]
     {
         if no_sigpipe(stream).is_err() {
@@ -1570,7 +1580,7 @@ pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
         let header_bytes = header.as_bytes();
         let parts: &[&[u8]] =
             if payload.is_empty() { &[header_bytes] } else { &[header_bytes, payload] };
-        let _ = send_parts(stream, parts, &[]);
+        let _ = send_parts_flags(stream, parts, &[], SEND_FLAGS | libc::MSG_DONTWAIT);
     }
     #[cfg(madsim)]
     {
@@ -1584,6 +1594,15 @@ pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
 /// Sends what of `parts`, in order, one `sendmsg` does, with `fds`: how many bytes it sent, at
 /// least one.
 fn send_parts(stream: &UnixStream, parts: &[&[u8]], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    send_parts_flags(stream, parts, fds, SEND_FLAGS)
+}
+
+fn send_parts_flags(
+    stream: &UnixStream,
+    parts: &[&[u8]],
+    fds: &[BorrowedFd<'_>],
+    flags: libc::c_int,
+) -> io::Result<usize> {
     let mut iov: Vec<libc::iovec> = (parts.iter())
         .map(|part| libc::iovec { iov_base: part.as_ptr() as *mut _, iov_len: part.len() })
         .collect();
@@ -1612,7 +1631,7 @@ fn send_parts(stream: &UnixStream, parts: &[&[u8]], fds: &[BorrowedFd<'_>]) -> i
     }
     loop {
         // SAFETY: `msg` points at live buffers for the call.
-        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, SEND_FLAGS) };
+        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, flags) };
         if sent >= 0 {
             return Ok(sent as usize);
         }
@@ -1665,7 +1684,14 @@ impl Receiver {
         self.start += size_of::<Header>();
         // Coarse frame ceiling covering the largest valid protocol payload (`WRITE + WRITE_ROOT +
         // REQUEST`, matching `codec::most_payload`; board 15133). Per-kind limits are enforced by
-        // `most()` / `admit`.
+        // `most()` / `admit`. Enforce `REFUSED`'s tight payload bound before allocating (review
+        // 487 #3076).
+        if header.kind == REFUSED && (header.len == 0 || header.len > MAX_REFUSED_REASON as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid refused payload length",
+            ));
+        }
         const MAX_FRAME_PAYLOAD: u64 =
             MAX_PAYLOAD + cladefs_core::protocol::MAX_ROOT as u64 + REQUEST_BYTES as u64;
         if header.len > MAX_FRAME_PAYLOAD && header.len > most() {
@@ -2146,5 +2172,25 @@ mod tests {
              ({} bytes <= codec::most_payload): {err:?}",
             header.len
         );
+    }
+
+    /// Review 487 #3076: `Receiver::receive` rejects an oversized or empty `REFUSED` header before
+    /// allocating or reading its declared payload.
+    #[cfg(not(madsim))]
+    #[test]
+    fn receiver_rejects_invalid_refused_len_before_reading_payload() {
+        for bad_len in [0u64, MAX_REFUSED_REASON as u64 + 1] {
+            let (mut peer, ours) = UnixStream::pair().unwrap();
+            let mut header = Header::new(REFUSED, 0);
+            header.len = bad_len;
+            // Write ONLY the header and keep `peer` open: if `Receiver::receive` tried to read
+            // the declared payload before checking `MAX_REFUSED_REASON`, this would block forever.
+            peer.write_all(header.as_bytes()).unwrap();
+            let mut receiver = Receiver::new(ours);
+            let err =
+                receiver.receive(|| MAX_PAYLOAD).err().expect("invalid refused len rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bad_len={bad_len}");
+            drop(peer);
+        }
     }
 }

@@ -634,6 +634,39 @@ impl Counted {
                 *total
             ));
         }
+        // Share the process's 75% RLIMIT_NOFILE headroom with embedded cells and in-flight
+        // embedded openings so wire connections cannot consume headroom reserved for embedded
+        // cells (board 13871, review 487 #3069).
+        #[cfg(not(madsim))]
+        {
+            let embedded_now = tenant.daemon.embedded_work.count();
+            let embedded_opening = crate::embedded::opening_count();
+            if embedded_now > 0 || embedded_opening > 0 {
+                let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+                let budget = crate::embedded::nofile_budget()
+                    .map_err(|err| format!("reading RLIMIT_NOFILE: {err}"))?;
+                if let Some((files, budget)) = budget {
+                    let open = crate::embedded::count_open_fds()
+                        .map_err(|err| format!("counting open files: {err}"))?;
+                    let reserved = embedded_opening
+                        .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS)
+                        .saturating_add(per_conn);
+                    let static_used =
+                        total.saturating_add(1).saturating_mul(per_conn).saturating_add(
+                            embedded_now
+                                .saturating_add(embedded_opening)
+                                .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS),
+                        );
+                    if open.saturating_add(reserved) > budget || static_used > budget {
+                        return Err(format!(
+                            "the daemon holds {open} open files ({embedded_now} embedded, {} \
+                             wire), past the {budget} budget of {files} RLIMIT_NOFILE",
+                            *total
+                        ));
+                    }
+                }
+            }
+        }
         *total += 1;
         connections.fetch_add(1, Ordering::AcqRel);
         Ok(Self { daemon: Arc::clone(&tenant.daemon), connections: connections.clone() })

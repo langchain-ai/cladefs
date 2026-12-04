@@ -4113,4 +4113,80 @@ mod tests {
             task.await.unwrap();
         });
     }
+
+    /// Review 487 #3078: once the cold writer has uploaded and acknowledged segment 0 (retiring
+    /// its own-extent key from `preuploaded_own` and allowing local unlink), a racing deferred
+    /// Fast WAL large-extent upload for segment 0 must skip reading the gone local file without
+    /// returning `ENOENT` or stopping the writer, and later uploads for segment 1 must succeed.
+    #[test]
+    fn deferred_large_extent_skips_read_after_cold_acknowledgement_and_unlink() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let cell = CellId { tenant: 0, id: 144443 };
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+
+            let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let mut chain = w1.chain();
+            let seq0 = chain.next_sequence();
+            let ext0 = ExtentId::new(cell.id, seq0);
+            let encrypting = w1.keys().try_encrypting().unwrap();
+            let framed0 = layout::own_extent(ext0, &[0x33u8; 8192], encrypting.clone());
+
+            let mut builder = SegmentBuilder::default();
+            builder.commit(Commit {
+                tag: layout::tag(w1.epoch(), 1),
+                extents: Vec::new(),
+                own: Vec::new(),
+                own_preframed: vec![(seq0, 8192, framed0)],
+                frees: Vec::new(),
+                root: Some(b"r-cold-0".to_vec()),
+                capacity: None,
+                next_sequence: seq0 + 1,
+            });
+            let objects = builder.close(&mut chain).frame_as(&encrypting, w1.bucket_format());
+            let seg0 = w1.add_segment(objects).unwrap();
+            assert_eq!(seg0, 0);
+            w1.upload(seg0).await.unwrap();
+            assert_eq!(w1.acknowledge().await.unwrap(), Some(0));
+
+            // Segment 0 is now acknowledged (`state.through == Some(0)`) and its key has been
+            // removed from `preuploaded_own`, matching the window where `LocalCell` unlinks the
+            // local own-extent file. A late deferred Fast WAL upload for segment 0 must skip
+            // calling `body.read()` altogether instead of hitting `ENOENT` and poisoning `w1`.
+            let own_key0 = layout::extent(cell, w1.epoch(), seg0, ext0);
+            let reads0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads0_body = reads0.clone();
+            let unlinked_body = bucket_cell::writer::Body::new(8192, move || {
+                reads0_body.fetch_add(1, Ordering::AcqRel);
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            });
+            w1.put_large_extent_for_segment(&own_key0, seg0, unlinked_body)
+                .await
+                .expect("acknowledged segment's deferred upload must skip unlinked local file");
+            assert_eq!(reads0.load(Ordering::Acquire), 0, "must not read retired local file");
+            assert!(
+                w1.stopped().is_none(),
+                "writer must remain healthy after skipping retired seg"
+            );
+
+            // Subsequent deferred uploads for unacknowledged segment 1 still work normally.
+            let seq1 = seq0 + 1;
+            let ext1 = ExtentId::new(cell.id, seq1);
+            let framed1 = layout::own_extent(ext1, &[0x77u8; 8192], encrypting);
+            let own_key1 = layout::extent(cell, w1.epoch(), seg0 + 1, ext1);
+            let reads1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads1_body = reads1.clone();
+            let framed1_body = framed1.clone();
+            let live_body = bucket_cell::writer::Body::new(framed1.len() as u64, move || {
+                reads1_body.fetch_add(1, Ordering::AcqRel);
+                Ok(framed1_body.clone())
+            });
+            w1.put_large_extent_for_segment(&own_key1, seg0 + 1, live_body)
+                .await
+                .expect("subsequent segment 1 upload must succeed");
+            assert_eq!(reads1.load(Ordering::Acquire), 1);
+            assert!(bucket::head(&*cold, &own_key1).await.unwrap().is_some());
+        });
+    }
 }

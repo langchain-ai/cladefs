@@ -5988,7 +5988,7 @@ fn restores_over_what_a_failed_cleanup_left_fork_anew() {
         None,
     ))
     .map(drop)
-    .map_err(Some);
+    .map_err(|e| Some(e.errno));
     drop(failing);
     assert_eq!((forked, restored.exists()), (Err(Some(Errno::EIO)), false));
     let ours = CellClient::connect_forked(&socket, &restored, version, 0).unwrap();
@@ -11689,22 +11689,37 @@ fn refused_connection_reports_cell_and_reason_even_after_early_close() {
     );
 }
 
-/// Board 13871: embedded cell openings enforce open-file headroom under `RLIMIT_NOFILE` so an
-/// exhausted FD table refuses new openings cleanly with `EMFILE` instead of starving existing
-/// cells.
+/// Board 13871 (review 487 #3068, #3070): embedded cell openings enforce live process open-file
+/// headroom under `RLIMIT_NOFILE` (including non-cladefs process FDs), refuse cleanly with
+/// `EMFILE` before allocating any managed cell directory, and leave no orphan directory on disk.
 #[cfg(target_os = "linux")]
 #[test]
 fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     host();
     let dir = tempfile::tempdir().unwrap();
+    let disk_dir = dir.path().join("disk");
     let daemon = crate::Daemon::new();
-    daemon.configure_disks(&[dir.path().join("disk")]).unwrap();
+    daemon.configure_disks(std::slice::from_ref(&disk_dir)).unwrap();
     // Create one embedded cell cleanly while FD limit is normal.
     let first = daemon
         .block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite))
         .expect("first embedded cell must open cleanly");
 
-    // Temporarily lower RLIMIT_NOFILE soft limit so current open FDs exceed the 75% budget.
+    let cells_dir = disk_dir.join("cells");
+    let count_cells = || {
+        std::fs::read_dir(&cells_dir)
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
+    };
+    let before = count_cells();
+
+    // Lower RLIMIT_NOFILE soft limit while holding extra non-cladefs FDs so live open FDs exceed
+    // 75% of the soft limit. Even when the old static daemon-only estimate would have passed, the
+    // live check refuses with EMFILE before creating any new managed cell directory.
+    let mut extras = Vec::new();
+    for _ in 0..64 {
+        extras.push(std::fs::File::open("/dev/null").unwrap());
+    }
     let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
     let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: Reads the process's open-file limits into `orig`.
@@ -11718,11 +11733,25 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
         daemon.block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite));
     // SAFETY: Restores the original RLIMIT_NOFILE immediately.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
+    drop(extras);
 
     assert_eq!(
         refused.err(),
         Some(Errno::EMFILE),
         "embedded cell opening past 75% of RLIMIT_NOFILE must fail with EMFILE"
     );
+    assert_eq!(
+        count_cells(),
+        before,
+        "refused create_embedded must not create an orphan managed cell directory on disk"
+    );
     drop(first);
+
+    // Review 487 #3073: oversized gRPC status reasons are bounded while preserving code & errno.
+    let huge = format!("no image is named \"{}\"", "a".repeat(8192));
+    let bounded = crate::control::saying(Errno::ENOENT, huge);
+    assert_eq!(bounded.code(), tonic::Code::NotFound);
+    assert!(bounded.message().len() <= 1024, "bounded len {}", bounded.message().len());
+    assert!(bounded.message().ends_with("..."));
+    assert_eq!(bounded.metadata().get("cladefs-errno").and_then(|v| v.to_str().ok()), Some("2"));
 }

@@ -160,13 +160,28 @@ pub fn read_whole<F: File>(file: &F) -> io::Result<Vec<u8>> {
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn read_object<F: File>(file: &F) -> io::Result<Vec<u8>> {
     let size = file.size()?;
-    if size > MAX_FRAMED_BYTES {
+    read_object_exact(file, size)
+}
+
+/// Like [`read_object`], verifying that `file`'s current on-disk length equals the admitted
+/// `expected` budget grant before allocating or reading so a changed or corrupted file cannot
+/// allocate beyond its byte grant (review 487 #3077).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn read_object_exact<F: File>(file: &F, expected: u64) -> io::Result<Vec<u8>> {
+    if expected > MAX_FRAMED_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("framed object of {size} bytes exceeds limit of {MAX_FRAMED_BYTES}"),
+            format!("framed object of {expected} bytes exceeds limit of {MAX_FRAMED_BYTES}"),
         ));
     }
-    let len = usize::try_from(size)
+    let size = file.size()?;
+    if size != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("framed object length changed from admitted {expected} to {size} bytes"),
+        ));
+    }
+    let len = usize::try_from(expected)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "framed object length overflow"))?;
     let mut bytes = vec![0; len];
     file.read_at(&mut bytes, 0)?;

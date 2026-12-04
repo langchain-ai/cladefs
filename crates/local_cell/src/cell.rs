@@ -4899,7 +4899,7 @@ impl<D: Dir> LocalCell<D> {
                         let dir = self.dir.clone();
                         own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
                             let file = dir.open(&path, true)?;
-                            crate::framed::read_object(&file)
+                            crate::framed::read_object_exact(&file, size)
                         }));
                     }
                     let keys = self.keys.clone();
@@ -5017,7 +5017,7 @@ impl<D: Dir> LocalCell<D> {
                         let dir = self.dir.clone();
                         own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
                             let file = dir.open(&path, true)?;
-                            crate::framed::read_object(&file)
+                            crate::framed::read_object_exact(&file, size)
                         }));
                     }
                     let keys = self.keys.clone();
@@ -5484,7 +5484,7 @@ impl<D: Dir> LocalCell<D> {
                     let body = bucket_cell::writer::Body::new(framed_len, move || {
                         crate::upload::blocking(|| {
                             let file = dir.open(&path, true)?;
-                            crate::framed::read_object(&file)
+                            crate::framed::read_object_exact(&file, framed_len)
                         })
                     });
                     large_extents.push(crate::fast_wal::StagedLargeExtent {

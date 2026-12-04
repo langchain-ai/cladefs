@@ -171,7 +171,22 @@ impl Guest {
 /// none, a shrink refused.
 async fn receive(mut receiver: AsyncReceiver, sender: Arc<AsyncSender>, waiting: Waiting) {
     loop {
-        let message = match receiver.receive(|_: &Header| async { Ok(()) }).await {
+        let message = match receiver
+            .receive(|header: &Header| {
+                let bad_refused = header.kind == crate::wire::REFUSED
+                    && (header.len == 0 || header.len > crate::wire::MAX_REFUSED_REASON as u64);
+                async move {
+                    if bad_refused {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid refused payload length",
+                        ));
+                    }
+                    Ok(())
+                }
+            })
+            .await
+        {
             Ok(Some((message, ()))) => message,
             Ok(None) => break,
             Err(err) => {

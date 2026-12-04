@@ -1669,13 +1669,22 @@ impl DaemonConnection {
         let client = self.client.take().expect("a connection opens one cell");
         CellClient::open(client.clone(), cell_dir, opening).map_err(|err| {
             // If `send_stream` failed because the daemon closed the socket right after writing a
-            // `Told::Refused` notice (or dying), give the receiving thread a brief window to read
-            // the peer's final bytes before closing the socket (board 13873).
+            // `Told::Refused` notice (or dying), shut down only our write half, wait for the
+            // receiving thread to actually enter its receive loop (eliminating thread-scheduling
+            // races; review 487 #3074), and then allow a bounded window for it to read any
+            // buffered terminal frame or EOF before closing the socket (board 13873).
             if client.send_failed.load(Ordering::Acquire)
                 && client.refused.get().is_none()
                 && !client.lost.happened()
             {
+                client.sender.shutdown_write();
                 let waiting = client.waiting.lock().unwrap();
+                let (waiting, _) = client
+                    .room
+                    .wait_timeout_while(waiting, std::time::Duration::from_secs(5), |w| {
+                        w.is_some() && !client.receiver_entered.load(Ordering::Acquire)
+                    })
+                    .unwrap();
                 let _ = client.room.wait_timeout_while(
                     waiting,
                     std::time::Duration::from_millis(200),
@@ -1809,6 +1818,8 @@ struct Client {
     /// Whether sending a request failed on the socket (used to let `receive` drain a final
     /// [`Told::Refused`] notice before formatting an open failure; board 13873).
     send_failed: std::sync::atomic::AtomicBool,
+    /// Whether the receiving thread has entered [`Client::receive`] (review 487 #3074).
+    receiver_entered: std::sync::atomic::AtomicBool,
     /// Reason sent by the daemon in [`Told::Refused`] when it rejected the connection (board
     /// 13873).
     refused: OnceLock<String>,
@@ -1836,6 +1847,7 @@ impl Client {
             window_work: Mutex::new(None),
             closing: Default::default(),
             send_failed: Default::default(),
+            receiver_entered: Default::default(),
             refused: OnceLock::new(),
             lost: Occurrence::new(),
         });
@@ -2037,6 +2049,11 @@ impl Client {
 
         RECEIVING.set(true);
         let cleanup = ReceiveCleanup(self);
+        {
+            let _waiting = self.waiting.lock().unwrap();
+            self.receiver_entered.store(true, Ordering::Release);
+            self.room.notify_all();
+        }
         // What a reply to MAPPINGS or an atomic STAGE_REMAP holds at most, past a message's most
         // otherwise: up to one mapping (or Mapped+Map pair) per logical block of its window
         // (TASK-79.43, board 11673).

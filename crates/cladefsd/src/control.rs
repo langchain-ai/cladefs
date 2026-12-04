@@ -527,6 +527,25 @@ pub(crate) fn status(errno: Errno) -> Status {
     saying(errno, format!("{errno:?}"))
 }
 
+/// Maximum UTF-8 byte length of a gRPC status message emitted by [`saying`] so caller-controlled
+/// inputs (such as long OCI image references) cannot produce an HTTP/2 `grpc-message` header past
+/// client header-list limits and hide the original status code / `cladefs-errno` metadata (review
+/// 487 #3073).
+const MAX_GRPC_REASON_BYTES: usize = 1024;
+
+fn bound_grpc_message(mut message: String) -> String {
+    if message.len() <= MAX_GRPC_REASON_BYTES {
+        return message;
+    }
+    let mut end = MAX_GRPC_REASON_BYTES.saturating_sub(3);
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
+    message.push_str("...");
+    message
+}
+
 /// The status of a call that failed with `errno`, saying `message`: as this API's errors are, and
 /// those of the API of FUSE mounts of many cells (`crate::fuse_control`).
 pub(crate) fn saying(errno: Errno, message: String) -> Status {
@@ -543,7 +562,7 @@ pub(crate) fn saying(errno: Errno, message: String) -> Status {
         Errno::EBUSY | Errno::ESTALE | Errno::ENOTSUP | Errno::EROFS => Code::FailedPrecondition,
         _ => Code::Internal,
     };
-    let mut status = Status::new(code, message);
+    let mut status = Status::new(code, bound_grpc_message(message));
     status.metadata_mut().insert(ERRNO, errno.raw().into());
     status
 }
@@ -1462,7 +1481,6 @@ impl Cladefsd for Control {
             _ => {
                 cells::fork_of_version(&self.daemon, of, version, staging.clone(), explicit_tenant)
                     .await
-                    .map_err(cells::CellError::from)
             }
         };
         let forked = match forked {

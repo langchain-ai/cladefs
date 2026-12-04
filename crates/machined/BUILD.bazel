@@ -111,10 +111,24 @@ cladefs_rust_test(
     ],
     aliases = _ALIASES,
     crate_root = "tests/linux_firecracker.rs",
-    data = [
-        ":machined",
-        ":tls_testdata",
-    ],
+    data = [":tls_testdata"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_lib_for_test",
+        "//crates/cladefs_core:cladefs_core_for_test",
+        "//crates/cladefsd:cladefsd_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/machine_net",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "drain_after_import_test",
+    srcs = ["tests/drain_after_import.rs"],
+    aliases = _ALIASES,
+    crate_root = "tests/drain_after_import.rs",
+    data = [":machined"],
     env = {
         "MACHINED_BIN": "$(rootpath :machined)",
     },
