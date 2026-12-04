@@ -2393,12 +2393,24 @@ mod tests {
         assert!(unshared <= bound, "a map of the extents unshared: {unshared} bytes, of {bound}");
 
         // Closed, opened and closed again.
+        // Wait for `bucket_runtime` uploader tasks to finish releasing their tokio `RawTask`
+        // frames after `RunningUploader::drop` signals `Stopped` (board 7078).
+        let drain_bucket_tasks = || {
+            let runtime = local_cell::upload::bucket_runtime().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while runtime.metrics().num_alive_tasks() > 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(runtime.metrics().num_alive_tasks(), 0, "bucket runtime tasks still alive");
+        };
         open_cells.clear();
+        drain_bucket_tasks();
         let closed = settled();
         for path in &paths {
             open_cells.push(open(path).await);
         }
         open_cells.clear();
+        drain_bucket_tasks();
         let again = settled();
         println!(
             "fork memory: extents={extents} parent={name} left-after-close={}",

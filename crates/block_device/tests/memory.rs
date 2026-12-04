@@ -6,11 +6,18 @@
 //! copies its data once (TASK-583), and discards cost what holds data alone (TASK-584).
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use block_device::{BlockDevice, Options};
+use futures::executor::block_on;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::FakeDevice;
+
+/// Serialize every test body in this binary so parallel runners (e.g. `bazel test` or `cargo test`)
+/// never overlap allocations against the process-global [`HELD`]/[`PEAK`] counters (review 498
+/// #3126).
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The heap's bytes now, and the most since [`measure`] last began.
 static HELD: AtomicUsize = AtomicUsize::new(0);
@@ -83,6 +90,7 @@ fn blocks() -> std::sync::Arc<BlockDevice> {
 /// cloned, the plan's, and each extent's copy to write.
 #[test]
 fn a_flush_copies_its_data_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let blocks = blocks();
     let dirty = 64 * MIB;
     let data: Vec<u8> = (0..dirty).map(|i| (i / PAGE) as u8 ^ i as u8).collect();
@@ -105,6 +113,7 @@ fn a_flush_copies_its_data_once() {
 /// and reads as zeros once flushed.
 #[test]
 fn discarding_holds_what_holds_data_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let blocks = blocks();
     let size = 1u64 << 30;
     blocks.resize(size).unwrap();
@@ -130,5 +139,48 @@ fn discarding_holds_what_holds_data_alone() {
     );
     let mut read = vec![1; PAGE];
     blocks.read(4096 * PAGE as u64, &mut read).unwrap();
+    assert_eq!(read, vec![0; PAGE]);
+}
+
+/// Review 498 #3124 (board 2564 / TASK-584 AC2): a cold (reopened) discard over 128 MiB of
+/// committed data starts with empty `live_counts` and empty `owners` and must still flush within
+/// a bounded owner-scan batch rather than loading all 32,768 owner records (~768 KiB with raw +
+/// decoded buffers) into memory at once.
+#[test]
+fn cold_discard_flushes_in_bounded_memory() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let blocks = blocks();
+    let chunk = 64 * MIB;
+    let total = 2 * chunk;
+    let buf = vec![7u8; chunk];
+    blocks.write(0, &buf).unwrap();
+    blocks.flush().unwrap();
+    blocks.write(chunk as u64, &buf).unwrap();
+    blocks.flush().unwrap();
+    drop(buf);
+
+    // Reopen cold on the same backing device so `Tree.nodes`, `live_counts`, and `owners` are all
+    // empty.
+    let taken = blocks.device().take_when_dropped();
+    drop(blocks);
+    let blocks = BlockDevice::open(block_on(taken), Options::default()).unwrap();
+
+    // Discard loads only the ~193 leaf nodes + ancestors (~800 KiB, O(tree nodes)).
+    let (discard_peak, _) = measure(|| blocks.discard(0, total as u64).unwrap());
+    assert!(
+        discard_peak < 2 * MIB,
+        "cold discard of 128 MiB held {discard_peak} bytes (expected O(tree nodes))"
+    );
+
+    // Flushing scans uncached owner trailers in bounded batches without pinning dead extents in
+    // `OwnerCache`, keeping peak well under 256 KiB (unbatched 128 MiB cold discard exceeded
+    // ~768 KiB and 1 GiB exceeded 2+ MiB).
+    let (flush_peak, _) = measure(|| blocks.flush().unwrap());
+    assert!(
+        flush_peak < 256 << 10,
+        "cold flush of 128 MiB discard held {flush_peak} bytes (expected bounded batch < 256 KiB)"
+    );
+    let mut read = vec![1; PAGE];
+    blocks.read(20_000 * PAGE as u64, &mut read).unwrap();
     assert_eq!(read, vec![0; PAGE]);
 }

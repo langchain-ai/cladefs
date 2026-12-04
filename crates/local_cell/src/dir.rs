@@ -368,8 +368,9 @@ pub struct DiskDir {
     deferral: Option<Arc<crate::deferral::Deferral>>,
     /// Per-directory mutex (shared across all openings of `id` on `host`) serializing
     /// [`DiskDir::replace`] so separate handles cannot collide on `{path}.new` (review 469 #2968,
-    /// review 470 #2973).
-    replacing: Arc<Mutex<()>>,
+    /// review 470 #2973). Wrapped in `Option` so [`DiskDir::drop`] can drop the handle's `Arc`
+    /// while holding `host.dirs.replacing` (review 498 #3123).
+    replacing: Option<Arc<Mutex<()>>>,
 }
 
 impl DiskDir {
@@ -389,7 +390,7 @@ impl DiskDir {
             id,
             disk,
             deferral,
-            replacing,
+            replacing: Some(replacing),
         })
     }
 
@@ -423,18 +424,20 @@ impl DiskDir {
 
 impl Drop for DiskDir {
     fn drop(&mut self) {
-        // Release the per-directory `replacing` weak slot immediately when the last `DiskDir` for
-        // `self.id` drops so closed cells do not retain dead `ArcInner<Mutex<()>>` entries on the
-        // host (board 7078). Checking `strong_count == 1` under `dirs.replacing` mutex is race-free
-        // because `replace_lock` only upgrades weak pointers under the same lock.
+        // Drop this handle's `Arc<Mutex<()>>` while holding `host.dirs.replacing` so concurrent
+        // closes of the last two handles cannot both observe `strong_count == 2` and leave a dead
+        // weak entry behind (board 7078, review 498 #3123).
         let mut replacing =
             self.host.dirs.replacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if Arc::strong_count(&self.replacing) == 1
-            && replacing
+        if let Some(lock) = self.replacing.take() {
+            let ptr = Arc::as_ptr(&lock);
+            drop(lock);
+            if replacing
                 .get(&self.id)
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.replacing)))
-        {
-            replacing.remove(&self.id);
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), ptr) && weak.strong_count() == 0)
+            {
+                replacing.remove(&self.id);
+            }
         }
     }
 }
@@ -522,7 +525,7 @@ impl Dir for DiskDir {
     }
 
     fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let _replacing = self.replacing.lock().unwrap();
+        let _replacing = self.replacing.as_ref().expect("DiskDir alive").lock().unwrap();
         let new = format!("{path}.new");
         // One a write that stopped left.
         match host_fs::remove_file(self.path.join(&new)) {
@@ -943,8 +946,9 @@ impl File for DiskFile {
 mod tests {
     use super::*;
 
-    /// Board 7078: dropping the last `DiskDir` for a directory immediately removes its entry from
-    /// `host.dirs.replacing` while keeping it alive as long as another handle remains open.
+    /// Board 7078 & review 498 #3123: dropping the last `DiskDir` for a directory immediately
+    /// removes its entry from `host.dirs.replacing` while keeping it alive as long as another
+    /// handle remains open, including when the last two handles drop concurrently.
     #[test]
     fn disk_dir_drop_clears_replacing_entry() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,7 +956,7 @@ mod tests {
         let first = DiskDir::new_on(&host, dir.path()).unwrap();
         let id = first.id;
         let second = DiskDir::new_on(&host, dir.path()).unwrap();
-        assert!(Arc::ptr_eq(&first.replacing, &second.replacing));
+        assert!(Arc::ptr_eq(first.replacing.as_ref().unwrap(), second.replacing.as_ref().unwrap()));
         assert!(host.dirs.replacing.lock().unwrap().contains_key(&id));
         drop(first);
         assert!(
@@ -964,5 +968,24 @@ mod tests {
             !host.dirs.replacing.lock().unwrap().contains_key(&id),
             "replacing entry must be cleared when last handle drops"
         );
+
+        // Concurrent drop of the last two handles must never leave a dead weak entry behind.
+        for round in 0..200 {
+            let a = DiskDir::new_on(&host, dir.path()).unwrap();
+            let b = DiskDir::new_on(&host, dir.path()).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b2 = Arc::clone(&barrier);
+            let t = std::thread::spawn(move || {
+                b2.wait();
+                drop(b);
+            });
+            barrier.wait();
+            drop(a);
+            t.join().unwrap();
+            assert!(
+                !host.dirs.replacing.lock().unwrap().contains_key(&id),
+                "concurrent last-two drops left dead replacing entry on round {round}"
+            );
+        }
     }
 }

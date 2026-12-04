@@ -591,13 +591,20 @@ impl PageCache {
     /// Tracks `file`, one more of its files: dead `Weak` entries are pruned before the backing
     /// `Vec` would reallocate (or once twice as many accumulate since last prune) so closed files
     /// neither pin `Shared` allocations nor force sporadic 4 KiB `Vec` doublings (board 7078).
+    /// If pruning leaves the `Vec` at least 75% full, reserve headroom once so steady-state
+    /// transient opens near capacity keep O(1) amortized insertion instead of rescanning on every
+    /// open (review 498 #3125).
     fn track(&self, file: Weak<dyn Paged>) {
         let mut files = self.files.lock().unwrap();
-        if files.len() == files.capacity()
+        let cap = files.capacity();
+        if (cap > 0 && files.len() == cap)
             || files.len() as u64 >= 2 * self.files_pruned.load(Ordering::Relaxed) + 64
         {
             files.retain(|file| file.strong_count() > 0);
             self.files_pruned.store(files.len() as u64, Ordering::Relaxed);
+            if cap > 0 && files.len() >= cap - cap / 4 {
+                files.reserve(cap);
+            }
         }
         files.push(file);
     }
@@ -2273,7 +2280,8 @@ mod tests {
             drop(Cached::new(dir.create(&format!("f{at}"), true).unwrap(), &cache).unwrap());
         }
         assert!(cache.files.lock().unwrap().len() <= 66, "{}", cache.files.lock().unwrap().len());
-        // Board 7078: repeated waves of 100 live files must not grow `files` capacity past 256.
+        // Board 7078: repeated waves of 100 live files must not grow `files` capacity across
+        // identical waves, even without calling `write_back_all()` between waves.
         let mut wave_cap = None;
         for round in 0..5 {
             let open: Vec<_> = (0..100)
@@ -2283,7 +2291,6 @@ mod tests {
                 })
                 .collect();
             drop(open);
-            cache.write_back_all().unwrap();
             let cap = cache.files.lock().unwrap().capacity();
             if let Some(prev) = wave_cap {
                 assert_eq!(
@@ -2294,6 +2301,29 @@ mod tests {
                 wave_cap = Some(cap);
             }
         }
+        // Review 498 #3125: holding a Vec nearly full (e.g. 511 live with cap 512) and repeatedly
+        // opening/closing a transient file without cache sweeps must grow capacity once to restore
+        // headroom rather than rescanning all entries on every transient open.
+        let full_cache = PageCache::without_flusher(Options::default());
+        let held: Vec<_> = (0..511)
+            .map(|at| {
+                Cached::new(dir.create(&format!("held-{at}"), true).unwrap(), &full_cache).unwrap()
+            })
+            .collect();
+        assert_eq!(full_cache.files.lock().unwrap().capacity(), 512);
+        for at in 0..100 {
+            drop(Cached::new(dir.create(&format!("tr-{at}"), true).unwrap(), &full_cache).unwrap());
+        }
+        let (len, cap) = {
+            let files = full_cache.files.lock().unwrap();
+            (files.len(), files.capacity())
+        };
+        assert!(cap >= 1024, "expected headroom reserve past 512, got cap={cap}");
+        assert!(
+            len > 512,
+            "expected transient opens after headroom reserve to push without rescanning every open, got len={len}"
+        );
+        drop(held);
     }
 
     /// Sized to a governor's room, the cache's bounds are a tenth, a fifth and all of it, the first

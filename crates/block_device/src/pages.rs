@@ -808,8 +808,17 @@ impl OwnerCache {
         self.tick
     }
 
+    fn contains(&self, extent: &ExtentId) -> bool {
+        self.entries.contains_key(extent)
+    }
+
     fn get(&self, extent: &ExtentId) -> &[Owner] {
         &self.entries[extent].1
+    }
+
+    fn insert_untrimmed(&mut self, extent: ExtentId, owners: Box<[Owner]>) {
+        let now = self.next_tick();
+        self.entries.insert(extent, (now, owners));
     }
 
     fn remove(&mut self, extent: &ExtentId) {
@@ -2561,29 +2570,79 @@ impl Pages {
             }
         }
         if !scratch.uncached.is_empty() {
-            self.owners.load(device, block_size, scratch.uncached.iter().copied()).await?;
-            let survivors: Vec<(ExtentId, u32, Place)> = scratch
-                .uncached
-                .iter()
-                .flat_map(|&(extent, _)| {
-                    let owners = self.owners.get(&extent);
-                    (0..)
-                        .zip(owners.iter())
-                        .map(move |(block, owner)| (extent, block, (owner.level(), owner.index())))
-                })
-                .filter(|(_, _, place)| {
-                    scratch.left.binary_search(place).is_err()
-                        && !(place.0 == 0 && self.discarded(place.1))
-                })
-                .collect();
-            let places: Vec<Place> = survivors.iter().map(|(_, _, place)| *place).collect();
+            // Bound in-flight decoded owner trailers and survivor lookups so cold discards over
+            // large committed ranges stay O(tree nodes) in heap memory instead of holding every
+            // extent's owners simultaneously (board 2564, review 498 #3124).
+            const OWNER_SCAN_BLOCKS: u64 = 4096;
             let rebuilt_set: BTreeSet<Place> = scratch.rebuilt.iter().copied().collect();
-            let found = self.tree.lookup_keeping(device, &places, &rebuilt_set).await?;
-            for ((extent, block, _), at) in survivors.into_iter().zip(found) {
-                if at.is_some_and(|at| at.extent == extent && at.block == block)
-                    && let Ok(idx) = scratch.touched.binary_search_by_key(&extent, |&(e, _, _)| e)
-                {
-                    scratch.live_rem[idx] += 1;
+            let mut cursor = 0usize;
+            let mut survivors: Vec<(ExtentId, u32, Place)> = Vec::new();
+            let mut places: Vec<Place> = Vec::new();
+            while cursor < scratch.uncached.len() {
+                let start = cursor;
+                let mut batch_blocks = 0u64;
+                while cursor < scratch.uncached.len() {
+                    let blocks = u64::from(scratch.uncached[cursor].1);
+                    if cursor > start && batch_blocks + blocks > OWNER_SCAN_BLOCKS {
+                        break;
+                    }
+                    batch_blocks += blocks;
+                    cursor += 1;
+                }
+                let batch = &scratch.uncached[start..cursor];
+                let missing: Vec<(ExtentId, u32)> = batch
+                    .iter()
+                    .copied()
+                    .filter(|(extent, _)| !self.owners.contains(extent))
+                    .collect();
+                let fetched = if missing.is_empty() {
+                    HashMap::new()
+                } else {
+                    read_all_owners(device, missing, block_size).await?
+                };
+                survivors.clear();
+                places.clear();
+                for &(extent, _) in batch {
+                    let owners: &[Owner] = fetched
+                        .get(&extent)
+                        .map(Vec::as_slice)
+                        .unwrap_or_else(|| self.owners.get(&extent));
+                    for (block, owner) in (0u32..).zip(owners.iter()) {
+                        let place = (owner.level(), owner.index());
+                        if scratch.left.binary_search(&place).is_err()
+                            && !(place.0 == 0 && self.discarded(place.1))
+                        {
+                            survivors.push((extent, block, place));
+                            places.push(place);
+                        }
+                    }
+                }
+                if !places.is_empty() {
+                    let found = self.tree.lookup_keeping(device, &places, &rebuilt_set).await?;
+                    for ((extent, block, _), at) in survivors.iter().zip(found) {
+                        if at.is_some_and(|at| at.extent == *extent && at.block == *block)
+                            && let Ok(idx) =
+                                scratch.touched.binary_search_by_key(extent, |&(e, _, _)| e)
+                        {
+                            scratch.live_rem[idx] += 1;
+                        }
+                    }
+                }
+                // Cache owners only for extents that still have live blocks so dead extents'
+                // trailers drop at the end of each batch instead of accumulating in `self.owners`.
+                let mut inserted = false;
+                for (extent, owners) in fetched {
+                    let still_live = scratch
+                        .touched
+                        .binary_search_by_key(&extent, |&(e, _, _)| e)
+                        .is_ok_and(|idx| scratch.live_rem[idx] > 0);
+                    if still_live {
+                        self.owners.insert_untrimmed(extent, owners.into_boxed_slice());
+                        inserted = true;
+                    }
+                }
+                if inserted {
+                    self.owners.trim(&BTreeSet::new());
                 }
             }
         }
@@ -2649,12 +2708,17 @@ impl Pages {
         for extent in 0..chunk_extents {
             extents.push((mint()?, (chunks_written - extent * max_blocks).min(max_blocks) as u32));
         }
+        let est_nodes = if chunks_written == 0 {
+            0
+        } else {
+            (chunks_written.div_ceil(fanout as usize) + height as usize).min(scratch.rebuilt.len())
+        };
         let mut data = std::mem::take(&mut self.plan_data);
         data.clear();
-        data.reserve((chunks_written + scratch.rebuilt.len()) * block_size);
+        data.reserve((chunks_written + est_nodes) * block_size);
         let mut owners = std::mem::take(&mut self.plan_owners);
         owners.clear();
-        owners.reserve(chunks_written + scratch.rebuilt.len());
+        owners.reserve(chunks_written + est_nodes);
         scratch.chunk_refs.clear();
         scratch.chunk_refs.reserve(chunks_written);
         let mut changed_ranges: Vec<Range<u64>> = Vec::with_capacity(self.holes.len());
@@ -2804,6 +2868,10 @@ impl Pages {
         }
 
         let nodes_written = held_nodes.len();
+        if nodes_written > 0 {
+            data.reserve(nodes_written * block_size);
+            owners.reserve(nodes_written);
+        }
         let node_extents = nodes_written.div_ceil(max_blocks);
         for extent in 0..node_extents {
             extents.push((mint()?, (nodes_written - extent * max_blocks).min(max_blocks) as u32));
@@ -2963,16 +3031,30 @@ impl Pages {
                     chunk.fill(0);
                 }
             }
-            if self.recent.len() < REMAP_BATCH as usize {
-                'fill: for range in &holes {
-                    let end = range.end.min(n);
-                    for index in range.start..end {
+            if self.recent.len() < REMAP_BATCH as usize && !self.stale.is_empty() {
+                // Intersect sorted `holes` with sorted `self.stale` so punched ranges outside the
+                // mapped window are skipped in O(1) per range (review 498 #3127).
+                let (mut hi, mut si) = (0usize, 0usize);
+                'fill: while hi < holes.len() && si < self.stale.len() {
+                    let h = &holes[hi];
+                    let s = &self.stale[si];
+                    let start = h.start.max(s.start);
+                    if start >= n {
+                        break;
+                    }
+                    let end = h.end.min(s.end).min(n);
+                    for index in start..end {
                         if self.recent.len() >= REMAP_BATCH as usize {
                             break 'fill;
                         }
-                        if self.is_stale(index) && !self.recent.contains_key(&index) {
+                        if !self.recent.contains_key(&index) {
                             self.recent.insert(index, vec![0; bs].into_boxed_slice());
                         }
+                    }
+                    if h.end <= s.end {
+                        hi += 1;
+                    } else {
+                        si += 1;
                     }
                 }
             }
@@ -4006,6 +4088,23 @@ mod tests {
                 "discarded extent {ext:?} was not freed after reopen"
             );
         }
+        // Review 498 #3127: discarding a range entirely past the mapped window must not insert
+        // unmapped chunks into `recent` even when earlier mapped chunks are stale.
+        model.pages.take_stale();
+        memory[200 * BLOCK..201 * BLOCK].fill(0xCC);
+        let unmapped_start = total_chunks as u64;
+        model.write(unmapped_start * BLOCK as u64, &vec![0x33u8; 64 * BLOCK]);
+        model.commit();
+        model.write(0, &vec![0x44u8; BLOCK]);
+        model.commit();
+        let recent_before = model.pages.recent.len();
+        model.discard(unmapped_start..unmapped_start + 64);
+        model.commit();
+        assert_eq!(
+            model.pages.recent.len(),
+            recent_before,
+            "unmapped discard beyond mapped window must not add entries to recent"
+        );
         model.check();
     }
 }
