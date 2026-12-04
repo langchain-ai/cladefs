@@ -384,6 +384,10 @@ impl Footprint {
     /// finds in place of what was counted before; the files counted before, at names it may have
     /// changed, counted no more.
     pub(crate) fn taken<D: Dir>(&self, dir: &D) -> io::Result<()> {
+        // Serialize relisting with any in-flight `Metered::replace` so `taken()` never forgets
+        // staged replacement bytes while the temporary file has not yet been created or grown on
+        // disk (review 483 #3045). Lock order: `replacing` -> `opened` -> `charging`.
+        let _replacing = self.replacing.lock().unwrap();
         let mut opened = self.opened.lock().unwrap();
         if opened.takings == 0 {
             let found = dir.entries()?;
@@ -2110,5 +2114,95 @@ mod tests {
             3 * GRANULE,
             "smaller failed replace must not shrink an existing conservative .new charge"
         );
+    }
+
+    /// Review 483 #3045: `Footprint::taken()` serializes with an in-flight `Metered::replace` so a
+    /// concurrent first-time relist while the replacement is paused after `stage_replace` (before
+    /// the temp file exists on disk) never forgets the staged replacement bytes.
+    #[test]
+    fn taken_serializes_with_in_flight_replace() {
+        use std::sync::mpsc;
+
+        struct PausingReplace {
+            inner: crate::MemDir,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Dir for PausingReplace {
+            type File = <crate::MemDir as Dir>::File;
+            fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                self.inner.create(path, data)
+            }
+            fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                self.inner.open(path, data)
+            }
+            fn remove(&self, path: &str) -> io::Result<()> {
+                self.inner.remove(path)
+            }
+            fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                self.inner.replace(path, bytes)
+            }
+            fn create_dir(&self, path: &str) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn list(&self, path: &str) -> io::Result<Vec<String>> {
+                self.inner.list(path)
+            }
+            fn entries(&self) -> io::Result<Vec<DirFile>> {
+                self.inner.entries()
+            }
+            fn sync_dir(&self, path: &str) -> io::Result<()> {
+                self.inner.sync_dir(path)
+            }
+            fn barrier(&self) -> io::Result<()> {
+                self.inner.barrier()
+            }
+        }
+
+        let inner = crate::MemDir::new();
+        inner.replace("local-checkpoint", &vec![0xAA; 2 * GRANULE as usize]).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fp = Footprint::new(None, None);
+        let dir1 = crate::Metered::over(
+            PausingReplace {
+                inner: inner.clone(),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            },
+            fp.clone(),
+        )
+        .unwrap();
+        let dir2 = crate::Metered::over(inner, fp.clone()).unwrap();
+        assert_eq!(fp.bytes(), 2 * GRANULE);
+
+        let replacer = std::thread::spawn(move || {
+            dir1.replace("local-checkpoint", &vec![0xBB; 3 * GRANULE as usize]).unwrap();
+        });
+        entered_rx.recv().unwrap();
+        // While `dir1.replace` is paused after `stage_replace` (and before touching disk), both
+        // old (2*GRANULE) and staged new (3*GRANULE) must be charged.
+        assert_eq!(fp.bytes(), 5 * GRANULE);
+
+        let (taken_tx, taken_rx) = mpsc::channel();
+        let taker = std::thread::spawn(move || {
+            dir2.take().unwrap();
+            let _ = taken_tx.send(());
+            dir2.let_go();
+        });
+        // `taken()` must block on `replacing` rather than relisting and forgetting the staged copy.
+        assert!(
+            taken_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(),
+            "taken() must wait for an in-flight replace instead of dropping staged bytes"
+        );
+        assert_eq!(fp.bytes(), 5 * GRANULE);
+
+        release_tx.send(()).unwrap();
+        replacer.join().unwrap();
+        taken_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        taker.join().unwrap();
+        assert_eq!(fp.bytes(), 3 * GRANULE);
     }
 }

@@ -433,6 +433,16 @@ impl FastBuckets {
         };
         (config, large_extent)
     }
+
+    /// All zonal fast WAL buckets paired with their URLs, as production GC receives them
+    /// (board 14460, review 483 #3049).
+    pub(crate) fn named_buckets(&self) -> Vec<(String, Arc<bucket_cell::any_bucket::AnyBucket>)> {
+        self.zones
+            .iter()
+            .enumerate()
+            .map(|(zone, bucket)| (Self::url(zone), bucket.clone()))
+            .collect()
+    }
 }
 
 impl local_cell::fast_wal::FastWalOpener for FastBuckets {
@@ -1519,8 +1529,11 @@ fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
 
 /// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
 /// logged. It holds no key (doc-27).
-async fn collect_pass(bucket: &RoutedBucket, holder: u64) {
+async fn collect_pass(bucket: &RoutedBucket, fast: Option<&Arc<FastBuckets>>, holder: u64) {
     let mut collector = bucket_cell::collector::Collector::new();
+    if let Some(fast) = fast {
+        collector = collector.fast_buckets(fast.named_buckets());
+    }
     match collector.collect(bucket, holder).await {
         Ok(report) => log::info!("collector pass {holder}: {report:?}"),
         Err(err) => log::info!("collector pass {holder}: {err:?}"),
@@ -1698,11 +1711,12 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     let collector = profile.collector.then(|| collector(&bucket));
     let passes = collector.as_ref().map(|collector| {
         let bucket = bucket.clone();
+        let fast = fast.clone();
         collector.spawn(async move {
             for holder in 1..=u64::MAX {
                 let after = madsim::rand::thread_rng().gen_range(100..1000);
                 madsim::time::sleep(Duration::from_millis(after)).await;
-                collect_pass(&bucket, holder).await;
+                collect_pass(&bucket, fast.as_ref(), holder).await;
             }
         })
     });
@@ -1861,9 +1875,10 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     if let (Some(collector), Some(passes)) = (&collector, passes) {
         passes.abort();
         let bucket = bucket.clone();
+        let fast = fast.clone();
         let last = collector.spawn(async move {
             for holder in [u64::MAX - 1, u64::MAX] {
-                collect_pass(&bucket, holder).await;
+                collect_pass(&bucket, fast.as_ref(), holder).await;
             }
         });
         last.await.unwrap();
@@ -1930,6 +1945,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
         manager: &manager,
         nodes: &nodes,
         bucket: &bucket,
+        fast: fast.as_ref(),
         cell,
         told: &told,
     };

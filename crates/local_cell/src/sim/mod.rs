@@ -853,7 +853,6 @@ fn fast_wals() -> Profile {
     profile.fast_wal = 0.8;
     profile.fail_after = 0.1;
     profile.restarts = true;
-    profile.teardown = true;
     profile
 }
 

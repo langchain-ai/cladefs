@@ -1076,7 +1076,26 @@ impl CellClient {
         private_max: u64,
     ) -> Result<(), Error> {
         // SAFETY: As the caller promises.
-        unsafe { self.create_window(base, size, prefault, private_max, None) }
+        unsafe { self.create_window(base, size, prefault, private_max, None, true) }
+    }
+
+    /// Creates a DAX window for an in-process caller (such as `sqlite_cladefs`) whose unresolved
+    /// faults after daemon loss must fail promptly rather than parking forever waiting for a VMM
+    /// exit handler to terminate the process (board 2610, review 483 #3047).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::create_dax_window_in_host_memory`]'s.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn create_in_process_dax_window_in_host_memory(
+        &self,
+        base: NonNull<u8>,
+        size: u64,
+        prefault: Option<Arc<dyn Prefault>>,
+        private_max: u64,
+    ) -> Result<(), Error> {
+        // SAFETY: As the caller promises.
+        unsafe { self.create_window(base, size, prefault, private_max, None, false) }
     }
 
     /// cladefs: creates the cell's window as [`Self::create_dax_window_in_host_memory`] does, a
@@ -1097,7 +1116,7 @@ impl CellClient {
     ) -> Result<(), Error> {
         let pages = size / cladefs_core::pages::page_size();
         // SAFETY: As the caller promises.
-        unsafe { self.create_window(base, size, prefault, pages, Some(unmapped)) }
+        unsafe { self.create_window(base, size, prefault, pages, Some(unmapped), true) }
     }
 
     /// The window of [`Self::create_dax_window_in_host_memory`], its faults on what isn't mapped
@@ -1114,6 +1133,7 @@ impl CellClient {
         prefault: Option<Arc<dyn Prefault>>,
         private_max: u64,
         unmapped: Option<Arc<dyn Unmapped>>,
+        wait_on_lost: bool,
     ) -> Result<(), Error> {
         if private_max == 0 {
             return Err(Error::new(Errno::EINVAL));
@@ -1144,7 +1164,8 @@ impl CellClient {
                 client.tell_budget();
             }
         });
-        let faults_of = Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped });
+        let faults_of =
+            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped, wait_on_lost });
         let fault_thread = stage.serve(faults_of.clone())?;
         let wrapped = Arc::new(WindowStage::Platform(stage));
         self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
@@ -1266,8 +1287,12 @@ impl CellClient {
         }
 
         if self.window_faults.get().is_none() {
-            let faults_of =
-                Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
+            let faults_of = Arc::new(DaemonFaults {
+                client: self.client.clone(),
+                size,
+                unmapped: None,
+                wait_on_lost: true,
+            });
             if let Err(err) = self.start_window_worker(wrapped, faults_of.clone()) {
                 let _ = self.unmap_window_for_release(size);
                 slot.take();
@@ -2651,6 +2676,11 @@ struct DaemonFaults {
     /// cladefs: what maps a page the daemon may not have mapped yet, before its fault goes to the
     /// daemon: a VM's memory's (TASK-456.3).
     unmapped: Option<Arc<dyn Unmapped>>,
+    /// Whether an unresolved fault after daemon loss should wait forever for a VMM exit handler
+    /// to terminate the process (TASK-231). `false` for in-process callers (such as SQLite) so
+    /// faults never wedge locks even when a notification `on_lost` callback is registered
+    /// (board 2610, review 483 #3047).
+    wait_on_lost: bool,
 }
 
 /// cladefs: what maps a window's pages as faults first reach them, the daemon told nothing of
@@ -2690,11 +2720,7 @@ impl Faults for DaemonFaults {
     }
 
     fn lost(&self) -> bool {
-        // Only pend in `UffdSecondStage::unresolved` when an `on_lost` listener was registered to
-        // stop the process (e.g. a VMM exiting 158, TASK-231). Without a listener (such as an
-        // in-process SQLite window, TASK-607 / board 2610), an unresolved in-flight fault must not
-        // hang forever while holding locks.
-        self.client.lost.happened() && self.client.lost.has_listener()
+        self.wait_on_lost && self.client.lost.happened()
     }
 }
 
@@ -2743,5 +2769,59 @@ mod tests {
         );
         drop(client);
         server.join().unwrap();
+    }
+
+    /// Review 483 #3047: `DaemonFaults::lost()` is governed by an explicit `wait_on_lost` policy,
+    /// not whether an arbitrary notification `on_lost` callback was registered.
+    #[test]
+    fn daemon_faults_wait_on_lost_is_explicit_policy() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let sender = Sender::new(server_stream.try_clone().unwrap()).unwrap();
+            let mut receiver = Receiver::new(server_stream);
+            let open = receiver.receive(|| 0).unwrap().unwrap();
+            assert_eq!(open.header.kind, OPEN);
+            let opened = Opened {
+                cell: 7,
+                tenant: 1,
+                arena: ArenaId::DEFAULT,
+                max_map_count: None,
+                ephemeral: false,
+                capacity: 2 << 20,
+            };
+            let reply = Header::new(REPLY, open.header.id).with_body(&opened.to_body());
+            let own = tempfile::tempfile().unwrap();
+            let public = tempfile::tempfile().unwrap();
+            sender.send(reply, &opened.capacity_bytes(), &[own.as_fd(), public.as_fd()]).unwrap();
+        });
+
+        let client =
+            CellClient::over(client_stream, Path::new("store"), Opening::Existing).unwrap();
+        // Register a logging-style `on_daemon_lost` callback.
+        client.on_daemon_lost(|| {});
+        server.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !client.daemon_lost() {
+            assert!(std::time::Instant::now() < deadline, "client did not observe EOF");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let in_process = DaemonFaults {
+            client: client.client.clone(),
+            size: 4096,
+            unmapped: None,
+            wait_on_lost: false,
+        };
+        let vmm = DaemonFaults {
+            client: client.client.clone(),
+            size: 4096,
+            unmapped: None,
+            wait_on_lost: true,
+        };
+        assert!(
+            !in_process.lost(),
+            "in-process window must not park faults even when an on_daemon_lost callback exists"
+        );
+        assert!(vmm.lost(), "VMM window must still park faults until the exit handler runs");
     }
 }

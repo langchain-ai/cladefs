@@ -438,6 +438,14 @@ fn window_reads_fail_promptly_after_daemon_is_lost() {
             .and_then(|conn| conn.open_sqlite(&cell_dir, 1 << 30))
             .unwrap(),
     );
+    // Register a non-terminating notification callback before creating the SQLite window so
+    // we also verify that an embedder's logging `on_daemon_lost` hook never turns an in-process
+    // SQLite window into a VMM park-forever policy (review 483 #3047).
+    let notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let notified_cb = notified.clone();
+    cell.on_daemon_lost(move || {
+        notified_cb.store(true, std::sync::atomic::Ordering::Release);
+    });
     let database = daemon::over(cell.clone(), 1 << 30, Options::default()).unwrap();
     assert!(database.is_mapped(), "expected a mapped window on reopen");
     let vfs = "cladefs-daemon-lost-run";
@@ -452,7 +460,7 @@ fn window_reads_fail_promptly_after_daemon_is_lost() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _ = rt.block_on(daemon.drain(Duration::from_secs(5)));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !cell.daemon_lost() {
+    while !cell.daemon_lost() || !notified.load(std::sync::atomic::Ordering::Acquire) {
         assert!(Instant::now() < deadline, "client did not observe daemon loss");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -461,16 +469,18 @@ fn window_reads_fail_promptly_after_daemon_is_lost() {
     // AC #1 & #3: reading cold mapped pages through the window must fail promptly, never hang.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let db_reader = database.clone();
-    std::thread::spawn(move || {
+    let reader_thread = std::thread::spawn(move || {
         let mut cold = [0u8; 4096];
         let raw_read = db_reader.read(20 * 4096, &mut cold);
         let sql_read: Result<i64, _> =
             conn1.query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get(0));
+        drop(conn1);
         let _ = done_tx.send((raw_read.is_err(), sql_read.is_err()));
     });
     let (raw_err, sql_err) = done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("reading cold mapped pages after daemon loss hung");
+    reader_thread.join().unwrap();
     assert!(raw_err, "direct window read must fail after daemon loss");
     assert!(sql_err, "SQLite query must fail after daemon loss");
 
@@ -478,15 +488,17 @@ fn window_reads_fail_promptly_after_daemon_is_lost() {
     // its read, write, and sync all fail promptly.
     let (other_tx, other_rx) = std::sync::mpsc::channel();
     let db_other = database.clone();
-    std::thread::spawn(move || {
+    let other_thread = std::thread::spawn(move || {
         let r_err = conn2.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).is_err();
         let w_err = conn2.execute("INSERT INTO t VALUES (99999, X'01')", []).is_err();
         let s_err = db_other.sync().is_err();
+        drop(conn2);
         let _ = other_tx.send((r_err, w_err, s_err));
     });
     let (r_err, w_err, s_err) = other_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("second connection blocked after daemon loss");
+    other_thread.join().unwrap();
     assert!(
         r_err && w_err && s_err,
         "expected read/write/sync errors: ({r_err}, {w_err}, {s_err})"

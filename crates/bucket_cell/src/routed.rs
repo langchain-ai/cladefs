@@ -221,9 +221,10 @@ impl<B: Bucket> RoutedBucket<B> {
                     );
                     return Err(Refused::of(key, Refusal::NoBucket(missing)));
                 }
-                // Out of reach while reading identity or the registry: asked again, as every
-                // request of a bucket is.
-                Err(err) if crate::identity::unreached(&err) => {
+                // Out of reach while reading identity or the registry, or a newly added bucket
+                // whose `identity` object has not yet been written by concurrent `identity::add`:
+                // asked again, as every request of a bucket is (review 483 #3050).
+                Err(err) if is_transient_route_error(&err) => {
                     failures = failures.saturating_add(1);
                     self.pause(failures).await;
                 }
@@ -295,10 +296,8 @@ impl<B: Bucket> RoutedBucket<B> {
             crate::Error::Refused(refused) => Error::Refused(refused.refusal),
             // Transient transport errors or a newly added bucket whose `identity` object has not
             // yet been written by concurrent `identity::add` (`Mismatched { found: None, .. }`)
-            // remain retryable.
-            err if crate::identity::unreached(&err)
-                || matches!(err, crate::Error::Mismatched { found: None, .. }) =>
-            {
+            // remain retryable (review 483 #3050).
+            err if is_transient_route_error(&err) => {
                 log::warn!("bucket: reaching bucket {number}, for {key}: {err}");
                 Error::Unavailable
             }
@@ -387,6 +386,13 @@ impl From<ObjectBucket> for RoutedBucket<ObjectBucket> {
     }
 }
 
+/// Whether `err` is a transient routing failure that should be retried: either an unreachable
+/// transport error or a newly added bucket whose `identity` object has not yet been written by
+/// concurrent `identity::add` (`Mismatched { found: None, .. }`, review 483 #3050).
+fn is_transient_route_error(err: &crate::Error) -> bool {
+    crate::identity::unreached(err) || matches!(err, crate::Error::Mismatched { found: None, .. })
+}
+
 impl From<Arc<ObjectBucket>> for RoutedBucket<ObjectBucket> {
     fn from(bucket: Arc<ObjectBucket>) -> Self {
         Self::unrouted(bucket)
@@ -442,7 +448,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         let member = loop {
             match self.numbered(number).await {
                 Ok(member) => break member,
-                Err(err) if crate::identity::unreached(&err) => {
+                Err(err) if is_transient_route_error(&err) => {
                     failures = failures.saturating_add(1);
                     self.home.pause(failures).await;
                 }

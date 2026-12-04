@@ -1425,6 +1425,7 @@ pub(crate) struct Queued {
     pub footer: Footer,
     pub restamped: bool,
     pub bytes: u64,
+    checkpoint_growth: u64,
     taken: bool,
 }
 
@@ -1437,18 +1438,26 @@ pub(crate) struct Queue {
     /// cladefs: those acknowledged that go on with a commit the next end, held until the one ending
     /// it is acknowledged too ([`Queue::acknowledge`], TASK-338).
     held: Vec<Queued>,
+    /// Incremental sum of [`Queued::checkpoint_growth`] across `segments` and `held` so
+    /// [`Queue::checkpoint_growth`] is O(1) (board 14993, review 483 #3046).
+    checkpoint_growth: u64,
 }
 
 impl Queue {
     /// A queue of `segments`, after `start`.
     pub fn new(start: Option<u64>, segments: impl IntoIterator<Item = Queued>) -> Self {
-        Self { segments: segments.into_iter().collect(), start, held: Vec::new() }
+        let segments: VecDeque<Queued> = segments.into_iter().collect();
+        let checkpoint_growth =
+            segments.iter().fold(0u64, |acc, queued| acc.saturating_add(queued.checkpoint_growth));
+        Self { segments, start, held: Vec::new(), checkpoint_growth }
     }
 
     /// Segment `number`, closed, whose footer is `footer`, holding `bytes` of data with the
     /// extents stored on their own its footer names, as its writer's chain stamped it as it closed.
     pub fn push(&mut self, number: u64, footer: Footer, bytes: u64) {
-        self.segments.push_back(Queued::new(number, footer, false, bytes));
+        let queued = Queued::new(number, footer, false, bytes);
+        self.checkpoint_growth = self.checkpoint_growth.saturating_add(queued.checkpoint_growth);
+        self.segments.push_back(queued);
     }
 
     /// The WAL's start: the cell's commit before its first segment.
@@ -1465,9 +1474,7 @@ impl Queue {
     /// Upper bound on bytes that queued segments not yet covered by a local checkpoint can add to
     /// an ephemeral cell's `local-checkpoint` file on its next rewrite (board 14993).
     pub fn checkpoint_growth(&self) -> u64 {
-        self.segments.iter().chain(&self.held).fold(0u64, |acc, queued| {
-            acc.saturating_add(contents_checkpoint_growth(&queued.footer.contents))
-        })
+        self.checkpoint_growth
     }
 
     /// Takes the segments not yet taken, in order, `limit` of them at most: up to the first of
@@ -1580,7 +1587,19 @@ impl Queue {
         self.start = queued.footer.contents.commits.last().copied().or(self.start);
         let continues = queued.footer.contents.continued.is_some();
         self.held.push(queued);
-        Some(if continues { Vec::new() } else { std::mem::take(&mut self.held) })
+        if continues {
+            Some(Vec::new())
+        } else {
+            let released = std::mem::take(&mut self.held);
+            for done in &released {
+                self.checkpoint_growth =
+                    self.checkpoint_growth.saturating_sub(done.checkpoint_growth);
+            }
+            if self.segments.is_empty() {
+                self.checkpoint_growth = 0;
+            }
+            Some(released)
+        }
     }
 }
 
@@ -1593,7 +1612,8 @@ impl Queued {
     }
 
     pub fn new(number: u64, footer: Footer, restamped: bool, bytes: u64) -> Self {
-        Self { number, footer, restamped, bytes, taken: false }
+        let checkpoint_growth = contents_checkpoint_growth(&footer.contents);
+        Self { number, footer, restamped, bytes, checkpoint_growth, taken: false }
     }
 }
 

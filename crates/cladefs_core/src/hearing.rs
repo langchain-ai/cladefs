@@ -44,11 +44,6 @@ impl Occurrence {
         self.state.load(Ordering::Relaxed) & HAPPENED != 0
     }
 
-    /// Whether a listener has been registered via [`Self::listen`] (TASK-607, board 2610).
-    pub fn has_listener(&self) -> bool {
-        self.state.load(Ordering::Relaxed) & LISTENING != 0
-    }
-
     /// It happened: the listener is told, if it listened before; one that listens later is told
     /// as it does. Again, nothing more.
     pub fn happen(&self) {

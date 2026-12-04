@@ -99,6 +99,12 @@ pub struct Limits {
     pub shredded: Option<Arc<BTreeSet<u64>>>,
     /// Optional streaming GC metrics observer notified once per completed cell pass.
     pub observer: Option<Arc<dyn Observer>>,
+    /// Trusted fast WAL buckets `(url, bucket)` whose dead-cell `<cell>wal/` objects are reclaimed
+    /// during cell passes and swept after full-bucket sweeps (board 14460, review 483 #3041).
+    pub fast_buckets: Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
+    /// Optional opener for fast WAL bucket URLs named by dead heads that are not already in
+    /// `fast_buckets` (board 14460).
+    pub fast_wal_opener: Option<crate::collector::FastWalOpener>,
 }
 
 impl std::fmt::Debug for Limits {
@@ -111,6 +117,8 @@ impl std::fmt::Debug for Limits {
             .field("stop", &self.stop)
             .field("shredded", &self.shredded)
             .field("observer", &self.observer.as_ref().map(|_| ".."))
+            .field("fast_buckets", &self.fast_buckets.len())
+            .field("fast_wal_opener", &self.fast_wal_opener.as_ref().map(|_| ".."))
             .finish()
     }
 }
@@ -416,10 +424,42 @@ impl Sweep {
             let cells = futures::stream::iter([Ok(cell)]);
             return self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         }
+        let scoped_to_own = own.is_some();
+        let own_number = copies.as_ref().map(|(_, number)| *number);
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
         let cells = crate::cell::listed(&listing);
         let mut swept = self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         swept.requests += listing.requests();
+        if swept.stopped.is_none() && !limits.fast_buckets.is_empty() {
+            let fast_started = Instant::now();
+            let collector = Collector::new().budget(bounds.budget.clone());
+            for (url, fast) in &limits.fast_buckets {
+                if let Some(halt) = bounds.halted(0) {
+                    swept.stopped = Some(halt);
+                    break;
+                }
+                let cold_counted = Counted::new(bucket.clone(), bounds.pacer.clone());
+                let fast_counted = Counted::new(fast.clone(), bounds.pacer.clone());
+                match collector
+                    .sweep_fast_bucket(&cold_counted, scoped_to_own, own_number, &fast_counted)
+                    .await
+                {
+                    Ok(report) => swept.report += report,
+                    Err(err) => {
+                        log::error!("cladefs-gc: sweeping fast WAL bucket {url}: {err}");
+                        swept.failed += 1;
+                    }
+                }
+                swept.requests += cold_counted.requests();
+                swept.requests += fast_counted.requests();
+                swept.capped = bounds.capped();
+                if swept.capped > 0 {
+                    swept.stopped = Some(Stopped::Capped);
+                    break;
+                }
+            }
+            swept.took += fast_started.elapsed();
+        }
         swept
     }
 
@@ -495,10 +535,22 @@ impl Sweep {
             let copies = copies.clone();
             let shredded = shredded.clone();
             let observer = bounds.limits.observer.clone();
+            let fast_buckets = bounds.limits.fast_buckets.clone();
+            let fast_wal_opener = bounds.limits.fast_wal_opener.clone();
             let (budget, pacer) = (bounds.budget.clone(), bounds.pacer.clone());
             let pass = async move {
                 let bounded = (budget, pacer, observer);
-                sweep.pass(&bucket, copies, shredded, cell, since, bounded).await
+                sweep
+                    .pass(
+                        &bucket,
+                        copies,
+                        shredded,
+                        cell,
+                        since,
+                        bounded,
+                        (fast_buckets, fast_wal_opener),
+                    )
+                    .await
             };
             match self.spawned {
                 false => pass.boxed(),
@@ -557,6 +609,10 @@ impl Sweep {
             Option<Arc<Pacer>>,
             Option<Arc<dyn Observer>>,
         ),
+        (fast_buckets, fast_wal_opener): (
+            Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
+            Option<crate::collector::FastWalOpener>,
+        ),
     ) -> Ran {
         let counted = Counted::new(bucket.clone(), pacer.clone());
         // cladefs: a cell of another bucket here is a copy of its versions (TASK-633.8).
@@ -578,8 +634,13 @@ impl Sweep {
             return Ran { cell, outcome, requests, took: started.elapsed() };
         }
         let holding = Holding { lease: self.lease, since: Some(since) };
-        let collector =
-            Collector::new().holding(holding).budget(budget).shredded(shredded).observer(observer);
+        let collector = Collector::new()
+            .holding(holding)
+            .budget(budget)
+            .shredded(shredded)
+            .observer(observer)
+            .fast_buckets(fast_buckets)
+            .fast_wal_opener_opt(fast_wal_opener);
         let holder = bucket.random_u64();
         let started = Instant::now();
         let outcome = match self.mode {

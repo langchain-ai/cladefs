@@ -1063,6 +1063,9 @@ pub(crate) struct Uncommitted<F> {
     /// cladefs: the bytes of the extents open, each as far as its writes that finished took it,
     /// holes and all: what the next commit, sealing them, may copy (TASK-539.8).
     open_bytes: u64,
+    /// Number of `Change::Free(_)` entries staged in `changes`, tracked incrementally so updating
+    /// the ephemeral checkpoint reserve on batched frees is O(1) (board 14993, review 483 #3046).
+    freed_count: usize,
 }
 
 /// An extent open: where its data goes, and its opening's number, which the writes to it carry;
@@ -1110,6 +1113,7 @@ impl<F> Default for Uncommitted<F> {
             in_flight_wasted: 0,
             capacity,
             open_bytes,
+            freed_count: 0,
         }
     }
 }
@@ -1180,7 +1184,7 @@ impl<F> Uncommitted<F> {
 
     /// How many frees are staged in `changes` waiting for the next commit (board 14993).
     pub(crate) fn freed_count(&self) -> usize {
-        self.changes.iter().filter(|change| matches!(change, Change::Free(_))).count()
+        self.freed_count
     }
 
     /// cladefs: whether nothing changed since the last commit: no extent open, no free.
@@ -1544,6 +1548,9 @@ impl<F> Uncommitted<F> {
     }
 
     pub fn push(&mut self, change: Change) {
+        if matches!(change, Change::Free(_)) {
+            self.freed_count += 1;
+        }
         self.changes.push(change);
     }
 
@@ -1571,6 +1578,7 @@ impl<F> Uncommitted<F> {
         self.overwritten = 0;
         self.let_go = 0;
         self.open_bytes = 0;
+        self.freed_count = 0;
         std::mem::take(&mut self.changes)
     }
 
@@ -1584,6 +1592,8 @@ impl<F> Uncommitted<F> {
         assert_eq!(self.overwritten, overwritten, "written over");
         let own = self.open.values().filter(|open| matches!(open.packing, Packing::Own(_)));
         assert_eq!(self.own, own.count(), "the extents open in raw files of their own");
+        let freed = self.changes.iter().filter(|change| matches!(change, Change::Free(_))).count();
+        assert_eq!(self.freed_count, freed, "staged uncommitted frees");
         for (extent, open) in &self.open {
             assert!(open.opening <= self.openings, "{extent:?} opened past the openings");
             let entry = extents.get(extent).map(Entry::into_cow);

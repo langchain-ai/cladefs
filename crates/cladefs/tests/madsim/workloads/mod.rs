@@ -44,6 +44,8 @@ pub(crate) struct Healed<'a> {
     pub manager: &'a madsim::runtime::NodeHandle,
     pub nodes: &'a [madsim::runtime::NodeHandle],
     pub bucket: &'a Arc<RoutedBucket>,
+    /// The zones' fast WAL buckets, of a run with fast WAL cells.
+    pub fast: Option<&'a Arc<crate::FastBuckets>>,
     pub cell: u64,
     pub told: &'a Arc<Told>,
 }

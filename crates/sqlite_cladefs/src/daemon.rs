@@ -139,9 +139,11 @@ impl DaemonWindow {
         let memory = NonNull::new(memory.cast::<u8>()).expect("a mapping");
         let window = Self { cell: Some(cell), memory, size };
         // A writer's window copies on write, of one private page at least; this process never
-        // writes it, so that none is ever made.
+        // writes it, so that none is ever made. In-process SQLite windows opt out of parking
+        // unresolved daemon-loss faults so loss fails promptly even when an embedder registers an
+        // `on_lost` notification callback (board 2610, review 483 #3047).
         // SAFETY: the memory is this window's alone, and outlives the cell (`Drop`).
-        unsafe { window.cell().create_dax_window_in_host_memory(memory, size, None, 1) }
+        unsafe { window.cell().create_in_process_dax_window_in_host_memory(memory, size, None, 1) }
             .map_err(Error::new)
             .context("creating the window")?;
         Ok(window)

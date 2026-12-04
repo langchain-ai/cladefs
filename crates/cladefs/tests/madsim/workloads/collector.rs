@@ -93,12 +93,19 @@ async fn some_cell(bucket: &RoutedBucket, own: CellId) -> CellId {
 /// after a pause as the seed says, as a holder of its own (`HOLDERS`, `round`, `pass`). A pass that
 /// fails, as the bucket's faults fail its requests, or leaves its cell to another, says so in the
 /// log alone: the next one decides anew.
-async fn passes(bucket: Arc<RoutedBucket>, cell: u64, round: u64, one_cell: f64) {
+async fn passes(
+    bucket: Arc<RoutedBucket>,
+    fast: Option<Arc<crate::FastBuckets>>,
+    cell: u64,
+    round: u64,
+    one_cell: f64,
+) {
+    let fast_buckets = fast.as_ref().map(|f| f.named_buckets()).unwrap_or_default();
     for pass in 0..=u64::MAX {
         let pause = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..300));
         madsim::time::sleep(pause).await;
         let holder = HOLDERS | (round << 20) | pass;
-        let mut collector = Collector::new();
+        let mut collector = Collector::new().fast_buckets(fast_buckets.clone());
         if madsim::rand::thread_rng().gen_bool(one_cell) {
             let of = some_cell(&bucket, CellId { tenant: 0, id: cell }).await;
             let report = collector.collect_cell(&*bucket, of, holder).await;
@@ -127,7 +134,13 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     };
     let node = collector_node(round.bucket, number);
     let id = node.id();
-    let passing = node.spawn(passes(round.bucket.clone(), round.cell, round.round, one_cell));
+    let passing = node.spawn(passes(
+        round.bucket.clone(),
+        round.fast.cloned(),
+        round.cell,
+        round.round,
+        one_cell,
+    ));
     let mut tasks = vec![passing];
     if kills {
         let n = round.round;
@@ -166,11 +179,17 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         .map_err(|errno| format!("syncing cell {cell} before the last sweeps: {errno:?}"))?;
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
-    let sweeping = async move { bucket_cell::testing::collect_until_quiet(&*bucket).await };
+    let fast_buckets = healed.fast.map(|f| f.named_buckets()).unwrap_or_default();
+    let sweeping = async move {
+        if fast_buckets.is_empty() {
+            bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop)
+        } else {
+            sweep_until_quiet(&bucket, fast_buckets).await
+        }
+    };
     node.spawn(sweeping)
         .await
         .unwrap()
-        .map(drop)
         .map_err(|error| format!("the last sweeps of the collector, the bucket whole: {error}"))?;
     if !(healed.profile.zombies || healed.profile.stale) {
         let bucket = healed.bucket.clone();
@@ -178,6 +197,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         let left = left.await.unwrap();
         if !left.is_empty() {
             return Err(format!("the collector's last sweeps left garbage: {left:?}"));
+        }
+        if let Some(fast) = healed.fast {
+            check_no_deleted_fast_wal(&healed.bucket, fast).await?;
         }
     }
     // Read again, on the cell's host, as it is now: what the sweeps just made were not the last
@@ -231,6 +253,163 @@ pub(crate) const COLLECTOR_DIES_FORKING: Profile = Profile { forks: true, ..COLL
 /// `Profile::FAST_WAL` has none.
 pub(crate) const COLLECTOR_DIES_FAST_WAL: Profile =
     Profile { collector_dies: true, collector: true, ..Profile::FAST_WAL };
+
+/// Runs production [`bucket_cell::sweep::Sweep`] configured with `fast_buckets` until two
+/// consecutive sweeps delete and retire nothing (board 14460, review 483 #3041, #3049).
+async fn sweep_until_quiet(
+    bucket: &Arc<RoutedBucket>,
+    fast_buckets: Vec<(String, Arc<bucket_cell::any_bucket::AnyBucket>)>,
+) -> Result<(), bucket_cell::Error> {
+    use bucket_cell::sweep::{Limits, Mode, Sweep};
+    let sweep = Sweep { mode: Mode::Delete, at_once: 4, lease: 0, slowest: 0, spawned: true };
+    let limits = Limits { fast_buckets, ..Limits::default() };
+    let own = bucket.own();
+    let mut quiet = 0usize;
+    for _ in 0..32 {
+        let swept = sweep.run_limited(bucket, Some(&own), None, &limits, |_| {}).await;
+        if !swept.complete() {
+            return Err(bucket_cell::Error::Read(format!(
+                "production sweep incomplete: {swept:?}"
+            )));
+        }
+        if swept.report.deleted == 0 && swept.report.retired == 0 && swept.report.removed == 0 {
+            quiet += 1;
+            if quiet >= 2 {
+                return Ok(());
+            }
+        } else {
+            quiet = 0;
+        }
+    }
+    Err(bucket_cell::Error::Read("production sweep did not quiesce".to_owned()))
+}
+
+/// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell
+/// (board 14460, review 483 #3049).
+async fn check_no_deleted_fast_wal(
+    cold: &RoutedBucket,
+    fast: &crate::FastBuckets,
+) -> Result<(), String> {
+    for (url, bucket) in fast.named_buckets() {
+        let listed = bucket_cell::bucket::list(&*bucket, "")
+            .await
+            .map_err(|err| format!("listing fast bucket {url}: {err}"))?;
+        for meta in listed {
+            let bucket_cell::layout::Kind::Wal { cell, .. } = bucket_cell::layout::kind(&meta.key)
+            else {
+                continue;
+            };
+            let live = bucket_cell::head::get(cold, cell)
+                .await
+                .map_err(|err| format!("reading cold head of {cell}: {err}"))?
+                .is_some_and(|head| !head.deleted());
+            if !live {
+                return Err(format!(
+                    "fast bucket {url} still holds {} of deleted cell {cell}",
+                    meta.key
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// cladefs: board 14460, review 483 #3041/#3049: deleting a fast WAL cell written across zones by
+/// real `cladefsd` daemons and running production [`bucket_cell::sweep::Sweep`] configured with
+/// the zonal fast buckets reclaims every `<cell>wal/` object across all zones and leaves no cold
+/// garbage behind.
+#[madsim::test]
+async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
+    let (bucket, faults) = crate::world();
+    let fast = crate::fast_buckets();
+    let (nodes, _roots) = crate::hosts_keeping(3, &bucket, crate::Kept::NONE, Some(fast.clone()));
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let manager = crate::manager();
+    let told = Arc::new(crate::Told::default());
+    faults.set(bucket_cell::faults::Odds::NONE);
+    for f in &fast.faults {
+        f.set(bucket_cell::faults::Odds::NONE);
+    }
+
+    let cell = manager.spawn(crate::make_fast_wal_cell(1)).await.unwrap();
+    // Write on host 1 (zone 0), then take over on host 2 (zone 1) and write again so fast WAL
+    // objects exist in BOTH zones before deletion.
+    let handle = madsim::runtime::Handle::current();
+    let node0 = handle.get_node(nodes[0].id()).unwrap();
+    let node1 = handle.get_node(nodes[1].id()).unwrap();
+    node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap();
+    manager
+        .spawn(async move { crate::try_take(2, cell, crate::token_of(1)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    node1.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap();
+
+    // Stop host daemons so no writer appends after deletion, then delete the cell.
+    for node in &nodes {
+        node_local::kill(node.id()).await;
+    }
+    let cid = CellId { tenant: 0, id: cell };
+    let mut wal_before = 0usize;
+    for (_, fast_bucket) in fast.named_buckets() {
+        for meta in bucket_cell::bucket::list(&*fast_bucket, "").await.unwrap() {
+            if matches!(bucket_cell::layout::kind(&meta.key), bucket_cell::layout::Kind::Wal { cell: of, .. } if of == cid)
+            {
+                wal_before += 1;
+            }
+        }
+    }
+    assert!(wal_before > 0, "expected fast WAL objects in fast buckets before deletion");
+    assert!(
+        bucket_cell::lifecycle::delete_existing(&*bucket, cid, 99, u64::MAX).await.unwrap(),
+        "expected fast WAL cell to be live before deletion"
+    );
+
+    // First run an unconfigured production Sweep (no fast_buckets): it must retain the final
+    // head so fast WAL objects are never orphaned (review 483 #3041).
+    let gc_node = collector_node(&bucket, HEALED_AT);
+    let unconfigured_bucket = bucket.clone();
+    gc_node
+        .spawn(async move {
+            use bucket_cell::sweep::{Limits, Mode, Sweep};
+            let sweep =
+                Sweep { mode: Mode::Delete, at_once: 4, lease: 0, slowest: 0, spawned: true };
+            let own = unconfigured_bucket.own();
+            let swept = sweep
+                .run_limited(&unconfigured_bucket, Some(&own), None, &Limits::default(), |_| {})
+                .await;
+            assert!(swept.complete(), "unconfigured sweep failed: {swept:?}");
+        })
+        .await
+        .unwrap();
+    assert!(
+        bucket_cell::head::get(&*bucket, cid).await.unwrap().is_some(),
+        "unconfigured production sweep must retain final head naming an unconfigured fast bucket"
+    );
+
+    // Now run production Sweep with the zonal fast buckets configured.
+    let sweep_bucket = bucket.clone();
+    let fast_buckets = fast.named_buckets();
+    gc_node
+        .spawn(async move { sweep_until_quiet(&sweep_bucket, fast_buckets).await })
+        .await
+        .unwrap()
+        .unwrap();
+
+    check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
+    assert!(
+        bucket_cell::head::get(&*bucket, cid).await.unwrap().is_none(),
+        "configured production sweep must remove final head once fast WAL is reclaimed"
+    );
+    let left = gc_node
+        .spawn({
+            let bucket = bucket.clone();
+            async move { bucket_cell::testing::uncollected(&*bucket).await }
+        })
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "production sweep left cold garbage: {left:?}");
+}
 
 /// cladefs: doc-24, board 14568: the attrition profile, its writers freeing blocks and making
 /// versions as they go, a collector of each round passing over the bucket, one cell or every cell,
