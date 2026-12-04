@@ -111,7 +111,13 @@ cladefs_rust_test(
     ],
     aliases = _ALIASES,
     crate_root = "tests/linux_firecracker.rs",
-    data = [":tls_testdata"],
+    data = [
+        ":machined",
+        ":tls_testdata",
+    ],
+    env = {
+        "MACHINED_BIN": "$(rootpath :machined)",
+    },
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     target_compatible_with = _COMPAT,
     deps = [

@@ -383,11 +383,15 @@ where
         // drops what awaits it, which stops at whatever await it was in otherwise. Its span, the
         // one current as it is called (`grpc::Served`), current as the task runs, the parent of
         // what the call does (board 8569).
-        let detached = cladefs_core::caller::detached(async move {
+        let work = async move {
             let answered = answered.await;
             drop(call);
             answered
-        });
+        };
+        #[cfg(not(madsim))]
+        let detached = cladefs_core::caller::detached_on(self.daemon.runtime().handle(), work);
+        #[cfg(madsim)]
+        let detached = cladefs_core::caller::detached(work);
         Box::pin(async move {
             // Its call unfinished, the runtime gone: said, and refused.
             detached.await.unwrap_or_else(|unfinished| {
@@ -500,12 +504,22 @@ fn room_for_a_cell(daemon: &Daemon) -> Result<(), Status> {
 /// (board 8523): its batches' requests, references then index entries, in one call.
 const DECOMMISSION_MOST: usize = 10_000;
 
-/// cladefs: the errno of a call that failed with `error`, a bucket's, `what` it was doing, which
-/// it logs.
-fn bucket_errno(what: &str, error: bucket_cell::Error) -> Errno {
+/// cladefs: the status of a call that failed with `error`, a bucket's, `what` it was doing, which
+/// it logs and carries in the gRPC status message (board 14314).
+fn bucket_status(what: &str, error: bucket_cell::Error) -> Status {
     let failure = local_cell::upload::Failure::Bucket(error);
     log::error!("cladefsd: {what}: {failure}");
-    cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO)
+    let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+    saying(errno, failure.to_string())
+}
+
+/// The status of a call that failed with `err`, carrying its human-readable reason if present
+/// (board 14314).
+fn cell_status(err: cells::CellError) -> Status {
+    match err.reason {
+        Some(reason) if !reason.is_empty() => saying(err.errno, reason),
+        _ => status(err.errno),
+    }
 }
 
 /// The status of a call that failed with `errno`.
@@ -638,8 +652,8 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
     }
 }
 
-fn reply<T>(done: Result<T, Errno>) -> Result<Response<T>, Status> {
-    done.map(Response::new).map_err(status)
+fn reply<T, E: Into<cells::CellError>>(done: Result<T, E>) -> Result<Response<T>, Status> {
+    done.map(Response::new).map_err(|err| cell_status(err.into()))
 }
 
 /// cladefs: how a VM's memory is served (`ServeMemory`): at `socket`, given to `owner`'s uid and
@@ -815,14 +829,19 @@ struct Control {
 impl Control {
     /// Formats `errno` as a gRPC `Status`, preserving the missing bucket number when `ENOENT` came
     /// from an unrecorded routed bucket (board 14543).
-    async fn status_for_cell(&self, cell: cladefs_core::CellId, errno: Errno) -> Status {
-        if errno == Errno::ENOENT
+    async fn status_for_cell(
+        &self,
+        cell: cladefs_core::CellId,
+        err: impl Into<cells::CellError>,
+    ) -> Status {
+        let err = err.into();
+        if err.errno == Errno::ENOENT
             && let Some(bucket) = self.daemon.bucket.get()
             && let Err(bucket_cell::Error::NoBucket(number)) = bucket.check_bucket_for(cell).await
         {
             return saying(Errno::ENOENT, format!("cell {cell}: no bucket {number} is recorded"));
         }
-        status(errno)
+        cell_status(err)
     }
 
     /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
@@ -871,9 +890,9 @@ impl Control {
         let done = match result.outcome {
             Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
             Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(Errno::ENOENT)
+                Err(cells::CellError::from(Errno::ENOENT))
             }
-            Err(errno) => Err(errno),
+            Err(err) => Err(err),
         };
         reply(done)
     }
@@ -1028,7 +1047,7 @@ async fn import_disk(
         Ok(imported) => imported,
         Err(err) => {
             cleanup_staging(daemon, staging).await;
-            return Err(status(err));
+            return Err(cell_status(err));
         }
     };
     let final_path = commit_staged(daemon, disk, made, staging).await?;
@@ -1089,7 +1108,7 @@ impl Daemon {
             Ok(made) => made,
             Err(err) => {
                 cleanup_staging(self, staging).await;
-                return Err(err);
+                return Err(err.errno);
             }
         };
         commit_staged(self, disk, made, staging)
@@ -1145,7 +1164,7 @@ impl Daemon {
             Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
                 Err(Errno::ENOENT)
             }
-            Err(errno) => Err(errno),
+            Err(err) => Err(err.errno),
         }
     }
 }
@@ -1265,7 +1284,7 @@ impl Cladefsd for Control {
                 Ok(made) => made,
                 Err(err) => {
                     cleanup_staging(&self.daemon, staging).await;
-                    return Err(status(err));
+                    return Err(cell_status(err));
                 }
             };
             let _ = commit_staged(&self.daemon, disk, made, staging).await?;
@@ -1284,7 +1303,7 @@ impl Cladefsd for Control {
             Ok(made) => made,
             Err(err) => {
                 cleanup_staging(&self.daemon, staging).await;
-                return Err(status(err));
+                return Err(cell_status(err));
             }
         };
         let _ = commit_staged(&self.daemon, disk, made, staging).await?;
@@ -1356,7 +1375,7 @@ impl Cladefsd for Control {
             Ok(imported) => imported,
             Err(err) => {
                 cleanup_staging(&self.daemon, staging).await;
-                return Err(status(err));
+                return Err(cell_status(err));
             }
         };
         let final_path = commit_staged(&self.daemon, disk, made, staging).await?;
@@ -1443,6 +1462,7 @@ impl Cladefsd for Control {
             _ => {
                 cells::fork_of_version(&self.daemon, of, version, staging.clone(), explicit_tenant)
                     .await
+                    .map_err(cells::CellError::from)
             }
         };
         let forked = match forked {
@@ -1594,36 +1614,36 @@ impl Cladefsd for Control {
                 log::warn!(
                     "cladefsd: decommissioning host {said}: refused, no host's to decommission"
                 );
-                return Err(Errno::EINVAL);
+                return Err(status(Errno::EINVAL));
             }
-            let bucket = storage::daemon_bucket_on(&self.daemon)?;
+            let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = format!("decommissioning host {said}");
             let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
                 .await
-                .ok_or(Errno::ECONNABORTED)?
-                .map_err(|err| bucket_errno(&what, err))?;
+                .ok_or_else(|| status(Errno::ECONNABORTED))?
+                .map_err(|err| bucket_status(&what, err))?;
             let decommissioning =
                 bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation, most);
-            let done = decommissioning.await.map_err(|err| bucket_errno(&what, err))?;
+            let done = decommissioning.await.map_err(|err| bucket_status(&what, err))?;
             let bucket_cell::lifecycle::Decommissioned { retired, left } = done;
             let auth = bucket_cell::events::authority(&bucket)
                 .await
-                .map_err(|err| bucket_errno(&what, err))?;
+                .map_err(|err| bucket_status(&what, err))?;
             bucket_cell::events::publish(
                 &*auth,
                 bucket_cell::events::Publish::HostDecommissioned(incarnation),
             )
             .await
-            .map_err(|err| bucket_errno(&what, err))?;
+            .map_err(|err| bucket_status(&what, err))?;
             match retired + left {
                 0 => log::warn!("cladefsd: decommissioning host {said}: no references of its"),
                 _ => log::info!(
                     "cladefsd: decommissioning host {said}: retired {retired}, left {left}"
                 ),
             }
-            Ok(DecommissionHostResponse { retired: retired as u64, left: left as u64 })
+            Ok::<_, Status>(DecommissionHostResponse { retired: retired as u64, left: left as u64 })
         };
-        reply(decommissioned.await)
+        decommissioned.await.map(Response::new)
     }
 
     async fn list_ephemeral_hosts(
@@ -1631,26 +1651,26 @@ impl Cladefsd for Control {
         _: Request<ListEphemeralHostsRequest>,
     ) -> Result<Response<ListEphemeralHostsResponse>, Status> {
         let listed = async {
-            let bucket = storage::daemon_bucket_on(&self.daemon)?;
+            let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = "listing the ephemeral cells' hosts";
             let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
                 .await
-                .ok_or(Errno::ECONNABORTED)?
-                .map_err(|err| bucket_errno(what, err))?;
+                .ok_or_else(|| status(Errno::ECONNABORTED))?
+                .map_err(|err| bucket_status(what, err))?;
             let hosts = cladefs_core::caller::until_gone(bucket_cell::lifecycle::ephemeral_hosts(
                 &*bucket, &buckets,
             ))
             .await
-            .ok_or(Errno::ECONNABORTED)?;
-            let hosts = hosts.map_err(|refused| bucket_errno(what, refused.into()))?;
+            .ok_or_else(|| status(Errno::ECONNABORTED))?;
+            let hosts = hosts.map_err(|refused| bucket_status(what, refused.into()))?;
             let hosts = hosts.into_iter().map(|(incarnation, host)| EphemeralHost {
                 incarnation,
                 references: host.references as u64,
                 decommissioned: host.decommissioned,
             });
-            Ok(ListEphemeralHostsResponse { hosts: hosts.collect() })
+            Ok::<_, Status>(ListEphemeralHostsResponse { hosts: hosts.collect() })
         };
-        let listed = listed.await.map_err(status)?;
+        let listed = listed.await?;
         bounded("ListEphemeralHosts", listed, "decommission hosts gone for good")
     }
 

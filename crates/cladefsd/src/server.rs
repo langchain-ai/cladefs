@@ -948,11 +948,16 @@ fn start_connection(
                 "cladefsd: refusing a VM process's connection of tenant {}: {why}",
                 tenant.id
             );
+            let (header, payload) = crate::codec::Told::Refused { reason: why }.encode();
+            crate::wire::try_send_frame(&stream, header, &payload);
             return finished;
         }
     };
     let Some(connected) = daemon.connections_work.begin(&daemon) else {
         log::warn!("cladefsd: refusing a VM process's connection: the daemon drains");
+        let (header, payload) =
+            crate::codec::Told::Refused { reason: "the daemon drains".to_owned() }.encode();
+        crate::wire::try_send_frame(&stream, header, &payload);
         return finished;
     };
     daemon.spawn(async move {
@@ -2946,7 +2951,7 @@ impl Connection {
                                     Ok(())
                                 })
                                 .await;
-                                return Err(err);
+                                return Err(err.errno);
                             }
                         };
                         let pool_commit = Arc::clone(pool);

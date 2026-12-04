@@ -394,7 +394,7 @@ fn resize(path: &Path, capacity: u64) -> Result<(), Errno> {
 fn fork_cell(from: &Path, to: &Path) -> Result<cladefs_core::CellId, cladefs_core::Error> {
     let forked =
         control(crate::cells::fork(crate::Daemon::process(), from.to_owned(), to.to_owned(), None));
-    forked.map_err(cladefs_core::Error::from)
+    forked.map_err(|err| cladefs_core::Error::from(err.errno))
 }
 
 /// Deletes the cell at `path`, as the control API does (`DeleteCell`).
@@ -5007,10 +5007,7 @@ fn daemons_going_as_cells_open_are_told_of_first() {
     let opened = connection.open(Path::new("store"), 1 << 20);
     happened.lock().unwrap().push("open failed");
     let err = opened.err().expect("the cell opened, its daemon gone");
-    assert_eq!(
-        format!("{err:#}"),
-        "opening the extent store at store: the extent daemon went: EIO (errno 5)"
-    );
+    assert_eq!(format!("{err:#}"), "opening cell store: the extent daemon went: EIO (errno 5)");
     assert_eq!(*happened.lock().unwrap(), ["daemon lost", "open failed"]);
     going.join().unwrap();
 }
@@ -6077,7 +6074,7 @@ fn daemons_of_other_wire_versions_are_refused() {
     assert_eq!(
         format!("{refused:#}"),
         format!(
-            "opening the extent store at store: the extent daemon is of wire version 0, this VM \
+            "opening cell store: the extent daemon is of wire version 0, this VM \
              process of {VERSION}: EPROTONOSUPPORT (errno 93)"
         )
     );
@@ -11661,4 +11658,71 @@ fn memory_noreserve(pages: usize) -> std::ptr::NonNull<u8> {
     };
     assert_ne!(memory, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
     std::ptr::NonNull::new(memory.cast()).unwrap()
+}
+
+/// Board 13873: when the daemon refuses a VM-process connection with `Told::Refused` and closes
+/// the socket (even before the client sends `OPEN`), the client surfaces an error naming the cell
+/// (not "the extent store") and the daemon's refusal reason.
+#[test]
+fn refused_connection_reports_cell_and_reason_even_after_early_close() {
+    let (client_stream, daemon_stream) = UnixStream::pair().unwrap();
+    let reason = "the daemon serves 245 of the 245 it serves at once, 64 kept";
+    let (header, payload) = crate::codec::Told::Refused { reason: reason.to_owned() }.encode();
+    crate::wire::try_send_frame(&daemon_stream, header, &payload);
+    // Drop the daemon's end immediately BEFORE the client even starts opening so `send_stream`
+    // can race with `EPIPE` against the receiving thread reading `Told::Refused`.
+    drop(daemon_stream);
+
+    let err = crate::client::DaemonConnection::over(client_stream)
+        .unwrap()
+        .open(Path::new("0/0"), 1 << 20)
+        .err()
+        .expect("refused connection must fail opening");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("opening cell 0/0"),
+        "refused open error must name the cell, not 'the extent store': {text}"
+    );
+    assert!(
+        text.contains(reason),
+        "refused open error must carry the daemon's refusal reason: {text}"
+    );
+}
+
+/// Board 13871: embedded cell openings enforce open-file headroom under `RLIMIT_NOFILE` so an
+/// exhausted FD table refuses new openings cleanly with `EMFILE` instead of starving existing
+/// cells.
+#[cfg(target_os = "linux")]
+#[test]
+fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::new();
+    daemon.configure_disks(&[dir.path().join("disk")]).unwrap();
+    // Create one embedded cell cleanly while FD limit is normal.
+    let first = daemon
+        .block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite))
+        .expect("first embedded cell must open cleanly");
+
+    // Temporarily lower RLIMIT_NOFILE soft limit so current open FDs exceed the 75% budget.
+    let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+    let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: Reads the process's open-file limits into `orig`.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
+    // Keep enough FDs to open `/proc/self/fd` itself while placing `open + 16` above `files - files / 4`.
+    let tight = open + 16;
+    let lowered = libc::rlimit { rlim_cur: tight.min(orig.rlim_max), ..orig };
+    // SAFETY: Temporarily lowers this test process's soft FD limit and restores it below.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+    let refused =
+        daemon.block_on(daemon.create_embedded(0, 1 << 20, bucket_cell::cell::Kind::Sqlite));
+    // SAFETY: Restores the original RLIMIT_NOFILE immediately.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &orig) }, 0);
+
+    assert_eq!(
+        refused.err(),
+        Some(Errno::EMFILE),
+        "embedded cell opening past 75% of RLIMIT_NOFILE must fail with EMFILE"
+    );
+    drop(first);
 }

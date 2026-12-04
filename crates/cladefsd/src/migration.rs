@@ -5444,7 +5444,9 @@ pub(super) mod target {
                 "DropCell must refuse an unaccepted Receiving cell with EBUSY"
             );
             assert_eq!(
-                runtime.block_on(crate::cells::place(&daemon, cell.clone(), 99)),
+                runtime
+                    .block_on(crate::cells::place(&daemon, cell.clone(), 99))
+                    .map_err(|e| e.errno),
                 Err(Errno::EBUSY),
                 "PlaceCell must refuse an unaccepted Receiving cell with EBUSY"
             );
@@ -5464,7 +5466,9 @@ pub(super) mod target {
                 "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
             );
             assert_eq!(
-                runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)),
+                runtime
+                    .block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99))
+                    .map_err(|e| e.errno),
                 Err(Errno::EBUSY),
                 "PlaceCell must refuse a fork with no journal entry"
             );

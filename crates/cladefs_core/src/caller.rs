@@ -47,6 +47,31 @@ where
     }
 }
 
+/// Like [`detached`], spawning `work` onto `runtime` rather than the caller's ambient runtime so
+/// an embedder serving `cladefsd`'s control routes on its own runtime does not run daemon control
+/// tasks or their blocking work on the embedder's runtime (board 14083).
+#[cfg(not(madsim))]
+pub fn detached_on<F>(
+    runtime: &tokio::runtime::Handle,
+    work: F,
+) -> impl Future<Output = Result<F::Output, Unfinished>> + Send + 'static
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (waits, gone) = oneshot::channel::<()>();
+    let task = runtime.spawn(GONE.scope(Some(gone.shared()), work));
+    async move {
+        let answered = task.await;
+        drop(waits);
+        match answered {
+            Ok(answer) => Ok(answer),
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(Unfinished(err.to_string())),
+        }
+    }
+}
+
 /// Runs `work` without cancelling on [`gone`] / [`until_gone`] / [`cancelled`]: used once a
 /// control call has committed to a mutation (such as importing an image or finishing a newly
 /// allocated cell) that must run to completion even if its caller gives up (board 5599, board

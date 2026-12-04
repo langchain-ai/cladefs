@@ -224,6 +224,10 @@ async fn receive(mut receiver: AsyncReceiver, sender: Arc<AsyncSender>, waiting:
                 );
                 break;
             }
+            Ok(Told::Refused { reason }) => {
+                log::error!("a simulated guest's connection refused: {reason}");
+                break;
+            }
             Err(errno) => {
                 log::error!(
                     "a simulated guest refuses the daemon's message ({errno:?}): {header:?}"

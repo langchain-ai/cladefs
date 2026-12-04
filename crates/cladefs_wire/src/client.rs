@@ -1668,12 +1668,29 @@ impl DaemonConnection {
     pub fn opening(mut self, cell_dir: &Path, opening: Opening) -> Result<CellClient, Error> {
         let client = self.client.take().expect("a connection opens one cell");
         CellClient::open(client.clone(), cell_dir, opening).map_err(|err| {
-            let err = match client.lost.happened() {
-                true => err.context("the extent daemon went"),
-                false => err,
+            // If `send_stream` failed because the daemon closed the socket right after writing a
+            // `Told::Refused` notice (or dying), give the receiving thread a brief window to read
+            // the peer's final bytes before closing the socket (board 13873).
+            if client.send_failed.load(Ordering::Acquire)
+                && client.refused.get().is_none()
+                && !client.lost.happened()
+            {
+                let waiting = client.waiting.lock().unwrap();
+                let _ = client.room.wait_timeout_while(
+                    waiting,
+                    std::time::Duration::from_millis(200),
+                    |w| w.is_some(),
+                );
+            }
+            let err = if let Some(reason) = client.refused.get() {
+                err.context(format!("the extent daemon refused the connection: {reason}"))
+            } else if client.lost.happened() {
+                err.context("the extent daemon went")
+            } else {
+                err
             };
             client.close();
-            err.context(format!("opening the extent store at {}", cell_dir.display()))
+            err.context(format!("opening cell {}", cell_dir.display()))
         })
     }
 
@@ -1789,6 +1806,12 @@ struct Client {
     window_work: Mutex<Option<std::sync::mpsc::Sender<WindowWork>>>,
     /// Whether the VM process is closing the connection itself ([`Client::close`]).
     closing: std::sync::atomic::AtomicBool,
+    /// Whether sending a request failed on the socket (used to let `receive` drain a final
+    /// [`Told::Refused`] notice before formatting an open failure; board 13873).
+    send_failed: std::sync::atomic::AtomicBool,
+    /// Reason sent by the daemon in [`Told::Refused`] when it rejected the connection (board
+    /// 13873).
+    refused: OnceLock<String>,
     /// Whether the daemon went, closing the connection, and what is told of it
     /// ([`DaemonConnection::on_lost`], TASK-50.2).
     lost: Occurrence,
@@ -1812,6 +1835,8 @@ impl Client {
             stats_asked: OnceLock::new(),
             window_work: Mutex::new(None),
             closing: Default::default(),
+            send_failed: Default::default(),
+            refused: OnceLock::new(),
             lost: Occurrence::new(),
         });
         let receiving = client.clone();
@@ -1930,6 +1955,7 @@ impl Client {
         }
         if let Err(err) = self.sender.send_stream(header, prefix, buffers, suffix, fds) {
             log::error!("sending to the extent daemon: {err}");
+            self.send_failed.store(true, Ordering::Release);
             self.answered(header.id);
             return Box::pin(std::future::ready(Err(Errno::EIO)));
         }
@@ -1973,7 +1999,7 @@ impl Client {
                 // abort it (TASK-231); and told of then too, so that a VMM stops its VM for it,
                 // rather than for what fails, a cell's open as its VM is created among them
                 // (TASK-232).
-                if !client.closing.load(Ordering::Acquire) {
+                if !client.closing.load(Ordering::Acquire) && client.refused.get().is_none() {
                     if std::thread::panicking() {
                         log::error!(
                             "the extent daemon client receiver panicked: failing pending requests"
@@ -2149,6 +2175,11 @@ impl Client {
                         }
                     }
                     continue;
+                }
+                Ok(Told::Refused { reason }) => {
+                    log::error!("the extent daemon refused the connection: {reason}");
+                    let _ = self.refused.set(reason);
+                    break;
                 }
                 Err(errno) => {
                     log::error!("the extent daemon's message refused ({errno:?}): {header:?}");

@@ -494,19 +494,23 @@ async fn release_or_behind(daemon: &Daemon, open_cell: Arc<OpenCell>) -> Result<
 /// Finishes `here` after an operation: awaits close while the caller is connected, or hands
 /// graceful close (and its path `Hold`, preserving remote durability per `cladefsd.proto`) to
 /// `Here::drop`'s background task if the caller disconnected (board 14867, hotbed review 261).
-async fn finish_here<T>(here: Here, done: Result<T, Errno>) -> Result<T, Errno> {
-    if done.as_ref().is_err_and(|err| *err == Errno::ECONNABORTED) {
+async fn finish_here_detailed<T>(here: Here, done: Result<T, CellError>) -> Result<T, CellError> {
+    if done.as_ref().is_err_and(|err| err.errno == Errno::ECONNABORTED) {
         drop(here);
         return done;
     }
     match cladefs_core::caller::until_gone(here.close_checked()).await {
         Some(Ok(())) => done,
         Some(Err(close_err)) => match done {
-            Ok(_) => Err(close_err),
+            Ok(_) => Err(close_err.into()),
             Err(err) => Err(err),
         },
-        None => Err(Errno::ECONNABORTED),
+        None => Err(Errno::ECONNABORTED.into()),
     }
+}
+
+async fn finish_here<T>(here: Here, done: Result<T, Errno>) -> Result<T, Errno> {
+    finish_here_detailed(here, done.map_err(CellError::from)).await.map_err(|err| err.errno)
 }
 
 /// cladefs: removes `dir`, the directory of a cell at a version the daemon opened for forks, which
@@ -1326,13 +1330,37 @@ pub(crate) fn parse_upload_interval_ms(
     }
 }
 
-/// The cell at `path`, as `open` opens it with `daemon`'s uploader's options ([`keeping`]),
-/// applying any per-cell `upload_interval` configured on `daemon` for `path`.
-async fn attached<T>(
+/// Error returned by control-facing cell operations, preserving both the POSIX [`Errno`] and the
+/// human-readable reason so the gRPC control API does not drop error text into daemon logs alone
+/// (board 14314).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CellError {
+    pub(super) errno: Errno,
+    pub(super) reason: Option<String>,
+}
+
+impl From<Errno> for CellError {
+    fn from(errno: Errno) -> Self {
+        Self { errno, reason: None }
+    }
+}
+
+impl std::fmt::Display for CellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.reason {
+            Some(reason) => write!(f, "{reason} ({:?})", self.errno),
+            None => write!(f, "{:?}", self.errno),
+        }
+    }
+}
+
+/// Like [`attached`], preserving the full error chain in [`CellError`] for control API callers
+/// (board 14314).
+async fn attached_detailed<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
     open: impl AsyncFnOnce(local_cell::upload::Options) -> Result<T, cladefs_core::Error>,
-) -> Result<T, Errno> {
+) -> Result<T, CellError> {
     // The daemon's own first, which the cells naming it share (`host_cell::bucket`).
     daemon_bucket_on(daemon)?;
     let mut keeping = keeping(daemon)?;
@@ -1345,7 +1373,17 @@ async fn attached<T>(
     {
         keeping.interval = interval;
     }
-    open(keeping).await.map_err(|err| errno_of(format_args!("opening {}", path.display()), err))
+    open(keeping).await.map_err(|err| error_of(format_args!("opening {}", path.display()), err))
+}
+
+/// The cell at `path`, as `open` opens it with `daemon`'s uploader's options ([`keeping`]),
+/// applying any per-cell `upload_interval` configured on `daemon` for `path`.
+async fn attached<T>(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    open: impl AsyncFnOnce(local_cell::upload::Options) -> Result<T, cladefs_core::Error>,
+) -> Result<T, Errno> {
+    attached_detailed(daemon, path, open).await.map_err(|err| err.errno)
 }
 
 /// How `daemon`'s cells' uploaders keep them in their buckets.
@@ -1377,6 +1415,14 @@ pub(super) async fn open_here(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenC
         OpenCell::open_with(path, opening).await
     })
     .await
+}
+
+/// Like [`errno_of`], preserving the formatted error reason in [`CellError`] for control API
+/// status messages (board 14314).
+pub(super) fn error_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) -> CellError {
+    let reason = format!("{err:#}");
+    let errno = errno_of(what, err);
+    CellError { errno, reason: (!reason.is_empty()).then_some(reason) }
 }
 
 /// The errno of `err`, which doing `what` failed with: its own; `EBUSY` if it gave up waiting for
@@ -1416,7 +1462,7 @@ pub(super) async fn create(
         Option<std::time::Duration>,
         bool,
     ),
-) -> Result<CellId, Errno> {
+) -> Result<CellId, CellError> {
     // Let go of once the work is done.
     let _held = hold(daemon, &path).await?;
     // cladefs: what a making its host died in left, unmade, is no cell: made anew (TASK-196).
@@ -1485,9 +1531,9 @@ pub(super) async fn create(
     .await?;
     if ephemeral {
         if cell.id != 0 || token.is_some() || fast_wal.is_some() || upload_interval.is_some() {
-            return Err(Errno::EINVAL);
+            return Err(Errno::EINVAL.into());
         }
-        return attached(daemon, &path, async |keeping| {
+        return attached_detailed(daemon, &path, async |keeping| {
             OpenCell::create_ephemeral_closed_on(
                 &daemon.host,
                 &path,
@@ -1504,7 +1550,7 @@ pub(super) async fn create(
     // caller names a new cell; a cell named, one the bucket has, of a cell named (TASK-364).
     let of = match (cell.id, cell.id) {
         (0, 0) => CellOf::New(cell.tenant),
-        (_, 0) | (0, _) => return Err(Errno::EINVAL),
+        (_, 0) | (0, _) => return Err(Errno::EINVAL.into()),
         (_, _) => CellOf::Taken(cell),
     };
     // cladefs: the Fast WAL mode its call asked for, which its taking gives the cell's head
@@ -1513,7 +1559,7 @@ pub(super) async fn create(
     // disk until `commit_staged` publishes the canonical directory (review 446 #2820).
     let staged_new = cell.id == 0
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
-    let made = attached(daemon, &path, async |keeping| {
+    let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { fast_wal, interval, ..keeping };
         if staged_new {
@@ -1552,9 +1598,9 @@ pub(super) async fn import_disk(
     reference: Option<String>,
     tenant: u64,
     options: cladefs_fs::import::DiskImportOptions,
-) -> Result<(CellId, Option<u64>), Errno> {
+) -> Result<(CellId, Option<u64>), CellError> {
     if options.ephemeral && options.make_version {
-        return Err(Errno::EINVAL);
+        return Err(Errno::EINVAL.into());
     }
     let _held = hold(daemon, &path).await?;
     remove_unmade_bucket_cell(daemon, &path).await?;
@@ -1581,7 +1627,7 @@ pub(super) async fn import_disk(
         keeping,
     ))
     .await
-    .map_err(|err| errno_of(format_args!("importing disk {}", image.display()), err))
+    .map_err(|err| error_of(format_args!("importing disk {}", image.display()), err))
 }
 
 /// Makes a memory cell at `path` on `daemon`, which must not exist (`EEXIST`), holding the
@@ -1593,9 +1639,9 @@ pub(super) async fn import_memory(
     tenant: u64,
     make_version: bool,
     ephemeral: bool,
-) -> Result<(CellId, Option<u64>), Errno> {
+) -> Result<(CellId, Option<u64>), CellError> {
     if ephemeral && make_version {
-        return Err(Errno::EINVAL);
+        return Err(Errno::EINVAL.into());
     }
     let _held = hold(daemon, &path).await?;
     remove_unmade_bucket_cell(daemon, &path).await?;
@@ -1618,7 +1664,7 @@ pub(super) async fn import_memory(
         keeping,
     ))
     .await
-    .map_err(|err| errno_of(format_args!("importing memory {}", file.display()), err))
+    .map_err(|err| error_of(format_args!("importing memory {}", file.display()), err))
 }
 
 /// The cell at `path` on `daemon`, or, if it doesn't exist, one of `cell`, of `capacity` bytes,
@@ -2116,7 +2162,7 @@ pub(super) async fn fork_ephemeral_of_version_in(
     version: u64,
     parent_dir: PathBuf,
     tenant: Option<u64>,
-) -> Result<(CellId, PathBuf), Errno> {
+) -> Result<(CellId, PathBuf), CellError> {
     let capacity = OpenCell::BLOCK_SIZE as u64;
     let kept = kept_version(daemon, (cell, version), capacity, tenant).await;
     let (from, kept, _) = kept.inspect_err(|errno| {
@@ -2124,7 +2170,7 @@ pub(super) async fn fork_ephemeral_of_version_in(
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
     let forked = kept.open_cell.fork_ephemeral_in(&parent_dir, tenant).await.map_err(|err| {
-        errno_of(
+        error_of(
             format_args!("forking {} ephemerally in {}", from.display(), parent_dir.display()),
             err,
         )
@@ -2397,7 +2443,7 @@ pub(super) async fn fork(
     from: PathBuf,
     to: PathBuf,
     tenant: Option<u64>,
-) -> Result<CellId, Errno> {
+) -> Result<CellId, CellError> {
     fork_from_cell(daemon, &from, &to, tenant).await
 }
 
@@ -2407,7 +2453,7 @@ async fn fork_from_cell(
     from: &Path,
     to: &Path,
     tenant: Option<u64>,
-) -> Result<CellId, Errno> {
+) -> Result<CellId, CellError> {
     let _child = hold_to_fork(daemon, to).await?;
     let key = cell_dir_key(from);
     // A new cell of `tenant`'s, or of the cell's tenant's (TASK-364).
@@ -2416,7 +2462,7 @@ async fn fork_from_cell(
     let tenant = tenant.unwrap_or(from_cell.tenant);
     let was_kept = kept(daemon, &key).is_some();
     match fork_held(daemon, from, to, tenant, &key).await {
-        Err(errno) if was_kept && cell_at_fault(errno) => {
+        Err(err) if was_kept && cell_at_fault(err.errno) => {
             fork_held(daemon, from, to, tenant, &key).await
         }
         forked => forked,
@@ -2430,7 +2476,7 @@ async fn fork_held(
     to: &Path,
     tenant: u64,
     key: &Path,
-) -> Result<CellId, Errno> {
+) -> Result<CellId, CellError> {
     let forking = match kept(daemon, key) {
         Some(kept) => Forked { here: Here::kept(daemon, kept), live: false },
         None => {
@@ -2470,30 +2516,55 @@ async fn fork_held(
     let to = to.to_owned();
     let forked = async {
         cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
-        fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO));
+        fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO.into()));
         if bucket_cell::buggify_fault!("cells::fork_uploaded_err", 0.10) {
-            return Err(Errno::EIO);
+            return Err(Errno::EIO.into());
         }
         let forked = match live {
             true => held.open_cell.fork_quiescent(&to, tenant).await,
             false => held.open_cell.fork(&to, tenant).await,
         };
         let cell =
-            forked.map_err(|err| errno_of(format_args!("forking to {}", to.display()), err))?;
+            forked.map_err(|err| error_of(format_args!("forking to {}", to.display()), err))?;
         // cladefs: the fork made, its reply lost: its caller takes it to have failed.
-        fail::fail_point!("cladefsd::forked", |_| Err(Errno::EIO));
-        Ok(cell)
+        fail::fail_point!("cladefsd::forked", |_| Err(Errno::EIO.into()));
+        Ok::<_, CellError>(cell)
     }
     .await;
     // `forking.here` still holds a clone of `Arc<HeldCell>`, so dropping `held` never closes it;
     // `finish_here` then awaits close while connected or hands last-reference graceful close to a
     // tracked daemon task if the caller disconnected (board 14867, hotbed review 264 #1446).
     drop(held);
-    let forked = finish_here(forking.here, forked).await;
-    if forked.as_ref().is_err_and(|errno| cell_at_fault(*errno)) {
+    let forked = finish_here_detailed(forking.here, forked).await;
+    if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
         let_go_failed(daemon, key, weak).await;
     }
     forked
+}
+
+/// Like [`with_cell`], preserving detailed [`CellError`] reasons for control API calls (board
+/// 14314).
+async fn with_cell_detailed<T>(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    work: impl AsyncFnOnce(&OpenCell) -> Result<T, CellError>,
+) -> Result<T, CellError> {
+    if let Some(open_cell) = open_by_connection(daemon, path) {
+        let done = work(&open_cell).await;
+        if let Err(aborted) = release_or_behind(daemon, open_cell).await {
+            return Err(aborted.into());
+        }
+        return done;
+    }
+    let held = hold(daemon, path).await?;
+    if let Some(open_cell) = held.instance() {
+        let here = Here::of(daemon, open_cell, Some(held));
+        let done = work(&here.held().open_cell).await;
+        return finish_here_detailed(here, done).await;
+    }
+    let here = Here::open(daemon, path, held).await?;
+    let done = work(&here.held().open_cell).await;
+    finish_here_detailed(here, done).await
 }
 
 /// cladefs: awaits `work` with the cell at `path` on `daemon`.
@@ -2502,25 +2573,11 @@ async fn with_cell<T>(
     path: &Path,
     work: impl AsyncFnOnce(&OpenCell) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    if let Some(open_cell) = open_by_connection(daemon, path) {
-        let done = work(&open_cell).await;
-        if let Err(aborted) = release_or_behind(daemon, open_cell).await {
-            return Err(aborted);
-        }
-        return done;
-    }
-    let held = hold(daemon, path).await?;
-    // A cell its connection let go of may live on a while, its last reference dropped on a
-    // blocking thread: worked on as it is, under the hold, never opened a second time beside it,
-    // as sync does (board 2730, board 2922).
-    if let Some(open_cell) = held.instance() {
-        let here = Here::of(daemon, open_cell, Some(held));
-        let done = work(&here.held().open_cell).await;
-        return finish_here(here, done).await;
-    }
-    let here = Here::open(daemon, path, held).await?;
-    let done = work(&here.held().open_cell).await;
-    finish_here(here, done).await
+    with_cell_detailed(daemon, path, async |open_cell| {
+        work(open_cell).await.map_err(CellError::from)
+    })
+    .await
+    .map_err(|err| err.errno)
 }
 
 /// cladefs: makes a version of the cell at `path` on `daemon` ([`OpenCell::make_version`]).
@@ -2528,10 +2585,10 @@ pub(super) async fn make_version(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     keep_last: Option<u32>,
-) -> Result<u64, Errno> {
-    with_cell(daemon, &path, async |open_cell| {
+) -> Result<u64, CellError> {
+    with_cell_detailed(daemon, &path, async |open_cell| {
         let made = open_cell.make_version(keep_last).await;
-        made.map_err(|err| errno_of(format_args!("making a version of {}", path.display()), err))
+        made.map_err(|err| error_of(format_args!("making a version of {}", path.display()), err))
     })
     .await
 }
@@ -2552,11 +2609,11 @@ pub(super) async fn drop_versions(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     ids: BTreeSet<u64>,
-) -> Result<(), Errno> {
-    with_cell(daemon, &path, async |open_cell| {
+) -> Result<(), CellError> {
+    with_cell_detailed(daemon, &path, async |open_cell| {
         let dropped = open_cell.drop_versions(&ids).await;
         dropped
-            .map_err(|err| errno_of(format_args!("dropping versions of {}", path.display()), err))
+            .map_err(|err| error_of(format_args!("dropping versions of {}", path.display()), err))
     })
     .await
 }
@@ -2567,11 +2624,11 @@ pub(super) async fn share_version(
     path: PathBuf,
     id: u64,
     shared: bool,
-) -> Result<(), Errno> {
-    with_cell(daemon, &path, async |open_cell| {
+) -> Result<(), CellError> {
+    with_cell_detailed(daemon, &path, async |open_cell| {
         let shared = open_cell.share_version(id, shared).await;
         shared.map_err(|err| {
-            errno_of(format_args!("sharing version {id} of {}", path.display()), err)
+            error_of(format_args!("sharing version {id} of {}", path.display()), err)
         })
     })
     .await
@@ -2627,7 +2684,7 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 /// directory was already unlinked even when a subsequent parent-directory sync failed (hotbed
 /// review 405 #2474, review 406 #2483).
 pub(super) struct DeleteResult {
-    pub(super) outcome: Result<cladefs_core::host_cell::DeleteOutcome, Errno>,
+    pub(super) outcome: Result<cladefs_core::host_cell::DeleteOutcome, CellError>,
     pub(super) local_removed: bool,
 }
 
@@ -2635,7 +2692,7 @@ pub(super) struct DeleteResult {
 /// bucket ([`OpenCell::delete`], [`bucket_of`]): `EBUSY` while a connection has it open.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    match delete_result(daemon, path).await.outcome? {
+    match delete_result(daemon, path).await.outcome.map_err(|err| err.errno)? {
         cladefs_core::host_cell::DeleteOutcome::Deleted => Ok(()),
         cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata => Err(Errno::ENOENT),
     }
@@ -2647,7 +2704,7 @@ pub(super) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Er
 pub(super) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {
     let bucket = match bucket_of(daemon, &path).await {
         Ok(bucket) => bucket,
-        Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     delete_alone(daemon, path, Some(bucket)).await
 }
@@ -2672,7 +2729,7 @@ async fn bucket_of(
 /// cladefs: deletes this host's kept cell at `path` on `daemon`, leaving its branch in the bucket.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    drop_here_result(daemon, path).await.outcome.map(|_| ())
+    drop_here_result(daemon, path).await.outcome.map(|_| ()).map_err(|err| err.errno)
 }
 
 /// Like [`drop_here`], returning [`DeleteResult`] so callers can clear managed disk-pool indices
@@ -2745,7 +2802,7 @@ async fn delete_alone(
     let (_taking, _held) = loop {
         let child = match peek_ephemeral_child(&path).await {
             Ok(child) => child,
-            Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
         let taking = match child {
             Some(c) => Some(crate::migration::target::taking(daemon, c).await),
@@ -2753,12 +2810,12 @@ async fn delete_alone(
         };
         let held = match hold_alone(daemon, &path).await {
             Ok(held) => held,
-            Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
         match peek_ephemeral_child(&path).await {
             Ok(now) if now == child => break (taking, held),
             Ok(_) => {}
-            Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         }
     };
     let key = cell_dir_key(&path);
@@ -2767,11 +2824,11 @@ async fn delete_alone(
     // (board 5376, board 14975).
     let _deleting = match crate::migration::guard_delete(daemon, &key) {
         Ok(guard) => guard,
-        Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     let _deleting_promote = match crate::promote::guard_delete(daemon, &key) {
         Ok(guard) => guard,
-        Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     // Refuse deleting a cell given up to a live migration, an unaccepted incoming migration
     // (`Migrating::Receiving`), or a cell that already flipped to bucket-backed while
@@ -2805,9 +2862,11 @@ async fn delete_alone(
     })
     .await
     {
-        Ok(true) => return DeleteResult { outcome: Err(Errno::EBUSY), local_removed: false },
+        Ok(true) => {
+            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
+        }
         Ok(false) => {}
-        Err(errno) => return DeleteResult { outcome: Err(errno), local_removed: false },
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
@@ -2824,7 +2883,7 @@ async fn delete_alone(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
     }
-    let outcome = deleted.map_err(|err| errno_of(format_args!("deleting {}", path.display()), err));
+    let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
 }
 
@@ -3034,7 +3093,11 @@ fn check_ephemeral_owned(
 }
 
 /// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`.
-pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Result<(), Errno> {
+pub(super) async fn place(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    token: u64,
+) -> Result<(), CellError> {
     let held = hold_alone(daemon, &path).await?;
     let key = cell_dir_key(&path);
     // Serialize against outgoing migrations and promotions in the same lock order as
@@ -3061,10 +3124,10 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
         }
-        OpenCell::place_on(&host, &path, token)
-            .map_err(|err| errno_of(format_args!("placing {}", path.display()), err))
+        Ok(OpenCell::place_on(&host, &path, token)
+            .map_err(|err| error_of(format_args!("placing {}", path.display()), err)))
     })
-    .await
+    .await?
 }
 
 /// Makes the cell at `path` on `daemon` a public base.

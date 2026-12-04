@@ -53,7 +53,7 @@ fn place_refuses_promoting_marker_with_ebusy() {
     let eph_store_before = std::fs::read(eph_path.join(local_cell::DESCRIPTION)).unwrap();
 
     assert_eq!(
-        control(crate::cells::place(&daemon, eph_path.clone(), 42)),
+        control(crate::cells::place(&daemon, eph_path.clone(), 42)).map_err(|e| e.errno),
         Err(Errno::EBUSY),
         "PlaceCell must return EBUSY when ephemeral cell carries PROMOTING_MARKER"
     );
@@ -71,7 +71,7 @@ fn place_refuses_promoting_marker_with_ebusy() {
     let bucket_store_before = std::fs::read(bucket_path.join(local_cell::DESCRIPTION)).unwrap();
 
     assert_eq!(
-        control(crate::cells::place(&daemon, bucket_path.clone(), 42)),
+        control(crate::cells::place(&daemon, bucket_path.clone(), 42)).map_err(|e| e.errno),
         Err(Errno::EBUSY),
         "PlaceCell must return EBUSY when bucket-backed cell carries PROMOTING_MARKER"
     );
@@ -100,7 +100,7 @@ fn place_refuses_active_promotion_and_migration_guards_with_ebusy() {
     {
         let _promo_guard = crate::promote::guard_delete(&daemon, &key).unwrap();
         assert_eq!(
-            control(crate::cells::place(&daemon, cell_path.clone(), 11)),
+            control(crate::cells::place(&daemon, cell_path.clone(), 11)).map_err(|e| e.errno),
             Err(Errno::EBUSY),
             "PlaceCell must return EBUSY while a promotion guard is active"
         );
@@ -115,7 +115,7 @@ fn place_refuses_active_promotion_and_migration_guards_with_ebusy() {
     {
         let _mig_guard = crate::migration::guard_delete(&daemon, &key).unwrap();
         assert_eq!(
-            control(crate::cells::place(&daemon, cell_path.clone(), 11)),
+            control(crate::cells::place(&daemon, cell_path.clone(), 11)).map_err(|e| e.errno),
             Err(Errno::EBUSY),
             "PlaceCell must return EBUSY while an outgoing migration guard is active"
         );
@@ -146,7 +146,7 @@ fn place_refuses_unmade_directory_with_enoent() {
     let store_before = std::fs::read(unmade_path.join(local_cell::DESCRIPTION)).unwrap();
 
     assert_eq!(
-        control(crate::cells::place(&daemon, unmade_path.clone(), 99)),
+        control(crate::cells::place(&daemon, unmade_path.clone(), 99)).map_err(|e| e.errno),
         Err(Errno::ENOENT),
         "PlaceCell must return ENOENT for an unmade directory carrying a store file"
     );
@@ -165,7 +165,7 @@ fn place_refuses_unmade_directory_with_enoent() {
     let left_before = std::fs::read(left_unmade_path.join(local_cell::DESCRIPTION)).unwrap();
 
     assert_eq!(
-        control(crate::cells::place(&daemon, left_unmade_path.clone(), 99)),
+        control(crate::cells::place(&daemon, left_unmade_path.clone(), 99)).map_err(|e| e.errno),
         Err(Errno::ENOENT),
         "PlaceCell must return ENOENT for a left_unmade directory"
     );
@@ -173,7 +173,10 @@ fn place_refuses_unmade_directory_with_enoent() {
 
     // 3. Nonexistent path.
     let missing_path = dir.path().join("missing");
-    assert_eq!(control(crate::cells::place(&daemon, missing_path, 99)), Err(Errno::ENOENT));
+    assert_eq!(
+        control(crate::cells::place(&daemon, missing_path, 99)).map_err(|e| e.errno),
+        Err(Errno::ENOENT)
+    );
 }
 
 /// Board 15726: `PlaceCell` rejects owned ephemeral cells with `ENOTSUP` so it never writes a
@@ -191,7 +194,7 @@ fn place_refuses_ephemeral_cell_with_enotsup() {
     let store_before = std::fs::read(eph_path.join(local_cell::DESCRIPTION)).unwrap();
 
     assert_eq!(
-        control(crate::cells::place(&daemon, eph_path.clone(), 77)),
+        control(crate::cells::place(&daemon, eph_path.clone(), 77)).map_err(|e| e.errno),
         Err(Errno::ENOTSUP),
         "PlaceCell must refuse owned ephemeral cells with ENOTSUP"
     );

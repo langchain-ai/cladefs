@@ -263,6 +263,18 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap_err();
     assert_eq!(bad.code(), tonic::Code::InvalidArgument);
 
+    // 5b. Importing a nonexistent OCI image reference fails with the daemon's human-readable
+    //     reason in cladefsctl's stderr rather than a bare errno (board 14314).
+    let (ok, _out, err) = cladefsctl(
+        &control,
+        &["import", "--fs", "ext4", "16777216", layout.to_str().unwrap(), "x:1"],
+    );
+    assert!(!ok, "importing missing reference x:1 must fail");
+    assert!(
+        err.contains(r#"no image is named "x:1""#),
+        "cladefsctl import stderr must carry the daemon's reason, got: {err}"
+    );
+
     // 6. Opening a `Kind::Disk` cell with a mismatched kind (`open_memory`) is refused with EINVAL.
     let wrong_kind = cladefs::DaemonConnection::connect(&daemon.vms)
         .unwrap()

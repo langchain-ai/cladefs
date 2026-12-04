@@ -1097,6 +1097,9 @@ pub enum Told {
     /// second stage and snapshot them for a `F_DAX` + `F_DISK` commit, answering with
     /// [`Made::DiskDirtyAck`] for `id`.
     DiskDirty { id: u64 },
+    /// cladefs: [`REFUSED`]: the daemon refused the connection before serving it, saying why
+    /// (board 13873).
+    Refused { reason: String },
 }
 
 impl Told {
@@ -1127,6 +1130,16 @@ impl Told {
                 Vec::new(),
             ),
             Told::DiskDirty { id } => (Header::new(DISK_DIRTY, *id), Vec::new()),
+            Told::Refused { reason } => {
+                let mut end = reason.len().min(MAX_REFUSED_REASON);
+                while end > 0 && !reason.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let payload = reason.as_bytes()[..end].to_vec();
+                let mut header = Header::new(REFUSED, 0);
+                header.len = payload.len() as u64;
+                (header, payload)
+            }
         }
     }
 
@@ -1193,6 +1206,15 @@ impl Told {
                 known(0)?;
                 header.decode_empty()?;
                 Ok(Told::DiskDirty { id })
+            }
+            REFUSED => {
+                if id != 0 || payload.is_empty() || payload.len() > MAX_REFUSED_REASON {
+                    return Err(Errno::EINVAL);
+                }
+                known(0)?;
+                header.decode_empty()?;
+                let reason = std::str::from_utf8(payload).map_err(|_| Errno::EINVAL)?.to_owned();
+                Ok(Told::Refused { reason })
             }
             _ => Stage::decode(header, payload).map(Told::Stage),
         }
@@ -2301,6 +2323,7 @@ mod tests {
             Told::Resized { id: 1, capacity: 4096, took: false },
             Told::MakePrivate { id: 1, offset: 4096, len: 8192 },
             Told::Prefault { offset: 4096, len: 8192 },
+            Told::Refused { reason: "connection limit reached".into() },
         ]);
         for told in told {
             let (header, payload) = told.encode();
@@ -2816,6 +2839,22 @@ mod tests {
         assert!(disk_dirty_payload.is_empty());
         assert_eq!(Told::decode(&disk_dirty, &disk_dirty_payload), Ok(Told::DiskDirty { id: 11 }));
         assert_eq!(Told::decode(&Header::new(DISK_DIRTY, 0), &[]), Err(Errno::EINVAL));
+        let (refused, refused_payload) = Told::Refused { reason: "busy".into() }.encode();
+        assert_eq!(
+            Told::decode(&refused, &refused_payload),
+            Ok(Told::Refused { reason: "busy".into() })
+        );
+        assert_eq!(Told::decode(&Header::new(REFUSED, 0), &[]), Err(Errno::EINVAL));
+        let mut bad_id = refused;
+        bad_id.id = 1;
+        assert_eq!(Told::decode(&bad_id, &refused_payload), Err(Errno::EINVAL));
+        let mut bad_utf8 = Header::new(REFUSED, 0);
+        bad_utf8.len = 2;
+        assert_eq!(Told::decode(&bad_utf8, &[0xff, 0xfe]), Err(Errno::EINVAL));
+        let oversize = vec![b'a'; MAX_REFUSED_REASON + 1];
+        let mut bad_len = Header::new(REFUSED, 0);
+        bad_len.len = oversize.len() as u64;
+        assert_eq!(Told::decode(&bad_len, &oversize), Err(Errno::EINVAL));
         let (disk_clean, _) = Made::DiskDirtyAck { id: 11, status: Ok(0) }.encode();
         assert_eq!(
             Made::decode(&Message { header: disk_clean, payload: vec![], fds: vec![] }),
@@ -2878,6 +2917,7 @@ mod tests {
                 Told::MakePrivate { id: nonzero_id, offset: priv_offset, len: priv_len },
                 Told::Prefault { offset: priv_offset, len: priv_len },
                 Told::DiskDirty { id: nonzero_id },
+                Told::Refused { reason: "the daemon serves 10 of 10".into() },
             ]);
             for told in told {
                 let (h, p) = told.encode();
@@ -3115,7 +3155,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (34, 0x21d5_0725_ae19_33b9);
+        const WIRE: (u64, u64) = (35, 0x20c6_e1e4_41e9_6bad);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),
@@ -3189,6 +3229,7 @@ mod tests {
             Told::MakePrivate { id: 3, offset: 4096, len: 8192 },
             Told::Prefault { offset: 4096, len: 8192 },
             Told::DiskDirty { id: 5 },
+            Told::Refused { reason: "full".into() },
         ]);
         for told in told {
             let (h, p) = told.encode();

@@ -3415,16 +3415,31 @@ fn a_tenants_cells_files_leave_another_tenant_room() {
     };
     // Mallory's, until one is refused, or fails for want of files.
     let mut mallorys_clients = Vec::new();
+    let mut refused_error = None;
     for n in 0..TRIES {
         let opened =
             CellClient::connect(&mallory_socket, mallorys.join(format!("{n}")), CELL_BYTES);
-        let Ok(client) = opened else { break };
+        let client = match opened {
+            Ok(client) => client,
+            Err(err) => {
+                refused_error = Some(format!("{err:#}"));
+                break;
+            }
+        };
         let written = write_extents(&client);
         mallorys_clients.push(client);
         if written.is_err() {
             break;
         }
     }
+    let refused_msg = refused_error.expect("mallory must hit the connection refusal cap");
+    assert!(
+        refused_msg.contains("opening cell ")
+            && refused_msg.contains("the extent daemon refused the connection: ")
+            && refused_msg.contains("the daemon serves "),
+        "board 13873: refused connection error must name the cell and refusal reason, got: \
+         {refused_msg}"
+    );
     assert!(mallory.connections() > KEPT, "{} of mallory's served", mallory.connections());
     assert!(mallorys_clients.len() < TRIES, "every one of mallory's {TRIES} served");
     let alice = CellClient::connect(&alice_socket, alices.join("store"), CELL_BYTES);

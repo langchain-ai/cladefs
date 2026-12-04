@@ -629,7 +629,7 @@ const _: () = {
 /// synchronously on cell release, and [`GUEST_STREAM_NO_RESTORE`] resets a restored pmem window
 /// instead of replaying an older memory-cell window record so the VMM can install migration
 /// mappings via [`MAP`].
-pub const VERSION: u64 = 34;
+pub const VERSION: u64 = 35;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -937,6 +937,12 @@ pub const PREFAULT: u32 = 113;
 /// second stage and snapshot their bytes for a `F_DAX` + `F_DISK` commit: `id` is non-zero and
 /// echoed back in [`DISK_DIRTY_ACK`].
 pub const DISK_DIRTY: u32 = 114;
+/// cladefs: sent by the daemon before closing a refused connection, carrying a bounded UTF-8
+/// explanation in the payload (`id == 0`, `flags == 0`, at most [`MAX_REFUSED_REASON`] bytes;
+/// board 13873).
+pub const REFUSED: u32 = 115;
+/// Maximum UTF-8 byte length of a [`REFUSED`] reason payload (board 13873).
+pub const MAX_REFUSED_REASON: usize = 1024;
 // 107 asked the guest to seal, writable DAX's (TASK-153.15), not reused.
 /// A stage operation the daemon waits for the VM process to acknowledge ([`ACK`]), as it must for
 /// one that takes access to a page away, before it frees the page or shares it.
@@ -1547,6 +1553,32 @@ fn write_all(stream: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
 /// Sends what of `bytes` one `sendmsg` does, with `fds`: how many bytes it sent, at least one.
 fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
     send_parts(stream, &[bytes], fds)
+}
+
+/// Best-effort, non-blocking write of one small header + payload frame onto `stream` before
+/// closing it (used for [`REFUSED`] notices on rejected connections so hostile or stalled peers
+/// never block the accept loop; board 13873).
+pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
+    header.len = payload.len() as u64;
+    header.fds = 0;
+    let _ = stream.set_nonblocking(true);
+    #[cfg(not(madsim))]
+    {
+        if no_sigpipe(stream).is_err() {
+            return;
+        }
+        let header_bytes = header.as_bytes();
+        let parts: &[&[u8]] =
+            if payload.is_empty() { &[header_bytes] } else { &[header_bytes, payload] };
+        let _ = send_parts(stream, parts, &[]);
+    }
+    #[cfg(madsim)]
+    {
+        let header_bytes = header.as_bytes();
+        let parts: &[&[u8]] =
+            if payload.is_empty() { &[header_bytes] } else { &[header_bytes, payload] };
+        let _ = stream.send_parts(parts, &[]);
+    }
 }
 
 /// Sends what of `parts`, in order, one `sendmsg` does, with `fds`: how many bytes it sent, at

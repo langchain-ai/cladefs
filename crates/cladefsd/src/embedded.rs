@@ -33,8 +33,87 @@ pub use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::Writer;
 use cladefs_core::pages::Arena;
 use cladefs_core::{CellId, Errno, OpenCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+/// Conservative FD headroom required per embedded cell opening before consulting the live process
+/// FD count (board 13871): an embedded SQLite cell uses ~5-8 FDs (directory handle, flock, open
+/// segment raw+log, framing), so reserving 16 FDs per cell lets a 65,536-FD daemon admit thousands
+/// of embedded SQLite cells via the O(1) fast path and up to 75% of `RLIMIT_NOFILE` under live
+/// accounting without risking `EMFILE` for existing cells or daemon sockets.
+#[cfg(not(madsim))]
+const EMBEDDED_CELL_FDS: usize = 16;
+
+/// Concurrent in-flight embedded cell opens on this process, used so a parallel burst near
+/// `RLIMIT_NOFILE` cannot overshoot the reserved 25% FD headroom (board 13871).
+#[cfg(not(madsim))]
+static EMBEDDED_OPENING: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(madsim))]
+struct OpeningGuard;
+
+#[cfg(not(madsim))]
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        EMBEDDED_OPENING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Counts open file descriptors in this process from `/proc/self/fd` (Linux) or `/dev/fd` (macOS).
+#[cfg(not(madsim))]
+fn count_open_fds() -> Result<usize, Errno> {
+    let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.count()),
+        Err(err) if err.raw_os_error() == Some(libc::EMFILE) => Err(Errno::EMFILE),
+        Err(err) => {
+            log::warn!("cladefsd: reading {dir} for FD admission: {err}");
+            Err(Errno::EMFILE)
+        }
+    }
+}
+
+/// Admits one embedded cell opening if the process retains at least 25% of `RLIMIT_NOFILE`
+/// headroom for daemon sockets, bucket clients, and already-open cells (board 13871).
+#[cfg(not(madsim))]
+fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: Reads the process's open-file soft limit into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        let err = std::io::Error::last_os_error();
+        log::error!("cladefsd: reading RLIMIT_NOFILE for embedded cell: {err}");
+        return Err(Errno::EMFILE);
+    }
+    let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::AcqRel) + 1;
+    let guard = OpeningGuard;
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return Ok(guard);
+    }
+    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    let budget = files.saturating_sub(files / 4);
+    // O(1) fast path while worst-case static estimate stays safely inside `budget`.
+    let embedded_now = daemon.embedded_work.count();
+    let conn_now = daemon.connections_work.count();
+    let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+    let own = usize::try_from(crate::OWN_OPEN_FILES).unwrap_or(usize::MAX);
+    let conservative = own
+        .saturating_add(conn_now.saturating_mul(per_conn))
+        .saturating_add(embedded_now.saturating_add(in_flight).saturating_mul(EMBEDDED_CELL_FDS));
+    if conservative <= budget {
+        return Ok(guard);
+    }
+    // Near the limit: measure actual open FDs plus in-flight opens against the 75% budget.
+    let open = count_open_fds()?;
+    let needed = open.saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS));
+    if needed > budget {
+        log::warn!(
+            "cladefsd: refusing embedded cell opening: {open} open FDs (+ {in_flight} opening) \
+             would exceed {budget} of {files} RLIMIT_NOFILE"
+        );
+        return Err(Errno::EMFILE);
+    }
+    Ok(guard)
+}
 
 /// A cell open in the daemon's process. See the module docs.
 pub struct EmbeddedCell {
@@ -248,6 +327,8 @@ async fn embed(
     new: Option<cells::New>,
     arena: Arc<Arena>,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
+    #[cfg(not(madsim))]
+    let _fd_guard = admit_embedded_fds(daemon)?;
     // cladefs: none while the daemon drains, as no connection is taken then (board 13909).
     let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
     let embedded = Arc::new(EmbeddedCell {
