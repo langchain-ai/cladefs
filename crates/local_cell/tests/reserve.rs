@@ -489,3 +489,84 @@ async fn grant_free_kept_churn_respects_allowance() {
         }
     }
 }
+
+/// board 14993 (AC #1): `Footprint` counts a `Dir::replace`'s new file alongside the existing file
+/// while both exist so `take_peak` measures the transient copy.
+#[test]
+fn replace_counts_old_and_new_files_together_in_peak() {
+    use local_cell::Dir as _;
+
+    let dir = MemDir::new();
+    let footprint = dir.footprint();
+    let old = vec![0x11u8; 64 << 10];
+    let new = vec![0x22u8; 96 << 10];
+    dir.replace("table", &old).unwrap();
+    let before = footprint.bytes();
+    assert_eq!(before, 64 << 10);
+    footprint.take_peak();
+
+    dir.replace("table", &new).unwrap();
+    let peak = footprint.take_peak();
+    assert_eq!(
+        peak,
+        (64 << 10) + (96 << 10),
+        "replace peak must include both old (64 KiB) and new (96 KiB) files together"
+    );
+    assert_eq!(footprint.bytes(), 96 << 10);
+}
+
+/// board 14993 (AC #2): an ephemeral cell with many small extents grows `local-checkpoint` well
+/// past `RESERVE_PER_STORE`; rewriting it whole through `Dir::replace` stays within its footprint
+/// reserve both when accumulating uncovered segments and when rewriting an already-large table.
+#[tokio::test(flavor = "multi_thread")]
+async fn ephemeral_checkpoint_rewrite_with_many_small_extents_stays_within_reserve() {
+    let dir = MemDir::new();
+    let cell = new_cell(&dir, Kept::Ephemeral);
+    let footprint = dir.footprint();
+
+    // Write 7,000 distinct 4 KiB extents with high-entropy sequence numbers so the compressed
+    // `local-checkpoint` table exceeds `RESERVE_PER_STORE` (64 KiB).
+    let mut count = 1u64;
+    let next_seq = |n: u64| n.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0x7fff_ffff_ffff_ffff;
+    for batch in 0..14 {
+        for _ in 0..500 {
+            let seq = next_seq(count);
+            let block = [count as u8; BLOCK as usize];
+            cell.write(ExtentId::new(CELL.id, seq), 0, &block).await.unwrap();
+            count += 1;
+            if count.is_multiple_of(64) {
+                cell.commit(None).await.unwrap();
+            }
+        }
+        cell.commit(None).await.unwrap();
+        cell.close_segment().unwrap();
+        cell.commit(None).await.unwrap();
+        cell.wait_framed().await.unwrap();
+        cell.flush().await.unwrap();
+        // Raw files are gone (`unframed == 0`, `open == 0`), leaving only the checkpoint rewrite.
+        let reserved = footprint.reserved();
+        let grew = drain(&cell, &dir).await;
+        assert!(
+            grew <= reserved,
+            "batch {batch}: checkpoint rewrite peak grew {grew} > reserved {reserved}"
+        );
+    }
+
+    // One more small commit + checkpoint rewrites the already-large (> 64 KiB) table whole while
+    // both old and new files exist on disk: peak must exceed RESERVE_PER_STORE and stay within
+    // reserve.
+    cell.write(ExtentId::new(CELL.id, next_seq(count)), 0, &[0x5a; BLOCK as usize]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    cell.close_segment().unwrap();
+    cell.commit(None).await.unwrap();
+    cell.wait_framed().await.unwrap();
+    cell.flush().await.unwrap();
+    let reserved = footprint.reserved();
+    let grew = drain(&cell, &dir).await;
+    assert!(
+        grew > bucket_cell::host_disk::RESERVE_PER_STORE,
+        "expected large table rewrite peak ({grew}) to exceed RESERVE_PER_STORE ({})",
+        bucket_cell::host_disk::RESERVE_PER_STORE,
+    );
+    assert!(grew <= reserved, "final large checkpoint rewrite grew {grew} > reserved {reserved}");
+}

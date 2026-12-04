@@ -79,6 +79,9 @@ struct Opened {
     files: HashMap<String, Arc<FileLen>>,
     /// Its directories, by path.
     dirs: BTreeSet<String>,
+    /// An in-flight `Dir::replace` temporary file counted alongside the old file until committed or
+    /// dropped (board 14993).
+    staged: Option<Arc<FileLen>>,
     /// Whether its cell directory went while it was open, which counted it closed.
     forgotten: bool,
 }
@@ -96,6 +99,7 @@ impl Footprint {
                 allotment: None,
                 reserve: Reserve::BUCKET,
                 unflushed: 0,
+                checkpoint: 0,
             }),
             opened: Mutex::default(),
             replacing: Mutex::new(()),
@@ -165,6 +169,18 @@ impl Footprint {
         self.counted(&charging, |_| {});
     }
 
+    /// Sets the reserve held for an ephemeral cell's next local checkpoint rewrite (board 14993):
+    /// the transient `.new` copy written alongside the existing `local-checkpoint` file plus
+    /// entries and frees from uncovered segments.
+    pub(crate) fn set_checkpoint(&self, bytes: u64) {
+        let mut charging = self.charging.lock().unwrap();
+        if charging.checkpoint == bytes {
+            return;
+        }
+        charging.checkpoint = bytes;
+        self.counted(&charging, |_| {});
+    }
+
     /// The allotment it is in, if any is.
     pub fn allotment(&self) -> Option<Arc<Allotment>> {
         self.charging.lock().unwrap().allotment.clone()
@@ -204,7 +220,7 @@ impl Footprint {
         each(&change);
         let was = self.tally.reserve();
         let counts = (self.tally.unframed(), self.tally.open(), charging.unflushed);
-        let now = charging.reserve.of_counts(counts);
+        let now = charging.reserve.of_counts(counts).saturating_add(charging.checkpoint);
         if now != was {
             each(&|tally| tally.reserving(was, now));
         }
@@ -374,6 +390,9 @@ impl Footprint {
             for file in opened.files.values() {
                 file.forgotten();
             }
+            if let Some(staged) = opened.staged.take() {
+                staged.forgotten();
+            }
             let (files, dirs) = self.found(found);
             opened.files = files;
             opened.dirs = dirs;
@@ -459,9 +478,10 @@ impl Footprint {
         if opened.openings == 0 {
             opened.files.clear();
             opened.dirs.clear();
-            // Closed, no flush of its is to come.
+            // Closed, no flush or checkpoint of its is to come.
             let mut charging = self.charging.lock().unwrap();
             charging.unflushed = 0;
+            charging.checkpoint = 0;
             match opened.forgotten {
                 true => self.counted(&charging, |_| {}),
                 false => self.counted(&charging, |tally| tally.cell(false)),
@@ -474,6 +494,9 @@ impl Footprint {
         let mut opened = self.opened.lock().unwrap();
         for file in std::mem::take(&mut opened.files).into_values() {
             file.forgotten();
+        }
+        if let Some(staged) = opened.staged.take() {
+            staged.forgotten();
         }
         opened.dirs.clear();
         self.reframe(self.unframed(), false);
@@ -488,6 +511,7 @@ impl Footprint {
         // outliving `forget()` can never permanently leak tenant or global quota (board 15063).
         let mut charging = self.charging.lock().unwrap();
         charging.unflushed = 0;
+        charging.checkpoint = 0;
         self.counted(&charging, |_| {});
         if let Some(allotment) = charging.allotment.take() {
             let pledged = self.tally.pledged();
@@ -554,6 +578,42 @@ impl Footprint {
         }
     }
 
+    /// Counts a replacement file of `len` bytes alongside the existing file at `path` before
+    /// `Dir::replace` runs, so both `take_peak` and live admission observe old + new on disk
+    /// together (board 14993).
+    pub(crate) fn stage_replace(self: &Arc<Self>, path: &str, len: u64) -> StagedReplace {
+        let unframed = unframed_path(path);
+        let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
+        let mut opened = self.opened.lock().unwrap();
+        if !opened.forgotten {
+            file.renamed(self, 1, unframed);
+            file.grow(self, len);
+            opened.staged = Some(file.clone());
+        }
+        StagedReplace { footprint: self.clone(), file: Some(file), len, unframed }
+    }
+
+    /// Commits a previously staged replacement at `path`, uncounting the old file and installing
+    /// the already-counted replacement under `path` (board 14993).
+    pub(crate) fn commit_replace(&self, path: &str, mut staged: StagedReplace) {
+        if let Some(file) = staged.file.take() {
+            let mut opened = self.opened.lock().unwrap();
+            opened.staged = None;
+            if !opened.forgotten {
+                if file.is_counted() {
+                    self.unname(&mut opened, path);
+                    let prev = opened.files.insert(path.to_owned(), file);
+                    debug_assert!(prev.is_none(), "{path} named twice");
+                } else {
+                    // `taken()` relisted while `dir.replace` ran and forgot `staged`; reconcile
+                    // `path` cleanly to the committed replacement length.
+                    drop(opened);
+                    self.replaced(path, staged.len);
+                }
+            }
+        }
+    }
+
     /// The file at `path` replaced by one of `len` bytes.
     pub(crate) fn replaced(&self, path: &str, len: u64) {
         let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
@@ -604,6 +664,29 @@ impl Footprint {
     }
 }
 
+/// A replacement file staged for `Dir::replace` while both old and new files exist on disk
+/// (board 14993). Dropping it without [`Footprint::commit_replace`] discharges its staged bytes.
+pub(crate) struct StagedReplace {
+    footprint: Arc<Footprint>,
+    file: Option<Arc<FileLen>>,
+    len: u64,
+    unframed: bool,
+}
+
+impl Drop for StagedReplace {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let mut opened = self.footprint.opened.lock().unwrap();
+            if opened.staged.as_ref().is_some_and(|staged| Arc::ptr_eq(staged, &file)) {
+                opened.staged = None;
+            }
+            if file.is_counted() {
+                file.renamed(&self.footprint, -1, self.unframed);
+            }
+        }
+    }
+}
+
 /// A footprint's allotment, its reserve's rule, and what its reserve counts beside its tally:
 /// which its counts change under.
 struct Charging {
@@ -612,6 +695,9 @@ struct Charging {
     /// The bytes the commits whose flush is still to come sealed, which that flush may hold in its
     /// log's records ([`Footprint::unflushed`]).
     unflushed: u64,
+    /// What an ephemeral cell's next local checkpoint rewrite may add transiently while both old
+    /// and new `local-checkpoint` files exist on disk ([`Footprint::set_checkpoint`], board 14993).
+    checkpoint: u64,
 }
 
 /// What a cell's own work, never refused, may still add to its directory for what its guest wrote
@@ -1264,6 +1350,11 @@ impl FileLen {
     fn forgotten(&self) {
         let mut state = self.state.lock().unwrap();
         (state.names, state.open_names) = (0, 0);
+    }
+
+    /// Whether this file is still actively counted under a name (not forgotten by `forget`/`taken`).
+    fn is_counted(&self) -> bool {
+        self.state.lock().unwrap().counted()
     }
 
     /// It has `names` names more (or fewer), `open` of them under `open-*` if so: counted or

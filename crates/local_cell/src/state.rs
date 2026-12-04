@@ -82,6 +82,9 @@ pub(crate) struct State<F> {
     /// cladefs: what its guest was granted to hold, if anything: writes within it are never refused
     /// for room (board 14982).
     pub granted: Option<Granted>,
+    /// Counted on-disk size of an ephemeral cell's current `local-checkpoint` file, used to
+    /// reserve its transient rewrite copy (board 14993); 0 for bucket-kept cells.
+    pub checkpoint_bytes: u64,
     /// cladefs: the cell as the replay of its footers has it, from its opening on, in the builds
     /// of the tests ([`Replay`], TASK-165.9).
     #[cfg(any(test, feature = "audit"))]
@@ -1173,6 +1176,11 @@ impl<F> Uncommitted<F> {
     /// is the cell's, not the guest's, and a version's commit records it.
     pub fn is_quiet(&self) -> bool {
         self.open.is_empty() && self.changes.is_empty()
+    }
+
+    /// How many frees are staged in `changes` waiting for the next commit (board 14993).
+    pub(crate) fn freed_count(&self) -> usize {
+        self.changes.iter().filter(|change| matches!(change, Change::Free(_))).count()
     }
 
     /// cladefs: whether nothing changed since the last commit: no extent open, no free.

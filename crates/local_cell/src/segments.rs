@@ -908,6 +908,30 @@ impl<F: File> Segments<F> {
             + self.full.first().map_or(0, |&first| self.full_window(first).sealed_bytes)
     }
 
+    /// Upper bound on bytes that commits folded into the currently open and full (not yet
+    /// enqueued) segments can add to an ephemeral cell's next `local-checkpoint` rewrite
+    /// (board 14993).
+    pub fn pending_checkpoint_growth(&self) -> u64 {
+        let of_window = |window: &Window| -> u64 {
+            let extents = (window.sealed.len() as u64)
+                .saturating_add(window.continued.as_ref().map_or(0, |c| c.extents.len() as u64));
+            let frees = window.frees.len() as u64;
+            let root = window.root.as_ref().map_or(0, |r| r.len() as u64);
+            if extents == 0 && frees == 0 && root == 0 {
+                return 0;
+            }
+            crate::wal::CHECKPOINT_SEGMENT_BOUND
+                .saturating_add(extents.saturating_mul(crate::wal::CHECKPOINT_ENTRY_BOUND))
+                .saturating_add(frees.saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND))
+                .saturating_add(root)
+        };
+        let mut total = of_window(&self.window);
+        for &number in &self.full {
+            total = total.saturating_add(of_window(self.full_window(number)));
+        }
+        total
+    }
+
     /// Records commit `epoch`, which changed `changes`, and set its root and the cell's
     /// capacity, if it set them, `extents` the cell's extents as of it, its extents sealed in
     /// the open segment or in files of their own, `next_sequence` the cell's next sequence

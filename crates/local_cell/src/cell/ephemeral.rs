@@ -451,30 +451,43 @@ impl LocalCheckpoint {
         Self::read_under(dir, &extent_frame::NoKeys)
     }
 
+    /// The local checkpoint in `dir`, authenticated under `keys`, together with its encoded byte
+    /// length on disk (board 14993).
+    pub(crate) fn read_under_sized<D: Dir>(
+        dir: &D,
+        keys: &dyn extent_frame::Keys,
+    ) -> Result<(Self, u64), Error> {
+        let file = dir
+            .open(LOCAL_CHECKPOINT, false)
+            .context("opening an ephemeral cell's local checkpoint")?;
+        let bytes = read_file(&file, crate::MAX_LOCAL_CHECKPOINT_BYTES)?;
+        let len = bytes.len() as u64;
+        Ok((Self::decode(&bytes, keys)?, len))
+    }
+
     /// The local checkpoint in `dir`, authenticated under `keys`.
     pub(crate) fn read_under<D: Dir>(
         dir: &D,
         keys: &dyn extent_frame::Keys,
     ) -> Result<Self, Error> {
-        let file = dir
-            .open(LOCAL_CHECKPOINT, false)
-            .context("opening an ephemeral cell's local checkpoint")?;
-        Self::decode(&read_file(&file, crate::MAX_LOCAL_CHECKPOINT_BYTES)?, keys)
+        Self::read_under_sized(dir, keys).map(|(checkpoint, _)| checkpoint)
     }
 
-    /// Writes it in `dir`, whole, durably, authenticated under `encrypting`, over the one there.
+    /// Writes it in `dir`, whole, durably, authenticated under `encrypting`, over the one there,
+    /// returning the written encoded byte length (board 14993).
     pub(crate) fn write<D: Dir>(
         &self,
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let bucket_format = super::bucket_layout_format(dir.host(), None);
         let dir_format = crate::layout::format_for_dir(dir);
         let encoded = self.try_encode_as(encrypting, bucket_format, dir_format)?;
+        let len = encoded.len() as u64;
         dir.replace(LOCAL_CHECKPOINT, &encoded)
             .context("writing an ephemeral cell's local checkpoint")?;
         dir.sync_dir("").context("syncing an ephemeral cell's local checkpoint")?;
-        Ok(())
+        Ok(len)
     }
 }
 
@@ -682,7 +695,9 @@ impl<D: Dir> Recovering<D> {
         options.large_extent = u64::MAX;
         let EphemeralOpening { parent, keys, cache, held } = opening;
         // Authenticate the local checkpoint under the cell's own DEK.
-        let checkpoint = LocalCheckpoint::read_under(&*dir, &keys.of(cell.id))?;
+        let (checkpoint, checkpoint_len) =
+            LocalCheckpoint::read_under_sized(&*dir, &keys.of(cell.id))?;
+        let checkpoint_bytes = bucket_cell::host_disk::counted(checkpoint_len);
         ensure!(
             checkpoint.parent.is_some() == parent.is_some(),
             "ephemeral cell {cell} parent mismatch: checkpoint has {:?}, opening gave {}",
@@ -929,6 +944,7 @@ impl<D: Dir> Recovering<D> {
             held,
             keys,
             ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched, pending_unlinks)),
+            checkpoint_bytes,
             bucket_storage,
         };
         Ok(LocalCell::assemble(
@@ -1490,7 +1506,9 @@ impl<D: Dir> LocalCell<D> {
         let punch_list: Vec<(u64, u64, u64)> = next_unpunched.iter().copied().collect();
 
         // All covered segments are already framed durably in `segments/<cell>/<n>`.
-        ephemeral.local_checkpoint(punch_list).write(&*self.dir, self.keys.try_encrypting()?)?;
+        let written_checkpoint_len = ephemeral
+            .local_checkpoint(punch_list)
+            .write(&*self.dir, self.keys.try_encrypting()?)?;
         ephemeral.unpunched = next_unpunched;
         if !consumed_punched.is_empty() {
             let mut punched =
@@ -1521,6 +1539,8 @@ impl<D: Dir> LocalCell<D> {
                 }
             }
             state.trim_kept(state.epoch);
+            state.checkpoint_bytes = bucket_cell::host_disk::counted(written_checkpoint_len);
+            self.update_ephemeral_checkpoint_reserve(state);
             let reaped = state.segments.reap();
             let punches = state.segments.take_punches();
             let raw = state.segments.raw(durable);

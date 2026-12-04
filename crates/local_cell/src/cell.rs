@@ -1600,6 +1600,7 @@ impl<D: Dir> Recovering<D> {
             held,
             keys,
             ephemeral: None,
+            checkpoint_bytes: 0,
             bucket_storage,
         };
         Ok(LocalCell::assemble(
@@ -1634,6 +1635,7 @@ struct Assembled<D: Dir> {
     held: Option<Arc<HeldParts>>,
     keys: Arc<Ring>,
     ephemeral: Option<ephemeral::Ephemeral>,
+    checkpoint_bytes: u64,
     bucket_storage: Option<u32>,
 }
 
@@ -1671,15 +1673,23 @@ impl<D: Dir> LocalCell<D> {
             held,
             keys,
             ephemeral,
+            checkpoint_bytes,
             bucket_storage,
         } = assembled;
         // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
-        // is ephemeral (doc-22, board 14868).
+        // is ephemeral (doc-22, board 14868), plus its local checkpoint rewrite (board 14993).
         if let Some(footprint) = dir.footprint() {
             footprint.set_reserve(match ephemeral.is_some() {
                 true => crate::footprint::Reserve::ephemeral(options.held_most),
                 false => crate::footprint::Reserve::bucket(options.held_most),
             });
+            if ephemeral.is_some() {
+                let growth =
+                    queue.checkpoint_growth().saturating_add(segments.pending_checkpoint_growth());
+                footprint.set_checkpoint(bucket_cell::host_disk::counted(
+                    checkpoint_bytes.saturating_add(growth),
+                ));
+            }
         }
         let mut uncommitted = Uncommitted::default();
         // cladefs: a cell saying no capacity has the cell's, which its next commit sets in it
@@ -1732,6 +1742,7 @@ impl<D: Dir> LocalCell<D> {
                     deferred: Vec::new(),
                     framing: Framing::default(),
                     granted: None,
+                    checkpoint_bytes,
                     #[cfg(any(test, feature = "audit"))]
                     replay,
                 }),
@@ -3302,7 +3313,31 @@ impl<D: Dir> LocalCell<D> {
             }
         }
         Self::regrant(state);
+        self.update_ephemeral_checkpoint_reserve(state);
         Ok(())
+    }
+
+    /// Updates an ephemeral cell's footprint reserve for its next `local-checkpoint` rewrite: the
+    /// current on-disk checkpoint size (rewritten whole through `.new` alongside the old file) plus
+    /// an upper bound on entries, frees, and keys from uncovered segments and pending commits
+    /// (board 14993).
+    pub(super) fn update_ephemeral_checkpoint_reserve(&self, state: &State<D::File>) {
+        if self.ephemeral.is_none() {
+            return;
+        }
+        if let Some(footprint) = self.dir.footprint() {
+            let growth = state
+                .wal
+                .checkpoint_growth()
+                .saturating_add(state.segments.pending_checkpoint_growth())
+                .saturating_add(
+                    (state.uncommitted.freed_count() as u64)
+                        .saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND),
+                );
+            let total =
+                bucket_cell::host_disk::counted(state.checkpoint_bytes.saturating_add(growth));
+            footprint.set_checkpoint(total);
+        }
     }
 
     /// cladefs: reads `buf.len()` bytes at `offset` in `extent`, held, or freed and kept: for
@@ -3783,6 +3818,7 @@ impl<D: Dir> LocalCell<D> {
         if let Some(footprint) = self.dir.footprint() {
             footprint.unflushed(sealed_bytes(&records), true);
         }
+        self.update_ephemeral_checkpoint_reserve(state);
         // Queued while the state is locked, so that commits queue in their order.
         let pending = Pending { epoch, syncs, records, doomed, leaving, entries };
         self.durability.with(Mutex::lock).push(epoch, pending);
@@ -4338,6 +4374,7 @@ impl<D: Dir> LocalCell<D> {
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);
+        self.update_ephemeral_checkpoint_reserve(state);
     }
 
     /// Has the next commit close the open segment, whatever it holds: for its data to be uploaded

@@ -109,6 +109,9 @@ impl<D: Dir> Dir for Metered<D> {
         // surviving temporary file (review 470 #2974).
         self.shared.footprint.with_replace(|| {
             let temp = self.shared.dir.replace_temp(path);
+            // Count the replacement file alongside the existing file while `dir.replace` writes it
+            // so `take_peak` and live admission observe both files on disk together (board 14993).
+            let staged = self.shared.footprint.stage_replace(path, bytes.len() as u64);
             match self.shared.dir.replace(path, bytes) {
                 Ok(()) => {
                     // Uncount any crash-leftover temporary file that an earlier relist counted
@@ -117,10 +120,11 @@ impl<D: Dir> Dir for Metered<D> {
                     if let Some(new) = temp {
                         self.shared.footprint.removed(&new);
                     }
-                    self.shared.footprint.replaced(path, bytes.len() as u64);
+                    self.shared.footprint.commit_replace(path, staged);
                     Ok(())
                 }
                 Err(err) => {
+                    drop(staged);
                     // Reconcile any temporary file with the footprint on failure: uncount if
                     // removed, count its actual size if cleanup left it on disk, or keep a
                     // conservative charge of at least `bytes.len()` if inspecting it also fails

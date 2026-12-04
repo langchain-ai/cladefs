@@ -1394,6 +1394,28 @@ fn remove<D: Dir>(dir: &D, path: &str) -> Result<(), Error> {
     }
 }
 
+/// Upper-bound byte overheads per item added to an ephemeral cell's `local-checkpoint` table and
+/// footer when covering uncovered segments (board 14993):
+/// - table entry: 36 B + amortized block index (< 1 B) + part framing (< 1 B) <= 64 B
+/// - freed extent: 16 B (`Rest::freed`) or 24 B (`Rest::punch`) + 16 B (`Spent`) <= 64 B
+/// - segment key in `TableFooter::keys` (front-coded): <= 64 B
+pub(crate) const CHECKPOINT_ENTRY_BOUND: u64 = 64;
+pub(crate) const CHECKPOINT_FREE_BOUND: u64 = 64;
+pub(crate) const CHECKPOINT_SEGMENT_BOUND: u64 = 64;
+
+/// Upper bound on bytes that one segment's `Contents` can add to an ephemeral cell's
+/// `local-checkpoint` file (board 14993).
+pub(crate) fn contents_checkpoint_growth(contents: &Contents) -> u64 {
+    let extents = (contents.extents.len() as u64)
+        .saturating_add(contents.continued.as_ref().map_or(0, |c| c.extents.len() as u64));
+    let frees = contents.frees.len() as u64;
+    let root = contents.root.as_ref().map_or(0, |r| r.len() as u64);
+    CHECKPOINT_SEGMENT_BOUND
+        .saturating_add(extents.saturating_mul(CHECKPOINT_ENTRY_BOUND))
+        .saturating_add(frees.saturating_mul(CHECKPOINT_FREE_BOUND))
+        .saturating_add(root)
+}
+
 /// A segment of the WAL, closed, and not yet acknowledged: its number, its footer, stamped by its
 /// writer's chain, and, if its writer's chain stamped it anew after a takeover, which its framed
 /// file says not, so ([`Queue`]); the bytes of its data and of the extents stored on their own it
@@ -1438,6 +1460,14 @@ impl Queue {
     /// The bytes of the segments not yet acknowledged: what the uploader's lag counts.
     pub fn bytes(&self) -> u64 {
         self.segments.iter().fold(0u64, |acc, queued| acc.saturating_add(queued.bytes))
+    }
+
+    /// Upper bound on bytes that queued segments not yet covered by a local checkpoint can add to
+    /// an ephemeral cell's `local-checkpoint` file on its next rewrite (board 14993).
+    pub fn checkpoint_growth(&self) -> u64 {
+        self.segments.iter().chain(&self.held).fold(0u64, |acc, queued| {
+            acc.saturating_add(contents_checkpoint_growth(&queued.footer.contents))
+        })
     }
 
     /// Takes the segments not yet taken, in order, `limit` of them at most: up to the first of
