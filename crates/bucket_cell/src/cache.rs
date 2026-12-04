@@ -1512,12 +1512,46 @@ impl Shard {
     /// tail generation (checked in both debug and release builds, review 372 #2212/#2219), or
     /// unable to fit.
     fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
-        let stored = {
+        self.keep_part_inner(key, part, bytes, None, None)
+    }
+
+    /// Core implementation of [`Shard::keep_part`]:
+    /// - When `tail` is `Some` and the cache evicted or forgot `key`'s tail (or never had room for
+    ///   it while it stayed in fetcher RAM), re-keeps `tail` first before storing `part` (board
+    ///   2528 / TASK-566).
+    /// - When `verified` matches the cached tail's [`extent_frame::Stored`] entry, skips the
+    ///   redundant CRC32 check because the caller already verified `bytes` against the exact same
+    ///   `Stored` metadata (board 2530 / TASK-567).
+    fn keep_part_inner(
+        &self,
+        key: &str,
+        part: u64,
+        bytes: &[u8],
+        verified: Option<&extent_frame::Stored>,
+        tail: Option<&object::Tail>,
+    ) -> io::Result<bool> {
+        let lookup = || {
             let kept = self.kept.lock().unwrap();
-            let stored =
-                kept.objects.get(key).and_then(|object| object.parts.stored.get(part as usize));
-            let Some(&stored) = stored else { return Ok(false) };
-            stored
+            match kept.objects.get(key) {
+                Some(object) if object.readable() => {
+                    (true, object.parts.stored.get(part as usize).copied())
+                }
+                _ => (false, None),
+            }
+        };
+        let stored = match lookup() {
+            (true, Some(stored)) => stored,
+            (true, None) => return Ok(false),
+            (false, _) => {
+                let Some(tail) = tail else { return Ok(false) };
+                if !self.keep_tail(key, tail)? {
+                    return Ok(false);
+                }
+                match lookup() {
+                    (true, Some(stored)) => stored,
+                    _ => return Ok(false),
+                }
+            }
         };
         let len_usize = usize::try_from(stored.len).unwrap_or(usize::MAX);
         if bytes.len() != len_usize {
@@ -1529,7 +1563,7 @@ impl Shard {
             return Ok(false);
         }
         let slice = bytes;
-        if stored.check(slice).is_err() {
+        if verified != Some(&stored) && stored.check(slice).is_err() {
             log::warn!(
                 "cladefs: skipping part {part} of {key}: CRC/length mismatch with cached tail"
             );
@@ -2556,6 +2590,44 @@ impl Cache {
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
                 return shard.keep_part(key, part, bytes);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Keeps `bytes` (already CRC-checked against `verified`) as part `part` of `key`, re-keeping
+    /// `tail` first if the cache dropped `key`'s tail while it stayed in fetcher memory (board
+    /// 2528 / TASK-566, board 2530 / TASK-567).
+    pub(crate) fn keep_part_verified(
+        &self,
+        key: &str,
+        part: u64,
+        bytes: &[u8],
+        verified: &extent_frame::Stored,
+        tail: &object::Tail,
+    ) -> io::Result<bool> {
+        if self.shards.len() == 1 {
+            if !self.shards[0].allows_fills() {
+                return Ok(false);
+            }
+            return self.shards[0].keep_part_inner(key, part, bytes, Some(verified), Some(tail));
+        }
+        for shard in &self.shards {
+            if shard.allows_fills() && shard.has_key(key) {
+                if shard.keep_part_inner(key, part, bytes, Some(verified), Some(tail))? {
+                    return Ok(true);
+                }
+                // If `shard` still holds `key`, the part was already present/busy/didn't fit;
+                // only fail over to `keep_tail` when `key` was evicted from `shard` concurrently.
+                if shard.has_key(key) {
+                    return Ok(false);
+                }
+            }
+        }
+        self.keep_tail(key, tail)?;
+        for shard in &self.shards {
+            if shard.allows_fills() && shard.has_key(key) {
+                return shard.keep_part_inner(key, part, bytes, Some(verified), None);
             }
         }
         Ok(false)

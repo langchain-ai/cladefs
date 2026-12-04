@@ -54,7 +54,10 @@ cladefs_rust_library(
     name = "extent_frame_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    crate_features = ["crypto"],
+    crate_features = [
+        "crypto",
+        "testing",
+    ],
     crate_name = "extent_frame",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [

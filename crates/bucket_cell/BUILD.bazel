@@ -176,6 +176,16 @@ cladefs_rust_test(
 )
 
 cladefs_rust_test(
+    name = "part_read_budget_test",
+    srcs = ["tests/part_read_budget.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    deps = [
+        ":bucket_cell_testing",
+    ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_test(
     name = "madsim_test",
     srcs = ["tests/madsim.rs"],
     aliases = MADSIM_TOKIO_ALIAS,

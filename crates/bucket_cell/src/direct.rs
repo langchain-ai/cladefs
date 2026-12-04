@@ -103,10 +103,12 @@ impl Drop for Aligned {
     }
 }
 
-/// The most a thread keeps of a [`Buffer`] it let go, for its next: a write-back's run, the page
-/// cache's `CHUNK`. More is allocated for one that needs it, and freed with it, so that what a
-/// thread keeps, outside every budget, stays this small.
-const SPARE_MOST: usize = 1 << 20;
+/// The most a thread keeps of a [`Buffer`] it let go, for its next: a 1 MiB part (or write-back's
+/// `CHUNK`) plus up to two rounding blocks so an unaligned 1 MiB direct read/write reuses its
+/// thread-local bounce buffer instead of allocating and zeroing 1 MiB + 4 KiB per part (board 2530
+/// / TASK-567). More is allocated for one that needs it, and freed with it, so that what a thread
+/// keeps, outside every budget, stays this small.
+const SPARE_MOST: usize = (1 << 20) + 2 * (DIRECT_BLOCK as usize);
 
 thread_local! {
     /// The memory of the last [`Buffer`] the thread let go, if no more than [`SPARE_MOST`].

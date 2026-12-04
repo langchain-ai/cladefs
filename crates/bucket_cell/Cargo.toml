@@ -70,7 +70,8 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # And set its failpoints: a file system refusing to bypass the page cache (TASK-433.6).
 fail = { version = "0.5.1", features = ["failpoints"] }
-# A KMS counting its calls (TASK-411.3).
+# A KMS counting its calls (TASK-411.3) and frame CRC check counts (TASK-567).
+extent_frame = { path = "../extent_frame", features = ["testing"] }
 extent_keys = { workspace = true, features = ["testing"] }
 madsim = "=0.2.34"
 node_local.workspace = true
@@ -111,6 +112,7 @@ keyless-gc = ["extent_frame/pure-zstd"]
 # TASK-411.28: every cell encrypted, every test too).
 testing = [
     "full",
+    "extent_frame/testing",
     "extent_keys/testing",
     "dep:http-body-util",
     "dep:hyper-util",

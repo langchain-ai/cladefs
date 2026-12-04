@@ -748,15 +748,32 @@ pub struct Stored {
     pub encoding: Encoding,
 }
 
+#[cfg(any(test, feature = "testing"))]
+static CRC_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of part CRC checks performed via [`Stored::check`] (and [`Part::open`]) in this process
+/// (board 2530 / TASK-567).
+#[cfg(any(test, feature = "testing"))]
+pub fn crc_checks() -> u64 {
+    CRC_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Stored {
     /// Where its bytes are in the object.
     pub fn range(&self) -> Range<u64> {
         self.offset..self.offset + self.len
     }
 
+    /// Slices `bytes` to this part's stored length without recomputing its CRC.
+    pub fn slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
+        bytes.get(..self.len as usize).ok_or_else(|| corrupt("part, cut short"))
+    }
+
     /// Checks `bytes`, its stored bytes and any after them, against its CRC.
     pub fn check<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
-        let bytes = bytes.get(..self.len as usize).ok_or_else(|| corrupt("part, cut short"))?;
+        let bytes = self.slice(bytes)?;
+        #[cfg(any(test, feature = "testing"))]
+        CRC_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if crc(bytes) != self.crc {
             return Err(corrupt("part, by its CRC"));
         }
@@ -918,8 +935,15 @@ impl Part {
     /// whenever the reader does not hold the object's DEK (including keyless `Authenticated`
     /// openings), or `Err(Error::Corrupt)` on CRC/tag mismatch.
     pub fn verify_stored(&self, stored: &[u8]) -> Result<(), Error> {
+        self.stored.check(stored)?;
+        self.verify_stored_checked(stored)
+    }
+
+    /// Like [`Part::verify_stored`], assuming the caller already verified `stored` with
+    /// [`Stored::check`] (board 2530 / TASK-567).
+    pub fn verify_stored_checked(&self, stored: &[u8]) -> Result<(), Error> {
         #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
-        let checked = self.stored.check(stored)?;
+        let checked = self.stored.slice(stored)?;
         match &self.opening {
             Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
             #[cfg(feature = "crypto")]
@@ -945,11 +969,15 @@ impl Part {
     /// Its packed bytes, from `stored`, its stored bytes and any after them: checked against its
     /// CRC, and opened in place, if it is encrypted. Raw, they are its data; else compressed.
     pub fn open<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        self.stored.check(stored)?;
+        self.open_checked(stored)
+    }
+
+    /// Like [`Part::open`], assuming the caller already verified `stored` with [`Stored::check`]
+    /// (board 2530 / TASK-567).
+    pub fn open_checked<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let stored =
             stored.get_mut(..self.stored.len as usize).ok_or_else(|| corrupt("part, cut short"))?;
-        if crc(stored) != self.stored.crc {
-            return Err(corrupt("part, by its CRC").into());
-        }
         self.open_in_place(stored)?;
         Ok(stored)
     }
@@ -961,11 +989,25 @@ impl Part {
         Ok(decode(self.stored.encoding, packed, out)?)
     }
 
+    /// Like [`Part::unpack_into`], assuming the caller already verified `stored` with
+    /// [`Stored::check`] (board 2530 / TASK-567).
+    pub fn unpack_into_checked(&self, stored: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
+        let packed = self.open_checked(stored)?;
+        Ok(decode(self.stored.encoding, packed, out)?)
+    }
+
     /// Unpacks it from `stored`, its stored bytes and any after them, checked against its CRC,
     /// and opened, if encrypted, into `out`, which must be as long as the part (board 12313).
     pub fn unpack_copy_into(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        self.stored.check(stored)?;
+        self.unpack_copy_into_checked(stored, out)
+    }
+
+    /// Like [`Part::unpack_copy_into`], assuming the caller already verified `stored` with
+    /// [`Stored::check`] (board 2530 / TASK-567).
+    pub fn unpack_copy_into_checked(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
         debug_assert_eq!(out.len(), self.len() as usize);
-        let checked = self.stored.check(stored)?;
+        let checked = self.stored.slice(stored)?;
         match (&self.opening, self.stored.encoding) {
             (Opening::Unchecked(_), encoding) => decode(encoding, checked, out)?,
             // cladefs: checked where it is, then unpacked (TASK-411.3).

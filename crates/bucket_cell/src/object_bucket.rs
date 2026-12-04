@@ -1538,7 +1538,7 @@ impl ObjectBucket {
                 let meta = self.meta(result.meta.clone());
                 let bytes = result.bytes().await?;
                 self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                Ok(Object { bytes: bytes.to_vec(), meta })
+                Ok(Object { bytes: Vec::from(bytes), meta })
             };
             timed.answered(got.await, |object| object.bytes.len())
         };
@@ -1573,7 +1573,7 @@ impl ObjectBucket {
                 }
                 let bytes = result.bytes().await?;
                 self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                Ok(Some(Object { bytes: bytes.to_vec(), meta }))
+                Ok(Some(Object { bytes: Vec::from(bytes), meta }))
             };
             timed.answered(got.await, |object| object.as_ref().map_or(0, |o| o.bytes.len()))
         }
@@ -1612,7 +1612,7 @@ impl ObjectBucket {
                 };
                 let bytes = result.bytes().await?;
                 self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                Ok(bytes.to_vec())
+                Ok(Vec::from(bytes))
             };
             timed.answered(got.await, Vec::len)
         };

@@ -28,6 +28,7 @@ zstd = { workspace = true, optional = true }
 default = ["crypto"]
 crypto = ["extent_keys/crypto", "dep:crc-fast", "dep:node_local", "dep:zstd"]
 pure-zstd = ["dep:ruzstd"]
+testing = []
 
 [lints]
 workspace = true
