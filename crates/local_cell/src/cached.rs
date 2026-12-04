@@ -214,6 +214,10 @@ impl<D: Dir> Dir for CachedDir<D> {
     fn host(&self) -> Option<&Arc<crate::Host>> {
         self.shared.dir.host()
     }
+
+    fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
+        self.shared.dir.punch_pins()
+    }
 }
 
 /// A file of a [`CachedDir`]: one of its extents' files, through the page cache, or any other, as

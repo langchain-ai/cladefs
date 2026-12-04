@@ -1015,6 +1015,7 @@ impl Writing {
 /// (review 473 #2990). Bounds host memory when a guest floods stdout/stderr
 /// without draining stdin.
 const MAX_BUFFERED_OUTPUT: usize = 4 << 20;
+const MAX_BUFFERED_EVENTS: usize = 4096;
 
 /// The connection a [`Process`] uses now, and what it has read.
 struct Current {
@@ -1324,93 +1325,84 @@ impl Process {
     /// without deadlocking (review 473 #2989).
     fn wait_stdin_window(&self, need: usize) -> Result<()> {
         loop {
-            let (written, acked, buffered_bytes) = {
+            {
                 let c = lock(&self.current);
                 if let Some(failed) = &c.failed {
                     return Err(failed.error());
                 }
-                if c.exit.is_some() {
+                if c.exit.is_some()
+                    || c.stdin_written.saturating_sub(c.stdin_acked).saturating_add(need as u64)
+                        <= STDIN_KEPT as u64
+                {
                     return Ok(());
                 }
-                (c.stdin_written, c.stdin_acked, c.buffered_output_bytes)
-            };
-            if written.saturating_sub(acked).saturating_add(need as u64) <= STDIN_KEPT as u64 {
-                return Ok(());
             }
             // If no reader thread currently holds `self.reading`, pump frames
             // ourselves so single-threaded callers writing > `STDIN_KEPT` before
             // calling `next_event()`/`wait()` still receive `StdinAck` (and
-            // reconnect on resets) without deadlocking. Bound buffered output so
-            // a noisy guest cannot exhaust host memory (review 473 #2990).
-            match self.reading.try_lock() {
-                Ok(_reading) => {
-                    if buffered_bytes >= MAX_BUFFERED_OUTPUT {
-                        return Err(Error::Agent(format!(
-                            "{}: guest output buffer ({MAX_BUFFERED_OUTPUT} bytes) full while \
-                             waiting for stdin credit; drain output concurrently with \
-                             next_event/wait",
-                            self.what
-                        )));
-                    }
-                    match self.read_one()? {
-                        Step::Done(Some(event)) => {
-                            let is_exit = matches!(event, Event::Exit(_));
-                            let event_bytes = match &event {
-                                Event::Stdout(d) | Event::Stderr(d) => d.len(),
-                                Event::Exit(_) => 0,
-                            };
-                            let mut c = lock(&self.current);
-                            c.buffered_output_bytes =
-                                c.buffered_output_bytes.saturating_add(event_bytes);
-                            c.buffered_events.push_back(event);
-                            if is_exit {
-                                return Ok(());
-                            }
-                        }
-                        Step::Done(None) => return Ok(()),
-                        Step::Stale => {}
-                        Step::Reset(generation, cause) => self.reset_seen(generation, cause)?,
-                    }
-                }
-                Err(TryLockError::Poisoned(p)) => {
-                    let _reading = p.into_inner();
-                    if buffered_bytes >= MAX_BUFFERED_OUTPUT {
-                        return Err(Error::Agent(format!(
-                            "{}: guest output buffer ({MAX_BUFFERED_OUTPUT} bytes) full while \
-                             waiting for stdin credit; drain output concurrently with \
-                             next_event/wait",
-                            self.what
-                        )));
-                    }
-                    match self.read_one()? {
-                        Step::Done(Some(event)) => {
-                            let is_exit = matches!(event, Event::Exit(_));
-                            let event_bytes = match &event {
-                                Event::Stdout(d) | Event::Stderr(d) => d.len(),
-                                Event::Exit(_) => 0,
-                            };
-                            let mut c = lock(&self.current);
-                            c.buffered_output_bytes =
-                                c.buffered_output_bytes.saturating_add(event_bytes);
-                            c.buffered_events.push_back(event);
-                            if is_exit {
-                                return Ok(());
-                            }
-                        }
-                        Step::Done(None) => return Ok(()),
-                        Step::Stale => {}
-                        Step::Reset(generation, cause) => self.reset_seen(generation, cause)?,
-                    }
-                }
-                Err(TryLockError::WouldBlock) => {
+            // reconnect on resets) without deadlocking. Bound buffered output
+            // bytes and event count so a noisy guest (even sending empty stdout
+            // frames) cannot exhaust host memory (review 473 #2990, review 477
+            // #3016).
+            let reading = match self.reading.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(_reading) = reading {
+                // Review 477 #3015: recheck credit, exit, failure, and buffer
+                // caps AFTER acquiring `self.reading` so we never block inside
+                // `read_one()` after a concurrent `next_event()` already
+                // consumed an ACK and restored credit.
+                {
                     let c = lock(&self.current);
-                    if c.failed.is_none()
-                        && c.exit.is_none()
-                        && c.stdin_written.saturating_sub(c.stdin_acked).saturating_add(need as u64)
-                            > STDIN_KEPT as u64
-                    {
-                        drop(self.relinked.wait_timeout(c, RELINK_POLL));
+                    if let Some(failed) = &c.failed {
+                        return Err(failed.error());
                     }
+                    if c.exit.is_some()
+                        || c.stdin_written.saturating_sub(c.stdin_acked).saturating_add(need as u64)
+                            <= STDIN_KEPT as u64
+                    {
+                        return Ok(());
+                    }
+                    if c.buffered_output_bytes >= MAX_BUFFERED_OUTPUT
+                        || c.buffered_events.len() >= MAX_BUFFERED_EVENTS
+                    {
+                        return Err(Error::Agent(format!(
+                            "{}: guest output buffer ({MAX_BUFFERED_OUTPUT} bytes / \
+                             {MAX_BUFFERED_EVENTS} events) full while waiting for stdin credit; \
+                             drain output concurrently with next_event/wait",
+                            self.what
+                        )));
+                    }
+                }
+                match self.read_one()? {
+                    Step::Done(Some(event)) => {
+                        let is_exit = matches!(event, Event::Exit(_));
+                        let event_bytes = match &event {
+                            Event::Stdout(d) | Event::Stderr(d) => d.len(),
+                            Event::Exit(_) => 0,
+                        };
+                        let mut c = lock(&self.current);
+                        c.buffered_output_bytes =
+                            c.buffered_output_bytes.saturating_add(event_bytes);
+                        c.buffered_events.push_back(event);
+                        if is_exit {
+                            return Ok(());
+                        }
+                    }
+                    Step::Done(None) => return Ok(()),
+                    Step::Stale => {}
+                    Step::Reset(generation, cause) => self.reset_seen(generation, cause)?,
+                }
+            } else {
+                let c = lock(&self.current);
+                if c.failed.is_none()
+                    && c.exit.is_none()
+                    && c.stdin_written.saturating_sub(c.stdin_acked).saturating_add(need as u64)
+                        > STDIN_KEPT as u64
+                {
+                    drop(self.relinked.wait_timeout(c, RELINK_POLL));
                 }
             }
         }
@@ -4165,6 +4157,21 @@ mod tests {
         assert!(
             matches!(err2, Error::Agent(ref m) if m.contains("past the")),
             "expected out-of-bounds StdinAck error, got {err2:?}"
+        );
+
+        // (c) Review 477 #3016: empty stdout events must also hit the buffered event count cap.
+        let mut empty_flood = vec![Frame::Started { pid: 3 }];
+        for _ in 0..=(MAX_BUFFERED_EVENTS + 2) {
+            empty_flood.push(Frame::Stdout(Vec::new()));
+        }
+        let (a3, _) = agent(vec![talk(&empty_flood), talk(&[Frame::Done])]);
+        let proc3 = a3.spawn(&Command::new("empty-flood")).unwrap();
+        let err3 = proc3
+            .write_stdin(&vec![b'c'; STDIN_KEPT + CHUNK])
+            .expect_err("unbounded empty stdout events must fail at event count cap");
+        assert!(
+            matches!(err3, Error::Agent(ref m) if m.contains("guest output buffer")),
+            "expected output buffer cap error on empty events, got {err3:?}"
         );
     }
 }

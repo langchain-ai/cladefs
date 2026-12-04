@@ -1744,29 +1744,39 @@ impl<B: Bucket> Fetcher<B> {
         let mut bytes = Vec::with_capacity((end - start) as usize);
         for number in numbers {
             let opened_part = part_of(&opened, key, number)?;
-            let fetched = if let Some(recent) = self.shared.recent_part(key, number) {
-                self.shared.memory.found_part(
-                    Source::Memory,
-                    tail.part(key, number)?.stored.len,
-                    Priority::Ahead,
-                );
-                recent
-            } else if let Some(stored) = self.shared.kept(key, number)? {
-                self.shared.memory.found_part(
-                    Source::PartCache,
-                    tail.part(key, number)?.stored.len,
-                    Priority::Ahead,
-                );
-                Fetched::Stored { bytes: Arc::from(stored) }
-            } else {
-                return Ok(None);
-            };
+            let (fetched, from_part_cache) =
+                if let Some(recent) = self.shared.recent_part(key, number) {
+                    self.shared.memory.found_part(
+                        Source::Memory,
+                        tail.part(key, number)?.stored.len,
+                        Priority::Ahead,
+                    );
+                    (recent, false)
+                } else if let Some(stored) = self.shared.kept(key, number)? {
+                    // Review 477 #3014: treat unverified `PartCache` entries as cache misses for
+                    // keyless `Authenticated` readers (preserving zero remote I/O in
+                    // `read_local_cached`).
+                    if opened_part.is_unchecked() {
+                        return Ok(None);
+                    }
+                    self.shared.memory.found_part(
+                        Source::PartCache,
+                        tail.part(key, number)?.stored.len,
+                        Priority::Ahead,
+                    );
+                    (Fetched::Stored { bytes: Arc::from(stored) }, true)
+                } else {
+                    return Ok(None);
+                };
             let plain = match fetched {
                 Fetched::Unpacked(plain) => {
                     opened_part.check_open()?;
                     plain
                 }
                 Fetched::Stored { bytes: stored } => {
+                    if opened_part.is_unchecked() {
+                        return Ok(None);
+                    }
                     let plain = if opened_part.as_is() {
                         PartBytes::from_arc(stored)
                     } else {
@@ -1785,6 +1795,12 @@ impl<B: Bucket> Fetcher<B> {
                                 PartBytes::from_box(out)
                             }
                             Err(extent_frame::Error::Corrupt(err)) => {
+                                // Review 477 #3014: evict detected bad `PartCache` entry even on
+                                // the local-only read path so subsequent reads don't repeat the
+                                // corruption error.
+                                if from_part_cache {
+                                    self.shared.forget_kept(key, number);
+                                }
                                 return Err(Error::Corrupt(format!(
                                     "part {number} of {key}: {err}"
                                 )));
@@ -2344,25 +2360,27 @@ impl<B: Bucket> Fetcher<B> {
                 // place, or it hit an already-unpacked `PartMemory` entry. The flight wrote stored
                 // bytes to `PartCache` via `keep()` before unpacking, so read them locally first.
                 if let Some(bytes) = self.shared.kept(key, part)? {
-                    let corrupt = match tail.opened(&self.shared.memory.keys, key) {
-                        Ok(opened_parts) => {
-                            let opened_part = part_of(&opened_parts, key, part)?;
-                            opened_part.is_keyed_open()
-                                && matches!(
-                                    opened_part.verify_stored(&bytes),
-                                    Err(extent_frame::Error::Corrupt(_))
-                                )
-                        }
-                        Err(Error::NoKey(_)) => false,
-                        Err(err) => return Err(err),
-                    };
+                    let (corrupt, unverified_auth) =
+                        match tail.opened(&self.shared.memory.keys, key) {
+                            Ok(opened_parts) => {
+                                let opened_part = part_of(&opened_parts, key, part)?;
+                                let corrupt = opened_part.is_keyed_open()
+                                    && matches!(
+                                        opened_part.verify_stored(&bytes),
+                                        Err(extent_frame::Error::Corrupt(_))
+                                    );
+                                (corrupt, opened_part.is_unchecked())
+                            }
+                            Err(Error::NoKey(_)) => (false, false),
+                            Err(err) => return Err(err),
+                        };
                     if corrupt {
                         log::warn!(
                             "cladefs: part {part} of {key} in PartCache fails its authentication \
                              tag on stored_part; evicting and refetching"
                         );
                         self.shared.forget_kept(key, part);
-                    } else {
+                    } else if !unverified_auth {
                         self.shared.memory.found_part(
                             Source::PartCache,
                             bytes.len() as u64,
@@ -3226,7 +3244,12 @@ impl<B: Bucket> Fetching<B> {
             Ok(opened_parts) => {
                 let opened_part = part_of(&opened_parts, key, part)?;
                 if !opened_part.is_keyed_open() {
-                    return Ok(if require_keyed { Err(None) } else { Ok(None) });
+                    // Review 477 #3014: never trust unverified `PartCache` or peer bytes for
+                    // keyless `Authenticated` objects (`is_unchecked()`); for keyless `Encrypted`
+                    // (`Locked`), allow `PartCache` only when serving raw ciphertext to a peer
+                    // (`!require_keyed && need_stored_now`), where the peer verifies the AEAD tag.
+                    let allow = !require_keyed && need_stored_now && !opened_part.is_unchecked();
+                    return Ok(if allow { Ok(None) } else { Err(None) });
                 }
                 if demand_now && !need_stored_now {
                     let len = opened_part.len() as usize;
@@ -3256,7 +3279,10 @@ impl<B: Bucket> Fetching<B> {
                     }
                 }
             }
-            Err(Error::NoKey(_)) => Ok(if require_keyed { Err(None) } else { Ok(None) }),
+            Err(Error::NoKey(_)) => {
+                let allow = !require_keyed && need_stored_now;
+                Ok(if allow { Ok(None) } else { Err(None) })
+            }
             Err(err) => Err(err),
         }
     }
@@ -5413,6 +5439,85 @@ mod tests {
         let gets2 = complete_all(&bucket, &mut reads2);
         assert_eq!(gets2.len(), 0, "healed PartCache entry must serve locally");
         assert_eq!(reads2.result(r2), Some(Ok(data)));
+    }
+
+    /// Review 477 #3014:
+    /// 1. A keyless reader of a raw `Authenticated` part must treat a pre-existing unverified
+    ///    `PartCache` entry as a cache miss (falling back to the bucket on `read`, and returning
+    ///    `Ok(None)` with zero bucket I/O on `read_local_cached`).
+    /// 2. A keyed `read_local_cached` detecting a CRC-valid / tag-invalid `PartCache` entry must
+    ///    evict it from `PartCache` while preserving zero remote I/O, so a subsequent
+    ///    `read_local_cached` sees `Ok(None)` instead of repeating `Error::Corrupt`.
+    #[test]
+    fn keyless_and_local_cached_reads_do_not_trust_stale_part_cache() {
+        let data = noise(PART);
+        let contents = layout::Contents { extents: vec![(EXTENT, 0, PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let object = extent_frame::framed_keyed(
+            &data,
+            &footer_bytes,
+            (dek, key_id, extent_frame::Keyed::Authenticated),
+        );
+        let frame = Frame::of(&object).unwrap();
+        let tail_range = frame.tail();
+        let tail = object::Tail::of(
+            KEY,
+            object[tail_range.start as usize..tail_range.end as usize].to_vec(),
+        )
+        .unwrap();
+        let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
+        let stored0 = parts.part(0).unwrap().stored;
+        let orig_bytes = &object[stored0.offset as usize..(stored0.offset + stored0.len) as usize];
+        let corrupted = corrupt_keeping_crc32c(orig_bytes);
+        assert!(stored0.check(&corrupted).is_ok());
+
+        let bucket = holding(object);
+        let dir = tempfile::tempdir().unwrap();
+        let part_cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        part_cache.keep_tail(KEY, &tail).unwrap();
+        part_cache.keep_part(KEY, 0, &corrupted).unwrap();
+
+        // 1a. Keyless `read_local_cached` must treat unverified PartCache entry as a miss with
+        //     zero remote I/O.
+        let keyless_fetcher = Rc::new(Fetcher::new(
+            bucket.clone(),
+            limits(8),
+            Memory::new(),
+            Some(part_cache.clone()),
+        ));
+        let local_keyless =
+            block_on(keyless_fetcher.read_local_cached(EXTENT, &location(PART), 0, PART));
+        assert_eq!(local_keyless, Ok(None), "keyless read_local_cached must not trust PartCache");
+        assert_eq!(bucket.waiting(), 0, "read_local_cached must issue zero remote I/O");
+
+        // 1b. Keyless `read` must bypass stale PartCache entry and fetch authentic bytes from the
+        //     bucket.
+        let mut reads = Reads::new();
+        let r1 = reads.read(&keyless_fetcher, location(PART), 0, PART, Priority::Demand);
+        let gets = complete_all(&bucket, &mut reads);
+        assert_eq!(gets.len(), 1, "keyless read must refetch part 0 from bucket");
+        assert_eq!(reads.result(r1), Some(Ok(data)));
+
+        // 2. Re-seed corrupted bytes and verify keyed `read_local_cached` evicts the bad entry on
+        //    Corrupt (zero remote I/O) so the next `read_local_cached` returns `Ok(None)`.
+        part_cache.keep_part(KEY, 0, &corrupted).unwrap();
+        let keyed_fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(part_cache)));
+        let first = block_on(keyed_fetcher.read_local_cached(EXTENT, &location(PART), 0, PART));
+        assert!(
+            matches!(first, Err(Error::Corrupt(_))),
+            "keyed read_local_cached must reject corrupted PartCache entry: {first:?}"
+        );
+        assert_eq!(bucket.waiting(), 0, "keyed read_local_cached must issue zero remote I/O");
+        let second = block_on(keyed_fetcher.read_local_cached(EXTENT, &location(PART), 0, PART));
+        assert_eq!(
+            second,
+            Ok(None),
+            "bad PartCache entry must be evicted so next read_local_cached returns Ok(None)"
+        );
+        assert_eq!(bucket.waiting(), 0, "second read_local_cached must issue zero remote I/O");
     }
 
     /// TASK-406.2, TASK-407: a peer asks for a part by its object's key and its number alone, and

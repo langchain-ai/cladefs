@@ -197,6 +197,10 @@ impl<D: Dir> Dir for Metered<D> {
     fn host(&self) -> Option<&Arc<crate::Host>> {
         self.shared.dir.host()
     }
+
+    fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
+        self.shared.dir.punch_pins()
+    }
 }
 
 /// A file of a [`Metered`] directory: its writes counted as far as they go.

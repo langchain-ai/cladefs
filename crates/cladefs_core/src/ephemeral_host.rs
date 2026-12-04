@@ -561,10 +561,27 @@ impl Host {
 
     /// Retires the bucket reference, leaving the caller to forget the journal entry.
     pub async fn retire_reference(&self, entry: &Entry) -> Result<(), Error> {
+        let ambiguous = std::sync::atomic::AtomicBool::new(false);
+        self.retire_reference_tracked(entry, &ambiguous).await
+    }
+
+    /// Retires the bucket reference while recording in `ambiguous` whether any remote `DELETE`
+    /// attempt failed/retried, letting callers distinguish ambiguous remote DELETEs from local
+    /// journal cleanup failures (review 477 #3011, #3017).
+    pub async fn retire_reference_tracked(
+        &self,
+        entry: &Entry,
+        ambiguous: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), Error> {
         let bucket = crate::host_cell::bucket_in(&self.host_cells, &entry.bucket)?;
         let (origin, child) = (entry.origin, entry.child);
-        let unreferred =
-            bucket_cell::lifecycle::unrefer_ephemeral(&*bucket, origin, self.incarnation, child);
+        let unreferred = bucket_cell::lifecycle::unrefer_ephemeral_tracked(
+            &*bucket,
+            origin,
+            self.incarnation,
+            child,
+            ambiguous,
+        );
         unreferred.await.map_err(bucket_cell::Error::from)?;
         Ok(())
     }

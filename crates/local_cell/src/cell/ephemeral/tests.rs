@@ -1589,4 +1589,51 @@ async fn in_flight_read_pins_ephemeral_segment_against_hole_punch() {
         allocated(&dir, 1) < alloc_seg1,
         "deferred punch on segment 1 must execute once LocatedParts is dropped"
     );
+
+    // Review 477 #3012: closing and reopening the cell while an earlier `LocatedParts` is still
+    // held must NOT let recovery punch the pinned segment out from under the outstanding reader.
+    let alloc_seg2 = allocated(&dir, 2);
+    let located2 = cell.locate(own(9), 0, BLOCK as u64).unwrap();
+    cell.free(own(9)).unwrap();
+    cell.commit(None).await.unwrap();
+    for sequence in 98..130 {
+        commit(&cell, sequence, sequence as u8).await;
+    }
+    assert_eq!(
+        allocated(&dir, 2),
+        alloc_seg2,
+        "segment 2 must stay unpunched before close while LocatedParts holds its pin"
+    );
+    cell.close().await.unwrap();
+    drop(cell);
+
+    let recovering2 = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening2 =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let reopened = Arc::new(recovering2.open_ephemeral(options, opening2).unwrap());
+    assert_eq!(
+        allocated(&dir, 2),
+        alloc_seg2,
+        "reopen recovery must defer checkpoint punches on segments still pinned by LocatedParts"
+    );
+    let mut read_buf = vec![0u8; BLOCK];
+    reopened.read_parts(&located2, &mut read_buf).unwrap();
+    assert_eq!(
+        read_buf,
+        vec![9u8; BLOCK],
+        "outstanding LocatedParts must still read intact bytes after close and reopen"
+    );
+    drop(located2);
+    reopened.close().await.unwrap();
+    drop(reopened);
+
+    let recovering3 = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let opening3 =
+        EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+    let reopened2 = recovering3.open_ephemeral(options, opening3).unwrap();
+    assert!(
+        allocated(&dir, 2) < alloc_seg2,
+        "deferred punch on segment 2 must execute on reopen once LocatedParts is dropped"
+    );
+    reopened2.close().await.unwrap();
 }

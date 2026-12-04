@@ -907,6 +907,12 @@ impl Part {
         }
     }
 
+    /// Returns `true` when this part is an `Authenticated` object opened without its DEK so its
+    /// cryptographic tag cannot be verified (review 477 #3014).
+    pub fn is_unchecked(&self) -> bool {
+        matches!(self.opening, Opening::Unchecked(_))
+    }
+
     /// Verifies `stored`'s CRC and cryptographic authentication tag (AEAD/GMAC/sectors) without
     /// modifying `stored` (board 2622 / TASK-613, review 473 #2982). Returns `Err(Error::NoKey)`
     /// whenever the reader does not hold the object's DEK (including keyless `Authenticated`

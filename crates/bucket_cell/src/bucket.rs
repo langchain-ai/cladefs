@@ -756,11 +756,26 @@ async fn delete_batch(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Refused
 /// One key's, with no stream of batches, so that a writer's future, which the uploader's runtime
 /// needs `Send`, may await it (TASK-395.10).
 pub(crate) async fn delete(bucket: &impl Bucket, key: &str) -> Result<(), Refused> {
+    let ambiguous = std::sync::atomic::AtomicBool::new(false);
+    delete_tracked(bucket, key, &ambiguous).await
+}
+
+/// cladefs: like [`delete`], additionally setting `ambiguous` to `true` as soon as any attempt
+/// fails (e.g. `Unavailable`/`Expired` retried before a later attempt succeeds) so callers that
+/// fence remote reference reuse know an earlier DELETE may still be in flight (review 477 #3011).
+pub(crate) async fn delete_tracked(
+    bucket: &impl Bucket,
+    key: &str,
+    ambiguous: &std::sync::atomic::AtomicBool,
+) -> Result<(), Refused> {
     let mut failures = 0;
     loop {
         match bucket.delete(key).await {
             Ok(()) => return Ok(()),
-            Err(error) => failed(bucket, &mut failures, error, key).await?,
+            Err(error) => {
+                ambiguous.store(true, std::sync::atomic::Ordering::Release);
+                failed(bucket, &mut failures, error, key).await?;
+            }
         }
     }
 }

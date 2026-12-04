@@ -228,6 +228,13 @@ pub trait Dir: Send + Sync + 'static {
     fn host(&self) -> Option<&Arc<crate::Host>> {
         None
     }
+
+    /// cladefs: per-directory ephemeral read pins shared across all openings of the same cell
+    /// directory so reopen recovery never punches a segment still pinned by an outstanding reader
+    /// (board 15828, review 477 #3012).
+    fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
+        Arc::new(crate::cell::PunchPins::default())
+    }
 }
 
 /// Maximum size of a cell's description (`store`) or small metadata file (board 9316).
@@ -617,6 +624,10 @@ impl Dir for DiskDir {
     fn host(&self) -> Option<&Arc<crate::Host>> {
         Some(&self.host)
     }
+
+    fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
+        self.host.dirs.punch_pins(self.id)
+    }
 }
 
 /// cladefs: per-host table of taken directory locks and open/closing cell claims, owned by
@@ -634,6 +645,10 @@ pub(crate) struct Locks {
     /// Per-directory mutexes serializing [`DiskDir::replace`] across all openings of a directory
     /// on this host (review 470 #2973).
     replacing: Mutex<BTreeMap<DirId, std::sync::Weak<Mutex<()>>>>,
+    /// Per-directory ephemeral read pins shared across openings of a directory on this host so
+    /// recovery after reopen never punches a segment still held by an active reader or
+    /// [`crate::LocatedParts`] (board 15828, review 477 #3012).
+    punch_pins: Mutex<BTreeMap<DirId, std::sync::Weak<crate::cell::PunchPins>>>,
 }
 
 impl Locks {
@@ -644,7 +659,19 @@ impl Locks {
             unclaimed: std::sync::Condvar::new(),
             unclaimed_event: event_listener::Event::new(),
             replacing: Mutex::new(BTreeMap::new()),
+            punch_pins: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn punch_pins(&self, id: DirId) -> Arc<crate::cell::PunchPins> {
+        let mut pins = self.punch_pins.lock().unwrap();
+        if let Some(existing) = pins.get(&id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        pins.retain(|_, weak| weak.strong_count() > 0);
+        let created = Arc::new(crate::cell::PunchPins::default());
+        pins.insert(id, Arc::downgrade(&created));
+        created
     }
 
     pub(crate) fn replace_lock(&self, id: DirId) -> Arc<Mutex<()>> {

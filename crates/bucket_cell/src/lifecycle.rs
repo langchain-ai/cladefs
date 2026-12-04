@@ -696,10 +696,23 @@ mod full_ops {
         incarnation: u64,
         child: CellId,
     ) -> Result<(), bucket::Refused> {
+        let ambiguous = std::sync::atomic::AtomicBool::new(false);
+        unrefer_ephemeral_tracked(bucket, origin, incarnation, child, &ambiguous).await
+    }
+
+    /// cladefs: like [`unrefer_ephemeral`], recording in `ambiguous` whether either the reference
+    /// or index `DELETE` suffered any failed/retried attempt (review 477 #3011).
+    pub async fn unrefer_ephemeral_tracked(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+        ambiguous: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), bucket::Refused> {
         let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::delete(bucket, &reference).await?;
+        bucket::delete_tracked(bucket, &reference, ambiguous).await?;
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-        bucket::delete(bucket, &index).await
+        bucket::delete_tracked(bucket, &index, ambiguous).await
     }
 
     /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
@@ -1254,6 +1267,7 @@ pub use full_ops::{
     fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
     has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
     unrefer_ephemeral,
+    unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

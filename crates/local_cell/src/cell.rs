@@ -293,9 +293,11 @@ pub struct LocalCell<D: Dir> {
     punch_pins: Arc<PunchPins>,
 }
 
-/// Active read pins per ephemeral segment number (board 15828).
+/// Active read pins per ephemeral segment number, shared across all openings of a cell directory
+/// so recovery after reopen never punches a segment still held by an outstanding reader or
+/// [`LocatedParts`] (board 15828, review 477 #3012).
 #[derive(Default)]
-pub(crate) struct PunchPins {
+pub struct PunchPins {
     active: Mutex<BTreeMap<u64, usize>>,
 }
 
@@ -1693,6 +1695,7 @@ impl<D: Dir> LocalCell<D> {
             replay.capacity = (!restate).then_some(capacity);
             replay
         };
+        let punch_pins = dir.punch_pins();
         LocalCell {
             dir,
             block_size,
@@ -1754,7 +1757,7 @@ impl<D: Dir> LocalCell<D> {
             stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
-            punch_pins: Arc::new(PunchPins::default()),
+            punch_pins,
         }
     }
 }
@@ -3090,23 +3093,23 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Reads `parts` into `buf`, as long as they are.
-    fn read_parts(&self, parts: Vec<Located<D::File>>, buf: &mut [u8]) -> Result<(), Error> {
+    fn read_parts(&self, parts: &[Located<D::File>], buf: &mut [u8]) -> Result<(), Error> {
         let mut at = 0;
         for part in parts {
             let len = part.len() as usize;
             let out = &mut buf[at..at + len];
             match part {
                 Located::Data { file, offset, len } => {
-                    let mut data = Aligned::new(len as usize);
-                    file.read_at(data.as_mut_slice(), offset)?;
+                    let mut data = Aligned::new(*len as usize);
+                    file.read_at(data.as_mut_slice(), *offset)?;
                     out.copy_from_slice(data.as_slice());
                 }
                 Located::Packed { part, skip, .. } => {
-                    let bytes = self.read_packed(&part)?;
-                    out.copy_from_slice(&bytes[skip as usize..skip as usize + len]);
+                    let bytes = self.read_packed(part)?;
+                    out.copy_from_slice(&bytes[*skip as usize..*skip as usize + len]);
                 }
                 Located::Unpacked { bytes, skip, .. } => {
-                    out.copy_from_slice(&bytes[skip as usize..skip as usize + len]);
+                    out.copy_from_slice(&bytes[*skip as usize..*skip as usize + len]);
                 }
                 Located::Zeros(_) => out.fill(0),
             }
@@ -4021,7 +4024,7 @@ impl<D: Dir> LocalCell<D> {
                             buf.len() as u64,
                             &mut pins,
                         )?;
-                        self.read_parts(parts, buf)
+                        self.read_parts(&parts, buf)
                     })?;
                     staged.own.push(StagedOwn::CopyFromRaw {
                         extent,
@@ -4063,7 +4066,7 @@ impl<D: Dir> LocalCell<D> {
         {
             let mut pins = ReadPins::new(Arc::clone(&self.punch_pins));
             let parts = self.parts_locked(state, extent, &entry, 0, entry.len, &mut pins)?;
-            self.read_parts(parts, data.as_mut_slice())?;
+            self.read_parts(&parts, data.as_mut_slice())?;
         }
         if large {
             let data = data.as_slice();
@@ -5819,7 +5822,7 @@ impl<D: Dir> LocalCell<D> {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
         }
-        self.read_parts(parts, buf)
+        self.read_parts(&parts, buf)
     }
 
     /// Reads `buf.len()` bytes at `offset` in `extent`. Bytes never written read as zeros.
@@ -7008,7 +7011,7 @@ mod tests {
         let mut expected = vec![0u8; 12288];
         expected[8192..12288].copy_from_slice(&tail);
         let mut out = vec![0xFFu8; expected.len()];
-        cell.read_parts(parts.parts, &mut out).unwrap();
+        cell.read_parts(&parts, &mut out).unwrap();
         assert_eq!(out, expected, "paused sparse read observed abandoned bytes");
         cell.close().await.unwrap();
     }

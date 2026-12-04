@@ -44,6 +44,9 @@ pub struct MemDisk {
     disk: Arc<HostDisk>,
     /// cladefs: the footprint its cell's files are counted in ([`crate::footprint`]).
     footprint: Arc<crate::footprint::Footprint>,
+    /// cladefs: ephemeral read pins shared across all clones/reopenings of this memory directory
+    /// (board 15828, review 477 #3012).
+    punch_pins: Arc<crate::cell::PunchPins>,
     /// cladefs: whether the cell does all of its I/O in it on its callers' threads
     /// ([`MemDir::serial`]): as it never changes, asking takes no lock ([`Dir::concurrent`]), which
     /// under Shuttle would be a scheduling point of its own.
@@ -182,7 +185,8 @@ impl MemDisk {
             Sample { size, free: size.saturating_sub(used), used }
         });
         let footprint = crate::footprint::Footprint::new(None, Some(disk.clone()));
-        Self { state, disk, footprint, serial }
+        let punch_pins = Arc::new(crate::cell::PunchPins::default());
+        Self { state, disk, footprint, punch_pins, serial }
     }
 
     /// cladefs: an empty directory in which the cell does all of its I/O on its callers' threads,
@@ -485,6 +489,10 @@ impl Dir for MemDisk {
 
     fn disk(&self) -> Option<&Arc<HostDisk>> {
         Some(&self.disk)
+    }
+
+    fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
+        Arc::clone(&self.punch_pins)
     }
 }
 

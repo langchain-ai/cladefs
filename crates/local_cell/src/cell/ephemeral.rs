@@ -886,6 +886,7 @@ impl<D: Dir> Recovering<D> {
         // Skip segments not in `tracked_nums` (including `pending_unlinks`, which are already
         // unreferenced and retried for whole-file unlink at the next checkpoint) so recovery never
         // punches a segment whose frame `data_len` was not validated above (review 469 #2967).
+        let punch_pins = dir.punch_pins();
         let mut unpunched = BTreeSet::new();
         for (number, runs) in coalesce_intervals(checkpoint.punch.iter().copied()) {
             let seg = segment(number);
@@ -894,6 +895,15 @@ impl<D: Dir> Recovering<D> {
             }
             let runs: Vec<(u64, u64)> =
                 runs.into_iter().map(|(start, end)| (start, end.saturating_sub(start))).collect();
+            // Defer checkpoint punches on any segment still pinned by an outstanding reader or
+            // `LocatedParts` from an earlier opening of this directory (board 15828, review 477
+            // #3012).
+            if punch_pins.is_pinned(number) {
+                for (offset, len) in runs {
+                    unpunched.insert((number, offset, len));
+                }
+                continue;
+            }
             let file = segments.closed_file(&*dir, seg);
             for (offset, len) in punch_and_sync_segment(&*dir, file, seg, &runs) {
                 unpunched.insert((number, offset, len));

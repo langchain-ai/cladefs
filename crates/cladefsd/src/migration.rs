@@ -2695,8 +2695,28 @@ pub(super) mod target {
                 }
                 log::info!("cladefsd: migration {older:x} of {child} superseded by {migration:x}");
                 mark_retiring(&daemon, *older);
-                supersede(&daemon, &host, found, origin, &bucket).await?;
-                superseded = Some((*older, found.path.clone(), staging(&found.path, *older)));
+                let older_id = *older;
+                let older_path = found.path.clone();
+                let older_staged = staging(&older_path, older_id);
+                let retired_now = supersede(&daemon, &host, found, origin, &bucket).await?;
+                if retired_now {
+                    // `retire` already durably removed the old journal entry: publish the
+                    // superseded terminal outcome and remove its staging directory immediately so
+                    // a later failure in `take` (e.g. destination path exists or journal write
+                    // fails) never strands hand-over waiters or leaks staging (review 477 #3018).
+                    forget(&daemon, older_id);
+                    daemon.migrations.note_incoming_superseded(child, older_id);
+                    if let Err(err) = local_cell::upload::blocking(|| {
+                        drop_staged(daemon.host.local(), &older_staged)
+                    }) {
+                        log::warn!(
+                            "cladefsd: dropping {}, superseded: {err}",
+                            older_staged.display()
+                        );
+                    }
+                } else {
+                    superseded = Some((older_id, older_path, older_staged));
+                }
                 None
             }
             Some((found, Some(Migrating::Receiving { id: newer, .. }))) => {
@@ -2731,6 +2751,15 @@ pub(super) mod target {
             }
             Some((_, None)) => return Err(Status::already_exists(format!("cell {child} is here"))),
         };
+        // Re-check taint after any superseding/stale `retire` above: if that retirement suffered
+        // an ambiguous retried DELETE on a shared `(child, origin.parent, origin.at, bucket)` key
+        // (e.g. differing only in `origin.epoch`) and still returned `Ok(())`, refuse to reuse the
+        // tainted bucket reference key (review 477 #3011).
+        if daemon.migrations.is_ref_tainted(child, origin, &bucket) {
+            return Err(Status::unavailable(format!(
+                "previous reference DELETE for {child} had an ambiguous outcome on this host"
+            )));
+        }
         // Reserve `child` across the managed disk pool and check every managed disk (in addition
         // to `path`) so a replacement migration cannot be prepared on another disk while an
         // existing or partially deleted (`store.deleted`) directory for `child` still exists on
@@ -2829,21 +2858,23 @@ pub(super) mod target {
     }
 
     /// Gives up the older migration of `found`, never accepted, for one of `origin` in `bucket`:
-    /// its cell, if taken into place, and its reference, unless the newer one's is the same; what
-    /// it staged goes once the newer one is noted in its place (or when a detached background
-    /// retirement finishes, review 473 #2986/#2987).
+    /// its cell, if taken into place, and its reference, unless the newer one's is the same;
+    /// returns `true` when `retire` ran and durably removed `found`'s journal entry (so the caller
+    /// must publish supersession and drop staging immediately, review 477 #3018), or `false` when
+    /// the same-origin shortcut kept `found`'s entry until `host.note` overwrites it.
     async fn supersede(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
         found: &Entry,
         origin: Origin,
         bucket: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         host.drop_moved(found).map_err(journal)?;
         if (found.origin, found.bucket.as_str()) != (origin, bucket) {
             retire(daemon, host, found, RetireKind::Supersede).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Why [`retire`] is retiring `entry`, determining what detached background completion must
@@ -2901,23 +2932,33 @@ pub(super) mod target {
         let host_bg = Arc::clone(host);
         let entry_bg = entry.clone();
         let _bg = daemon.spawn(async move {
-            // Keep `_guard` alive across BOTH `host_bg.retire` AND any detached staging cleanup /
-            // outcome publication so a retry cannot recreate the staging directory before cleanup
-            // finishes (review 473 #2986).
+            // Keep `_guard` alive across BOTH remote DELETE, local journal forget, AND any
+            // detached staging cleanup / outcome publication so a retry cannot recreate the
+            // staging directory before cleanup finishes (review 473 #2986).
             let _guard = guard;
-            let retired = tokio::select! {
+            // Track per-attempt remote DELETE ambiguity separately from local journal cleanup:
+            // - Any failed/retried remote DELETE (even if a later retry returns `Ok(())`) or
+            //   daemon drain interrupting remote DELETE permanently taints `ref_key` (review 477
+            //   #3011).
+            // - A clean first-attempt remote DELETE followed by a local journal error does NOT
+            //   taint `ref_key`, allowing local cleanup to be retried after disk recovery (review
+            //   477 #3017).
+            let ambiguous = std::sync::atomic::AtomicBool::new(false);
+            let remote = tokio::select! {
                 biased;
                 () = crate::drain::started(&daemon_bg) => {
                     daemon_bg.migrations.tainted_refs.lock().unwrap().insert(ref_key);
                     return;
                 }
-                res = host_bg.retire(&entry_bg) => res,
+                res = host_bg.retire_reference_tracked(&entry_bg, &ambiguous) => res,
             };
-            if retired.is_err() {
-                // Ambiguous remote DELETE outcome: prevent this daemon from reusing the same
-                // `(child, origin, bucket)` reference key (review 473 #2985).
+            if remote.is_err() || ambiguous.load(std::sync::atomic::Ordering::Acquire) {
                 daemon_bg.migrations.tainted_refs.lock().unwrap().insert(ref_key);
             }
+            let retired = match remote {
+                Ok(()) => local_cell::upload::blocking(|| host_bg.forget(entry_bg.child)),
+                Err(err) => Err(err),
+            };
             if let Err(Ok(())) = tx.send(retired)
                 && let Some((migration, _)) = entry_bg.receiving()
             {
@@ -8111,26 +8152,32 @@ pub(super) mod target {
         /// 1. An ambiguous bucket `DELETE` failure permanently taints `(child, origin, bucket)` on
         ///    this daemon so subsequent `Prepare` retries (even for the same migration ID) are
         ///    refused with `UNAVAILABLE`.
-        /// 2. A fenced child in `retiring_children` is skipped by `reap_idle` so other idle
-        ///    migrations in the same sweep are still reaped.
-        /// 3. Detached `RetireKind::Supersede` completion publishes `note_incoming_superseded` and
-        ///    clears staging before releasing the child fence.
+        /// 1. A retried-then-succeeded bucket DELETE (ambiguous first attempt) taints
+        ///    `(child, origin.parent, origin.at, bucket)` (omitting `origin.epoch`) and blocks
+        ///    subsequent `Prepare` calls (review 473 #2985, review 477 #3011).
+        /// 2. A clean first-attempt remote DELETE does NOT taint the reference key (review 477
+        ///    #3017).
+        /// 3. Foreground supersession whose `retire` removed the old journal entry publishes
+        ///    `note_incoming_superseded` and removes old staging immediately even if `take`
+        ///    subsequently fails (e.g. destination path already exists; review 477 #3018).
+        /// 4. A fenced child in `retiring_children` is skipped by `reap_idle` so other idle
+        ///    migrations in the same sweep are still reaped (review 473 #2988).
         #[test]
         fn ambiguous_retire_taints_ref_and_reaper_skips_fenced_child() {
             use bucket_cell::object_bucket::ObjectBucket;
 
             #[derive(Debug)]
-            struct FailingDeleteStore {
+            struct FlakyDeleteStore {
                 inner: object_store::memory::InMemory,
-                fail_deletes: Arc<std::sync::atomic::AtomicBool>,
+                fail_remaining: Arc<std::sync::atomic::AtomicUsize>,
             }
-            impl std::fmt::Display for FailingDeleteStore {
+            impl std::fmt::Display for FlakyDeleteStore {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("FailingDeleteStore")
+                    f.write_str("FlakyDeleteStore")
                 }
             }
             #[async_trait::async_trait]
-            impl object_store::ObjectStore for FailingDeleteStore {
+            impl object_store::ObjectStore for FlakyDeleteStore {
                 async fn put_opts(
                     &self,
                     location: &object_store::path::Path,
@@ -8163,10 +8210,15 @@ pub(super) mod target {
                     'static,
                     object_store::Result<object_store::path::Path>,
                 > {
-                    if self.fail_deletes.load(Ordering::Acquire) {
+                    let prev = self.fail_remaining.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |n| n.checked_sub(1),
+                    );
+                    if prev.is_ok() {
                         return Box::pin(futures::stream::once(async {
                             Err(object_store::Error::Generic {
-                                store: "FailingDeleteStore",
+                                store: "FlakyDeleteStore",
                                 source: anyhow::anyhow!("ambiguous DELETE network reset").into(),
                             })
                         }));
@@ -8201,10 +8253,10 @@ pub(super) mod target {
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("ephemeral");
             let bucket_url = "memory:///ambiguous-retire-2985";
-            let fail_deletes = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let store = Arc::new(FailingDeleteStore {
+            let fail_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let store = Arc::new(FlakyDeleteStore {
                 inner: object_store::memory::InMemory::new(),
-                fail_deletes: Arc::clone(&fail_deletes),
+                fail_remaining: Arc::clone(&fail_remaining),
             });
             let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
             let daemon = Daemon::new();
@@ -8212,8 +8264,11 @@ pub(super) mod target {
             let host = ephemeral_host::open_on(&daemon.host, &journal_dir).unwrap();
 
             let origin = Origin { parent: CellId { tenant: 7, id: 1 }, at: 1, epoch: 1 };
+            let origin2 = Origin { parent: CellId { tenant: 7, id: 1 }, at: 2, epoch: 1 };
             let child_a = CellId { tenant: 7, id: 29851 };
             let child_b = CellId { tenant: 7, id: 29852 };
+            let child_c = CellId { tenant: 7, id: 29853 };
+            let child_d = CellId { tenant: 7, id: 29854 };
             let entry_a = Entry {
                 child: child_a,
                 path: dir.path().join("cell-a"),
@@ -8230,25 +8285,48 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: 0x102, token: 2 }),
             };
+            let entry_c = Entry {
+                child: child_c,
+                path: dir.path().join("cell-c"),
+                origin,
+                bucket: bucket_url.to_owned(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: 0x104, token: 3 }),
+            };
+            let entry_d = Entry {
+                child: child_d,
+                path: dir.path().join("cell-d"),
+                origin,
+                bucket: bucket_url.to_owned(),
+                epoch: 1,
+                migrating: Some(Migrating::Receiving { id: 0x201, token: 4 }),
+            };
             host.note(&entry_a).unwrap();
             host.note(&entry_b).unwrap();
+            host.note(&entry_c).unwrap();
+            host.note(&entry_d).unwrap();
+            let staged_d = super::super::target::staging(&entry_d.path, 0x201);
+            std::fs::create_dir_all(&staged_d).unwrap();
+            let conflict_d_path = dir.path().join("cell-d-existing");
+            std::fs::create_dir_all(&conflict_d_path).unwrap();
 
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async {
-                // 1. Ambiguous DELETE error taints `(child_a, origin, bucket)` and blocks even a
-                //    same-migration `Prepare` retry (review 473 #2985).
-                let err = super::super::target::retire(
+                // 1. First DELETE fails once with an ambiguous network error and retry succeeds:
+                //    `retire` returns `Ok(())`, YET `(child_a, origin.parent, origin.at, bucket)`
+                //    MUST be tainted (review 477 #3011) and block both same-epoch and
+                //    different-epoch `Prepare` calls.
+                super::super::target::retire(
                     &daemon,
                     &host,
                     &entry_a,
                     super::super::target::RetireKind::Refuse,
                 )
                 .await
-                .expect_err("ambiguous DELETE failure must return error");
-                assert_ne!(err.code(), tonic::Code::Ok);
+                .expect("retry after single ambiguous DELETE succeeds");
                 assert!(
                     daemon.migrations.is_ref_tainted(child_a, origin, bucket_url),
-                    "ambiguous DELETE failure must taint reference key"
+                    "retried-then-succeeded DELETE must still taint reference key"
                 );
                 let retry_err = super::super::target::take(
                     Arc::clone(&daemon),
@@ -8265,8 +8343,6 @@ pub(super) mod target {
                 .expect_err("same-migration retry must be refused after ambiguous DELETE");
                 assert_eq!(retry_err.code(), tonic::Code::Unavailable, "{retry_err:?}");
 
-                // Even with a different `origin.epoch`, the bucket reference key omits `epoch`, so
-                // reusing `(child_a, origin.parent, origin.at, bucket)` must still be refused.
                 let mut different_epoch = origin;
                 different_epoch.epoch = origin.epoch.saturating_add(1);
                 assert!(
@@ -8292,9 +8368,50 @@ pub(super) mod target {
                     "{different_epoch_err:?}"
                 );
 
-                // 2. While `child_a` is actively fenced in `retiring_children`, `reap_idle` must
+                // 2. Clean first-attempt remote DELETE does NOT taint the reference key (review
+                //    477 #3017).
+                super::super::target::retire(
+                    &daemon,
+                    &host,
+                    &entry_c,
+                    super::super::target::RetireKind::Refuse,
+                )
+                .await
+                .expect("clean first-attempt retire succeeds");
+                assert!(
+                    !daemon.migrations.is_ref_tainted(child_c, origin, bucket_url),
+                    "clean first-attempt DELETE must not taint reference key"
+                );
+
+                // 3. Foreground supersession whose `retire` removes `entry_d` must publish
+                //    superseded outcome and drop `staged_d` even when `take` fails afterward on
+                //    `conflict_d_path` (review 477 #3018).
+                daemon.migrations.note_incoming_preparing(0x201, child_d);
+                let supersede_err = super::super::target::take(
+                    Arc::clone(&daemon),
+                    super::super::target::Prepare {
+                        migration: 0x202,
+                        child: child_d,
+                        origin: origin2,
+                        bucket: bucket_url.to_owned(),
+                        path: conflict_d_path,
+                        epoch: 2,
+                    },
+                )
+                .await
+                .expect_err("take to an already-existing destination path must fail");
+                assert_eq!(supersede_err.code(), tonic::Code::AlreadyExists, "{supersede_err:?}");
+                assert!(
+                    !staged_d.exists(),
+                    "superseded staging directory must be removed once old journal entry is retired"
+                );
+                assert!(
+                    daemon.migrations.incoming.lock().unwrap().outcomes_by_id.contains_key(&0x201),
+                    "superseded migration terminal outcome must be published even if new take fails"
+                );
+
+                // 4. While `child_a` is actively fenced in `retiring_children`, `reap_idle` must
                 //    skip `child_a` and still reap `child_b` (review 473 #2988).
-                fail_deletes.store(false, Ordering::Release);
                 daemon.migrations.retiring_children.lock().unwrap().insert(child_a);
                 super::super::target::reap_idle(&daemon, Duration::ZERO)
                     .await

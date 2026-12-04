@@ -677,6 +677,10 @@ pub(crate) struct Pages {
     /// commit (default 2 = < 50% live; F_DISK raises this to 8 = < 12.5% live to cut write amp,
     /// board 15418).
     sparse_denom: u64,
+    /// Sparse extents that exceeded the persisted root's `SPARSE_KEPT` (16) cap on the last
+    /// commit: kept in memory so the next commit compacts every sparse extent instead of dropping
+    /// overflow candidates permanently (board 15833, review 477 #3013).
+    pending_sparse: Vec<(ExtentId, u32)>,
     /// Reusable backing storage for `Plan::data`, recycled in `Pages::apply` (capped at 16 MiB).
     plan_data: Vec<u8>,
     /// Reusable backing storage for `Plan::owners`, recycled in `Pages::apply` (capped at 16 MiB).
@@ -994,6 +998,7 @@ impl Pages {
             owners: OwnerCache::default(),
             live_counts: HashMap::new(),
             sparse_denom: 2,
+            pending_sparse: Vec::new(),
             plan_data: Vec::new(),
             plan_owners: Vec::new(),
             scratch: PlanScratch::default(),
@@ -1279,6 +1284,7 @@ impl Pages {
             nodes: Vec::new(),
             counts: self.tree.counts.clone(),
             root: self.committed.clone(),
+            overflow_sparse: self.pending_sparse.clone(),
             dead: Vec::new(),
             live_updates: Vec::new(),
             plan_sparse_ns: 0,
@@ -2289,8 +2295,15 @@ impl Pages {
         // into the plan (TASK-583).
         let sparse_t0 = std::time::Instant::now();
         let mut forced = BTreeSet::new();
-        if !self.committed.sparse.is_empty() {
-            let sparse_extents: Vec<(ExtentId, u32)> = self.committed.sparse.clone();
+        if !self.committed.sparse.is_empty() || !self.pending_sparse.is_empty() {
+            let mut sparse_extents: Vec<(ExtentId, u32)> =
+                Vec::with_capacity(self.committed.sparse.len() + self.pending_sparse.len());
+            sparse_extents.extend_from_slice(&self.committed.sparse);
+            for &entry in &self.pending_sparse {
+                if !sparse_extents.iter().any(|&(e, _)| e == entry.0) {
+                    sparse_extents.push(entry);
+                }
+            }
             self.owners.load(device, block_size, sparse_extents.iter().copied()).await?;
             let sparse_owned: Vec<(ExtentId, u32, Place)> = sparse_extents
                 .iter()
@@ -2549,7 +2562,8 @@ impl Pages {
                 _ => {}
             }
         }
-        sparse.truncate(SPARSE_KEPT);
+        let overflow_sparse =
+            if sparse.len() > SPARSE_KEPT { sparse.split_off(SPARSE_KEPT) } else { Vec::new() };
         // Every retired delta-journal extent is unreferenced once this checkpoint root commits —
         // verify decoded journal extents are strictly disjoint from the entire committed radix
         // tree before marking them dead (review 453 #2897, review 458 #2918).
@@ -2574,7 +2588,8 @@ impl Pages {
                     entry.extent
                 );
                 ensure!(
-                    !self.committed.sparse.iter().any(|&(e, _)| e == entry.extent),
+                    !self.committed.sparse.iter().any(|&(e, _)| e == entry.extent)
+                        && !self.pending_sparse.iter().any(|&(e, _)| e == entry.extent),
                     "corrupt root: delta-journal extent {:?} aliases tree.sparse",
                     entry.extent
                 );
@@ -2764,6 +2779,7 @@ impl Pages {
             nodes,
             counts,
             root: TreeRoot { size: self.size, height, top, sparse },
+            overflow_sparse,
             dead,
             live_updates,
             plan_sparse_ns,
@@ -2783,6 +2799,7 @@ impl Pages {
             nodes,
             counts,
             root,
+            overflow_sparse,
             dead,
             live_updates,
             ..
@@ -2846,6 +2863,7 @@ impl Pages {
         (tree.top, tree.counts) = (root.top, counts);
         tree.trim();
         self.committed = root;
+        self.pending_sparse = overflow_sparse;
         self.cut = n;
         if !self.journal.is_empty() {
             self.journal.clear();
@@ -3187,6 +3205,9 @@ pub(crate) struct Plan {
     counts: Vec<u64>,
     /// The contents, as the commit leaves them.
     pub root: TreeRoot,
+    /// Sparse extents beyond `SPARSE_KEPT` retained in memory for the next commit (review 477
+    /// #3013).
+    overflow_sparse: Vec<(ExtentId, u32)>,
     /// The extents the commit leaves unreferenced.
     pub dead: Vec<ExtentId>,
     /// Updated post-commit live block counts for every extent touched by this commit.
@@ -3816,6 +3837,51 @@ mod tests {
         model.write(BLOCK as u64 * 100, &[4; BLOCK]);
         model.commit();
         assert!(!model.device.extents().contains(&ext_a), "sparse extent A must be compacted");
+        model.check();
+    }
+
+    /// Review 477 #3013: when a single commit turns more than `SPARSE_KEPT` (16) extents sparse,
+    /// the overflow past 16 must be retained in memory and compacted on the next commit rather
+    /// than dropped permanently.
+    #[test]
+    fn sparse_overflow_past_sparse_kept_is_compacted_on_next_commit() {
+        let mut model = Model::new(16);
+        model.pages.set_sparse_denom(8);
+
+        let count = SPARSE_KEPT + 8; // 24 > 16
+        let mut orig_extents = Vec::with_capacity(count);
+        for i in 0..count {
+            let before: BTreeSet<ExtentId> = model.device.extents().into_iter().collect();
+            model.write((i * 16 * BLOCK) as u64, &vec![(i as u8).wrapping_add(1); 16 * BLOCK]);
+            model.commit();
+            let added: Vec<ExtentId> =
+                model.device.extents().into_iter().filter(|e| !before.contains(e)).collect();
+            // First added extent is the 16-block data extent (nodes are packed separately).
+            orig_extents.push(added[0]);
+        }
+
+        // Single commit overwrites 15/16 blocks of every one of the 24 extents, leaving 1/16 live
+        // (< 1/8) in all 24 extents simultaneously.
+        for i in 0..count {
+            model.write((i * 16 * BLOCK) as u64, &vec![0xE0u8.wrapping_add(i as u8); 15 * BLOCK]);
+        }
+        model.commit();
+        assert_eq!(
+            model.pages.root().sparse.len(),
+            SPARSE_KEPT,
+            "persisted root.sparse stays capped at SPARSE_KEPT"
+        );
+
+        // Next commit must compact ALL 24 sparse extents (not only the 16 in root.sparse).
+        model.write(((count + 1) * 16 * BLOCK) as u64, &[0x99; BLOCK]);
+        model.commit();
+        let remaining: BTreeSet<ExtentId> = model.device.extents().into_iter().collect();
+        for (i, ext) in orig_extents.iter().enumerate() {
+            assert!(
+                !remaining.contains(ext),
+                "sparse extent #{i} ({ext:?}) beyond SPARSE_KEPT must be compacted on next commit"
+            );
+        }
         model.check();
     }
 }
