@@ -59,7 +59,7 @@ pub fn encode_kept_as(
     let appendix = encode_appendix_as(&numbered, format);
     let rest = State { extents: Default::default(), ..state.clone() };
     let entries = (state.extents.iter())
-        .map(|(extent, location)| (*extent, location.key.as_str(), location.offset, location.len));
+        .map(|(extent, location)| (*extent, &*location.key, location.offset, location.len));
     (
         table::encode(
             entries,
@@ -224,7 +224,8 @@ mod tests {
     fn state_in(extents: u64, per_object: u64) -> State {
         let mut state = State::new(test_cell(3));
         for sequence in 0..extents {
-            let key = layout::segment(test_cell(3), sequence / per_object, 1);
+            let key: std::sync::Arc<str> =
+                std::sync::Arc::from(layout::segment(test_cell(3), sequence / per_object, 1));
             let location = Location { key, offset: sequence * 4096, len: 4096 };
             state.extents.insert(ExtentId::new(3, sequence), location);
         }
@@ -241,7 +242,14 @@ mod tests {
     fn checkpoints_hold_states() {
         for extents in [0, 1, 1819, 1820, 1821, 10_000] {
             let state = state(extents);
-            assert_eq!(decode(&encode(&state, encrypting())).unwrap(), state);
+            let decoded = decode(&encode(&state, encrypting())).unwrap();
+            assert_eq!(decoded, state);
+            // Board 2272 (TASK-472): extents in the same segment share one interned `Arc<str>`.
+            if extents >= 2 {
+                let first = &decoded.extents[&ExtentId::new(3, 0)].key;
+                let second = &decoded.extents[&ExtentId::new(3, 1)].key;
+                assert!(std::sync::Arc::ptr_eq(first, second));
+            }
             // cladefs: and the length of a segment it holds nothing in, freed, goes (doc-27).
             let mut freed = state.clone();
             freed.lengths.insert(layout::segment(test_cell(3), 99, 1), 4096);

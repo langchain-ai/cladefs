@@ -18,6 +18,7 @@ use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
 use fprint::TypeFingerprint;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use storage_device::ExtentId;
 
 /// The most bytes of entries a block holds.
@@ -34,10 +35,13 @@ const ENTRY: usize = 8 + 8 + 4 + 8 + 8;
 pub const MAX_KEY: usize = 1024;
 
 /// Where an extent is: in the object at `key`, `len` bytes at `offset`.
+///
+/// `key` is shared (`Arc<str>`) across all entries referencing the same object key in the table's
+/// footer (board 2272 / TASK-472).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: ExtentId,
-    pub key: String,
+    pub key: Arc<str>,
     pub offset: u64,
     pub len: u64,
 }
@@ -294,9 +298,55 @@ impl TableFooter {
     }
 
     /// The entries of the block `index` describes, whose bytes are `bytes`, checked against its
-    /// CRC.
+    /// CRC, sharing one `Arc<str>` allocation per distinct key referenced in the block.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn entries(&self, bytes: &[u8], index: &Block) -> Result<Vec<Entry>, Corrupt> {
+        // Past what this host addresses: not the block's length, refused.
+        if usize::try_from(index.len).ok() != Some(bytes.len())
+            || !bytes.len().is_multiple_of(ENTRY)
+            || crc(bytes) != index.crc
+        {
+            return Err(corrupt("block"));
+        }
+        let mut interned: Vec<Option<Arc<str>>> = vec![None; self.keys.len()];
+        let mut out = Vec::with_capacity(bytes.len() / ENTRY);
+        for entry in bytes.as_chunks::<ENTRY>().0 {
+            let (cell, rest) = entry.split_first_chunk::<8>().ok_or_else(|| corrupt("entry"))?;
+            let (sequence, rest) = rest.split_first_chunk::<8>().ok_or_else(|| corrupt("entry"))?;
+            let (key, rest) = rest.split_first_chunk::<4>().ok_or_else(|| corrupt("entry"))?;
+            let (offset, rest) = rest.split_first_chunk::<8>().ok_or_else(|| corrupt("entry"))?;
+            let (len, _) = rest.split_first_chunk::<8>().ok_or_else(|| corrupt("entry"))?;
+            // Past what this host addresses: no key of its, refused below.
+            let key_idx = usize::try_from(u32::from_le_bytes(*key)).map_err(|_| corrupt("key"))?;
+            let slot = interned.get_mut(key_idx).ok_or_else(|| corrupt("key"))?;
+            let key = match slot {
+                Some(arc) => Arc::clone(arc),
+                None => {
+                    let raw = self.keys.get(key_idx).ok_or_else(|| corrupt("key"))?;
+                    let arc: Arc<str> = Arc::from(raw.as_str());
+                    *slot = Some(Arc::clone(&arc));
+                    arc
+                }
+            };
+            out.push(Entry {
+                id: ExtentId::new(u64::from_le_bytes(*cell), u64::from_le_bytes(*sequence)),
+                key,
+                offset: u64::from_le_bytes(*offset),
+                len: u64::from_le_bytes(*len),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Like [`TableFooter::entries`], reusing caller-interned `Arc<str>` keys across all blocks of
+    /// a whole-table decode (board 2272 / TASK-472).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn entries_with_keys(
+        &self,
+        bytes: &[u8],
+        index: &Block,
+        interned: &[Arc<str>],
+    ) -> Result<Vec<Entry>, Corrupt> {
         // Past what this host addresses: not the block's length, refused.
         if usize::try_from(index.len).ok() != Some(bytes.len())
             || !bytes.len().is_multiple_of(ENTRY)
@@ -312,10 +362,10 @@ impl TableFooter {
             let (len, _) = rest.split_first_chunk::<8>().ok_or_else(|| corrupt("entry"))?;
             // Past what this host addresses: no key of its, refused below.
             let key = usize::try_from(u32::from_le_bytes(*key)).ok();
-            let key = key.and_then(|key| self.keys.get(key)).ok_or_else(|| corrupt("key"))?;
+            let key = key.and_then(|key| interned.get(key)).ok_or_else(|| corrupt("key"))?;
             Ok(Entry {
                 id: ExtentId::new(u64::from_le_bytes(*cell), u64::from_le_bytes(*sequence)),
-                key: key.clone(),
+                key: Arc::clone(key),
                 offset: u64::from_le_bytes(*offset),
                 len: u64::from_le_bytes(*len),
             })
@@ -354,6 +404,7 @@ pub fn decode_with_key(
         .ok_or_else(|| corrupt("footer's place"))?;
     let footer = TableFooter::decode(parts.check_footer(footer_slice)?, format)?;
     let data = crate::data(bytes, keys)?;
+    let interned: Vec<Arc<str>> = footer.keys.iter().map(|k| Arc::from(k.as_str())).collect();
     let mut entries = Vec::new();
     for index in &footer.blocks {
         // cladefs: checked, a forged offset refused (board 7011), as the appendix's is below.
@@ -361,7 +412,7 @@ pub fn decode_with_key(
         let range = range.and_then(|(offset, len)| Some(offset..offset.checked_add(len)?));
         let block =
             range.and_then(|range| data.get(range)).ok_or_else(|| corrupt("block's place"))?;
-        entries.extend(footer.entries(block, index)?);
+        entries.extend(footer.entries_with_keys(block, index, &interned)?);
     }
     let Appendix { offset, len, crc: expected } = footer.appendix;
     // Past what this host addresses: no range, refused below as corrupt.
@@ -383,7 +434,7 @@ mod tests {
         (0..count)
             .map(|sequence| Entry {
                 id: ExtentId::new(3, sequence),
-                key: format!("segments/{}", sequence / 1000),
+                key: Arc::from(format!("segments/{}", sequence / 1000)),
                 offset: sequence * 4096,
                 len: 4096,
             })
@@ -407,8 +458,7 @@ mod tests {
 
     /// The table of `entries`, authenticated under `key`.
     fn encrypted(entries: &[Entry], key: (&Secret, KeyId)) -> Vec<u8> {
-        let rows =
-            entries.iter().map(|entry| (entry.id, entry.key.as_str(), entry.offset, entry.len));
+        let rows = entries.iter().map(|entry| (entry.id, &*entry.key, entry.offset, entry.len));
         encode(rows, b"rest".to_vec(), b"appendix", key, TEST_FORMAT.current)
     }
 

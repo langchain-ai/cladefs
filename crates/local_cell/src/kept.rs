@@ -160,7 +160,7 @@ mod tests {
     use crate::layout::Data;
 
     fn freed(freed: u64, uploader: bool, len: u64) -> Kept {
-        let location = extent_frame::segment::Location { key: "k".to_owned(), offset: 0, len };
+        let location = extent_frame::segment::Location { key: "k".into(), offset: 0, len };
         Kept { entry: Extent { len, data: Data::Bucket(location) }, freed, uploader }
     }
 

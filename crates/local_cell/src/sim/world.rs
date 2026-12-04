@@ -2547,7 +2547,7 @@ impl World {
                 }
             }
             for (extent, location) in &state.extents {
-                if !keys.contains(&location.key) {
+                if !keys.contains(&*location.key) {
                     violations.push(format!(
                         "{extent:?} of {id}: {} is gone",
                         location.key,

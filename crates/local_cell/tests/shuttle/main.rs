@@ -277,7 +277,7 @@ fn run() {
                             });
                         let on_their_own = closed.footer.own().map(|(extent, location)| {
                             let data = extent_frame::data(
-                                &own[&location.key],
+                                &own[&*location.key],
                                 &bucket_cell::testing::ring([CELL]).of(CELL.id),
                             )
                             .unwrap();
@@ -393,7 +393,7 @@ impl Bucket {
         };
         let location = &error.downcast_ref::<BucketData>().unwrap().location;
         let objects = self.0.lock().unwrap();
-        let Some(object) = objects.get(&location.key) else {
+        let Some(object) = objects.get(&*location.key) else {
             anyhow::bail!("{error:#}, which the uploader uploaded not");
         };
         let data = &object[location.offset as usize..][..location.len as usize];

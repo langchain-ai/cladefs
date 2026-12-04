@@ -372,9 +372,9 @@ impl<B: Bucket> Writer<B> {
             return Err(error.clone());
         }
         let chain = inner.chain.admit(&footer)?;
-        let keys: BTreeSet<&String> = own.iter().map(|(key, _)| key).collect();
+        let keys: BTreeSet<&str> = own.iter().map(|(key, _)| key.as_str()).collect();
         for (extent, location) in footer.own() {
-            if !keys.contains(&location.key) {
+            if !keys.contains(&*location.key) {
                 return Err(Error::Corrupt(format!("{extent:?} is stored at {}", location.key)));
             }
         }
@@ -751,7 +751,7 @@ impl<B: Bucket> Writer<B> {
                 }
                 let Pending { footer, data_len, .. } = entry.remove();
                 for (_, location) in footer.own() {
-                    inner.preuploaded_own.remove(&location.key);
+                    inner.preuploaded_own.remove(&*location.key);
                 }
                 inner.state.apply(&footer, data_len);
             }
@@ -876,7 +876,7 @@ impl<B: Bucket> Writer<B> {
                 }
                 let Pending { footer, .. } = entry.remove();
                 for (_, location) in footer.own() {
-                    inner.preuploaded_own.remove(&location.key);
+                    inner.preuploaded_own.remove(&*location.key);
                 }
             }
             inner.state = state;

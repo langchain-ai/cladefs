@@ -2806,7 +2806,7 @@ mod tests {
             let before = keys(&*bucket).await;
             let report = collect(&*bucket, 1).await.unwrap();
             assert_eq!(report, Report { deleted: 1, retired: 0, ..report });
-            let left: Vec<_> = before.into_iter().filter(|key| *key != gone).collect();
+            let left: Vec<_> = before.into_iter().filter(|key| key.as_str() != &*gone).collect();
             assert_eq!(keys(&*bucket).await, left);
             assert!(left.contains(&ahead) && left.contains(&layout::head(test_cell(1))));
         });
@@ -3189,8 +3189,10 @@ mod tests {
                 commit(&writer, Commit { tag: n + 1, extents, ..Commit::default() }).await;
                 freed.push(extent);
             }
-            let segments: Vec<String> =
-                freed.iter().map(|&extent| writer.location(extent).unwrap().key).collect();
+            let segments: Vec<String> = freed
+                .iter()
+                .map(|&extent| writer.location(extent).unwrap().key.to_string())
+                .collect();
             let frees = Commit { tag: SEGMENTS + 1, frees: freed, ..Commit::default() };
             commit(&writer, frees).await;
             writer.checkpoint().await.unwrap();
@@ -4997,7 +4999,10 @@ mod tests {
             assert_eq!(report.unwrap().deleted, 1);
             let left = keys(&*direct).await;
             assert!(!left.contains(&stray), "{left:?}");
-            assert!(left.contains(&live) && left.contains(&cp_key), "{left:?}");
+            assert!(
+                left.iter().any(|k| k.as_str() == &*live) && left.contains(&cp_key),
+                "{left:?}"
+            );
             assert!(
                 !asked.iter().any(|req| req == &format!("get {cp_key}")),
                 "a pass GETs the checkpoint {cp_key} whole: {asked:?}"
@@ -5048,8 +5053,11 @@ mod tests {
 
             Collector::new().collect_cell(&*direct, cell, 1).await.unwrap();
             let left = keys(&*direct).await;
-            assert!(!left.contains(&freed_seg_key), "freed segment should be reclaimed");
-            assert!(left.contains(&kept_seg_key), "live segment must remain");
+            assert!(
+                !left.iter().any(|k| k.as_str() == &*freed_seg_key),
+                "freed segment should be reclaimed"
+            );
+            assert!(left.iter().any(|k| k.as_str() == &*kept_seg_key), "live segment must remain");
             assert!(left.contains(&cp_key), "the head's checkpoint must remain");
         });
     }
@@ -5109,7 +5117,10 @@ mod tests {
             let named = [(&forked, ext_v1), (&forked, ext_live), (&live, ext_live), (&*v2, ext_v2)];
             for (state, extent) in named {
                 let location = state.extents.get(&extent).expect("the state names it");
-                assert!(left.contains(&location.key), "{extent:?} at {location:?} gone: {left:?}");
+                assert!(
+                    left.iter().any(|k| k.as_str() == &*location.key),
+                    "{extent:?} at {location:?} gone: {left:?}"
+                );
             }
         });
     }
@@ -5140,7 +5151,10 @@ mod tests {
             writer.checkpoint().await.unwrap();
 
             Collector::new().collect_cell(&*direct, cell, 1).await.unwrap();
-            assert!(keys(&*direct).await.contains(&object), "the first version's extent went");
+            assert!(
+                keys(&*direct).await.iter().any(|k| k.as_str() == &*object),
+                "the first version's extent went"
+            );
             let checkpoints = Checkpoints::new(&*direct, 0);
             let (state, _) = recovery::recover_at(&checkpoints, cell, first).await.unwrap();
             let location = state.extents.get(&held).expect("the first version names it");

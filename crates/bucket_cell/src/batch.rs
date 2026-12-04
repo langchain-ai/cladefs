@@ -317,7 +317,7 @@ impl Data {
                         layout::own_extent_as(extent, data, encrypting, format)
                     }
                 };
-                (location.key.clone(), framed.into())
+                (location.key.to_string(), framed.into())
             })
             .collect();
         let data_len = self.segment.len() as u64;
@@ -348,7 +348,7 @@ impl Data {
                         layout::own_extent_as(extent, data, encrypting, format)
                     }
                 };
-                (location.key.clone(), framed.into())
+                (location.key.to_string(), framed.into())
             })
             .collect();
         let data_len = self.segment.len() as u64;
@@ -426,7 +426,7 @@ mod tests {
         let key = layout::extent(layout::TEST_CELL, 2, footer.segment, large);
         assert_eq!(
             footer.own().collect::<Vec<_>>(),
-            [(large, layout::Location { key: key.clone(), offset: 0, len: 5 })]
+            [(large, layout::Location { key: key.as_str().into(), offset: 0, len: 5 })]
         );
         let contents = footer.contents;
         assert_eq!(
@@ -468,7 +468,7 @@ mod tests {
         let key = layout::extent(layout::TEST_CELL, 2, 0, other);
         assert_eq!(
             footer.own().collect::<Vec<_>>(),
-            [(other, layout::Location { key: key.clone(), offset: 0, len: 5 })]
+            [(other, layout::Location { key: key.as_str().into(), offset: 0, len: 5 })]
         );
         assert_eq!(footer.contents.frees, [small, large, inherited]);
         let own: Vec<_> = objects.own.iter().map(|(key, _)| key.clone()).collect();

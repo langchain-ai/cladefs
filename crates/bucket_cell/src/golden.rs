@@ -421,7 +421,7 @@ fn checkpoint_table_footer() -> TableFooter {
         commit: layout::tag(4, 13),
         runs: vec![(
             ExtentId::new(CELL.id, 14),
-            Location { key: layout::segment(CELL, 9, 4), offset: 4096, len: 8192 },
+            Location { key: layout::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
         )],
     });
     TableFooter {

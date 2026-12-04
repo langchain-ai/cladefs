@@ -149,7 +149,7 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             let seg1 = writer.add_segment(framed1).unwrap();
             writer.upload(seg1).await.unwrap();
             let raw_loc = raw_own.unwrap_or_else(|| Location {
-                key: bucket_cell::layout::segment(cell, seg1, writer.epoch()),
+                key: bucket_cell::layout::segment(cell, seg1, writer.epoch()).into(),
                 offset: 0,
                 len: raw_data.len() as u64,
             });
@@ -185,7 +185,7 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             let seg2 = writer.add_segment(framed2).unwrap();
             writer.upload(seg2).await.unwrap();
             let zstd_loc = zstd_own.unwrap_or_else(|| Location {
-                key: bucket_cell::layout::segment(cell, seg2, writer.epoch()),
+                key: bucket_cell::layout::segment(cell, seg2, writer.epoch()).into(),
                 offset: 0,
                 len: zstd_data.len() as u64,
             });

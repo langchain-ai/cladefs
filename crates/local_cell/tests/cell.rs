@@ -430,7 +430,7 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
         cell.acknowledged(closed.number).await.unwrap();
     }
     let key = bucket_cell::layout::segment(CELL, second.footer.segment, second.footer.epoch);
-    assert_eq!(located(0).key, key);
+    assert_eq!(&*located(0).key, key);
     assert_eq!(located(1), at[1]);
     let live = |at: &str| {
         let sparse = cell.sparse(|_| false).unwrap();
@@ -446,7 +446,7 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
 #[tokio::test(flavor = "multi_thread")]
 async fn extents_the_cell_opened_with_relocate() {
     let key = bucket_cell::layout::segment(CELL, 3, 1);
-    let location = Location { key, offset: 0, len: BLOCK as u64 };
+    let location = Location { key: key.into(), offset: 0, len: BLOCK as u64 };
     let mut state = bucket_cell::State::new(CELL);
     state.extents.insert(extent(5), location.clone());
     state.next_sequence = 6;
@@ -664,7 +664,7 @@ async fn the_write_ahead_log_keeps_freed_data_until_acknowledged() {
     let blocks: Vec<_> = (1..=16).map(|sequence| (extent(sequence), BLOCK as u64)).collect();
     assert_eq!(written, blocks);
     let own = Location {
-        key: extent_key(CELL, WRITER.epoch(), writing.footer.segment, extent(17)),
+        key: extent_key(CELL, WRITER.epoch(), writing.footer.segment, extent(17)).into(),
         offset: 0,
         len: 32 << 10,
     };
@@ -709,7 +709,7 @@ async fn the_write_ahead_log_keeps_freed_data_until_acknowledged() {
 
 /// cladefs: where in the bucket an extent of `len` bytes is: at `offset` in the object at `key`.
 fn bucket_location(key: &str, offset: u64, len: u64) -> Location {
-    Location { key: key.to_owned(), offset, len }
+    Location { key: key.into(), offset, len }
 }
 
 /// cladefs: a cell holds the extents the bucket holds of its cell as of its opening: recovered
@@ -1308,7 +1308,7 @@ async fn segments_close_for_the_writer_of_their_chain() {
     cell.flush().await.unwrap();
     let closed = cell.closed(usize::MAX).await.unwrap();
     let [first] = &closed[..] else { panic!("{} segments closed", closed.len()) };
-    let own = Location { key: extent_key(CELL, 3, 5, extent(2)), offset: 0, len: 32 << 10 };
+    let own = Location { key: extent_key(CELL, 3, 5, extent(2)).into(), offset: 0, len: 32 << 10 };
     assert_eq!(
         first.footer,
         Footer {
@@ -1346,10 +1346,10 @@ async fn segments_close_for_the_writer_of_their_chain() {
     let [(key, own_bytes)] = &first.own_bytes().unwrap()[..] else { panic!("no extent's own") };
     assert_eq!(
         (
-            key,
+            key.as_str(),
             extent_frame::data(own_bytes, &bucket_cell::testing::ring([CELL]).of(CELL.id)).unwrap()
         ),
-        (&own.key, pattern(2, 0, 32 << 10))
+        (&*own.key, pattern(2, 0, 32 << 10))
     );
 
     // The next follows it; a version's names the version.

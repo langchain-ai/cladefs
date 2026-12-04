@@ -111,9 +111,9 @@ impl Density {
     fn gained(&mut self, at: &Location) {
         let counts = self.counts(&at.key);
         let Some(live) = self.live.as_mut().filter(|_| counts) else { return };
-        match live.get_mut(&at.key) {
+        match live.get_mut(&*at.key) {
             Some(bytes) => *bytes += at.len,
-            None => drop(live.insert(at.key.clone(), at.len)),
+            None => drop(live.insert(at.key.to_string(), at.len)),
         }
     }
 
@@ -121,11 +121,11 @@ impl Density {
     fn lost(&mut self, at: &Location) {
         let counts = self.counts(&at.key);
         let Some(live) = self.live.as_mut().filter(|_| counts) else { return };
-        let bytes = live.get_mut(&at.key).expect("a segment it holds an extent in");
+        let bytes = live.get_mut(&*at.key).expect("a segment it holds an extent in");
         *bytes -= at.len;
         if *bytes == 0 {
-            live.remove(&at.key);
-            self.lens.remove(&at.key);
+            live.remove(&*at.key);
+            self.lens.remove(&*at.key);
         }
     }
 
@@ -203,10 +203,11 @@ impl Own {
 
 /// The most bytes of the process's heap an entry of a cell's own layer holds, its writer's map's
 /// entry for it once acknowledged included: what the extent daemon counts each of
-/// [`Own::entries`] as. A bound, measured by `bench_fork_extent_memory` (cladefs, TASK-453), which
-/// fails past it: 613 bytes a block written, committed and uploaded, with what else the cell and
-/// its writer keep of it, its location's key a string of its own in each map (TASK-472).
-pub const OWN_ENTRY_BYTES: u64 = 1024;
+/// [`Own::entries`] as. A bound, measured by `bench_fork_extent_memory` (cladefs, TASK-453,
+/// board 2272 / TASK-472), which fails past it: 294 bytes a block written, committed and uploaded
+/// at 4,096 blocks (739 bytes/block amortized at 64 blocks), with `Location::key` interned as
+/// `Arc<str>` across each segment's extents.
+pub const OWN_ENTRY_BYTES: u64 = 768;
 
 impl Drop for Extents {
     fn drop(&mut self) {
@@ -369,8 +370,8 @@ impl Extents {
                 Entry::Own(Extent { data: Data::Bucket(at), .. }) | Entry::Bucket(at) => at,
                 Entry::Own(_) => continue,
             };
-            if keys.contains(&at.key) {
-                held.entry(at.key.clone()).or_default().push((extent, at.clone()));
+            if keys.contains(&*at.key) {
+                held.entry(at.key.to_string()).or_default().push((extent, at.clone()));
             }
         }
         for extents in held.values_mut() {
@@ -453,7 +454,7 @@ impl Extents {
                 Entry::Own(_) => continue,
             };
             if self.density.counts(&at.key) {
-                *live.entry(at.key.as_str()).or_default() += at.len;
+                *live.entry(&*at.key).or_default() += at.len;
             }
         }
         let counted: HashMap<&str, u64> =
@@ -534,7 +535,7 @@ mod tests {
 
     /// Where the bucket holds an extent: in a segment of the base's, at `offset`.
     fn at(offset: u64) -> Location {
-        let key = bucket_cell::layout::segment(bucket_cell::layout::test_cell(1), 1, 1);
+        let key = bucket_cell::layout::segment(bucket_cell::layout::test_cell(1), 1, 1).into();
         Location { key, offset, len: 4096 }
     }
 
@@ -592,7 +593,7 @@ mod tests {
         assert_eq!(one.remove(&extent(4)), None);
         one.insert(extent(5), pieces(2));
         let key = bucket_cell::layout::segment(bucket_cell::layout::test_cell(1), 3, 1);
-        let moved = Location { key, offset: 0, len: 4096 };
+        let moved = Location { key: key.into(), offset: 0, len: 4096 };
         one.place(&extent(6), Data::Bucket(moved.clone()));
         assert_eq!(one.remove(&extent(20)), Some(pieces(1)));
 
@@ -617,9 +618,12 @@ mod tests {
         let entries: Vec<_> = expected.iter().map(|(extent, entry)| (*extent, entry.len)).collect();
         assert_eq!(lens, entries);
         assert_eq!(one.own().count(), 2);
-        // Its own: 5 and 6; hidden: 4, 5 and 6, one run, and its own, one more: as many as copy
-        // its writer's map of 10 whole at most, one.
-        assert_eq!(more_than(counted), Own { entries: 5, runs: 1 });
+        // Its own: 5 and 6; hidden: 4, 5 and 6, one run, and its own, one more: capped at as many
+        // runs as copy its writer's map of 10 whole (`10 * ENTRY_BYTES / RUN_BYTES`).
+        assert_eq!(
+            more_than(counted),
+            Own { entries: 5, runs: 2u64.min(10 * ENTRY_BYTES / RUN_BYTES) }
+        );
 
         // The other's, and the bucket's layer, unchanged.
         assert!(one.shares_bucket_with(&other));
@@ -636,7 +640,8 @@ mod tests {
     /// What a cell hides of its bucket's layer is counted by the runs it makes there, side by
     /// side in its order, each a path its writer's map, the bucket's layer's shared, copies as it
     /// removes or places them anew; its own entries, acknowledged, one more; and as many as copy
-    /// the map whole at most: 1,000 entries, of 512 bytes, 125 runs of 4 KiB.
+    /// the map whole at most: 1,000 entries, of [`ENTRY_BYTES`] bytes, `1000 * ENTRY_BYTES / RUN_BYTES`
+    /// runs of 4 KiB (62 with `ENTRY_BYTES = 256`).
     #[test]
     fn cells_count_the_runs_their_writers_change() {
         let base: bucket_cell::recovery::Extents =
@@ -660,8 +665,9 @@ mod tests {
         for sequence in (100..1000).step_by(2) {
             extents.remove(&extent(sequence));
         }
-        assert_eq!(runs(&extents), 125, "as many as copy it whole");
-        assert_eq!(more_than(counted), Own { entries: 458, runs: 125 });
+        let whole = 1000 * ENTRY_BYTES / RUN_BYTES;
+        assert_eq!(runs(&extents), whole, "as many as copy it whole");
+        assert_eq!(more_than(counted), Own { entries: 458, runs: whole });
         drop(extents);
         assert_eq!(own_held(), counted);
     }

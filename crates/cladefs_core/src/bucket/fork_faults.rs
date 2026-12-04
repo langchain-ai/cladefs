@@ -726,7 +726,7 @@ async fn forks_orphaned_by_a_lost_host_keep_what_they_inherited_until_deleted() 
     drop(parent);
     let stored = || {
         let listed = block_on(bucket_cell::Bucket::list(&*world.bucket, "")).unwrap();
-        listed.iter().any(|meta| meta.key == key)
+        listed.iter().any(|meta| meta.key.as_str() == &*key)
     };
     world.collect("orphaned");
     assert!(stored(), "what the fork inherited went while it is live");

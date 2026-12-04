@@ -28,7 +28,7 @@ use crate::segments::{
 use crate::shared::SharedLock;
 use crate::state::{
     Framing, Gate, Granted, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
-    Standing, State, Uncommitted, Unreferenced, Writable,
+    Standing, State, StateSnapshot, Uncommitted, Unreferenced, Writable,
 };
 use crate::sync::{AsyncMutex, AsyncMutexGuard, Event, Mutex, rules};
 use crate::timings::{self, Flush, Waits, flush};
@@ -245,6 +245,9 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: shared with the framings of its segments, each of which ends itself in it, on a
     /// thread of its own (TASK-153.8).
     state: Arc<SharedLock<Mutex<State<D::File>>>>,
+    /// Lock-free mirror of `wal_bytes`, `granted` ceiling, and `failed` updated on every
+    /// [`Locked`] drop so `/metrics` and lag checks never stall on `state` (board 7416).
+    snapshot: Arc<StateSnapshot>,
     /// Held by a commit.
     committing: AsyncMutex<()>,
     /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
@@ -1476,7 +1479,9 @@ impl<D: Dir> Recovering<D> {
             let segment = SegmentId { cell: cell.id, number };
             let key = bucket_cell::layout::segment(cell, footer.segment, footer.epoch);
             leaving.push((segment_path(segment), Some(key)));
-            leaving.extend(footer.own().map(|(extent, at)| (extent_path(extent), Some(at.key))));
+            leaving.extend(
+                footer.own().map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
+            );
         }
         leave(&*dir, cache.as_deref(), leaving);
 
@@ -1706,6 +1711,7 @@ impl<D: Dir> LocalCell<D> {
             replay
         };
         let punch_pins = dir.punch_pins();
+        let snapshot = Arc::new(StateSnapshot::new(queue.bytes() + segments.open_bytes()));
         LocalCell {
             dir,
             block_size,
@@ -1743,10 +1749,12 @@ impl<D: Dir> LocalCell<D> {
                     framing: Framing::default(),
                     granted: None,
                     checkpoint_bytes,
+                    snapshot: Arc::clone(&snapshot),
                     #[cfg(any(test, feature = "audit"))]
                     replay,
                 }),
             )),
+            snapshot,
             committing: AsyncMutex::new("store commit", ()),
             durability: SharedLock::new("store durability", Mutex::new(Durability::new(epoch))),
             flushing: AsyncMutex::new(
@@ -1786,7 +1794,7 @@ impl Places for Local {
     fn seal(&mut self, extent: ExtentId, seal: Seal) {
         let entry = match seal {
             Seal::Run(Location { key, offset, len }) => {
-                let segment = self.segments[&key];
+                let segment = self.segments[&*key];
                 let piece = Piece { segment, offset, extent_offset: 0, len };
                 Extent { len, data: Data::Pieces(vec![piece]) }
             }
@@ -2144,7 +2152,7 @@ impl<D: Dir> LocalCell<D> {
             if let Place::Bucket(location) = place_of(entry) {
                 let len = entry.len();
                 by_key
-                    .entry(location.key)
+                    .entry(location.key.to_string())
                     .and_modify(|(first, bytes)| {
                         if extent < *first {
                             *first = extent;
@@ -3186,9 +3194,15 @@ impl<D: Dir> LocalCell<D> {
         Ok(())
     }
 
-    /// cladefs: what its guest was granted to hold, if anything (board 14982).
+    /// cladefs: what its guest was granted to hold, if anything (board 14982). Reads the lock-free
+    /// snapshot updated on every state lock release so `/metrics` scrapes never block behind
+    /// commits holding `LocalCell::state` (board 7416).
     pub fn granted(&self) -> Result<Option<u64>, Error> {
-        Ok(self.state()?.granted.as_ref().map(|granted| granted.ceiling))
+        if self.snapshot.failed.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.state()?;
+        }
+        let ceiling = self.snapshot.granted.load(std::sync::atomic::Ordering::Acquire);
+        Ok((ceiling > 0).then_some(ceiling))
     }
 
     /// cladefs: what `footprint` holds for the rest of a grant of `ceiling` bytes, as `state`
@@ -4897,10 +4911,14 @@ impl<D: Dir> LocalCell<D> {
                             None => state.own_files.file(&*self.dir, extent)?.size(),
                         };
                         let dir = self.dir.clone();
-                        own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
-                            let file = dir.open(&path, true)?;
-                            crate::framed::read_object_exact(&file, size)
-                        }));
+                        own.push(crate::uploads::ClosedOwn::new(
+                            location.key.to_string(),
+                            size,
+                            move || {
+                                let file = dir.open(&path, true)?;
+                                crate::framed::read_object_exact(&file, size)
+                            },
+                        ));
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
@@ -5015,10 +5033,14 @@ impl<D: Dir> LocalCell<D> {
                             None => state.own_files.file(&*self.dir, extent)?.size(),
                         };
                         let dir = self.dir.clone();
-                        own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
-                            let file = dir.open(&path, true)?;
-                            crate::framed::read_object_exact(&file, size)
-                        }));
+                        own.push(crate::uploads::ClosedOwn::new(
+                            location.key.to_string(),
+                            size,
+                            move || {
+                                let file = dir.open(&path, true)?;
+                                crate::framed::read_object_exact(&file, size)
+                            },
+                        ));
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
@@ -6010,10 +6032,14 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: the bytes of its write-ahead log not yet acknowledged in the bucket, those the open
-    /// segment's commits sealed included: what the uploader's lag bounds (TASK-165.9).
+    /// segment's commits sealed included: what the uploader's lag bounds (TASK-165.9). Reads the
+    /// lock-free snapshot updated on every state lock release so `/metrics` scrapes and lag checks
+    /// never block behind commits holding `LocalCell::state` (board 7416).
     pub fn wal_bytes(&self) -> Result<u64, Error> {
-        let state = self.state()?;
-        Ok(state.wal.bytes() + state.segments.open_bytes())
+        if self.snapshot.failed.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.state()?;
+        }
+        Ok(self.snapshot.wal_bytes.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// The root as of the last commit: empty if none set one.
@@ -7402,5 +7428,34 @@ mod tests {
         assert_eq!(reopened.info().unwrap().capacity, grown_cap);
         assert_eq!(reopened.root().unwrap(), b"root-v2");
         reopened.close().await.unwrap();
+    }
+
+    /// Board 7416: `wal_bytes()` and `granted()` (scraped by `cladefsd` `/metrics`) read lock-free
+    /// snapshots updated on every `Locked` release so scrapes never block while a commit holds
+    /// `LocalCell::state` across slow disk I/O.
+    #[tokio::test]
+    async fn wal_bytes_and_granted_do_not_block_on_state_lock() {
+        let cell_id = CellId { tenant: 7, id: 7416 };
+        let dir = crate::MemDir::new();
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let cell = LocalCell::create(dir, description, Options::default()).unwrap();
+
+        let ext = ExtentId::new(cell_id.id, 1);
+        cell.write(ext, 0, &vec![0xab; 8192]).await.unwrap();
+        cell.commit(None).await.unwrap();
+        cell.grant(64 * 1024).unwrap();
+        assert_eq!(cell.wal_bytes().unwrap(), 8192);
+        assert_eq!(cell.granted().unwrap(), Some(64 * 1024));
+
+        // Hold `LocalCell::state` on the current thread: if either `wal_bytes()` or `granted()`
+        // attempted to lock `self.state`, `SharedLock` would immediately panic/deadlock.
+        let _guard = cell.lock();
+        assert_eq!(cell.wal_bytes().unwrap(), 8192);
+        assert_eq!(cell.granted().unwrap(), Some(64 * 1024));
+        drop(_guard);
+
+        cell.grant(0).unwrap();
+        assert_eq!(cell.granted().unwrap(), None);
+        cell.close().await.unwrap();
     }
 }

@@ -37,7 +37,7 @@ fn holding(data: &[u8]) -> (Arc<RoutedBucket>, Location) {
     let object = layout::Segment { data: data.to_vec(), footer }
         .encode(bucket_cell::testing::encrypting(cell));
     futures::executor::block_on(bucket.put(&key, object.into(), PutMode::Create)).unwrap();
-    (bucket, Location { key, offset: 0, len: data.len() as u64 })
+    (bucket, Location { key: key.into(), offset: 0, len: data.len() as u64 })
 }
 
 fn gets(bucket: &RoutedBucket) -> u64 {
@@ -98,7 +98,7 @@ fn asked(bucket: &RoutedBucket, location: &Location, part: u64) -> (Asked, Vec<u
     let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
     let stored = parts.part(part).unwrap().stored;
     let bytes = object[stored.range().start as usize..stored.range().end as usize].to_vec();
-    (Asked { key: location.key.clone(), part, ahead: false }, bytes)
+    (Asked { key: location.key.to_string(), part, ahead: false }, bytes)
 }
 
 /// A part is served as stored, fetched from the bucket once, its object's tail and itself, and
@@ -123,7 +123,7 @@ fn parts_the_object_holds_not_are_not_found() {
     let (bucket, location) = holding(&noise(2 * layout::PART));
     let dir = tempfile::tempdir().unwrap();
     let address = serving(&bucket, dir.path());
-    let past = Asked { key: location.key.clone(), part: 5, ahead: false };
+    let past = Asked { key: location.key.to_string(), part: 5, ahead: false };
     assert_eq!(ask(&address, URL, past), Ok(None));
     assert_eq!(Daemon::process().peers_served.missing.load(Ordering::Relaxed), 1);
 }
@@ -905,7 +905,7 @@ fn holding_gated(data: &[u8]) -> (Arc<GatedStore>, Arc<RoutedBucket>, Location) 
     let object = layout::Segment { data: data.to_vec(), footer }
         .encode(bucket_cell::testing::encrypting(cell));
     futures::executor::block_on(bucket.put(&key, object.into(), PutMode::Create)).unwrap();
-    (store, bucket, Location { key, offset: 0, len: data.len() as u64 })
+    (store, bucket, Location { key: key.into(), offset: 0, len: data.len() as u64 })
 }
 
 /// Board 5380, review 460 #2920, #2922:

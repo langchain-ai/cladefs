@@ -2371,7 +2371,13 @@ mod tests {
         let cell = open_cells[0].cell();
         let record = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
         let state = recover(&*bucket, cell, record.origin()).await.unwrap().state;
-        let keys: usize = state.extents.iter().map(|(_, at)| at.key.len()).sum();
+        let mut seen_keys = std::collections::HashSet::new();
+        let keys: usize = state
+            .extents
+            .iter()
+            .filter(|(_, at)| seen_keys.insert(Arc::as_ptr(&at.key) as *const () as usize))
+            .map(|(_, at)| at.key.len())
+            .sum();
         let weighed = held();
         let mut rebuilt = bucket_cell::State::new(cell).extents;
         for (extent, at) in &state.extents {
@@ -2426,9 +2432,9 @@ mod tests {
         println!(
             "fork memory: extents={extents} parent={name} a fork's {writes} writes, uploaded: \
              held={written} per-write={} own-entries={own_written} counted={counted}; a map of \
-             the base's unshared={unshared} (keys={keys} nodes={})",
+             the base's unshared={unshared} (unique-keys={keys} per-extent={})",
             written / writes,
-            unshared - keys as u64,
+            (unshared + keys as u64) / extents,
         );
         assert_eq!(own_written, writes, "the entries its writes hold of its own");
         assert!(written <= counted, "its writes: {written} bytes held, counted {counted}");
@@ -5327,7 +5333,7 @@ mod tests {
                 Segment { data: payload.clone(), footer }.encode(ring.encrypting().as_key());
             let key = layout::segment(cell, 1, 1);
             bucket.put(&key, encoded.into(), PutMode::Create).await.unwrap();
-            let loc = Location { key, offset: 0, len: payload.len() as u64 };
+            let loc = Location { key: key.into(), offset: 0, len: payload.len() as u64 };
             let read =
                 fetcher.read(ext, &loc, 0, payload.len() as u64, Priority::Demand).await.unwrap();
             assert_eq!(read, payload);

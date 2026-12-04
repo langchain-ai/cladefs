@@ -594,8 +594,9 @@ pub(super) fn host_disks_on(
     ];
     let sampled: Vec<_> = (HostDisk::all_on(daemon.host.bucket_host()).into_iter())
         .filter_map(|disk| {
-            // A disk unsampled: left out of the metrics, as one gone is.
-            let sample = disk.sample().ok()?;
+            // Board 7416: use the cached sample so `/metrics` scrapes never block on `statvfs`
+            // against a saturated filesystem; a disk unsampled falls back to sampling once.
+            let sample = disk.cached_sample().ok()?;
             let dev = disk.dev()?;
             let device =
                 format!("{}:{}", libc::major(dev as libc::dev_t), libc::minor(dev as libc::dev_t));

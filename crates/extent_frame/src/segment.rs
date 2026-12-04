@@ -12,14 +12,38 @@ use base32_id::{Padded, Short};
 use bincode::Options as _;
 use fprint::TypeFingerprint;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use storage_device::ExtentId;
 
+/// Serde + `TypeFingerprint` bridge for `Arc<str>` keeping the exact wire encoding and
+/// fingerprint of `String` (board 2272 / TASK-472).
+mod arc_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn fingerprint<T>() -> String {
+        "String".to_owned()
+    }
+
+    pub fn serialize<S: Serializer>(key: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(key)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        String::deserialize(deserializer).map(Arc::from)
+    }
+}
+
 /// Where an extent's bytes are: a range of the data of an object.
+///
+/// `key` is shared (`Arc<str>`) across all extents sealed in the same segment object (board 2272 /
+/// TASK-472), serialized identically to `String` on the wire.
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TypeFingerprint,
 )]
 pub struct Location {
-    pub key: String,
+    #[serde(with = "arc_str")]
+    pub key: Arc<str>,
     pub offset: u64,
     pub len: u64,
 }
@@ -304,7 +328,14 @@ impl Contents {
     ) -> impl Iterator<Item = (ExtentId, Location)> + '_ {
         self.own.iter().map(move |&(sequence, len)| {
             let extent = ExtentId { cell: cell.id, sequence };
-            (extent, Location { key: extent_key(cell, epoch, segment, extent), offset: 0, len })
+            (
+                extent,
+                Location {
+                    key: Arc::from(extent_key(cell, epoch, segment, extent)),
+                    offset: 0,
+                    len,
+                },
+            )
         })
     }
 }
@@ -732,5 +763,29 @@ mod tests {
                 "offset={offset} len={len} data_len={data_len}"
             );
         }
+    }
+
+    /// Board 2272 (TASK-472): interning `Location::key` as `Arc<str>` must keep its
+    /// `TypeFingerprint` and bincode wire representation identical to `String`.
+    #[test]
+    fn location_arc_str_preserves_wire_and_fingerprint() {
+        #[derive(Serialize, Deserialize, TypeFingerprint)]
+        struct StringLocation {
+            key: String,
+            offset: u64,
+            len: u64,
+        }
+        assert_eq!(Location::fingerprint(), StringLocation::fingerprint());
+        let old = StringLocation {
+            key: "tenants/1/cells/2/segments/3".to_owned(),
+            offset: 4096,
+            len: 8192,
+        };
+        let new = Location { key: Arc::from(old.key.as_str()), offset: 4096, len: 8192 };
+        let old_bytes = bincode::serialize(&old).unwrap();
+        let new_bytes = bincode::serialize(&new).unwrap();
+        assert_eq!(new_bytes, old_bytes);
+        let decoded: Location = bincode::deserialize(&old_bytes).unwrap();
+        assert_eq!(decoded, new);
     }
 }

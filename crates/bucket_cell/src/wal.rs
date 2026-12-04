@@ -476,7 +476,10 @@ mod tests {
             assert_eq!(wal.rebase(second.taken()).map(|rebased| rebased.landed.len()), Ok(0));
             let (footer, _) = wal.segments().next().unwrap();
             let key = layout::extent(layout::TEST_CELL, second.epoch(), footer.segment, own);
-            assert_eq!(footer.own().map(|(_, location)| location.key).collect::<Vec<_>>(), [key]);
+            assert_eq!(
+                footer.own().map(|(_, location)| location.key.to_string()).collect::<Vec<_>>(),
+                [key]
+            );
             assert_eq!(footer.contents.next_sequence, second.chain().next_sequence());
             assert_eq!(rebase(&second, &mut wal).await, Ok(vec![]));
             assert_eq!(history(&bucket).await, [1, 2]);

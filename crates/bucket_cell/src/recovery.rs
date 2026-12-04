@@ -153,11 +153,13 @@ pub trait Places {
     /// Seals `extent` where `seal` says, in the segment applied.
     fn seal(&mut self, extent: ExtentId, seal: Seal);
 
-    /// Seals all `extents` stored inside the segment object `key` (board 14553). Override when
-    /// `key` can be interned once per segment instead of cloned per extent.
+    /// Seals all `extents` stored inside the segment object `key` (board 14553, board 2272 /
+    /// TASK-472): interns `key` into one shared `Arc<str>` per segment instead of cloning per
+    /// extent.
     fn seal_segment(&mut self, key: &str, extents: &[(ExtentId, u64, u64)]) {
+        let key: Arc<str> = Arc::from(key);
         for &(extent, offset, len) in extents {
-            self.seal(extent, Seal::Run(Location { key: key.to_owned(), offset, len }));
+            self.seal(extent, Seal::Run(Location { key: Arc::clone(&key), offset, len }));
         }
     }
 
@@ -251,7 +253,7 @@ impl State {
     /// cladefs: its lengths, but those of segments it holds no extent in: those a checkpoint of it
     /// keeps ([`State::lengths`]).
     pub fn named_lengths(&self) -> Lengths {
-        let named: HashSet<&str> = self.extents.values().map(|at| at.key.as_str()).collect();
+        let named: HashSet<&str> = self.extents.values().map(|at| &*at.key).collect();
         let lengths = self.lengths.iter().filter(|(key, _)| named.contains(key.as_str()));
         lengths.map(|(key, len)| (key.clone(), *len)).collect()
     }
@@ -310,10 +312,10 @@ impl<P: Places> State<P> {
             self.capacity = contents.capacity;
         }
         if let Some(continued) = &contents.continued {
-            let runs = continued
-                .extents
-                .iter()
-                .map(|&(extent, offset, len)| (extent, Location { key: key.clone(), offset, len }));
+            let key_arc: Arc<str> = Arc::from(key.as_str());
+            let runs = continued.extents.iter().map(|&(extent, offset, len)| {
+                (extent, Location { key: Arc::clone(&key_arc), offset, len })
+            });
             match &mut self.begun {
                 Some(begun) => begun.runs.extend(runs),
                 None => {
@@ -985,10 +987,11 @@ impl std::ops::Add for Held {
 }
 
 /// The most bytes of the process's heap an entry of a decoded state's map of its extents holds, its
-/// share of the persistent map's nodes and its location's, or of the nodes a change of a map made
-/// of another's copies: what [`Held::bytes`] counts each as. A bound, measured by cladefs's
-/// `bench_fork_extent_memory` (TASK-453), which fails past it.
-pub const ENTRY_BYTES: u64 = 512;
+/// share of the persistent map's nodes and its interned location key (`Arc<str>`, board 2272 /
+/// TASK-472), or of the nodes a change of a map made of another's copies: what [`Held::bytes`]
+/// counts each as. A bound, measured by cladefs's `bench_fork_extent_memory` (TASK-453, 107 bytes
+/// an extent unshared at 32,768 extents), which fails past it.
+pub const ENTRY_BYTES: u64 = 256;
 
 /// The most bytes of the process's heap a run of changes to a map of extents shared with another
 /// copies, past [`ENTRY_BYTES`] for each entry changed: a persistent map's change copies the path
@@ -2550,7 +2553,7 @@ mod tests {
         // segment's key, 64 extents a segment, a string of its own.
         let extent = |sequence: u64| ExtentId::new(cell.id, sequence);
         let at = |sequence: u64, epoch: u64| Location {
-            key: crate::layout::segment(cell, sequence / 128 + 1, epoch),
+            key: Arc::from(crate::layout::segment(cell, sequence / 128 + 1, epoch)),
             offset: sequence % 128 * 4096,
             len: 4096,
         };
@@ -2748,7 +2751,7 @@ mod tests {
             let (ends, acked) = landed(&writer, ending).await;
             assert_eq!(acked, Some(ends));
             let at = |segment, offset| Location {
-                key: layout::segment(test_cell(1), segment, 1),
+                key: Arc::from(layout::segment(test_cell(1), segment, 1)),
                 offset,
                 len: 4096,
             };
@@ -2939,7 +2942,7 @@ mod tests {
             for seq in 1..=count {
                 state.extents.insert(
                     ExtentId::new(cell, seq),
-                    Location { key: format!("seg/{cell}/{seq}"), offset: 0, len: 4096 },
+                    Location { key: Arc::from(format!("seg/{cell}/{seq}")), offset: 0, len: 4096 },
                 );
             }
             state

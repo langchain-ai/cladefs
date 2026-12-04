@@ -2251,7 +2251,7 @@ impl<B: Bucket> Fetcher<B> {
         location: &Location,
         range: Range<u64>,
         priority: Priority,
-        found: impl FnOnce(String, Arc<Tail>, Range<u64>) -> F,
+        found: impl FnOnce(Arc<str>, Arc<Tail>, Range<u64>) -> F,
     ) -> Result<T, Error> {
         let key = &location.key;
         let lost = || Error::Lost(format!("{extent:?} in {key}"));
@@ -4307,7 +4307,7 @@ mod tests {
             let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
             let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(1), memory(), Some(cache)));
             let mut reads = Reads::new();
-            let theirs = Location { key: other.clone(), offset: 0, len: 2 * PART };
+            let theirs = Location { key: other.as_str().into(), offset: 0, len: 2 * PART };
             // A read of the first part of KEY's object holds the budget's one place.
             reads.read(&fetcher, location(2 * PART), 0, 1, Priority::Demand);
             bucket.complete(0, Fault::None);
@@ -5063,7 +5063,7 @@ mod tests {
         let mut read_all = || -> usize {
             let mut asked = 0;
             for object in 0..OBJECTS {
-                let location = Location { key: key(object), offset: 0, len: 100 };
+                let location = Location { key: key(object).into(), offset: 0, len: 100 };
                 let read = reads.read(&fetcher, location, 0, 10, Priority::Demand);
                 asked += complete_all(&bucket, &mut reads).len();
                 assert_eq!(reads.result(read), Some(Ok(data[..10].to_vec())));
@@ -5174,7 +5174,7 @@ mod tests {
         let fetchers = host(&bucket, &cache, 4);
         let mut reads = Reads::new();
         for (object, fetcher) in (0..).zip(&fetchers) {
-            let location = Location { key: key(object), offset: 0, len: PARTS * PART };
+            let location = Location { key: key(object).into(), offset: 0, len: PARTS * PART };
             for part in 0..PARTS {
                 let read = reads.read(fetcher, location.clone(), part * PART, 10, Priority::Demand);
                 complete_all(&bucket, &mut reads);

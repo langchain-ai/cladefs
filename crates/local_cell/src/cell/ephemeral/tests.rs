@@ -28,7 +28,7 @@ fn own(sequence: u64) -> ExtentId {
 /// commit its writer's.
 fn parent() -> Arc<bucket_cell::State> {
     let mut state = bucket_cell::State::new(PARENT);
-    let location = Location { key: "parent/segment".to_owned(), offset: 0, len: BLOCK as u64 };
+    let location = Location { key: "parent/segment".into(), offset: 0, len: BLOCK as u64 };
     state.extents.insert(inherited(), location);
     state.root = Some(b"parent's root".to_vec());
     state.capacity = Some(1 << 30);
@@ -122,7 +122,7 @@ async fn an_ephemeral_cell_frames_segments_in_place_and_checkpoints_them() {
     let mut data = [0; BLOCK];
     let read = cell.read(inherited(), 0, &mut data).unwrap_err();
     let in_bucket = read.downcast::<BucketData>().unwrap();
-    assert_eq!(in_bucket.location.key, "parent/segment");
+    assert_eq!(&*in_bucket.location.key, "parent/segment");
     for sequence in 0..7 {
         commit(&cell, sequence, sequence as u8 + 1).await;
     }
@@ -516,7 +516,10 @@ fn open_ephemeral_refuses_u64_max_sequence_and_segment_numbers() {
 
     // 2. Covered segment number == `u64::MAX`
     let err = try_open(|cp| {
-        cp.own.push((own(1), Location { key: key(CHILD, u64::MAX), offset: 0, len: BLOCK as u64 }));
+        cp.own.push((
+            own(1),
+            Location { key: key(CHILD, u64::MAX).into(), offset: 0, len: BLOCK as u64 },
+        ));
     })
     .err()
     .expect("segment number == u64::MAX must be refused");
@@ -524,7 +527,10 @@ fn open_ephemeral_refuses_u64_max_sequence_and_segment_numbers() {
 
     // 3. Own extent sequence == `u64::MAX`
     let err = try_open(|cp| {
-        cp.own.push((own(u64::MAX), Location { key: key(CHILD, 1), offset: 0, len: BLOCK as u64 }));
+        cp.own.push((
+            own(u64::MAX),
+            Location { key: key(CHILD, 1).into(), offset: 0, len: BLOCK as u64 },
+        ));
     })
     .err()
     .expect("extent sequence == u64::MAX must be refused");
@@ -542,10 +548,10 @@ fn adv_open_ephemeral_held_length_overflow_must_return_err_not_panic() {
     // Two own extents in the same segment whose lengths sum past u64::MAX.
     checkpoint
         .own
-        .push((own(1), Location { key: key(CHILD, 1), offset: 0, len: (u64::MAX / 2) + 1 }));
+        .push((own(1), Location { key: key(CHILD, 1).into(), offset: 0, len: (u64::MAX / 2) + 1 }));
     checkpoint
         .own
-        .push((own(2), Location { key: key(CHILD, 1), offset: 0, len: (u64::MAX / 2) + 1 }));
+        .push((own(2), Location { key: key(CHILD, 1).into(), offset: 0, len: (u64::MAX / 2) + 1 }));
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CHILD };
     let ring = keys();
     LocalCell::make_ephemeral(
@@ -936,7 +942,7 @@ async fn openings_and_closings_cut_at_their_writes_open_again() {
 /// tuples sorted by offset and rejects overlapping live ranges within the same segment.
 #[test]
 fn required_segment_extents_rejects_overlapping_ranges() {
-    let seg_key = key(CHILD, 3);
+    let seg_key: Arc<str> = Arc::from(key(CHILD, 3));
     let mut ckpt = LocalCheckpoint::root(1 << 20, Vec::new());
     ckpt.own = vec![
         (ExtentId::new(CHILD.id, 2), Location { key: seg_key.clone(), offset: 4096, len: 4096 }),

@@ -1119,7 +1119,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
                 })
                 .cloned(),
         );
-        needed.extend(recovered.state.extents.values().map(|location| location.key.clone()));
+        needed.extend(recovered.state.extents.values().map(|location| location.key.to_string()));
     }
     // A reference stays while its child's record names its origin, until its cell's pass may
     // retire it, or while a live cell's fork may yet name it or take it back; any other is one
@@ -1149,7 +1149,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             continue;
         };
         needed.extend(read);
-        needed.extend(state.extents.values().map(|location| location.key.clone()));
+        needed.extend(state.extents.values().map(|location| location.key.to_string()));
     }
     let now = bucket.now();
     let mut evident: BTreeSet<CellId> = BTreeSet::new();
@@ -1400,8 +1400,8 @@ async fn copied_whole(
     let (state, read) = crate::recovery::recover_at(&checkpoints, cell, at)
         .await
         .map_err(|err| format!("its version not to be recovered: {err}"))?;
-    let ours = |key: &String| layout::owner(key) == Some(cell);
-    let needed: Vec<String> = read.into_iter().filter(ours).collect();
+    let ours = |key: &str| layout::owner(key) == Some(cell);
+    let needed: Vec<String> = read.into_iter().filter(|key| ours(key)).collect();
     if let Some(lacking) = needed.iter().find(|key| !here.contains(*key)) {
         return Err(format!("{lacking} not copied"));
     }
@@ -1412,7 +1412,7 @@ async fn copied_whole(
         return Err(format!("checkpoint for {cell} at {at} not copied"));
     }
     for (&extent, location) in state.extents.iter().filter(|(_, location)| ours(&location.key)) {
-        if !here.contains(&location.key) {
+        if !here.contains(&*location.key) {
             return Err(format!("{extent:?} at {} not copied", location.key));
         }
     }

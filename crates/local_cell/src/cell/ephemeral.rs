@@ -320,7 +320,7 @@ impl LocalCheckpoint {
             rest_bytes.len(),
             crate::MAX_LOCAL_CHECKPOINT_BYTES
         );
-        let entries = own.iter().map(|(id, at)| (*id, at.key.as_str(), at.offset, at.len));
+        let entries = own.iter().map(|(id, at)| (*id, &*at.key, at.offset, at.len));
         // Its rest says the cell directory's version (doc-28): the table around it is the bucket
         // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
         // review 241 finding 1241), and its frame the extent frames'.
@@ -716,7 +716,7 @@ impl<D: Dir> Recovering<D> {
             let number = number_of(cell, &location.key).with_context(|| {
                 format!("bad segment key {:?} in cell {cell}'s local checkpoint", location.key)
             })?;
-            by_key.insert(location.key.clone(), segment(number));
+            by_key.insert(location.key.to_string(), segment(number));
             covered_segments.insert(number);
         }
         for (_, number) in &recovered.segments {
@@ -1480,11 +1480,11 @@ impl<D: Dir> LocalCell<D> {
         ephemeral.through = Some(last);
         let sealed: Vec<(ExtentId, Location)> = (covered.iter())
             .flat_map(|(number, footer)| {
-                let key = key(cell, *number);
+                let key: Arc<str> = Arc::from(key(cell, *number));
                 let continued = footer.contents.continued.iter().flat_map(|c| &c.extents);
                 (footer.contents.extents.iter().chain(continued)).map(
                     move |&(extent, offset, len)| {
-                        (extent, Location { key: key.clone(), offset, len })
+                        (extent, Location { key: Arc::clone(&key), offset, len })
                     },
                 )
             })

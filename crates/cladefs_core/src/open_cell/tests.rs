@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 /// An error of a read of `extent`, whose data is in the bucket.
 fn bucket_data(extent: ExtentId) -> local_cell::BucketData {
-    let location = extent_frame::segment::Location { key: "k".to_owned(), offset: 0, len: 1 };
+    let location = extent_frame::segment::Location { key: "k".into(), offset: 0, len: 1 };
     local_cell::BucketData { extent, location }
 }
 

@@ -633,7 +633,7 @@ async fn copy(
         let ours = |key: &String| layout::owner(key) == Some(parent);
         let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
         needed.insert(layout::checkpoint(parent, at, epoch));
-        needed.extend(state.extents.values().map(|location| location.key.clone()).filter(ours));
+        needed.extend(state.extents.values().map(|location| location.key.to_string()).filter(ours));
         needed.into_iter().collect()
     };
     copy_objects(bucket, own, pin, &keys, copies).await

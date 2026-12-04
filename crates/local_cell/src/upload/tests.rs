@@ -195,7 +195,7 @@ impl Doc27 {
 
     /// The key of the object `sequence`'s extent is in, in the bucket, if it is there.
     fn in_bucket(&self, sequence: u64) -> Option<String> {
-        self.located(sequence).map(|at| at.key)
+        self.located(sequence).map(|at| at.key.to_string())
     }
 
     /// `sequence`'s extent's bytes, read where the cell holds it in the bucket, under its

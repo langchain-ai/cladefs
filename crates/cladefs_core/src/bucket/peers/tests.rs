@@ -46,7 +46,7 @@ pub fn holding(data: &[u8]) -> (Arc<RoutedBucket>, Location) {
     let object = layout::Segment { data: data.to_vec(), footer }
         .encode(bucket_cell::testing::encrypting(test_cell(1)));
     futures::executor::block_on(bucket.put(&key, object.into(), PutMode::Create)).unwrap();
-    (bucket, Location { key, offset: 0, len: data.len() as u64 })
+    (bucket, Location { key: key.into(), offset: 0, len: data.len() as u64 })
 }
 
 /// A host of this process: the fetcher its open cells read by, asking its peers, and the one it

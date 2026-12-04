@@ -37,8 +37,28 @@ use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use storage_device::{ExtentId, NoExtent};
+
+/// Lock-free atomic snapshot of `LocalCell` fields scraped by `/metrics` and `Uploader` lag checks
+/// so scrapes and lag checks never stall behind a commit holding `LocalCell::state` across disk
+/// I/O (board 7416).
+pub(crate) struct StateSnapshot {
+    pub wal_bytes: AtomicU64,
+    pub granted: AtomicU64,
+    pub failed: AtomicBool,
+}
+
+impl StateSnapshot {
+    pub(crate) fn new(wal_bytes: u64) -> Self {
+        Self {
+            wal_bytes: AtomicU64::new(wal_bytes),
+            granted: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+}
 
 /// An open cell's state. See the module's docs.
 pub(crate) struct State<F> {
@@ -85,6 +105,9 @@ pub(crate) struct State<F> {
     /// Counted on-disk size of an ephemeral cell's current `local-checkpoint` file, used to
     /// reserve its transient rewrite copy (board 14993); 0 for bucket-kept cells.
     pub checkpoint_bytes: u64,
+    /// Lock-free snapshot updated on every [`Locked`] release so `/metrics` and lag checks never
+    /// contend on `LocalCell::state` (board 7416).
+    pub snapshot: Arc<StateSnapshot>,
     /// cladefs: the cell as the replay of its footers has it, from its opening on, in the builds
     /// of the tests ([`Replay`], TASK-165.9).
     #[cfg(any(test, feature = "audit"))]
@@ -387,8 +410,11 @@ impl<F: File> State<F> {
         own: &[(ExtentId, Location)],
         named: impl Fn(&ExtentId) -> bool,
     ) -> Vec<(String, Option<String>)> {
+        // Board 2272 (TASK-472): intern the segment key once per acknowledged segment so every
+        // extent in the segment shares one `Arc<str>`.
+        let key_arc: Arc<str> = Arc::from(key);
         let in_bucket = |len, piece: &Piece| {
-            Data::Bucket(Location { key: key.to_owned(), offset: piece.offset, len })
+            Data::Bucket(Location { key: Arc::clone(&key_arc), offset: piece.offset, len })
         };
         let cached_key = |key: &str| cached.then(|| key.to_owned());
         for extent in sealed {
@@ -655,9 +681,24 @@ impl<F: File> DerefMut for Locked<'_, F> {
     }
 }
 
+impl<F: File> State<F> {
+    /// Mirrors `wal_bytes`, `granted` ceiling, and `failed` status into [`Self::snapshot`] before
+    /// releasing `LocalCell::state` (board 7416).
+    pub(crate) fn sync_snapshot(&self) {
+        self.snapshot
+            .wal_bytes
+            .store(self.wal.bytes() + self.segments.open_bytes(), Ordering::Release);
+        self.snapshot
+            .granted
+            .store(self.granted.as_ref().map_or(0, |g| g.ceiling), Ordering::Release);
+        self.snapshot.failed.store(self.standing.failed(), Ordering::Release);
+    }
+}
+
 impl<F: File> Drop for Locked<'_, F> {
     fn drop(&mut self) {
         if let Some(guard) = self.guard.take() {
+            guard.sync_snapshot();
             drop(audited(guard));
         }
     }

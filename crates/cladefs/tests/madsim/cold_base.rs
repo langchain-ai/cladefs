@@ -1048,7 +1048,7 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
                 for part in 0..2u64 {
                     let f = fetcher.clone();
                     let loc_clone = loc.clone();
-                    ahead_keys.push((loc.key.clone(), loc.offset / PART + part));
+                    ahead_keys.push((loc.key.to_string(), loc.offset / PART + part));
                     ahead_tasks.push(madsim::task::spawn(async move {
                         f.fetch_ahead(id, &loc_clone, part * PART, PART)
                             .await
@@ -1438,7 +1438,7 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
                     .await
                     .unwrap();
             let mut keys: Vec<String> =
-                recovered.state.extents.values().map(|loc| loc.key.clone()).collect();
+                recovered.state.extents.values().map(|loc| loc.key.to_string()).collect();
             keys.sort();
             keys.dedup();
             g.close();

@@ -311,6 +311,10 @@ pub struct HostDisk {
     sample_errors: AtomicU64,
     /// Low-frequency per-disk metadata (`id` and optional `DiskHeadroom` override).
     meta: Mutex<DiskMeta>,
+    /// Last successful filesystem space sample, refreshed by [`HostDisk::sample`] so `/metrics`
+    /// scrapes can read [`HostDisk::cached_sample`] without issuing `statvfs` against a saturated
+    /// disk (board 7416).
+    last_sample: Mutex<Option<Sample>>,
 }
 
 /// Per-host registry of alive filesystems' disks and governor wakeup signal, owned by
@@ -385,6 +389,7 @@ impl HostDisk {
             health: AtomicU8::new(DiskHealthState::Online.as_u8()),
             sample_errors: AtomicU64::new(0),
             meta: Mutex::new(DiskMeta::default()),
+            last_sample: Mutex::new(None),
         }
     }
 
@@ -415,12 +420,24 @@ impl HostDisk {
         }
     }
 
-    /// The filesystem's space now.
+    /// The filesystem's space now, updating the cached snapshot returned by
+    /// [`HostDisk::cached_sample`].
     pub fn sample(&self) -> io::Result<Sample> {
-        match &self.sampler {
+        let sample = match &self.sampler {
             Sampler::Fs { dir, .. } => fs_sample(dir),
             Sampler::Memory(sample) => Ok(sample()),
+        }?;
+        *self.last_sample.lock().unwrap() = Some(sample);
+        Ok(sample)
+    }
+
+    /// Returns the most recent cached [`Sample`] without issuing a `statvfs` syscall, sampling
+    /// once only if no sample has been recorded yet (board 7416).
+    pub fn cached_sample(&self) -> io::Result<Sample> {
+        if let Some(sample) = *self.last_sample.lock().unwrap() {
+            return Ok(sample);
         }
+        self.sample()
     }
 
     /// What the daemon keeps on it: its cells' and its part cache's.
@@ -714,5 +731,33 @@ mod tests {
     #[test]
     fn lengths_count_in_granules() {
         assert_eq!([0, 1, GRANULE, GRANULE + 1].map(counted), [0, GRANULE, GRANULE, 2 * GRANULE]);
+    }
+
+    /// Board 7416: `cached_sample` reuses the last recorded sample without invoking the sampler
+    /// again so `/metrics` scrapes never block on `statvfs` against a saturated filesystem.
+    #[test]
+    fn cached_sample_reuses_last_sample_without_resampling() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let disk = HostDisk::in_memory(move || {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            Sample { size: 100 * GRANULE, free: (100 - n) * GRANULE, used: n * GRANULE }
+        });
+
+        let first = disk.cached_sample().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.used, GRANULE);
+
+        // Subsequent `cached_sample` calls do not re-invoke the sampler.
+        let cached = disk.cached_sample().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached, first);
+
+        // An explicit `sample()` (e.g. from the background disk governor) refreshes the cache.
+        let refreshed = disk.sample().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(refreshed.used, 2 * GRANULE);
+        assert_eq!(disk.cached_sample().unwrap(), refreshed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
