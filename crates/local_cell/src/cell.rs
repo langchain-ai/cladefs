@@ -3209,8 +3209,8 @@ impl<D: Dir> LocalCell<D> {
     /// snapshot updated on every state lock release so `/metrics` scrapes never block behind
     /// commits holding `LocalCell::state` (board 7416).
     pub fn granted(&self) -> Result<Option<u64>, Error> {
-        self.snapshot.check_whole()?;
         let ceiling = self.snapshot.granted.load(std::sync::atomic::Ordering::Acquire);
+        self.snapshot.check_whole()?;
         Ok((ceiling > 0).then_some(ceiling))
     }
 
@@ -6045,8 +6045,9 @@ impl<D: Dir> LocalCell<D> {
     /// lock-free snapshot updated on every state lock release so `/metrics` scrapes and lag checks
     /// never block behind commits holding `LocalCell::state` (board 7416).
     pub fn wal_bytes(&self) -> Result<u64, Error> {
+        let bytes = self.snapshot.wal_bytes.load(std::sync::atomic::Ordering::Acquire);
         self.snapshot.check_whole()?;
-        Ok(self.snapshot.wal_bytes.load(std::sync::atomic::Ordering::Acquire))
+        Ok(bytes)
     }
 
     /// The root as of the last commit: empty if none set one.
@@ -6140,8 +6141,9 @@ impl<D: Dir> LocalCell<D> {
     /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494
     /// #3103/#3104).
     pub fn last_commit(&self) -> Result<u64, Error> {
+        let epoch = self.snapshot.epoch.load(std::sync::atomic::Ordering::Acquire);
         self.snapshot.check_whole()?;
-        Ok(self.snapshot.epoch.load(std::sync::atomic::Ordering::Acquire))
+        Ok(epoch)
     }
 }
 

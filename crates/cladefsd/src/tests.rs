@@ -8369,12 +8369,13 @@ fn sockets_are_not_bound_over_another() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
-/// Board 5227 (TASK-727, review 494 #3100/#3101/#3102/#3110): a daemon starting over sockets a
-/// dead daemon (SIGKILL) left behind reclaims them under exclusive `.lock` ownership for both the
-/// VM socket and the control socket (`<socket>.control`), refuses live sockets without sending
-/// probe connections, serializes concurrent restarts so the winning listener is never unlinked,
-/// leaves `bind_given` strictly exclusive (never probing one-shot `ServeMemory` listeners), and
-/// leaves regular files and symlinks untouched.
+/// Board 5227 (TASK-727, review 494 #3100/#3101/#3102/#3110, review 495 #3112/#3113/#3114/#3117):
+/// a daemon starting over sockets a dead daemon (SIGKILL) left behind reclaims them under
+/// exclusive `.lock` + `(st_dev, st_ino)` ownership for both the VM socket and the control socket
+/// (`<socket>.control`), refuses live sockets and unowned/one-shot `ServeMemory` sockets without
+/// sending any `connect()` probe, serializes concurrent restarts so the winning listener is never
+/// unlinked, releases the socket lock before `Daemon::drain` returns, and leaves regular files and
+/// symlinks untouched.
 #[test]
 fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -8430,29 +8431,34 @@ fn dead_daemons_vm_and_control_sockets_are_rebound_while_live_ones_are_refused()
         drop(ok);
     }
 
-    // Legacy socket (no `.lock` file): live listener is refused; dead socket is reclaimed.
-    let legacy = dir.path().join("legacy.sock");
-    let legacy_live = UnixListener::bind(&legacy).unwrap();
-    let err = crate::bind_daemon_socket(&legacy).err().expect("legacy live socket must fail");
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    drop(legacy_live);
-    let reclaimed = crate::bind_daemon_socket(&legacy).unwrap();
-    UnixStream::connect(&legacy).unwrap();
-    drop(reclaimed);
-
-    // `bind_given` (`ServeMemory` / one-shot per-VM socket path) is strictly exclusive-create and
-    // never probes an existing live listener (review 494 #3102).
+    // Unowned / one-shot `ServeMemory` socket (bound via `bind_given` with no daemon `.lock`):
+    // neither `bind_given` nor `bind_daemon_socket` may probe-connect or unlink it (review 494
+    // #3102, review 495 #3112/#3113).
     let memory_sock = dir.path().join("mem.sock");
     let mem_listener = crate::bind_given(&memory_sock, 0o600, None, None).unwrap();
     mem_listener.set_nonblocking(true).unwrap();
     let err = crate::bind_given(&memory_sock, 0o600, None, None).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    let err = crate::bind_daemon_socket(&memory_sock)
+        .err()
+        .expect("daemon bind over unowned ServeMemory socket must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(
         mem_listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
-        "bind_given must not probe-connect a live ServeMemory listener"
+        "neither bind_given nor bind_daemon_socket may probe-connect a live ServeMemory listener"
     );
     drop(mem_listener);
+
+    // Review 495 #3114: draining a daemon serving a VM socket releases the `.lock` BEFORE `drain`
+    // returns so an immediate restart at the same VM socket path always succeeds.
+    let restart_sock = dir.path().join("restart.sock");
+    for _ in 0..5 {
+        let daemon = crate::Daemon::new();
+        daemon.serve_vm_socket(&restart_sock).unwrap();
+        daemon.block_on(daemon.drain(std::time::Duration::from_secs(5))).unwrap();
+        drop(daemon);
+    }
 
     // A regular file at the socket path is never treated as a stale socket.
     let regular = dir.path().join("not-a-socket");

@@ -228,8 +228,8 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 }
 
 /// A daemon-owned Unix socket listener paired with its exclusive `.{name}.lock` file lock
-/// (board 5227 / TASK-727, review 494 #3100/#3101). Field order guarantees `listener` is closed
-/// before `_lock` releases `flock`.
+/// (board 5227 / TASK-727, review 494 #3100/#3101, review 495 #3112/#3113/#3114). Field order
+/// guarantees `listener` is closed before `_lock` releases `flock`.
 #[cfg(not(madsim))]
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
@@ -238,25 +238,32 @@ pub(crate) struct OwnedListener {
 
 /// Binds a daemon-owned socket (VM or control socket) at `socket` with mode `0600`, holding an
 /// exclusive non-blocking `flock` on `.{name}.lock` from before stale-socket cleanup through
-/// publication and listener teardown (board 5227 / TASK-727, review 494 #3100/#3101/#3102/#3110).
+/// publication and listener teardown (board 5227 / TASK-727, review 494 #3100/#3101/#3102/#3110,
+/// review 495 #3112/#3113/#3114/#3117).
 ///
-/// - If another live daemon owns `.{name}.lock`, fails immediately with `AlreadyExists` without
-///   probing or touching `socket` (avoiding concurrent-restart unlinks and Darwin's full-backlog
-///   `ECONNREFUSED` ambiguity).
-/// - Otherwise, if an existing non-symlink Unix socket at `socket` refuses connections
-///   (`ECONNREFUSED`, e.g. from a SIGKILLed daemon), unlinks it under the lock and rebinds.
+/// Ownership is established strictly via `.{name}.lock` and the bound socket's `(st_dev, st_ino)`
+/// recorded inside that lockfile — never by `connect()`-probing unknown sockets:
+/// - If another live daemon owns `.{name}.lock`, `flock(LOCK_EX | LOCK_NB)` fails immediately with
+///   `AlreadyExists` without touching `socket`.
+/// - If an existing non-symlink Unix socket at `socket` matches the `(st_dev, st_ino)` recorded by
+///   the previous daemon that owned `.{name}.lock` (now dead because we hold `flock`), it is
+///   unlinked under the lock and replaced atomically.
+/// - Any other path (unowned/legacy sockets, one-shot `ServeMemory` sockets, regular files,
+///   symlinks) is left completely untouched and fails with `AlreadyExists`.
 #[cfg(not(madsim))]
 pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
     let socket = socket.as_ref();
-    let lock = lock_daemon_socket(socket)?;
-    let listener = bind_given_inner(socket, 0o600, None, None, true)?;
+    let (mut lock, recorded) = lock_daemon_socket(socket)?;
+    let listener = bind_given_inner(socket, 0o600, None, None, Some((&mut lock, recorded)))?;
     Ok(OwnedListener { listener, _lock: lock })
 }
 
-/// Acquires an exclusive non-blocking `flock` on `.{name}.lock` beside `socket`, returning
-/// `AlreadyExists` if another live owner already holds it.
+/// Acquires an exclusive non-blocking `flock` on `.{name}.lock` beside `socket` (retrying on
+/// `EINTR`), returning `AlreadyExists` if another live owner already holds it, together with any
+/// `(st_dev, st_ino)` recorded by the previous owner.
 #[cfg(not(madsim))]
-fn lock_daemon_socket(socket: &Path) -> std::io::Result<std::fs::File> {
+fn lock_daemon_socket(socket: &Path) -> std::io::Result<(std::fs::File, Option<(u64, u64)>)> {
+    use std::io::Read as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -264,17 +271,23 @@ fn lock_daemon_socket(socket: &Path) -> std::io::Result<std::fs::File> {
     lock_name.push(name);
     lock_name.push(".lock");
     let lock_path = socket.with_file_name(lock_name);
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)?;
-    // SAFETY: `file` is a valid open file descriptor owned by this function.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc < 0 {
+    loop {
+        // SAFETY: `file` is a valid open file descriptor owned by this function.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
         let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
         if err.kind() == std::io::ErrorKind::WouldBlock {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -283,7 +296,25 @@ fn lock_daemon_socket(socket: &Path) -> std::io::Result<std::fs::File> {
         }
         return Err(err);
     }
-    Ok(file)
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    let recorded = contents
+        .trim()
+        .split_once(':')
+        .and_then(|(dev, ino)| Some((dev.parse::<u64>().ok()?, ino.parse::<u64>().ok()?)));
+    Ok((file, recorded))
+}
+
+/// Records the bound socket inode `(dev, ino)` in `.{name}.lock` before `hard_link` publishes it,
+/// so even a `SIGKILL` immediately after `hard_link` leaves the exact inode recorded for the next
+/// restart.
+#[cfg(not(madsim))]
+fn record_bound_inode(lock: &mut std::fs::File, dev: u64, ino: u64) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    lock.seek(SeekFrom::Start(0))?;
+    lock.set_len(0)?;
+    writeln!(lock, "{dev}:{ino}")?;
+    lock.flush()
 }
 
 /// A listener at `socket`, of mode `mode` and given to `uid` and `gid` where given, from the moment
@@ -301,7 +332,7 @@ pub(crate) fn bind_given(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> std::io::Result<UnixListener> {
-    bind_given_inner(socket, mode, uid, gid, false)
+    bind_given_inner(socket, mode, uid, gid, None)
 }
 
 fn bind_given_inner(
@@ -309,9 +340,11 @@ fn bind_given_inner(
     mode: u32,
     uid: Option<u32>,
     gid: Option<u32>,
-    reclaim_stale: bool,
+    owned: Option<(&mut std::fs::File, Option<(u64, u64)>)>,
 ) -> std::io::Result<UnixListener> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{
+        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
+    };
     let name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     // `socket`'s path and 3 bytes more, as a socket's path is short (108 bytes, with its NUL).
     let mut hidden = std::ffi::OsString::from(".");
@@ -323,24 +356,46 @@ fn bind_given_inner(
     let listener = UnixListener::bind(&bound).and_then(|listener| {
         std::os::unix::fs::chown(&bound, uid, gid)?;
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
-        match std::fs::hard_link(&bound, socket) {
-            Ok(()) => {}
-            Err(err) if reclaim_stale && err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_stale_socket(socket)? {
-                    // Board 5227 (TASK-727): a dead daemon (e.g. SIGKILL) left a stale socket at
-                    // `socket`; probe confirmed no live listener (`ConnectionRefused`), so remove
-                    // it under the daemon socket lock and link our freshly bound socket atomically.
+        let bound_meta = std::fs::symlink_metadata(&bound)?;
+        let (bound_dev, bound_ino) = (bound_meta.dev(), bound_meta.ino());
+        let publish = |bound: &Path, socket: &Path, lock: Option<&mut std::fs::File>| {
+            #[cfg(not(madsim))]
+            if let Some(lock) = lock {
+                record_bound_inode(lock, bound_dev, bound_ino)?;
+            }
+            #[cfg(madsim)]
+            let _ = (lock, bound_dev, bound_ino);
+            std::fs::hard_link(bound, socket)
+        };
+        if let Some((lock, recorded)) = owned {
+            match std::fs::symlink_metadata(socket) {
+                Ok(meta)
+                    if meta.file_type().is_socket()
+                        && recorded == Some((meta.dev(), meta.ino())) =>
+                {
+                    // Board 5227 (TASK-727, review 495 #3112/#3113): `socket` is the exact
+                    // socket inode previously published under this `.lock`, and its daemon is
+                    // dead because we hold `flock(LOCK_EX)`. Unlink it before linking the new one.
                     match std::fs::remove_file(socket) {
                         Ok(()) => {}
                         Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
                         Err(rm) => return Err(rm),
                     }
-                    std::fs::hard_link(&bound, socket)?;
-                } else {
-                    return Err(err);
+                    publish(&bound, socket, Some(lock))?;
                 }
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} already exists", socket.display()),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    publish(&bound, socket, Some(lock))?;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
+        } else {
+            publish(&bound, socket, None)?;
         }
         // The moment it is at `socket`, which tests look at.
         fail::fail_point!("cladefsd::bound");
@@ -351,84 +406,6 @@ fn bind_given_inner(
         log::warn!("cladefsd: removing {}: {err}", private.display());
     }
     listener
-}
-
-/// Returns `Ok(true)` only when `socket` is an existing non-symlink Unix domain socket with no
-/// live listener (`connect` fails with `ConnectionRefused`), or was already removed (`NotFound`),
-/// leaving live sockets and non-socket files untouched (`Ok(false)`) and propagating unexpected
-/// operational errors such as `EMFILE` (board 5227 / TASK-727, review 494 #3110). Uses a
-/// non-blocking socket so a wedged live listener with a full accept queue fails fast instead of
-/// blocking startup.
-fn is_stale_socket(socket: &Path) -> std::io::Result<bool> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::FileTypeExt as _;
-    let meta = match std::fs::symlink_metadata(socket) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(err) => return Err(err),
-    };
-    if !meta.file_type().is_socket() {
-        return Ok(false);
-    }
-    let path_bytes = socket.as_os_str().as_bytes();
-    if path_bytes.contains(&0) {
-        return Ok(false);
-    }
-    // SAFETY: `sockaddr_un` is a plain C struct where all-zero bytes are valid before filling.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if path_bytes.len() >= addr.sun_path.len() {
-        return Ok(false);
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
-        *dst = src as libc::c_char;
-    }
-    #[cfg(target_os = "linux")]
-    let sock_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let sock_type = libc::SOCK_STREAM;
-    // SAFETY: Creates an unconnected AF_UNIX SOCK_STREAM fd immediately wrapped in `OwnedFd`.
-    let raw = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `raw` is a newly created valid fd owned exclusively by this function.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: `fd` is a valid open socket descriptor owned by this function.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            // SAFETY: `fd` is valid and `flags | O_NONBLOCK` sets non-blocking mode portably.
-            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            // SAFETY: `fd` is valid and `FD_CLOEXEC` prevents leaking across concurrent execs.
-            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
-        as libc::socklen_t;
-    // SAFETY: `addr` is a NUL-terminated `sockaddr_un` of length `addr_len`.
-    let rc = unsafe {
-        libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len)
-    };
-    if rc == 0 {
-        return Ok(false);
-    }
-    let err = std::io::Error::last_os_error();
-    match err.kind() {
-        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => Ok(true),
-        std::io::ErrorKind::WouldBlock
-        | std::io::ErrorKind::Interrupted
-        | std::io::ErrorKind::PermissionDenied
-        | std::io::ErrorKind::ConnectionReset => Ok(false),
-        _ => match err.raw_os_error() {
-            Some(libc::EINPROGRESS | libc::EPROTOTYPE) => Ok(false),
-            _ => Err(err),
-        },
-    }
 }
 
 /// Removes the directory `private` that [`bind_given`] binds in, and the socket `bound` in it,

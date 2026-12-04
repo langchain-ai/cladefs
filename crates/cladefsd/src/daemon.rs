@@ -489,9 +489,7 @@ impl Daemon {
             .with_context(|| format!("listening at {}", socket.display()))?;
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
-            let crate::OwnedListener { listener, _lock } = bound;
-            server::serve_default_guarded(&serving, listener, stop, accepting);
-            drop(_lock);
+            server::serve_default_owned(&serving, bound, stop, accepting);
         })?;
         Ok(())
     }

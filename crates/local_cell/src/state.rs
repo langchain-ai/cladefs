@@ -693,10 +693,13 @@ impl<F: File> DerefMut for Locked<'_, F> {
 
 impl<F: File> State<F> {
     /// Mirrors `wal_bytes`, `granted` ceiling, `epoch`, and permanent failure cause into
-    /// [`Self::snapshot`] before releasing `LocalCell::state` (board 7416, review 494 #3103/#3104).
+    /// [`Self::snapshot`] before releasing `LocalCell::state` (board 7416, review 494 #3103/#3104,
+    /// review 495 #3116). Once failed, stops publishing scalar updates so a concurrent reader
+    /// cannot observe a post-failure zeroed `granted` alongside a pre-failure healthy flag.
     pub(crate) fn sync_snapshot(&self) {
         if let Standing::Failed { cause, .. } = &self.standing {
             let _ = self.snapshot.failed.set(cause.clone());
+            return;
         }
         self.snapshot
             .wal_bytes

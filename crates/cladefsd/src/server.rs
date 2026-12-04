@@ -85,7 +85,31 @@ pub(super) fn serve_default_guarded(
 ) {
     let _serving = crate::Serving::begin(daemon);
     let serving = Arc::clone(daemon);
-    serve_as_guarded(daemon, listener, stop, accepting, move || default_tenant_on(&serving));
+    serve_as_guarded_with_lock(daemon, listener, None, stop, accepting, move || {
+        default_tenant_on(&serving)
+    });
+}
+
+/// Like [`serve_default_guarded`], retaining `bound._lock` until after `bound.listener` closes
+/// and releasing both BEFORE dropping `accepting` so `drain_daemon` never completes while the
+/// socket's `.lock` flock is still held (review 495 #3114).
+#[cfg(not(madsim))]
+pub(super) fn serve_default_owned(
+    daemon: &Arc<Daemon>,
+    bound: crate::OwnedListener,
+    stop: Arc<StopAccepting>,
+    accepting: crate::drain::Doing,
+) {
+    let _serving = crate::Serving::begin(daemon);
+    let serving = Arc::clone(daemon);
+    serve_as_guarded_with_lock(
+        daemon,
+        bound.listener,
+        Some(bound._lock),
+        stop,
+        accepting,
+        move || default_tenant_on(&serving),
+    );
 }
 
 /// Serves the VM processes that connect to `listener` on the process's default daemon
@@ -171,10 +195,23 @@ fn serve_as_guarded(
     accepting_work: crate::drain::Doing,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
-    // Keep drop order `_accepting` -> `listener` -> `_accepting_work`: `_accepting` removes the
-    // raw fd from `daemon.accepting` while `listener` is still open, `listener` then closes the
-    // listening socket, and `_accepting_work` finally wakes `drain_daemon` (board 15191).
+    serve_as_guarded_with_lock(daemon, listener, None, stop, accepting_work, tenant);
+}
+
+fn serve_as_guarded_with_lock(
+    daemon: &Arc<Daemon>,
+    listener: UnixListener,
+    lock: Option<std::fs::File>,
+    stop: Arc<StopAccepting>,
+    accepting_work: crate::drain::Doing,
+    tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
+) {
+    // Keep drop order `_accepting` -> `listener` -> `_lock` -> `_accepting_work`: `_accepting`
+    // removes the raw fd from `daemon.accepting` while `listener` is still open, `listener` then
+    // closes the listening socket, `_lock` releases the daemon socket's `.lock` flock, and
+    // `_accepting_work` finally wakes `drain_daemon` (board 15191, review 495 #3114).
     let _accepting_work = accepting_work;
+    let _lock = lock;
     let listener = listener;
     // cladefs: until the daemon drains, which stops it (TASK-141.4); dropped before it.
     let _accepting = Accepting::new(daemon, &listener, &stop);

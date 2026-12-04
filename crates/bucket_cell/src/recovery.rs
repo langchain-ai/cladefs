@@ -1121,9 +1121,16 @@ impl Decoded {
         };
         let mut made_of = None;
         if let Some(alike) = alike
-            && let Some((extents, changes)) = rebased(&state.extents, &alike.extents)
+            && let Some((extents, mut changes)) = rebased(&state.extents, &alike.extents)
         {
             state.extents = extents;
+            // Rebase `state.lengths` onto `alike.lengths` as well so rebased checkpoints share
+            // unchanged segment-length nodes and `Arc<str>` keys instead of retaining an uncharged
+            // copy per checkpoint (review 495 #3115).
+            let (lengths, length_changes) = rebased_lengths(&state.lengths, &alike.lengths);
+            state.lengths = lengths;
+            changes.entries = changes.entries.max(length_changes.entries);
+            changes.runs = changes.runs.max(length_changes.runs);
             made_of = Some((Arc::downgrade(&alike), changes));
         }
         let (state, replaced, evicted) = {
@@ -1245,6 +1252,47 @@ fn rebased(fresh: &Extents, alike: &Extents) -> Option<(Extents, Changes)> {
         }
     }
     Some((made, changes))
+}
+
+/// Rebuilds `fresh` by applying only the differences from `alike` onto a clone of `alike`, so
+/// unchanged segment-length entries share both `imbl::OrdMap` nodes and `Arc<str>` keys with
+/// `alike` (review 495 #3115).
+fn rebased_lengths(fresh: &Lengths, alike: &Lengths) -> (Lengths, Changes) {
+    use std::cmp::Ordering;
+    let mut made = alike.clone();
+    let mut changes = Changes::default();
+    let mut changing = false;
+    let (mut old, mut new) = (alike.iter().peekable(), fresh.iter().peekable());
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((was, _)), Some((is, _))) => was.cmp(is),
+        };
+        match order {
+            Ordering::Less => {
+                let (key, _) = old.next().unwrap();
+                made.remove(key);
+            }
+            Ordering::Greater => {
+                let (key, &len) = new.next().unwrap();
+                made.insert(Arc::clone(key), len);
+            }
+            Ordering::Equal => {
+                let ((_, &was), (key, &is)) = (old.next().unwrap(), new.next().unwrap());
+                if was == is {
+                    changing = false;
+                    continue;
+                }
+                made.insert(Arc::clone(key), is);
+            }
+        }
+        changes.runs += usize::from(!changing);
+        changing = true;
+        changes.entries += 1;
+    }
+    (made, changes)
 }
 
 /// The state of the cell `before` recovered, forked from `origin`, recovered on from it to what
@@ -2610,6 +2658,59 @@ mod tests {
                 assert!(held <= counted.bytes(), "{len} entries, {case}: {held} bytes held");
             }
         }
+    }
+
+    /// Review 495 #3115: two independently decoded 1-extent-per-segment checkpoints kept in
+    /// [`Decoded`] rebase BOTH `extents` and `lengths`, sharing unchanged `lengths` nodes and
+    /// `Arc<str>` keys so `Decoded::held().bytes()` and `kept_bytes()` bound actual retained heap.
+    #[test]
+    fn rebased_checkpoints_share_lengths_within_counted_bytes() {
+        let cell = test_cell(3);
+        let mut base = State::new(cell);
+        for seq in 0..2048u64 {
+            let key: Arc<str> = Arc::from(layout::segment(cell, seq, 1));
+            base.extents.insert(
+                ExtentId::new(cell.id, seq),
+                Location { key: Arc::clone(&key), offset: 0, len: 4096 },
+            );
+            base.lengths.insert(key, 4096);
+        }
+        base.root = Some(b"root-1".to_vec());
+        base.through = Some(2047);
+        let enc_a = crate::checkpoint::encode(&base, crate::testing::encrypting(cell));
+
+        let mut root_only = base.clone();
+        root_only.root = Some(b"root-2".to_vec());
+        root_only.through = Some(2048);
+        let enc_b = crate::checkpoint::encode(&root_only, crate::testing::encrypting(cell));
+
+        let decoded = Decoded::default();
+        let no_keys = extent_frame::NoKeys;
+        let before = crate::heap::held();
+        let kept_a = decoded.keep(
+            "cp/a",
+            crate::checkpoint::decode(&enc_a).unwrap(),
+            cell,
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
+        let kept_b = decoded.keep(
+            "cp/b",
+            crate::checkpoint::decode(&enc_b).unwrap(),
+            cell,
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
+        let held = (crate::heap::held() - before) as u64;
+        assert!(kept_a.extents.ptr_eq(&kept_b.extents), "extents map must be shared");
+        assert!(kept_a.lengths.ptr_eq(&kept_b.lengths), "lengths map must be shared");
+        let bound = decoded.held().bytes();
+        assert_eq!(bound, decoded.kept_bytes());
+        assert!(
+            held <= bound,
+            "two 1-extent-per-segment rebased checkpoints held {held} bytes, past counted {bound}",
+        );
+        drop((kept_a, kept_b, decoded));
     }
 
     /// A segment's object holds the segment its key names: of its cell, of its number, by the
