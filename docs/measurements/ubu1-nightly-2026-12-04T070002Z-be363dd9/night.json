@@ -1,0 +1,20 @@
+{
+ "date": "2026-12-04T07:00:02.764625Z",
+ "base": "b8b99760f93559c08d1eafc3b717a8c6da42f4b5",
+ "head": "be363dd978336fb331b547dd7480288b174d911a",
+ "status": 2,
+ "outcome": "could not run",
+ "why": "no round ran (the A/B ended 2; see remote.log and driver.log)",
+ "head_built": false,
+ "moved": [],
+ "broken": [],
+ "no_result": [],
+ "tasks": [
+  {
+   "key": "no-result",
+   "id": "board 11029",
+   "action": "noted"
+  }
+ ],
+ "push": []
+}
