@@ -105,7 +105,8 @@ async fn passes(
         let pause = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..300));
         madsim::time::sleep(pause).await;
         let holder = HOLDERS | (round << 20) | pass;
-        let mut collector = Collector::new().fast_buckets(fast_buckets.clone());
+        let mut collector =
+            Collector::new().fast_buckets(fast_buckets.clone()).exclusive_fast_buckets(true);
         if madsim::rand::thread_rng().gen_bool(one_cell) {
             let of = some_cell(&bucket, CellId { tenant: 0, id: cell }).await;
             let report = collector.collect_cell(&*bucket, of, holder).await;
@@ -262,7 +263,7 @@ async fn sweep_until_quiet(
 ) -> Result<(), bucket_cell::Error> {
     use bucket_cell::sweep::{Limits, Mode, Sweep};
     let sweep = Sweep { mode: Mode::Delete, at_once: 4, lease: 0, slowest: 0, spawned: true };
-    let limits = Limits { fast_buckets, ..Limits::default() };
+    let limits = Limits { fast_buckets, exclusive_fast_buckets: true, ..Limits::default() };
     let own = bucket.own();
     let mut quiet = 0usize;
     for _ in 0..32 {

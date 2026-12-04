@@ -1243,16 +1243,19 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         assert!(bucket::head(&*fast, &wal_key).await.unwrap().is_some());
     });
 
-    // 2. Shared `--dry-run --fast-wal-bucket` reports the deleted cell's WAL (positive evidence)
-    //    and leaves the absent-head unnumbered zombie untouched (#3052); `--exclusive-fast-wal`
-    //    reports both without deleting anything.
+    // 2. Shared `--dry-run --fast-wal-bucket` (without `--exclusive-fast-wal`) deletes neither
+    //    fast WAL object and retains the final head because WAL keys carry no root identity
+    //    (review 486 #3067); `--exclusive-fast-wal` reports both without deleting anything.
     let shared_dry = gc(&[&cold_url, "--dry-run", "--fast-wal-bucket", &fast_url]);
     assert!(shared_dry.status.success(), "{}", String::from_utf8_lossy(&shared_dry.stderr));
     let shared_dry_out = String::from_utf8_lossy(&shared_dry.stdout);
     assert!(
-        shared_dry_out
-            .contains(&format!("{}/{wal_key} wal 80 delete", fast_url.trim_end_matches('/'))),
-        "shared dry run stdout missing dead cell WAL: {shared_dry_out}"
+        !shared_dry_out.contains(&wal_key),
+        "shared dry run without --exclusive-fast-wal must not claim fast WAL: {shared_dry_out}"
+    );
+    assert!(
+        !shared_dry_out.contains(&layout::head(cell)),
+        "shared dry run without --exclusive-fast-wal must retain final head: {shared_dry_out}"
     );
     assert!(
         !shared_dry_out.contains(&zombie_key),

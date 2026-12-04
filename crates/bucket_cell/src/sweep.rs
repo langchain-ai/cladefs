@@ -105,8 +105,9 @@ pub struct Limits {
     /// Optional opener for fast WAL bucket URLs named by dead heads that are not already in
     /// `fast_buckets` (board 14460).
     pub fast_wal_opener: Option<crate::collector::FastWalOpener>,
-    /// Whether `fast_buckets` belong exclusively to this cold bucket so absent-head unnumbered
-    /// orphan WAL objects may be deleted (review 484 #3052).
+    /// Whether `fast_buckets` belong exclusively to this cold bucket so dead-cell `<cell>wal/`
+    /// reclamation and orphan fast-bucket sweeps may delete WAL objects (review 484 #3052,
+    /// review 486 #3067).
     pub exclusive_fast_buckets: bool,
 }
 
@@ -435,7 +436,10 @@ impl Sweep {
         let (mut swept, mut refused_in_a_row) =
             self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         swept.requests += listing.requests();
-        if swept.stopped.is_none() && !limits.fast_buckets.is_empty() {
+        if swept.stopped.is_none()
+            && limits.exclusive_fast_buckets
+            && !limits.fast_buckets.is_empty()
+        {
             let fast_started = Instant::now();
             let collector = Collector::new()
                 .budget(bounds.budget.clone())
