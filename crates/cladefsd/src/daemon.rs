@@ -161,6 +161,9 @@ pub struct Daemon {
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
     pub(super) promotions: promote::State,
+    /// cladefs: versions of disk cells mounted on the host as read-only block devices (board
+    /// 15893).
+    pub(super) mounted: crate::mounted::State,
     /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
     /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
     /// without killing its VM process.
@@ -247,6 +250,7 @@ impl Daemon {
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
+            mounted: crate::mounted::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
             stats_reports: Mutex::new(Vec::new()),

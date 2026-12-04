@@ -23,6 +23,9 @@ flex bison bc cpio libelf-dev libssl-dev dwarves
 elfutils
 # spatch, which checks the guest's C (scripts/cocci-guest.py, TASK-44.17).
 coccinelle
+# mkfs.erofs, which makes the EROFS image a mounted disk's test mounts (crates/cladefs/tests/mounted.rs,
+# board 15893).
+erofs-utils
 # fusermount3, which mounts FUSE filesystems for users other than root, as cladefsd's mount of
 # cells does (TASK-222, TASK-475.2).
 fuse3

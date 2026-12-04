@@ -341,6 +341,84 @@ service Cladefsd {
   // ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
   rpc AbortEphemeralPromotion(AbortEphemeralPromotionRequest)
       returns (AbortEphemeralPromotionResponse);
+  // Mounts a version of a Kind::Disk cell on this host as a read-only kernel block device (board
+  // 15893): `/dev/ublkbN`, served by the daemon through Linux's ublk, which the caller mounts read
+  // only where it wants (EROFS, XFS with `-o ro,norecovery`, ext4 with `-o ro,noload`). Its reads
+  // are the version's, fetched as they are first read, through the host's part cache and its
+  // peers, as a fork's are. Returns once the device is there. Mounting a version mounted already
+  // returns its device again. A cell that is not Kind::Disk, or whose image was never written,
+  // INVALID_ARGUMENT (EINVAL); a version its cell's head doesn't name, NOT_FOUND (ENOENT);
+  // ENOTSUP outside Linux, or where the host has no ublk (`/dev/ublk-control`). The daemon's
+  // drain detaches every mounted disk, as UnmountDisk's `force` does. Mounted disks are not kept
+  // across restarts of the daemon: the caller mounts again.
+  rpc MountDisk(MountDiskRequest) returns (MountDiskResponse);
+  // Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
+  // FAILED_PRECONDITION (EBUSY) while the block device is open, as mounted, unless `force`, which
+  // fails its I/O from then on; NOT_FOUND (ENOENT) if the version isn't mounted.
+  rpc UnmountDisk(UnmountDiskRequest) returns (UnmountDiskResponse);
+  // Lists the mounted disks (MountDisk), and what each has served.
+  rpc ListMountedDisks(ListMountedDisksRequest) returns (ListMountedDisksResponse);
+}
+
+// A version of a Kind::Disk cell to mount as a read-only block device.
+message MountDiskRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version (must be non-zero).
+  uint64 version = 3;
+}
+
+// A version mounted as a read-only block device.
+message MountDiskResponse {
+  // Its block device's path: `/dev/ublkbN`.
+  string device = 1;
+  // Its size in bytes: the version's disk image's.
+  uint64 size = 2;
+}
+
+// A mounted disk to detach.
+message UnmountDiskRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version mounted.
+  uint64 version = 3;
+  // Detaches it even while its block device is open, failing the I/O of whatever has it open.
+  bool force = 4;
+}
+
+// A mounted disk detached.
+message UnmountDiskResponse {}
+
+// Asks for the mounted disks.
+message ListMountedDisksRequest {}
+
+// The mounted disks, by tenant, cell and version.
+message ListMountedDisksResponse {
+  repeated MountedDisk disks = 1;
+}
+
+// A mounted disk (MountDisk), and what it served since it was mounted.
+message MountedDisk {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version mounted.
+  uint64 version = 3;
+  // Its block device's path: `/dev/ublkbN`.
+  string device = 4;
+  // Its size in bytes.
+  uint64 size = 5;
+  // Read requests served.
+  uint64 reads = 6;
+  // Bytes those read.
+  uint64 bytes_read = 7;
+  // Requests failed: reads the version failed, and requests other than reads (writes refused).
+  uint64 errors = 8;
 }
 
 // A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD

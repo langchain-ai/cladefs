@@ -55,10 +55,9 @@
 //! cladefsctl kms reload
 //! cladefsctl decommission-host [--none-ok] INCARNATION
 //! cladefsctl ephemeral-hosts
-//! cladefsctl mount attach TENANT CELL [TOKEN]
-//! cladefsctl mount create TENANT CAPACITY [TOKEN]
-//! cladefsctl mount detach [--force] TENANT CELL
-//! cladefsctl mount list
+//! cladefsctl mount-disk TENANT/CELL VERSION
+//! cladefsctl unmount-disk [--force] TENANT/CELL VERSION
+//! cladefsctl mounted-disks
 //!
 //! # Without the daemon: bucket administration.
 //! cladefsctl shred-cell TENANT/CELL       # with CLADEFSD_BUCKET, as with --bucket
@@ -84,7 +83,7 @@
 //! longer fails with `ETIMEDOUT`, the daemon going on with it, which may still complete it, as it
 //! completes every call whether or not its caller waits. No command has one unless given, `sync`,
 //! `import` and `fork` taking minutes, others as long as their cells or VMs take. It bounds the
-//! control API's calls alone: not `mount`'s, nor what cladefsctl does without the daemon.
+//! control API's calls alone: not what cladefsctl does without the daemon.
 //!
 //! With `CLADEFSD_GRPC` naming the control socket of the extent daemon (TASK-43.5), commands go
 //! through its control API (`cladefs::cladefsd::control`) and act on cells as the daemon serves
@@ -520,6 +519,8 @@ mod cli {
          cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
          cladefsctl kms reload | \
          cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
+         cladefsctl mount-disk TENANT/CELL VERSION | \
+         cladefsctl unmount-disk [--force] TENANT/CELL VERSION | cladefsctl mounted-disks | \
          cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
          cladefsctl buckets URL | cladefsctl formats URL | \
          cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
@@ -782,6 +783,20 @@ mod cli {
         },
         /// cladefs: the incarnations of hosts with ephemeral cells' references (board 8521).
         EphemeralHosts,
+        /// cladefs: a version of a disk cell mounted on the host as a read-only block device
+        /// (board 15893).
+        MountDisk {
+            target: cladefs::CellId,
+            version: u64,
+        },
+        /// cladefs: a mounted disk detached, even while open if `force` (board 15893).
+        UnmountDisk {
+            target: cladefs::CellId,
+            version: u64,
+            force: bool,
+        },
+        /// cladefs: the mounted disks (board 15893).
+        MountedDisks,
         /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
         FormatBucket {
             url: String,
@@ -1159,6 +1174,16 @@ mod cli {
                     Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
                 }
                 ["ephemeral-hosts"] => Self::EphemeralHosts,
+                ["mount-disk", cell, id] => {
+                    Self::MountDisk { target: target(cell)?, version: version(id)? }
+                }
+                ["unmount-disk", cell, id] => {
+                    Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: false }
+                }
+                ["unmount-disk", "--force", cell, id] => {
+                    Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: true }
+                }
+                ["mounted-disks"] => Self::MountedDisks,
                 ["format-bucket", url, ref rest @ ..] => {
                     Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
                 }
@@ -1692,6 +1717,43 @@ mod cli {
                     );
                     print!("{}", ephemeral_hosts_lines(&listed.hosts));
                 }
+                Self::MountDisk { target: cell, version } => {
+                    let request = MountDiskRequest { tenant: cell.tenant, cell: cell.id, version };
+                    let mounted = call!(
+                        format!("mounting version {version:x} of cell {cell}"),
+                        mount_disk,
+                        request
+                    );
+                    println!("{} {}", mounted.device, mounted.size);
+                }
+                Self::UnmountDisk { target: cell, version, force } => {
+                    let request =
+                        UnmountDiskRequest { tenant: cell.tenant, cell: cell.id, version, force };
+                    call!(
+                        format!("unmounting version {version:x} of cell {cell}"),
+                        unmount_disk,
+                        request
+                    );
+                }
+                Self::MountedDisks => {
+                    let listed = call!(
+                        "listing the mounted disks",
+                        list_mounted_disks,
+                        ListMountedDisksRequest {}
+                    );
+                    for disk in listed.disks {
+                        let cell = cladefs::CellId { tenant: disk.tenant, id: disk.cell };
+                        println!(
+                            "{cell} {:x} {} {} reads={} bytes_read={} errors={}",
+                            disk.version,
+                            disk.device,
+                            disk.size,
+                            disk.reads,
+                            disk.bytes_read,
+                            disk.errors
+                        );
+                    }
+                }
                 Self::FormatBucket { .. }
                 | Self::AddBucket { .. }
                 | Self::Buckets { .. }
@@ -1819,6 +1881,9 @@ mod cli {
                 Self::KmsReload => "reloading the KMS is",
                 Self::DecommissionHost { .. } | Self::EphemeralHosts => {
                     "decommissioning hosts, and listing them, are"
+                }
+                Self::MountDisk { .. } | Self::UnmountDisk { .. } | Self::MountedDisks => {
+                    "mounted disks are"
                 }
                 Self::Cells { .. } => "the cells VM processes have open are",
                 Self::Counters { .. } => "its counters are",

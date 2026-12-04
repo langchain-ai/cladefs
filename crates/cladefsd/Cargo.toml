@@ -59,6 +59,9 @@ zerocopy.workspace = true
 libmimalloc-sys.workspace = true
 mimalloc = { workspace = true, features = ["extended"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.17"
+
 [dev-dependencies]
 bucket_cell = { workspace = true, features = ["testing"] }
 cladefs_core = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }

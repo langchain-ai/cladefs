@@ -130,6 +130,7 @@ pub mod memory;
 pub mod memory_backend;
 pub mod metrics;
 pub mod migration;
+mod mounted;
 pub mod otel;
 pub mod peers;
 mod pool;
@@ -143,6 +144,8 @@ pub mod server;
 mod stats;
 mod storage;
 mod telemetry;
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod ublk;
 pub use cladefs_wire::wire;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;

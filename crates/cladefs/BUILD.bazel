@@ -290,6 +290,7 @@ _INTEGRATION_TESTS = {
     "memory": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True},
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
+    "mounted": {"linux": True, "common": True, "bins": [], "data": []},
     "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},
     "pages": {"linux": False, "common": False, "bins": [], "data": []},
     "peers": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},

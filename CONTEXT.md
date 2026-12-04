@@ -293,6 +293,10 @@ _Avoid_: file set (retired 2026-11-21, board 5790), volume
 A read-only state of a cell in its past, kept inside the cell. Only the cell's writer makes or drops one. Making one is local: one commit in the cell's local log that closes its segment, nothing touching the bucket; uploading it and naming it in the head come later, in the background.
 _Avoid_: checkpoint (recovery's)
 
+**Mounted disk**:
+A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.
+_Avoid_: FUSE mount (retired with Fxfs), host mount alone (that is the filesystem the host mounts on it)
+
 **Shared version**:
 A version other tenants' cells may fork.
 _Avoid_: public (public is a base's)

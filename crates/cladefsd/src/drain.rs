@@ -21,7 +21,8 @@
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
 //!    ([`Work`]); closes its FUSE mount of cells, if it has one, unmounted lazily, its cells
 //!    written back and their cells closed once nothing uses it ([`super::mount::close`],
-//!    TASK-475.2); closes the versions it keeps open for forks; and waits for every cell's uploader
+//!    TASK-475.2); detaches its mounted disks (`super::mounted`, board 15893); closes the versions
+//!    it keeps open for forks; and waits for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
 //!
@@ -83,14 +84,25 @@ pub struct Left {
     pub peers: usize,
     /// Detached cell teardown, version-directory discard, or closed-cell sync tasks still running.
     pub cleanup: usize,
+    /// cladefs: disks mounted still, or being mounted or unmounted (board 15893).
+    pub mounted: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
 }
 
 impl std::fmt::Display for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { health, accepting, connections, embedded, calls, peers, cleanup, uploaders } =
-            self;
+        let Self {
+            health,
+            accepting,
+            connections,
+            embedded,
+            calls,
+            peers,
+            cleanup,
+            mounted,
+            uploaders,
+        } = self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
@@ -104,6 +116,9 @@ impl std::fmt::Display for Left {
         }
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
+        }
+        if *mounted > 0 {
+            write!(f, ", and {mounted} mounted disks")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -138,6 +153,8 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
             crate::promote::stop_all(daemon).await;
+            // cladefs: before the versions kept open, which mounted disks pin (board 15893).
+            crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
@@ -155,6 +172,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             calls: daemon.calls_work.count(),
             peers: daemon.peers_work.count().max(daemon.peer_transport.count()),
             cleanup: daemon.cleanup_work.count(),
+            mounted: crate::mounted::count(daemon),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
         }),
     }

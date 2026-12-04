@@ -258,15 +258,16 @@ OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt
 OFF_HOST_FS_CRATES = ("crates/cladefs/src/", "crates/cladefs_core/src/", "crates/cladefs_fs/src/", "crates/cladefs_wire/src/", "crates/cladefsd/src/", "crates/local_cell/src/", "crates/bucket_cell/src/")
 # The files whose reading or writing of the host's file system is outside the simulation as a
 # whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
-# backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
-# reads, a file bucket, the tools; and those that are tests' alone.
+# backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), mounted disks' ublk
+# devices (none built under madsim either), the image an import reads, a file bucket, the tools; and
+# those that are tests' alone.
 OFF_HOST_FS_FILES = (
     "/cladefsd/src/grants.rs", "/cladefsd/src/lib.rs",
     "/cladefsd/src/memory_backend/", "/cladefs_wire/src/memory_backend.rs",
     "/cladefs_wire/src/client.rs", "/cladefsd/src/governor.rs", "/cladefsd/src/process.rs", "/dax/uffd.rs",
     "/import.rs", "/import/", "/storage/", "/bucket_cell/src/local.rs", "/bucket_cell/src/faults.rs",
     "/src/bin/", "/testing.rs", "_faults.rs", "/bucket/lifecycle.rs", "/bucket/write_budgets.rs",
-    "/upload/encrypted.rs", "/memory_cell.rs",
+    "/upload/encrypted.rs", "/memory_cell.rs", "/cladefsd/src/ublk.rs",
 )
 
 

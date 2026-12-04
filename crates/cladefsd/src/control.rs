@@ -1611,6 +1611,52 @@ impl Cladefsd for Control {
         Ok(Response::new(AbortEphemeralPromotionResponse {}))
     }
 
+    async fn mount_disk(
+        &self,
+        request: Request<MountDiskRequest>,
+    ) -> Result<Response<MountDiskResponse>, Status> {
+        let MountDiskRequest { tenant, cell, version } = request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        if version == 0 {
+            return Err(status(Errno::EINVAL));
+        }
+        let mounted = match crate::mounted::mount(&self.daemon, (of, version)).await {
+            Ok(mounted) => mounted,
+            Err(err) => return Err(self.status_for_cell(of, err).await),
+        };
+        Ok(Response::new(MountDiskResponse {
+            device: mounted.device.to_string_lossy().into_owned(),
+            size: mounted.size,
+        }))
+    }
+
+    async fn unmount_disk(
+        &self,
+        request: Request<UnmountDiskRequest>,
+    ) -> Result<Response<UnmountDiskResponse>, Status> {
+        let UnmountDiskRequest { tenant, cell, version, force } = request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        crate::mounted::unmount(&self.daemon, (of, version), force).await.map_err(status)?;
+        Ok(Response::new(UnmountDiskResponse {}))
+    }
+
+    async fn list_mounted_disks(
+        &self,
+        _: Request<ListMountedDisksRequest>,
+    ) -> Result<Response<ListMountedDisksResponse>, Status> {
+        let disks = crate::mounted::list(&self.daemon).into_iter().map(|mounted| MountedDisk {
+            tenant: mounted.key.0.tenant,
+            cell: mounted.key.0.id,
+            version: mounted.key.1,
+            device: mounted.device.to_string_lossy().into_owned(),
+            size: mounted.size,
+            reads: mounted.reads,
+            bytes_read: mounted.bytes_read,
+            errors: mounted.errors,
+        });
+        Ok(Response::new(ListMountedDisksResponse { disks: disks.collect() }))
+    }
+
     async fn decommission_host(
         &self,
         request: Request<DecommissionHostRequest>,

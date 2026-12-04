@@ -382,6 +382,9 @@ pub(super) struct Kept {
     pub(super) held: Arc<HeldCell>,
     pub(super) closed: futures::channel::oneshot::Receiver<std::convert::Infallible>,
     forked: std::time::Instant,
+    /// cladefs: the mounted disks of it ([`pin_version`], board 15893): while any is, it is never
+    /// idle, its lingering counted from the last one's going.
+    pins: usize,
 }
 
 /// cladefs: the cell kept open at `key` on `daemon`, if one is, forked now.
@@ -392,10 +395,15 @@ fn kept(daemon: &Daemon, key: &Path) -> Option<Arc<HeldCell>> {
     })
 }
 
-/// cladefs: when `open`, kept open at `key` on `daemon`, was last forked, if it is kept still.
+/// cladefs: when `open`, kept open at `key` on `daemon`, was last forked, if it is kept still: now,
+/// while a mounted disk pins it ([`pin_version`]).
 fn forked(daemon: &Daemon, key: &Path, open: &Weak<HeldCell>) -> Option<std::time::Instant> {
     let is_open = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), open.as_ptr());
-    daemon.table.kept(key, |kept| is_open(kept).then_some(kept.forked)).flatten()
+    let last = |kept: &mut Kept| match kept.pins {
+        0 => kept.forked,
+        _ => std::time::Instant::now(),
+    };
+    daemon.table.kept(key, |kept| is_open(kept).then(|| last(kept))).flatten()
 }
 
 /// What a cell kept open for forks is ([`keep`]).
@@ -421,6 +429,7 @@ fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<H
         held: held.clone(),
         closed,
         forked: std::time::Instant::now(),
+        pins: 0,
     };
     match hold.keep(kept) {
         Ok(()) => {
@@ -2215,6 +2224,69 @@ pub(super) async fn warm_version(
         kept_version_detailed(daemon, (cell, version), OpenCell::BLOCK_SIZE as u64, tenant).await?;
     bucket_cell::buggify::maybe_yield("cells::warm_version").await;
     Ok(warm_and_release_kept(daemon, kept))
+}
+
+/// cladefs: a version kept open for a mounted disk (board 15893, `crate::mounted`): the version's
+/// kept cell ([`kept_version`]), pinned, so that its lingering never closes it while the disk is
+/// mounted ([`Kept::pins`]), and let go of as this drops, its lingering counted from then.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) struct PinnedVersion {
+    daemon: Arc<Daemon>,
+    key: PathBuf,
+    held: Option<Arc<HeldCell>>,
+    /// Whether it counted in its kept cell's pins: not if it was let go of as it was pinned.
+    pinned: bool,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl PinnedVersion {
+    /// The version's cell, open.
+    pub(super) fn open_cell(&self) -> &Arc<OpenCell> {
+        &self.held.as_ref().expect("a version pinned until dropped").open_cell
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl Drop for PinnedVersion {
+    fn drop(&mut self) {
+        let Some(held) = self.held.take() else { return };
+        if self.pinned {
+            let is_held =
+                |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), Arc::as_ptr(&held));
+            self.daemon.table.kept(&self.key, |kept| {
+                if is_held(kept) {
+                    kept.pins = kept.pins.saturating_sub(1);
+                    kept.forked = std::time::Instant::now();
+                }
+            });
+        }
+        // Closed if this was its last holder, as its lingering let it go meanwhile.
+        drop(release_held_behind(&self.daemon, held));
+    }
+}
+
+/// cladefs: the version `version` of `cell` kept open here for a mounted disk, pinned
+/// ([`PinnedVersion`]): opened as a fork of it opens it, shared with its forks.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) async fn pin_version(
+    daemon: &Arc<Daemon>,
+    (cell, version): (CellId, u64),
+) -> Result<PinnedVersion, CellError> {
+    let capacity = OpenCell::BLOCK_SIZE as u64;
+    let (dir, held, _) = kept_version_detailed(daemon, (cell, version), capacity, None).await?;
+    let key = cell_dir_key(&dir);
+    let is_held = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), Arc::as_ptr(&held));
+    let pinned = daemon
+        .table
+        .kept(&key, |kept| {
+            let pinned = is_held(kept);
+            if pinned {
+                kept.pins += 1;
+            }
+            pinned
+        })
+        .unwrap_or(false);
+    Ok(PinnedVersion { daemon: Arc::clone(daemon), key, held: Some(held), pinned })
 }
 
 /// Schedules Stage 2 hydration on `kept` and releases it via [`release_held_behind`] (never raw
