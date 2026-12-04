@@ -206,6 +206,26 @@ fn read_fully(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()
     Ok(())
 }
 
+/// Reads `len` bytes at `offset` in `file` into a block-aligned bounce [`Buffer`] and passes the
+/// exact requested slice to `f`, avoiding an intermediate `Vec<u8>` allocation when the caller
+/// consumes or unpacks the bytes in place (board 2530 / TASK-567, review 492 #3097).
+pub fn read_at_with<R>(
+    file: &File,
+    offset: u64,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> io::Result<R> {
+    if len == 0 {
+        return Ok(f(&mut []));
+    }
+    let range = offset..offset + len as u64;
+    let around = blocks(&range);
+    let mut bounce = Buffer::new((around.end - around.start) as usize);
+    read_fully(file, bounce.bytes_mut(), around.start)?;
+    let from = (offset - around.start) as usize;
+    Ok(f(&mut bounce.bytes_mut()[from..from + len]))
+}
+
 /// Reads `buf.len()` bytes at `offset` in `file`, which bypasses the page cache ([`bypass`]): by
 /// the blocks around them, into memory aligned to them. Bytes past the file's end read as zeros.
 pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -430,5 +450,55 @@ mod tests {
             io::Error::from_raw_os_error(libc::EINVAL)
         );
         assert_eq!(err.to_string(), want);
+    }
+
+    /// Board 2530 (TASK-567, review 492 #3098): an unaligned 1 MiB direct read spans
+    /// `1 MiB + DIRECT_BLOCK` of file blocks and must retain and reuse its thread-local bounce
+    /// buffer across calls rather than allocating and zeroing a new 1 MiB + 4 KiB buffer each time.
+    #[test]
+    fn unaligned_1mib_read_reuses_spare_bounce_buffer() {
+        const PART: usize = 1 << 20;
+        const UNALIGNED_OFFSET: u64 = 512;
+        let dir = tempfile::tempdir().unwrap();
+        let file = opened(dir.path());
+        let mut tail = Tail::default();
+        let data: Vec<u8> = (0..(PART + DIRECT_BLOCK as usize))
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 8)) as u8)
+            .collect();
+        write_at(&file, &mut tail, &data, 0).unwrap();
+
+        let mut out = vec![0u8; PART];
+        read_at(&file, &mut out, UNALIGNED_OFFSET).unwrap();
+        assert_eq!(out, data[UNALIGNED_OFFSET as usize..UNALIGNED_OFFSET as usize + PART]);
+
+        let first_spare = SPARE.with(|cell| {
+            let spare = cell.take();
+            let info = spare.as_ref().map(|a| (a.ptr as usize, a.len));
+            cell.set(spare);
+            info
+        });
+        let (first_ptr, first_len) =
+            first_spare.expect("1 MiB + 4 KiB bounce buffer must be retained in SPARE");
+        assert!(
+            first_len >= PART + DIRECT_BLOCK as usize,
+            "retained spare len {first_len} smaller than 1 MiB + DIRECT_BLOCK"
+        );
+
+        for _ in 0..4 {
+            out.fill(0);
+            read_at(&file, &mut out, UNALIGNED_OFFSET).unwrap();
+            assert_eq!(out, data[UNALIGNED_OFFSET as usize..UNALIGNED_OFFSET as usize + PART]);
+            let now_spare = SPARE.with(|cell| {
+                let spare = cell.take();
+                let info = spare.as_ref().map(|a| (a.ptr as usize, a.len));
+                cell.set(spare);
+                info
+            });
+            assert_eq!(
+                now_spare,
+                Some((first_ptr, first_len)),
+                "unaligned 1 MiB direct read must reuse the retained bounce buffer"
+            );
+        }
     }
 }

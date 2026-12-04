@@ -1414,7 +1414,13 @@ impl Shard {
         }
     }
 
-    fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
+    /// The stored bytes of part `part` of the object at `key` along with the `Stored` descriptor
+    /// from the cache's tail whose CRC was verified.
+    fn part_meta(
+        &self,
+        key: &str,
+        part: u64,
+    ) -> io::Result<Option<(extent_frame::Stored, Vec<u8>)>> {
         let stored = {
             let mut kept = self.kept.lock().unwrap();
             let Some(object) = kept.objects.get(key) else { return Ok(None) };
@@ -1427,7 +1433,7 @@ impl Shard {
         };
         let Some(bytes) = self.read(key, stored.range())? else { return Ok(None) };
         if stored.check(&bytes).is_ok() {
-            return Ok(Some(bytes));
+            return Ok(Some((stored, bytes)));
         }
         // Zeros are where no part is, a hole its filesystem reads as data (APFS fills those near
         // a write): what an opening counts kept unread, not a part gone bad.
@@ -1439,11 +1445,79 @@ impl Shard {
         Ok(None)
     }
 
+    /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
+    /// the cache's tail (forgetting the part if corrupt), and passes `(stored, bytes)` to `f` in
+    /// place without allocating an intermediate `Vec<u8>` (board 2530 / TASK-567, review 492
+    /// #3097).
+    fn with_part<R>(
+        &self,
+        key: &str,
+        part: u64,
+        f: impl FnOnce(extent_frame::Stored, &mut [u8]) -> R,
+    ) -> io::Result<Option<R>> {
+        let stored = {
+            let mut kept = self.kept.lock().unwrap();
+            let Some(object) = kept.objects.get(key) else { return Ok(None) };
+            let Some(&stored) = object.parts.stored.get(part as usize) else { return Ok(None) };
+            if !object.kept.contains_key(&part) {
+                return Ok(None);
+            }
+            kept.touch(key, part);
+            stored
+        };
+        let mut callback = Some(f);
+        let outcome = self.read_with(key, stored.range(), |bytes| {
+            if stored.check(bytes).is_ok() {
+                Ok((callback.take().unwrap())(stored, bytes))
+            } else {
+                Err(bytes.iter().all(|&byte| byte == 0))
+            }
+        })?;
+        match outcome {
+            Some(Ok(result)) => Ok(Some(result)),
+            Some(Err(all_zeros)) => {
+                match all_zeros {
+                    true => log::debug!("cladefs: part {part} of {key} in the cache is zeros"),
+                    false => {
+                        log::warn!("cladefs: part {part} of {key} in the cache failed its CRC")
+                    }
+                }
+                self.forget_part(key, part)?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
     fn read(&self, key: &str, place: Range<u64>) -> io::Result<Option<Vec<u8>>> {
         match self.files.read(key, place) {
             Ok(bytes) => {
                 self.health.on_io_success();
                 Ok(Some(bytes))
+            }
+            Err(err)
+                if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) =>
+            {
+                self.forget(key)?;
+                Ok(None)
+            }
+            Err(err) => {
+                self.health.on_io_error(&self.files.dir, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn read_with<R>(
+        &self,
+        key: &str,
+        place: Range<u64>,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> io::Result<Option<R>> {
+        match self.files.read_with(key, place, f) {
+            Ok(value) => {
+                self.health.on_io_success();
+                Ok(Some(value))
             }
             Err(err)
                 if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) =>
@@ -2480,12 +2554,23 @@ impl Cache {
     /// The stored bytes of part `part` of the object at `key`, if it is kept, and they pass the CRC
     /// its tail, kept with it, gives: one that fails is dropped.
     pub fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.part_meta(key, part)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Like [`Cache::part`], also returning the `Stored` metadata from the cache's tail whose CRC
+    /// was verified so callers can confirm it matches their own tail before skipping CRC
+    /// (review 492 #3096).
+    pub fn part_meta(
+        &self,
+        key: &str,
+        part: u64,
+    ) -> io::Result<Option<(extent_frame::Stored, Vec<u8>)>> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];
             if !s.is_initialized() || s.health.is_offline() {
                 return Ok(None);
             }
-            return s.part(key, part);
+            return s.part_meta(key, part);
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -2494,12 +2579,51 @@ impl Cache {
             if !shard.has_key(key) {
                 continue;
             }
-            match shard.part(key, part) {
-                Ok(Some(bytes)) => return Ok(Some(bytes)),
+            match shard.part_meta(key, part) {
+                Ok(Some(found)) => return Ok(Some(found)),
                 Ok(None) => {}
                 // Preserve non-disk errors over disk I/O errors so a failing secondary shard
                 // cannot mask an unexpected error like `EISDIR` on another shard (review 319
                 // #1854).
+                Err(err) => {
+                    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
+    /// the cache's tail, and invokes `f(stored, bytes)` in place without allocating an
+    /// intermediate `Vec<u8>` (board 2530 / TASK-567, review 492 #3097).
+    pub fn with_part<R>(
+        &self,
+        key: &str,
+        part: u64,
+        mut f: impl FnMut(extent_frame::Stored, &mut [u8]) -> R,
+    ) -> io::Result<Option<R>> {
+        if self.shards.len() == 1 {
+            let s = &self.shards[0];
+            if !s.is_initialized() || s.health.is_offline() {
+                return Ok(None);
+            }
+            return s.with_part(key, part, f);
+        }
+        let ranked = self.ranked_shards(key, false);
+        let mut last_err = None;
+        for idx in ranked {
+            let shard = &self.shards[idx];
+            if !shard.has_key(key) {
+                continue;
+            }
+            match shard.with_part(key, part, &mut f) {
+                Ok(Some(found)) => return Ok(Some(found)),
+                Ok(None) => {}
                 Err(err) => {
                     if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
                         last_err = Some(err);
@@ -3265,6 +3389,22 @@ impl Files {
         let file = opened(&self.path(key), false)?;
         self.read_exact(&file, &mut bytes, place.start)?;
         Ok(bytes)
+    }
+
+    fn read_with<R>(
+        &self,
+        key: &str,
+        place: Range<u64>,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> io::Result<R> {
+        let file = opened(&self.path(key), false)?;
+        let len = (place.end - place.start) as usize;
+        if place.start + len as u64 > file.metadata()?.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        #[cfg(test)]
+        self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+        crate::direct::read_at_with(&file, place.start, len, f)
     }
 
     /// cladefs: reads all of `bytes` at `at` in `file`, as [`crate::direct::read_at`] does, failing

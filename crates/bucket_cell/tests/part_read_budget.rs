@@ -110,12 +110,11 @@ fn part_read_allocations_and_crc_stay_within_budget() {
 
     const WARMUP: usize = 2;
     const PARTS: usize = 8;
-    // Object 1: part 0 is compressible (so parts 1.. start at unaligned file offsets), part 1
-    // warms up `PartMemory`'s 1-part recycled spare buffer and the thread-local 1 MiB direct-I/O
-    // bounce buffer, followed by `PARTS` measured incompressible Raw-encrypted 1 MiB parts.
+    // Object 1: 2 warmup parts + `PARTS` measured incompressible Raw-encrypted 1 MiB parts (note:
+    // `extent_frame::ALIGN == 4096` aligns all parts on disk; unaligned 1 MiB direct-I/O bounce
+    // reuse is tested directly below and in `direct::tests::unaligned_1mib_read_reuses_spare_bounce_buffer`).
     let mut raw_data = Vec::with_capacity((WARMUP + PARTS) * PART as usize);
-    raw_data.extend_from_slice(&vec![0x11u8; PART as usize]);
-    for p in 0..(PARTS + 1) {
+    for p in 0..(WARMUP + PARTS) {
         raw_data.extend_from_slice(&pseudo_noise(PART as usize, 0x100 + p as u64));
     }
     // Object 2: 2 warmup parts + `PARTS` measured Zstd-compressed encrypted 1 MiB parts.
@@ -207,20 +206,31 @@ fn part_read_allocations_and_crc_stay_within_budget() {
     // 1-part PartMemory ensures each distinct part read misses RECENT while recycling the spare
     // unpack buffer across reads.
     let mem = Memory::with_parts(PartMemory::new(PART));
-    let _hold = mem.keys().hold(ring);
+    let _hold = mem.keys().hold(ring.clone());
     let limits = Limits { requests: 8, bytes: 16 * PART };
     let fetcher = Fetcher::new(bucket.clone(), Budget::new(limits), mem, Some(cache.clone()));
 
     let delivered = (PARTS as u64) * PART;
-    // Acceptance criterion #1: at most 1 stored copy + 1 delivered output copy (<= ~2 MiB/MiB for
-    // Raw, <= ~1.5 MiB/MiB for ~50%-compressed Zstd), leaving a small margin for metadata, paths,
-    // and futures while catching any extra ciphertext/plaintext copy or per-part bounce allocation.
+    // Acceptance criterion #1: at most ~2 MiB allocated per MiB delivered (stored + unpacked/out)
+    // across bucket reads, steady-state `PartCache` reads, and fresh default 64 MiB `Memory` reads
+    // (both single-part and multi-part). For warm `PartCache` Zstd reads, `Cache::with_part`
+    // unpacks directly from the reused direct-I/O bounce buffer (`0` stored `Vec<u8>` allocs), so
+    // steady-state allocates ~1 MiB/MiB and fresh default 64 MiB `Memory` allocates ~2 MiB/MiB.
     let raw_max_alloc = delivered + raw_stored_total + delivered / 8;
-    let zstd_max_alloc = delivered + zstd_stored_total + delivered / 8;
+    let zstd_bucket_max_alloc = delivered + zstd_stored_total + delivered / 8;
+    let zstd_steady_cache_max_alloc = delivered + delivered / 8;
+    let default_mem_max_alloc = delivered * 2 + delivered / 8;
 
-    for (label, ext, loc, expected, max_alloc) in [
-        ("raw-unaligned", raw_ext, &raw_loc, &raw_data, raw_max_alloc),
-        ("zstd", zstd_ext, &zstd_loc, &zstd_data, zstd_max_alloc),
+    for (label, ext, loc, expected, bucket_max_alloc, steady_cache_max_alloc) in [
+        ("raw", raw_ext, &raw_loc, &raw_data, raw_max_alloc, raw_max_alloc),
+        (
+            "zstd",
+            zstd_ext,
+            &zstd_loc,
+            &zstd_data,
+            zstd_bucket_max_alloc,
+            zstd_steady_cache_max_alloc,
+        ),
     ] {
         // Warm up parts 0..WARMUP so `Memory::tails`, `PartMemory`'s recycled spare buffer, and
         // the thread-local 1 MiB direct-I/O bounce buffer are initialized before measuring steady
@@ -250,11 +260,11 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             "{label} bucket reads must run CRC32 exactly once per part, got {crc_bucket}"
         );
         assert!(
-            alloc_bucket <= max_alloc,
+            alloc_bucket <= bucket_max_alloc,
             "{label} bucket reads allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
             alloc_bucket as f64 / (1024.0 * 1024.0),
             delivered as f64 / (1024.0 * 1024.0),
-            max_alloc as f64 / (1024.0 * 1024.0),
+            bucket_max_alloc as f64 / (1024.0 * 1024.0),
         );
 
         // Push the last part out of RECENT (1-part PartMemory) by reading part 0.
@@ -282,11 +292,11 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             "{label} warm PartCache reads must run CRC32 exactly once per part, got {crc_cache}"
         );
         assert!(
-            alloc_cache <= max_alloc,
+            alloc_cache <= steady_cache_max_alloc,
             "{label} warm PartCache reads allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
             alloc_cache as f64 / (1024.0 * 1024.0),
             delivered as f64 / (1024.0 * 1024.0),
-            max_alloc as f64 / (1024.0 * 1024.0),
+            steady_cache_max_alloc as f64 / (1024.0 * 1024.0),
         );
 
         // Push the last part out of RECENT again before testing `read_local_cached`.
@@ -319,11 +329,100 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             "{label} read_local_cached must run CRC32 exactly once per part, got {crc_local}"
         );
         assert!(
-            alloc_local <= max_alloc,
+            alloc_local <= steady_cache_max_alloc,
             "{label} read_local_cached allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
             alloc_local as f64 / (1024.0 * 1024.0),
             delivered as f64 / (1024.0 * 1024.0),
-            max_alloc as f64 / (1024.0 * 1024.0),
+            steady_cache_max_alloc as f64 / (1024.0 * 1024.0),
         );
+
+        // 4. Review 492 #3097: fresh default 64 MiB `Memory::default()` (where `take_spare_buf`
+        // returns `None`) over the prewarmed `PartCache`, both single-part loop and single
+        // multi-part `Fetcher::read` + `read_local_cached`, must stay within <= ~2 MiB/MiB.
+        for mode in ["default-single", "default-multipart", "default-local-multipart"] {
+            let fresh_mem = Arc::new(Memory::default());
+            let _fresh_hold = fresh_mem.keys().hold(ring.clone());
+            let fresh_fetcher =
+                Fetcher::new(bucket.clone(), Budget::new(limits), fresh_mem, Some(cache.clone()));
+            // Warm up part 0 so the tail is loaded from PartCache into fresh_mem.tails.
+            rt.block_on(async {
+                let got = fresh_fetcher.read(ext, loc, 0, PART, Priority::Demand).await.unwrap();
+                assert_eq!(got, expected[..PART as usize]);
+            });
+            let gets_before = bucket.stats().requests(Request::GetRange);
+            let crc_before = extent_frame::crc_checks();
+            let start_off = (WARMUP as u64) * PART;
+            let ((), alloc_fresh) = measure_allocs(|| {
+                rt.block_on(async {
+                    match mode {
+                        "default-single" => {
+                            for p in WARMUP..(WARMUP + PARTS) {
+                                let off = (p as u64) * PART;
+                                let got = fresh_fetcher
+                                    .read(ext, loc, off, PART, Priority::Demand)
+                                    .await
+                                    .unwrap();
+                                assert_eq!(
+                                    got,
+                                    expected[off as usize..off as usize + PART as usize]
+                                );
+                            }
+                        }
+                        "default-multipart" => {
+                            let got = fresh_fetcher
+                                .read(ext, loc, start_off, delivered, Priority::Demand)
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                got,
+                                expected[start_off as usize..(start_off + delivered) as usize]
+                            );
+                        }
+                        "default-local-multipart" => {
+                            let got = fresh_fetcher
+                                .read_local_cached(ext, loc, start_off, delivered)
+                                .await
+                                .unwrap()
+                                .expect("all parts must remain locally cached");
+                            assert_eq!(
+                                got,
+                                expected[start_off as usize..(start_off + delivered) as usize]
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            });
+            let crc_fresh = extent_frame::crc_checks() - crc_before;
+            let gets_fresh = bucket.stats().requests(Request::GetRange) - gets_before;
+            assert_eq!(gets_fresh, 0, "{label} {mode} must make 0 bucket GETs");
+            assert_eq!(
+                crc_fresh, PARTS as u64,
+                "{label} {mode} must run CRC32 exactly once per part, got {crc_fresh}"
+            );
+            assert!(
+                alloc_fresh <= default_mem_max_alloc,
+                "{label} {mode} allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
+                alloc_fresh as f64 / (1024.0 * 1024.0),
+                delivered as f64 / (1024.0 * 1024.0),
+                default_mem_max_alloc as f64 / (1024.0 * 1024.0),
+            );
+        }
     }
+
+    // 5. Review 492 #3098: unaligned 1 MiB direct-I/O bounce buffers (`1 MiB + DIRECT_BLOCK`)
+    // must be retained in the thread-local spare and incur 0 allocations on repeated calls.
+    let unaligned_bounce_len = (PART + bucket_cell::direct::DIRECT_BLOCK) as usize;
+    drop(bucket_cell::direct::Buffer::new(unaligned_bounce_len));
+    let ((), alloc_bounce) = measure_allocs(|| {
+        for _ in 0..PARTS {
+            let mut buf = bucket_cell::direct::Buffer::new(unaligned_bounce_len);
+            buf.bytes_mut()[0] = 1;
+            drop(buf);
+        }
+    });
+    assert_eq!(
+        alloc_bounce, 0,
+        "1 MiB + DIRECT_BLOCK bounce buffer must be reused from SPARE without reallocating"
+    );
 }

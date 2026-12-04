@@ -1213,14 +1213,20 @@ impl std::ops::Deref for PartBytes {
 /// never both at once.
 #[derive(Clone)]
 enum Fetched {
-    Stored { bytes: Arc<[u8]> },
+    /// Stored bytes paired with the `extent_frame::Stored` descriptor whose CRC was verified when
+    /// these bytes were admitted, so callers never skip CRC verification against a different tail
+    /// (review 492 #3096).
+    Stored {
+        bytes: Arc<[u8]>,
+        verified: extent_frame::Stored,
+    },
     Unpacked(PartBytes),
 }
 
 impl Fetched {
     fn size(&self) -> u64 {
         match self {
-            Self::Stored { bytes } => bytes.len() as u64,
+            Self::Stored { bytes, .. } => bytes.len() as u64,
             Self::Unpacked(plain) => plain.held(),
         }
     }
@@ -1377,10 +1383,17 @@ impl PartMemory {
         self.kept.lock().unwrap().parts.peek(&PartKey::Bucket(Arc::from(key), part)).is_some()
     }
 
-    fn get_bucket_stored(&self, key: &str, part: u64) -> Option<Arc<[u8]>> {
+    fn get_bucket_stored(
+        &self,
+        key: &str,
+        part: u64,
+        expected: extent_frame::Stored,
+    ) -> Option<Arc<[u8]>> {
         let mut kept = self.kept.lock().unwrap();
         match kept.parts.get(&PartKey::Bucket(Arc::from(key), part)) {
-            Some(Fetched::Stored { bytes }) => Some(bytes.clone()),
+            Some(Fetched::Stored { bytes, verified }) if *verified == expected => {
+                Some(bytes.clone())
+            }
             _ => None,
         }
     }
@@ -1466,7 +1479,7 @@ impl Recent {
 
     fn entry_size(id: &PartKey, fetched: &Fetched) -> u64 {
         match fetched {
-            Fetched::Stored { bytes } => bytes.len() as u64 + id.stored_overhead(),
+            Fetched::Stored { bytes, .. } => bytes.len() as u64 + id.stored_overhead(),
             Fetched::Unpacked(plain) => plain.held(),
         }
     }
@@ -1744,7 +1757,8 @@ impl<B: Bucket> Fetcher<B> {
         let mut bytes = Vec::with_capacity((end - start) as usize);
         enum LocalPart {
             Memory(Fetched),
-            Disk(Vec<u8>),
+            DiskUnpacked(PartBytes),
+            Disk(extent_frame::Stored, Vec<u8>),
         }
         for number in numbers {
             let opened_part = part_of(&opened, key, number)?;
@@ -1755,7 +1769,37 @@ impl<B: Bucket> Fetcher<B> {
                     Priority::Ahead,
                 );
                 LocalPart::Memory(recent)
-            } else if let Some(stored) = self.shared.kept(key, number)? {
+            } else if opened_part.stored.encoding == extent_frame::Encoding::Zstd
+                && !opened_part.is_unchecked()
+                && !opened_part.as_is()
+                && opened_part.check_open().is_ok()
+            {
+                // Review 492 #3097: unpack Zstd directly from the reused direct-I/O bounce buffer
+                // without allocating an intermediate `Vec<u8>` for the ciphertext.
+                match self.shared.kept_with(key, number, |cached_stored, bytes| {
+                    unpack_slice_in_place(
+                        &opened_part,
+                        bytes,
+                        cached_stored == opened_part.stored,
+                        &self.shared.memory.recent,
+                    )
+                })? {
+                    Some(Ok(plain)) => {
+                        self.shared.memory.found_part(
+                            Source::PartCache,
+                            opened_part.stored.len,
+                            Priority::Ahead,
+                        );
+                        LocalPart::DiskUnpacked(plain)
+                    }
+                    Some(Err(extent_frame::Error::Corrupt(err))) => {
+                        self.shared.forget_kept(key, number);
+                        return Err(Error::Corrupt(format!("part {number} of {key}: {err}")));
+                    }
+                    Some(Err(err)) => return Err(Error::from(err)),
+                    None => return Ok(None),
+                }
+            } else if let Some((cached_stored, stored)) = self.shared.kept_meta(key, number)? {
                 // Review 477 #3014: treat unverified `PartCache` entries as cache misses for
                 // keyless `Authenticated` readers (preserving zero remote I/O in
                 // `read_local_cached`).
@@ -1767,7 +1811,7 @@ impl<B: Bucket> Fetcher<B> {
                     tail.part(key, number)?.stored.len,
                     Priority::Ahead,
                 );
-                LocalPart::Disk(stored)
+                LocalPart::Disk(cached_stored, stored)
             } else {
                 return Ok(None);
             };
@@ -1776,11 +1820,17 @@ impl<B: Bucket> Fetcher<B> {
                     opened_part.check_open()?;
                     plain
                 }
-                LocalPart::Memory(Fetched::Stored { bytes: stored }) => {
+                LocalPart::Memory(Fetched::Stored { bytes: stored, verified }) => {
                     if opened_part.is_unchecked() {
                         return Ok(None);
                     }
+                    let crc_verified = verified == opened_part.stored;
                     let plain = if opened_part.as_is() {
+                        if !crc_verified {
+                            opened_part.stored.check(&stored).map_err(|err| {
+                                Error::Corrupt(format!("part {number} of {key}: {err}"))
+                            })?;
+                        }
                         PartBytes::from_arc(stored)
                     } else {
                         let out_len = opened_part.len() as usize;
@@ -1790,7 +1840,12 @@ impl<B: Bucket> Fetcher<B> {
                             .recent
                             .take_spare_buf(out_len)
                             .unwrap_or_else(|| vec![0; out_len].into_boxed_slice());
-                        match opened_part.unpack_copy_into_checked(&stored, &mut out) {
+                        let unpacked = if crc_verified {
+                            opened_part.unpack_copy_into_checked(&stored, &mut out)
+                        } else {
+                            opened_part.unpack_copy_into(&stored, &mut out)
+                        };
+                        match unpacked {
                             Ok(()) => {
                                 if opened_part.stored.encoding == extent_frame::Encoding::Zstd {
                                     UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1815,14 +1870,35 @@ impl<B: Bucket> Fetcher<B> {
                     }
                     plain
                 }
-                // Review 491 #3092: unpack owned `PartCache` `Vec<u8>` in place without copying
-                // into `Arc<[u8]>` first (zero extra copy for Raw, zero ciphertext copy for Zstd).
-                LocalPart::Disk(stored) => {
+                LocalPart::DiskUnpacked(plain) => {
+                    if self.shared.cache.is_some() {
+                        self.shared.memory.recent.put_bucket_at_gen(
+                            key,
+                            number,
+                            Fetched::Unpacked(plain.clone()),
+                            forget_gen,
+                        );
+                    }
+                    plain
+                }
+                // Review 491 #3092 & review 492 #3096: unpack owned `PartCache` `Vec<u8>` in place
+                // without copying into `Arc<[u8]>` first, skipping CRC only when the cache's
+                // verified `Stored` descriptor matches `opened_part.stored`.
+                LocalPart::Disk(cached_stored, stored) => {
+                    let crc_verified = cached_stored == opened_part.stored;
                     let plain = if opened_part.as_is() {
+                        if !crc_verified && let Err(err) = opened_part.stored.check(&stored) {
+                            self.shared.forget_kept(key, number);
+                            return Err(Error::Corrupt(format!("part {number} of {key}: {err}")));
+                        }
                         PartBytes::from_box(stored.into_boxed_slice())
                     } else {
-                        match unpack_owned_checked(&opened_part, stored, &self.shared.memory.recent)
-                        {
+                        match unpack_owned_with_crc(
+                            &opened_part,
+                            stored,
+                            crc_verified,
+                            &self.shared.memory.recent,
+                        ) {
                             Ok(plain) => plain,
                             Err(extent_frame::Error::Corrupt(err)) => {
                                 // Review 477 #3014: evict detected bad `PartCache` entry even on
@@ -2002,21 +2078,32 @@ impl<B: Bucket> Fetcher<B> {
             if cache.holds(key, part) {
                 continue;
             }
-            // If stored bytes are already resident in `PartMemory` RAM, write them straight to
-            // disk `PartCache` with zero bucket/peer GETs (review 372 #2218).
-            if let Some(stored_bytes) = self.shared.recent_stored(key, part) {
+            let opened = tail.part(key, part)?;
+            // If stored bytes are already resident in `PartMemory` RAM (verified against this
+            // tail's `Stored` descriptor), write them straight to disk `PartCache` with zero
+            // bucket/peer GETs (review 372 #2218, review 492 #3096).
+            if let Some(stored_bytes) = self.shared.recent_stored(key, part, opened.stored) {
                 let cache = cache.clone();
                 let key_owned = key.to_owned();
                 let bytes_len = stored_bytes.len() as u64;
-                if blocking(move || cache.keep_part_checked(&key_owned, part, &stored_bytes))
-                    .unwrap_or(false)
+                let stored_meta = opened.stored;
+                let raw_tail = tail.raw.clone();
+                if blocking(move || {
+                    cache.keep_part_verified(
+                        &key_owned,
+                        part,
+                        &stored_bytes,
+                        &stored_meta,
+                        &raw_tail,
+                    )
+                })
+                .unwrap_or(false)
                 {
                     total.parts += 1;
                     total.bytes += bytes_len;
                 }
                 continue;
             }
-            let opened = tail.part(key, part)?;
             if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
                 peer_parts.push((part, owner));
             } else {
@@ -2248,8 +2335,14 @@ impl<B: Bucket> Fetcher<B> {
                     opened_part.check_open()?;
                     (plain, source)
                 }
-                FetchedPart::Data(Fetched::Stored { bytes }, source) => {
+                FetchedPart::Data(Fetched::Stored { bytes, verified }, source) => {
+                    let crc_verified = verified == opened_part.stored;
                     let plain = if opened_part.as_is() {
+                        if !crc_verified {
+                            opened_part.stored.check(&bytes).map_err(|err| {
+                                Error::Corrupt(format!("part {number} of {key}: {err}"))
+                            })?;
+                        }
                         PartBytes::from_arc(bytes)
                     } else {
                         let len = opened_part.len() as usize;
@@ -2259,7 +2352,12 @@ impl<B: Bucket> Fetcher<B> {
                             .recent
                             .take_spare_buf(len)
                             .unwrap_or_else(|| vec![0; len].into_boxed_slice());
-                        match opened_part.unpack_copy_into_checked(&bytes, &mut out) {
+                        let unpacked = if crc_verified {
+                            opened_part.unpack_copy_into_checked(&bytes, &mut out)
+                        } else {
+                            opened_part.unpack_copy_into(&bytes, &mut out)
+                        };
+                        match unpacked {
                             Ok(()) => {
                                 if opened_part.stored.encoding == extent_frame::Encoding::Zstd {
                                     UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2374,29 +2472,31 @@ impl<B: Bucket> Fetcher<B> {
         keep_in_memory: bool,
     ) -> Result<Option<(Arc<[u8]>, Source)>, Error> {
         let Some(tail) = land(self.shared.tail_at(key, priority)).await? else { return Ok(None) };
-        if tail.part(key, part).is_err() {
+        let Ok(expected) = tail.part(key, part).map(|p| p.stored) else {
             return Ok(None);
-        }
-        if let Some(bytes) = self.shared.recent_stored(key, part) {
+        };
+        if let Some(bytes) = self.shared.recent_stored(key, part, expected) {
             self.shared.memory.found_part(Source::Memory, bytes.len() as u64, priority);
             return Ok(Some((bytes, Source::Memory)));
         }
         match self.flight_kind(key, part, &tail, priority, None, true, keep_in_memory).await? {
-            FetchedPart::Data(Fetched::Stored { bytes }, source) => Ok(Some((bytes, source))),
+            FetchedPart::Data(Fetched::Stored { bytes, .. }, source) => Ok(Some((bytes, source))),
             FetchedPart::Data(Fetched::Unpacked(_), _) => {
                 // Rare race: we joined a local demand flight after it already began unpacking in
                 // place, or it hit an already-unpacked `PartMemory` entry. The flight wrote stored
                 // bytes to `PartCache` via `keep()` before unpacking, so read them locally first.
-                if let Some(bytes) = self.shared.kept(key, part)? {
+                if let Some((cached_stored, bytes)) = self.shared.kept_meta(key, part)? {
                     let (corrupt, unverified_auth) =
                         match tail.opened(&self.shared.memory.keys, key) {
                             Ok(opened_parts) => {
                                 let opened_part = part_of(&opened_parts, key, part)?;
+                                let verify = if cached_stored == opened_part.stored {
+                                    opened_part.verify_stored_checked(&bytes)
+                                } else {
+                                    opened_part.verify_stored(&bytes)
+                                };
                                 let corrupt = opened_part.is_keyed_open()
-                                    && matches!(
-                                        opened_part.verify_stored_checked(&bytes),
-                                        Err(extent_frame::Error::Corrupt(_))
-                                    );
+                                    && matches!(verify, Err(extent_frame::Error::Corrupt(_)));
                                 (corrupt, opened_part.is_unchecked())
                             }
                             Err(Error::NoKey(_)) => (false, false),
@@ -2614,18 +2714,44 @@ enum AuthenticatedCached {
     Stored(Vec<u8>),
 }
 
-/// Unpacks an owned, already-CRC-checked stored part buffer in place (avoiding copying the stored
-/// ciphertext, avoiding copying the unpacked 1 MiB plaintext into `Arc<[u8]>`, and avoiding a
-/// redundant CRC pass; board 12313, board 2530 / TASK-567).
-fn unpack_owned_checked(
+/// Unpacks a Zstd part directly from a mutable slice (such as a reused direct-I/O bounce buffer),
+/// avoiding an intermediate `Vec<u8>` allocation for the ciphertext (board 2530 / TASK-567,
+/// review 492 #3097).
+fn unpack_slice_in_place(
+    opened_part: &extent_frame::Part,
+    stored: &mut [u8],
+    crc_verified: bool,
+    recent: &PartMemory,
+) -> Result<PartBytes, extent_frame::Error> {
+    let len = opened_part.len() as usize;
+    let mut out = recent.take_spare_buf(len).unwrap_or_else(|| vec![0; len].into_boxed_slice());
+    if crc_verified {
+        opened_part.unpack_into_checked(stored, &mut out)?;
+    } else {
+        opened_part.unpack_into(stored, &mut out)?;
+    }
+    UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(PartBytes::from_box(out))
+}
+
+/// Unpacks an owned stored part buffer in place (avoiding copying the stored ciphertext, avoiding
+/// copying the unpacked 1 MiB plaintext into `Arc<[u8]>`, and skipping a redundant CRC pass when
+/// `crc_verified` confirms the bytes were checked against `opened_part.stored`; board 12313,
+/// board 2530 / TASK-567, review 492 #3096).
+fn unpack_owned_with_crc(
     opened_part: &extent_frame::Part,
     mut stored: Vec<u8>,
+    crc_verified: bool,
     recent: &PartMemory,
 ) -> Result<PartBytes, extent_frame::Error> {
     let len = opened_part.len() as usize;
     match opened_part.stored.encoding {
         extent_frame::Encoding::Raw => {
-            let opened_len = opened_part.open_checked(&mut stored)?.len();
+            let opened_len = if crc_verified {
+                opened_part.open_checked(&mut stored)?.len()
+            } else {
+                opened_part.open(&mut stored)?.len()
+            };
             if opened_len != len {
                 return Err(extent_frame::Error::Corrupt(extent_frame::Corrupt(
                     "an object's raw part, of the wrong length".to_owned(),
@@ -2635,13 +2761,17 @@ fn unpack_owned_checked(
             Ok(PartBytes::from_box(stored.into_boxed_slice()))
         }
         extent_frame::Encoding::Zstd => {
-            let mut out =
-                recent.take_spare_buf(len).unwrap_or_else(|| vec![0; len].into_boxed_slice());
-            opened_part.unpack_into_checked(&mut stored, &mut out)?;
-            UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(PartBytes::from_box(out))
+            unpack_slice_in_place(opened_part, &mut stored, crc_verified, recent)
         }
     }
+}
+
+fn unpack_owned_checked(
+    opened_part: &extent_frame::Part,
+    stored: Vec<u8>,
+    recent: &PartMemory,
+) -> Result<PartBytes, extent_frame::Error> {
+    unpack_owned_with_crc(opened_part, stored, true, recent)
 }
 
 fn unpack_owned(
@@ -2765,7 +2895,8 @@ impl<B: Bucket> Fetching<B> {
             .get(&id)
             .map_or((Priority::Demand, need_stored), |w| (w.priority, w.need_stored));
         let cached = if initial_need_stored {
-            self.recent_stored(key, part).map(|bytes| Fetched::Stored { bytes })
+            self.recent_stored(key, part, stored)
+                .map(|bytes| Fetched::Stored { bytes, verified: stored })
         } else {
             self.recent_part(key, part)
         };
@@ -2774,13 +2905,27 @@ impl<B: Bucket> Fetching<B> {
             return Ok(FetchedPart::Data(fetched, Source::Memory));
         }
         let mut pre_unpacked: Option<PartBytes> = None;
-        let cached_disk = match self.kept(key, part)? {
-            Some(bytes) => {
-                // Review 473 #2983 & board 2530 (TASK-567): if we hold the key, verify cached
-                // bytes against the AEAD/GMAC tag before serving them, unpacking owned `Vec<u8>`
-                // in place on demand reads without copying stored bytes or re-checking CRC32.
-                match self.authenticate_cached_owned(&id, key, part, tail, bytes, need_stored)? {
-                    Ok(AuthenticatedCached::Unpacked(plain)) => {
+        // Review 492 #3097: on Zstd demand reads that do not need stored bytes, read & unpack
+        // directly from the cache's reused direct-I/O bounce buffer without allocating an
+        // intermediate `Vec<u8>` for the ciphertext.
+        let mut tried_zstd_in_place = false;
+        if initial_priority == Priority::Demand
+            && !initial_need_stored
+            && stored.encoding == extent_frame::Encoding::Zstd
+            && let Ok(opened_parts) = tail.opened(&self.memory.keys, key)
+        {
+            let opened_part = part_of(&opened_parts, key, part)?;
+            if opened_part.is_keyed_open() && !opened_part.as_is() {
+                tried_zstd_in_place = true;
+                match self.kept_with(key, part, |cached_stored, bytes| {
+                    unpack_slice_in_place(
+                        &opened_part,
+                        bytes,
+                        cached_stored == opened_part.stored,
+                        &self.memory.recent,
+                    )
+                })? {
+                    Some(Ok(plain)) => {
                         let priority = self
                             .memory
                             .parts
@@ -2801,30 +2946,82 @@ impl<B: Bucket> Fetching<B> {
                         }
                         return Ok(FetchedPart::Data(fetched, Source::PartCache));
                     }
-                    Ok(AuthenticatedCached::Stored(bytes)) => {
-                        let priority = self
-                            .memory
-                            .parts
-                            .lock()
-                            .unwrap()
-                            .flights
-                            .get(&id)
-                            .map_or(initial_priority, |w| w.priority);
-                        self.memory.found_part(Source::PartCache, stored.len, priority);
-                        Some(bytes)
-                    }
-                    Err(Some(err)) => {
+                    Some(Err(extent_frame::Error::Corrupt(err))) => {
                         log::warn!(
                             "cladefs: part {part} of {key} in PartCache fails its authentication \
                              tag: {err}; evicting and refetching"
                         );
                         self.forget_kept(key, part);
-                        None
                     }
-                    Err(None) => None,
+                    Some(Err(err)) => return Err(Error::from(err)),
+                    None => {}
                 }
             }
-            None => None,
+        }
+        let cached_disk = if tried_zstd_in_place {
+            None
+        } else {
+            match self.kept_meta(key, part)? {
+                Some((cached_stored, bytes)) => {
+                    // Review 473 #2983 & board 2530 (TASK-567): if we hold the key, verify cached
+                    // bytes against the AEAD/GMAC tag before serving them, unpacking owned
+                    // `Vec<u8>` in place on demand reads without copying stored bytes or
+                    // re-checking CRC32 when the cache's `Stored` metadata matches.
+                    match self.authenticate_cached_owned(
+                        &id,
+                        key,
+                        part,
+                        tail,
+                        cached_stored,
+                        bytes,
+                        need_stored,
+                    )? {
+                        Ok(AuthenticatedCached::Unpacked(plain)) => {
+                            let priority = self
+                                .memory
+                                .parts
+                                .lock()
+                                .unwrap()
+                                .flights
+                                .get(&id)
+                                .map_or(initial_priority, |w| w.priority);
+                            self.memory.found_part(Source::PartCache, stored.len, priority);
+                            let fetched = Fetched::Unpacked(plain);
+                            if self.cache.is_some() {
+                                self.memory.recent.put_bucket_at_gen(
+                                    key,
+                                    part,
+                                    fetched.clone(),
+                                    forget_gen,
+                                );
+                            }
+                            return Ok(FetchedPart::Data(fetched, Source::PartCache));
+                        }
+                        Ok(AuthenticatedCached::Stored(bytes)) => {
+                            let priority = self
+                                .memory
+                                .parts
+                                .lock()
+                                .unwrap()
+                                .flights
+                                .get(&id)
+                                .map_or(initial_priority, |w| w.priority);
+                            self.memory.found_part(Source::PartCache, stored.len, priority);
+                            Some(bytes)
+                        }
+                        Err(Some(err)) => {
+                            log::warn!(
+                                "cladefs: part {part} of {key} in PartCache fails its \
+                                 authentication tag: {err}; evicting and refetching"
+                            );
+                            self.forget_kept(key, part);
+                            None
+                        }
+                        Err(None) => None,
+                    }
+                }
+                None => None,
+            }
         };
         let (bytes, source) = match cached_disk {
             Some(bytes) => (bytes, Source::PartCache),
@@ -2971,7 +3168,7 @@ impl<B: Bucket> Fetching<B> {
                 Err(err) => return Err(err),
             }
         }
-        let fetched = Fetched::Stored { bytes: bytes.into() };
+        let fetched = Fetched::Stored { bytes: bytes.into(), verified: stored };
         if self.cache.is_some() && keep_in_memory {
             let recent = &self.memory.recent;
             if need_stored_now {
@@ -3258,10 +3455,16 @@ impl<B: Bucket> Fetching<B> {
         self.memory.recent.get_bucket(key, part)
     }
 
-    /// Stored bytes of part `part` of the object at `key`, if kept unpacked-not-yet in memory.
-    fn recent_stored(&self, key: &str, part: u64) -> Option<Arc<[u8]>> {
+    /// Stored bytes of part `part` of the object at `key`, if kept unpacked-not-yet in memory and
+    /// verified against `expected` (review 492 #3096).
+    fn recent_stored(
+        &self,
+        key: &str,
+        part: u64,
+        expected: extent_frame::Stored,
+    ) -> Option<Arc<[u8]>> {
         self.cache.as_ref()?;
-        self.memory.recent.get_bucket_stored(key, part)
+        self.memory.recent.get_bucket_stored(key, part, expected)
     }
 
     /// What `io` does with the files of its cache, if it keeps one: as a task that blocks may,
@@ -3271,15 +3474,19 @@ impl<B: Bucket> Fetching<B> {
         Some(blocking(|| io(cache)))
     }
 
-    /// The stored bytes of part `part` of the object at `key`, if the cache has them: checked,
-    /// those that fail dropped from the cache ([`Cache::part`]). Hardware disk I/O errors
-    /// (`EIO`/`ENODEV`/`ENXIO`/`EROFS`/`ESTALE`) already recorded against shard health are treated
-    /// as cache misses so the discovering read falls back to the bucket instead of failing
+    /// The stored bytes of part `part` of the object at `key`, along with the `Stored` descriptor
+    /// from the cache's tail whose CRC was verified ([`Cache::part_meta`]). Hardware disk I/O
+    /// errors (`EIO`/`ENODEV`/`ENXIO`/`EROFS`/`ESTALE`) already recorded against shard health are
+    /// treated as cache misses so the discovering read falls back to the bucket instead of failing
     /// (board 15093, review 318 #1845), while unexpected non-disk local errors (e.g. `EISDIR`)
     /// fail hard so bugs do not silently turn into bucket traffic (TASK-528).
-    fn kept(&self, key: &str, part: u64) -> Result<Option<Vec<u8>>, Error> {
-        match self.cached(|cache| cache.part(key, part)).unwrap_or(Ok(None)) {
-            Ok(bytes) => Ok(bytes),
+    fn kept_meta(
+        &self,
+        key: &str,
+        part: u64,
+    ) -> Result<Option<(extent_frame::Stored, Vec<u8>)>, Error> {
+        match self.cached(|cache| cache.part_meta(key, part)).unwrap_or(Ok(None)) {
+            Ok(found) => Ok(found),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
                     "cladefs: part {part} of {key} from the part cache hit disk I/O error ({err}); \
@@ -3293,15 +3500,42 @@ impl<B: Bucket> Fetching<B> {
         }
     }
 
-    /// Authenticates owned `PartCache` `bytes` (already CRC-checked by `Cache::part`) against the
-    /// AEAD/GMAC/sectors tag of `part`, unpacking in place without extra copies or redundant CRC
-    /// when `demand_now && !need_stored_now` (board 2530 / TASK-567, review 473 #2983).
+    /// Reads part `part` of `key` from `PartCache` directly into a reused direct-I/O bounce buffer
+    /// and invokes `f(cached_stored, bytes)` in place without allocating an intermediate `Vec<u8>`
+    /// (board 2530 / TASK-567, review 492 #3097).
+    fn kept_with<R>(
+        &self,
+        key: &str,
+        part: u64,
+        f: impl FnMut(extent_frame::Stored, &mut [u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        match self.cached(|cache| cache.with_part(key, part, f)).unwrap_or(Ok(None)) {
+            Ok(found) => Ok(found),
+            Err(err) if crate::cache::is_disk_io_error(&err) => {
+                log::warn!(
+                    "cladefs: part {part} of {key} from the part cache hit disk I/O error ({err}); \
+                     falling back to bucket"
+                );
+                Ok(None)
+            }
+            Err(err) => {
+                Err(Error::Read(format!("part {part} of {key} from the part cache: {err}")))
+            }
+        }
+    }
+
+    /// Authenticates owned `PartCache` `bytes` (already CRC-checked by `Cache::part_meta` against
+    /// `cached_stored`) against the AEAD/GMAC/sectors tag of `part`, unpacking in place without
+    /// extra copies or redundant CRC when `demand_now && !need_stored_now` and `cached_stored ==
+    /// opened_part.stored` (board 2530 / TASK-567, review 473 #2983, review 492 #3096).
+    #[allow(clippy::too_many_arguments)]
     fn authenticate_cached_owned(
         &self,
         id: &Flown,
         key: &str,
         part: u64,
         tail: &Tail,
+        cached_stored: extent_frame::Stored,
         bytes: Vec<u8>,
         need_stored: bool,
     ) -> Result<Result<AuthenticatedCached, Option<extent_frame::Corrupt>>, Error> {
@@ -3316,12 +3550,13 @@ impl<B: Bucket> Fetching<B> {
         match tail.opened(&self.memory.keys, key) {
             Ok(opened_parts) => {
                 let opened_part = part_of(&opened_parts, key, part)?;
+                let crc_verified = cached_stored == opened_part.stored;
                 if !opened_part.is_keyed_open() {
                     // Review 477 #3014: never trust unverified `PartCache` bytes for keyless
                     // `Authenticated` objects (`is_unchecked()`); for keyless `Encrypted`
                     // (`Locked`), allow `PartCache` only when serving raw ciphertext to a peer
                     // (`need_stored_now`), where the peer verifies the AEAD tag.
-                    let allow = need_stored_now && !opened_part.is_unchecked();
+                    let allow = need_stored_now && !opened_part.is_unchecked() && crc_verified;
                     return Ok(if allow {
                         Ok(AuthenticatedCached::Stored(bytes))
                     } else {
@@ -3329,13 +3564,23 @@ impl<B: Bucket> Fetching<B> {
                     });
                 }
                 if demand_now && !need_stored_now {
-                    match unpack_owned_checked(&opened_part, bytes, &self.memory.recent) {
+                    match unpack_owned_with_crc(
+                        &opened_part,
+                        bytes,
+                        crc_verified,
+                        &self.memory.recent,
+                    ) {
                         Ok(plain) => Ok(Ok(AuthenticatedCached::Unpacked(plain))),
                         Err(extent_frame::Error::Corrupt(err)) => Ok(Err(Some(err))),
                         Err(err) => Err(Error::from(err)),
                     }
                 } else {
-                    match opened_part.verify_stored_checked(&bytes) {
+                    let verified = if crc_verified {
+                        opened_part.verify_stored_checked(&bytes)
+                    } else {
+                        opened_part.verify_stored(&bytes)
+                    };
+                    match verified {
                         Ok(()) => Ok(Ok(AuthenticatedCached::Stored(bytes))),
                         Err(extent_frame::Error::Corrupt(err)) => Ok(Err(Some(err))),
                         Err(extent_frame::Error::NoKey(_)) => {
@@ -3346,7 +3591,11 @@ impl<B: Bucket> Fetching<B> {
                 }
             }
             Err(Error::NoKey(_)) => {
-                Ok(if need_stored_now { Ok(AuthenticatedCached::Stored(bytes)) } else { Err(None) })
+                Ok(if need_stored_now && cached_stored == tail.part(key, part)?.stored {
+                    Ok(AuthenticatedCached::Stored(bytes))
+                } else {
+                    Err(None)
+                })
             }
             Err(err) => Err(err),
         }
@@ -6420,6 +6669,75 @@ mod tests {
         assert_eq!(
             reads.result(r1_again),
             Some(Ok(data[PART as usize..(2 * PART) as usize].to_vec()))
+        );
+    }
+
+    /// Review 492 #3096: `Fetched::Stored` entries in `PartMemory` retain the `Stored` metadata
+    /// whose CRC was verified. If the RAM and disk tails are later replaced with a different
+    /// object of matching stored and decoded lengths, a keyless `Authenticated` Zstd read must not
+    /// skip CRC verification and return stale bytes from the old part.
+    #[test]
+    fn stale_stored_part_in_memory_is_rejected_after_tail_replacement() {
+        let data_a = vec![0x11u8; PART as usize];
+        let data_b = vec![0x22u8; PART as usize];
+        let contents = layout::Contents { extents: vec![(EXTENT, 0, PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj_a = extent_frame::framed_keyed(
+            &data_a,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Authenticated),
+        );
+        let obj_b = extent_frame::framed_keyed(
+            &data_b,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Authenticated),
+        );
+        let parts_a = extent_frame::Parts::of(&obj_a, &extent_frame::NoKeys).unwrap();
+        let parts_b = extent_frame::Parts::of(&obj_b, &extent_frame::NoKeys).unwrap();
+        assert_eq!(parts_a.stored[0].encoding, extent_frame::Encoding::Zstd);
+        assert_eq!(parts_b.stored[0].encoding, extent_frame::Encoding::Zstd);
+        assert_eq!(parts_a.stored[0].len, parts_b.stored[0].len);
+        assert_ne!(parts_a.stored[0].crc, parts_b.stored[0].crc);
+
+        let bucket = holding(obj_a);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+        // Keyless memory: `Authenticated` parts open as `Opening::Unchecked` (no tag check).
+        let mem = Arc::new(Memory::default());
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+
+        // 1. A `stored_part` call caches `Fetched::Stored` for `obj_a` in `PartMemory`.
+        use std::task::{Context, Poll, Waker};
+        let mut stored_fut = Box::pin(fetcher.stored_part(KEY, 0));
+        loop {
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(res) = stored_fut.as_mut().poll(&mut cx) {
+                assert!(res.unwrap().is_some());
+                break;
+            }
+            assert!(bucket.waiting() > 0, "stored_part stalled with no pending bucket request");
+            bucket.complete(0, Fault::None);
+        }
+
+        // 2. Replace `KEY` in the bucket and drop its disk & RAM tails while leaving the old
+        //    `Fetched::Stored` entry behind in `PartMemory`.
+        block_on(Direct(bucket.clone()).put(KEY, obj_b.into(), PutMode::Overwrite)).unwrap();
+        cache.forget(KEY).unwrap();
+        mem.tails.lock().unwrap().remove(KEY, None);
+
+        // 3. A keyless demand read loads `obj_b`'s tail and pairs it with the stale
+        //    `Fetched::Stored` entry in `PartMemory`. Because `verified != opened_part.stored`,
+        //    CRC verification runs and rejects the stale entry instead of returning `data_a`.
+        let mut reads = Reads::new();
+        let r = reads.read(&fetcher, location(PART), 0, PART, Priority::Demand);
+        complete_all(&bucket, &mut reads);
+        assert!(
+            matches!(reads.result(r), Some(Err(Error::Corrupt(_)))),
+            "expected Corrupt on stale Fetched::Stored after tail replacement, got {:?}",
+            reads.result(r)
         );
     }
 }
