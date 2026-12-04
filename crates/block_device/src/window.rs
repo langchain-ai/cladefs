@@ -51,4 +51,10 @@ pub trait Window: Send + Sync {
 
     /// Unmaps `len` bytes at `at`: nothing reads them until they are mapped again.
     fn unmap(&self, at: u64, len: u64) -> Result<(), Error>;
+
+    /// Whether the backing daemon/store serving faults on this window is permanently lost
+    /// (TASK-607, board 2610): callers must not dereference window memory once lost.
+    fn is_lost(&self) -> bool {
+        false
+    }
 }

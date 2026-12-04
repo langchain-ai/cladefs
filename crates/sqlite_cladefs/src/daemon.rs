@@ -176,6 +176,10 @@ impl Window for DaemonWindow {
     fn unmap(&self, at: u64, len: u64) -> Result<(), Error> {
         self.cell().unmap(at, len).map_err(Error::new).context("unmapping the window")
     }
+
+    fn is_lost(&self) -> bool {
+        self.cell().daemon_lost()
+    }
 }
 
 impl Drop for DaemonWindow {

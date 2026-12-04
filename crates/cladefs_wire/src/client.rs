@@ -2690,7 +2690,11 @@ impl Faults for DaemonFaults {
     }
 
     fn lost(&self) -> bool {
-        self.client.lost.happened()
+        // Only pend in `UffdSecondStage::unresolved` when an `on_lost` listener was registered to
+        // stop the process (e.g. a VMM exiting 158, TASK-231). Without a listener (such as an
+        // in-process SQLite window, TASK-607 / board 2610), an unresolved in-flight fault must not
+        // hang forever while holding locks.
+        self.client.lost.happened() && self.client.lost.has_listener()
     }
 }
 

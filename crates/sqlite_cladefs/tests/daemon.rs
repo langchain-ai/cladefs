@@ -385,3 +385,110 @@ fn failed_openings_unmap_their_windows() {
         "{grown} bytes more address space: windows of failed openings left mapped"
     );
 }
+
+/// TASK-607 (board 2610): after the extent daemon stops, reading cold mapped pages through a
+/// `sqlite_cladefs` window returns an error promptly rather than blocking forever in userfaultfd,
+/// and other connections on the same database do not block behind the `BlockDevice` lock.
+#[test]
+fn window_reads_fail_promptly_after_daemon_is_lost() {
+    use std::time::{Duration, Instant};
+
+    // SAFETY: Nextest runs each integration test in its own process.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///sqlite-daemon-lost");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let daemon = cladefs::cladefsd::Daemon::new();
+    let serving = daemon.clone();
+    std::thread::spawn(move || serving.serve(listener));
+
+    let cell_dir = dir.path().join("store");
+    let vfs_init = "cladefs-daemon-lost-init";
+    {
+        let database =
+            daemon::open(&socket, &cell_dir, 1 << 30, 1 << 30, Options::default()).unwrap();
+        assert!(database.is_mapped(), "expected a mapped window");
+        let registration = register(vfs_init, database.clone()).unwrap();
+        let conn =
+            Connection::open_with_flags_and_vfs("lost.db", OpenFlags::default(), vfs_init).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB);",
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        // Write > 64 pages so reopening maps a multi-page chunk where most pages stay cold.
+        for k in 0..200i64 {
+            tx.execute("INSERT INTO t VALUES (?1, ?2)", params![k, vec![(k & 0xff) as u8; 2000]])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        drop(registration);
+        database.close().unwrap();
+    }
+
+    // Reopen on the same daemon: opening maps chunk 0 in the window, leaving pages past page 0
+    // cold (STAGE_MAPPED with no phys installed yet).
+    let cell = Arc::new(
+        cladefs::DaemonConnection::connect(&socket)
+            .and_then(|conn| conn.open_sqlite(&cell_dir, 1 << 30))
+            .unwrap(),
+    );
+    let database = daemon::over(cell.clone(), 1 << 30, Options::default()).unwrap();
+    assert!(database.is_mapped(), "expected a mapped window on reopen");
+    let vfs = "cladefs-daemon-lost-run";
+    let _registration = register(vfs, database.clone()).unwrap();
+    let conn1 = Connection::open_with_flags_and_vfs("lost.db", OpenFlags::default(), vfs).unwrap();
+    let conn2 = Connection::open_with_flags_and_vfs("lost.db", OpenFlags::default(), vfs).unwrap();
+    // Touch page 0 only (maps the chunk in the window while leaving pages 10..60 cold).
+    let mut header = [0u8; 4096];
+    assert_eq!(database.read(0, &mut header).unwrap(), 4096);
+
+    // Stop the daemon and wait until the client observes the lost connection.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = rt.block_on(daemon.drain(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cell.daemon_lost() {
+        assert!(Instant::now() < deadline, "client did not observe daemon loss");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(cell);
+
+    // AC #1 & #3: reading cold mapped pages through the window must fail promptly, never hang.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let db_reader = database.clone();
+    std::thread::spawn(move || {
+        let mut cold = [0u8; 4096];
+        let raw_read = db_reader.read(20 * 4096, &mut cold);
+        let sql_read: Result<i64, _> =
+            conn1.query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get(0));
+        let _ = done_tx.send((raw_read.is_err(), sql_read.is_err()));
+    });
+    let (raw_err, sql_err) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reading cold mapped pages after daemon loss hung");
+    assert!(raw_err, "direct window read must fail after daemon loss");
+    assert!(sql_err, "SQLite query must fail after daemon loss");
+
+    // AC #2: another connection on the same database must not block behind the BlockDevice lock;
+    // its read, write, and sync all fail promptly.
+    let (other_tx, other_rx) = std::sync::mpsc::channel();
+    let db_other = database.clone();
+    std::thread::spawn(move || {
+        let r_err = conn2.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).is_err();
+        let w_err = conn2.execute("INSERT INTO t VALUES (99999, X'01')", []).is_err();
+        let s_err = db_other.sync().is_err();
+        let _ = other_tx.send((r_err, w_err, s_err));
+    });
+    let (r_err, w_err, s_err) = other_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second connection blocked after daemon loss");
+    assert!(
+        r_err && w_err && s_err,
+        "expected read/write/sync errors: ({r_err}, {w_err}, {s_err})"
+    );
+}

@@ -729,19 +729,30 @@ impl BlockDevice {
         self.failed.load(Ordering::Acquire)
     }
 
+    fn check_window_live(&self, inner: &mut Inner) -> Result<(), Error> {
+        if self.window.as_ref().is_some_and(|(w, _)| w.is_lost()) {
+            let reason = "the window's backing daemon was lost".to_owned();
+            inner.failed = Some(reason.clone());
+            bail!(Failed(reason));
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> Result<HybridGuard<'_, Inner>, Error> {
-        let inner = self.inner.lock_sync();
+        let mut inner = self.inner.lock_sync();
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
         }
+        self.check_window_live(&mut inner)?;
         Ok(inner)
     }
 
     async fn lock_async(&self) -> Result<HybridGuard<'_, Inner>, Error> {
-        let inner = self.inner.lock_async().await;
+        let mut inner = self.inner.lock_async().await;
         if let Some(failed) = &inner.failed {
             bail!(Failed(failed.clone()));
         }
+        self.check_window_live(&mut inner)?;
         Ok(inner)
     }
 
@@ -892,6 +903,7 @@ impl BlockDevice {
         }
         self.refresh(inner);
         self.map_reached(inner, offset, len);
+        self.check_window_live(inner)?;
         let fetched = block_on(inner.pages.fetch(&**self.device, offset, len))?;
         inner.fetches += fetched.is_some() as u32;
         self.fetched.fetch_add(fetched.is_some() as u64, Ordering::Relaxed);
@@ -937,6 +949,7 @@ impl BlockDevice {
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         self.map_reached(inner, offset, buf.len() as u64);
+        self.check_window_live(inner)?;
         block_on(inner.pages.read(&**self.device, offset, buf))
     }
 
@@ -947,6 +960,7 @@ impl BlockDevice {
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         self.map_reached(inner, offset, buf.len() as u64);
+        self.check_window_live(inner)?;
         block_on(inner.pages.read_no_fill(&**self.device, offset, buf))
     }
 
