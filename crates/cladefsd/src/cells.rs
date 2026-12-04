@@ -1810,7 +1810,11 @@ pub(super) async fn authorize_cross_tenant_version(
     let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
         .await
         .ok_or(Errno::ECONNABORTED)?;
-    let Some(object) = found.map_err(|_| Errno::EIO)? else {
+    let Some(object) = found.map_err(|err| {
+        log::warn!("cladefsd: reading head of {cell}: {err}");
+        cladefs_core::bucket::errno(&local_cell::upload::Failure::Bucket(err)).unwrap_or(Errno::EIO)
+    })?
+    else {
         return Err(Errno::EACCES);
     };
     let Some(named) = object.version(version) else {
@@ -1916,7 +1920,11 @@ async fn opened_version(
             let read = cladefs_core::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
                 .await
                 .ok_or(Errno::ECONNABORTED)?
-                .map_err(|_| Errno::EIO)?;
+                .map_err(|err| {
+                    log::warn!("cladefsd: reading head of {cell}: {err}");
+                    cladefs_core::bucket::errno(&local_cell::upload::Failure::Bucket(err.into()))
+                        .unwrap_or(Errno::EIO)
+                })?;
             let object = read.head().map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
             let _named = object.version(version).ok_or(Errno::ENOENT)?;
             (object, Some(read))

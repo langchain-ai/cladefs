@@ -354,6 +354,7 @@ fn refused_kms(tenant: u64, refused: bucket::Refused) -> Error {
         bucket::Refusal::Denied => std::io::ErrorKind::PermissionDenied,
         bucket::Refusal::Request => std::io::ErrorKind::InvalidInput,
         bucket::Refusal::Unreadable => std::io::ErrorKind::InvalidData,
+        bucket::Refusal::NoBucket(_) => std::io::ErrorKind::NotFound,
     };
     Error::Io { tenant, source: std::io::Error::new(kind, refused) }
 }

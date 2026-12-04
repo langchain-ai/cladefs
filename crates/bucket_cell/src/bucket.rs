@@ -225,6 +225,10 @@ pub enum Refusal {
     /// another build's (board 5534). Asking again reads the same.
     #[error("its answer is not one this build reads")]
     Unreadable,
+    /// cladefs: the key belongs to a bucket number the registry does not record (board 14543).
+    /// Retrying will not make it appear; fail immediately naming the bucket.
+    #[error("no bucket {0} is recorded")]
+    NoBucket(u16),
 }
 
 /// cladefs: a request of `key` that the bucket refuses for good ([`Error::Refused`]): what a call
@@ -244,7 +248,10 @@ impl Refused {
 
 impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
-        Self::Refused(refused)
+        match refused.refusal {
+            Refusal::NoBucket(number) => Self::NoBucket(number),
+            _ => Self::Refused(refused),
+        }
     }
 }
 

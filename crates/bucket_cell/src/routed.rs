@@ -193,20 +193,42 @@ impl<B: Bucket> RoutedBucket<B> {
         }
     }
 
+    /// Checks whether `cell`'s owning bucket (when routed) is recorded in this router, returning
+    /// `Err(crate::Error::NoBucket(number))` promptly when unrecorded (board 14543).
+    pub async fn check_bucket_for(&self, cell: layout::CellId) -> Result<(), crate::Error> {
+        let Some(route) = &self.route else { return Ok(()) };
+        let Some(number) = layout::routed_to(&cell.prefix()) else { return Ok(()) };
+        match self.own_number(route).await {
+            Ok(Some(own)) if own == number => return Ok(()),
+            Ok(_) => {}
+            Err(Error::Refused(refusal)) => {
+                return Err(Refused::of(layout::IDENTITY, refusal).into());
+            }
+            Err(err) => return Err(crate::Error::Read(format!("{}: {err}", layout::IDENTITY))),
+        }
+        self.numbered(number).await.map(drop)
+    }
+
     async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
         let mut failures = 0u32;
         loop {
             match self.numbered(number).await {
                 Ok(member) => return Ok(member),
                 Err(crate::Error::Refused(refusal)) => return Err(refusal),
+                Err(crate::Error::NoBucket(missing)) => {
+                    log::error!(
+                        "bucket: reaching bucket {missing}, for {key}: no bucket {missing} is recorded"
+                    );
+                    return Err(Refused::of(key, Refusal::NoBucket(missing)));
+                }
                 // Out of reach while reading identity or the registry: asked again, as every
                 // request of a bucket is.
                 Err(err) if crate::identity::unreached(&err) => {
                     failures = failures.saturating_add(1);
                     self.pause(failures).await;
                 }
-                // cladefs: unrecorded, mismatched, corrupt, wrong-format or malformed-URL buckets
-                // fail for good, never retried forever (board 10446, hotbed review 94).
+                // cladefs: mismatched, corrupt, wrong-format or malformed-URL buckets fail for
+                // good, never retried forever (board 10446, hotbed review 94).
                 Err(err) => {
                     log::error!("bucket: reaching bucket {number}, for {key}: {err}");
                     return Err(Refused::of(key, Refusal::Unreadable));
@@ -263,9 +285,27 @@ impl<B: Bucket> RoutedBucket<B> {
         if self.own_number(route).await? == Some(number) {
             return Ok(None);
         }
-        self.numbered(number).await.map(Some).map_err(|err| {
-            log::warn!("bucket: reaching bucket {number}, for {key}: {err}");
-            Error::Unavailable
+        self.numbered(number).await.map(Some).map_err(|err| match err {
+            // cladefs: an unrecorded bucket or permanent routing error will not appear by waiting;
+            // refuse immediately so callers fail promptly instead of retrying forever (board 14543).
+            crate::Error::NoBucket(missing) => {
+                log::error!("bucket: reaching bucket {missing}, for {key}: {err}");
+                Error::Refused(Refusal::NoBucket(missing))
+            }
+            crate::Error::Refused(refused) => Error::Refused(refused.refusal),
+            // Transient transport errors or a newly added bucket whose `identity` object has not
+            // yet been written by concurrent `identity::add` (`Mismatched { found: None, .. }`)
+            // remain retryable.
+            err if crate::identity::unreached(&err)
+                || matches!(err, crate::Error::Mismatched { found: None, .. }) =>
+            {
+                log::warn!("bucket: reaching bucket {number}, for {key}: {err}");
+                Error::Unavailable
+            }
+            err => {
+                log::error!("bucket: reaching bucket {number}, for {key}: {err}");
+                Error::Refused(Refusal::Unreadable)
+            }
         })
     }
 
@@ -929,8 +969,71 @@ mod tests {
         let missing = RoutedBucket::new(home, Arc::new(Members(BTreeMap::new())));
         assert_eq!(
             block_on(missing.retire(&[reference.as_str()])),
-            Err(Refused::of(&reference, Refusal::Unreadable))
+            Err(Refused::of(&reference, Refusal::NoBucket(3)))
         );
+    }
+
+    /// board 14543: `RoutedBucket` fails requests for cells in an unrecorded bucket immediately
+    /// with `Error::NoBucket(number)` rather than returning `Error::Unavailable` and retrying
+    /// forever, while transient registry/identity reachability errors still retry.
+    #[test]
+    fn unrecorded_bucket_fails_promptly_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolve {
+            calls: AtomicUsize,
+            transient_failures: AtomicUsize,
+            member: Option<Arc<Scripted>>,
+        }
+
+        impl Resolve<Scripted> for CountingResolve {
+            fn open<'a>(
+                &'a self,
+                _: &'a Scripted,
+                number: u16,
+            ) -> futures::future::BoxFuture<'a, Result<Arc<Scripted>, crate::Error>> {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                let result = if n < self.transient_failures.load(Ordering::Relaxed) {
+                    Err(crate::Error::Read(format!("{}: transient", layout::BUCKETS)))
+                } else {
+                    self.member.clone().ok_or(crate::Error::NoBucket(number))
+                };
+                Box::pin(std::future::ready(result))
+            }
+        }
+
+        let home = Arc::new(Scripted::new(""));
+        let cell_in_1 = layout::CellId { tenant: 1, id: 1 << 48 | 7 };
+        let head_key = layout::head(cell_in_1);
+        let resolver = Arc::new(CountingResolve {
+            calls: AtomicUsize::new(0),
+            transient_failures: AtomicUsize::new(0),
+            member: None,
+        });
+        let routed = RoutedBucket::new(home.clone(), resolver.clone());
+        let err = block_on(crate::head::get(&routed, cell_in_1)).unwrap_err();
+        assert_eq!(err, crate::Error::NoBucket(1));
+        assert!(err.to_string().contains("bucket 1"), "error must name bucket 1: {err}");
+        assert_eq!(
+            resolver.calls.load(Ordering::Relaxed),
+            1,
+            "unrecorded bucket must not be retried"
+        );
+        let listed = block_on(crate::bucket::list(&routed, &cell_in_1.prefix()));
+        assert_eq!(listed, Err(Refused::of(&cell_in_1.prefix(), Refusal::NoBucket(1))));
+        let headed = block_on(crate::bucket::head(&routed, &head_key));
+        assert_eq!(headed, Err(Refused::of(&head_key, Refusal::NoBucket(1))));
+
+        // Transient registry reachability failures still retry and succeed once reachable.
+        let bucket1 = Arc::new(Scripted::new(""));
+        let retrying = Arc::new(CountingResolve {
+            calls: AtomicUsize::new(0),
+            transient_failures: AtomicUsize::new(2),
+            member: Some(bucket1),
+        });
+        let routed_retry = RoutedBucket::new(home, retrying.clone());
+        assert_eq!(block_on(crate::head::get(&routed_retry, cell_in_1)), Ok(None));
+        assert_eq!(retrying.calls.load(Ordering::Relaxed), 3);
     }
 
     /// Opens each bucket of the numbers it holds as the one it holds.

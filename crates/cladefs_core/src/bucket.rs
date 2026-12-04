@@ -409,6 +409,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         // answering what this build can't read: never retried (boards 5861, 5534).
         Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
+            bucket_cell::bucket::Refusal::NoBucket(_) => Errno::ENOENT,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
             }

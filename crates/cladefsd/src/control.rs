@@ -813,6 +813,18 @@ struct Control {
 }
 
 impl Control {
+    /// Formats `errno` as a gRPC `Status`, preserving the missing bucket number when `ENOENT` came
+    /// from an unrecorded routed bucket (board 14543).
+    async fn status_for_cell(&self, cell: cladefs_core::CellId, errno: Errno) -> Status {
+        if errno == Errno::ENOENT
+            && let Some(bucket) = self.daemon.bucket.get()
+            && let Err(bucket_cell::Error::NoBucket(number)) = bucket.check_bucket_for(cell).await
+        {
+            return saying(Errno::ENOENT, format!("cell {cell}: no bucket {number} is recorded"));
+        }
+        status(errno)
+    }
+
     /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
     fn disk_pool(&self) -> Result<&Arc<crate::disks::DiskPool>, Status> {
         self.daemon.disk_pool().ok_or_else(|| {
@@ -1404,7 +1416,7 @@ impl Cladefsd for Control {
             })
             .await
             .map_err(status)?;
-            let (forked, final_path) = cells::fork_ephemeral_of_version_in(
+            let (forked, final_path) = match cells::fork_ephemeral_of_version_in(
                 &self.daemon,
                 of,
                 version,
@@ -1412,7 +1424,10 @@ impl Cladefsd for Control {
                 explicit_tenant,
             )
             .await
-            .map_err(status)?;
+            {
+                Ok(forked) => forked,
+                Err(err) => return Err(self.status_for_cell(of, err).await),
+            };
             pool.register_cell(forked, final_path);
             if warm == Some(true) {
                 let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
@@ -1434,7 +1449,7 @@ impl Cladefsd for Control {
             Ok(forked) => forked,
             Err(err) => {
                 cleanup_staging(&self.daemon, staging).await;
-                return Err(status(err));
+                return Err(self.status_for_cell(of, err).await);
             }
         };
         let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
@@ -1456,9 +1471,11 @@ impl Cladefsd for Control {
             return Err(status(Errno::EINVAL));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
-        let scheduled = cells::warm_version(&self.daemon, of, version, explicit_tenant)
-            .await
-            .map_err(status)?;
+        let scheduled = match cells::warm_version(&self.daemon, of, version, explicit_tenant).await
+        {
+            Ok(scheduled) => scheduled,
+            Err(err) => return Err(self.status_for_cell(of, err).await),
+        };
         Ok(Response::new(WarmVersionResponse { scheduled }))
     }
 
@@ -2572,6 +2589,59 @@ mod tests {
         assert!(
             served.is_err() && errno(served.as_ref().unwrap_err()) == Some(Errno::EINVAL),
             "ServeMemory must refuse a non-Memory (Kind::Disk) cell with EINVAL, got: {served:?}"
+        );
+    }
+
+    /// board 14543: ForkCell of a version whose cell belongs to a bucket unrecorded in this
+    /// daemon's root fails promptly with ENOENT (`Code::NotFound`) naming the bucket rather than
+    /// retrying every 5 s forever.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fork_cell_in_unrecorded_bucket_fails_promptly() {
+        // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
+        unsafe {
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+            std::env::set_var("CLADEFSD_BUCKET", "memory:///unrecorded-bucket-fork");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new();
+        let disk_root = dir.path().join("disk0");
+        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
+        let home = Arc::new(bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "unrecorded-bucket-fork",
+        ));
+        let registered = Arc::new(bucket_cell::object_bucket::Registered::new(Vec::new()));
+        let bucket = Arc::new(bucket_cell::object_bucket::RoutedBucket::new(home, registered));
+        crate::storage::use_bucket_on(&daemon, bucket);
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
+        let control = Control { daemon: Arc::clone(&daemon), grants };
+
+        // Cell in bucket 1 on a daemon whose root bucket records no bucket 1.
+        let cell_in_bucket_1 = (1u64 << 48) | 0x42;
+        #[allow(deprecated)]
+        let req = ForkCellRequest {
+            tenant: 0,
+            cell: cell_in_bucket_1,
+            version: 1,
+            ephemeral: false,
+            target_tenant: None,
+            persistent: Some(true),
+            warm: None,
+        };
+        let forked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Cladefsd::fork_cell(&control, Request::new(req)),
+        )
+        .await
+        .expect("ForkCell in an unrecorded bucket must fail promptly, not retry forever");
+
+        let status = forked.expect_err("ForkCell in an unrecorded bucket must fail");
+        assert_eq!(status.code(), Code::NotFound, "got status: {status:?}");
+        assert!(
+            status.message().contains("bucket 1"),
+            "error message must name bucket 1, got: {:?}",
+            status.message()
         );
     }
 }
