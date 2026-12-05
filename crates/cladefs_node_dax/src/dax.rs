@@ -1078,24 +1078,14 @@ impl DaxAttachment {
                 Err(err) => {
                     if attempt == 0 && (chunk_start < hp_start || chunk_end > hp_end) {
                         // A speculative prefetch range failed (e.g. warming a later extent):
-                        // roll back any speculative pins/mappings installed for `[chunk_start,
-                        // chunk_end)` (all pages still have `state_table == 0`), reset prefetch
-                        // state, and retry strictly the demanded host page before giving up.
+                        // `populate_chunk` already rolled back any newly inserted embedded arena
+                        // pins without installing `PROT_NONE` over pages that might still be
+                        // protecting in-flight shared readers. Reset prefetch state and retry
+                        // strictly the demanded host page before giving up.
                         log::warn!(
                             "cladefs_node_dax: speculative fault chunk {chunk_start:#x}..{chunk_end:#x} \
                              failed at disk_off={disk_off:#x}; retrying demanded page {hp_start:#x}..{hp_end:#x}: {err:#}"
                         );
-                        let rollback_len = chunk_end - chunk_start;
-                        for hp_idx in (chunk_start / host_ps)..(chunk_end / host_ps) {
-                            inner.pins.remove(&hp_idx);
-                        }
-                        if let Some(stage) = self.custom_stage.get() {
-                            stage.clear_private_range(chunk_start, rollback_len);
-                        }
-                        let _ = self.map_prot_none(chunk_start, rollback_len);
-                        if let Some(client) = self.backend.client() {
-                            let _ = client.unmap(chunk_start, rollback_len);
-                        }
                         inner.prefetch_bytes = FAULT_CHUNK_BYTES.max(host_ps);
                         inner.last_fault_end = 0;
                         continue;
@@ -1357,6 +1347,19 @@ impl DaxAttachment {
         let mut handled = vec![false; num_hps];
         let external = self.backend.client().zip(self.custom_stage.get());
         let mut ext_batch: Vec<(WindowMapping, usize, usize)> = Vec::new();
+        // Track host pages pinned in `inner.pins` by THIS call so any mid-chunk error can detach
+        // them cleanly (via readable anonymous zero pages — never `PROT_NONE`, which could fault
+        // an in-flight shared reader) before dropping their `PlacedGuard`s.
+        let mut new_embedded_pins: Vec<u64> = Vec::new();
+        let rollback_embedded_pins = |inner: &mut AttachmentInner, pins: &[u64]| {
+            for &hp_idx in pins {
+                // Replace the arena mapping with a readable anonymous zero page before releasing
+                // `PlacedGuard` so the arena slab is never unpinned while mapped AND no `PROT_NONE`
+                // hole is installed underneath an in-flight reader.
+                let _ = self.map_anon_zero(hp_idx * host_ps, host_ps);
+                inner.pins.remove(&hp_idx);
+            }
+        };
 
         for (range, contents) in runs {
             let aligned_start = range.start.next_multiple_of(host_ps);
@@ -1370,7 +1373,10 @@ impl DaxAttachment {
 
             match contents {
                 None | Some(Contents::Zeros) => {
-                    self.map_anon_zero(aligned_start, len)?;
+                    if let Err(err) = self.map_anon_zero(aligned_start, len) {
+                        rollback_embedded_pins(inner, &new_embedded_pins);
+                        return Err(err);
+                    }
                     for i in 0..count_hp {
                         inner.pins.remove(&((aligned_start / host_ps) + i as u64));
                         handled[first_hp + i] = true;
@@ -1395,23 +1401,29 @@ impl DaxAttachment {
                             first_hp,
                             count_hp,
                         ));
-                    } else if self.try_map_arena_extent(
-                        inner,
-                        extent,
-                        ext_off,
-                        aligned_start,
-                        len,
-                    )? {
+                    } else {
                         // Propagate operational errors (RPC/slab/mmap failures) instead of silently
                         // falling back to a slow read-copy; only `Ok(false)` (supported
                         // partial-tail layout) falls through to `populate_read_copy_host_page`.
-                        for i in 0..count_hp {
-                            handled[first_hp + i] = true;
-                            arena_mapped[first_hp + i] = true;
+                        match self.try_map_arena_extent(inner, extent, ext_off, aligned_start, len)
+                        {
+                            Ok(true) => {
+                                let base_hp = aligned_start / host_ps;
+                                for i in 0..count_hp {
+                                    handled[first_hp + i] = true;
+                                    arena_mapped[first_hp + i] = true;
+                                    new_embedded_pins.push(base_hp + i as u64);
+                                }
+                                self.counters
+                                    .arena_mmap_pages
+                                    .fetch_add(len / DAX_PAGE_SIZE, Ordering::Relaxed);
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                rollback_embedded_pins(inner, &new_embedded_pins);
+                                return Err(err);
+                            }
                         }
-                        self.counters
-                            .arena_mmap_pages
-                            .fetch_add(len / DAX_PAGE_SIZE, Ordering::Relaxed);
                     }
                 }
             }
@@ -1462,7 +1474,10 @@ impl DaxAttachment {
         for (i, done) in handled.into_iter().enumerate() {
             if !done {
                 let hp = chunk_start + (i as u64) * host_ps;
-                self.populate_read_copy_host_page(inner, hp)?;
+                if let Err(err) = self.populate_read_copy_host_page(inner, hp) {
+                    rollback_embedded_pins(inner, &new_embedded_pins);
+                    return Err(err);
+                }
             }
         }
 
@@ -1709,7 +1724,8 @@ impl DaxAttachment {
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
-        self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ())
+        // SAFETY: Test-only single-threaded caller; no Wasm thread runs concurrently.
+        unsafe { self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ()) }
     }
 
     /// Re-arms dirty pages via `begin_commit_fn` (wrapping `node_wasm_dax_begin_commit`, which
@@ -1725,8 +1741,14 @@ impl DaxAttachment {
     /// the snapshotted batch in `pending_commit_runs` so retrying `commit` never loses
     /// already-rearmed dirty pages.
     ///
+    /// # Safety
+    /// On unshared `memory64` attachments (`!self.is_shared`), the caller MUST execute this method
+    /// synchronously on the owning V8 isolate's thread (or otherwise guarantee that no Wasm stores
+    /// run on the backing memory during the snapshot copy). On shared attachments (`self.is_shared`),
+    /// relaxed byte-wide atomic loads are used so concurrent stores never cause Rust data-race UB.
+    ///
     /// Returns the number of 4 KiB dirty pages committed.
-    pub fn commit_with_snapshot_and_quiesce<B, E, Q>(
+    pub unsafe fn commit_with_snapshot_and_quiesce<B, E, Q>(
         &self,
         begin_commit_fn: B,
         end_commit_fn: E,

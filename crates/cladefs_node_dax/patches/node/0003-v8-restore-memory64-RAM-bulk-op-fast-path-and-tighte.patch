@@ -12,9 +12,9 @@ Restore Turboshaft wasm_bulkmem_inlining (memory.copy <= 112B, memory.fill <= 14
  .../backend/arm64/code-generator-arm64.cc     | 129 +++++----
  .../backend/x64/code-generator-x64.cc         |  68 ++---
  deps/v8/src/wasm/baseline/liftoff-compiler.cc |   4 +-
- .../v8/src/wasm/turboshaft-graph-interface.cc | 255 ++++++++++++------
+ .../v8/src/wasm/turboshaft-graph-interface.cc | 272 ++++++++++++------
  deps/v8/src/wasm/wasm-external-refs.cc        |   2 +-
- 5 files changed, 264 insertions(+), 194 deletions(-)
+ 5 files changed, 279 insertions(+), 196 deletions(-)
 
 diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
 index 513935bf..10f7e592 100644
@@ -291,10 +291,10 @@ index 8ce52f87..d55de233 100644
            zone_, decoder->position(), regs_to_save,
            __ cache_state()->cached_instance_data, safepoint_info,
 diff --git a/deps/v8/src/wasm/turboshaft-graph-interface.cc b/deps/v8/src/wasm/turboshaft-graph-interface.cc
-index bf788565..d26f1be3 100644
+index bf788565..a9cd1540 100644
 --- a/deps/v8/src/wasm/turboshaft-graph-interface.cc
 +++ b/deps/v8/src/wasm/turboshaft-graph-interface.cc
-@@ -4175,42 +4175,55 @@ class TurboshaftGraphBuildingInterface
+@@ -4175,42 +4175,68 @@ class TurboshaftGraphBuildingInterface
      IF (UNLIKELY(__ Word32Equal(result, 2))) {
        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
                                                                         {});
@@ -305,12 +305,26 @@ index bf788565..d26f1be3 100644
 -  void MemCopyBoundsCheck(const WasmMemory* dst_memory,
 -                          const WasmMemory* src_memory, V<WordPtr> dst_offset,
 -                          V<WordPtr> src_offset, V<WordPtr> size_op) {
++  V<WordPtr> FreshMemSize(const WasmMemory* memory) {
++    if (memory->is_memory64() && memory->index == 0) {
++      // Read memory0_size directly with NotLoadEliminable so scalar DAX
++      // callbacks (which do not invalidate InstanceCache) cannot leave a stale
++      // cached RAM limit for subsequent memory64 bulk fast paths.
++      return __ Load(trusted_instance_data(false),
++                     LoadOp::Kind::TaggedBase().NotLoadEliminable(),
++                     MemoryRepresentation::UintPtr(),
++                     WasmTrustedInstanceData::kMemory0SizeOffset);
++    }
++    return MemSize(memory->index);
++  }
++
 +  V<Word32> MemCopyInBounds(const WasmMemory* dst_memory,
 +                            const WasmMemory* src_memory, V<WordPtr> dst_offset,
 +                            V<WordPtr> src_offset, V<WordPtr> size_op) {
      if (dst_memory->index == src_memory->index) {
        // Bounds check the read and write from the same memory.
-       V<WordPtr> mem_size = MemSize(src_memory->index);
+-      V<WordPtr> mem_size = MemSize(src_memory->index);
++      V<WordPtr> mem_size = FreshMemSize(src_memory);
        V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
 -      __ TrapIfNot(__ Word32BitwiseAnd(
 -                       __ Word32BitwiseAnd(
@@ -340,7 +354,7 @@ index bf788565..d26f1be3 100644
 +    }
 +    auto InBounds = [this](const WasmMemory* memory, V<WordPtr> offset,
 +                           V<WordPtr> size_op) -> V<Word32> {
-+      V<WordPtr> mem_size = MemSize(memory->index);
++      V<WordPtr> mem_size = FreshMemSize(memory);
 +      V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
 +      return __ Word32BitwiseAnd(
 +          __ UintPtrLessThanOrEqual(size_op, mem_size),
@@ -373,7 +387,7 @@ index bf788565..d26f1be3 100644
      // We've performed the bounds check above.
      constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
  
-@@ -4289,22 +4302,57 @@ class TurboshaftGraphBuildingInterface
+@@ -4289,22 +4315,57 @@ class TurboshaftGraphBuildingInterface
      V<WordPtr> size_op =
          MemoryAddressToUintPtrOrOOBTrap(min_address_type, size.op);
  
@@ -435,7 +449,7 @@ index bf788565..d26f1be3 100644
            return;
          }
        }
-@@ -4312,53 +4360,59 @@ class TurboshaftGraphBuildingInterface
+@@ -4312,53 +4373,59 @@ class TurboshaftGraphBuildingInterface
  #endif  // V8_TARGET_ARCH_64_BIT
  
  #if V8_TARGET_ARCH_ARM64
@@ -499,7 +513,8 @@ index bf788565..d26f1be3 100644
 +  V<Word32> MemFillInBounds(const WasmMemory* memory, V<WordPtr> offset,
 +                            V<WordPtr> size_op) {
      // Bounds check the write to memory.
-     V<WordPtr> mem_size = MemSize(memory->index);
+-    V<WordPtr> mem_size = MemSize(memory->index);
++    V<WordPtr> mem_size = FreshMemSize(memory);
      V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
 -    __ TrapIfNot(
 -        __ Word32BitwiseAnd(__ UintPtrLessThanOrEqual(offset, offset_limit),
@@ -527,7 +542,7 @@ index bf788565..d26f1be3 100644
      // We've performed the bounds check above.
      constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
  
-@@ -4420,48 +4474,72 @@ class TurboshaftGraphBuildingInterface
+@@ -4420,48 +4487,72 @@ class TurboshaftGraphBuildingInterface
          MemoryAddressToUintPtrOrOOBTrap(address_type, dst.op);
      V<WordPtr> size_op = MemoryAddressToUintPtrOrOOBTrap(address_type, size.op);
  
@@ -624,7 +639,7 @@ index bf788565..d26f1be3 100644
    }
  
    void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
-@@ -5999,7 +6077,8 @@ class TurboshaftGraphBuildingInterface
+@@ -5999,7 +6090,8 @@ class TurboshaftGraphBuildingInterface
          // Since memory size caching is particularly important for asm.js,
          // which never uses growable or shared memories, this limitation is
          // considered acceptable for now.
@@ -634,7 +649,7 @@ index bf788565..d26f1be3 100644
          // Trap handler enabled memories never move.
          // Memories that can't grow have no reason to move.
          // Shared memories can only be grown in-place.
-@@ -6053,9 +6132,9 @@ class TurboshaftGraphBuildingInterface
+@@ -6053,9 +6145,9 @@ class TurboshaftGraphBuildingInterface
      V<WordPtr> LoadMemSize() {
        DCHECK(has_memory_);
        LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
@@ -646,7 +661,7 @@ index bf788565..d26f1be3 100644
          kind = kind.NotLoadEliminable();
        }
        if (!memory_can_grow_ && !memory_is_memory64_) kind = kind.Immutable();
-@@ -7707,8 +7786,8 @@ class TurboshaftGraphBuildingInterface
+@@ -7707,8 +7799,8 @@ class TurboshaftGraphBuildingInterface
                  : compiler::turboshaft::SelectOp::Implementation::kBranch);
        }
        uint32_t size_and_flags =
