@@ -132,6 +132,10 @@
 (* - droppedNamed (NoDroppedNamed): a state names the versions dropped, so *)
 (*   that a taker counting segments past its end does not bring a version  *)
 (*   dropped before its segment was acknowledged back from that footer.    *)
+(* - collectorToStateEnd (NoCollectorToStateEnd): a pass recovers a live  *)
+(*   cell only to its newest state's end, keeping what lies past it: a     *)
+(*   segment landed there, unacknowledged, relocating an extent, would     *)
+(*   otherwise make it delete what the writer's state still reads.         *)
 (* - swapsInPlace (NoSwapsInPlace): a swap rewrites the one record object, *)
 (*   conditional on the version there, so that a swap of a record removed  *)
 (*   with its dead cell fails. Without it, each version of the record is a *)
@@ -313,7 +317,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "originsKept", "forksRecordFirst", "retirementsMarked",
              "versionsKept", "versionsCarried", "versionsAcked",
              "prefixBeforeGet", "openCas", "statesTrusted", "collectorReread", "contiguousPrefix",
-             "droppedNamed"}
+             "droppedNamed", "collectorToStateEnd"}
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
@@ -607,12 +611,10 @@ StateAt(b, at) ==
 
 Lost == [ok |-> FALSE, st |-> Fresh, end |-> 0, touched |-> {}, ckpt |-> <<>>]
 
-\* b's state, forked from origin, as a reader of the record rec finds it: the newest state's
-\* checkpoint, or its origin's state, then the segments after it to the end walked. Something named
-\* gone, a failure.
-RecoverFor(b, origin, rec) ==
-    LET v == ViewFor(b, rec)
-        newest == v.ckpt
+\* b's state, forked from origin, as the view v of it says: its checkpoint, or its origin's state,
+\* then the segments after it to v's end. Something named gone, a failure.
+RecoverView(b, origin, v) ==
+    LET newest == v.ckpt
         with(r) == [ok |-> r.ok, st |-> r.st, end |-> v.end, touched |-> r.touched \cup v.touched,
                     ckpt |-> newest]
     IN IF newest # <<>> THEN
@@ -623,7 +625,20 @@ RecoverFor(b, origin, rec) ==
        ELSE LET p == StateAt(origin[1], origin[2]) IN
             IF ~p.ok THEN Lost
             ELSE with(FollowChain(b, Inherit(p.st), 0, v.end, v.chain, p.touched))
+\* As a reader of the record rec finds it: to the end walked.
+RecoverFor(b, origin, rec) == RecoverView(b, origin, ViewFor(b, rec))
 Recover(b, origin) == RecoverFor(b, origin, head[b])
+
+\* The view the collector acts on (doc-33): the newest state's reach alone, to its end, its versions
+\* the state's; what lies past it, landed, perhaps never acknowledged, it keeps (Ended::ahead),
+\* never takes as superseding what its writer's state still reads.
+\* Without collectorToStateEnd, to the end walked: a segment landed past the state, not yet
+\* acknowledged, relocating an extent, then deletes where the writer's state still reads it.
+CollectView(b, rec) ==
+    LET v == ViewFor(b, rec) IN
+    IF ~R("collectorToStateEnd") THEN v ELSE
+    [v EXCEPT !.end = v.base, !.chain = SubSeq(v.chain, 1, v.base),
+              !.vers = IF v.st = None THEN {} ELSE v.st.vers]
 
 \* Whether b's record is the taking of the writer whose session is s, whole: its epoch, and its
 \* holder (a deletion's final record, or a shred, is none's).
@@ -1387,8 +1402,8 @@ GcRecover(i) ==
         r1 == IF ab THEN [r0 EXCEPT !.epoch = Final] ELSE r0
         live == r1 # None /\ ~Deleted(r1)
         midTake == live /\ ~TrustedFor(c, r1)
-        v == ViewFor(c, r1)
-        got == RecoverFor(c, r1.origin, r1)
+        v == CollectView(c, r1)
+        got == RecoverView(c, r1.origin, v)
         vs == IF R("versionsKept") THEN {Origin(c, x.at) : x \in v.vers} ELSE {}
     IN /\ g.pc = "recover"
        /\ IF (R("collectorReread") /\ changed) \/ midTake THEN
@@ -1397,7 +1412,8 @@ GcRecover(i) ==
                              \cup (IF midTake THEN {"midTakeSkipped"} ELSE {})
              /\ UNCHANGED <<head, errors>>
           ELSE
-             /\ UNCHANGED seen
+             /\ seen' = IF live /\ ViewFor(c, r1).end > ViewFor(c, r1).base
+                        THEN seen \cup {"pastStateEnd"} ELSE seen
              /\ head' = [head EXCEPT ![c] = IF ab /\ ~changed THEN r1 ELSE @]
              /\ IF live /\ (~got.ok \/ \E fp \in vs : ~fp.ok) THEN
                    /\ errors' = errors \cup {"a pass lost what a live cell needs"}
@@ -1640,6 +1656,7 @@ NoMidTakeSkipped == "midTakeSkipped" \notin seen
 NoRereadChanged == "rereadChanged" \notin seen
 NoPastEndWalked == "pastEndWalked" \notin seen
 NoDroppedPastEnd == "droppedPastEnd" \notin seen
+NoPastStateEnd == "pastStateEnd" \notin seen
 
 \* No extent ID is minted twice.
 NoIdTwice == ~twice

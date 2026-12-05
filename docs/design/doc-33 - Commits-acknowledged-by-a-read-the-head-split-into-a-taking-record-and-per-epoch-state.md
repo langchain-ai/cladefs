@@ -256,7 +256,11 @@ Today it keeps what the head reaches, and of the head's epoch anything at or pas
 - **Closed epochs:** their ends are in `runs`, written by CAS, monotone. Anything of a closed epoch
   past its end is garbage, as now.
 - **The current epoch, opened:** its newest state's reach; anything of the epoch past the state's
-  `end` is kept (it may be acknowledged since), as now.
+  `end` is kept (it may be acknowledged since), as now. The pass recovers the cell **only to the
+  state's end**, never through the segments walked past it (`collectorToStateEnd`): TLC found
+  (BucketCompaction) a segment landed past the state, not yet acknowledged, relocating extent x;
+  a pass taking it as the cell's deleted the segment the live writer's acknowledged state still
+  reads x from.
 - **Terminal cells** (`FINAL` or `shredded`; `opened` stays F): not a take mid-way. A deleted
   cell's versions are gone with it (as today); the pass keeps what the references' origins read
   (by `runs`, `closed_end`, and F's segments up to each origin's segment) and deletes the rest.
@@ -348,6 +352,7 @@ set of the cases each guards):
 | `collectorReread` | NoCollectorReread, NothingNeededGone | ReachesRereadChanged |
 | `contiguousPrefix` | NoContiguousPrefix, NothingNeededGone | ReachesPastEndWalked |
 | `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
+| `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
 
 States built one at a time on the one before (doc-33's "serialised") hold by construction: a
 session has one state in flight (`sput`); that is the code's lock, not a protocol rule.
