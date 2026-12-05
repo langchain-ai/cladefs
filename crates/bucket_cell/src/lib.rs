@@ -236,7 +236,10 @@ pub mod keys {
         }
 
         fn encrypted(&self) -> bool {
-            self.state.encrypted.contains(&self.cell)
+            // Fail closed like native `keys::RingView::encrypted`: any keyed ring refuses
+            // unauthenticated frames even when an ancestor cell ID is missing from `encrypted`
+            // (review 514 #3274).
+            !self.state.deks.is_empty() || !self.state.encrypted.is_empty()
         }
     }
 

@@ -9,7 +9,7 @@
 use crate::cache::PartCache;
 use anyhow::{Context as _, Error as AnyError, anyhow, bail};
 use base32_id::Short;
-use bucket_cell::bucket::{self, Bucket, ByteRange};
+use bucket_cell::bucket::{self, Bucket, ByteRange, Created};
 use bucket_cell::checkpoint;
 use bucket_cell::evidence::{self, Of, Prediction, UNIT, Unit};
 use bucket_cell::head::{self, Held};
@@ -20,7 +20,9 @@ use bucket_cell::layout::{
 use bucket_cell::object::{self, Tail};
 use bucket_cell::recovery::State;
 use bucket_cell::{EPOCH_SHIFT, Error};
+use bytes::Bytes;
 use extent_frame::Parts;
+use extent_frame::segment::{TAG_SHIFT, epoch_of};
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,15 +93,22 @@ pub struct PrefetchStats {
 #[serde(rename_all = "camelCase")]
 pub struct MadeVersion {
     pub id: String,
-    pub raw_id: u64,
+    pub raw_id: String,
     pub at: u64,
     pub epoch: u64,
+}
+
+impl MadeVersion {
+    /// Exact 64-bit version ID parsed from [`Self::id`].
+    pub fn raw_id_u64(&self) -> u64 {
+        self.raw_id.parse::<u64>().unwrap_or_else(|_| base32_id::parse(&self.id).unwrap_or(0))
+    }
 }
 
 struct WriterState {
     held: Held,
     chain: Chain,
-    next_commit_tag: u64,
+    next_commit_epoch: u64,
 }
 
 struct EvidenceRecorder {
@@ -116,6 +125,10 @@ struct EvidenceRecorder {
 struct MutableState {
     state: State,
     open_extents: BTreeMap<ExtentId, Vec<u8>>,
+    /// Extents sealed by `WriteFlags::PRE_BARRIER` or an in-flight seal that are no longer
+    /// writable but remain readable until the segment's `head::swap` commits (review 514 #3257,
+    /// #3267).
+    sealed_pending: BTreeMap<ExtentId, Vec<u8>>,
     pending_frees: Vec<ExtentId>,
     evidence: Option<EvidenceRecorder>,
 }
@@ -130,6 +143,9 @@ pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
     storage_version: u32,
     budget: TransferBudget,
     fenced: AtomicBool,
+    /// Latched after an ambiguous `head::swap` failure so retries cannot silently report success
+    /// with an empty batch or double-commit (review 514 #3257).
+    failed: AtomicBool,
     mutable: Mutex<MutableState>,
     writer: futures::lock::Mutex<Option<WriterState>>,
 }
@@ -165,9 +181,11 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             storage_version,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
             fenced: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             mutable: Mutex::new(MutableState {
                 state,
                 open_extents: BTreeMap::new(),
+                sealed_pending: BTreeMap::new(),
                 pending_frees: Vec::new(),
                 evidence,
             }),
@@ -199,7 +217,12 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 origin_extents,
             }
         });
-        let next_commit_tag = state.last_commit.map_or(1, |last| last.wrapping_add(1).max(1));
+        // Mint commit tags using THIS writer's epoch in the high bits (`chain.tag(commit_epoch)`)
+        // while advancing the local commit epoch separately (review 514 #3275).
+        const MAX_LOCAL_COMMIT_EPOCH: u64 = (1u64 << TAG_SHIFT) - 1;
+        let next_commit_epoch = state
+            .last_commit
+            .map_or(1, |last| epoch_of(last).saturating_add(1).clamp(1, MAX_LOCAL_COMMIT_EPOCH));
         Self {
             bucket,
             cache,
@@ -209,13 +232,15 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             storage_version,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
             fenced: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             mutable: Mutex::new(MutableState {
                 state,
                 open_extents: BTreeMap::new(),
+                sealed_pending: BTreeMap::new(),
                 pending_frees: Vec::new(),
                 evidence,
             }),
-            writer: futures::lock::Mutex::new(Some(WriterState { held, chain, next_commit_tag })),
+            writer: futures::lock::Mutex::new(Some(WriterState { held, chain, next_commit_epoch })),
         }
     }
 
@@ -239,6 +264,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         self.fenced.load(Ordering::Acquire)
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub async fn current_head(&self) -> Option<Head> {
         self.writer.lock().await.as_ref().map(|w| w.held.head.clone())
     }
@@ -249,10 +278,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
 
     /// Loads and validates `Tail` for `key`, caching the immutable raw tail bytes in `self.cache`.
     async fn load_tail(&self, key: &str) -> Result<Tail, Error> {
-        if let Some(cached) = self.cache.get_tail(key).await {
-            if let Ok(tail) = Tail::of(key, cached) {
-                return Ok(tail);
-            }
+        if let Some(cached) = self.cache.get_tail(key).await
+            && let Ok(tail) = Tail::of(key, cached)
+        {
+            return Ok(tail);
         }
         let Some(tail) = object::tail(&*self.bucket, key).await? else {
             return Err(Error::Lost(key.to_owned()));
@@ -270,20 +299,25 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         tail.open(&view)
     }
 
-    /// Reads an unpacked 1 MiB part `(key, part_index)`, using `self.cache` on hit or fetching
-    /// from `self.bucket`, verifying CRC32C + MAC + AES-GCM/XTS, and decompressing zstd on miss.
+    /// Reads an unpacked 1 MiB part `(key, part_index)`.
+    ///
+    /// `self.cache` always stores the **sealed** stored bytes (ciphertext + frame tags as written
+    /// to the bucket) and every cache hit is verified and decrypted via `part.unpack(&cached)`
+    /// against the authenticated `Parts` table and current key ring (review 514 #3258).
     async fn load_part(&self, key: &str, parts: &Parts, part_index: u64) -> Result<Vec<u8>, Error> {
-        if let Some(cached) = self.cache.get_part(key, part_index).await {
-            return Ok(cached);
-        }
         let part = parts.part(part_index)?;
+        if let Some(cached_sealed) = self.cache.get_part(key, part_index).await
+            && let Ok(unpacked) = part.unpack(&cached_sealed)
+        {
+            return Ok(unpacked);
+        }
         let Some(stored) =
             bucket::get_range(&*self.bucket, key, ByteRange::Bounded(part.stored.range())).await?
         else {
             return Err(Error::Lost(key.to_owned()));
         };
         let unpacked = part.unpack(&stored)?;
-        self.cache.put_part(key, part_index, unpacked.clone()).await;
+        self.cache.put_part(key, part_index, stored).await;
         Ok(unpacked)
     }
 
@@ -416,15 +450,14 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         }
 
         // Load needed object tails concurrently (bounded to 16 in flight).
-        let tail_results: Vec<(String, Result<Parts, Error>)> =
-            futures::stream::iter(needed_keys.into_iter())
-                .map(|key| async move {
-                    let opened = self.open_parts(&key).await;
-                    (key, opened)
-                })
-                .buffer_unordered(16)
-                .collect()
-                .await;
+        let tail_results: Vec<(String, Result<Parts, Error>)> = futures::stream::iter(needed_keys)
+            .map(|key| async move {
+                let opened = self.open_parts(&key).await;
+                (key, opened)
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
         let mut parts_by_key: HashMap<String, Parts> = HashMap::with_capacity(tail_results.len());
         for (key, res) in tail_results {
             if let Ok(parts) = res {
@@ -448,8 +481,9 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         Ok(PrefetchPlan { recordings, predicted_units, already_cached, items })
     }
 
-    /// Verifies (CRC32C + MAC + AES-256-GCM/XTS), decompresses (zstd/raw), and inserts a
-    /// batch-fetched raw stored part into `self.cache`.
+    /// Verifies (CRC32C + MAC + AES-256-GCM/XTS) a batch-fetched raw stored part against its
+    /// authenticated `Parts` table and inserts the sealed stored bytes into `self.cache` (review
+    /// 514 #3258).
     pub async fn ingest_prefetched_part(
         &self,
         key: &str,
@@ -458,8 +492,8 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
     ) -> Result<(), Error> {
         let parts = self.open_parts(key).await?;
         let part = parts.part(part_index)?;
-        let unpacked = part.unpack(stored_bytes)?;
-        self.cache.put_part(key, part_index, unpacked).await;
+        let _unpacked = part.unpack(stored_bytes)?;
+        self.cache.put_part(key, part_index, stored_bytes.to_vec()).await;
         Ok(())
     }
 
@@ -485,7 +519,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             return Ok(stats);
         }
         let limit = concurrency.clamp(1, 32);
-        let results: Vec<Result<u64, Error>> = futures::stream::iter(plan.items.into_iter())
+        let results: Vec<Result<u64, Error>> = futures::stream::iter(plan.items)
             .map(|item| async move {
                 let end = item.offset.saturating_add(item.length);
                 let Some(stored) = bucket::get_range(
@@ -505,11 +539,9 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             .collect()
             .await;
 
-        for res in results {
-            if let Ok(bytes) = res {
-                stats.fetched_parts += 1;
-                stats.fetched_bytes += bytes;
-            }
+        for bytes in results.into_iter().flatten() {
+            stats.fetched_parts += 1;
+            stats.fetched_bytes += bytes;
         }
         Ok(stats)
     }
@@ -563,35 +595,59 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         evidence::write(&*self.bucket, Of { origin, tenant }, units, &encrypting).await
     }
 
-    /// Seals all buffered `open_extents` and `pending_frees` into a real `cladefs` segment (plus
-    /// own-extent objects for large extents), uploads them to `self.bucket`, and conditionally
-    /// swaps `head` (`head::swap`). If another writer took the cell, marks `fenced = true` and
-    /// returns `Error::Fenced`.
+    /// Seals all buffered `open_extents`, `sealed_pending`, and `pending_frees` into a real
+    /// `cladefs` segment (plus own-extent objects for large extents), uploads them to
+    /// `self.bucket`, and conditionally swaps `head` (`head::swap`).
+    ///
+    /// - Pending extents and frees stay visible in `MutableState` until `head::swap` succeeds
+    ///   (review 514 #3257): pre-swap upload/validation errors keep the pending batch intact so a
+    ///   retry cannot falsely succeed with an empty batch, and concurrent reads never lose sight of
+    ///   staged bytes.
+    /// - On `Error::Fenced`, latches `fenced = true`; on any ambiguous `head::swap` error, latches
+    ///   `failed = true` so the device refuses further mutations.
+    /// - Returns `(footer, committed_state_snapshot)` captured under the same `writer` lock so
+    ///   `make_version` checkpoints capture the exact segment state (review 514 #3276).
     async fn seal_and_upload(
         &self,
         root: Option<&[u8]>,
         capacity: Option<u64>,
         version_cut: Option<NewVersion>,
-    ) -> Result<Option<Footer>, Error> {
+    ) -> Result<Option<(Footer, State)>, Error> {
         if self.read_only {
             return Err(Error::Read("cell is read-only".into()));
         }
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
         let mut writer_guard = self.writer.lock().await;
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
         let writer =
             writer_guard.as_mut().ok_or_else(|| Error::Read("cell has no active writer".into()))?;
 
-        let (open_extents, frees) = {
+        // Promote open_extents into sealed_pending so they become write-once immediately while
+        // remaining readable and recoverable until head::swap succeeds (review 514 #3257, #3267).
+        let (batch_extents, frees, batch_free_count) = {
             let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut st.open_extents), std::mem::take(&mut st.pending_frees))
+            let open = std::mem::take(&mut st.open_extents);
+            for (id, bytes) in open {
+                st.sealed_pending.insert(id, bytes);
+            }
+            let extents: Vec<(ExtentId, Vec<u8>)> =
+                st.sealed_pending.iter().map(|(&id, b)| (id, b.clone())).collect();
+            let frees = st.pending_frees.clone();
+            let free_count = frees.len();
+            (extents, frees, free_count)
         };
 
-        if open_extents.is_empty()
+        if batch_extents.is_empty()
             && frees.is_empty()
             && root.is_none()
             && capacity.is_none()
@@ -608,10 +664,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let mut data = Vec::new();
         let mut packed_extents: Vec<(ExtentId, u64, u64)> = Vec::new();
         let mut own_meta: Vec<(u64, u64)> = Vec::new();
-        let mut own_uploads: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut own_uploads: Vec<(String, Bytes)> = Vec::new();
         let mut max_seq = writer.chain.next_sequence();
 
-        for (extent, bytes) in &open_extents {
+        for (extent, bytes) in &batch_extents {
             if extent.cell == self.cell.id {
                 max_seq = max_seq.max(extent.sequence.saturating_add(1));
             }
@@ -619,7 +675,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 let own_key = layout::extent(self.cell, epoch, seg_num, *extent);
                 let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
                 own_meta.push((extent.sequence, bytes.len() as u64));
-                own_uploads.push((own_key, framed));
+                own_uploads.push((own_key, Bytes::from(framed)));
             } else {
                 let offset = data.len() as u64;
                 let len = bytes.len() as u64;
@@ -628,7 +684,8 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             }
         }
 
-        let commit_tag = writer.next_commit_tag;
+        let commit_epoch = writer.next_commit_epoch;
+        let commit_tag = writer.chain.tag(commit_epoch);
         let contents = Contents {
             commits: vec![commit_tag],
             extents: packed_extents,
@@ -644,15 +701,31 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let mut next_chain = writer.chain;
         let footer = next_chain.try_close(contents)?;
         let footer_bytes = layout::encode_segment_footer_as(&footer, format);
-        let seg_bytes = extent_frame::framed(&data, &footer_bytes, encrypting.as_key());
+        let seg_bytes =
+            Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
         let seg_key = layout::segment(self.cell, footer.segment, epoch);
 
         // Upload own extents first (required by cladefs recovery invariant: segment footer may
-        // only reference own-extent objects that already exist in the bucket).
+        // only reference own-extent objects that already exist in the bucket). Refuse any
+        // immutable key collision whose bytes differ (review 514 #3256).
         for (own_key, own_bytes) in own_uploads {
-            bucket::create(&*self.bucket, &own_key, own_bytes).await?;
+            match bucket::create(&*self.bucket, &own_key, own_bytes.to_vec()).await? {
+                Created::Created(_) => {}
+                Created::Exists(existing) if existing.bytes == own_bytes.as_ref() => {}
+                Created::Exists(_) => {
+                    return Err(Error::Corrupt(format!(
+                        "immutable own-extent collision at {own_key}"
+                    )));
+                }
+            }
         }
-        bucket::create(&*self.bucket, &seg_key, seg_bytes.clone()).await?;
+        match bucket::create(&*self.bucket, &seg_key, seg_bytes.to_vec()).await? {
+            Created::Created(_) => {}
+            Created::Exists(existing) if existing.bytes == seg_bytes.as_ref() => {}
+            Created::Exists(_) => {
+                return Err(Error::Corrupt(format!("immutable segment collision at {seg_key}")));
+            }
+        }
 
         let mut next_head = writer.held.head.clone().holding(epoch, footer.segment + 1);
         if let Some(cut) = version_cut.as_ref() {
@@ -663,30 +736,62 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             Ok(new_held) => {
                 writer.held = new_held;
                 writer.chain = next_chain;
-                writer.next_commit_tag = commit_tag.wrapping_add(1).max(1);
+                const MAX_LOCAL_COMMIT_EPOCH: u64 = (1u64 << TAG_SHIFT) - 1;
+                writer.next_commit_epoch = commit_epoch
+                    .checked_add(1)
+                    .filter(|&e| e <= MAX_LOCAL_COMMIT_EPOCH)
+                    .unwrap_or(1);
                 let data_len = data.len() as u64;
-                {
+                let state_snapshot = {
                     let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id, _) in &batch_extents {
+                        st.sealed_pending.remove(id);
+                    }
+                    let drain = batch_free_count.min(st.pending_frees.len());
+                    st.pending_frees.drain(..drain);
                     st.state.apply(&footer, data_len);
-                }
-                // Warm local cache with the newly uploaded segment's tail and parts so immediate
-                // read-after-write hits L1 without a round-trip.
+                    st.state.clone()
+                };
+                // Warm local cache with the newly uploaded segment's authenticated tail and sealed
+                // stored parts so immediate read-after-write hits L1 while still authenticating
+                // every part via `part.unpack` (review 514 #3258).
                 if let Ok(frame) = extent_frame::Frame::of(&seg_bytes) {
                     let tail_range = frame.tail();
-                    let tail_slice =
-                        seg_bytes[tail_range.start as usize..tail_range.end as usize].to_vec();
-                    self.cache.put_tail(&seg_key, tail_slice).await;
-                    for (idx, chunk) in data.chunks(PART as usize).enumerate() {
-                        self.cache.put_part(&seg_key, idx as u64, chunk.to_vec()).await;
+                    if let Some(tail_slice) =
+                        seg_bytes.get(tail_range.start as usize..tail_range.end as usize)
+                    {
+                        let tail_vec = tail_slice.to_vec();
+                        self.cache.put_tail(&seg_key, tail_vec.clone()).await;
+                        if let Ok(tail) = Tail::of(&seg_key, tail_vec)
+                            && let Ok(parts) = tail.open(&self.ring.of(self.cell.id))
+                        {
+                            for idx in 0..parts.frame.parts() {
+                                if let Ok(part) = parts.part(idx) {
+                                    let r = part.stored.range();
+                                    if let Some(stored_slice) =
+                                        seg_bytes.get(r.start as usize..r.end as usize)
+                                    {
+                                        self.cache
+                                            .put_part(&seg_key, idx, stored_slice.to_vec())
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                Ok(Some(footer))
+                Ok(Some((footer, state_snapshot)))
             }
             Err(Error::Fenced) => {
                 self.fenced.store(true, Ordering::Release);
                 Err(Error::Fenced)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                // The head CAS outcome is ambiguous; latch failed so callers cannot proceed with a
+                // divergent local view or report an empty retry as durable (review 514 #3257).
+                self.failed.store(true, Ordering::Release);
+                Err(err)
+            }
         }
     }
 
@@ -699,21 +804,37 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             id = 1;
         }
         let cut = NewVersion { id, keep_last };
-        let Some(footer) = self.seal_and_upload(None, None, Some(cut)).await? else {
+        let Some((footer, state)) = self.seal_and_upload(None, None, Some(cut)).await? else {
             return Err(Error::Read("version cut produced no segment".into()));
         };
 
-        // Write checkpoint at the version's segment so forks resolve directly from one checkpoint.
-        let state = self.state_snapshot();
+        // Write checkpoint at the version's segment using the exact state captured under the
+        // writer lock for `footer.segment` (review 514 #3276), verifying any existing object
+        // before naming it on head (review 514 #3256).
         let encrypting = self.ring.try_encrypting()?;
         let format = layout::format_for_storage(self.storage_version);
         let (ckpt_bytes, _) = checkpoint::encode_kept_as(&state, &encrypting, format);
         let ckpt_key = layout::checkpoint(self.cell, footer.segment, footer.epoch);
-        bucket::create(&*self.bucket, &ckpt_key, ckpt_bytes).await?;
+        match bucket::create(&*self.bucket, &ckpt_key, ckpt_bytes).await? {
+            Created::Created(_) => {}
+            Created::Exists(existing) => {
+                let decoded =
+                    checkpoint::decode_under(&existing.bytes, &self.ring.of(self.cell.id))?;
+                if decoded.through != Some(footer.segment) {
+                    return Err(Error::Corrupt(format!(
+                        "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
+                        decoded.through, footer.segment
+                    )));
+                }
+            }
+        }
 
-        // Also advance `head.checkpoint` if still holding the head (best-effort optimization).
+        // Advance `head.checkpoint` strictly monotonically if still holding the head (review 514
+        // #3276).
         let mut writer_guard = self.writer.lock().await;
-        if let Some(writer) = writer_guard.as_mut() {
+        if let Some(writer) = writer_guard.as_mut()
+            && writer.held.head.checkpoint.is_none_or(|(prev_seg, _)| prev_seg < footer.segment)
+        {
             let mut next_head = writer.held.head.clone();
             next_head.checkpoint = Some((footer.segment, footer.epoch));
             if let Ok(swapped) = head::swap(&*self.bucket, self.cell, &writer.held, next_head).await
@@ -724,7 +845,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
 
         Ok(MadeVersion {
             id: Short(id).to_string(),
-            raw_id: id,
+            raw_id: id.to_string(),
             at: footer.segment,
             epoch: footer.epoch,
         })
@@ -789,10 +910,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         if dst.is_empty() {
             return Ok(());
         }
-        // Check uncommitted open extents first.
+        // Check uncommitted open and sealed-pending extents first (review 514 #3257, #3267).
         let open_hit = {
             let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            st.open_extents.get(&extent).cloned()
+            st.open_extents.get(&extent).or_else(|| st.sealed_pending.get(&extent)).cloned()
         };
         if let Some(bytes) = open_hit {
             let start = usize::try_from(offset).context("extent read offset overflow")?;
@@ -861,6 +982,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         if self.is_fenced() {
             return Err(anyhow!(Error::Fenced));
         }
+        if self.is_failed() {
+            bail!("cell {} failed after ambiguous commit", self.cell);
+        }
         if extent.cell != self.cell.id {
             return Err(anyhow!(storage_device::OtherCell(extent)));
         }
@@ -869,6 +993,15 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         let end = start.checked_add(total).context("write end overflow")?;
         {
             let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+            if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
+                let prior = std::mem::take(&mut st.open_extents);
+                for (id, bytes) in prior {
+                    st.sealed_pending.insert(id, bytes);
+                }
+            }
+            if st.sealed_pending.contains_key(&extent) || st.state.extents.contains_key(&extent) {
+                bail!("extent {extent:?} is already sealed and cannot be rewritten");
+            }
             let entry = st.open_extents.entry(extent).or_default();
             if entry.len() < end {
                 entry.resize(end, 0);
@@ -910,6 +1043,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         }
         if self.is_fenced() {
             return Err(anyhow!(Error::Fenced));
+        }
+        if self.is_failed() {
+            bail!("cell {} failed after ambiguous commit", self.cell);
         }
         let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
         st.open_extents.remove(&extent);

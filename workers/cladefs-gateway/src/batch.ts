@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import { authorizeObject, type AuthContext, type KeyClassification } from "./auth.ts";
+import type { KeyClassification } from "./auth.ts";
 
 export const BATCH_CONTENT_TYPE = "application/vnd.cladefs.batch+bin";
 const BATCH_MAGIC = new Uint8Array([0x43, 0x4c, 0x42, 0x31]); // "CLB1"
@@ -161,14 +161,16 @@ function isNonNegSafeInt(n: unknown): n is number {
 }
 
 /**
- * Executes a bounded, range-coalesced batch read against R2 with per-item key classification and
- * tenant authorization.
+ * Executes a bounded, range-coalesced batch read against R2 with per-item key classification,
+ * authoritative async tenant/shared-version authorization (review 514 #3248), and a single shared
+ * byte budget across bounded, suffix, and whole-object items (review 514 #3264).
  */
 export async function executeBatch(
 	bucket: R2Bucket,
-	auth: AuthContext,
 	req: BatchRequest,
 	classify: (key: string) => KeyClassification,
+	authorizeRead: (key: string, classified: KeyClassification) => Promise<boolean>,
+	maxTotalBytes: number = MAX_BATCH_TOTAL_BYTES,
 ): Promise<BatchExecutionResult> {
 	if (!Array.isArray(req.items)) {
 		throw new Error("batch request requires an items array");
@@ -180,7 +182,9 @@ export async function executeBatch(
 	const results = Array.from<BatchResponseItem>({ length: req.items.length });
 	const boundedByKey = new Map<string, BoundedEntry[]>();
 	const singleTasks: Array<() => Promise<void>> = [];
-	let totalPlannedBytes = 0;
+	// Single shared remaining-byte budget covering bounded, suffix, AND whole-object fetches
+	// (review 514 #3264).
+	let remainingBytes = maxTotalBytes;
 
 	for (let i = 0; i < req.items.length; i++) {
 		const item = req.items[i];
@@ -189,7 +193,7 @@ export async function executeBatch(
 			continue;
 		}
 		const classified = classify(item.key);
-		if (!authorizeObject(auth, item.key, classified, "read")) {
+		if (!(await authorizeRead(item.key, classified))) {
 			results[i] = { status: 403, bytes: new Uint8Array(0) };
 			continue;
 		}
@@ -199,10 +203,10 @@ export async function executeBatch(
 				results[i] = { status: 400, bytes: new Uint8Array(0) };
 				continue;
 			}
-			totalPlannedBytes += item.suffix;
-			if (totalPlannedBytes > MAX_BATCH_TOTAL_BYTES) {
-				throw new Error(`batch exceeds maximum total bytes (${MAX_BATCH_TOTAL_BYTES})`);
+			if (item.suffix > remainingBytes) {
+				throw new Error(`batch exceeds maximum total bytes (${maxTotalBytes})`);
 			}
+			remainingBytes -= item.suffix;
 			const idx = i;
 			const suffix = item.suffix;
 			const key = item.key;
@@ -229,10 +233,10 @@ export async function executeBatch(
 				continue;
 			}
 			const len = item.end - item.start;
-			totalPlannedBytes += len;
-			if (totalPlannedBytes > MAX_BATCH_TOTAL_BYTES) {
-				throw new Error(`batch exceeds maximum total bytes (${MAX_BATCH_TOTAL_BYTES})`);
+			if (len > remainingBytes) {
+				throw new Error(`batch exceeds maximum total bytes (${maxTotalBytes})`);
 			}
+			remainingBytes -= len;
 			if (len === 0) {
 				const idx = i;
 				const key = item.key;
@@ -251,7 +255,8 @@ export async function executeBatch(
 			continue;
 		}
 
-		// Whole object fetch.
+		// Whole object fetch: reserve actual object size against the shared remainingBytes budget
+		// BEFORE buffering obj.arrayBuffer() into Worker memory (review 514 #3264).
 		const idx = i;
 		const key = item.key;
 		singleTasks.push(async () => {
@@ -260,10 +265,12 @@ export async function executeBatch(
 				results[idx] = { status: 404, bytes: new Uint8Array(0) };
 				return;
 			}
-			if (obj.size > MAX_BATCH_TOTAL_BYTES) {
+			if (obj.size > remainingBytes) {
+				await obj.body?.cancel();
 				results[idx] = { status: 413, bytes: new Uint8Array(0) };
 				return;
 			}
+			remainingBytes -= obj.size;
 			const bytes = new Uint8Array(await obj.arrayBuffer());
 			results[idx] = { status: 200, bytes };
 		});

@@ -146,7 +146,7 @@ export interface OpfsWritableFileStream {
 }
 
 export interface OpfsFileHandle {
-	getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer> }>;
+	getFile(): Promise<{ size?: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 	createWritable?: () => Promise<OpfsWritableFileStream>;
 	createSyncAccessHandle?: () => Promise<OpfsSyncAccessHandle>;
 }
@@ -178,24 +178,35 @@ async function hashId(id: string): Promise<string> {
 /**
  * OPFS-backed persistent immutable tail/part cache for browser `unkernel` workers.
  *
- * - Uses `FileSystemSyncAccessHandle` inside Dedicated Web Workers (fastest path for `unkernel`).
- * - Falls back seamlessly to async `getFile()` / `createWritable()` on the main thread.
- * - Stamps every file with an 8-byte `"CLPC"` + CRC32C integrity trailer; corrupt or partial files
- *   are evicted automatically and re-fetched from the gateway.
- * - Enforces a bounded disk budget (`maxBytes`, default 512 MiB) via LRU eviction.
+ * - Stores sealed ciphertext parts/tails authenticated by `cladefs_wasm` on every hit.
+ * - Reconciles the persisted manifest against actual on-disk `.part` files on open and coordinates
+ *   manifest/eviction updates across tabs via `navigator.locks` when available (review 514 #3279).
+ * - Uses `FileSystemSyncAccessHandle` inside Dedicated Web Workers (fastest path for `unkernel`)
+ *   and falls back seamlessly to async `getFile()` / `createWritable()` on the main thread.
  */
 export class OpfsPartCache implements PartCacheBridge {
 	readonly #dir: OpfsDirectoryHandle;
+	readonly #lockName: string;
 	readonly #maxBytes: number;
 	readonly #index = new Map<string, IndexEntry>();
 	#totalBytes = 0;
 	#tick = 0;
+	#localLock: Promise<void> = Promise.resolve();
 	hits = 0;
 	misses = 0;
 
-	constructor(dir: OpfsDirectoryHandle, maxBytes: number = 512 * 1024 * 1024) {
+	constructor(
+		dir: OpfsDirectoryHandle,
+		maxBytes: number = 512 * 1024 * 1024,
+		lockName = "cladefs-opfs-parts-v1",
+	) {
 		this.#dir = dir;
 		this.#maxBytes = Math.max(0, maxBytes);
+		this.#lockName = lockName;
+	}
+
+	get totalBytes(): number {
+		return this.#totalBytes;
 	}
 
 	/**
@@ -226,35 +237,121 @@ export class OpfsPartCache implements PartCacheBridge {
 		}
 		const ns = options?.namespace ?? "cladefs-parts-v1";
 		const dir = await root.getDirectoryHandle(ns, { create: true });
-		const cache = new OpfsPartCache(dir, maxBytes);
-		await cache.#hydrateIndex();
+		const cache = new OpfsPartCache(dir, maxBytes, `cladefs-opfs:${ns}`);
+		await cache.#withLock(() => cache.#reconcileWithDisk());
 		return cache;
 	}
 
-	async #hydrateIndex(): Promise<void> {
+	async #withLock<T>(fn: () => Promise<T>): Promise<T> {
+		const nav = (
+			globalThis as {
+				navigator?: {
+					locks?: {
+						request: <R>(name: string, cb: () => Promise<R>) => Promise<R>;
+					};
+				};
+			}
+		).navigator;
+		const runLocal = async (): Promise<T> => {
+			let release!: () => void;
+			const next = new Promise<void>((r) => {
+				release = r;
+			});
+			const prev = this.#localLock;
+			this.#localLock = prev.then(() => next);
+			await prev;
+			try {
+				return await fn();
+			} finally {
+				release();
+			}
+		};
+		if (nav?.locks && typeof nav.locks.request === "function") {
+			return nav.locks.request(this.#lockName, runLocal);
+		}
+		return runLocal();
+	}
+
+	async #readManifestIntoMap(): Promise<Map<string, IndexEntry>> {
+		const map = new Map<string, IndexEntry>();
 		try {
 			const raw = await this.#readFile("index.json");
-			if (!raw) return;
+			if (!raw) return map;
 			const parsed = JSON.parse(new TextDecoder().decode(raw)) as IndexEntry[];
-			if (!Array.isArray(parsed)) return;
+			if (!Array.isArray(parsed)) return map;
 			for (const entry of parsed) {
 				if (
 					entry &&
 					typeof entry.name === "string" &&
+					entry.name.endsWith(".part") &&
 					typeof entry.bytes === "number" &&
+					Number.isFinite(entry.bytes) &&
 					entry.bytes >= 0
 				) {
-					this.#index.set(entry.name, {
+					map.set(entry.name, {
 						name: entry.name,
 						bytes: entry.bytes,
-						lastAccess: ++this.#tick,
+						lastAccess:
+							typeof entry.lastAccess === "number" && Number.isFinite(entry.lastAccess)
+								? entry.lastAccess
+								: ++this.#tick,
 					});
-					this.#totalBytes += entry.bytes;
 				}
 			}
 		} catch {
-			// Rebuild index lazily if missing or corrupt.
+			// Rebuild from directory entries if manifest is missing or corrupt.
 		}
+		return map;
+	}
+
+	/**
+	 * Reconciles `this.#index` with both `index.json` AND actual `.part` files present in the OPFS
+	 * directory so files written by other tabs or surviving a crash are always accounted for in the
+	 * byte budget (review 514 #3279).
+	 */
+	async #reconcileWithDisk(): Promise<void> {
+		const fromManifest = await this.#readManifestIntoMap();
+		const nextIndex = new Map<string, IndexEntry>();
+		let total = 0;
+
+		if (typeof this.#dir.entries === "function") {
+			for await (const [name, handleUnknown] of this.#dir.entries()) {
+				if (!name.endsWith(".part")) continue;
+				const handle = handleUnknown as OpfsFileHandle | undefined;
+				let size = fromManifest.get(name)?.bytes;
+				if (size === undefined || size === 0) {
+					try {
+						const fh = handle?.getFile
+							? handle
+							: await this.#dir.getFileHandle(name, { create: false });
+						const file = await fh.getFile();
+						size =
+							typeof file.size === "number" ? file.size : (await file.arrayBuffer()).byteLength;
+					} catch {
+						continue;
+					}
+				}
+				const prev = fromManifest.get(name);
+				const lastAccess = prev ? prev.lastAccess : ++this.#tick;
+				this.#tick = Math.max(this.#tick, lastAccess);
+				nextIndex.set(name, { name, bytes: size, lastAccess });
+				total += size;
+			}
+		} else {
+			for (const [name, entry] of fromManifest) {
+				nextIndex.set(name, entry);
+				total += entry.bytes;
+				this.#tick = Math.max(this.#tick, entry.lastAccess);
+			}
+		}
+
+		this.#index.clear();
+		for (const [k, v] of nextIndex) {
+			this.#index.set(k, v);
+		}
+		this.#totalBytes = total;
+		await this.#evictIfNeeded();
+		await this.#persistIndex();
 	}
 
 	async #persistIndex(): Promise<void> {
@@ -322,7 +419,10 @@ export class OpfsPartCache implements PartCacheBridge {
 		const payload = unpackWithTrailer(raw);
 		if (!payload) {
 			this.misses++;
-			await this.#evictName(name);
+			await this.#withLock(async () => {
+				await this.#evictName(name);
+				await this.#persistIndex();
+			});
 			return null;
 		}
 		const existing = this.#index.get(name);
@@ -341,15 +441,34 @@ export class OpfsPartCache implements PartCacheBridge {
 		const packed = packWithTrailer(payload);
 		if (packed.byteLength > this.#maxBytes) return;
 		const name = await hashId(id);
-		await this.#writeFile(name, packed);
-		const prev = this.#index.get(name);
-		if (prev) {
-			this.#totalBytes -= prev.bytes;
+		await this.#withLock(async () => {
+			await this.#reconcileBeforeWrite();
+			await this.#writeFile(name, packed);
+			const prev = this.#index.get(name);
+			if (prev) {
+				this.#totalBytes -= prev.bytes;
+			}
+			this.#index.set(name, { name, bytes: packed.byteLength, lastAccess: ++this.#tick });
+			this.#totalBytes += packed.byteLength;
+			await this.#evictIfNeeded();
+			await this.#persistIndex();
+		});
+	}
+
+	/** Merge any entries written by another tab into our index before updating & persisting. */
+	async #reconcileBeforeWrite(): Promise<void> {
+		const latest = await this.#readManifestIntoMap();
+		for (const [name, entry] of latest) {
+			const existing = this.#index.get(name);
+			if (!existing) {
+				this.#index.set(name, entry);
+				this.#totalBytes += entry.bytes;
+				this.#tick = Math.max(this.#tick, entry.lastAccess);
+			} else if (entry.lastAccess > existing.lastAccess) {
+				existing.lastAccess = entry.lastAccess;
+				this.#tick = Math.max(this.#tick, entry.lastAccess);
+			}
 		}
-		this.#index.set(name, { name, bytes: packed.byteLength, lastAccess: ++this.#tick });
-		this.#totalBytes += packed.byteLength;
-		await this.#evictIfNeeded();
-		await this.#persistIndex();
 	}
 
 	async #evictName(name: string): Promise<void> {

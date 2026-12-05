@@ -9,7 +9,10 @@
 
 use crate::cache::{MemoryPartCache, PartCache};
 use crate::client::{CladefsCell, KernelSnapshotInfo};
-use crate::gateway::{GatewayBucketKms, classify_key, inspect_head};
+use crate::gateway::{
+    GatewayBucketKms, classify_key, inspect_head, materialize_shared_checkpoint,
+    validate_head_transition, verify_head_kek,
+};
 use crate::kms::KmsBridge;
 use bucket_cell::bucket::{
     Bucket, BucketFuture, ByteRange, Error as BucketError, Listing, Meta, Object, Page, PutMode,
@@ -23,8 +26,33 @@ use extent_keys::kms::master::MasterKeys;
 use extent_keys::{KEY_LEN, Secret, Wrapped};
 use js_sys::{Array, Promise, Reflect, Uint8Array};
 use std::sync::Arc;
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use zeroize::Zeroizing;
+
+/// Largest integer exactly representable in IEEE-754 `f64` (`Number.MAX_SAFE_INTEGER = 2^53 - 1`).
+const MAX_JS_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+
+/// Maximum single JS <-> Wasm transfer buffer length (64 MiB; review 514 #3263).
+const MAX_JS_TRANSFER_BYTES: usize = 64 << 20;
+
+fn parse_js_u64(label: &str, value: f64) -> Result<u64, JsValue> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_JS_SAFE_INT {
+        return Err(js_err(format!("invalid {label}: expected safe non-negative integer")));
+    }
+    Ok(value as u64)
+}
+
+fn parse_js_len(label: &str, value: f64) -> Result<usize, JsValue> {
+    let n = parse_js_u64(label, value)?;
+    if n > MAX_JS_TRANSFER_BYTES as u64 {
+        return Err(js_err(format!(
+            "{label} ({n} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)"
+        )));
+    }
+    Ok(n as usize)
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -195,8 +223,10 @@ struct JsBucket {
 }
 
 impl JsBucket {
+    /// Loads `formats` from the bucket, defaulting to `Ratchet::oldest()` when absent so opening a
+    /// pre-ratchet bucket never writes newer format versions (doc-28, review 514 #3255).
     async fn load(bridge: BucketBridge) -> Result<Arc<Self>, Error> {
-        let mut bucket = Self { bridge, ratchet: gates::Ratchet::current() };
+        let mut bucket = Self { bridge, ratchet: gates::Ratchet::oldest() };
         if let Some(obj) = bucket_cell::bucket::get(&bucket, bucket_cell::layout::FORMATS).await? {
             let loaded = gates::Gates::decode(&obj.bytes)?;
             bucket.ratchet =
@@ -336,12 +366,16 @@ impl KmsBridge for JsKmsProxy {
     ) -> BucketFuture<'a, Result<Wrapped, Error>> {
         Box::pin(async move {
             let arr = Uint8Array::from(key.expose().as_slice());
-            let promise = self
-                .0
-                .wrap_kek_js(&cell.to_string(), arr)
-                .map_err(|e| Error::Kms(js_error_to_string(e)))?;
-            let val =
-                JsFuture::from(promise).await.map_err(|e| Error::Kms(js_error_to_string(e)))?;
+            let promise = match self.0.wrap_kek_js(&cell.to_string(), arr.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    arr.fill(0, 0, arr.length());
+                    return Err(Error::Kms(js_error_to_string(e)));
+                }
+            };
+            let res = JsFuture::from(promise).await;
+            arr.fill(0, 0, arr.length());
+            let val = res.map_err(|e| Error::Kms(js_error_to_string(e)))?;
             Ok(Wrapped(Uint8Array::new(&val).to_vec()))
         })
     }
@@ -359,10 +393,20 @@ impl KmsBridge for JsKmsProxy {
                 .map_err(|e| Error::Kms(js_error_to_string(e)))?;
             let val =
                 JsFuture::from(promise).await.map_err(|e| Error::Kms(js_error_to_string(e)))?;
-            let bytes = Uint8Array::new(&val).to_vec();
-            let raw: [u8; KEY_LEN] = bytes
-                .try_into()
-                .map_err(|_| Error::Kms("unwrapped KEK has wrong length".into()))?;
+            let js_arr = Uint8Array::new(&val);
+            if js_arr.length() as usize != KEY_LEN {
+                js_arr.fill(0, 0, js_arr.length());
+                if let Ok(orig) = val.dyn_into::<Uint8Array>() {
+                    orig.fill(0, 0, orig.length());
+                }
+                return Err(Error::Kms("unwrapped KEK has wrong length".into()));
+            }
+            let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+            js_arr.copy_to(&mut raw[..]);
+            js_arr.fill(0, 0, js_arr.length());
+            if let Ok(orig) = val.dyn_into::<Uint8Array>() {
+                orig.fill(0, 0, orig.length());
+            }
             Ok(Secret::from_bytes(&raw))
         })
     }
@@ -386,16 +430,15 @@ impl PartCache for TieredCache {
             if let Some(hit) = self.l1.get_tail(key).await {
                 return Some(hit);
             }
-            if let Some(l2) = &self.l2 {
-                if let Ok(promise) = l2.get_tail_js(key)
-                    && let Ok(val) = JsFuture::from(promise).await
-                    && !val.is_null()
-                    && !val.is_undefined()
-                {
-                    let bytes = Uint8Array::new(&val).to_vec();
-                    self.l1.put_tail(key, bytes.clone()).await;
-                    return Some(bytes);
-                }
+            if let Some(l2) = &self.l2
+                && let Ok(promise) = l2.get_tail_js(key)
+                && let Ok(val) = JsFuture::from(promise).await
+                && !val.is_null()
+                && !val.is_undefined()
+            {
+                let bytes = Uint8Array::new(&val).to_vec();
+                self.l1.put_tail(key, bytes.clone()).await;
+                return Some(bytes);
             }
             None
         })
@@ -404,10 +447,10 @@ impl PartCache for TieredCache {
     fn put_tail<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> BucketFuture<'a, ()> {
         Box::pin(async move {
             self.l1.put_tail(key, bytes.clone()).await;
-            if let Some(l2) = &self.l2 {
-                if let Ok(promise) = l2.put_tail_js(key, Uint8Array::from(bytes.as_slice())) {
-                    let _ = JsFuture::from(promise).await;
-                }
+            if let Some(l2) = &self.l2
+                && let Ok(promise) = l2.put_tail_js(key, Uint8Array::from(bytes.as_slice()))
+            {
+                let _ = JsFuture::from(promise).await;
             }
         })
     }
@@ -417,16 +460,15 @@ impl PartCache for TieredCache {
             if let Some(hit) = self.l1.get_part(key, part_index).await {
                 return Some(hit);
             }
-            if let Some(l2) = &self.l2 {
-                if let Ok(promise) = l2.get_part_js(key, part_index as f64)
-                    && let Ok(val) = JsFuture::from(promise).await
-                    && !val.is_null()
-                    && !val.is_undefined()
-                {
-                    let bytes = Uint8Array::new(&val).to_vec();
-                    self.l1.put_part(key, part_index, bytes.clone()).await;
-                    return Some(bytes);
-                }
+            if let Some(l2) = &self.l2
+                && let Ok(promise) = l2.get_part_js(key, part_index as f64)
+                && let Ok(val) = JsFuture::from(promise).await
+                && !val.is_null()
+                && !val.is_undefined()
+            {
+                let bytes = Uint8Array::new(&val).to_vec();
+                self.l1.put_part(key, part_index, bytes.clone()).await;
+                return Some(bytes);
             }
             None
         })
@@ -440,12 +482,11 @@ impl PartCache for TieredCache {
     ) -> BucketFuture<'a, ()> {
         Box::pin(async move {
             self.l1.put_part(key, part_index, bytes.clone()).await;
-            if let Some(l2) = &self.l2 {
-                if let Ok(promise) =
+            if let Some(l2) = &self.l2
+                && let Ok(promise) =
                     l2.put_part_js(key, part_index as f64, Uint8Array::from(bytes.as_slice()))
-                {
-                    let _ = JsFuture::from(promise).await;
-                }
+            {
+                let _ = JsFuture::from(promise).await;
             }
         })
     }
@@ -455,12 +496,11 @@ impl PartCache for TieredCache {
             if self.l1.has_part(key, part_index).await {
                 return true;
             }
-            if let Some(l2) = &self.l2 {
-                if let Ok(promise) = l2.has_part_js(key, part_index as f64)
-                    && let Ok(val) = JsFuture::from(promise).await
-                {
-                    return val.as_bool().unwrap_or(false);
-                }
+            if let Some(l2) = &self.l2
+                && let Ok(promise) = l2.has_part_js(key, part_index as f64)
+                && let Ok(val) = JsFuture::from(promise).await
+            {
+                return val.as_bool().unwrap_or(false);
             }
             false
         })
@@ -521,43 +561,47 @@ impl BrowserCellHandle {
         serde_json::to_string(&info).map_err(js_err)
     }
 
-    pub async fn read(&self, offset: f64, length: u32) -> Result<Uint8Array, JsValue> {
-        if !offset.is_finite() || offset < 0.0 {
-            return Err(js_err("invalid negative read offset"));
-        }
-        let mut buf = vec![0u8; length as usize];
-        let n = self.cell.read(offset as u64, &mut buf).await.map_err(js_err)?;
+    pub async fn read(&self, offset: f64, length: f64) -> Result<Uint8Array, JsValue> {
+        let off = parse_js_u64("read offset", offset)?;
+        let len = parse_js_len("read length", length)?;
+        let _end = off.checked_add(len as u64).ok_or_else(|| js_err("read range overflow"))?;
+        let mut buf = vec![0u8; len];
+        let n = self.cell.read(off, &mut buf).await.map_err(js_err)?;
         buf.truncate(n);
         Ok(Uint8Array::from(buf.as_slice()))
     }
 
     pub async fn write(&self, offset: f64, data: &[u8]) -> Result<(), JsValue> {
-        if !offset.is_finite() || offset < 0.0 {
-            return Err(js_err("invalid negative write offset"));
+        let off = parse_js_u64("write offset", offset)?;
+        if data.len() > MAX_JS_TRANSFER_BYTES {
+            return Err(js_err(format!(
+                "write length ({} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)",
+                data.len()
+            )));
         }
-        self.cell.write(offset as u64, data).await.map_err(js_err)
+        let _end =
+            off.checked_add(data.len() as u64).ok_or_else(|| js_err("write range overflow"))?;
+        self.cell.write(off, data).await.map_err(js_err)
     }
 
     pub async fn discard(&self, offset: f64, length: f64) -> Result<(), JsValue> {
-        if !offset.is_finite() || offset < 0.0 || !length.is_finite() || length < 0.0 {
-            return Err(js_err("invalid discard range"));
-        }
-        self.cell.discard(offset as u64, length as u64).await.map_err(js_err)
+        let off = parse_js_u64("discard offset", offset)?;
+        let len = parse_js_u64("discard length", length)?;
+        let _end = off.checked_add(len).ok_or_else(|| js_err("discard range overflow"))?;
+        self.cell.discard(off, len).await.map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = "writeZeroes")]
     pub async fn write_zeroes(&self, offset: f64, length: f64) -> Result<(), JsValue> {
-        if !offset.is_finite() || offset < 0.0 || !length.is_finite() || length < 0.0 {
-            return Err(js_err("invalid writeZeroes range"));
-        }
-        self.cell.write_zeroes(offset as u64, length as u64).await.map_err(js_err)
+        let off = parse_js_u64("writeZeroes offset", offset)?;
+        let len = parse_js_u64("writeZeroes length", length)?;
+        let _end = off.checked_add(len).ok_or_else(|| js_err("writeZeroes range overflow"))?;
+        self.cell.write_zeroes(off, len).await.map_err(js_err)
     }
 
     pub async fn resize(&self, size: f64) -> Result<(), JsValue> {
-        if !size.is_finite() || size < 0.0 {
-            return Err(js_err("invalid resize size"));
-        }
-        self.cell.resize(size as u64).await.map_err(js_err)
+        let sz = parse_js_u64("resize size", size)?;
+        self.cell.resize(sz).await.map_err(js_err)
     }
 
     pub async fn flush(&self) -> Result<(), JsValue> {
@@ -587,9 +631,11 @@ impl BrowserCellHandle {
         let origin_override = match (origin_parent, origin_at, origin_epoch, tenant) {
             (Some(parent), Some(at), Some(epoch), Some(tenant)) => {
                 let p = parse_cell(&parent)?;
+                let at_u64 = parse_js_u64("origin_at", at)?;
+                let epoch_u64 = parse_js_u64("origin_epoch", epoch)?;
                 let t = base32_id::parse(&tenant)
                     .ok_or_else(|| js_err(format!("invalid tenant {tenant:?}")))?;
-                Some((Origin { parent: p, at: at as u64, epoch: epoch as u64 }, t))
+                Some((Origin { parent: p, at: at_u64, epoch: epoch_u64 }, t))
             }
             _ => None,
         };
@@ -604,7 +650,8 @@ impl BrowserCellHandle {
         part_index: f64,
         stored_bytes: &[u8],
     ) -> Result<(), JsValue> {
-        self.cell.ingest_prefetched_part(key, part_index as u64, stored_bytes).await.map_err(js_err)
+        let idx = parse_js_u64("part_index", part_index)?;
+        self.cell.ingest_prefetched_part(key, idx, stored_bytes).await.map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = "prefetchBootOrder")]
@@ -619,12 +666,58 @@ impl BrowserCellHandle {
         self.cell.flush_read_evidence(None).await.map_err(js_err)
     }
 
+    #[wasm_bindgen(js_name = "beginKernelSnapshot")]
+    pub async fn begin_kernel_snapshot(
+        &self,
+        metadata_json: &str,
+        ram_len: f64,
+    ) -> Result<String, JsValue> {
+        let ram_len_u64 = parse_js_u64("ram_len", ram_len)?;
+        let info =
+            self.cell.begin_kernel_snapshot(metadata_json, ram_len_u64).await.map_err(js_err)?;
+        serde_json::to_string(&info).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "writeSnapshotChunk")]
+    pub async fn write_snapshot_chunk(
+        &self,
+        guest_ram_offset: f64,
+        chunk: &[u8],
+    ) -> Result<(), JsValue> {
+        let off = parse_js_u64("guest_ram_offset", guest_ram_offset)?;
+        if chunk.len() > MAX_JS_TRANSFER_BYTES {
+            return Err(js_err(format!(
+                "snapshot chunk ({} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)",
+                chunk.len()
+            )));
+        }
+        self.cell.write_snapshot_chunk(off, chunk).await.map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "commitKernelSnapshot")]
+    pub async fn commit_kernel_snapshot(&self) -> Result<String, JsValue> {
+        let info = self.cell.commit_kernel_snapshot().await.map_err(js_err)?;
+        serde_json::to_string(&info).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "abortKernelSnapshot")]
+    pub async fn abort_kernel_snapshot(&self) -> Result<(), JsValue> {
+        self.cell.abort_kernel_snapshot().await.map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = "saveKernelSnapshot")]
     pub async fn save_kernel_snapshot(
         &self,
         metadata_json: &str,
         ram: &[u8],
     ) -> Result<String, JsValue> {
+        if ram.len() > MAX_JS_TRANSFER_BYTES {
+            return Err(js_err(format!(
+                "saveKernelSnapshot RAM ({} bytes) exceeds single-call limit ({MAX_JS_TRANSFER_BYTES}); \
+                 use beginKernelSnapshot/writeSnapshotChunk/commitKernelSnapshot",
+                ram.len()
+            )));
+        }
         let info = self.cell.save_kernel_snapshot(metadata_json, ram).await.map_err(js_err)?;
         serde_json::to_string(&info).map_err(js_err)
     }
@@ -640,15 +733,21 @@ impl BrowserCellHandle {
         &self,
         info_json: &str,
         guest_ram_offset: f64,
-        length: u32,
+        length: f64,
     ) -> Result<Uint8Array, JsValue> {
         let info: KernelSnapshotInfo = serde_json::from_str(info_json).map_err(js_err)?;
-        let mut buf = vec![0u8; length as usize];
-        let n = self
-            .cell
-            .read_snapshot_ram(&info, guest_ram_offset as u64, &mut buf)
-            .await
-            .map_err(js_err)?;
+        let off = parse_js_u64("guest_ram_offset", guest_ram_offset)?;
+        let len = parse_js_len("readSnapshotRam length", length)?;
+        let end =
+            off.checked_add(len as u64).ok_or_else(|| js_err("snapshot RAM read overflow"))?;
+        if end > info.ram_len {
+            return Err(js_err(format!(
+                "snapshot RAM read {off}..{end} exceeds ram_len {}",
+                info.ram_len
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        let n = self.cell.read_snapshot_ram(&info, off, &mut buf).await.map_err(js_err)?;
         buf.truncate(n);
         Ok(Uint8Array::from(buf.as_slice()))
     }
@@ -677,10 +776,11 @@ pub async fn create_cell(
     let cache = TieredCache::new(l1_cache_bytes.map_or(64 << 20, |n| n as usize), cache);
     let cell = parse_cell(cell_id)?;
     let kind = parse_kind(kind)?;
+    let size_u64 = parse_js_u64("size", size)?;
     let holder = parse_u64_str("holder", holder)?;
     let token = parse_u64_str("token", token)?;
     let opened =
-        CladefsCell::create_and_open(bucket, &kms, cache, cell, kind, size as u64, holder, token)
+        CladefsCell::create_and_open(bucket, &kms, cache, cell, kind, size_u64, holder, token)
             .await
             .map_err(js_err)?;
     Ok(BrowserCellHandle { cell: opened })
@@ -766,6 +866,13 @@ pub fn classify_key_js(key: &str) -> Result<String, JsValue> {
     serde_json::to_string(&classify_key(key)).map_err(js_err)
 }
 
+/// Returns the canonical `TENANT/CELL` base32 string for `cell_id` (review 514 #3268).
+#[wasm_bindgen(js_name = "canonicalCellId")]
+pub fn canonical_cell_id_js(cell_id: &str) -> Result<String, JsValue> {
+    let cell = parse_cell(cell_id)?;
+    Ok(cell.to_string())
+}
+
 /// Returns the authoritative R2 object key for `cell_id`'s `head` object (13-char padded base32).
 #[wasm_bindgen(js_name = "headKey")]
 pub fn head_key_js(cell_id: &str) -> Result<String, JsValue> {
@@ -781,6 +888,62 @@ pub fn inspect_head_js(cell_id: &str, bytes: &[u8]) -> Result<String, JsValue> {
     serde_json::to_string(&summary).map_err(js_err)
 }
 
+/// Verifies whether `wrapped_bytes` belongs to `cell_id`'s live (non-deleted, non-shredded) `head`
+/// (review 514 #3249).
+#[wasm_bindgen(js_name = "verifyHeadKek")]
+pub fn verify_head_kek_js(
+    cell_id: &str,
+    head_bytes: &[u8],
+    wrapped_bytes: &[u8],
+) -> Result<String, JsValue> {
+    let cell = parse_cell(cell_id)?;
+    let check = verify_head_kek(cell, head_bytes, wrapped_bytes).map_err(js_err)?;
+    serde_json::to_string(&check).map_err(js_err)
+}
+
+/// Validates a client-submitted `head` creation (`prev_bytes = None`) or CAS update
+/// (`prev_bytes = Some(...)`) server-side (review 514 #3249, #3251).
+#[wasm_bindgen(js_name = "validateHeadTransition")]
+pub fn validate_head_transition_js(
+    cell_id: &str,
+    prev_bytes: Option<Vec<u8>>,
+    next_bytes: &[u8],
+) -> Result<String, JsValue> {
+    let cell = parse_cell(cell_id)?;
+    let transition =
+        validate_head_transition(cell, prev_bytes.as_deref(), next_bytes).map_err(js_err)?;
+    serde_json::to_string(&transition).map_err(js_err)
+}
+
+/// Encodes `bucket_cell::gates::Gates::current()` for initializing fresh buckets (`formats` object;
+/// review 514 #3255).
+#[wasm_bindgen(js_name = "currentFormatsBytes")]
+pub fn current_formats_bytes_js() -> Uint8Array {
+    let bytes = gates::Gates::current().encode();
+    Uint8Array::from(bytes.as_slice())
+}
+
+/// Server-side gateway helper: materializes the parent version checkpoint at `(parent_cell,
+/// version_id)` so cross-tenant scoped callers can fork shared versions without checkpoint write
+/// permission on the parent cell (review 514 #3277).
+#[wasm_bindgen(js_name = "materializeSharedCheckpoint")]
+pub async fn materialize_shared_checkpoint_js(
+    bucket: BucketBridge,
+    master_keys_text: &str,
+    parent_cell: &str,
+    version_id: &str,
+    allow_unshared: bool,
+) -> Result<String, JsValue> {
+    let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
+    let master_keys = MasterKeys::parse(master_keys_text, "CLADEFS_MASTER_KEY").map_err(js_err)?;
+    let parent = parse_cell(parent_cell)?;
+    let vid = parse_version_id(version_id)?;
+    let res = materialize_shared_checkpoint(bucket, master_keys, parent, vid, allow_unshared)
+        .await
+        .map_err(js_err)?;
+    serde_json::to_string(&res).map_err(js_err)
+}
+
 /// Gateway helper: wraps a 32-byte `Cell KEK` using real `BucketKms` (`CLADEFS_MASTER_KEY`).
 #[wasm_bindgen(js_name = "kmsWrap")]
 pub async fn kms_wrap(
@@ -793,8 +956,9 @@ pub async fn kms_wrap(
     let master_keys = MasterKeys::parse(master_keys_text, "CLADEFS_MASTER_KEY").map_err(js_err)?;
     let tenant = base32_id::parse(tenant_base32)
         .ok_or_else(|| js_err(format!("invalid base32 tenant id {tenant_base32:?}")))?;
-    let raw: [u8; KEY_LEN] =
-        key_bytes.try_into().map_err(|_| js_err("KEK must be exactly 32 bytes"))?;
+    let raw = Zeroizing::new(
+        <[u8; KEY_LEN]>::try_from(key_bytes).map_err(|_| js_err("KEK must be exactly 32 bytes"))?,
+    );
     let secret = Secret::from_bytes(&raw);
     let kms = GatewayBucketKms::new(bucket, master_keys);
     let wrapped = kms.wrap_for_tenant(tenant, &secret).await.map_err(js_err)?;

@@ -10,15 +10,40 @@ export interface KeyClassification {
 	createOnly: boolean;
 	tenant?: string;
 	cell?: string;
+	defaultTenant: boolean;
+	segment?: number;
+	epoch?: number;
+	referenceChild?: string;
+	evidenceTenant?: string;
+}
+
+export interface HeadVersionSummary {
+	id: string;
+	at: number;
+	epoch: number;
+	shared: boolean;
+}
+
+export interface HeadAuthSummary {
+	cell: string;
+	deleted: boolean;
+	shredded: boolean;
+	forking: boolean;
+	promoting: boolean;
+	defaultTenant: boolean;
+	end: number;
+	versions: HeadVersionSummary[];
 }
 
 export interface ScopedTokenClaims {
 	/** Tenant ID in cladefs base32 short form (e.g. "2"). */
 	tenant: string;
-	/** Optional allowlist of cell IDs (`<tenant>/<cell>`). Undefined means all cells of `tenant`. */
+	/** Optional allowlist of own-tenant cell IDs (`<tenant>/<cell>`). Undefined means all cells of `tenant`. */
 	cells?: string[];
-	/** Allow reading (and KMS-unwrapping) shared base cells owned by other tenants. */
+	/** Allow reading (and KMS-unwrapping) shared base versions owned by other tenants. */
 	readPublicBases?: boolean;
+	/** Optional allowlist of foreign shared base cell IDs (`<tenant>/<cell>`) when `readPublicBases` is true. */
+	sharedBases?: string[];
 	/** Allow mutating operations (PUT objects, KMS wrap, fencing claims). */
 	write?: boolean;
 	/** Optional Unix epoch expiration in milliseconds. */
@@ -30,12 +55,31 @@ export interface AuthContext {
 	tenant: string | null;
 	cells: ReadonlySet<string> | null;
 	readPublicBases: boolean;
+	sharedBases: ReadonlySet<string> | null;
 	write: boolean;
 }
 
 export interface AuthEnv {
 	CLADEFS_GATEWAY_TOKEN?: string;
 	CLADEFS_SIGNING_SECRET?: string;
+}
+
+// Cladefs base32_id Crockford-like alphabet (digits + lowercase excluding i, l, o, u), 1..13 chars.
+const BASE32_ID_RE = /^[0-9a-hjkmnp-tv-z]{1,13}$/;
+
+export function normalizeShortId(id: string): string | null {
+	if (!BASE32_ID_RE.test(id)) return null;
+	const stripped = id.replace(/^0+/, "");
+	return stripped.length === 0 ? "0" : stripped;
+}
+
+export function normalizeCellId(cellId: string): string | null {
+	const parts = cellId.split("/");
+	if (parts.length !== 2) return null;
+	const tenant = normalizeShortId(parts[0]);
+	const cell = normalizeShortId(parts[1]);
+	if (!tenant || !cell) return null;
+	return `${tenant}/${cell}`;
 }
 
 function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -81,15 +125,113 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
 }
 
 /**
+ * Strictly validates and canonicalizes scoped token claims on both mint and verify so malformed
+ * claims can never broaden access (review 514 #3283).
+ */
+function parseAndValidateClaims(
+	raw: unknown,
+	nowMs?: number,
+): {
+	canonical: ScopedTokenClaims;
+	auth: AuthContext;
+} | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+
+	if (typeof obj.tenant !== "string") return null;
+	const tenant = normalizeShortId(obj.tenant);
+	if (!tenant) return null;
+
+	let cells: Set<string> | null = null;
+	let canonicalCells: string[] | undefined;
+	if (obj.cells !== undefined) {
+		if (!Array.isArray(obj.cells)) return null;
+		cells = new Set<string>();
+		canonicalCells = [];
+		for (const item of obj.cells) {
+			if (typeof item !== "string") return null;
+			const norm = normalizeCellId(item);
+			if (!norm) return null;
+			if (!cells.has(norm)) {
+				cells.add(norm);
+				canonicalCells.push(norm);
+			}
+		}
+	}
+
+	let sharedBases: Set<string> | null = null;
+	let canonicalSharedBases: string[] | undefined;
+	if (obj.sharedBases !== undefined) {
+		if (!Array.isArray(obj.sharedBases)) return null;
+		sharedBases = new Set<string>();
+		canonicalSharedBases = [];
+		for (const item of obj.sharedBases) {
+			if (typeof item !== "string") return null;
+			const norm = normalizeCellId(item);
+			if (!norm) return null;
+			if (!sharedBases.has(norm)) {
+				sharedBases.add(norm);
+				canonicalSharedBases.push(norm);
+			}
+		}
+	}
+
+	let readPublicBases = false;
+	if (obj.readPublicBases !== undefined) {
+		if (typeof obj.readPublicBases !== "boolean") return null;
+		readPublicBases = obj.readPublicBases;
+	}
+
+	let write = false;
+	if (obj.write !== undefined) {
+		if (typeof obj.write !== "boolean") return null;
+		write = obj.write;
+	}
+
+	let expMs: number | undefined;
+	if (obj.expMs !== undefined) {
+		if (typeof obj.expMs !== "number" || !Number.isFinite(obj.expMs) || obj.expMs < 0) {
+			return null;
+		}
+		if (nowMs !== undefined && nowMs > obj.expMs) return null;
+		expMs = obj.expMs;
+	}
+
+	const canonical: ScopedTokenClaims = {
+		tenant,
+		...(canonicalCells !== undefined ? { cells: canonicalCells } : {}),
+		...(readPublicBases ? { readPublicBases } : {}),
+		...(canonicalSharedBases !== undefined ? { sharedBases: canonicalSharedBases } : {}),
+		...(write ? { write } : {}),
+		...(expMs !== undefined ? { expMs } : {}),
+	};
+
+	const auth: AuthContext = {
+		admin: false,
+		tenant,
+		cells,
+		readPublicBases,
+		sharedBases,
+		write,
+	};
+
+	return { canonical, auth };
+}
+
+/**
  * Mints a signed, cell-scoped bearer token (`v1.<payload>.<sig>`) that a control plane (e.g.
  * Dockyard 7) hands to a browser `unkernel` session so the browser never holds admin or KMS master
- * credentials.
+ * credentials. Rejects malformed claims up front (review 514 #3283).
  */
 export async function mintScopedToken(
 	claims: ScopedTokenClaims,
 	signingSecret: string,
 ): Promise<string> {
-	const payload = toBase64Url(new TextEncoder().encode(JSON.stringify(claims)));
+	const validated = parseAndValidateClaims(claims);
+	if (!validated) {
+		throw new Error("invalid scoped token claims");
+	}
+	const payload = toBase64Url(new TextEncoder().encode(JSON.stringify(validated.canonical)));
 	const key = await importHmacKey(signingSecret);
 	const sig = new Uint8Array(
 		await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v1.${payload}`)),
@@ -121,28 +263,8 @@ async function verifyScopedToken(
 	} catch {
 		return null;
 	}
-	if (!raw || typeof raw !== "object") return null;
-	const claims = raw as Partial<ScopedTokenClaims>;
-	if (typeof claims.tenant !== "string" || claims.tenant.length === 0) return null;
-	if (claims.expMs !== undefined) {
-		if (
-			typeof claims.expMs !== "number" ||
-			!Number.isFinite(claims.expMs) ||
-			nowMs > claims.expMs
-		) {
-			return null;
-		}
-	}
-	const cells = Array.isArray(claims.cells)
-		? new Set(claims.cells.filter((c): c is string => typeof c === "string"))
-		: null;
-	return {
-		admin: false,
-		tenant: claims.tenant,
-		cells,
-		readPublicBases: Boolean(claims.readPublicBases),
-		write: Boolean(claims.write),
-	};
+	const validated = parseAndValidateClaims(raw, nowMs);
+	return validated ? validated.auth : null;
 }
 
 /** Authenticates an incoming HTTP request from its `Authorization: Bearer ...` header. */
@@ -166,6 +288,7 @@ export async function authenticate(
 			tenant: null,
 			cells: null,
 			readPublicBases: true,
+			sharedBases: null,
 			write: true,
 		};
 	}
@@ -177,19 +300,13 @@ export async function authenticate(
 	return null;
 }
 
-function normalizeShortId(id: string): string {
-	const stripped = id.replace(/^0+/, "");
-	return stripped.length === 0 ? "0" : stripped;
-}
-
-function normalizeCellId(cellId: string): string {
-	const parts = cellId.split("/");
-	if (parts.length !== 2) return cellId;
-	return `${normalizeShortId(parts[0])}/${normalizeShortId(parts[1])}`;
-}
-
-/** Checks whether `auth` may access a cell (`<tenant>/<cell>`) for read or write operations. */
-export function authorizeCell(
+/**
+ * Checks whether `auth` directly owns `cellId` (own tenant + `cells` allowlist, or admin).
+ * Never grants access to another tenant's cells — foreign shared bases MUST be verified against
+ * their authoritative R2 `head` via {@link authorizeForeignSharedRead} /
+ * {@link authorizeForeignSharedWrite} (review 514 #3248, #3250).
+ */
+export function authorizeOwnCell(
 	auth: AuthContext,
 	tenant: string,
 	cellId: string,
@@ -198,82 +315,134 @@ export function authorizeCell(
 	if (auth.admin) return true;
 	const normTenant = normalizeShortId(tenant);
 	const normCell = normalizeCellId(cellId);
-	const authTenant = auth.tenant ? normalizeShortId(auth.tenant) : null;
-	if (access === "write") {
-		if (!auth.write) return false;
-		if (authTenant !== normTenant) return false;
-		return auth.cells === null || auth.cells.has(normCell);
-	}
-	// Read access: own tenant/cell or shared base cells when readPublicBases is granted.
-	if (authTenant === normTenant) {
-		return auth.cells === null || auth.cells.has(normCell);
-	}
-	return auth.readPublicBases;
+	if (!normTenant || !normCell || !auth.tenant) return false;
+	if (access === "write" && !auth.write) return false;
+	if (auth.tenant !== normTenant) return false;
+	return auth.cells === null || auth.cells.has(normCell);
 }
 
 /**
- * Authorizes an object key access using `cladefs_wasm`'s authoritative {@link KeyClassification}.
- * Never exposes `kek`, `gc/*`, `hosts/*`, or unknown keys over HTTP, even for authenticated callers.
+ * Checks whether a token is even eligible to probe a foreign cell as a shared base before reading
+ * its R2 `head`.
  */
-export function authorizeObject(
+export function canProbeForeignSharedBase(auth: AuthContext, cellId: string): boolean {
+	if (auth.admin) return true;
+	if (!auth.readPublicBases) return false;
+	const normCell = normalizeCellId(cellId);
+	if (!normCell) return false;
+	return auth.sharedBases === null || auth.sharedBases.has(normCell);
+}
+
+/**
+ * Authorizes a foreign-tenant read of `cellId` (and optionally a specific classified object key)
+ * against the cell's authoritative R2 `head` (review 514 #3248).
+ *
+ * A foreign cell is readable ONLY if it is live (not deleted, shredded, forking, or promoting)
+ * AND either belongs to `DEFAULT_TENANT` or has at least one `shared: true` version — and for
+ * segment/extent/checkpoint/evidence keys, the object's segment must be reachable from a shared
+ * version (not private data written after the last shared version).
+ */
+export function authorizeForeignSharedRead(
 	auth: AuthContext,
-	key: string,
-	classified: KeyClassification,
-	access: "read" | "write" | "delete",
+	head: HeadAuthSummary | null,
+	classified?: KeyClassification,
 ): boolean {
-	if (access === "delete") {
-		// Browsers never delete cell data directly; GC handles reclamation safely.
-		return auth.admin && classified.browserReadable;
+	if (auth.admin) return true;
+	if (!head) return false;
+	if (!canProbeForeignSharedBase(auth, head.cell)) return false;
+	if (head.deleted || head.shredded || head.forking || head.promoting) return false;
+
+	const sharedVersions = head.versions.filter((v) => v.shared);
+	if (!head.defaultTenant && sharedVersions.length === 0) {
+		return false;
 	}
-	if (access === "read") {
-		if (!classified.browserReadable) return false;
-		if (!classified.tenant || !classified.cell) {
-			// Bucket-wide readable metadata (`formats`, `identity`, `buckets`).
-			return true;
-		}
-		return authorizeCell(auth, classified.tenant, classified.cell, "read");
+
+	if (!classified) return true;
+
+	// Never expose another tenant's private fork references to foreign readers.
+	if (classified.kind === "reference") {
+		return false;
 	}
-	// Write access.
-	if (!classified.browserWritable) return false;
-	if (!classified.tenant || !classified.cell) return false;
-	if (authorizeCell(auth, classified.tenant, classified.cell, "write")) {
+
+	if (classified.kind === "head") {
 		return true;
 	}
-	// Allow a tenant with `readPublicBases` + `write` to publish its own read-evidence object
-	// under a shared base cell: `tenants/<P>/cells/<C>/reads/<at>/<T>/<id>`.
-	if (classified.kind === "evidence" && auth.write && auth.readPublicBases && auth.tenant) {
-		const segments = key.split("/");
-		if (
-			segments.length === 8 &&
-			segments[4] === "reads" &&
-			normalizeShortId(segments[6]) === normalizeShortId(auth.tenant)
-		) {
-			return true;
-		}
+
+	if (head.defaultTenant) {
+		return true;
 	}
-	// Allow a tenant with `readPublicBases` + `write` to create its own O(1) fork reference
-	// under a shared base cell: `tenants/<P>/cells/<C>/refs/<at>/<ChildTenant>.<ChildCell>`.
-	if (classified.kind === "reference" && auth.write && auth.readPublicBases && auth.tenant) {
-		const segments = key.split("/");
-		if (segments.length === 7 && segments[4] === "refs") {
-			const childParts = segments[6].split(".");
-			if (childParts.length === 2) {
-				const childTenant = normalizeShortId(childParts[0]);
-				const childCell = normalizeShortId(childParts[1]);
-				return authorizeCell(auth, childTenant, `${childTenant}/${childCell}`, "write");
-			}
-		}
+
+	const maxSharedAt = sharedVersions.reduce((acc, v) => Math.max(acc, v.at), -1);
+	if (classified.kind === "evidence") {
+		return (
+			classified.segment !== undefined && sharedVersions.some((v) => v.at === classified.segment)
+		);
+	}
+	if (
+		classified.kind === "segment" ||
+		classified.kind === "extent" ||
+		classified.kind === "checkpoint"
+	) {
+		return classified.segment !== undefined && classified.segment <= maxSharedAt;
 	}
 	return false;
 }
 
-/** Authorizes a prefix listing request (`GET /v1/list?prefix=...`). */
-export function authorizeListPrefix(auth: AuthContext, prefix: string): boolean {
+/**
+ * Authorizes a foreign-tenant write of a `reference` or `evidence` object under a shared parent
+ * cell, verifying BOTH that the parent's R2 `head` exposes a shared (or default-tenant) version
+ * at the exact requested segment `at` AND that the submitting tenant/child obeys the caller's
+ * allowlist (review 514 #3250).
+ */
+export function authorizeForeignSharedWrite(
+	auth: AuthContext,
+	classified: KeyClassification,
+	parentHead: HeadAuthSummary | null,
+): boolean {
 	if (auth.admin) return true;
-	// Expect `tenants/<PaddedT>/cells/<PaddedC>/...`
-	const match = /^tenants\/([^/]+)\/cells\/([^/]+)\//.exec(prefix);
-	if (!match) return false;
+	if (!auth.write || !auth.readPublicBases || !auth.tenant) return false;
+	if (!parentHead || !classified.cell) return false;
+	if (!canProbeForeignSharedBase(auth, parentHead.cell)) return false;
+	if (parentHead.deleted || parentHead.shredded || parentHead.forking || parentHead.promoting) {
+		return false;
+	}
+	if (classified.segment === undefined) return false;
+
+	// Parent must actually have a version at `classified.segment` that is shared (or default tenant).
+	const matchingVersion = parentHead.versions.find(
+		(v) => v.at === classified.segment && (parentHead.defaultTenant || v.shared),
+	);
+	if (!matchingVersion) return false;
+
+	if (classified.kind === "evidence") {
+		// Submitting tenant in the evidence key must match the authenticated tenant.
+		return (
+			classified.evidenceTenant !== undefined &&
+			normalizeShortId(classified.evidenceTenant) === auth.tenant
+		);
+	}
+
+	if (classified.kind === "reference") {
+		if (!classified.referenceChild) return false;
+		const normChild = normalizeCellId(classified.referenceChild);
+		if (!normChild) return false;
+		const [childTenant] = normChild.split("/");
+		return authorizeOwnCell(auth, childTenant, normChild, "write");
+	}
+
+	return false;
+}
+
+/** Parses `tenants/<PaddedT>/cells/<PaddedC>/...` prefix for listing authorization. */
+export function parseListPrefixCell(prefix: string): {
+	tenant: string;
+	cellId: string;
+	subpath: string;
+} | null {
+	const match = /^tenants\/([^/]+)\/cells\/([^/]+)\/(.*)$/.exec(prefix);
+	if (!match) return null;
 	const tenant = normalizeShortId(match[1]);
 	const cell = normalizeShortId(match[2]);
-	return authorizeCell(auth, tenant, `${tenant}/${cell}`, "read");
+	if (!tenant || !cell) return null;
+	return { tenant, cellId: `${tenant}/${cell}`, subpath: match[3] };
 }

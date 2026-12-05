@@ -71,7 +71,8 @@ fn browser_and_native_disk_cell_interoperate_with_fencing_and_prefetch() {
 
     // Cut a shared base version so tenant 7 can fork it.
     let ver = block_on(base.make_version(None)).unwrap();
-    block_on(base.share_version(ver.raw_id, true)).unwrap();
+    let ver_id = ver.raw_id_u64();
+    block_on(base.share_version(ver_id, true)).unwrap();
     block_on(base.close()).unwrap();
 
     // 2. Open the base version read-only on a fresh cold cache (zero head writes) and verify bytes.
@@ -81,7 +82,7 @@ fn browser_and_native_disk_cell_interoperate_with_fencing_and_prefetch() {
         &gw_kms,
         ro_cache,
         base_cell,
-        Some(ver.raw_id),
+        Some(ver_id),
         Some(7),
     ))
     .unwrap();
@@ -103,7 +104,7 @@ fn browser_and_native_disk_cell_interoperate_with_fencing_and_prefetch() {
 
     // 3. Fork the shared base version for tenant 7 in O(1), open writable, prefetch boot order.
     let fork_summary = block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
-        &bucket, &gw_kms, base_cell, ver.raw_id, fork_cell,
+        &bucket, &gw_kms, base_cell, ver_id, fork_cell,
     ))
     .unwrap();
     assert_eq!(fork_summary.kind, Some("disk"));
@@ -239,12 +240,13 @@ fn memory_cell_kernel_snapshot_save_version_fork_and_restore() {
     assert_eq!(saved.ram_offset, 2 * 4096);
 
     let ver = block_on(base.make_version(None)).unwrap();
-    block_on(base.share_version(ver.raw_id, true)).unwrap();
+    let ver_id = ver.raw_id_u64();
+    block_on(base.share_version(ver_id, true)).unwrap();
     block_on(base.close()).unwrap();
 
     // Fork the base memory snapshot for tenant 9 in O(1) and restore in a new browser tab.
     block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
-        &bucket, &gw_kms, base_mem, ver.raw_id, child_mem,
+        &bucket, &gw_kms, base_mem, ver_id, child_mem,
     ))
     .unwrap();
 
@@ -284,7 +286,7 @@ fn memory_cell_kernel_snapshot_save_version_fork_and_restore() {
         &gw_kms,
         Arc::new(MemoryPartCache::new(16 << 20)),
         base_mem,
-        Some(ver.raw_id),
+        Some(ver_id),
         None,
     ))
     .unwrap();
@@ -336,4 +338,209 @@ fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
     let seg_key = layout::segment(cell, 0, 1);
     block_on(bucket.put(&seg_key, vec![1, 2, 3].into(), PutMode::Create)).unwrap();
     assert!(block_on(bucket.put(&seg_key, vec![4, 5, 6].into(), PutMode::Create)).is_err());
+}
+
+#[test]
+fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_device_contracts() {
+    use cladefs_wasm::{PartCache as _, validate_head_transition, verify_head_kek};
+    use storage_device::{Device as _, WriteFlags, WriteOptions};
+
+    let (bucket, master) = init_bucket();
+    let gw_kms = GatewayBucketKms::new(bucket.clone(), master);
+
+    // 1. Default-tenant fork succeeds WITHOUT explicit `shared: true` (#3273).
+    let default_base = CellId { tenant: layout::DEFAULT_TENANT, id: (1u64 << 48) | 50 };
+    let tenant_fork = CellId { tenant: 42, id: (1u64 << 48) | 51 };
+    let base = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        default_base,
+        Kind::Disk,
+        64 * 1024,
+        10,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        base.write(0, &vec![0xABu8; 4096]).await.unwrap();
+        base.flush().await.unwrap();
+    });
+    let ver = block_on(base.make_version(None)).unwrap();
+    // Note: intentionally NOT calling `base.share_version(..., true)`.
+    block_on(base.close()).unwrap();
+
+    block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
+        &bucket,
+        &gw_kms,
+        default_base,
+        ver.raw_id_u64(),
+        tenant_fork,
+    ))
+    .unwrap();
+
+    // 2. Active Linux fast WAL refuses browser takeover BEFORE mutating head (#3253).
+    let wal_cell = CellId { tenant: 42, id: (1u64 << 48) | 52 };
+    let c = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        wal_cell,
+        Kind::Disk,
+        64 * 1024,
+        20,
+        1,
+    ))
+    .unwrap();
+    block_on(c.close()).unwrap();
+    // Simulate Linux activating a fast WAL on `wal_cell`'s head.
+    let mut head_val = block_on(bucket_cell::head::get(&*bucket, wal_cell)).unwrap().unwrap();
+    let orig_epoch = head_val.epoch;
+    head_val.fast_wal = Some(layout::FastWal {
+        fsync: layout::Fsync::FastWal,
+        active: Some(layout::ActiveWal {
+            epoch: orig_epoch,
+            bucket: "s3://zonal-wal-bucket".into(),
+        }),
+    });
+    let (_, raw_wal_head) = head_val.encode_for_storage(4).unwrap();
+    block_on(bucket.put(&layout::head(wal_cell), raw_wal_head.into(), PutMode::Overwrite)).unwrap();
+
+    assert!(
+        block_on(CladefsCell::open_writable(
+            bucket.clone(),
+            &gw_kms,
+            Arc::new(MemoryPartCache::new(16 << 20)),
+            wal_cell,
+            Kind::Disk,
+            21,
+            2,
+        ))
+        .is_err(),
+        "active Linux fast WAL must block browser takeover"
+    );
+    let head_after = block_on(bucket_cell::head::get(&*bucket, wal_cell)).unwrap().unwrap();
+    assert_eq!(head_after.epoch, orig_epoch, "head must remain untouched after fast-WAL refusal");
+
+    // 3. Read-only open rejects deleted and shredded cells before unwrapping keys (#3287).
+    let del_cell = CellId { tenant: 42, id: (1u64 << 48) | 53 };
+    let dc = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        del_cell,
+        Kind::Disk,
+        64 * 1024,
+        30,
+        1,
+    ))
+    .unwrap();
+    block_on(dc.close()).unwrap();
+    let mut del_head = block_on(bucket_cell::head::get(&*bucket, del_cell)).unwrap().unwrap();
+    del_head.epoch = bucket_cell::layout::Head::FINAL;
+    del_head.token = u64::MAX;
+    del_head.versions.clear();
+    let (_, raw_del) = del_head.encode_for_storage(4).unwrap();
+    block_on(bucket.put(&layout::head(del_cell), raw_del.into(), PutMode::Overwrite)).unwrap();
+    assert!(
+        block_on(CladefsCell::open_read_only(
+            bucket.clone(),
+            &gw_kms,
+            Arc::new(MemoryPartCache::new(16 << 20)),
+            del_cell,
+            None,
+            None,
+        ))
+        .is_err(),
+        "deleted cell must not open read-only"
+    );
+
+    // 4. BucketExtentDevice rejects rewriting sealed extents and honors PRE_BARRIER (#3267),
+    //    and rejects tampered cached parts via frame authentication (#3258).
+    let dev_cell = CellId { tenant: 42, id: (1u64 << 48) | 54 };
+    let cache = Arc::new(MemoryPartCache::new(16 << 20));
+    let opened = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        cache.clone(),
+        dev_cell,
+        Kind::Disk,
+        64 * 1024,
+        40,
+        1,
+    ))
+    .unwrap();
+    let dev = opened.device();
+    let ext1 = ExtentId::new(dev_cell.id, 1000);
+    let ext2 = ExtentId::new(dev_cell.id, 1001);
+    block_on(async {
+        dev.write_slices_with_opts(ext1, 0, &[&[0x11u8; 4096]], WriteOptions::default())
+            .await
+            .unwrap();
+        // PRE_BARRIER seals ext1 so further writes to ext1 are rejected!
+        dev.write_slices_with_opts(
+            ext2,
+            0,
+            &[&[0x22u8; 4096]],
+            WriteOptions { flags: WriteFlags::PRE_BARRIER, ..WriteOptions::default() },
+        )
+        .await
+        .unwrap();
+        assert!(
+            dev.write_slices_with_opts(ext1, 0, &[&[0x33u8; 4096]], WriteOptions::default())
+                .await
+                .is_err(),
+            "PRE_BARRIER must seal prior open extents against rewrite"
+        );
+        dev.flush().await.unwrap();
+        // Committed extent ext2 must also reject rewrite!
+        assert!(
+            dev.write_slices_with_opts(ext2, 0, &[&[0x44u8; 4096]], WriteOptions::default())
+                .await
+                .is_err(),
+            "committed extent must reject rewrite"
+        );
+        // Tamper the cached sealed part in MemoryPartCache -> read must NOT return tampered bytes!
+        let seg_key = dev.state_snapshot().extents.get(&ext2).unwrap().key.to_string();
+        cache.put_part(&seg_key, 0, vec![0xDEu8; 4096]).await;
+        let mut buf = dev.allocate_buffer(4096).await;
+        dev.read(ext2, 0, buf.as_mut()).await.unwrap();
+        assert_eq!(
+            buf.as_slice(),
+            &[0x22u8; 4096],
+            "tampered cache part must fail auth & re-fetch"
+        );
+    });
+    block_on(opened.close()).unwrap();
+
+    // 5. Gateway verify_head_kek and validate_head_transition checks (#3249, #3251).
+    let raw_head = block_on(bucket.get(&layout::head(dev_cell))).unwrap().bytes;
+    let decoded_head = bucket_cell::layout::Head::decode(dev_cell, &raw_head).unwrap();
+    let real_kek = &decoded_head.keks[0].wrapped.0;
+    let ok_check = verify_head_kek(dev_cell, &raw_head, real_kek).unwrap();
+    assert!(ok_check.present && !ok_check.deleted && !ok_check.shredded);
+    let bad_check = verify_head_kek(dev_cell, &raw_head, b"wrong-wrapped-kek").unwrap();
+    assert!(!bad_check.present);
+    // Reject regressed token transition.
+    let mut regressed = decoded_head.clone();
+    regressed.token = 0;
+    let (_, regressed_raw) = regressed.encode_for_storage(4).unwrap();
+    assert!(validate_head_transition(dev_cell, Some(&raw_head), &regressed_raw).is_err());
+
+    // 6. Unaligned create_and_open fails up front without leaving a head behind (#3291).
+    let bad_cell = CellId { tenant: 42, id: (1u64 << 48) | 55 };
+    assert!(
+        block_on(CladefsCell::create_and_open(
+            bucket.clone(),
+            &gw_kms,
+            Arc::new(MemoryPartCache::new(16 << 20)),
+            bad_cell,
+            Kind::Disk,
+            1234, // not 4096-aligned!
+            50,
+            1,
+        ))
+        .is_err()
+    );
+    assert!(block_on(bucket_cell::head::get(&*bucket, bad_cell)).unwrap().is_none());
 }

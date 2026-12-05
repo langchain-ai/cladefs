@@ -13,15 +13,26 @@ import {
 import type { GatewayBucketClient } from "./gateway-client.ts";
 import {
 	FencedError,
+	UNKERNEL_BLK_F_DISCARD,
+	UNKERNEL_BLK_F_FLUSH,
+	UNKERNEL_BLK_F_RO,
+	UNKERNEL_BLK_F_WRITE_ZEROES,
 	isFencedErrorMessage,
 	type CellInfo,
+	type DiskSnapshotState,
 	type HeadSummary,
+	type KernelSnapshotInfo,
+	type LoadedKernelSnapshot,
 	type PartCacheBridge,
 	type PrefetchPlan,
 	type PrefetchStats,
 	type UnkernelBlockDevice,
 	type VersionInfo,
 } from "./types.ts";
+
+const MAX_WASM_IO_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_PREFETCH_MAX_BATCH_BYTES = 24 * 1024 * 1024;
+const MAX_GATEWAY_BATCH_BYTES = 32 * 1024 * 1024;
 
 export interface OpenCellCommonOptions {
 	gateway: GatewayBucketClient;
@@ -64,15 +75,21 @@ export interface ReadOnlyCellOptions extends OpenCellCommonOptions {
 function randomU64Decimal(): string {
 	const buf = new Uint32Array(2);
 	crypto.getRandomValues(buf);
-	// Avoid 0 (reserved as unheld).
 	const val = (BigInt(buf[0]) << 32n) | BigInt(buf[1]);
 	return (val === 0n ? 1n : val).toString();
+}
+
+interface FlushWaiter {
+	after: number;
+	resolve: () => void;
+	reject: (err: unknown) => void;
 }
 
 /**
  * Browser-native `unkernel` `BlockDevice` speaking real `cladefs` `Kind::Disk` / `Kind::Memory`
  * cells over `cladefs-gateway`, with OPFS persistent part caching, batched boot-order prefetch,
- * and clean browser ↔ browser / browser ↔ Linux `cladefsd` writer fencing.
+ * `unkernel` scatter/gather I/O + durability + snapshot hooks (review 514 #3259, #3286), and
+ * clean browser ↔ browser / browser ↔ Linux `cladefsd` writer fencing.
  */
 export class CladefsBlockDevice implements UnkernelBlockDevice {
 	readonly #handle: BrowserCellHandle;
@@ -81,12 +98,22 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 	readonly #holder?: string;
 	readonly #token?: string;
 	readonly #onFenced?: (err: FencedError) => void;
+	readonly persistent = true;
 	#heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	#fencedLocally = false;
 	#closed = false;
+	#size: number;
+	#writeGen = 0;
+	#flushSeq = 0;
+	#completedFlushSeq = 0;
+	#activeFlushSeq = 0;
+	#activeFlush: Promise<void> | null = null;
+	#flushWaiters: FlushWaiter[] = [];
+	#lastStamp?: string;
 
 	private constructor(
 		handle: BrowserCellHandle,
+		initialSize: number,
 		gateway: GatewayBucketClient,
 		cellId: string,
 		holder?: string,
@@ -95,6 +122,7 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		onFenced?: (err: FencedError) => void,
 	) {
 		this.#handle = handle;
+		this.#size = initialSize;
 		this.#gateway = gateway;
 		this.#cellId = cellId;
 		this.#holder = holder;
@@ -113,26 +141,43 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		await ensureWasm(options.wasmModule);
 		const holder = options.holder ?? randomU64Decimal();
 		let token = options.token;
+		let reservedHere = false;
 		if (!token) {
 			const claim = await options.gateway.claimCell(options.cellId, holder, {
 				softTtlMs: options.softTtlMs,
 				force: options.forceClaim,
 			});
 			token = claim.token;
+			reservedHere = true;
 		}
-		const handle = await createCell(
-			options.gateway,
-			options.gateway,
-			options.cache,
-			options.cellId,
-			options.kind ?? "disk",
-			options.size,
-			holder,
-			token,
-			options.l1CacheBytes,
-		);
+		let handle: BrowserCellHandle;
+		try {
+			handle = await createCell(
+				options.gateway,
+				options.gateway,
+				options.cache,
+				options.cellId,
+				options.kind ?? "disk",
+				options.size,
+				holder,
+				token,
+				options.l1CacheBytes,
+			);
+		} catch (err: unknown) {
+			// Failed create must never fence a healthy current writer; release our provisional
+			// reservation cleanly (review 514 #3278).
+			if (reservedHere) {
+				await options.gateway.releaseCell(options.cellId, holder, token).catch(() => {});
+			}
+			throw err;
+		}
+		await options.gateway.activateCell(options.cellId, holder, token, {
+			softTtlMs: options.softTtlMs,
+		});
+		const initialSize = await handle.size();
 		return new CladefsBlockDevice(
 			handle,
+			initialSize,
 			options.gateway,
 			options.cellId,
 			holder,
@@ -147,25 +192,42 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		await ensureWasm(options.wasmModule);
 		const holder = options.holder ?? randomU64Decimal();
 		let token = options.token;
+		let reservedHere = false;
 		if (!token) {
 			const claim = await options.gateway.claimCell(options.cellId, holder, {
 				softTtlMs: options.softTtlMs,
 				force: options.forceClaim,
 			});
 			token = claim.token;
+			reservedHere = true;
 		}
-		const handle = await openCell(
-			options.gateway,
-			options.gateway,
-			options.cache,
-			options.cellId,
-			options.kind ?? "disk",
-			holder,
-			token,
-			options.l1CacheBytes,
-		);
+		let handle: BrowserCellHandle;
+		try {
+			handle = await openCell(
+				options.gateway,
+				options.gateway,
+				options.cache,
+				options.cellId,
+				options.kind ?? "disk",
+				holder,
+				token,
+				options.l1CacheBytes,
+			);
+		} catch (err: unknown) {
+			// Failed open must never fence a healthy current writer; clear our provisional
+			// reservation cleanly (review 514 #3278).
+			if (reservedHere) {
+				await options.gateway.releaseCell(options.cellId, holder, token).catch(() => {});
+			}
+			throw err;
+		}
+		await options.gateway.activateCell(options.cellId, holder, token, {
+			softTtlMs: options.softTtlMs,
+		});
+		const initialSize = await handle.size();
 		return new CladefsBlockDevice(
 			handle,
+			initialSize,
 			options.gateway,
 			options.cellId,
 			holder,
@@ -187,10 +249,15 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 			options.evidenceTenant,
 			options.l1CacheBytes,
 		);
-		return new CladefsBlockDevice(handle, options.gateway, options.cellId);
+		const initialSize = await handle.size();
+		return new CladefsBlockDevice(handle, initialSize, options.gateway, options.cellId);
 	}
 
-	/** Forks `parentCellId`'s `versionId` into a new `childCellId` in O(1) without copying data. */
+	/**
+	 * Forks `parentCellId`'s `versionId` into a new `childCellId` in O(1) without copying data.
+	 * Materializes any missing parent version checkpoint server-side via the gateway first so
+	 * cross-tenant scoped callers can fork shared Linux versions seamlessly (review 514 #3277).
+	 */
 	static async forkVersion(options: {
 		gateway: GatewayBucketClient;
 		parentCellId: string;
@@ -199,6 +266,7 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		wasmModule?: Parameters<typeof ensureWasm>[0];
 	}): Promise<HeadSummary> {
 		await ensureWasm(options.wasmModule);
+		await options.gateway.materializeCheckpoint(options.parentCellId, options.versionId);
 		const raw = await forkVersion(
 			options.gateway,
 			options.gateway,
@@ -221,6 +289,21 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		return this.#token;
 	}
 
+	/** Numeric logical disk size in bytes (required by `unkernel` `BlockHost` probe: `BigInt(d.size)`). */
+	get size(): number {
+		return this.#size;
+	}
+
+	/** `unkernel` kwblk feature flags (`F_FLUSH | F_DISCARD | F_WRITE_ZEROES [| F_RO]`). */
+	get flags(): number {
+		return (
+			(this.readOnly ? UNKERNEL_BLK_F_RO : 0) |
+			UNKERNEL_BLK_F_FLUSH |
+			UNKERNEL_BLK_F_DISCARD |
+			UNKERNEL_BLK_F_WRITE_ZEROES
+		);
+	}
+
 	get blockSize(): number {
 		return this.#handle.blockSize();
 	}
@@ -233,9 +316,39 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		return this.#fencedLocally || this.#handle.isFenced();
 	}
 
-	/** Exposes the underlying WASM handle for specialized wrappers such as `CladefsMemoryCell`. */
+	get isClosed(): boolean {
+		return this.#closed;
+	}
+
+	get flushSeq(): number {
+		return this.#flushSeq;
+	}
+
+	get saving(): Promise<void> | null {
+		return this.#activeFlush;
+	}
+
+	/** Exposes the underlying WASM handle for diagnostics. */
 	get rawHandle(): BrowserCellHandle {
 		return this.#handle;
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) {
+			throw new Error(`cell ${this.#cellId} is closed`);
+		}
+	}
+
+	#assertWritableAndUnfenced(): void {
+		this.#assertOpen();
+		if (this.#fencedLocally || this.#handle.isFenced()) {
+			throw new FencedError(
+				this.#cellId,
+				`cell ${this.#cellId} is fenced`,
+				this.#holder,
+				this.#token,
+			);
+		}
 	}
 
 	#wrapError(err: unknown): Error {
@@ -282,49 +395,121 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 	}
 
 	async info(): Promise<CellInfo> {
+		this.#assertOpen();
 		const raw = await this.#handle.info();
 		const parsed = JSON.parse(raw) as CellInfo;
+		this.#size = parsed.size;
 		if (this.#fencedLocally) parsed.fenced = true;
 		return parsed;
 	}
 
-	async size(): Promise<number> {
-		return this.#handle.size();
+	/** Async query for the current logical size in bytes. */
+	async getSize(): Promise<number> {
+		this.#assertOpen();
+		const sz = await this.#handle.size();
+		this.#size = sz;
+		return sz;
 	}
 
-	async read(offset: number, length: number): Promise<Uint8Array> {
+	/**
+	 * Vendored `unkernel` `BlockDevice.read(off, views)`: fills every `Uint8Array` view in order
+	 * starting at byte offset `off` (zero-filling any bytes past EOF; review 514 #3259).
+	 */
+	async read(off: number, views: Uint8Array[]): Promise<void> {
+		this.#assertOpen();
+		let total = 0;
+		for (const v of views) total += v.byteLength;
+		if (total === 0) return;
+
+		let cursor = off;
+		let viewIdx = 0;
+		let viewOff = 0;
+		let remaining = total;
 		try {
-			return await this.#handle.read(offset, length);
+			while (remaining > 0) {
+				const step = Math.min(remaining, MAX_WASM_IO_CHUNK_BYTES);
+				const chunk = await this.#handle.read(cursor, step);
+				let chunkPos = 0;
+				let filled = 0;
+				while (filled < step && viewIdx < views.length) {
+					const view = views[viewIdx];
+					const availInView = view.byteLength - viewOff;
+					const take = Math.min(availInView, step - filled);
+					if (chunkPos < chunk.byteLength) {
+						const copyLen = Math.min(take, chunk.byteLength - chunkPos);
+						view.set(chunk.subarray(chunkPos, chunkPos + copyLen), viewOff);
+						if (copyLen < take) {
+							view.fill(0, viewOff + copyLen, viewOff + take);
+						}
+						chunkPos += copyLen;
+					} else {
+						view.fill(0, viewOff, viewOff + take);
+					}
+					viewOff += take;
+					filled += take;
+					if (viewOff === view.byteLength) {
+						viewIdx++;
+						viewOff = 0;
+					}
+				}
+				cursor += step;
+				remaining -= step;
+			}
 		} catch (err: unknown) {
 			throw this.#wrapError(err);
 		}
 	}
 
-	async write(offset: number, data: Uint8Array): Promise<void> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
+	/** Convenience single-buffer read helper. */
+	async readBytes(offset: number, length: number): Promise<Uint8Array> {
+		this.#assertOpen();
+		if (length <= MAX_WASM_IO_CHUNK_BYTES) {
+			try {
+				return await this.#handle.read(offset, length);
+			} catch (err: unknown) {
+				throw this.#wrapError(err);
+			}
 		}
+		const out = new Uint8Array(length);
+		await this.read(offset, [out]);
+		return out;
+	}
+
+	/**
+	 * Vendored `unkernel` `BlockDevice.write(off, views)`: writes all scatter/gather views
+	 * contiguously starting at byte offset `off` (review 514 #3259).
+	 */
+	async write(off: number, views: Uint8Array[]): Promise<void> {
+		this.#assertWritableAndUnfenced();
+		let total = 0;
+		for (const v of views) total += v.byteLength;
+		if (total === 0) return;
+
+		this.#writeGen++;
+		let cursor = off;
 		try {
-			await this.#handle.write(offset, data);
+			for (const view of views) {
+				let pos = 0;
+				while (pos < view.byteLength) {
+					const step = Math.min(view.byteLength - pos, MAX_WASM_IO_CHUNK_BYTES);
+					await this.#handle.write(cursor, view.subarray(pos, pos + step));
+					cursor += step;
+					pos += step;
+				}
+			}
 		} catch (err: unknown) {
 			throw this.#wrapError(err);
 		}
+	}
+
+	/** Convenience single-buffer write helper. */
+	async writeBytes(offset: number, data: Uint8Array): Promise<void> {
+		await this.write(offset, [data]);
 	}
 
 	async discard(offset: number, length: number): Promise<void> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
-		}
+		this.#assertWritableAndUnfenced();
+		this.#writeGen++;
 		try {
 			await this.#handle.discard(offset, length);
 		} catch (err: unknown) {
@@ -333,14 +518,8 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 	}
 
 	async writeZeroes(offset: number, length: number): Promise<void> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
-		}
+		this.#assertWritableAndUnfenced();
+		this.#writeGen++;
 		try {
 			await this.#handle.writeZeroes(offset, length);
 		} catch (err: unknown) {
@@ -349,23 +528,73 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 	}
 
 	async resize(size: number): Promise<void> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
-		}
+		this.#assertWritableAndUnfenced();
+		this.#writeGen++;
 		try {
 			await this.#handle.resize(size);
+			this.#size = size;
 		} catch (err: unknown) {
 			throw this.#wrapError(err);
 		}
 	}
 
 	async flush(): Promise<void> {
-		if (this.#fencedLocally) {
+		this.#assertWritableAndUnfenced();
+		const seq = ++this.#flushSeq;
+		const run = (async () => {
+			try {
+				await this.#handle.flush();
+				this.#completedFlushSeq = Math.max(this.#completedFlushSeq, seq);
+				this.#lastStamp = `${this.#size}:${this.#writeGen}:${this.#completedFlushSeq}`;
+				const remaining: FlushWaiter[] = [];
+				for (const waiter of this.#flushWaiters) {
+					if (this.#completedFlushSeq > waiter.after) {
+						waiter.resolve();
+					} else {
+						remaining.push(waiter);
+					}
+				}
+				this.#flushWaiters = remaining;
+			} catch (err: unknown) {
+				const wrapped = this.#wrapError(err);
+				const remaining: FlushWaiter[] = [];
+				for (const waiter of this.#flushWaiters) {
+					if (seq > waiter.after) {
+						waiter.reject(wrapped);
+					} else {
+						remaining.push(waiter);
+					}
+				}
+				this.#flushWaiters = remaining;
+				throw wrapped;
+			} finally {
+				if (this.#activeFlushSeq === seq) {
+					this.#activeFlush = null;
+				}
+			}
+		})();
+		this.#activeFlushSeq = seq;
+		this.#activeFlush = run;
+		await run;
+	}
+
+	/**
+	 * Vendored `unkernel` durability hook (`Kernel.requestSync()`): resolves once a flush issued
+	 * after `after` has completed durably (review 514 #3286).
+	 */
+	whenFlushed(after: number): Promise<void> {
+		if (this.#completedFlushSeq > after) {
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			this.#flushWaiters.push({ after, resolve, reject });
+		});
+	}
+
+	/** Vendored `unkernel` snapshot hook: returns this disk's stable identity and write generation (review 514 #3286). */
+	snapshotState(): DiskSnapshotState {
+		this.#assertOpen();
+		if (this.isFenced) {
 			throw new FencedError(
 				this.#cellId,
 				`cell ${this.#cellId} is fenced`,
@@ -373,22 +602,34 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 				this.#token,
 			);
 		}
-		try {
-			await this.#handle.flush();
-		} catch (err: unknown) {
-			throw this.#wrapError(err);
+		return {
+			name: this.#cellId,
+			identity: `cladefs:${this.#cellId}`,
+			gen: this.#writeGen,
+			...(this.#lastStamp ? { stamp: this.#lastStamp } : {}),
+		};
+	}
+
+	/**
+	 * Vendored `unkernel` snapshot hook (`Kernel.snapshot()`): synchronously captures the current
+	 * write generation, advances the next generation, and flushes durably (review 514 #3286).
+	 */
+	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
+		const state = this.snapshotState();
+		if (this.readOnly) {
+			return { state, done: Promise.resolve() };
 		}
+		this.#writeGen++;
+		const done = this.flush().then(() => {
+			if (this.#lastStamp) {
+				state.stamp = this.#lastStamp;
+			}
+		});
+		return { state, done };
 	}
 
 	async makeVersion(keepLast?: number): Promise<VersionInfo> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
-		}
+		this.#assertWritableAndUnfenced();
 		try {
 			const raw = await this.#handle.makeVersion(keepLast);
 			return JSON.parse(raw) as VersionInfo;
@@ -398,16 +639,90 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 	}
 
 	async shareVersion(versionId: string, shared: boolean): Promise<void> {
-		if (this.#fencedLocally) {
-			throw new FencedError(
-				this.#cellId,
-				`cell ${this.#cellId} is fenced`,
-				this.#holder,
-				this.#token,
-			);
-		}
+		this.#assertWritableAndUnfenced();
 		try {
 			await this.#handle.shareVersion(versionId, shared);
+		} catch (err: unknown) {
+			throw this.#wrapError(err);
+		}
+	}
+
+	/** Routed `Kind::Memory` snapshot primitives enforcing closed + local fence checks (review 514 #3292). */
+	async beginKernelSnapshot(metadataJson: string, ramLen: number): Promise<KernelSnapshotInfo> {
+		this.#assertWritableAndUnfenced();
+		try {
+			const raw = await this.#handle.beginKernelSnapshot(metadataJson, ramLen);
+			return JSON.parse(raw) as KernelSnapshotInfo;
+		} catch (err: unknown) {
+			throw this.#wrapError(err);
+		}
+	}
+
+	async writeSnapshotChunk(guestRamOffset: number, chunk: Uint8Array): Promise<void> {
+		this.#assertWritableAndUnfenced();
+		try {
+			await this.#handle.writeSnapshotChunk(guestRamOffset, chunk);
+		} catch (err: unknown) {
+			throw this.#wrapError(err);
+		}
+	}
+
+	async commitKernelSnapshot(): Promise<KernelSnapshotInfo> {
+		this.#assertWritableAndUnfenced();
+		try {
+			const raw = await this.#handle.commitKernelSnapshot();
+			this.#size = await this.#handle.size();
+			this.#writeGen++;
+			return JSON.parse(raw) as KernelSnapshotInfo;
+		} catch (err: unknown) {
+			throw this.#wrapError(err);
+		}
+	}
+
+	async abortKernelSnapshot(): Promise<void> {
+		if (this.#closed) return;
+		try {
+			await this.#handle.abortKernelSnapshot();
+		} catch {
+			// Best-effort rollback.
+		}
+	}
+
+	async loadKernelSnapshot<TMeta = unknown>(): Promise<LoadedKernelSnapshot<TMeta>> {
+		this.#assertOpen();
+		try {
+			const raw = await this.#handle.loadKernelSnapshot();
+			const parsed = JSON.parse(raw) as { info: KernelSnapshotInfo; metadataJson: string };
+			return {
+				info: parsed.info,
+				metadataJson: parsed.metadataJson,
+				metadata: JSON.parse(parsed.metadataJson) as TMeta,
+			};
+		} catch (err: unknown) {
+			throw this.#wrapError(err);
+		}
+	}
+
+	async readSnapshotRam(
+		info: KernelSnapshotInfo,
+		guestRamOffset: number,
+		length: number,
+	): Promise<Uint8Array> {
+		this.#assertOpen();
+		const infoJson = JSON.stringify(info);
+		try {
+			if (length <= MAX_WASM_IO_CHUNK_BYTES) {
+				return await this.#handle.readSnapshotRam(infoJson, guestRamOffset, length);
+			}
+			const out = new Uint8Array(length);
+			let pos = 0;
+			while (pos < length) {
+				const step = Math.min(length - pos, MAX_WASM_IO_CHUNK_BYTES);
+				const chunk = await this.#handle.readSnapshotRam(infoJson, guestRamOffset + pos, step);
+				out.set(chunk, pos);
+				pos += step;
+			}
+			return out;
 		} catch (err: unknown) {
 			throw this.#wrapError(err);
 		}
@@ -420,6 +735,7 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 		epoch: number;
 		tenant: string;
 	}): Promise<PrefetchPlan> {
+		this.#assertOpen();
 		const raw = await this.#handle.planBootPrefetch(
 			originOverride?.parentCellId,
 			originOverride?.at,
@@ -431,10 +747,12 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 
 	/**
 	 * Executes boot-order prefetch using `POST /v1/batch` (with gateway-side range coalescing),
-	 * authenticating every fetched part inside WASM before storing it in L1 RAM and L2 OPFS caches.
+	 * partitioning chunks by BOTH item count AND cumulative stored bytes (review 514 #3265) and
+	 * authenticating every fetched part inside WASM before storing it in L1/L2 caches.
 	 */
 	async prefetchBootOrder(options?: {
 		maxBatchItems?: number;
+		maxBatchBytes?: number;
 		originOverride?: {
 			parentCellId: string;
 			at: number;
@@ -442,14 +760,31 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 			tenant: string;
 		};
 	}): Promise<PrefetchStats> {
+		this.#assertOpen();
 		const plan = await this.planBootPrefetch(options?.originOverride);
-		const chunkSize = Math.max(1, Math.min(128, options?.maxBatchItems ?? 64));
+		const maxItems = Math.max(1, Math.min(128, options?.maxBatchItems ?? 64));
+		const maxBytes = Math.max(
+			1,
+			Math.min(MAX_GATEWAY_BATCH_BYTES, options?.maxBatchBytes ?? DEFAULT_PREFETCH_MAX_BATCH_BYTES),
+		);
 		let fetchedParts = 0;
 		let fetchedBytes = 0;
 		let batchRequests = 0;
 
-		for (let i = 0; i < plan.items.length; i += chunkSize) {
-			const chunk = plan.items.slice(i, i + chunkSize);
+		let idx = 0;
+		while (idx < plan.items.length) {
+			const chunk = [];
+			let chunkBytes = 0;
+			while (idx < plan.items.length && chunk.length < maxItems) {
+				const item = plan.items[idx];
+				if (chunk.length > 0 && chunkBytes + item.length > maxBytes) {
+					break;
+				}
+				chunk.push(item);
+				chunkBytes += item.length;
+				idx++;
+			}
+
 			const batch = await this.#gateway.fetchBatch(
 				chunk.map((item) => ({
 					key: item.key,
@@ -480,28 +815,38 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 
 	/** Publishes recorded boot-order read evidence (`tenants/<P>/cells/<C>/reads/...`). */
 	async flushReadEvidence(): Promise<string | null> {
+		this.#assertOpen();
 		const key = await this.#handle.flushReadEvidence();
 		return key ?? null;
 	}
 
-	/** Flushes pending segments (if writable and not fenced), stops heartbeats, and releases the DO fence. */
+	/**
+	 * Flushes pending segments (if writable and not fenced), stops heartbeats, and releases the
+	 * DO fence ONLY once durable close succeeds (or if already fenced; review 514 #3272).
+	 */
 	async close(): Promise<void> {
 		if (this.#closed) return;
+		if (!this.#fencedLocally && !this.#handle.isFenced()) {
+			try {
+				await this.#handle.close();
+			} catch (err: unknown) {
+				const wrapped = this.#wrapError(err);
+				// Only mark closed/release if this error was actually fencing; preserve retryability
+				// and the DO claim on transient flush errors (review 514 #3272).
+				if (wrapped instanceof FencedError) {
+					this.#closed = true;
+					this.#stopHeartbeat();
+				}
+				throw wrapped;
+			}
+		}
 		this.#closed = true;
 		this.#stopHeartbeat();
-		try {
-			if (!this.#fencedLocally) {
-				await this.#handle.close();
-			}
-		} catch (err: unknown) {
-			throw this.#wrapError(err);
-		} finally {
-			if (this.#holder && this.#token && !this.#fencedLocally) {
-				try {
-					await this.#gateway.releaseCell(this.#cellId, this.#holder, this.#token);
-				} catch {
-					// Best-effort release; soft TTL expires automatically.
-				}
+		if (this.#holder && this.#token && !this.#fencedLocally) {
+			try {
+				await this.#gateway.releaseCell(this.#cellId, this.#holder, this.#token);
+			} catch {
+				// Best-effort release; soft TTL expires automatically.
 			}
 		}
 	}

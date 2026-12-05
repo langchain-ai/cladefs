@@ -140,39 +140,127 @@ pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bo
     .await
 }
 
-/// cladefs: creates `child` as a fork of `origin` (`parent`'s version at segment `at` / `epoch`)
-/// using pre-built `kek`, `deks`, `inherited` DEKs, and `kind` (for `wasm-client` browser/Worker
-/// callers that wrap keys via a remote KMS proxy; board 15939). Writes the parent checkpoint if
-/// missing (caller ensures `checkpoint_bytes` if needed), writes the child's clone reference under
-/// `parent`'s `refs/<at>/`, then creates `child`'s initial head in one create-only write.
+/// cladefs: creates `child` as a fork of `origin` (`parent`'s `version` at segment `at` / `epoch`)
+/// using pre-built `keks`, `deks`, `inherited` DEKs, and `kind` (for `wasm-client` browser/Worker
+/// callers that wrap keys via a remote KMS proxy; board 15939, review 514 #3254).
+///
+/// Follows the native pending-fork protocol:
+/// 1. For cross-tenant forks (`layout::crosses`), verifies `origin.parent` is not shredded and
+///    names `version` at `(origin.at, origin.epoch)` with `shared == true` before writing keys.
+/// 2. Creates `child`'s head in `Made::Forking { origin, version }` (failing with `Error::IdTaken`
+///    without leaving an orphan reference if another cell occupies `child`).
+/// 3. Writes the clone reference `layout::reference(origin.parent, origin.at, child)`.
+/// 4. Re-reads `origin.parent`'s head AFTER the reference lands and re-verifies that `version`
+///    still exists at `(origin.at, origin.epoch)`, is unshredded/undeleted, and (if cross-tenant)
+///    still `shared == true`. On refusal, deletes the pending `Forking` head and retires the
+///    reference.
+/// 5. Transitions `child`'s head from `Made::Forking` to `Made::Clone(origin)` via CAS.
 #[cfg(any(feature = "full", feature = "wasm-client"))]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_fork_head(
     bucket: &impl Bucket,
     origin: Origin,
+    version: u64,
     child: CellId,
     owner: u64,
     kind: crate::cell::Kind,
     keks: Vec<crate::keys::Kek>,
     deks: Vec<crate::keys::Dek>,
     inherited: Vec<crate::keys::InheritedDek>,
-) -> Result<bool, Error> {
+) -> Result<Head, Error> {
+    let crosses = layout::crosses(origin.parent, child.tenant);
+    let check_parent = |parent: Option<&Head>| -> Result<(), Error> {
+        let Some(p) = parent else {
+            return Err(Error::Deleted);
+        };
+        if p.shredded {
+            return Err(Error::Kms(format!("cell {} was shredded", origin.parent)));
+        }
+        if p.deleted() {
+            return Err(Error::Deleted);
+        }
+        let named = p.version(version).filter(|v| v.at == origin.at && v.epoch == origin.epoch);
+        if rules().forks_check_versions && named.is_none() {
+            return Err(Error::Deleted);
+        }
+        if crosses && !named.is_some_and(|v| v.shared) {
+            return Err(Error::NotShared(origin.parent));
+        }
+        Ok(())
+    };
+
+    if crosses {
+        let parent = head::get(bucket, origin.parent).await?;
+        check_parent(parent.as_ref())?;
+    }
+
+    let made = match rules().forks_pending {
+        true => Made::Forking { origin, version },
+        false => Made::Clone(origin),
+    };
+    let mut initial = Head::of(made, owner);
+    initial.kind = Some(kind);
+    initial.keks = keks;
+    initial.deks = deks;
+    initial.inherited = inherited;
+
+    let (making, left) = change_leaving(bucket, child, Start::Create, |found| match found {
+        None => Ok(Step::Write(initial.clone(), true)),
+        Some(found) if !found.is_child_of(owner) => Err(Error::IdTaken(child)),
+        Some(found) if found.deleted() => Err(Error::Deleted),
+        Some(found) => Ok(Step::Stop(found.forking().is_some())),
+    })
+    .await?;
+
+    if !making {
+        return left.head()?.ok_or(Error::NoCell);
+    }
+
+    let ref_key = layout::reference(origin.parent, origin.at, child);
     if rules().references {
-        let key = layout::reference(origin.parent, origin.at, child);
         let storage = bucket.storage_for(origin.parent).await?;
         let format = layout::format_for_storage(storage);
         let bytes = layout::encode(&layout::Reference::of_format(owner, format));
-        bucket::create(bucket, &key, bytes).await?;
+        bucket::create(bucket, &ref_key, bytes).await?;
     }
-    let mut head = Head::of(Made::Clone(origin), owner);
-    head.kind = Some(kind);
-    head.keks = keks;
-    head.deks = deks;
-    head.inherited = inherited;
-    change(bucket, child, Start::Create, |found| match found {
-        None => Ok(Step::Write(head.clone(), true)),
-        Some(_) => Ok(Step::Stop(false)),
+
+    // Re-read parent head AFTER the reference is durable to linearize with concurrent
+    // drop_versions / unshare / delete / shred.
+    let parent_after = head::get(bucket, origin.parent).await;
+    let refused = match parent_after {
+        Ok(parent) => check_parent(parent.as_ref()).err(),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = refused {
+        // Abandon the Forking head and best-effort retire the reference we wrote.
+        let _ = change(bucket, child, Start::Found(left), |found| match found {
+            Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
+                Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },
+                (),
+            )),
+            _ => Ok(Step::Stop(())),
+        })
+        .await;
+        if rules().references {
+            // Best-effort cleanup of the abandoned fork's reference; GC reaps any remnant.
+            let _ = retire_one(bucket, &ref_key).await;
+        }
+        return Err(err);
+    }
+
+    // Promote Forking -> Clone atomically via CAS.
+    let (_, final_head) = change_leaving(bucket, child, Start::Found(left), |found| match found {
+        Some(h) if h.deleted() => Err(Error::Deleted),
+        Some(mut h) if h.forking().is_some() => {
+            h.made = Made::Clone(origin);
+            Ok(Step::Write(h, ()))
+        }
+        Some(_) => Ok(Step::Stop(())),
+        None => Err(Error::NoCell),
     })
-    .await
+    .await?;
+
+    final_head.head()?.ok_or(Error::NoCell)
 }
 
 /// cladefs: writes the reference of the fork of `origin` to `child`, whose owner is `owner`, under
@@ -351,7 +439,7 @@ async fn mark_retired_as(
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
 /// writer's future, which the uploader's runtime needs `Send`, may await it (TASK-395.10).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
     if rules().retirements_marked
         && let Some(mark) = layout::retired_of(key)

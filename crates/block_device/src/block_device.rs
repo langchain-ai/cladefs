@@ -668,17 +668,19 @@ impl BlockDevice {
         block_on(self.close_finish_async(&mut inner))
     }
 
-    /// Async variant of [`BlockDevice::close`] (board 15939).
+    /// Async variant of [`BlockDevice::close`] (board 15939). Refuses mapped devices because
+    /// synchronous [`Window::map`] callbacks cannot run inside an async executor (review 514 #3282).
     pub async fn close_async(&self) -> Result<(), Error> {
+        ensure!(
+            self.window.is_none(),
+            "async block_device operations do not support synchronous mapped windows"
+        );
         if self.read_only {
             return Ok(());
         }
         let mut inner = self.lock_async().await?;
         self.close_preflight(&inner)?;
         self.close_free_staged_async(&mut inner).await?;
-        if self.window.is_some() {
-            self.refresh_async(&mut inner).await;
-        }
         self.close_finish_async(&mut inner).await
     }
 
@@ -849,64 +851,15 @@ impl BlockDevice {
             }
             Ok::<_, Error>(())
         });
-        self.apply_remap(inner, &**window, &changed, made, &runs, &unmapped, marked);
-    }
-
-    async fn remap_async(&self, inner: &mut Inner, changed: impl IntoIterator<Item = Range<u64>>) {
-        let Some((window, bytes)) = self.window.as_ref() else { return };
-        let block_size = self.block_size();
-        let mapped = bytes / block_size;
-        let changed: Vec<_> = changed
-            .into_iter()
-            .map(|range| range.start.min(mapped)..range.end.min(mapped))
-            .collect();
-        let (mut runs, mut unmapped, mut marked) = (Vec::new(), Vec::new(), Vec::new());
-        let device = &**self.device;
-        let mut made: Result<(), Error> = Ok(());
-        for range in &changed {
-            match inner.pages.runs(device, range.clone()).await {
-                Ok(found) => {
-                    for (chunks, contents) in found {
-                        let (at, len) =
-                            (chunks.start * block_size, (chunks.end - chunks.start) * block_size);
-                        match contents {
-                            Some(contents) => runs.push(Run { at, len, contents }),
-                            None => unmapped.push((at, len)),
-                        }
-                        marked.push((chunks, contents.is_some()));
-                    }
-                }
-                Err(err) => {
-                    made = Err(err);
-                    break;
-                }
-            }
-        }
-        self.apply_remap(inner, &**window, &changed, made, &runs, &unmapped, marked);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_remap(
-        &self,
-        inner: &mut Inner,
-        window: &dyn Window,
-        changed: &[Range<u64>],
-        made: Result<(), Error>,
-        runs: &[Run],
-        unmapped: &[(u64, u64)],
-        marked: Vec<(Range<u64>, bool)>,
-    ) {
-        let block_size = self.block_size();
-        let device = &**self.device;
         let made = made
-            .and_then(|()| window.map(device, runs))
+            .and_then(|()| window.map(device, &runs))
             .and_then(|()| unmapped.iter().try_for_each(|(at, len)| window.unmap(*at, *len)));
         match made {
             Ok(()) => {
                 // Any range just remapped/unmapped cleanly now holds fresh physical mappings, so
                 // remove it from `stale_phys` lest a later `refresh()` unmap the replacement
                 // mapping (review 308 finding 1801).
-                for range in changed {
+                for range in &changed {
                     remove_coalesced(&mut inner.stale_phys, range.clone());
                 }
                 inner.pages.mark_mapped(marked);
@@ -922,7 +875,7 @@ impl BlockDevice {
                 // whose physical unmap also fails into `inner.stale_phys` so dying extents are not
                 // freed while still physically mapped and repeated failures stay bounded
                 // (review 306 finding 1786, review 308 finding 1802).
-                for range in changed {
+                for range in &changed {
                     if range.is_empty() {
                         continue;
                     }
@@ -934,15 +887,18 @@ impl BlockDevice {
                         remove_coalesced(&mut inner.stale_phys, range.clone());
                     }
                 }
-                inner.pages.mark_mapped(changed.iter().cloned().map(|range| (range, false)));
+                inner.pages.mark_mapped(changed.into_iter().map(|range| (range, false)));
             }
         }
     }
 
-    fn drain_stale_phys(&self, inner: &mut Inner) -> Option<Vec<Range<u64>>> {
-        let Some((window, _)) = self.window.as_ref() else { return None };
+    /// Maps the chunks flushes changed since the window last mapped them, as the last has them:
+    /// unless pages are held, fetched, which read as they were until given back, as SQLite's own
+    /// unix VFS remaps nothing while pages are out.
+    fn refresh(&self, inner: &mut Inner) {
+        let Some((window, _)) = self.window.as_ref() else { return };
         if inner.fetches > 0 {
-            return None;
+            return;
         }
         if !inner.stale_phys.is_empty() {
             let block_size = self.block_size();
@@ -965,21 +921,9 @@ impl BlockDevice {
                 inner.pages.mark_mapped(unmapped_ok);
             }
         }
-        (inner.pages.stale_chunks() > 0).then(|| inner.pages.take_stale())
-    }
-
-    /// Maps the chunks flushes changed since the window last mapped them, as the last has them:
-    /// unless pages are held, fetched, which read as they were until given back, as SQLite's own
-    /// unix VFS remaps nothing while pages are out.
-    fn refresh(&self, inner: &mut Inner) {
-        if let Some(stale) = self.drain_stale_phys(inner) {
+        if inner.pages.stale_chunks() > 0 {
+            let stale = inner.pages.take_stale();
             self.remap(inner, stale);
-        }
-    }
-
-    async fn refresh_async(&self, inner: &mut Inner) {
-        if let Some(stale) = self.drain_stale_phys(inner) {
-            self.remap_async(inner, stale).await;
         }
     }
 
@@ -994,18 +938,6 @@ impl BlockDevice {
             inner.pages.unmapped(offset / block_size..(offset + len).div_ceil(block_size));
         if !unmapped.is_empty() {
             self.remap(inner, unmapped);
-        }
-    }
-
-    async fn map_reached_async(&self, inner: &mut Inner, offset: u64, len: u64) {
-        if self.window.is_none() || len == 0 {
-            return;
-        }
-        let block_size = self.block_size();
-        let unmapped =
-            inner.pages.unmapped(offset / block_size..(offset + len).div_ceil(block_size));
-        if !unmapped.is_empty() {
-            self.remap_async(inner, unmapped).await;
         }
     }
 
@@ -1069,11 +1001,16 @@ impl BlockDevice {
         block_on(inner.pages.read(&**self.device, offset, buf))
     }
 
-    /// Async variant of [`BlockDevice::read`] for non-blocking executors (`wasm32`, board 15939).
+    /// Async variant of [`BlockDevice::read`] for non-blocking executors (`wasm`, board 15939).
+    /// Refuses mapped devices because synchronous [`Window::map`] callbacks cannot run inside an
+    /// async executor (review 514 #3282).
     pub async fn read_async(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        ensure!(
+            self.window.is_none(),
+            "async block_device operations do not support synchronous mapped windows"
+        );
         let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
-        self.map_reached_async(inner, offset, buf.len() as u64).await;
         self.check_window_live(inner)?;
         inner.pages.read(&**self.device, offset, buf).await
     }
@@ -1700,9 +1637,14 @@ impl BlockDevice {
     /// `flush()`, reopening leaves the previously committed root intact and frees staged extents as
     /// orphans.
     pub fn stage(&self) -> Result<(), Error> {
+        block_on(self.stage_async())
+    }
+
+    /// Async variant of [`BlockDevice::stage`] for chunked atomic commits (review 514 #3288).
+    pub async fn stage_async(&self) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot stage changes on a mapped block device");
-        let mut inner = self.lock()?;
+        let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
         if !inner.pages.changed() {
             return Ok(());
@@ -1719,20 +1661,19 @@ impl BlockDevice {
             Ok(ExtentId::new(cell, seq))
         };
         let version = format_version(device).max(inner.min_write_version);
-        let plan =
-            block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks, version))?;
+        let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await?;
         ensure!(
             next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
             "staged batch exceeds orphan-recovery span of {MAX_STAGED_SPAN} extents"
         );
         // What it minted is spent, whatever came of it.
         inner.mint = next;
-        if let Err(error) = block_on(plan.write(device, None)) {
+        if let Err(error) = plan.write(device, None).await {
             let error = match error {
                 Failure::Writing(err) | Failure::Committing(err) => err,
             };
             let wrote: Vec<_> = plan.extents().collect();
-            let failed = block_on(free(device, &wrote));
+            let failed = free(device, &wrote).await;
             if let Some(staged) = &mut inner.staged {
                 staged.extents.extend(failed.iter().copied());
             }
@@ -1763,7 +1704,7 @@ impl BlockDevice {
             }
         }
         if !free_now.is_empty() {
-            let failed = block_on(free(device, &free_now));
+            let failed = free(device, &free_now).await;
             staged.extents.extend(failed.iter().copied());
             staged.dead.extend(failed);
         }
@@ -1776,9 +1717,14 @@ impl BlockDevice {
     /// written by staged batches and restoring the in-memory view to the last committed root
     /// (board 15220). Refused if a root commit already failed with uncertain durability.
     pub fn abort_staged(&self) -> Result<(), Error> {
+        block_on(self.abort_staged_async())
+    }
+
+    /// Async variant of [`BlockDevice::abort_staged`] (review 514 #3261, #3288).
+    pub async fn abort_staged_async(&self) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot abort staged changes on a mapped block device");
-        let mut inner = self.lock()?;
+        let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
         let device = &**self.device;
         let block_size = device.block_size() as usize;
@@ -1792,11 +1738,11 @@ impl BlockDevice {
                     // staged tree nodes (review 387 finding 2326).
                     self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(extents);
                 } else {
-                    let failed = block_on(free(device, &extents));
+                    let failed = free(device, &extents).await;
                     if !failed.is_empty() {
                         self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
                     }
-                    let _ = block_on(device.flush());
+                    let _ = device.flush().await;
                 }
             }
             inner.pages = Pages::open(block_size, &staged.base_root, &staged.base_journal)
@@ -1856,13 +1802,14 @@ impl BlockDevice {
 
     async fn flush_inner_async(&self, capacity: Option<u64>) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
+        ensure!(
+            self.window.is_none(),
+            "async block_device operations do not support synchronous mapped windows"
+        );
         let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
         if !self.flush_commit_async(inner, capacity).await? {
             return Ok(());
-        }
-        if self.flush_needs_refresh(inner) {
-            self.refresh_async(inner).await;
         }
         self.maybe_free_dying_async(inner).await;
         Ok(())
@@ -2136,6 +2083,47 @@ impl BlockDevice {
             }
         };
         let t_write = crate::Timer::start();
+        // Cancellation guard (review 514 #3281): if an async `flush_async()` future is dropped
+        // mid-commit, mark the block device failed and restore pending reclamation state so a
+        // later operation never observes stale in-memory pages or leaked dying extents.
+        struct CommitCancelGuard<'a> {
+            device: &'a BlockDevice,
+            inner: Option<&'a mut Inner>,
+            carried: Vec<ExtentId>,
+            carried_lists: Vec<ExtentId>,
+            named: Option<ExtentId>,
+            armed: bool,
+        }
+        impl Drop for CommitCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.failed =
+                        Some("block device flush cancelled while root commit was in flight".into());
+                    inner.dying_lists.extend(std::mem::take(&mut self.carried_lists));
+                    if let Some(ext) = self.named.take() {
+                        inner.dying_lists.push(ext);
+                    }
+                }
+                self.device.failed.store(true, Ordering::Release);
+                self.device.tree_epoch.fetch_add(1, Ordering::Release);
+                {
+                    let mut reclaim = self.device.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                    reclaim.failed = true;
+                    reclaim.dying.extend(std::mem::take(&mut self.carried));
+                }
+            }
+        }
+        let mut guard = CommitCancelGuard {
+            device: self,
+            inner: Some(inner),
+            carried,
+            carried_lists,
+            named,
+            armed: true,
+        };
         let written = async {
             if let Some((extent, bytes)) = &list {
                 let listed = device
@@ -2156,6 +2144,11 @@ impl BlockDevice {
             }
         }
         .await;
+        guard.armed = false;
+        let carried = std::mem::take(&mut guard.carried);
+        let carried_lists = std::mem::take(&mut guard.carried_lists);
+        let named = guard.named.take();
+        let inner = guard.inner.take().expect("commit guard inner");
         inner.flush_stats.write_commit_ns += t_write.elapsed_ns();
         match written {
             Ok(()) => {}

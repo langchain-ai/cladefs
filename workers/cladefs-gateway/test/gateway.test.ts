@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import { env, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
 	CladefsBlockDevice,
 	CladefsMemoryCell,
@@ -11,15 +11,30 @@ import {
 	GatewayBucketClient,
 	MemoryPartCache,
 	OpfsPartCache,
+	UNKERNEL_BLK_F_DISCARD,
+	UNKERNEL_BLK_F_FLUSH,
+	UNKERNEL_BLK_F_WRITE_ZEROES,
+	ensureWasmSync,
 	type OpfsDirectoryHandle,
 	type OpfsFileHandle,
 	type OpfsSyncAccessHandle,
+	type UnkernelKernelSnapshot,
 } from "../src/browser/index.ts";
-import { mintScopedToken } from "../src/index.ts";
+import { createR2Bridge, mintScopedToken } from "../src/index.ts";
+import { currentFormatsBytes, openCell } from "../src/wasm-loader.ts";
 
 const ADMIN_TOKEN = "test-gateway-admin-token";
 const SIGNING_SECRET = "test-gateway-signing-secret";
 const BASE_URL = "https://gateway.test";
+
+async function formatBucketCurrent(): Promise<void> {
+	ensureWasmSync();
+	await env.BUCKET.put("formats", currentFormatsBytes());
+}
+
+beforeAll(async () => {
+	await formatBucketCurrent();
+});
 
 function makeClient(token: string = ADMIN_TOKEN): GatewayBucketClient {
 	return new GatewayBucketClient({
@@ -29,15 +44,15 @@ function makeClient(token: string = ADMIN_TOKEN): GatewayBucketClient {
 	});
 }
 
-/** In-memory OPFS mock exercising `OpfsPartCache`'s `createSyncAccessHandle()` fast path. */
+/** In-memory OPFS mock exercising `OpfsPartCache`'s `createSyncAccessHandle()` + `entries()` reconciliation. */
 function makeMockOpfsRoot(): { root: OpfsDirectoryHandle; files: Map<string, Uint8Array> } {
 	const files = new Map<string, Uint8Array>();
 
-	const makeDir = (prefix: string): OpfsDirectoryHandle => ({
-		async getDirectoryHandle(name: string): Promise<OpfsDirectoryHandle> {
-			return makeDir(`${prefix}${name}/`);
-		},
-		async getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileHandle> {
+	const makeDir = (prefix: string): OpfsDirectoryHandle => {
+		const getFileHandle = async (
+			name: string,
+			options?: { create?: boolean },
+		): Promise<OpfsFileHandle> => {
 			const full = `${prefix}${name}`;
 			if (!files.has(full)) {
 				if (!options?.create) {
@@ -47,11 +62,13 @@ function makeMockOpfsRoot(): { root: OpfsDirectoryHandle; files: Map<string, Uin
 			}
 			return {
 				async getFile() {
+					const data = files.get(full) ?? new Uint8Array(0);
 					return {
+						size: data.byteLength,
 						async arrayBuffer(): Promise<ArrayBuffer> {
-							const data = files.get(full) ?? new Uint8Array(0);
-							const copy = new Uint8Array(data.byteLength);
-							copy.set(data);
+							const cur = files.get(full) ?? new Uint8Array(0);
+							const copy = new Uint8Array(cur.byteLength);
+							copy.set(cur);
 							return copy.buffer;
 						},
 					};
@@ -91,17 +108,32 @@ function makeMockOpfsRoot(): { root: OpfsDirectoryHandle; files: Map<string, Uin
 					};
 				},
 			};
-		},
-		async removeEntry(name: string): Promise<void> {
-			files.delete(`${prefix}${name}`);
-		},
-	});
+		};
+
+		return {
+			async getDirectoryHandle(name: string): Promise<OpfsDirectoryHandle> {
+				return makeDir(`${prefix}${name}/`);
+			},
+			getFileHandle,
+			async removeEntry(name: string): Promise<void> {
+				files.delete(`${prefix}${name}`);
+			},
+			async *entries(): AsyncIterable<[string, unknown]> {
+				for (const full of files.keys()) {
+					if (!full.startsWith(prefix)) continue;
+					const rest = full.slice(prefix.length);
+					if (rest.includes("/")) continue;
+					yield [rest, await getFileHandle(rest, { create: false })];
+				}
+			},
+		};
+	};
 
 	return { root: makeDir(""), files };
 }
 
-describe("cladefs-gateway HTTP, caching, auth & batch coalescing", () => {
-	it("serves /healthz, enforces auth, blocks kek/gc keys, and sets immutable + CORP headers", async () => {
+describe("cladefs-gateway HTTP, caching, auth, security & batch coalescing", () => {
+	it("enforces auth, blocks kek/gc keys, sets private immutable + Vary headers, and denies private foreign cells (#3248, #3252)", async () => {
 		const health = await SELF.fetch(`${BASE_URL}/healthz`);
 		expect(health.status).toBe(200);
 		expect(await health.json()).toEqual({ ok: true, worker: "cladefs-gateway" });
@@ -128,7 +160,7 @@ describe("cladefs-gateway HTTP, caching, auth & batch coalescing", () => {
 		);
 		expect(gcResp.status).toBe(403);
 
-		// Sealed segment gets immutable Cache-Control + COEP-friendly CORP header and refuses overwrite.
+		// Sealed segment gets credential-isolated private immutable Cache-Control + Vary: Authorization (#3252).
 		const segKey = "tenants/0000000000001/cells/0000000000001/segments/0000000000001.0000000000001";
 		const segBytes = new Uint8Array(4096);
 		segBytes.fill(0x5a);
@@ -156,41 +188,74 @@ describe("cladefs-gateway HTTP, caching, auth & batch coalescing", () => {
 			headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
 		});
 		expect(getSeg.status).toBe(200);
-		expect(getSeg.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+		expect(getSeg.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+		expect(getSeg.headers.get("vary")).toContain("Authorization");
 		expect(getSeg.headers.get("cross-origin-resource-policy")).toBe("same-origin");
 		expect(getSeg.headers.get("x-cladefs-immutable")).toBe("1");
 
-		// Scoped token for tenant "2" cannot write tenant "1" or read it without readPublicBases.
-		const tenant2Token = await mintScopedToken(
-			{ tenant: "2", write: true, readPublicBases: false },
-			SIGNING_SECRET,
-		);
-		const deniedRead = await SELF.fetch(`${BASE_URL}/v1/objects/${segKey}`, {
-			headers: { authorization: `Bearer ${tenant2Token}` },
-		});
-		expect(deniedRead.status).toBe(403);
-
-		// With readPublicBases, tenant "2" can read tenant "1"'s sealed segment but still cannot write it.
+		// Even WITH readPublicBases: true, a foreign tenant MUST NOT read an unshared private cell (#3248).
 		const readerToken = await mintScopedToken(
 			{ tenant: "2", write: true, readPublicBases: true },
 			SIGNING_SECRET,
 		);
-		const allowedRead = await SELF.fetch(`${BASE_URL}/v1/objects/${segKey}`, {
+		const deniedPrivateForeign = await SELF.fetch(`${BASE_URL}/v1/objects/${segKey}`, {
 			headers: { authorization: `Bearer ${readerToken}` },
 		});
-		expect(allowedRead.status).toBe(200);
-		const deniedWrite = await SELF.fetch(
+		expect(deniedPrivateForeign.status).toBe(403);
+
+		// Unconditional PUT to head is rejected with 400 (#3251).
+		const uncondHead = await SELF.fetch(
 			`${BASE_URL}/v1/objects/tenants/0000000000001/cells/0000000000001/head`,
 			{
 				method: "PUT",
-				headers: { authorization: `Bearer ${readerToken}` },
-				body: new Uint8Array([1]),
+				headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+				body: new Uint8Array([1, 2, 3]),
 			},
 		);
-		expect(deniedWrite.status).toBe(403);
+		expect(uncondHead.status).toBe(400);
 	});
 
-	it("coalesces nearby bounded ranges on POST /v1/batch into one R2 fetch", async () => {
+	it("rejects malformed scoped token claims on both mint and verify (#3283)", async () => {
+		// Malformed claims rejected at mint time.
+		await expect(
+			mintScopedToken(
+				{ tenant: "2", cells: "not-an-array" as unknown as string[] },
+				SIGNING_SECRET,
+			),
+		).rejects.toThrow();
+		await expect(
+			mintScopedToken({ tenant: "2", write: "false" as unknown as boolean }, SIGNING_SECRET),
+		).rejects.toThrow();
+		await expect(mintScopedToken({ tenant: "INVALID!" }, SIGNING_SECRET)).rejects.toThrow();
+
+		// Manually forge a validly signed v1 token with malformed claims and ensure gateway rejects it with 401.
+		const enc = new TextEncoder();
+		const payloadB64 = btoa(JSON.stringify({ tenant: "2", cells: "oops", write: "false" }))
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=+$/g, "");
+		const key = await crypto.subtle.importKey(
+			"raw",
+			enc.encode(SIGNING_SECRET),
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		);
+		const sigBytes = new Uint8Array(
+			await crypto.subtle.sign("HMAC", key, enc.encode(`v1.${payloadB64}`)),
+		);
+		let bin = "";
+		for (const b of sigBytes) bin += String.fromCharCode(b);
+		const sigB64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+		const forged = `v1.${payloadB64}.${sigB64}`;
+
+		const resp = await SELF.fetch(`${BASE_URL}/v1/objects/formats`, {
+			headers: { authorization: `Bearer ${forged}` },
+		});
+		expect(resp.status).toBe(401);
+	});
+
+	it("coalesces nearby bounded ranges on POST /v1/batch and enforces shared whole-object byte budget (#3264)", async () => {
 		const segKey = "tenants/0000000000001/cells/0000000000009/segments/0000000000001.0000000000002";
 		const payload = new Uint8Array(64 * 1024);
 		for (let i = 0; i < payload.length; i++) {
@@ -205,7 +270,6 @@ describe("cladefs-gateway HTTP, caching, auth & batch coalescing", () => {
 			{ key: segKey, start: 8192, end: 12288 },
 		]);
 
-		// All three ranges lie within the 64 KiB coalescing gap, so gateway issues a single R2 get.
 		expect(res.r2Fetches).toBe(1);
 		expect(res.coalescedGroups).toBe(1);
 		expect(res.items.length).toBe(3);
@@ -213,58 +277,156 @@ describe("cladefs-gateway HTTP, caching, auth & batch coalescing", () => {
 		expect(res.items[0].bytes).toEqual(payload.subarray(0, 1024));
 		expect(res.items[1].bytes).toEqual(payload.subarray(2048, 4096));
 		expect(res.items[2].bytes).toEqual(payload.subarray(8192, 12288));
+
+		// Shared byte budget: reserve almost the full 32 MiB via bounded ranges, then request a
+		// whole object that overflows the remaining budget -> must return 413 for that item (#3264).
+		const bigKey = "tenants/0000000000001/cells/0000000000009/segments/0000000000001.0000000000003";
+		await env.BUCKET.put(bigKey, new Uint8Array(2 * 1024 * 1024));
+		const overBudget = await client.fetchBatch([
+			{ key: segKey, start: 0, end: 10 * 1024 * 1024 },
+			{ key: segKey, start: 0, end: 10 * 1024 * 1024 },
+			{ key: segKey, start: 0, end: 11 * 1024 * 1024 },
+			{ key: bigKey }, // 2 MiB whole object exceeds remaining 1 MiB budget!
+		]);
+		expect(overBudget.items[3].status).toBe(413);
+	});
+
+	it("binds KMS unwrap to target cell head and rejects cross-cell or unshared foreign unwrap (#3249)", async () => {
+		const client = makeClient();
+		// Create two private cells under tenant "e": e/1 and e/2.
+		const cell1 = await CladefsBlockDevice.create({
+			gateway: client,
+			cellId: "e/1",
+			size: 64 * 1024,
+			heartbeatIntervalMs: 0,
+		});
+		await cell1.close();
+		const cell2 = await CladefsBlockDevice.create({
+			gateway: client,
+			cellId: "e/2",
+			size: 64 * 1024,
+			heartbeatIntervalMs: 0,
+		});
+		await cell2.close();
+
+		// Wrap a brand-new KEK under e/2 via KMS wrap (registered only on e/2, not present on e/1's head).
+		const dummyKey = new Uint8Array(32).fill(0x33);
+		const wrappedForE2 = await client.wrapKek("e/2", dummyKey);
+
+		// A token scoped ONLY to e/1 MUST NOT unwrap e/2's wrapped blob by claiming cell: "e/1" (#3249).
+		const e1OnlyToken = await mintScopedToken(
+			{ tenant: "e", cells: ["e/1"], write: true },
+			SIGNING_SECRET,
+		);
+		const e1Client = makeClient(e1OnlyToken);
+		await expect(e1Client.unwrapKek("e/1", wrappedForE2)).rejects.toThrow();
+
+		// A foreign tenant with readPublicBases MUST NOT unwrap a private cell with no shared versions (#3248, #3249).
+		const foreignToken = await mintScopedToken(
+			{ tenant: "f", readPublicBases: true },
+			SIGNING_SECRET,
+		);
+		const foreignClient = makeClient(foreignToken);
+		await expect(foreignClient.unwrapKek("e/2", wrappedForE2)).rejects.toThrow();
 	});
 });
 
-describe("CladefsBlockDevice (Kind::Disk) end-to-end with WASM, OPFS cache & boot prefetch", () => {
-	it("creates, writes, discards, versions, shares, forks, records read evidence & prefetches via POST /v1/batch", async () => {
+describe("CladefsBlockDevice (Kind::Disk) end-to-end with unkernel contract, OPFS & shared-base scoping", () => {
+	it("implements vendored unkernel BlockDevice probe, scatter/gather, durability, snapshotSeal, server checkpoint materialization & OPFS reconciliation", async () => {
 		const client = makeClient();
 		const baseCell = "a/1";
 		const forkCell = "b/2";
 
-		// 1. Create a 2 MiB Kind::Disk base cell and write recognizable data across multiple extents.
+		// 1. Create a 2 MiB Kind::Disk base cell and verify vendored unkernel BlockDevice contract (#3259, #3286).
 		const base = await CladefsBlockDevice.create({
 			gateway: client,
 			cellId: baseCell,
 			size: 2 * 1024 * 1024,
 			heartbeatIntervalMs: 0,
 		});
+		// Vendored unkernel probe checks numeric `size` via `BigInt(d.size)` and feature flags.
+		expect(typeof base.size).toBe("number");
+		expect(BigInt(base.size)).toBe(BigInt(2 * 1024 * 1024));
 		expect(base.blockSize).toBe(4096);
 		expect(base.readOnly).toBe(false);
+		expect(base.persistent).toBe(true);
+		expect(base.flags & UNKERNEL_BLK_F_FLUSH).toBeTruthy();
+		expect(base.flags & UNKERNEL_BLK_F_DISCARD).toBeTruthy();
+		expect(base.flags & UNKERNEL_BLK_F_WRITE_ZEROES).toBeTruthy();
 
-		const pattern0 = new Uint8Array(16 * 1024);
-		pattern0.fill(0x41);
-		const pattern1 = new Uint8Array(16 * 1024);
-		pattern1.fill(0x42);
-		await base.write(0, pattern0);
-		await base.write(1024 * 1024, pattern1);
-		await base.discard(4096, 4096); // punch a 4 KiB hole inside pattern0
+		// Scatter/gather multi-view write (matching unkernel BlockHost).
+		const partA = new Uint8Array(8192).fill(0x41);
+		const partB = new Uint8Array(8192).fill(0x41);
+		await base.write(0, [partA, partB]);
+		await base.writeBytes(1024 * 1024, new Uint8Array(16 * 1024).fill(0x42));
+		await base.discard(4096, 4096);
 		await base.writeZeroes(8192, 4096);
+
+		// Verify flushSeq / whenFlushed durability tracking (#3286).
+		const beforeSeq = base.flushSeq;
+		const flushDone = base.whenFlushed(beforeSeq);
 		await base.flush();
+		await flushDone;
+		expect(base.flushSeq).toBeGreaterThan(beforeSeq);
+
+		// Verify snapshotState / snapshotSeal contract (#3286).
+		const snapState = base.snapshotState();
+		expect(snapState.identity).toBe(`cladefs:${baseCell}`);
+		const sealed = base.snapshotSeal();
+		await sealed.done;
+		expect(base.snapshotState().gen).toBeGreaterThan(sealed.state.gen);
 
 		const ver = await base.makeVersion();
+		expect(typeof ver.rawId).toBe("string"); // #3289 exact decimal string
 		await base.shareVersion(ver.id, true);
 		await base.close();
 
-		// Verify head is non-cacheable while sealed segments are immutable.
-		const headResp = await SELF.fetch(
-			`${BASE_URL}/v1/objects/tenants/000000000000a/cells/0000000000001/head`,
-			{
-				headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
-			},
-		);
-		expect(headResp.status).toBe(200);
-		expect(headResp.headers.get("cache-control")).toBe("no-store");
-		const inspected = await client.inspectHead(baseCell);
-		expect(inspected?.head.kind).toBe("disk");
+		// Post-close I/O must be refused (#3272).
+		await expect(base.readBytes(0, 4096)).rejects.toThrow(/closed/i);
 
-		// 2. Open the shared base strictly read-only with a tenant-scoped token and record boot reads.
+		// Delete the parent checkpoint in R2 to simulate a Linux-created shared version awaiting its
+		// first fork checkpoint — scoped tenant B must still fork cleanly via server-side
+		// checkpoint materialization (#3277)!
+		const ckpts = await env.BUCKET.list({
+			prefix: "tenants/000000000000a/cells/0000000000001/checkpoints/",
+		});
+		for (const obj of ckpts.objects) {
+			await env.BUCKET.delete(obj.key);
+		}
+
+		// 2. Open the shared base strictly read-only with a tenant-scoped token (cell-allowlisted to b/2).
 		const tenantBToken = await mintScopedToken(
-			{ tenant: "b", write: true, readPublicBases: true },
+			{ tenant: "b", cells: [forkCell], write: true, readPublicBases: true },
 			SIGNING_SECRET,
 		);
 		const tenantBClient = makeClient(tenantBToken);
 
+		// Verify shared-base write enforcement (#3250):
+		// - Reference to an UNALLOWED sibling cell (b/9) is denied with 403.
+		const unallowedRefKey = `tenants/000000000000a/cells/0000000000001/refs/${String(ver.at).padStart(13, "0")}/000000000000b.0000000000009`;
+		const deniedRef = await SELF.fetch(`${BASE_URL}/v1/objects/${unallowedRefKey}`, {
+			method: "PUT",
+			headers: {
+				authorization: `Bearer ${tenantBToken}`,
+				"if-none-match": "*",
+			},
+			body: new Uint8Array([1, 2, 3]),
+		});
+		expect(deniedRef.status).toBe(403);
+
+		// - Evidence targeting a non-shared segment index (ver.at + 99) is denied with 403.
+		const badEvidenceKey = `tenants/000000000000a/cells/0000000000001/reads/${String(ver.at + 99).padStart(13, "0")}/000000000000b/0000000000001`;
+		const deniedEv = await SELF.fetch(`${BASE_URL}/v1/objects/${badEvidenceKey}`, {
+			method: "PUT",
+			headers: {
+				authorization: `Bearer ${tenantBToken}`,
+				"if-none-match": "*",
+			},
+			body: new Uint8Array([1, 2, 3]),
+		});
+		expect(deniedEv.status).toBe(403);
+
+		// Scatter/gather multi-view read on read-only base (#3259).
 		const ro = await CladefsBlockDevice.openReadOnly({
 			gateway: tenantBClient,
 			cellId: baseCell,
@@ -272,19 +434,20 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with WASM, OPFS cache & boo
 			evidenceTenant: "b",
 		});
 		expect(ro.readOnly).toBe(true);
-		const readBack0 = await ro.read(0, 16 * 1024);
-		expect(readBack0.subarray(0, 4096)).toEqual(new Uint8Array(4096).fill(0x41));
-		expect(readBack0.subarray(4096, 12288)).toEqual(new Uint8Array(8192)); // discarded + zeroed
-		expect(readBack0.subarray(12288, 16384)).toEqual(new Uint8Array(4096).fill(0x41));
-
-		const readBack1 = await ro.read(1024 * 1024, 4096);
-		expect(readBack1).toEqual(new Uint8Array(4096).fill(0x42));
+		const v0 = new Uint8Array(4096);
+		const v1 = new Uint8Array(8192);
+		const v2 = new Uint8Array(4096);
+		await ro.read(0, [v0, v1, v2]);
+		expect(v0).toEqual(new Uint8Array(4096).fill(0x41));
+		expect(v1).toEqual(new Uint8Array(8192)); // discarded + zeroed
+		expect(v2).toEqual(new Uint8Array(4096).fill(0x41));
+		expect(await ro.readBytes(1024 * 1024, 4096)).toEqual(new Uint8Array(4096).fill(0x42));
 
 		const evidenceKey = await ro.flushReadEvidence();
 		expect(evidenceKey).toBeTruthy();
 		await ro.close();
 
-		// 3. O(1) fork into tenant "b"'s writable cell, backed by OPFS sync-handle cache.
+		// 3. O(1) fork into tenant "b"'s allowlisted cell (automatically materializes missing checkpoint #3277!).
 		const forkHead = await CladefsBlockDevice.forkVersion({
 			gateway: tenantBClient,
 			parentCellId: baseCell,
@@ -300,23 +463,25 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with WASM, OPFS cache & boo
 			gateway: tenantBClient,
 			cellId: forkCell,
 			cache: opfsCache,
-			l1CacheBytes: 0, // force every cache lookup through OPFS L2 to verify OPFS caching!
+			l1CacheBytes: 0,
 			heartbeatIntervalMs: 0,
 		});
 
-		// Boot-order prefetch fetches predicted parts in one batched request & fills OPFS.
 		const prefetch = await forked.prefetchBootOrder();
 		expect(prefetch.recordings).toBeGreaterThanOrEqual(1);
 		expect(prefetch.fetchedParts).toBeGreaterThanOrEqual(1);
 		expect(prefetch.batchRequests).toBe(1);
 
-		// Reading from forked cell now hits the OPFS cache cleanly.
-		const forkRead = await forked.read(0, 4096);
-		expect(forkRead).toEqual(new Uint8Array(4096).fill(0x41));
+		expect(await forked.readBytes(0, 4096)).toEqual(new Uint8Array(4096).fill(0x41));
 		expect(opfsCache.hits).toBeGreaterThanOrEqual(1);
 
-		// Corrupt every cached OPFS file and verify OpfsPartCache's CRC32C trailer detects corruption
-		// and self-heals by re-fetching from the gateway without surfacing corrupted plaintext.
+		// Delete index.json and reopen OpfsPartCache with a tiny budget to verify disk reconciliation (#3279).
+		opfsFiles.delete("cladefs-parts-v1/index.json");
+		const reconciled = await OpfsPartCache.open({ root: opfsRoot, maxBytes: 16 * 1024 * 1024 });
+		expect(reconciled).toBeInstanceOf(OpfsPartCache);
+		expect((reconciled as OpfsPartCache).totalBytes).toBeGreaterThan(0);
+
+		// Tamper cached sealed bytes in OPFS and verify frame authentication rejects and self-heals (#3258).
 		for (const [name, bytes] of opfsFiles) {
 			if (name.endsWith(".part") && bytes.byteLength > 0) {
 				const broken = new Uint8Array(bytes);
@@ -324,12 +489,9 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with WASM, OPFS cache & boo
 				opfsFiles.set(name, broken);
 			}
 		}
-		const healedRead = await forked.read(1024 * 1024, 4096);
-		expect(healedRead).toEqual(new Uint8Array(4096).fill(0x42));
+		expect(await forked.readBytes(1024 * 1024, 4096)).toEqual(new Uint8Array(4096).fill(0x42));
 
-		// Local writes on the fork do not alter the parent base version.
-		const forkWrite = new Uint8Array(4096).fill(0x99);
-		await forked.write(0, forkWrite);
+		await forked.writeBytes(0, new Uint8Array(4096).fill(0x99));
 		await forked.flush();
 		await forked.close();
 
@@ -338,15 +500,16 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with WASM, OPFS cache & boo
 			cellId: baseCell,
 			versionId: ver.id,
 		});
-		expect(await verifyBase.read(0, 4096)).toEqual(new Uint8Array(4096).fill(0x41));
+		expect(await verifyBase.readBytes(0, 4096)).toEqual(new Uint8Array(4096).fill(0x41));
 		await verifyBase.close();
 	});
 });
 
-describe("Browser-tab & Linux cladefsd writer fencing", () => {
-	it("fences displaced Tab A cleanly when Tab B takes the cell, and jumps above external R2 takes", async () => {
+describe("Browser-tab & Linux cladefsd writer fencing (#3251, #3268, #3269, #3270, #3278)", () => {
+	it("fences displaced tabs, preserves healthy writers on failed opens, canonicalizes cell IDs, and catches equal-token Linux takeovers", async () => {
 		const client = makeClient();
 		const cellId = "c/1";
+		const paddedCellId = "000000000000c/0000000000001";
 		const fencedEvents: FencedError[] = [];
 
 		// Tab A creates and holds the cell.
@@ -359,19 +522,41 @@ describe("Browser-tab & Linux cladefsd writer fencing", () => {
 			onFenced: (err) => fencedEvents.push(err),
 		});
 		expect(tabA.token).toBe("1");
-		await tabA.write(0, new Uint8Array(4096).fill(0x11));
+		await tabA.writeBytes(0, new Uint8Array(4096).fill(0x11));
 		await tabA.flush();
 		expect(await tabA.checkFence()).toBe(true);
 
-		// Tab B opens the same cell, receiving a strictly higher fencing token (2) and taking head.
+		// A failed duplicate create or wrong-kind open MUST NOT fence healthy Tab A (#3278)!
+		await expect(
+			CladefsBlockDevice.create({
+				gateway: client,
+				cellId,
+				size: 512 * 1024,
+				holder: "888",
+				heartbeatIntervalMs: 0,
+			}),
+		).rejects.toThrow();
+		await expect(
+			CladefsBlockDevice.open({
+				gateway: client,
+				cellId,
+				kind: "memory", // wrong kind!
+				holder: "889",
+				heartbeatIntervalMs: 0,
+			}),
+		).rejects.toThrow();
+		expect(await tabA.checkFence()).toBe(true);
+		expect(tabA.isFenced).toBe(false);
+
+		// Short and zero-padded cell IDs MUST share the exact same DO coordinator (#3268).
 		const tabB = await CladefsBlockDevice.open({
 			gateway: client,
-			cellId,
+			cellId: paddedCellId,
 			holder: "202",
 			heartbeatIntervalMs: 0,
 		});
 		expect(BigInt(tabB.token!)).toBeGreaterThan(BigInt(tabA.token!));
-		await tabB.write(0, new Uint8Array(4096).fill(0x22));
+		await tabB.writeBytes(0, new Uint8Array(4096).fill(0x22));
 		await tabB.flush();
 
 		// Tab A's heartbeat immediately detects fencing and invokes onFenced.
@@ -379,39 +564,56 @@ describe("Browser-tab & Linux cladefsd writer fencing", () => {
 		expect(tabA.isFenced).toBe(true);
 		expect(fencedEvents.length).toBe(1);
 		expect(fencedEvents[0]).toBeInstanceOf(FencedError);
-
-		// Tab A cannot flush or write after being fenced.
 		await expect(tabA.flush()).rejects.toBeInstanceOf(FencedError);
 		await tabA.close();
 
-		// Even if Tab C bypasses checkFence and tries to flush after Tab D takes head in R2 directly
-		// (simulating a Linux `cladefsd` host taking the cell with a huge token like 500),
-		// R2 CAS `head::swap` rejects the stale writer with FencedError!
+		// Equal-token Linux takeover directly in R2 (#3269): Linux `cladefsd` talks directly to R2
+		// (bypassing the browser gateway) and retakes the cell with the SAME token as Tab B under a
+		// fresh holder ID 9998; Tab B's next heartbeat must detect it and report fenced!
+		const r2Direct = createR2Bridge(env.BUCKET);
+		const linuxSameTokenHandle = await openCell(
+			r2Direct,
+			client,
+			undefined,
+			cellId,
+			"disk",
+			"9998",
+			tabB.token!,
+			undefined,
+		);
+		await linuxSameTokenHandle.close();
+		expect(await tabB.checkFence()).toBe(false);
+		expect(tabB.isFenced).toBe(true);
+		await tabB.close();
+
+		// Higher-token external takeover directly in R2 (token 500) fences Tab C on flush and
+		// advances next browser claim >= 501.
 		const tabC = await CladefsBlockDevice.open({
 			gateway: client,
 			cellId,
 			holder: "303",
 			heartbeatIntervalMs: 0,
 		});
-		await tabC.write(4096, new Uint8Array(4096).fill(0x33));
+		await tabC.writeBytes(4096, new Uint8Array(4096).fill(0x33));
 
-		// Simulate Linux `cladefsd` taking the cell directly with token 500 (bypassing DO `/claim`).
-		const linuxWorker = await CladefsBlockDevice.open({
-			gateway: client,
+		const linuxWorkerHandle = await openCell(
+			r2Direct,
+			client,
+			undefined,
 			cellId,
-			holder: "9999",
-			token: "500",
-			heartbeatIntervalMs: 0,
-		});
-		await linuxWorker.write(0, new Uint8Array(4096).fill(0x77));
-		await linuxWorker.flush();
-		await linuxWorker.close();
+			"disk",
+			"9999",
+			"500",
+			undefined,
+		);
+		await linuxWorkerHandle.write(0, new Uint8Array(4096).fill(0x77));
+		await linuxWorkerHandle.flush();
+		await linuxWorkerHandle.close();
 
-		// Tab C's flush hits R2 CAS fencing and throws FencedError without corrupting Linux's data.
+		// Tab C's flush hits gateway/R2 fencing and throws FencedError without corrupting Linux's data (#3251).
 		await expect(tabC.flush()).rejects.toBeInstanceOf(FencedError);
 		await tabC.close();
 
-		// Next browser claim sees head.token=500 in R2 and mints >= 501 automatically!
 		const nextBrowser = await CladefsBlockDevice.open({
 			gateway: client,
 			cellId,
@@ -419,48 +621,79 @@ describe("Browser-tab & Linux cladefsd writer fencing", () => {
 			heartbeatIntervalMs: 0,
 		});
 		expect(BigInt(nextBrowser.token!)).toBeGreaterThanOrEqual(501n);
-		expect(await nextBrowser.read(0, 4096)).toEqual(new Uint8Array(4096).fill(0x77));
+		expect(await nextBrowser.readBytes(0, 4096)).toEqual(new Uint8Array(4096).fill(0x77));
 		await nextBrowser.close();
-		// Tab B was displaced by Tab C / Linux / nextBrowser; closing it reports FencedError.
-		await expect(tabB.close()).rejects.toBeInstanceOf(FencedError);
+
+		// Token exhaustion at u64::MAX must return 409 without persisting an out-of-range token (#3270).
+		const exhaustStub = env.CELL_FENCE.get(env.CELL_FENCE.idFromName("z/9"));
+		const maxRes = await exhaustStub.fetch("https://fence.internal/claim", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				holder: "1",
+				observedHeadToken: "18446744073709551615",
+			}),
+		});
+		expect(maxRes.status).toBe(409);
 	});
 });
 
-describe("CladefsMemoryCell (Kind::Memory) unkernel KernelSnapshot lifecycle", () => {
-	it("saves, versions, forks, and demand-pages sparse KernelSnapshot images", async () => {
+describe("CladefsMemoryCell (Kind::Memory) typed unkernel KernelSnapshot & fencing (#3260, #3288, #3292)", () => {
+	it("round-trips typed UnkernelKernelSnapshot preserving input: Uint8Array, streams RAM, and enforces local fence", async () => {
 		const client = makeClient();
 		const memBase = "d/1";
 		const memFork = "d/2";
 		const cache = new MemoryPartCache(16 * 1024 * 1024);
 
-		// Build a 1 MiB guest RAM image with sparse non-zero pages at page 0 and page 200.
 		const ram = new Uint8Array(1024 * 1024);
 		ram.fill(0xaa, 0, 4096);
 		ram.fill(0xbb, 200 * 4096, 201 * 4096);
+		const unreadConsoleInput = new Uint8Array([0x1b, 0x5b, 0x41, 0x6c, 0x73, 0x0a]);
 
-		const metadata = {
-			arch: "wasm32",
-			kernel: "unkernel-linux-6.12",
-			pc: "0x80001234",
-			ramBytes: ram.byteLength,
+		const snapshot: UnkernelKernelSnapshot = {
+			version: 1,
+			fingerprint: "unkernel-wasm64-6.12-test",
+			cpus: 2,
+			memory64: true,
+			memory: ram,
+			freeBytes: 512 * 1024,
+			monotonicMs: 42_123,
+			consoleSize: (24 << 16) | 80,
+			input: unreadConsoleInput,
+			disks: [{ name: "a/1", identity: "cladefs:a/1", gen: 3 }],
+			devices: {},
 		};
 
 		const cell = await CladefsMemoryCell.create({
 			gateway: client,
 			cellId: memBase,
 			size: 2 * 1024 * 1024,
+			holder: "701",
 			cache,
 			heartbeatIntervalMs: 0,
 		});
-		const savedInfo = await cell.saveKernelSnapshot(metadata, ram);
+		const savedInfo = await cell.saveUnkernelSnapshot(snapshot);
 		expect(savedInfo.formatVersion).toBe(1);
 		expect(savedInfo.ramLen).toBe(ram.byteLength);
 
 		const ver = await cell.makeVersion();
 		await cell.shareVersion(ver.id, true);
-		await cell.close();
 
-		// O(1) fork the memory snapshot cell and verify demand-paged RAM reads.
+		// Displace `cell` with another holder and verify `saveUnkernelSnapshot` respects the local
+		// fence (#3292).
+		const rival = await CladefsMemoryCell.open({
+			gateway: client,
+			cellId: memBase,
+			holder: "702",
+			heartbeatIntervalMs: 0,
+		});
+		expect(await cell.checkFence()).toBe(false);
+		expect(cell.isFenced).toBe(true);
+		await expect(cell.saveUnkernelSnapshot(snapshot)).rejects.toBeInstanceOf(FencedError);
+		await cell.close();
+		await rival.close();
+
+		// O(1) fork and restore typed KernelSnapshot preserving `input: Uint8Array` (#3260).
 		await CladefsMemoryCell.forkVersion({
 			gateway: client,
 			parentCellId: memBase,
@@ -472,15 +705,18 @@ describe("CladefsMemoryCell (Kind::Memory) unkernel KernelSnapshot lifecycle", (
 			gateway: client,
 			cellId: memFork,
 		});
-		const loaded = await restored.loadKernelSnapshot<typeof metadata>();
-		expect(loaded.metadata).toEqual(metadata);
-
-		const page0 = await restored.readSnapshotRam(loaded.info, 0, 4096);
-		const sparseZeroPage = await restored.readSnapshotRam(loaded.info, 50 * 4096, 4096);
-		const page200 = await restored.readSnapshotRam(loaded.info, 200 * 4096, 4096);
-		expect(page0).toEqual(new Uint8Array(4096).fill(0xaa));
-		expect(sparseZeroPage).toEqual(new Uint8Array(4096));
-		expect(page200).toEqual(new Uint8Array(4096).fill(0xbb));
+		const { info, snapshot: restoredSnap } = await restored.loadUnkernelSnapshot();
+		expect(info.ramLen).toBe(ram.byteLength);
+		expect(restoredSnap.fingerprint).toBe(snapshot.fingerprint);
+		expect(restoredSnap.cpus).toBe(2);
+		expect(restoredSnap.memory64).toBe(true);
+		expect(restoredSnap.input).toBeInstanceOf(Uint8Array);
+		expect(restoredSnap.input).toEqual(unreadConsoleInput);
+		expect(restoredSnap.memory.subarray(0, 4096)).toEqual(new Uint8Array(4096).fill(0xaa));
+		expect(restoredSnap.memory.subarray(50 * 4096, 51 * 4096)).toEqual(new Uint8Array(4096));
+		expect(restoredSnap.memory.subarray(200 * 4096, 201 * 4096)).toEqual(
+			new Uint8Array(4096).fill(0xbb),
+		);
 		await restored.close();
 	});
 });

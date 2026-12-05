@@ -26,7 +26,12 @@ export {
 } from "./opfs-cache.ts";
 export {
 	FencedError,
+	UNKERNEL_BLK_F_DISCARD,
+	UNKERNEL_BLK_F_FLUSH,
+	UNKERNEL_BLK_F_RO,
+	UNKERNEL_BLK_F_WRITE_ZEROES,
 	isFencedErrorMessage,
+	type ActivateResponse,
 	type BatchRequest,
 	type BatchRequestItem,
 	type BatchResponseItem,
@@ -37,6 +42,7 @@ export {
 	type BucketVersion,
 	type CellInfo,
 	type ClaimResponse,
+	type DiskSnapshotState,
 	type HeadSummary,
 	type HeartbeatResponse,
 	type KernelSnapshotInfo,
@@ -47,6 +53,7 @@ export {
 	type PrefetchPlan,
 	type PrefetchStats,
 	type UnkernelBlockDevice,
+	type UnkernelKernelSnapshot,
 	type VersionInfo,
 } from "./types.ts";
 export { ensureWasm, ensureWasmSync } from "../wasm-loader.ts";

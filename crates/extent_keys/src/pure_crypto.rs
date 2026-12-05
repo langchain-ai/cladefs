@@ -161,36 +161,34 @@ pub(crate) fn aes_kw_unwrap(
     Ok(out)
 }
 
-/// GF(2^128) 4-bit reduction table for NIST SP 800-38D GHASH (`x^128 + x^7 + x^2 + x + 1`).
-const GHASH_REDUCE: [u128; 16] = {
+/// Maximum plaintext/ciphertext bytes per AES-GCM invocation (NIST SP 800-38D: `(2^32 - 2) * 16`).
+const MAX_GCM_DATA_BYTES: u64 = ((1u64 << 32) - 2) * 16;
+
+/// Constant-time bit-by-bit multiplication in GF(2^128) (NIST SP 800-38D, polynomial
+/// `x^128 + x^7 + x^2 + x + 1`, MSB = `x^0`, LSB = `x^127`). Uses only arithmetic bitmasks —
+/// zero table lookups and zero secret-dependent branches (review 514 #3266).
+#[inline]
+fn gf128_mul_ct(x: u128, h: u128) -> u128 {
     const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    let mut table = [0u128; 16];
-    let mut i = 0usize;
-    while i < 16 {
-        let mut v = i as u128;
-        let mut bit = 0;
-        while bit < 4 {
-            let lsb = v & 1;
-            v = (v >> 1) ^ (if lsb != 0 { R } else { 0 });
-            bit += 1;
-        }
-        table[i] = v;
+    let mut z = 0u128;
+    let mut v = h;
+    let mut i = 0u32;
+    while i < 128 {
+        let bit = (x >> (127 - i)) & 1;
+        let mask = 0u128.wrapping_sub(bit);
+        z ^= v & mask;
+        let lsb = v & 1;
+        let r_mask = 0u128.wrapping_sub(lsb);
+        v = (v >> 1) ^ (R & r_mask);
         i += 1;
     }
-    table
-};
-
-/// Multiply `v` by `x` in GF(2^128) (MSB = x^0, LSB = x^127).
-const fn gf128_mul_x(v: u128) -> u128 {
-    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    let lsb = v & 1;
-    (v >> 1) ^ (if lsb != 0 { R } else { 0 })
+    z
 }
 
-/// Pure-Rust AES-256-GCM / GMAC engine with Shoup 4-bit GHASH acceleration.
+/// Pure-Rust constant-time AES-256-GCM / GMAC engine.
 pub(crate) struct PureAead {
     cipher: Aes256,
-    h_table: [u128; 16],
+    h: u128,
 }
 
 impl PureAead {
@@ -200,45 +198,13 @@ impl PureAead {
         cipher.encrypt_block((&mut h_block).into());
         let h = u128::from_be_bytes(h_block);
         h_block.zeroize();
-
-        let h8 = h;
-        let h4 = gf128_mul_x(h8);
-        let h2 = gf128_mul_x(h4);
-        let h1 = gf128_mul_x(h2);
-        let mut h_table = [0u128; 16];
-        for (i, entry) in h_table.iter_mut().enumerate() {
-            let mut acc = 0u128;
-            if (i & 8) != 0 {
-                acc ^= h8;
-            }
-            if (i & 4) != 0 {
-                acc ^= h4;
-            }
-            if (i & 2) != 0 {
-                acc ^= h2;
-            }
-            if (i & 1) != 0 {
-                acc ^= h1;
-            }
-            *entry = acc;
-        }
-        Self { cipher, h_table }
+        Self { cipher, h }
     }
 
-    /// Multiplies `x` by `H` in GF(2^128) using the precomputed 4-bit table.
+    /// Multiplies `x` by `H` in GF(2^128) in constant time (zero secret-dependent table indexing).
     #[inline]
     fn ghash_mul(&self, x: u128) -> u128 {
-        let bytes = x.to_be_bytes();
-        let mut z = 0u128;
-        for &b in bytes.iter().rev() {
-            let lo = (b & 0x0f) as usize;
-            let rem = (z & 0x0f) as usize;
-            z = (z >> 4) ^ GHASH_REDUCE[rem] ^ self.h_table[lo];
-            let hi = (b >> 4) as usize;
-            let rem = (z & 0x0f) as usize;
-            z = (z >> 4) ^ GHASH_REDUCE[rem] ^ self.h_table[hi];
-        }
-        z
+        gf128_mul_ct(x, self.h)
     }
 
     /// Computes GHASH over streaming AAD slices and a ciphertext slice.
@@ -296,6 +262,12 @@ impl PureAead {
 
     /// Applies AES-256-CTR starting from `counter = 2` (NIST SP 800-38D `GCTR`).
     fn gctr(&self, nonce: &[u8; 12], in_out: &mut [u8]) {
+        assert!(
+            (in_out.len() as u64) <= MAX_GCM_DATA_BYTES,
+            "AES-GCM message length {} exceeds NIST SP 800-38D limit {}",
+            in_out.len(),
+            MAX_GCM_DATA_BYTES
+        );
         let mut counter_block = [0u8; 16];
         counter_block[..12].copy_from_slice(nonce);
         let mut counter: u32 = 2;
@@ -321,6 +293,12 @@ impl PureAead {
     }
 
     pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], in_out: &mut [u8]) -> [u8; TAG_LEN] {
+        assert!(
+            (in_out.len() as u64) <= MAX_GCM_DATA_BYTES,
+            "AES-GCM plaintext length {} exceeds limit {}",
+            in_out.len(),
+            MAX_GCM_DATA_BYTES
+        );
         self.gctr(nonce, in_out);
         let mut tag = self.ghash(&[aad], in_out);
         let mask = self.tag_mask(nonce);
@@ -337,6 +315,9 @@ impl PureAead {
         in_out: &mut [u8],
         tag: &[u8; TAG_LEN],
     ) -> Result<(), Unauthentic> {
+        if (in_out.len() as u64) > MAX_GCM_DATA_BYTES {
+            return Err(Unauthentic("a ciphertext exceeding AES-GCM message limit"));
+        }
         let mut expected = self.ghash(&[aad], in_out);
         let mask = self.tag_mask(nonce);
         for (t, m) in expected.iter_mut().zip(mask.iter()) {
@@ -373,6 +354,6 @@ impl PureAead {
 
 impl Drop for PureAead {
     fn drop(&mut self) {
-        self.h_table.zeroize();
+        self.h.zeroize();
     }
 }

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import { decodeBatchResponse, type BatchRequestItem, type BatchResponseItem } from "../batch.ts";
-import type { ClaimResponse, HeartbeatResponse } from "../fence-do.ts";
+import type { ActivateResponse, ClaimResponse, HeartbeatResponse } from "../fence-do.ts";
 import type { HeadSummary } from "../gateway.ts";
 import {
 	makeCodedError,
@@ -317,6 +317,46 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 		);
 		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());
 		return (await resp.json()) as ClaimResponse;
+	}
+
+	async activateCell(
+		cellId: string,
+		holder: string,
+		token: string,
+		options?: { softTtlMs?: number },
+	): Promise<ActivateResponse> {
+		const [tenant, cell] = cellId.split("/");
+		const resp = await this.#fetch(
+			this.#url(`/v1/cells/${encodeURIComponent(tenant)}/${encodeURIComponent(cell)}/activate`),
+			{
+				method: "POST",
+				headers: this.#headers({ "content-type": "application/json" }),
+				body: JSON.stringify({
+					holder,
+					token,
+					softTtlMs: options?.softTtlMs,
+				}),
+			},
+		);
+		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());
+		return (await resp.json()) as ActivateResponse;
+	}
+
+	async materializeCheckpoint(
+		parentCellId: string,
+		versionId: string,
+	): Promise<{ key: string; created: boolean; at: number; epoch: number }> {
+		const [tenant, cell] = parentCellId.split("/");
+		const resp = await this.#fetch(
+			this.#url(`/v1/cells/${encodeURIComponent(tenant)}/${encodeURIComponent(cell)}/checkpoint`),
+			{
+				method: "POST",
+				headers: this.#headers({ "content-type": "application/json" }),
+				body: JSON.stringify({ versionId }),
+			},
+		);
+		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());
+		return (await resp.json()) as { key: string; created: boolean; at: number; epoch: number };
 	}
 
 	async heartbeatCell(cellId: string, holder: string, token: string): Promise<HeartbeatResponse> {

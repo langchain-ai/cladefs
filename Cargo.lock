@@ -1209,6 +1209,7 @@ dependencies = [
  "storage_device",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "zeroize",
 ]
 
 [[package]]

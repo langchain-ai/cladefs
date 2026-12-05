@@ -109,6 +109,17 @@ pub async fn resolve_ring(
         return Err(Error::Kms(format!("cell {cell} has no KEK for writing")));
     }
 
+    // A keyed fork must carry its parent's inherited DEK in `head.inherited` (review 514 #3274).
+    if !head.deks.is_empty()
+        && let Some(origin) = head.origin()
+        && !encrypted.contains(&origin.parent.id)
+    {
+        return Err(Error::Corrupt(format!(
+            "cell {cell}: keyed fork is missing inherited DEK for parent {}",
+            origin.parent
+        )));
+    }
+
     // If the cell was forked without inherited DEKs populated yet, walk ancestors.
     if head.deks.is_empty() {
         let mut next_parent = head.origin().map(|origin| origin.parent);
@@ -121,7 +132,9 @@ pub async fn resolve_ring(
                 return Err(Error::Lost(format!("ancestor cell {parent}")));
             };
             let parent_keks = unwrap_cell_keks(kms, parent, &parent_head).await?;
-            encrypted.insert(parent.id);
+            if !parent_head.keks.is_empty() || !parent_head.deks.is_empty() {
+                encrypted.insert(parent.id);
+            }
             for dek in &parent_head.deks {
                 let kek = parent_keks.get(&dek.kek).ok_or_else(|| {
                     Error::Corrupt(format!("ancestor {parent} missing KEK {}", dek.kek))
@@ -143,6 +156,14 @@ pub async fn resolve_ring(
                 ));
             }
             if !parent_head.deks.is_empty() {
+                if let Some(grand) = parent_head.origin()
+                    && !encrypted.contains(&grand.parent.id)
+                {
+                    return Err(Error::Corrupt(format!(
+                        "ancestor {parent}: keyed fork is missing inherited DEK for parent {}",
+                        grand.parent
+                    )));
+                }
                 break;
             }
             next_parent = parent_head.origin().map(|o| o.parent);
