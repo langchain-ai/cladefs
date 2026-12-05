@@ -1414,7 +1414,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                             });
                             continue;
                         }
-                        Ok(super::remote::ReconciledTable::Replaced(replacement)) => {
+                        Ok(super::remote::ReconciledTable::Replaced {
+                            table: replacement, ..
+                        }) => {
                             cas.replace_pack_entries(&item.key, &replacement);
                             local_cell::upload::blocking(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1526,7 +1528,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         cas.learn_pack(&pack);
                     }
                 }
-                Ok(super::remote::ReconciledTable::Replaced(replacement)) => {
+                Ok(super::remote::ReconciledTable::Replaced {
+                    size: rep_size,
+                    table: replacement,
+                }) => {
+                    let rep_fp = super::remote::table_fingerprint(&replacement);
+                    let rep_count = replacement.entries.len() as u64;
                     cas.replace_pack_entries(&key, &replacement);
                     local_cell::upload::blocking(|| {
                         let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1535,12 +1542,34 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                     });
                     // Publish a follow-up manifest with the replacement table so cold readers
                     // whose `known.packs` observed the earlier manifest still learn the
-                    // replacement and invalidate stale entries (board 16140, review 622 #3920).
+                    // replacement and invalidate stale entries. If this corrective PUT fails
+                    // transiently, re-queue a lightweight `ReconciledUp` item targeting the
+                    // replacement's `(rep_size, rep_fp)` and return `false` so `Flush` waits until
+                    // the replacement manifest is durable (board 16140, review 622 #3920, review
+                    // 623 #3927).
                     let follow_up = [Listed { key: Arc::clone(&key), table: replacement }];
                     if let Err(err) = super::remote::write_manifest(cas, &follow_up).await {
                         log::warn!(
-                            "cladefsd: CAS: writing replacement index manifest for {key}: {err}"
+                            "cladefsd: CAS: writing replacement index manifest for {key}: {err}: \
+                             tried again"
                         );
+                        let retry_item = PendingManifest {
+                            key,
+                            pack,
+                            entry_count: rep_count,
+                            source: PendingSource::ReconciledUp {
+                                size: rep_size,
+                                table_fp: rep_fp,
+                                corrupt_local: true,
+                            },
+                        };
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        let later = std::mem::take(&mut progress.listed);
+                        progress.listed.push(retry_item);
+                        progress.listed.extend(reconciled_to_confirm.into_iter().map(|(it, _)| it));
+                        progress.listed.extend(left);
+                        progress.listed.extend(later);
+                        return false;
                     }
                 }
                 Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {

@@ -5991,7 +5991,7 @@ async fn damaged_local_up_same_size_replacement_before_manifest_retry_does_not_c
         gate.add_permits(4);
         let res = verify.await.unwrap().expect("stable verification must retry after HEAD change");
         assert!(
-            matches!(res, super::remote::ReconciledTable::Replaced(t) if t.entries == table_big.entries),
+            matches!(res, super::remote::ReconciledTable::Replaced { table: t, .. } if t.entries == table_big.entries),
             "concurrent larger replacement must resolve as Replaced, never GoneOrCorrupt"
         );
     }
@@ -6138,26 +6138,40 @@ async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and
     assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
     assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 
-    // #3922: a replacement table with 65,537 entries (> RETIRED_LIMIT) must NOT evict itself from
-    // `replaced_packs`; it falls back to `RejectAll` and continues rejecting stale coordinates.
-    let huge_key: Arc<str> = Arc::from("_cas/packs/20261205/00000000000000000000000000003922.pack");
-    let huge_entries: Vec<(Sha, Stored)> = (0u64..65_537)
-        .map(|i| {
-            let mut sha = [0u8; 32];
-            sha[..8].copy_from_slice(&i.to_le_bytes());
-            (
-                sha,
-                Stored {
-                    offset: i * 64,
-                    len: 32,
-                    raw_len: 32,
-                    encoding: format::Encoding::Raw,
-                    crc: 0,
-                },
-            )
-        })
-        .collect();
-    writer2.cas.replace_pack_entries(&huge_key, &Table { entries: huge_entries });
+    // #3922 & #3929: a replacement table with 65,537 entries (> RETIRED_LIMIT) must NOT evict
+    // itself from `replaced_packs` (falls back to `RejectAll` and rejects stale coordinates in
+    // `is_retired` / `learn_remote`), while valid blobs whose ONLY copy is in that live pack
+    // remain readable via `GetBlob` -> `lookup_evicted` Phase 2 direct suffix scan.
+    let valid_huge_blob = noise(1149, 1024);
+    let rec_valid = format::Record::of(format::sha256(&valid_huge_blob), &valid_huge_blob, 0);
+    let valid_stored = rec_valid.stored_at(0);
+    let mut huge_pack_bytes = rec_valid.encode();
+    let base_off = huge_pack_bytes.len() as u64;
+    let stride = format::HEADER + 1;
+    let mut huge_entries: Vec<(Sha, Stored)> = Vec::with_capacity(65_537);
+    huge_entries.push((rec_valid.sha, valid_stored));
+    for i in 1u64..65_537 {
+        let mut sha = [0u8; 32];
+        sha[..8].copy_from_slice(&i.to_le_bytes());
+        huge_entries.push((
+            sha,
+            Stored {
+                offset: base_off + (i - 1) * stride + format::HEADER,
+                len: 1,
+                raw_len: 1,
+                encoding: format::Encoding::Raw,
+                crc: 0,
+            },
+        ));
+    }
+    huge_pack_bytes.resize((base_off + 65_536 * stride) as usize, 0);
+    let huge_table = Table { entries: huge_entries };
+    huge_pack_bytes.extend_from_slice(&huge_table.encode(huge_pack_bytes.len() as u64));
+    let today = format::date(writer2.cas.bucket_now());
+    let huge_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000003922.pack"));
+    cluster.raw.put(&huge_key, huge_pack_bytes.into(), PutMode::Overwrite).await.unwrap();
+    writer2.cas.replace_pack_entries(&huge_key, &huge_table);
     let evicted_stale = Remote {
         key: Arc::clone(&huge_key),
         stored: Stored { offset: 0, len: 32, raw_len: 32, encoding: format::Encoding::Raw, crc: 0 },
@@ -6179,6 +6193,118 @@ async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and
             .is_none(),
         "learn_remote must reject stale coordinate under RejectAll for >65,536-entry replacement"
     );
+    assert_eq!(
+        writer2.get(&valid_huge_blob).await.as_deref(),
+        Ok(&valid_huge_blob[..]),
+        "valid blob in >65,536-entry RejectAll replacement pack must stay readable via GetBlob"
+    );
+
+    // #3930: on a fresh node after restart (with no process-local `replaced_packs` record),
+    // reading a durable action wrapper citing stale `(blob_a_old, key)` must verify the output
+    // coordinate before trusting it, return `Ok(None)`, and NOT let `PutBlob` deduplicate.
+    {
+        let cluster = Cluster::new();
+        let old_blob = noise(1150, 2048);
+        let new_blob = noise(1151, 2048);
+        let rec_old = format::Record::of(format::sha256(&old_blob), &old_blob, 0);
+        let rec_new = format::Record::of(format::sha256(&new_blob), &new_blob, 0);
+        let mut pack_new = rec_new.encode();
+        let table_new = Table { entries: vec![(rec_new.sha, rec_new.stored_at(0))] };
+        pack_new.extend_from_slice(&table_new.encode(pack_new.len() as u64));
+        let key = format!("_cas/packs/{today}/00000000000000000000000000003930.pack");
+        cluster.raw.put(&key, pack_new.into(), PutMode::Overwrite).await.unwrap();
+
+        let action_sha = format::sha256(b"action-3930");
+        let stale_wrapper = ActionResult {
+            result: b"stale-result".to_vec(),
+            outputs: vec![Output {
+                sha: rec_old.sha,
+                size: rec_old.raw_len,
+                at: Some((Arc::from(key.as_str()), rec_old.stored_at(0))),
+            }],
+        };
+        cluster
+            .raw
+            .put(
+                &settings().action_key(&action_sha),
+                stale_wrapper.encode().into(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+        let fresh = cluster.node("fresh", Settings { memory_bytes: 0, ..settings() }, false);
+        fresh.cas.indexed().await;
+        assert!(
+            fresh.cas.get_action(action_sha).await.unwrap().is_none(),
+            "durable action wrapper citing replaced pack must fail output verification"
+        );
+        // Subsequent PutBlob(old_blob) + Flush must NOT deduplicate against the stale wrapper.
+        fresh.put(&[&old_blob]).await;
+        fresh.flush().await;
+        let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+        reader.cas.indexed().await;
+        assert_eq!(reader.get(&old_blob).await.as_deref(), Ok(&old_blob[..]));
+    }
+
+    // #3928: if an older stale manifest's GET fails on pass 1 while a newer replacement manifest
+    // succeeds, retrying the older manifest on pass 2 must reconcile against the live bucket pack
+    // rather than replacing the newer table with the older stale table.
+    {
+        let cluster = Cluster::new();
+        let old_blob = noise(1152, 2048);
+        let new_blob = noise(1153, 2048);
+        let rec_old = format::Record::of(format::sha256(&old_blob), &old_blob, 0);
+        let rec_new = format::Record::of(format::sha256(&new_blob), &new_blob, 0);
+        let table_old = Table { entries: vec![(rec_old.sha, rec_old.stored_at(0))] };
+        let table_new = Table { entries: vec![(rec_new.sha, rec_new.stored_at(0))] };
+        let mut pack_new = rec_new.encode();
+        pack_new.extend_from_slice(&table_new.encode(pack_new.len() as u64));
+        let key: Arc<str> =
+            Arc::from(format!("_cas/packs/{today}/00000000000000000000000000003928.pack"));
+        cluster.raw.put(&key, pack_new.into(), PutMode::Overwrite).await.unwrap();
+
+        let m_old = format!("_cas/index/{today}/0000000000000001-0000000000000001.idx");
+        let m_new = format!("_cas/index/{today}/0000000000000002-0000000000000002.idx");
+        cluster
+            .raw
+            .put(
+                &m_old,
+                format::encode_manifest(&[format::Listed {
+                    key: Arc::clone(&key),
+                    table: table_old,
+                }])
+                .into(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+        cluster
+            .raw
+            .put(
+                &m_new,
+                format::encode_manifest(&[format::Listed {
+                    key: Arc::clone(&key),
+                    table: table_new,
+                }])
+                .into(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+        // Fail the older manifest GET once so pass 1 ingests `m_new` first, then retry ingests
+        // `m_old` and hits the fingerprint conflict.
+        cluster.objects.rule(Op::Get, &m_old, 1, Act::Refuse);
+        let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+        reader.cas.indexed().await;
+        assert_eq!(
+            reader.cas.find_missing(&[digest(&old_blob)], false).await.unwrap(),
+            vec![digest(&old_blob)],
+            "retried older manifest must not restore superseded table"
+        );
+        assert_eq!(reader.get(&new_blob).await.as_deref(), Ok(&new_blob[..]));
+    }
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

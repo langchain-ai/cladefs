@@ -713,7 +713,7 @@ pub(super) enum ReconciledTable {
     /// Remote object was replaced by a different valid pack (different size or table fingerprint):
     /// invalidate stale coordinates for `key`, learn the replacement's table, and discard the
     /// stale local `.up` WITHOUT blacklisting `key` so the replacement stays visible.
-    Replaced(Table),
+    Replaced { size: u64, table: Table },
 }
 
 /// Result of stably reading a bucket pack's suffix table across concurrent object replacement
@@ -801,7 +801,7 @@ pub(super) async fn read_reconciled_table(
                 "cladefsd: CAS: reconciled {key} changed before manifest write (size {cur_size} \
                  vs {size}): discarding stale local .up pack without blacklisting key"
             );
-            Ok(ReconciledTable::Replaced(table))
+            Ok(ReconciledTable::Replaced { size: cur_size, table })
         }
         StableTable::NotFound => {
             log::info!(
@@ -1143,26 +1143,49 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
             while let Some((key, res)) = reads.next().await {
                 match res {
                     Ok(Some(bytes)) => {
-                        known.manifests.insert(key.clone(), ());
                         match format::decode_manifest(&bytes, &cas.settings.packs()) {
                             Ok(listed) => {
-                                for Listed { key, table } in listed {
+                                let mut manifest_ok = true;
+                                for Listed { key: pack_key, table } in listed {
                                     let fp = table_fingerprint(&table);
-                                    cas.mark_up_manifested(&key, &table);
-                                    let replaced = known
+                                    cas.mark_up_manifested(&pack_key, &table);
+                                    let conflict = known
                                         .packs
-                                        .peek(&key)
+                                        .peek(&pack_key)
                                         .is_some_and(|prev| prev.is_some_and(|p| p != fp));
-                                    if replaced {
-                                        cas.replace_pack_entries(&key, &table);
+                                    if conflict {
+                                        // Two manifests disagree on `pack_key`'s table (e.g. a
+                                        // retried older manifest GET arriving after a newer
+                                        // replacement manifest, or same-millisecond random suffix):
+                                        // resolve against the live bucket object rather than
+                                        // guessing order (board 16140, review 623 #3928).
+                                        match read_table_stable(cas, &pack_key).await {
+                                            Ok(StableTable::Present { table: actual, .. }) => {
+                                                let actual_fp = table_fingerprint(&actual);
+                                                cas.replace_pack_entries(&pack_key, &actual);
+                                                known.packs.insert(pack_key, Some(actual_fp));
+                                            }
+                                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                                cas.retire_pack(&pack_key);
+                                                known.packs.insert(pack_key, None);
+                                            }
+                                            Err(err) => {
+                                                first_err.get_or_insert(err);
+                                                manifest_ok = false;
+                                            }
+                                        }
                                     } else {
-                                        learn(cas, &key, table);
+                                        learn(cas, &pack_key, table);
+                                        known.packs.insert(pack_key, Some(fp));
                                     }
-                                    known.packs.insert(key, Some(fp));
                                 }
-                                read_count += 1;
+                                if manifest_ok {
+                                    known.manifests.insert(key.clone(), ());
+                                    read_count += 1;
+                                }
                             }
                             Err(err) => {
+                                known.manifests.insert(key.clone(), ());
                                 cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                                 log::error!("cladefsd: CAS: {key}: {err}: skipped");
                             }
@@ -2151,7 +2174,13 @@ pub(crate) async fn lookup_evicted_with_budget(
                                     match format::decode_manifest(&bytes, &cas.settings.packs()) {
                                         Ok(entries) => {
                                             for Listed { key: pack_key, table } in entries {
-                                                if seen_packs.len() < budget.max_seen_packs {
+                                                // Leave large `RejectAll` replacement packs out of
+                                                // `seen_packs` so Phase 2 scans their live suffix
+                                                // table directly instead of trusting manifests
+                                                // (review 623 #3929).
+                                                if seen_packs.len() < budget.max_seen_packs
+                                                    && !cas.is_replaced_reject_all(&pack_key)
+                                                {
                                                     seen_packs.insert(Arc::clone(&pack_key));
                                                 }
                                                 for (sha, stored) in table.entries {
@@ -2382,7 +2411,9 @@ pub(crate) async fn lookup_evicted_with_budget(
                                         if wanted.contains(&digest) && !found.contains_key(&digest)
                                         {
                                             let remote = Remote { key: Arc::clone(&key), stored };
-                                            if acceptable(&sha, &remote) {
+                                            if !exclude.contains(&(sha, remote.clone()))
+                                                && !cas.is_retired_pack_direct(&sha, &remote)
+                                            {
                                                 found.insert(digest, remote);
                                             }
                                         }

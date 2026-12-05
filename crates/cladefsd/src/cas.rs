@@ -770,6 +770,21 @@ impl ReplacedPack {
             Self::RejectAll => true,
         }
     }
+
+    /// Rejection check for a coordinate just read directly from the live bucket pack suffix:
+    /// honors `Exact` allowlists while allowing live suffix reads of large `RejectAll` packs so
+    /// valid blobs whose only copy lives in a >65,536-entry replacement pack remain readable
+    /// (review 623 #3929).
+    fn rejects_direct(&self, sha: Sha, stored: Stored) -> bool {
+        match self {
+            Self::Exact(allowed) => !allowed.contains(&(sha, stored)),
+            Self::RejectAll => false,
+        }
+    }
+
+    fn is_reject_all(&self) -> bool {
+        matches!(self, Self::RejectAll)
+    }
 }
 
 /// Bounded map of replaced pack keys (`RETIRED_LIMIT` pack keys at cost 1 each, plus a separate
@@ -778,11 +793,12 @@ impl ReplacedPack {
 pub(crate) struct ReplacedPacks {
     map: Bounded<Arc<str>, ReplacedPack>,
     exact_entries: usize,
+    reject_all_count: usize,
 }
 
 impl ReplacedPacks {
     fn new() -> Self {
-        Self { map: Bounded::new(RETIRED_LIMIT, |_| 1), exact_entries: 0 }
+        Self { map: Bounded::new(RETIRED_LIMIT, |_| 1), exact_entries: 0, reject_all_count: 0 }
     }
 
     /// Records `replacement` for `key`. Returns `true` if the full `Exact` set was installed, or
@@ -790,6 +806,9 @@ impl ReplacedPacks {
     fn insert(&mut self, key: Arc<str>, replacement: &format::Table) -> bool {
         if let Some(prev) = self.map.remove(&key) {
             self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+            if prev.is_reject_all() {
+                self.reject_all_count = self.reject_all_count.saturating_sub(1);
+            }
         }
         let max_exact = RETIRED_LIMIT as usize;
         let len = replacement.entries.len();
@@ -799,12 +818,15 @@ impl ReplacedPacks {
                 self.exact_entries = self.exact_entries.saturating_add(allowed.len());
                 (ReplacedPack::Exact(Arc::new(allowed)), true)
             } else {
+                self.reject_all_count = self.reject_all_count.saturating_add(1);
                 (ReplacedPack::RejectAll, false)
             };
         let evictions_before = self.map.evictions();
         self.map.insert(key, entry);
         if self.map.evictions() > evictions_before {
             self.exact_entries = self.map.map.iter_lru().map(|(_, v)| v.exact_len()).sum();
+            self.reject_all_count =
+                self.map.map.iter_lru().filter(|(_, v)| v.is_reject_all()).count();
         }
         is_exact
     }
@@ -812,11 +834,26 @@ impl ReplacedPacks {
     fn remove(&mut self, key: &Arc<str>) {
         if let Some(prev) = self.map.remove(key) {
             self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+            if prev.is_reject_all() {
+                self.reject_all_count = self.reject_all_count.saturating_sub(1);
+            }
         }
     }
 
     pub(crate) fn rejects(&self, sha: Sha, remote: &Remote) -> bool {
         self.map.peek(&remote.key).is_some_and(|rp| rp.rejects(sha, remote.stored))
+    }
+
+    pub(crate) fn rejects_direct(&self, sha: Sha, remote: &Remote) -> bool {
+        self.map.peek(&remote.key).is_some_and(|rp| rp.rejects_direct(sha, remote.stored))
+    }
+
+    pub(crate) fn is_reject_all(&self, pack_key: &str) -> bool {
+        self.map.peek(&Arc::<str>::from(pack_key)).is_some_and(ReplacedPack::is_reject_all)
+    }
+
+    fn has_reject_all(&self) -> bool {
+        self.reject_all_count > 0
     }
 
     fn evictions(&self) -> u64 {
@@ -1348,6 +1385,26 @@ impl Cas {
             || self.pending_reconcile_packs.lock().unwrap().contains(&remote.key)
     }
 
+    /// Like [`Self::is_retired`], but for coordinates just read directly from the live bucket pack
+    /// suffix in `lookup_evicted` Phase 2 so valid blobs in a >65,536-entry `RejectAll`
+    /// replacement pack remain readable (review 623 #3929).
+    pub(crate) fn is_retired_pack_direct(&self, sha: &Sha, remote: &Remote) -> bool {
+        self.retired.lock().unwrap().peek(&(*sha, remote.clone())).is_some()
+            || self.retired_packs.lock().unwrap().peek(&remote.key).is_some()
+            || self.replaced_packs.lock().unwrap().rejects_direct(*sha, remote)
+            || self.pending_reconcile_packs.lock().unwrap().contains(&remote.key)
+    }
+
+    /// Whether `pack_key` is currently tracked as a large `RejectAll` replacement pack whose live
+    /// suffix must be read directly instead of trusting manifests (review 623 #3929).
+    pub(crate) fn is_replaced_reject_all(&self, pack_key: &str) -> bool {
+        self.replaced_packs.lock().unwrap().is_reject_all(pack_key)
+    }
+
+    fn has_reject_all_replaced_packs(&self) -> bool {
+        self.replaced_packs.lock().unwrap().has_reject_all()
+    }
+
     /// Whether `pack_key` is a recovered `.up` pack still awaiting reconciliation or manifest
     /// publication (board 16140, review 620 #3910).
     pub(crate) fn is_pending_reconcile(&self, pack_key: &str) -> bool {
@@ -1430,6 +1487,13 @@ impl Cas {
                 let remote = Remote { key: Arc::clone(pack_key), stored };
                 self.learn_remote(sha, remote.clone());
                 self.attach_waiting_output(sha, remote);
+            }
+        } else {
+            // Keep the Bloom filter aware of valid blobs in a large `RejectAll` replacement pack
+            // so `GetBlob` can still recover them from the live pack suffix via `lookup_evicted`
+            // without trusting stale manifests/wrappers (review 623 #3929).
+            for &(sha, stored) in &replacement.entries {
+                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
             }
         }
     }
@@ -2537,7 +2601,7 @@ impl Cas {
             // review 563 #3621/#3622).
             if discovery_err.is_none()
                 && needs_discovery(&found, &unavailable)
-                && self.index_has_evictions()
+                && (self.index_has_evictions() || self.has_reject_all_replaced_packs())
             {
                 let mut tried: HashSet<(Sha, Remote)> = HashSet::new();
                 for round in 0..MAX_EVICTED_RETRIES {
@@ -3101,7 +3165,10 @@ impl Cas {
                     });
                 }
             }
-            if !missing.is_empty() && refresh_err.is_none() && self.index_has_evictions() {
+            if !missing.is_empty()
+                && refresh_err.is_none()
+                && (self.index_has_evictions() || self.has_reject_all_replaced_packs())
+            {
                 let still_wanted: HashSet<Digest> = missing
                     .iter()
                     .copied()
@@ -3366,20 +3433,20 @@ impl Cas {
     /// Keeps the result of `action` a peer gave this host, its owner: where it says its outputs
     /// are in the bucket a peer's say-so.
     pub(crate) fn keep_action(&self, action: Sha, kept: ActionResult) {
-        self.learn_outputs(&kept.outputs, false);
+        self.learn_outputs(&kept.outputs);
         self.actions.lock().unwrap().insert(action, Arc::new(kept));
     }
 
-    /// Notes where in the bucket each of `outputs` is, if it says: as the bucket says, if
-    /// `bucket`, as a peer says otherwise.
-    fn learn_outputs(&self, outputs: &[Output], bucket: bool) {
+    /// Notes where in the bucket each of `outputs` says it lives as an unverified hint rather than
+    /// an authoritative remote coordinate: `get_action`'s subsequent `find_missing(..., true)`
+    /// checks already-indexed manifests with zero extra GETs and range-verifies any unindexed
+    /// coordinate before promoting it, so an old action wrapper from before a pack replacement can
+    /// never restore a stale coordinate after restart (board 16140, review 623 #3930).
+    fn learn_outputs(&self, outputs: &[Output]) {
         for output in outputs {
             if let Some((key, stored)) = &output.at {
                 let remote = Remote { key: Arc::clone(key), stored: *stored };
-                match bucket {
-                    true => self.learn_remote(output.sha, remote),
-                    false => self.learn_hint(output.sha, remote),
-                }
+                self.learn_hint(output.sha, remote);
             }
         }
     }
@@ -3397,7 +3464,6 @@ impl Cas {
         action: Sha,
     ) -> Result<Option<Arc<ActionResult>>, Status> {
         let mut found = self.held_action(&action);
-        let mut from_bucket = false;
         if found.is_none()
             && let Some(owner) = self.other_owner(&action)
             && let Some(mut guard) = self.admit_peer(&owner)
@@ -3415,10 +3481,9 @@ impl Cas {
         }
         if found.is_none() {
             found = remote::get_action(self, &action).await?.map(Arc::new);
-            from_bucket = found.is_some();
         }
         let Some(found) = found else { return Ok(None) };
-        self.learn_outputs(&found.outputs, from_bucket);
+        self.learn_outputs(&found.outputs);
         let outputs: Vec<Digest> = found
             .outputs
             .iter()
