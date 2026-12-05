@@ -987,6 +987,9 @@ struct Disk {
     lazy_ranges: Vec<Range<u64>>,
     /// Current logical size of the disk in bytes (whole host pages, `<= region.described.size`).
     size: u64,
+    /// When true, mutations (`commit`, `discard`, `resize`, and direct `F_COMMIT_VQ` flushes)
+    /// are refused with `EROFS`.
+    read_only: bool,
     /// Window byte offsets (page-aligned) of pages that hit a transient WP fault during reclaim
     /// or discard-collapse (empty in normal operation).
     dirty: BTreeSet<u64>,
@@ -2873,6 +2876,7 @@ impl Vm {
         &mut self,
         device: &str,
         cell: &Arc<OpenCell>,
+        read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
         if matches!(self.filling, Filling::Eager) {
@@ -2884,11 +2888,13 @@ impl Vm {
         let region = &self.regions[index];
         match &region.kind {
             RegionKind::Disk(disk) => {
-                return Ok(if Arc::ptr_eq(disk.blocks.cell(), cell) {
-                    Ok(disk.size)
-                } else {
-                    Err(Errno::EBUSY)
-                });
+                return Ok(
+                    if Arc::ptr_eq(disk.blocks.cell(), cell) && disk.read_only == read_only {
+                        Ok(disk.size)
+                    } else {
+                        Err(Errno::EBUSY)
+                    },
+                );
             }
             RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
@@ -2915,18 +2921,31 @@ impl Vm {
                 // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
                 // threshold) so bulk writes stay in fast segments instead of copying into per-extent
                 // own files.
-                let blocks = BlockDevice::open(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?;
-                // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
-                // compact immediately only when < 12.5% live and >= 256 KiB dead (64 blocks),
-                // while letting smaller sparse extents die naturally up to a 256 MiB deferred
-                // dead cap (board 15418).
-                blocks.set_sparse_denom(8);
-                blocks.set_max_cached_nodes(DISK_CELL_MAX_CACHED_NODES);
+                let blocks = if read_only {
+                    let blocks = BlockDevice::open_read_only(
+                        storage_device::DeviceHolder::new(device),
+                        block_device::Options { max_extent_blocks: 512 },
+                    )?;
+                    blocks.set_max_cached_nodes(DISK_CELL_MAX_CACHED_NODES);
+                    blocks
+                } else {
+                    let blocks = BlockDevice::open(
+                        storage_device::DeviceHolder::new(device),
+                        block_device::Options { max_extent_blocks: 512 },
+                    )?;
+                    // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
+                    // compact immediately only when < 12.5% live and >= 256 KiB dead (64 blocks),
+                    // while letting smaller sparse extents die naturally up to a 256 MiB deferred
+                    // dead cap (board 15418).
+                    blocks.set_sparse_denom(8);
+                    blocks.set_max_cached_nodes(DISK_CELL_MAX_CACHED_NODES);
+                    blocks
+                };
                 let size = blocks.size()?;
                 if size == 0 {
+                    if read_only {
+                        return Err(anyhow::Error::new(Errno::EROFS));
+                    }
                     anyhow::ensure!(
                         initial_len > 0,
                         "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
@@ -2938,7 +2957,7 @@ impl Vm {
                     let _growth = cell.stage_capacity_growth(target_cap)?;
                     blocks.resize(initial_len)?;
                     blocks.flush_with_capacity(target_cap)?;
-                } else {
+                } else if !read_only {
                     // Validate persisted image size and alignment BEFORE mutating cell quota so a
                     // rejected attach never produces a durable commit (review 473 #2981).
                     if size <= window_len && size.is_multiple_of(ps) {
@@ -2971,6 +2990,9 @@ impl Vm {
                 return Ok(Err(Errno::EINVAL));
             }
             Err(err) => {
+                if let Some(errno) = err.downcast_ref::<Errno>() {
+                    return Ok(Err(*errno));
+                }
                 log::error!("cladefsd: opening cell {:?}'s image as a disk: {err:#}", cell.cell());
                 return Ok(Err(Errno::EIO));
             }
@@ -3002,6 +3024,7 @@ impl Vm {
             nodes: HashMap::new(),
             lazy_ranges,
             size,
+            read_only,
             dirty: BTreeSet::new(),
             node_last_gen: HashMap::new(),
             private_budget_pages,
@@ -3077,6 +3100,9 @@ impl Vm {
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
         let disk = self.regions[index].disk_mut().expect("disk verified above");
+        if disk.read_only {
+            return Ok(Err(Errno::EROFS));
+        }
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
@@ -3203,8 +3229,11 @@ impl Vm {
         /// an untouched multi-GiB zero span cannot trigger unbounded reads or allocations.
         const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
 
-        if self.regions[index].disk().is_none() {
+        let Some(disk) = self.regions[index].disk() else {
             return Ok(Err(Errno::EINVAL));
+        };
+        if disk.read_only {
+            return Ok(Err(Errno::EROFS));
         }
         bucket_cell::buggify::probe(if sync { "fdisk_commit_sync" } else { "fdisk_commit_async" });
         bucket_cell::buggify::probe("fdisk_commit");
@@ -4172,6 +4201,9 @@ impl Vm {
         let ps = page_size();
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         let size = disk.size;
+        if disk.read_only {
+            return Ok(Err(Errno::EROFS));
+        }
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
@@ -4638,6 +4670,7 @@ impl Vm {
         Ok(self.regions[region_index].disk().and_then(|disk| {
             let flush = flush?;
             let fast_allowed = !disk.failed
+                && !disk.read_only
                 && disk.pending_discards.is_empty()
                 && disk.dirty.is_empty()
                 && disk.private_budget_pages > 0;
@@ -6639,7 +6672,9 @@ impl Vm {
         let cell = AsyncCell::new(cell, self.runtime.clone());
         let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
         let changed = match change {
-            window::Change::Disk => self.attach_disk(&device, cell.as_arc()),
+            window::Change::Disk { read_only } => {
+                self.attach_disk(&device, cell.as_arc(), read_only)
+            }
             window::Change::ResizeDisk { new_size, set_cell_capacity } => {
                 unit(self.resize_disk(&device, cell.as_arc(), new_size, set_cell_capacity))
             }

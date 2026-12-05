@@ -53,7 +53,7 @@ pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
-pub use cladefsd::{ServedMemory, VmSocketGuard};
+pub use cladefsd::{ServedMemory, VmCellGrant, VmSocketGuard};
 /// The gRPC crate [`Daemon::control_service`]'s routes are of, for the process's server.
 pub use tonic;
 
@@ -370,12 +370,31 @@ impl Daemon {
         uid: u32,
         gid: u32,
     ) -> std::result::Result<VmSocketGuard, Errno> {
+        self.serve_vm_cells(
+            vec![VmCellGrant { cell, read_only: false }],
+            socket,
+            Some(uid),
+            Some(gid),
+        )
+        .await
+    }
+
+    /// Serves VM processes connecting to `socket` scoped exclusively to the authorized managed
+    /// cells in `cells` (all belonging to the same tenant, sharing that tenant's arena and DAX
+    /// windows, and enforcing per-cell `read_only` with `EROFS`), mode `0600` owned by
+    /// `(uid, gid)` when given or this process's user otherwise. Dropping the returned
+    /// [`VmSocketGuard`] stops the listener and unlinks `socket`.
+    pub async fn serve_vm_cells(
+        &self,
+        cells: Vec<VmCellGrant>,
+        socket: impl AsRef<Path>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> std::result::Result<VmSocketGuard, Errno> {
         let daemon = Arc::clone(&self.daemon);
         let socket = socket.as_ref().to_owned();
         self.daemon
-            .run(async move {
-                daemon.serve_vm_socket_for_cell(cell, socket, Some(uid), Some(gid)).await
-            })
+            .run(async move { daemon.serve_vm_socket_for_cells(cells, socket, uid, gid).await })
             .await
     }
 

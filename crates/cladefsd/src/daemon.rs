@@ -37,9 +37,21 @@ use tokio::sync::{Semaphore, watch};
 #[cfg(not(madsim))]
 const RUNTIME_THREADS: usize = 4;
 
+/// One managed cell authorized on a per-VM cell-scoped Unix socket
+/// ([`Daemon::serve_vm_socket_for_cells`]).
+#[cfg(not(madsim))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmCellGrant {
+    /// The managed cell ID (`id != 0`).
+    pub cell: cladefs_core::CellId,
+    /// When true, `cladefsd` opens the cell's disk read-only and refuses all guest mutations
+    /// (writes, discards, commits, direct commit virtqueue flushes, and resizes) with `EROFS`.
+    pub read_only: bool,
+}
+
 /// Guard for a per-VM cell-scoped Unix socket listener started by
-/// [`Daemon::serve_vm_socket_for_cell`]. Dropping stops accepting new connections and removes the
-/// socket path.
+/// [`Daemon::serve_vm_socket_for_cell`] or [`Daemon::serve_vm_socket_for_cells`]. Dropping stops
+/// accepting new connections and removes the socket path.
 #[cfg(not(madsim))]
 pub struct VmSocketGuard {
     daemon: Arc<Daemon>,
@@ -536,18 +548,56 @@ impl Daemon {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
-        if cell.id == 0 {
+        self.serve_vm_socket_for_cells(
+            vec![VmCellGrant { cell, read_only: false }],
+            socket,
+            uid,
+            gid,
+        )
+        .await
+    }
+
+    /// Serves VM processes connecting to a new per-VM Unix socket at `socket`, scoped exclusively
+    /// to the authorized managed cells in `cells` (all belonging to the same tenant, sharing that
+    /// tenant's arena and DAX `Windows`, refusing any other cell ID or cell creation with
+    /// `EACCES`, and enforcing per-cell `read_only` with `EROFS`). Mode `0600`, owned by
+    /// `(uid, gid)` when given (for an isolated per-VM user) or this process's user otherwise.
+    /// Dropping the returned [`VmSocketGuard`] stops accepting new connections and unlinks
+    /// `socket`.
+    #[cfg(not(madsim))]
+    pub async fn serve_vm_socket_for_cells(
+        self: &Arc<Self>,
+        cells: Vec<VmCellGrant>,
+        socket: PathBuf,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        let Some(first) = cells.first().copied() else {
             return Err(cladefs_core::Errno::EINVAL);
+        };
+        let tenant = first.cell.tenant;
+        let mut seen = std::collections::HashSet::with_capacity(cells.len());
+        for grant in &cells {
+            if grant.cell.id == 0 || grant.cell.tenant != tenant || !seen.insert(grant.cell) {
+                return Err(cladefs_core::Errno::EINVAL);
+            }
         }
         let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
-        let cell_dir =
-            cells::blocking(move || pool.find_cell(cell)?.ok_or(cladefs_core::Errno::ENOENT))
-                .await?;
-        let owner = match cell.tenant {
+        let lookup = cells.clone();
+        let resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> = cells::blocking(move || {
+            let mut out = Vec::with_capacity(lookup.len());
+            for grant in lookup {
+                let dir = pool.find_cell(grant.cell)?.ok_or(cladefs_core::Errno::ENOENT)?;
+                out.push((grant.cell, dir, grant.read_only));
+            }
+            Ok(out)
+        })
+        .await?;
+        let owner = match tenant {
             cladefs_core::host_cell::DEFAULT_TENANT => server::default_tenant_on(self)?,
             t => crate::memory::tenant_on(self, t).ok_or(cladefs_core::Errno::EPERM)?,
         };
-        let scoped = owner.scoped_to_cell(cell, cell_dir);
+        let scoped = owner.scoped_to_cells(resolved);
         let Some(accepting) = self.accepting_work.begin(self) else {
             return Err(cladefs_core::Errno::ECONNABORTED);
         };

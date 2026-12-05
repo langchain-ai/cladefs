@@ -2090,6 +2090,9 @@ impl Backend for Connection {
         buffers: &[VolatileSlice<'_>],
         barriers: WriteBarriers<'_>,
     ) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let open_cell = self.serving()?;
         // cladefs: within its disk and its tenant's limits, as its cell admits it (doc-22).
         match open_cell.write_with_barriers(extent, offset, buffers, barriers).await {
@@ -2104,6 +2107,9 @@ impl Backend for Connection {
     }
 
     async fn free_many(&self, extents: &[ExtentId]) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let open_cell = self.serving()?;
         extents.iter().try_for_each(|extent| open_cell.free(*extent))
     }
@@ -2124,6 +2130,9 @@ impl Backend for Connection {
     /// A window's `UNMAP`, as its `MAP` ([`Backend::map_many`]); a disk's discards (board 14870).
     async fn unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
         if self.is_disk() {
+            if self.is_read_only() {
+                return Err(Errno::EROFS);
+            }
             return self.disk_discard(at, len).await;
         }
         if self.stream_window.get().is_none() {
@@ -2138,6 +2147,9 @@ impl Backend for Connection {
     /// (board 14870): drains any queued async ordered commits, flushes its `BlockDevice`, and when
     /// `Commit::Uploaded` is requested waits for the cell's uploaded/replicated/fast-WAL barrier.
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let open_cell = self.serving()?;
         if self.is_disk() {
             if root.is_some() {
@@ -2160,6 +2172,9 @@ impl Backend for Connection {
         runs: &[std::ops::Range<u64>],
         commit: Commit,
     ) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let open_cell = self.serving()?;
         if !self.is_disk() {
             return Err(Errno::EINVAL);
@@ -2200,7 +2215,7 @@ impl Connection {
     async fn attach_disk_on(&self, device: &str) -> Result<u64, Errno> {
         let open_cell = self.serving()?.clone();
         let (window, _) = self.window_for(device)?;
-        window.disk(device, open_cell).await.inspect_err(|errno| {
+        window.disk_with_mode(device, open_cell, self.is_read_only()).await.inspect_err(|errno| {
             log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
         })
     }
@@ -2216,6 +2231,9 @@ impl Connection {
         capacity: u64,
         _resizing: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let ps = cladefs_core::pages::page_size();
         if capacity == 0 || !capacity.is_multiple_of(ps) {
             return Err(Errno::EINVAL);
@@ -2380,15 +2398,27 @@ impl Connection {
         let unit = cladefs_core::dax::map_unit();
         let cell_cap = open_cell.info()?.capacity;
         let initial_len = (cell_cap.min(window_len) / unit) * unit;
+        let read_only = self.is_read_only();
         let opened =
             cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None).and_then(|device| {
-            let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(device),
-                block_device::Options { max_extent_blocks: 512 },
-            )?;
-            blocks.set_sparse_denom(8);
+            let blocks = if read_only {
+                block_device::BlockDevice::open_read_only(
+                    storage_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )?
+            } else {
+                let blocks = block_device::BlockDevice::open(
+                    storage_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )?;
+                blocks.set_sparse_denom(8);
+                blocks
+            };
             let size = blocks.size()?;
             if size == 0 {
+                if read_only {
+                    return Err(anyhow::Error::new(Errno::EROFS));
+                }
                 anyhow::ensure!(
                     initial_len > 0,
                     "disk cell capacity {cell_cap} / window {window_len} smaller than unit {unit}"
@@ -2398,7 +2428,7 @@ impl Connection {
                 let _growth = open_cell.stage_capacity_growth(target_cap)?;
                 blocks.resize(initial_len)?;
                 blocks.flush_with_capacity(target_cap)?;
-            } else {
+            } else if !read_only {
                 // Validate persisted image size and alignment BEFORE mutating cell quota so a
                 // rejected attach never produces a durable commit (review 473 #2981).
                 if size <= window_len && size.is_multiple_of(unit) {
@@ -2429,6 +2459,9 @@ impl Connection {
                 return Err(Errno::EINVAL);
             }
             Err(err) => {
+                if let Some(errno) = err.downcast_ref::<Errno>() {
+                    return Err(*errno);
+                }
                 log::error!(
                     "cladefsd: opening cell {:?}'s image as a DAX disk: {err:#}",
                     open_cell.cell()
@@ -2671,6 +2704,9 @@ impl Connection {
         capacity: u64,
         _resizing: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let unit = cladefs_core::dax::map_unit();
         if capacity == 0 || !capacity.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
@@ -2739,6 +2775,9 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     pub(super) async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let mut guard = self.dax_disk.lock().await;
         let Some(disk) = guard.as_mut() else {
             // Snapshot/quiesce before the guest activated the DAX window: nothing dirty.
@@ -2764,6 +2803,9 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     async fn disk_discard(&self, at: u64, len: u64) -> Result<(), Errno> {
+        if self.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let open_cell = self.serving()?.clone();
         let unit = cladefs_core::dax::map_unit();
         let mut guard = self.dax_disk.lock().await;

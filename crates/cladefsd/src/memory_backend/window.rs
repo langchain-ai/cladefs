@@ -36,7 +36,7 @@ pub(super) struct Request {
 /// What a request changes.
 pub(super) enum Change {
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
-    Disk,
+    Disk { read_only: bool },
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
     /// Grows an attached disk to `new_size` bytes. When `set_cell_capacity` is `true` (explicit
     /// `ResizeCell`), persists `new_size` as both the disk image size and the cell quota in one
@@ -124,7 +124,19 @@ impl Window {
     /// guest's requests; asked again, returns the attached size. `EBUSY` if the window is another
     /// cell's, or maps extents; `EINVAL` if the image is past the window or not whole pages.
     pub async fn disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<u64, Errno> {
-        self.ask_u64(device, cell, Change::Disk).await
+        self.disk_with_mode(device, cell, false).await
+    }
+
+    /// Like [`Window::disk`], with explicit `read_only` enforcement: when `read_only` is true,
+    /// opens `BlockDevice` read-only without initializing or growing quota, disables direct commit
+    /// virtqueue fast-path flushes, and refuses commits, discards, and resizes with `EROFS`.
+    pub async fn disk_with_mode(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        read_only: bool,
+    ) -> Result<u64, Errno> {
+        self.ask_u64(device, cell, Change::Disk { read_only }).await
     }
 
     /// Grows the attached disk of extent device `device`, serving `cell`, to `new_size` bytes

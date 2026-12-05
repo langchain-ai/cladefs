@@ -12228,3 +12228,206 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     assert!(bounded.message().ends_with("..."));
     assert_eq!(bounded.metadata().get("cladefs-errno").and_then(|v| v.to_str().ok()), Some("2"));
 }
+
+#[test]
+fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
+    use crate::control::proto::{CellKind, CreateCellRequest};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let grants_dir = dir.path().join("grants");
+    let control_sock = dir.path().join("control.sock");
+    let vm_sock = dir.path().join("vm.sock");
+    std::fs::create_dir(&disk_root).unwrap();
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::new();
+    daemon.configure_disks(&[disk_root]).unwrap();
+
+    let (rw_cell, ro_cell, other_cell) = daemon.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        let serving = tokio::spawn(crate::control::serve_control_with(
+            Arc::clone(&daemon),
+            incoming,
+            grants_dir.clone(),
+        ));
+
+        let mut client = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(c) = crate::control::connect(&control_sock).await {
+                    break c;
+                }
+                assert!(Instant::now() < deadline, "control socket never ready");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        let mut create_disk = async || {
+            let created = client
+                .create_cell(CreateCellRequest {
+                    capacity: 4 << 20,
+                    tenant: 0,
+                    cell: 0,
+                    kind: CellKind::Disk as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            cladefs_core::CellId { tenant: created.tenant, id: created.cell }
+        };
+
+        let rw = create_disk().await;
+        let ro = create_disk().await;
+        let other = create_disk().await;
+        serving.abort();
+        let _ = serving.await;
+        (rw, ro, other)
+    });
+
+    // Seed an extent into `ro_cell` via a read-write socket before attaching it read-only.
+    let seed_sock = dir.path().join("seed.sock");
+    let seed_guard = daemon
+        .block_on(daemon.serve_vm_socket_for_cell(ro_cell, seed_sock.clone(), None, None))
+        .expect("seed VM socket");
+    {
+        let seed_client = CellClient::connect_cell(&seed_sock, ro_cell).expect("open ro_cell rw");
+        let ps = page_size() as usize;
+        let extent = ExtentId { cell: ro_cell.id, sequence: 1 };
+        let data = pattern(42, ps);
+        seed_client.write(extent, 0, &[VolatileSlice::from(&data[..])]).expect("seed write");
+        seed_client.commit(None).expect("seed commit");
+    }
+    drop(seed_guard);
+
+    // Validation errors on `serve_vm_socket_for_cells`.
+    assert_eq!(
+        daemon
+            .block_on(daemon.serve_vm_socket_for_cells(Vec::new(), vm_sock.clone(), None, None))
+            .err(),
+        Some(Errno::EINVAL),
+        "empty grant list must fail with EINVAL"
+    );
+    assert_eq!(
+        daemon
+            .block_on(daemon.serve_vm_socket_for_cells(
+                vec![
+                    crate::VmCellGrant { cell: rw_cell, read_only: false },
+                    crate::VmCellGrant { cell: rw_cell, read_only: true },
+                ],
+                vm_sock.clone(),
+                None,
+                None,
+            ))
+            .err(),
+        Some(Errno::EINVAL),
+        "duplicate cell must fail with EINVAL"
+    );
+    assert_eq!(
+        daemon
+            .block_on(daemon.serve_vm_socket_for_cells(
+                vec![
+                    crate::VmCellGrant { cell: rw_cell, read_only: false },
+                    crate::VmCellGrant {
+                        cell: cladefs_core::CellId { tenant: 99, id: ro_cell.id },
+                        read_only: true,
+                    },
+                ],
+                vm_sock.clone(),
+                None,
+                None,
+            ))
+            .err(),
+        Some(Errno::EINVAL),
+        "cross-tenant grants must fail with EINVAL"
+    );
+
+    let guard = daemon
+        .block_on(daemon.serve_vm_socket_for_cells(
+            vec![
+                crate::VmCellGrant { cell: rw_cell, read_only: false },
+                crate::VmCellGrant { cell: ro_cell, read_only: true },
+            ],
+            vm_sock.clone(),
+            None,
+            None,
+        ))
+        .expect("serve multi-cell VM socket");
+
+    // Unlisted cell and cell creation must be rejected with EACCES.
+    assert_eq!(
+        CellClient::connect_cell(&vm_sock, other_cell).err().and_then(|e| e.errno()),
+        Some(Errno::EACCES),
+        "unlisted cell must be denied with EACCES"
+    );
+    assert_eq!(
+        CellClient::connect_new(&vm_sock, 0, 4 << 20).err().and_then(|e| e.errno()),
+        Some(Errno::EACCES),
+        "cell creation on a cell-scoped VM socket must be denied with EACCES"
+    );
+
+    // RW cell allows writes and commits.
+    let ps = page_size() as usize;
+    let rw_client = CellClient::connect_cell(&vm_sock, rw_cell).expect("open rw_cell");
+    let rw_extent = ExtentId { cell: rw_cell.id, sequence: 1 };
+    let rw_data = pattern(7, ps);
+    rw_client.write(rw_extent, 0, &[VolatileSlice::from(&rw_data[..])]).expect("rw write");
+    rw_client.commit(None).expect("rw commit");
+
+    // RO cell allows reads, quiescent mappings, and versioning, but refuses all mutations with EROFS.
+    let ro_client = CellClient::connect_cell(&vm_sock, ro_cell).expect("open ro_cell ro");
+    let ro_extent = ExtentId { cell: ro_cell.id, sequence: 1 };
+    let mut buf = vec![0u8; ps];
+    ro_client
+        .read(ro_extent, 0, &mut [cladefs_core::memory::VolatileSliceMut::from(&mut buf[..])])
+        .expect("ro read must succeed");
+    assert_eq!(buf, pattern(42, ps));
+
+    assert!(
+        ro_client.window_mappings_quiescent().is_ok(),
+        "quiescent mappings on RO cell must succeed without mutating"
+    );
+    assert!(
+        ro_client.make_version().is_ok(),
+        "versioning an RO cell for snapshots must succeed without mutating"
+    );
+
+    let bad = pattern(99, ps);
+    assert_eq!(
+        ro_client
+            .write(ExtentId { cell: ro_cell.id, sequence: 2 }, 0, &[VolatileSlice::from(&bad[..])])
+            .err(),
+        Some(Errno::EROFS),
+        "write on RO cell must fail with EROFS"
+    );
+    assert_eq!(
+        ro_client.free(ro_extent).err(),
+        Some(Errno::EROFS),
+        "free on RO cell must fail with EROFS"
+    );
+    assert_eq!(
+        ro_client.commit(None).err(),
+        Some(Errno::EROFS),
+        "commit on RO cell must fail with EROFS"
+    );
+
+    // Opening an existing RO cell with `Opening::Create` (as Firecracker `PUT /cladefs/{id}` does)
+    // must also succeed without mutating or creating anything.
+    drop(ro_client);
+    let ro_via_connect = CellClient::connect(&vm_sock, ro_cell.to_string(), 4 << 20)
+        .expect("Firecracker-style connect (Opening::Create) on existing RO cell must succeed");
+    assert_eq!(
+        ro_via_connect.commit(None).err(),
+        Some(Errno::EROFS),
+        "Firecracker-style connect on RO cell must still enforce EROFS"
+    );
+    drop(ro_via_connect);
+    drop(rw_client);
+    drop(guard);
+    daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+}

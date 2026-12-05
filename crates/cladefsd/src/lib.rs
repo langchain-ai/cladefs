@@ -163,7 +163,7 @@ pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
 pub use control::{ServedMemory, serve_control};
 pub use daemon::Daemon;
 #[cfg(not(madsim))]
-pub use daemon::VmSocketGuard;
+pub use daemon::{VmCellGrant, VmSocketGuard};
 pub use device::DaemonDevice;
 pub use http::Pages;
 #[cfg(not(madsim))]

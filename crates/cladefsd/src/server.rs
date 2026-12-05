@@ -477,7 +477,7 @@ pub struct Tenant {
     memory: Arc<Memory>,
     /// cladefs: the host's disk its directory takes, a granted tenant's (TASK-94).
     disk: Option<Arc<crate::disk::Disk>>,
-    /// For cell-scoped views ([`Tenant::scoped_to_cell`]), holds the registered parent [`Tenant`]
+    /// For cell-scoped views ([`Tenant::scoped_to_cells`]), holds the registered parent [`Tenant`]
     /// alive so `quota`'s weak registry keeps tracking this tenant and never allocates a duplicate
     /// arena while any scoped VM connection remains live.
     #[cfg(not(madsim))]
@@ -488,9 +488,9 @@ pub struct Tenant {
 struct Policy {
     /// Where they name cells.
     cell_dirs: CellDirs,
-    /// When set, connections on this tenant view may only open this single managed cell
-    /// (`EACCES` for any other cell ID or cell creation).
-    allowed_cell: Option<cladefs_core::CellId>,
+    /// When set, connections on this tenant view may only open managed cells listed here (`EACCES`
+    /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
+    allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
 }
 
 /// cladefs: where a tenant's VM processes name cells ([`Policy`]).
@@ -507,18 +507,23 @@ enum CellDirs {
 impl Policy {
     /// A granted tenant's, whose cells are in `dirs`, canonical, sorted and deduplicated.
     fn granted(dirs: Vec<PathBuf>) -> Self {
-        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cell: None }
+        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cells: None }
     }
 
     /// The default tenant's ([`default_tenant_on`]).
     fn default_tenant(daemon: &Daemon) -> Self {
-        Self { cell_dirs: CellDirs::Roots(roots(daemon)), allowed_cell: None }
+        Self { cell_dirs: CellDirs::Roots(roots(daemon)), allowed_cells: None }
     }
 
-    /// Scoped to a single managed cell and its canonical local directory.
+    /// Scoped to an explicit set of managed cells `(cell, canonical_dir, read_only)`.
     #[cfg(not(madsim))]
-    fn single_cell(cell: cladefs_core::CellId, cell_dir: PathBuf) -> Self {
-        Self { cell_dirs: CellDirs::Dirs(Arc::from([cell_dir])), allowed_cell: Some(cell) }
+    fn cells(cells: Vec<(cladefs_core::CellId, PathBuf, bool)>) -> Self {
+        let mut dirs: Vec<PathBuf> = cells.iter().map(|(_, dir, _)| dir.clone()).collect();
+        dirs.sort();
+        dirs.dedup();
+        let allowed: HashMap<cladefs_core::CellId, bool> =
+            cells.into_iter().map(|(cell, _, read_only)| (cell, read_only)).collect();
+        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cells: Some(Arc::new(allowed)) }
     }
 }
 
@@ -835,26 +840,39 @@ impl Tenant {
     }
 
     /// Returns a view of this tenant sharing its arena, DAX windows, and disk accounting, while
-    /// restricting VM connections to opening `cell` (at `cell_dir`) alone.
+    /// restricting VM connections to opening `cells` alone (with per-cell `read_only` enforcement).
     #[cfg(not(madsim))]
-    pub(super) fn scoped_to_cell(
+    pub(super) fn scoped_to_cells(
         self: &Arc<Self>,
-        cell: cladefs_core::CellId,
-        cell_dir: PathBuf,
+        cells: Vec<(cladefs_core::CellId, PathBuf, bool)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             daemon: Arc::clone(&self.daemon),
             id: self.id,
-            policy: Policy::single_cell(cell, cell_dir),
+            policy: Policy::cells(cells),
             memory: Arc::clone(&self.memory),
             disk: self.disk.clone(),
             _owner: Some(Arc::clone(self)),
         })
     }
 
-    /// The single managed cell this tenant view is restricted to, if any.
-    fn allowed_cell(&self) -> Option<cladefs_core::CellId> {
-        self.policy.allowed_cell
+    /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
+    /// if this view is cell-scoped and authorizes `cell`, `Err(EACCES)` if cell-scoped and `cell`
+    /// is not listed, or `Ok(None)` if this view is not cell-scoped.
+    fn check_allowed_cell(&self, cell: cladefs_core::CellId) -> Result<Option<bool>, Errno> {
+        match self.policy.allowed_cells.as_deref() {
+            Some(allowed) => allowed.get(&cell).copied().map(Some).ok_or(Errno::EACCES),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `cell` is granted read-only on this tenant view.
+    fn cell_read_only(&self, cell: cladefs_core::CellId) -> bool {
+        self.policy
+            .allowed_cells
+            .as_deref()
+            .and_then(|allowed| allowed.get(&cell).copied())
+            .unwrap_or(false)
     }
 
     /// A new tenant on the process's default daemon ([`Self::new_on`]).
@@ -1142,6 +1160,7 @@ async fn run_connection(
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         next_vmm_ack: AtomicU64::new(1),
         frozen: AtomicBool::new(false),
+        read_only: AtomicBool::new(false),
         transfer: OnceLock::new(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
@@ -1908,6 +1927,9 @@ pub(super) struct Connection {
     /// cladefs: whether the guest's filesystem is frozen as reported over its stream
     /// (`VIRTIO_EXTENT_T_FREEZE` or [`GUEST_STREAM_FROZEN`], board 15014).
     frozen: AtomicBool,
+    /// Whether this connection opened its cell under a read-only grant (`VmCellGrant::read_only`);
+    /// when true, all guest mutation requests fail with `EROFS`.
+    read_only: AtomicBool,
     /// Its transfer area, once its VM process gives it one ([`TRANSFER`]).
     transfer: OnceLock<TransferArea>,
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
@@ -2556,6 +2578,10 @@ impl Connection {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
     /// The cell `path` names with a managed [`DiskPool`] active: a `TENANT/CELL` cell ID (`EINVAL`
     /// for anything else, raw host paths included), `TENANT/0` a new cell of TENANT's. A granted
     /// tenant names cells of its own alone (`EACCES`), and its new ones `0/0` too, as the
@@ -2563,10 +2589,7 @@ impl Connection {
     fn named(&self, path: &Path) -> Result<cladefs_core::CellId, Errno> {
         let cell: cladefs_core::CellId =
             path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
-        if let Some(allowed) = self.tenant.allowed_cell() {
-            if cell != allowed {
-                return Err(Errno::EACCES);
-            }
+        if self.tenant.check_allowed_cell(cell)?.is_some() {
             return Ok(cell);
         }
         match self.tenant.granted() {
@@ -2633,6 +2656,9 @@ impl Connection {
                 Ok(())
             }
             Request::Write { extent, offset, data, barriers } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
                 let data = match *data {
                     Data::Inline(data) => VolatileSlice::from(data),
                     Data::Transfer { at, len } => {
@@ -2644,6 +2670,9 @@ impl Connection {
             }
             // cladefs: one extent or many in order (TASK-92.13, board 11697).
             Request::Free { first, rest } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
                 let mut extents = std::iter::once(first).chain(rest.iter());
                 extents.try_for_each(|extent| open_cell.free(*extent))
             }
@@ -2676,7 +2705,7 @@ impl Connection {
                     if *release {
                         return Err(Errno::ENOTSUP);
                     }
-                    if *quiescent {
+                    if *quiescent && !self.is_read_only() {
                         let _resizing = self.disk_resizing.lock().await;
                         self.disk_commit(open_cell.clone()).await?;
                         if !open_cell.is_quiescent()? {
@@ -2702,9 +2731,23 @@ impl Connection {
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
                 Ok(())
             }
-            Request::Unmap { window_offset, len } => open_cell.unmap(*window_offset, *len),
-            Request::Commit { commit: Commit::Uploaded, root } => open_cell.commit(*root).await,
+            Request::Unmap { window_offset, len } => {
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if self.is_read_only() && self.is_disk() {
+                    return Err(Errno::EROFS);
+                }
+                open_cell.unmap(*window_offset, *len)
+            }
+            Request::Commit { commit: Commit::Uploaded, root } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
+                open_cell.commit(*root).await
+            }
             Request::Commit { commit: Commit::Ordered, root } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
                 open_cell.commit_ordered(*root).await
             }
             Request::Root => open_cell.root().map(|root| *payload = root),
@@ -2715,8 +2758,9 @@ impl Connection {
                 // For an F_DISK device, flush any dirty disk pages and pending discards into the
                 // cell's `BlockDevice` (and seal any uncommitted dying frees left by
                 // `BlockDevice::flush`) before creating a consistent cell version/checkpoint.
+                // Read-only disks never accept mutations, so skip flushing them.
                 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                let _disk_guard = if self.is_disk() {
+                let _disk_guard = if self.is_disk() && !self.is_read_only() {
                     let guard = self.disk_resizing.lock().await;
                     self.disk_commit(open_cell.clone()).await?;
                     if !open_cell.is_quiescent()? {
@@ -3137,8 +3181,14 @@ impl Connection {
             return Err(Errno::ENOTSUP);
         }
         let opening = self.opening()?;
-        let (resolved, effective_how, named_cell) = if let Some(pool) = self.daemon().disk_pool() {
+        let (resolved, effective_how, named_cell, read_only) = if let Some(pool) =
+            self.daemon().disk_pool()
+        {
             let req_cell = self.named(path)?;
+            let read_only = self.tenant.cell_read_only(req_cell);
+            if read_only && matches!(how, codec::Opening::CreateEphemeral(_, _)) {
+                return Err(Errno::EROFS);
+            }
             if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
                 let caller_tenant = if req_cell.id != 0 {
                     Some(req_cell.tenant)
@@ -3160,7 +3210,7 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
-                (cells::managed_cell_dir(pool, req_cell).await?, how, None)
+                (cells::managed_cell_dir(pool, req_cell).await?, how, None, read_only)
             } else {
                 let daemon = self.daemon();
                 let disk = pool.pick_disk()?;
@@ -3173,7 +3223,7 @@ impl Connection {
                     codec::Opening::Create(_, _) => {
                         let (final_path, cell) =
                             cells::new_managed_cell(daemon, &disk, req_cell.tenant).await?;
-                        (final_path, how, Some(cell))
+                        (final_path, how, Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
                         let disk_for_stage = Arc::clone(&disk);
@@ -3226,7 +3276,7 @@ impl Connection {
                                 return Err(err);
                             }
                         };
-                        (final_path, codec::Opening::Existing, None)
+                        (final_path, codec::Opening::Existing, None, false)
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
@@ -3247,7 +3297,7 @@ impl Connection {
                             Ok(crate::disks::DiskPool::cell_path(&disk_prep, child))
                         })
                         .await?;
-                        (final_path, how, Some(child))
+                        (final_path, how, Some(child), false)
                     }
                 }
             }
@@ -3264,7 +3314,7 @@ impl Connection {
                 )
                 .await?;
             }
-            (path.to_owned(), how, None)
+            (path.to_owned(), how, None, false)
         };
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
         let hold = cells::hold_to_write(self.daemon(), &cell_dir_key(&resolved), writer).await?;
@@ -3273,7 +3323,8 @@ impl Connection {
         // cladefs: a cell it makes, within its disk and its tenant's limits, as its making admits
         // it (doc-22).
         // Closed before its hold lets its path go, if it fails here.
-        let open_cell = self.open_held(&resolved, &hold, &effective_how, named_cell).await?;
+        let open_cell =
+            self.open_held(&resolved, &hold, &effective_how, named_cell, read_only).await?;
         let capacity = match open_cell.info() {
             Ok(info) => info.capacity,
             Err(err) => {
@@ -3296,6 +3347,7 @@ impl Connection {
         if let Some(cut_short) = open_cell.cut_short() {
             hold.when_wanted(cut_short);
         }
+        self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);
         // Recorded once per connection when OPEN succeeds; `Opening` ensures OPEN succeeds at most once.
         let _ = self.report.said_build(build);
@@ -3310,6 +3362,7 @@ impl Connection {
         hold: &cells::Hold,
         how: &codec::Opening,
         named_cell: Option<cladefs_core::CellId>,
+        read_only: bool,
     ) -> Result<Arc<OpenCell>, Errno> {
         let daemon = self.daemon();
         let arena = self.arena();
@@ -3343,6 +3396,9 @@ impl Connection {
             // cladefs: or where a cell's making was left unmade, its host crashing, which is no
             // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
             // #2631).
+            (None, &codec::Opening::ForkOf { .. }) if read_only => {
+                return Err(Errno::EROFS);
+            }
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
                 cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
@@ -3396,14 +3452,14 @@ impl Connection {
                 open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {
-                let new = cells::New {
+                let new = (!read_only).then_some(cells::New {
                     capacity: *capacity,
                     kind: *kind,
                     tenant: self.tenant.id,
                     cell: named_cell,
                     ephemeral: false,
-                };
-                let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), Some(arena)).await?);
+                });
+                let open_cell = Arc::new(open_cell_at(daemon, path, new, Some(arena)).await?);
                 // A cell there already is of the kind asked for, or refused, as `CreateEphemeral`'s
                 // is, rather than opened as if made (board 14797): one of no kind, made before
                 // cells had kinds, is any. An ephemeral cell there is opened so, as made by a fork.
@@ -3412,6 +3468,9 @@ impl Connection {
                     return Err(Errno::EINVAL);
                 }
                 open_cell
+            }
+            (None, codec::Opening::CreateEphemeral(_, _)) if read_only => {
+                return Err(Errno::EROFS);
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
                 cells::remove_unmade_bucket_cell(daemon, path).await?;
