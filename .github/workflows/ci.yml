@@ -14,15 +14,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-# cladefs: one run of a ref at a time, each going on to its end, and every push made meanwhile
-# waiting its turn (`queue: max`, up to 100 waiting): each push to main is tested, none replaced by
-# the next (the user, 2026-11-26), and a stream of pushes from many sessions cancels no run before
-# its slow jobs end, as five in a row were on 2026-11-15. Literal values: `queue: max` with
-# `cancel-in-progress: true` is refused, and GitHub's docs don't say `queue` takes an expression.
+# cladefs: one run of a ref at a time, going on to its end (a stream of pushes from many sessions
+# cancels no run before its slow jobs end, as five in a row were on 2026-11-15), and only the newest
+# push waiting: a push made meanwhile replaces the one waiting, not the one running (the user,
+# 2026-12-05, board 16231). Every push waiting its turn (`queue: max`, 2026-11-26) let pushes
+# outpace runs, until GitHub's cap of 100 waiting runs refused each new one with no jobs.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: false
-  queue: max
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it (firecracker-forward's gh
 # reads a public fork's history);

@@ -221,16 +221,19 @@ class Ci(unittest.TestCase):
 
 
 class Concurrency(unittest.TestCase):
-    """2026-11-15 / 2026-11-26 (18ae87a43, board 13998): one run of a ref at a time, each going
-    on to its end, and every push made meanwhile waiting its turn (`queue: max`), so no push to
-    main is replaced or cancelled before its slow jobs finish."""
+    """2026-11-15 (board 13998): one run of a ref at a time, going on to its end, so no run is
+    cancelled before its slow jobs finish; 2026-12-05 (board 16231): only the newest push waits,
+    as `queue: max` let pushes outpace runs until GitHub refused each new run (its cap of 100
+    waiting)."""
 
-    def test_main_runs_to_its_end_and_branches_replace_their_older_runs(self):
+    def test_a_run_goes_to_its_end_and_only_the_newest_push_waits(self):
         text = CI.read_text()
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", text, re.MULTILINE).group(1)
-        self.assertEqual(block, "  group: ci-${{ github.ref }}\n"
-                                "  cancel-in-progress: false\n"
-                                "  queue: max\n")
+        # The whole mapping, to the next top-level key: blank or comment lines don't end it.
+        body = re.search(r"^concurrency:\n(.*?)(?=^\S)", text, re.MULTILINE | re.DOTALL).group(1)
+        entries = [line for line in body.splitlines()
+                   if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(entries, ["  group: ci-${{ github.ref }}",
+                                   "  cancel-in-progress: false"])
 
 
 class Nightly(unittest.TestCase):
