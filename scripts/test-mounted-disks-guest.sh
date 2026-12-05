@@ -69,7 +69,9 @@ tests=$(/mounted --list --ignored | sed -n 's/: test$//p')
 for test in $tests; do
     /mounted --ignored --exact "$test" || status=1
 done
-echo "mounted disks' tests: exit $status"
+# Through the kernel's log, as the console prints it in order with the reset's own line, which
+# otherwise may cut a line written to the console just before.
+echo "mounted disks' tests: exit $status" > /dev/kmsg
 echo b > /proc/sysrq-trigger
 EOF
 sudo chmod 0755 "$work/root/init"
