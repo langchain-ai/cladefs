@@ -1,0 +1,229 @@
+---
+id: doc-33
+title: 'Commits acknowledged by a read: the head split into a taking record and per-epoch state'
+type: specification
+created_date: '2026-12-05 12:00'
+updated_date: '2026-12-05 12:00'
+---
+# Commits acknowledged by a read: the head split into a taking record and per-epoch state
+
+Design, 2026-12-05, board 16161. Nothing here is built. The user chose the approach (the workerd
+cluster's leader fencing, `src/workerd/server/cluster/leader.rs`); this doc fits it to cladefs. It
+changes the frozen bucket layout: no code until the user approves the format (Format and
+ratchet, below).
+
+## Why
+
+A commit is uploaded once its segment's PUT lands **and the head is swapped to name it**, a
+conditional write of one object per cell (doc-7, The head; TASK-407). So:
+
+- **Every commit writes one hot object.** GCS takes about one write a second of an object, so
+  swaps are spaced (`Bucket::rewritable`, TASK-690): on GCS the *uploaded* level waits up to ~1 s,
+  however fast the segment's PUT was.
+- **The swap is serialised** under `Writer::held`: one swap in flight per cell, the next waiting
+  for its answer.
+- **The head carries progress** (`end`, `checkpoint`, `versions`, `fast_wal`) and **identity**
+  (`epoch`, `holder`, `token`, keys) in one object, so every progress change goes through the
+  fence's condition, and S3's MD5 ETags need the `swaps` counter so no two writes of it are equal.
+
+The fence needs only one thing: that a writer taken over **acknowledges nothing**. A conditional
+write per commit is one way; a read after the write is another.
+
+## The rule
+
+**A writer's write counts only once a GET of the taking record, sent after the write returned,
+still names the writer's epoch.** A take is a conditional write of the taking record to the next
+epoch, then a LIST of what the epoch before wrote.
+
+Why no acknowledged write is lost (any write `w` of epoch E, the take's CAS to E+1 at `c`, its
+LIST at `l > c`):
+
+1. `w` returned before `c`: the LIST after `c` sees it (strongly consistent LIST). Kept, whether or
+   not it was acknowledged.
+2. `w` returned after `c`: the writer's GET, sent after `w` returned, is after `c` and sees E+1.
+   Not acknowledged; the taker may see `w` or not, and either is right.
+
+What it needs:
+
+- **Strongly consistent GET and LIST**: S3, GCS, Azure, the file and memory buckets. Probed at
+  startup beside the conditional writes (`object_bucket::probe`), refused otherwise.
+- **The GET strictly after the write's answer.** A write that failed or whose answer was lost is
+  never acknowledged (its retry is a create of the same key, written once: doc-7, Keys written
+  once).
+- **Late writes stay nothing.** A write of E landing after the taker's LIST must never be read as
+  the cell's later, by a later taker, a recovery or the collector. The taking record names where
+  E ended (`runs`), and anything of E past it is garbage, as an unnamed segment of an earlier epoch
+  is today (`collector_epochs`).
+
+## Layout
+
+### The taking record: `<C>head`, format 38
+
+The head object keeps its key and loses its progress. It holds what a take, a deletion, a shred or
+a key rotation changes, and is written only by those, with the condition every head write has
+(S3 `If-Match`, GCS generation, Azure ETag):
+
+| Field | As today | Note |
+|---|---|---|
+| `format`, `owner`, `made`, `kind` | yes | |
+| `keks`, `shredded`, `deks`, `inherited` | yes | |
+| `epoch`, `holder`, `token` | yes | |
+| `promoting` | yes | cut over by a CAS (rare) |
+| `replication` | yes | the writer changes it by a CAS (member replacement, rare; doc-21) |
+| `runs` | yes | **closed epochs only**: each epoch before the current one and where it ended |
+| `opened` | new | the last epoch that finished its take; the current epoch's once it has (below) |
+
+Gone from it: `end`, `swaps`, `checkpoint`, `versions`, `fast_wal`.
+
+### Per-epoch state: `<C>state/<epoch>.<n>`
+
+Written by the writer of `epoch` alone, `n` from 0 up, each a create (written once, like segments),
+**never conditional on another object**. A state names, as of its writing:
+
+- `end`: the segments of its epoch acknowledged, a lower bound of the cell's;
+- `checkpoint`: the newest checkpoint named;
+- `versions`: the cell's versions (cuts are already in segment footers, `footer.contents.versions`;
+  drops and shares are new states);
+- `fast_wal`: the active fast WAL (doc-29).
+
+A state is written only after everything it names is acknowledged, and counts by the rule: once a
+GET of the record after it names its epoch. It is written lazily: on a version drop or share, a
+checkpoint, a fast WAL switch, a clean close, and every few hundred segments so a take's LIST stays
+short. Never per commit.
+
+## Operations
+
+**Acknowledge** (`Writer::acknowledge`): segments 0..s of the epoch returned, then one GET of the
+record. Names E: s and everything before it are uploaded; the cell directory lets them go. Names
+anything else: `Fenced`, `EROFS`, the VM stopped, as today. One GET covers every segment that
+returned before it was sent, so acknowledgements group as swaps do now, with no spacing and no
+lock: a GET may be in flight while segments upload.
+
+**Take** (`head::take`):
+
+1. CAS the record: `epoch` E+1, `holder`, `token`; `opened` unchanged (F, the last epoch that
+   opened: E, or earlier if E's take never finished). Refused as now (`Stale`, deleted, shredded).
+2. Find where F ends: its newest state (LIST `state/F.`), then LIST its segments past that state's
+   `end`. The contiguous prefix is the cell's; a gap ends it (a segment after a gap was never
+   acknowledged: its GET needed the gap's segment returned first).
+3. Recover from the newest checkpoint as today (`recovery.rs`), then the footers after it.
+4. Create `state/E+1.0`: the carried versions, checkpoint and fast WAL, and F's end.
+5. CAS the record: `opened` = E+1, `runs` += (F, F's end). This is the take's commit point: it fails
+   if another take came between, and this taker stops having acknowledged nothing. The writer
+   acknowledges nothing before it.
+
+Two CASes, a create and one or two LISTs per take, against one CAS today. Takes are rare
+(opening, crash, migration).
+
+**Why `opened`:** a taker that crashes between 1 and 5 opened nothing and acknowledged nothing. The
+next taker starts again from F, which the record still names, and may see more of F's late
+segments than the crashed one did; nobody was told of them either way. A state of an epoch that
+never opened (its create landed, its open CAS failed) is read by nobody: every reader picks the
+epoch by the record's `opened`, never by the newest state it lists. Without that, a late state of
+a crashed taker could be mistaken for the cell's (the counterexample is in Collector, below).
+
+**Versions:** made when the segment whose footer cuts them is acknowledged, as now; listed by the
+next state. `make_version` returns once a state naming it counts, so readers that read states alone
+find every version they were told of. Drops and shares: a state, counted by the GET.
+
+**Fast WAL** (doc-29): activation is a state, counted by the GET, before the first append to the new
+WAL; so a taker that reads F's newest state finds every WAL its writer appended an acknowledged
+commit to. The WAL's own fencing (tombstones at takeover) is unchanged.
+
+**Replication** (doc-21): members keep a commit until the writer tells them it is acknowledged, as
+now with "named by the head". The configuration stays on the record.
+
+**Deletion and shredding:** a CAS of the record to `Head::FINAL` or `shredded`, as now. A writer's
+next GET fails it.
+
+**Promotion:** the staged record (`promoting`) and its cutover (`token` from `u64::MAX`) are CASes of
+the record; the checkpoint and segments named at cutover are a state written before it
+(`Writer::acknowledge_with_checkpoint`).
+
+## Readers
+
+| Reader | Today | After |
+|---|---|---|
+| Writer's own acknowledgement | CAS | GET |
+| Take | GET + CAS | GET + CAS + LIST(s) + CAS |
+| Fork of a version (`fork_version`) | GET head | GET record + LIST `state/E.` + GET newest state |
+| Collector pass | GET head (+ re-read) | GET record, LIST states, GET state, **GET record again** |
+| Stats, `cladefsctl` | GET head | GET record + newest state; `end` a lower bound |
+| Browser client and gateway (`cladefs_wasm`) | swaps the head; the gateway validates each transition (`validate_head_transition`) | GET acks; the gateway validates state creates (epoch must be the record's) and record CASes |
+
+## Collector
+
+Today it keeps what the head reaches, and of the head's epoch anything at or past `end`
+(`Ended::ahead`). After:
+
+- **Closed epochs:** their ends are in `runs`, written by CAS, monotone. Anything of a closed epoch
+  past its end is garbage, as now.
+- **The current epoch, opened:** its newest state's reach; anything of the epoch past the state's
+  `end` is kept (it may be acknowledged since), as now.
+- **The current epoch, not opened** (a take mid-way): F (the record's `opened`) is not closed yet.
+  Keep everything of F past its newest state's end, and everything of the epochs after F.
+- **Re-read the record after the states.** A pass reads the record, LISTs and reads the states,
+  then reads the record again and gives up on the cell if it changed. Without it: the pass reads
+  record E, a take lands, then a late state of E (a drop not acknowledged) lands, the pass reads it
+  and deletes a version the taker carried. `dead-ends/fences-naming-their-checkpoints.md` is the
+  same class: whatever the collector trusts must stay trusted, and the re-read keeps validity
+  monotone.
+
+The counterexample `opened` rules out, if readers took the newest epoch with a state as the cell's:
+Taker E+1 lists E to p1, writes `state/E+1.0` (from E at p1) and stalls; E+2 takes, lists E to
+p2 > p1, and is about to write its own state; E+1's state lands. A pass sees record E+2, no E+2
+state, a state of E+1 ending E at p1, and deletes E's segments p1..p2, which E+2 recovered.
+
+## Costs
+
+| | Today | After |
+|---|---|---|
+| Uploaded commit, S3 | PUT, CAS (2 RTTs, serialised) | PUT, GET (2 RTTs, GETs in parallel) |
+| Uploaded commit, GCS | PUT, then a CAS spaced up to ~1 s | PUT, GET |
+| Writes of a hot object | one per acknowledgement (grouped) | none |
+| Take | GET, CAS | GET, CAS, LIST (1-2), state create, CAS |
+| A version made | in the acknowledgement's CAS | the acknowledgement, then a state PUT and GET |
+| A reader of the cell's progress | 1 GET | 1 GET, 1 LIST, 1 GET |
+
+LIST costs like a PUT on S3 and GCS (class A), but only takes, forks and collector passes list, and
+they already list.
+
+## Format and ratchet
+
+- **Bucket layout 38**, gated by a new `storage` ratchet version: the record without progress, and
+  `state/<epoch>.<n>`. Corpus cases added: `head-*` of 38 and `state-*`. Every format up to 37 stays
+  readable (`From<V37>`: a 37 head reads as a record whose `opened` is its epoch, plus one state
+  built from its `end`, `checkpoint`, `versions`, `fast_wal`).
+- **Before the ratchet**, writers keep writing 37 and acknowledging by CAS (AGENTS.md: the `N`
+  encoder stays working), so mixed builds work and rollbacks stay safe.
+- **After the ratchet**, a take of a 37 cell writes a 38 record by its CAS (a take writes the
+  record anyway); its first state carries what the 37 head named. Nothing is rewritten in place.
+  A reader of a 37 head after that never meets one: the record's format says which it is.
+- `Bucket::rewritable` and `swaps` stay for 37 writers until a later change retires 37 writing (not
+  reading).
+
+## The spec
+
+specs/bucket (Bucket.tla) is rewritten for the rule, in place, under 10 min a model:
+
+- the record and states as above; `Ack` = a GET after the segment's PUT; `Take` = CAS, LIST,
+  state, open CAS;
+- the LIST modelled as linearizable over landed objects; writes that land late (in flight past a
+  take) kept, as `Upload` is now;
+- invariants: `NoAckedLost`, `KeysWrittenOnce`, `NothingNeededGone`, and a new `RecordsCurrent`
+  (every counted state is its epoch's while the record names it);
+- new rules each with a `Reaches*.cfg` and a failing `No*.cfg`: `ackReread` (acknowledge without
+  the GET: NoAckedLost), `openCas` (take without `opened`: the counterexample above),
+  `collectorReread` (NothingNeededGone), `contiguousPrefix` (a take naming a segment past a gap).
+- specs/fast-wal: activation by a state counted by a GET in place of the head CAS.
+
+## Order of work
+
+1. Spec (above), every model and mutation passing.
+2. The user approves format 38 (the record's fields, `state/<epoch>.<n>`'s fields).
+3. `layout` 38 and corpus; `head` split into `record` and `state`; `Writer::acknowledge` by GET;
+   `head::take` as above; recovery from states; collector rules and re-read; readers.
+4. `cladefs_wasm` client and gateway; madsim world faults at each step of a take and of an
+   acknowledgement (a PUT landing after the take's LIST, a state landing after the open CAS).
+5. Measure the uploaded level on S3 and with GCS spacing (the simulated bucket's `rewrites`),
+   before and after.
