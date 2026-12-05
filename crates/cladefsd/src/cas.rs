@@ -848,7 +848,19 @@ pub(crate) async fn resolve_bucket_origins(
             ));
             (current, legacy)
         }
-        None => (format!("v2\nunformatted\nurl:{url}\nendpoint:{endpoint}"), None),
+        None => {
+            // Preserve the exact pre-board-16098 unformatted encoding for non-cloud backends
+            // (`file://`, `memory://`) whose origin endpoint is empty and unchanged so upgrades
+            // never reject dirty packs or drop legacy `.up` files (review 612 #3862). Version-tag
+            // unformatted cloud backends (`v2\n...`) so legacy custom endpoints never collide with
+            // v2 virtual-host destinations (review 605 #3827).
+            let current = if endpoint.is_empty() && legacy_endpoint.is_empty() {
+                format!("unformatted\nurl:{url}\nendpoint:{endpoint}")
+            } else {
+                format!("v2\nunformatted\nurl:{url}\nendpoint:{endpoint}")
+            };
+            (current, None)
+        }
     })
 }
 
@@ -1410,10 +1422,12 @@ impl Cas {
     }
 
     /// Marks recovered `.up` pack `key` as confirmed present in a durable bucket manifest during
-    /// startup `bootstrap`, immediately releasing its `pending_manifest` pin to `evictable` and
-    /// unblocking `Flush` as soon as the last recovered `.up` pack is accounted for (board 16051,
-    /// review 595 #3765/#3768).
-    pub(crate) fn mark_up_manifested(&self, key: &str) {
+    /// startup `bootstrap`, verifying the manifest's `remote_table` matches the local `.up`
+    /// pack's entries before marking the local pack verified and evictable. If the local `.up`
+    /// pack has a corrupt table or different entries (a replacement pack lives at `key`), discards
+    /// the stale local `.up` pack without marking it verified so evicted-index lookups can never
+    /// resurrect false remote coordinates (board 16051, review 595 #3765/#3768, review 612 #3860).
+    pub(crate) fn mark_up_manifested(&self, key: &str, remote_table: &format::Table) {
         if *self.up_reconciled.borrow() {
             return;
         }
@@ -1423,10 +1437,15 @@ impl Cas {
             (removed, unverified.is_empty())
         };
         if let Some(pack) = removed {
-            if pack.has_corrupt_local_table() {
+            if pack.has_corrupt_local_table() || pack.entries() != remote_table.entries {
+                log::warn!(
+                    "cladefsd: CAS: manifest for {key} does not match recovered local .up table: \
+                     discarding stale local .up pack"
+                );
                 local_cell::upload::blocking(|| {
                     let _unlink = self.unlink_lock.lock().unwrap();
                     self.store.discard(&pack);
+                    self.forget_local(std::slice::from_ref(&pack));
                 });
             } else {
                 // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
@@ -1473,32 +1492,33 @@ impl Cas {
         });
     }
 
-    /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: installs
-    /// confirmed remote coordinates, removes them from `unverified_up` (preserving progress across
-    /// retries while `pending_manifest` keeps their `.up` files pinned on disk until
-    /// `write_manifests` succeeds), and queues lightweight pack references for manifest
-    /// publication (board 16051, review 595 #3765/#3766/#3767, review 605 #3832).
+    /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: removes
+    /// them from `unverified_up` (preserving progress across retries while `pending_manifest`
+    /// keeps their `.up` files pinned on disk until `write_manifests` succeeds), confirms healthy
+    /// local packs' remote coordinates, and queues lightweight pack metadata (never cloning or
+    /// retaining full remote tables in `progress.listed`; board 16051, review 595 #3765/#3766/#3767,
+    /// review 605 #3832, review 612 #3861).
     pub(crate) fn enqueue_reconciled_up_batch(
         &self,
-        batch: Vec<(Arc<str>, Arc<store::Pack>, Option<format::Table>)>,
+        batch: Vec<(Arc<str>, Arc<store::Pack>, Option<u64>, u64)>,
     ) {
         if batch.is_empty() {
             return;
         }
         {
             let mut unverified = self.unverified_up.lock().unwrap();
-            for (key, pack, _) in &batch {
-                pack.mark_verified_in_bucket();
+            for (key, pack, remote_size, _) in &batch {
+                if remote_size.is_none() {
+                    pack.mark_verified_in_bucket();
+                }
                 unverified.remove(key.as_ref());
             }
         }
-        for (key, pack, override_table) in &batch {
-            let entries = match override_table {
-                Some(table) => table.entries.clone(),
-                None => pack.entries(),
-            };
-            for (sha, stored) in entries {
-                self.confirm_remote(sha, Remote { key: Arc::clone(key), stored });
+        for (key, pack, remote_size, _) in &batch {
+            if remote_size.is_none() {
+                for (sha, stored) in pack.entries() {
+                    self.confirm_remote(sha, Remote { key: Arc::clone(key), stored });
+                }
             }
         }
         self.uploads.queue_pending_manifests(batch);

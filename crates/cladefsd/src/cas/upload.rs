@@ -100,15 +100,17 @@ struct Flushing {
 }
 
 /// An uploaded pack whose durable index manifest has not yet been published in the bucket
-/// (board 15987): holds only a lightweight reference to `pack` (materializing its `Table` only
-/// when writing the current bounded manifest chunk so `progress.listed` never duplicates full
-/// tables during an index PUT outage; review 605 #3832). `override_table` is populated only when
-/// a recovered `.up` pack had a corrupt local table and its verified remote suffix table was
-/// fetched from the bucket (review 605 #3830).
+/// (board 15987): holds only lightweight metadata (`key`, `pack`, optional `remote_size`, and
+/// `entry_count`) and materializes `Table`s ONLY for the single bounded manifest chunk currently
+/// being written so `progress.listed` never retains decoded tables during an index PUT outage
+/// (review 605 #3832, review 612 #3861). `remote_size` is `Some` only when a recovered `.up` pack
+/// had a corrupt local table and its verified suffix table must be re-fetched on demand when its
+/// manifest chunk is written (review 605 #3830).
 struct PendingManifest {
     key: Arc<str>,
     pack: Arc<Pack>,
-    override_table: Option<Table>,
+    remote_size: Option<u64>,
+    entry_count: u64,
 }
 
 /// What was handed to the uploader, and how far it got.
@@ -628,16 +630,19 @@ impl Uploads {
     }
 
     /// Enqueues recovered legacy `.up` packs that lack a durable bucket manifest and requests an
-    /// immediate manifest write so peerless readers and `Flush` observe them (board 16051, review
-    /// 605 #3832).
-    pub(crate) fn queue_pending_manifests(&self, items: Vec<(Arc<str>, Arc<Pack>, Option<Table>)>) {
+    /// immediate manifest write so peerless readers and `Flush` observe them without retaining
+    /// decoded tables in `progress.listed` (board 16051, review 605 #3832, review 612 #3861).
+    pub(crate) fn queue_pending_manifests(
+        &self,
+        items: Vec<(Arc<str>, Arc<Pack>, Option<u64>, u64)>,
+    ) {
         if items.is_empty() {
             return;
         }
         {
             let mut progress = self.progress.lock().unwrap();
-            for (key, pack, override_table) in items {
-                progress.listed.push(PendingManifest { key, pack, override_table });
+            for (key, pack, remote_size, entry_count) in items {
+                progress.listed.push(PendingManifest { key, pack, remote_size, entry_count });
             }
             progress.manifests_asked = progress.manifests_asked.saturating_add(1);
         }
@@ -1171,9 +1176,10 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
             cas.confirm_remote(*sha, remote);
         }
         if !manifested {
+            let entry_count = table.entries.len() as u64;
             let kick = {
                 let mut progress = cas.uploads.progress.lock().unwrap();
-                progress.listed.push(PendingManifest { key, pack, override_table: None });
+                progress.listed.push(PendingManifest { key, pack, remote_size: None, entry_count });
                 manifest_pressure(cas, &progress.listed)
             };
             if kick {
@@ -1359,11 +1365,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
         while let Some(next) = left.peek() {
-            let more = next
-                .override_table
-                .as_ref()
-                .map_or_else(|| next.pack.entry_count(), |t| t.entries.len())
-                as u64;
+            let more = next.entry_count;
             if !chunk.is_empty()
                 && (chunk.len() as u64 >= format::MAX_MANIFEST_PACKS
                     || entries.saturating_add(more) > format::MAX_MANIFEST_ENTRIES)
@@ -1373,13 +1375,49 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             entries = entries.saturating_add(more);
             chunk.extend(left.next());
         }
-        let manifest_entries: Vec<Listed> = chunk
-            .iter()
-            .map(|item| Listed {
-                key: Arc::clone(&item.key),
-                table: item.override_table.clone().unwrap_or_else(|| item.pack.table()),
-            })
-            .collect();
+        let mut manifest_entries: Vec<Listed> = Vec::with_capacity(chunk.len());
+        let mut discarded_indices: Vec<usize> = Vec::new();
+        for (idx, item) in chunk.iter().enumerate() {
+            if let Some(size) = item.remote_size {
+                match super::remote::read_reconciled_table(cas, &item.key, size).await {
+                    Ok(Some(table)) => {
+                        manifest_entries.push(Listed { key: Arc::clone(&item.key), table });
+                    }
+                    Ok(None) => {
+                        discarded_indices.push(idx);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: CAS: fetching remote suffix table for {} before manifest \
+                             write: {err}: tried again",
+                            item.key
+                        );
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        let later = std::mem::take(&mut progress.listed);
+                        progress.listed.extend(chunk);
+                        progress.listed.extend(left);
+                        progress.listed.extend(later);
+                        return false;
+                    }
+                }
+            } else {
+                manifest_entries
+                    .push(Listed { key: Arc::clone(&item.key), table: item.pack.table() });
+            }
+        }
+        if !discarded_indices.is_empty() {
+            for idx in discarded_indices.into_iter().rev() {
+                let removed = chunk.remove(idx);
+                cas.retire_pack(&removed.key);
+                local_cell::upload::blocking(|| {
+                    let _unlink = cas.unlink_lock.lock().unwrap();
+                    cas.store.discard(&removed.pack);
+                });
+            }
+        }
+        if manifest_entries.is_empty() {
+            continue;
+        }
         if let Err(err) = super::remote::write_manifest(cas, &manifest_entries).await {
             log::warn!("cladefsd: CAS: writing an index manifest: {err}: tried again");
             let mut progress = cas.uploads.progress.lock().unwrap();

@@ -353,11 +353,6 @@ impl Pack {
         self.corrupt_local_table.load(Ordering::Acquire)
     }
 
-    /// Number of blob entries in this pack without cloning its entry list (review 605 #3832).
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entries.lock().unwrap().len()
-    }
-
     /// Its blobs, as its table says.
     pub(crate) fn entries(&self) -> Vec<(Sha, Stored)> {
         self.entries.lock().unwrap().clone()
@@ -1881,6 +1876,9 @@ fn append_own_chunk(
         if let Some(first) = reservations.first_mut() {
             first.trailer_bytes = first.trailer_bytes.saturating_add(extra);
         }
+        // Release `store.packs` BEFORE invoking `evict_for_write_blocking`, which re-locks
+        // `store.packs` via `committed_parts()` and `select_for_committed()` (review 612 #3859).
+        drop(packs);
         // Synchronously reclaim sealed evictable packs if the extra rollover trailer pushed
         // `evictable_bytes + non_evictable` past the physical disk cap (review 605 #3835).
         if let Err(status) =

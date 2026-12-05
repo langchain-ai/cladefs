@@ -685,6 +685,38 @@ enum Unread {
     TimedOut(String),
 }
 
+/// Fetches a verified remote suffix table on demand when `upload::write_manifests` encodes a
+/// bounded manifest chunk containing a recovered `.up` pack whose local table was corrupt (review
+/// 612 #3861). Returns `Ok(None)` if the object is gone (`404`) or corrupt so the caller discards
+/// and retires it; returns `Err` on transient bucket outages so the chunk is retried later.
+pub(super) async fn read_reconciled_table(
+    cas: &Cas,
+    key: &str,
+    size: u64,
+) -> Result<Option<Table>, String> {
+    match read_table(cas, key, size).await {
+        Ok(table) => Ok(Some(table)),
+        Err(Unread::Corrupt(err)) => {
+            log::warn!("cladefsd: CAS: {err}: discarding reconciled .up pack");
+            Ok(None)
+        }
+        Err(Unread::Unavailable(err)) => {
+            if matches!(
+                tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
+                Ok(Err(Error::NotFound))
+            ) {
+                log::info!(
+                    "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
+                );
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+        Err(Unread::TimedOut(err)) => Err(err),
+    }
+}
+
 /// The table of the pack at `key`, of `size` bytes, read from its suffix: checked. One too short
 /// for a trailer is none, read of nothing (review 509 finding 3229): a backend refuses a range of
 /// no bytes as it fails out of reach.
@@ -1013,7 +1045,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                         match format::decode_manifest(&bytes, &cas.settings.packs()) {
                             Ok(listed) => {
                                 for Listed { key, table } in listed {
-                                    cas.mark_up_manifested(&key);
+                                    cas.mark_up_manifested(&key, &table);
                                     learn(cas, &key, table);
                                     known.packs.insert(key, ());
                                 }
@@ -1143,7 +1175,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         return Ok(());
     }
     let remaining = cas.unverified_up_packs();
-    let mut batch: Vec<(Arc<str>, Arc<super::store::Pack>, Option<Table>)> = Vec::new();
+    let mut batch: Vec<(Arc<str>, Arc<super::store::Pack>, Option<u64>, u64)> = Vec::new();
     let mut batch_entries = 0u64;
     let max_packs = usize::try_from(format::MAX_MANIFEST_PACKS)
         .unwrap_or(RECONCILE_BATCH_PACKS)
@@ -1186,8 +1218,9 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         }
         // Verify the remote suffix table before publishing manifest coordinates so a same-length
         // replacement pack with different records never gets false manifest entries, and so a
-        // damaged local `.up` trailer still reconciles from the verified bucket table (review 605
-        // #3830/#3831).
+        // damaged local `.up` trailer still reconciles from the verified bucket table without
+        // retaining full remote tables in `progress.listed` (review 605 #3830/#3831, review 612
+        // #3861).
         let remote_table = match read_table(cas, &key, meta.size).await {
             Ok(table) => table,
             Err(Unread::Corrupt(err)) => {
@@ -1203,12 +1236,16 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 return Err(format!("verifying recovered uploaded pack {key} table: {err}"));
             }
         };
-        let (entries, override_table) = if corrupt_local {
+        let (entries, remote_size) = if corrupt_local {
             log::info!(
                 "cladefsd: CAS: recovered damaged local .up {key} verified from remote suffix \
-                 table; publishing manifest"
+                 table; scheduling manifest"
             );
-            (remote_table.entries.len() as u64, Some(remote_table))
+            let count = remote_table.entries.len() as u64;
+            for (sha, stored) in remote_table.entries {
+                cas.confirm_remote(sha, Remote { key: Arc::clone(&key), stored });
+            }
+            (count, Some(meta.size))
         } else {
             let local_entries = pack.entries();
             if remote_table.entries != local_entries {
@@ -1235,7 +1272,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
             batch_entries = 0;
         }
         batch_entries = batch_entries.saturating_add(entries);
-        batch.push((key, pack, override_table));
+        batch.push((key, pack, remote_size, entries));
     }
     cas.enqueue_reconciled_up_batch(batch);
     cas.mark_up_reconciled();

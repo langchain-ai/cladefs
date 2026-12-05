@@ -5946,17 +5946,143 @@ async fn formatted_bucket_legacy_origin_upgrade_preserves_dirty_packs() {
         Cas::open(
             Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
             settings(),
-            unformatted,
+            Arc::clone(&unformatted),
             &unfmt_cur,
             unfmt_legacy.as_deref(),
             &pre_v2_cas_dir,
             pre_v2_disk,
-            runtime,
+            runtime.clone(),
         )
     })
     .err()
     .expect("unformatted v2 origin must refuse ambiguous pre-v2 .origin with dirty packs");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Review 612 #3862: unformatted non-cloud (`file://`) buckets have an empty, unchanged
+    // endpoint and must preserve their pre-upgrade `.origin` encoding so upgrades keep dirty packs
+    // and legacy `.up` files intact.
+    let (file_cur, file_legacy) =
+        resolve_bucket_origins(&unformatted, "file:///tmp/bkt", "", "").await.unwrap();
+    assert!(file_legacy.is_none());
+    assert_eq!(file_cur, "unformatted\nurl:file:///tmp/bkt\nendpoint:");
+}
+
+/// Review 612 #3859: a small put that assumed sharing the open pack's trailer (`trailer_bytes == 0`)
+/// and rolls over onto a fresh pack after `seal()` must reserve the extra trailer and run
+/// `evict_for_write_blocking` without deadlocking on `store.packs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollover_trailer_eviction_does_not_deadlock_writer() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "writer",
+        Settings {
+            disk_bytes: 1 << 20,
+            pack_bytes: 1 << 20,
+            large_blob_bytes: 1 << 20,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    // Open an active `Kind::Own` pack so `open_own_trailer_held == true`.
+    let first = noise(1120, 512);
+    node.put(&[&first]).await;
+
+    // Reserve a small append while the open pack is active (`trailer_bytes == 0`).
+    let second = noise(1121, 512);
+    let rec = format::Record::of(format::sha256(&second), &second, 0);
+    let rec_bytes = store::records_disk_bytes(std::slice::from_ref(&rec));
+    let reservation =
+        node.cas.store.admit_for_open(rec_bytes, 1, node.cas.settings.pack_bytes).unwrap();
+    let permit = node.cas.writer.try_reserve_memory(4096).unwrap();
+
+    // Seal the open pack BEFORE the queued append runs, forcing `append_own_chunk` onto the
+    // `needs_trailer && queued_trailers < format::TRAILER` rollover path.
+    node.cas.writer.seal().await.unwrap();
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        node.cas.writer.append_with_permit(vec![rec], reservation, permit),
+    )
+    .await
+    .expect("rollover trailer reservation must not deadlock store.packs")
+    .unwrap();
+    assert_eq!(placed.len(), 1);
+}
+
+/// Review 612 #3860: an existing bucket manifest whose table lists a replacement pack at the same
+/// key as a recovered local `.up` pack must NOT mark the stale local `.up` pack verified; instead
+/// it discards the stale local `.up` pack so evicted-index lookups cannot resurrect false remote
+/// coordinates for the old digest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifest_for_replacement_pack_discards_stale_local_up() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1130, 2048);
+    let blob_b = noise(1131, 2048);
+
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+    drop(writer1);
+
+    // Replace `key` in the bucket with a pack containing `blob_b` AND publish a manifest for `blob_b`.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let mkey = format!("_cas/index/{today}/0000000000000001-0000000000000001.idx");
+    let mbytes =
+        format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_b }]);
+    cluster.raw.put(&mkey, mbytes.into(), PutMode::Create).await.unwrap();
+
+    // Leave local `.up` containing `blob_a` on disk.
+    let mut up_path = None;
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            let up = path.with_extension("up");
+            std::fs::rename(&path, &up).unwrap();
+            up_path = Some(up);
+        }
+    }
+    let up_path = up_path.expect("expected one .up file");
+
+    let writer2 = cluster.node(
+        "writer",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    writer2.cas.indexed().await;
+    assert!(
+        !up_path.exists(),
+        "stale local .up pack mismatched with manifest must be discarded on startup"
+    );
+    assert_eq!(
+        writer2.cas.find_missing(&[digest(&blob_a)], true).await.unwrap(),
+        vec![digest(&blob_a)],
+        "stale local blob_a must be reported missing"
+    );
+    assert_eq!(writer2.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
