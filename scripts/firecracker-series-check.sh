@@ -3,14 +3,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Checks that every commit of cladefs's Firecracker series builds both ways, as the series promises
-# its users, who take it onto forks of their own (TASK-269): without the `cladefs` feature, in a
+# Checks that the tip of cladefs's Firecracker series builds both ways, as the series promises its
+# users, who take it onto forks of their own (TASK-269): without the `cladefs` feature, in a
 # checkout outside this repo, as upstream's builds, with the series' own Cargo.lock as it is; and
-# with it, as cladefs builds it (scripts/firecracker-cargo.sh). Clippy, its warnings errors, of every
-# target: a gate that leaves code unused one way or the other fails it. The tip's build with the
-# feature takes vendor/firecracker.lock as it is; the commits' before it may resolve it otherwise,
-# their dependencies fewer. The general fixes at the series' base come before the feature does:
-# those build as cladefs builds them, with its crate and lock, but no feature to ask for.
+# with it, as cladefs builds it (scripts/firecracker-cargo.sh), vendor/firecracker.lock as it is.
+# Clippy, its warnings errors, of every target: a gate that leaves code unused one way or the other
+# fails it. The tip alone, not each commit below it (the user's call, 2026-12-05): a commit below
+# held to today's crates failed whenever cladefs changed what the feature takes of them, each time
+# a rewrite of the series for a history no build takes (board 16100, the rewrite to r9). The series
+# stays linear and on its upstream release.
 #
 # Usage: firecracker-series-check.sh [BASE [TIP]]
 # BASE defaults to the upstream release the series is on, by commit, as vendor/firecracker.base
@@ -36,8 +37,7 @@ case "$work/" in
 esac
 
 [[ -z $(git -C "$fc" rev-list --merges "$base..$tip") ]] || { echo "$base..$tip has merges: not linear" >&2; exit 1; }
-mapfile -t commits < <(git -C "$fc" rev-list --reverse "$base..$tip")
-[[ ${#commits[@]} -gt 0 ]] || { echo "$base..$tip: no commits" >&2; exit 1; }
+[[ -n $(git -C "$fc" rev-list "$base..$tip") ]] || { echo "$base..$tip: no commits" >&2; exit 1; }
 
 mkdir -p "$work"
 checkout=$work/firecracker
@@ -46,28 +46,17 @@ if [[ ! -e $checkout/.git ]]; then
     git -C "$fc" worktree prune
     git -C "$fc" worktree add --detach "$checkout" "$tip"
 fi
-
-failed=0
-for commit in "${commits[@]}"; do
-    git -C "$checkout" checkout -q --detach "$commit"
-    subject=$(git -C "$fc" log -1 --format='%h %s' "$commit")
-    log=$work/$(git -C "$fc" rev-parse --short "$commit").log
-    unlocked=1
-    [[ $commit != "$tip" ]] || unlocked=
-    feature=(--features cladefs) ways="both ways"
-    if ! git -C "$checkout" grep -q '^cladefs = ' -- src/vmm/Cargo.toml; then
-        feature=() ways="no cladefs feature yet"
-    fi
-    if (cd "$checkout" && CARGO_TARGET_DIR=$work/default cargo clippy --locked --workspace \
-        --all-targets -- -D warnings) > "$log" 2>&1 &&
-        CLADEFS_FIRECRACKER_SRC=$checkout CLADEFS_FIRECRACKER_TREE=$root/target/firecracker-series \
-            CLADEFS_FIRECRACKER_UNLOCKED=$unlocked CARGO_TARGET_DIR=$work/cladefs \
-            "$root/scripts/firecracker-cargo.sh" clippy -p vmm -p firecracker --all-targets \
-            "${feature[@]}" -- -D warnings >> "$log" 2>&1; then
-        echo "ok     $subject ($ways)"
-    else
-        echo "FAILED $subject: $log"
-        failed=1
-    fi
-done
-exit $failed
+git -C "$checkout" checkout -q --detach "$tip"
+subject=$(git -C "$fc" log -1 --format='%h %s' "$tip")
+log=$work/$(git -C "$fc" rev-parse --short "$tip").log
+if (cd "$checkout" && CARGO_TARGET_DIR=$work/default cargo clippy --locked --workspace \
+    --all-targets -- -D warnings) > "$log" 2>&1 &&
+    CLADEFS_FIRECRACKER_SRC=$checkout CLADEFS_FIRECRACKER_TREE=$root/target/firecracker-series \
+        CLADEFS_FIRECRACKER_UNLOCKED= CARGO_TARGET_DIR=$work/cladefs \
+        "$root/scripts/firecracker-cargo.sh" clippy -p vmm -p firecracker --all-targets \
+        --features cladefs -- -D warnings >> "$log" 2>&1; then
+    echo "ok     $subject (both ways)"
+else
+    echo "FAILED $subject: $log"
+    exit 1
+fi

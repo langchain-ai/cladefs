@@ -89,8 +89,8 @@ jobs:
       # crates/cladefs/tests/madsim-known lists said as known, any other failing it (board 2912).
       CLADEFS_MADSIM_SEEDS: 200
     steps:
-      # With vendor/firecracker, whose seccompiler cladefs's tests compile Firecracker's seccomp
-      # filters with, to run the VMM's side of DAX windows under them (TASK-149.28).
+      # With vendor/firecracker: the firecracker part builds and tests the VMM as cladefs builds it,
+      # and the scripts part checks vendor/firecracker.lock.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -213,7 +213,6 @@ jobs:
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
     steps:
-      # With vendor/firecracker, a path dependency of the workspace's, which Cargo reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -258,15 +257,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      # With vendor/firecracker, a path dependency of the workspace's, which Cargo reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-      # libseccomp, which Firecracker's seccompiler links, a dependency of cladefs's tests.
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
-          packages: clang libseccomp-dev
+          packages: clang
       - name: Rust, as rust-toolchain.toml pins it
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -306,10 +301,7 @@ jobs:
     env:
       CLADEFS_SOAK_SECS: 300
     steps:
-      # With vendor/firecracker, whose seccompiler cladefs's tests build with (TASK-149.28).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
@@ -472,10 +464,10 @@ jobs:
           fi
           scripts/firecracker-forward.sh "$BASE" HEAD
 
-  # Every commit of the Firecracker series builds both ways, as it promises those who take it onto
-  # forks of their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs
-  # builds it (scripts/firecracker-series-check.sh), from its upstream release up; when
-  # vendor/firecracker moved, or the run was asked for by hand, a build of each commit.
+  # The Firecracker series' tip builds both ways, as it promises those who take it onto forks of
+  # their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs
+  # builds it (scripts/firecracker-series-check.sh), the series linear on its upstream release;
+  # when vendor/firecracker moved, or the run was asked for by hand.
   firecracker-series:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

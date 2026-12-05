@@ -336,19 +336,3 @@ _BIN_TARGETS = {
     for test_name, cfg in _INTEGRATION_TESTS.items()
 ]
 
-cladefs_rust_test(
-    name = "seccomp_test",
-    srcs = ["tests/seccomp.rs"] + _COMMON_TEST_SRCS,
-    aliases = _CLADEFS_ALIASES,
-    crate_root = "tests/seccomp.rs",
-    data = [
-        "Cargo.toml",
-        "//vendor:firecracker_seccomp_resources",
-    ],
-    proc_macro_deps = _INTEGRATION_TEST_PROC_MACRO_DEPS,
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = _INTEGRATION_TEST_DEPS + [
-        "//crates/fault_injection",
-        "//vendor:seccompiler",
-    ],
-)

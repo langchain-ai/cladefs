@@ -1,8 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Firecracker is its own workspace (vendor/firecracker), though cladefs's tests compile its
-# seccomp filters with its seccompiler (TASK-149.28); guest/tests is its own workspace.
+# Firecracker is its own workspace (vendor/firecracker); guest/tests is its own workspace.
 exclude = ["guest", "vendor"]
 
 [workspace.package]
