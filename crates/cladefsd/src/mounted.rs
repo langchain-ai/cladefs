@@ -119,6 +119,11 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// finds of daemons gone: the next mount sweeps again, whether or not it swept before (hotbed
     /// review 507 #3207).
     fn left(&self) -> bool;
+    /// Fails the reads of every device it started, from now on, as a detach does first: what the
+    /// daemon's drain does before anything else, holding nothing a mount or unmount holds, so that
+    /// an unmount waiting for what they wait for (its claim of the block device, behind the
+    /// kernel's reading of it) ends, and the drain with it (hotbed review 516 #3307).
+    fn stop_reads(&self);
     /// Starts a device of `source`, once its block device is there. Blocks meanwhile, the kernel
     /// reading the device as it adds it (its partitions): called on a blocking thread. Its reads
     /// fail from when `starting` is cancelled ([`Starting::on_cancel`]), so that it returns then,
@@ -161,6 +166,8 @@ impl Backend for Unavailable {
     fn left(&self) -> bool {
         false
     }
+
+    fn stop_reads(&self) {}
 
     fn start(&self, _: Arc<dyn Source>, _: &Starting) -> Result<Box<dyn Device>, Errno> {
         Err(Errno::ENOTSUP)
@@ -536,6 +543,12 @@ async fn abandon(daemon: &Arc<Daemon>, key: Key) -> bool {
         log::error!("cladefsd: letting a mounted disk go: {err}");
         false
     })
+}
+
+/// Fails the reads of every disk mounted on `daemon` from now on ([`Backend::stop_reads`]), as its
+/// drain begins: before it waits for the calls in flight, an unmount among them.
+pub(crate) fn stop_reads(daemon: &Daemon) {
+    daemon.mounted.backend().stop_reads();
 }
 
 /// How many disks are mounted on `daemon`, or being mounted or unmounted.

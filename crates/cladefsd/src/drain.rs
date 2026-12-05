@@ -12,8 +12,10 @@
 //!
 //! 1. The health service says NOT_SERVING ([`super::stop_serving`]), within [`REPORTING`]: past
 //!    it, its reporter gone, the drain goes on, and fails (board 8503).
-//! 2. The daemon drains: its VM sockets take no more connections, the daemon's own and every
-//!    tenant's, their listeners shut down; the control API refuses calls (`UNAVAILABLE`); and
+//! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
+//!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
+//!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
+//!    calls (`UNAVAILABLE`); and
 //!    every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
@@ -150,6 +152,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         );
     }
     daemon.draining.send_replace(true);
+    // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
+    // unmount in flight (hotbed review 516 #3307).
+    crate::mounted::stop_reads(daemon);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let drained = async {

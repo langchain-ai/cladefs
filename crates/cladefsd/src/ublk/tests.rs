@@ -112,8 +112,8 @@ impl Kernel for Scripted {
         Ok(())
     }
 
-    fn delete_waiting(&self, id: u32) -> Result<(), Errno> {
-        self.ask("delete_waiting", id)?;
+    fn delete_unopened(&self, id: u32) -> Result<(), Errno> {
+        self.ask("delete_unopened", id)?;
         self.devices.lock().unwrap().remove(&id);
         Ok(())
     }
@@ -200,24 +200,50 @@ fn alive_says_which_processes_are() {
     assert!(!alive(i32::MAX as u32));
 }
 
-/// A kernel that doesn't take `DEL_DEV_ASYNC` (6.9 and 6.10 answer `ENOTSUPP`, 524) has a device
-/// deleted with `DEL_DEV`, waited for elsewhere; a deletion failing otherwise fails (#3202).
+/// A kernel that doesn't take `DEL_DEV_ASYNC` (6.9 and 6.10 answer `ENOTSUPP`, 524) mounts
+/// nothing, `ENOTSUP`, as a probe finds before any mount is published: the probe's device, never
+/// started, deleted with `DEL_DEV`, which waits for no opener, as it never had one, or left to the
+/// sweeps. A kernel that takes it is probed once; a probe failing otherwise is tried again. No
+/// deletion waits, nor is left to a thread (#3202, review 516 #3304, #3305).
 #[test]
-fn a_kernel_without_unwaited_deletes_deletes_waiting() {
-    for errno in [Errno::from_raw(sys::ENOTSUPP), Errno::ENOTSUP, Errno::EINVAL] {
+fn a_kernel_without_unwaited_deletes_mounts_nothing() {
+    let enotsupp = Errno::from_raw(sys::ENOTSUPP);
+    for errno in [enotsupp, Errno::ENOTSUP, Errno::EINVAL] {
         assert!(unsupported(errno), "{errno}");
     }
     for errno in [Errno::ENODEV, Errno::EINTR, Errno::EPERM, Errno::EBUSY, Errno::EMFILE] {
         assert!(!unsupported(errno), "{errno}");
     }
 
-    let kernel = Scripted::default();
-    kernel.fail("delete_async", [Errno::from_raw(sys::ENOTSUPP)]);
-    assert_eq!(delete(&kernel, 7), Ok(()));
-    assert_eq!(kernel.asked(), ["delete_async 7", "delete_waiting 7"]);
+    for refusal in [enotsupp, Errno::ENOTSUP, Errno::EINVAL] {
+        let (kernel, probed) = (Scripted::default(), Probed::default());
+        kernel.fail("delete_async", [refusal]);
+        assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
+        let probing = ["exclusive 0", "add 7", "delete_async 7", "delete_unopened 7"];
+        assert_eq!(kernel.asked(), probing, "{refusal}");
+        assert_eq!(kernel.device(7).err(), Some(Errno::ENODEV), "the probe's device left");
+        assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+        assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
+        assert_eq!(kernel.asked(), Vec::<String>::new(), "probed again");
+    }
 
-    kernel.fail("delete_async", [Errno::EMFILE]);
-    assert_eq!(delete(&kernel, 7), Err(Errno::EMFILE));
+    let (kernel, probed) = (Scripted::default(), Probed::default());
+    kernel.fail("delete_async", [enotsupp]);
+    kernel.fail("delete_unopened", [Errno::EMFILE]);
+    assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP));
+    assert_eq!(kernel.leftovers.ids(), BTreeSet::from([7]), "the probe's device not left");
+
+    let (kernel, probed) = (Scripted::default(), Probed::default());
+    kernel.fail("add", [Errno::EMFILE]);
+    assert_eq!(probed.check(&kernel), Err(Errno::EMFILE));
+    assert_eq!(kernel.asked(), ["exclusive 0", "add 7"]);
+    for _ in 0..2 {
+        assert_eq!(probed.check(&kernel), Ok(()));
+    }
+    assert_eq!(kernel.asked(), ["exclusive 0", "add 7", "delete_async 7"]);
+
+    kernel.fail("delete_async", [enotsupp]);
+    assert_eq!(delete(&kernel, 7), Err(Errno::ENOTSUP));
     assert_eq!(kernel.asked(), ["delete_async 7"]);
 }
 

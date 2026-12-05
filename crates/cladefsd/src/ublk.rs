@@ -11,8 +11,11 @@
 //! - **Control.** A device is added, given its parameters, started, stopped and deleted with
 //!   commands to `/dev/ublk-control`, each an io_uring `URING_CMD` of its own ring ([`control`]),
 //!   whose payload the command owns until the kernel answered it. A host with no ublk (no
-//!   `/dev/ublk-control`) mounts nothing: `ENOTSUP`, never a slower path. What the lifecycle asks
-//!   of the host's ublk is a [`Kernel`]'s, so that tests script it.
+//!   `/dev/ublk-control`) mounts nothing: `ENOTSUP`, never a slower path. Nor does a kernel that
+//!   can't delete a device without waiting for its last opener (`DEL_DEV_ASYNC`, dispatched from
+//!   Linux 6.11: stock 6.9 and 6.10 answer it `ENOTSUPP`), found by a probe before the first mount
+//!   ([`Probed`], hotbed review 516 #3304, #3305). What the lifecycle asks of the host's ublk is a
+//!   [`Kernel`]'s, so that tests script it.
 //! - **One queue, one thread.** The kernel takes a queue's commands from one thread alone, the
 //!   one that fetched its first request (6.9's `ubq_daemon`), so each device has a thread of its
 //!   own running its queue ([`Queue`]): it takes requests, starts each read on the daemon's
@@ -31,7 +34,8 @@
 //!   the kernel's `STOP_DEV` takes the disk away once its requests are answered; the queue's thread
 //!   then leaves, its ring closed, which cancels its fetches; and the device is deleted, freed once
 //!   nothing has it open, never waited for ([`delete`]). Forced, nothing is asked of its block
-//!   device: its reads fail first.
+//!   device: its reads fail first. The daemon's drain fails every device's reads first of all,
+//!   holding nothing an unmount holds ([`Ublk`]'s `stop_reads`, hotbed review 516 #3307).
 //! - **Leftovers.** A device whose process is gone (a daemon killed) is stopped by the kernel, but
 //!   stays until deleted: [`sweep_on`] deletes those a cladefs daemon added whose process is gone,
 //!   which each says from its adding on ([`owner_flags`]), and those this daemon gave up undeleted
@@ -109,7 +113,8 @@ mod sys {
 
     pub const U_CMD_GET_DEV_INFO: u32 = ioc(READ, 0x02, CTRL);
     pub const U_CMD_ADD_DEV: u32 = ioc(READ | WRITE, 0x04, CTRL);
-    /// Deletes a device, then waits for its last reference to go.
+    /// Deletes a device, then waits for its last reference to go: only a device never started,
+    /// which nothing has open, by this daemon ([`super::probe`]).
     pub const U_CMD_DEL_DEV: u32 = ioc(READ | WRITE, 0x05, CTRL);
     pub const U_CMD_START_DEV: u32 = ioc(READ | WRITE, 0x06, CTRL);
     pub const U_CMD_STOP_DEV: u32 = ioc(READ | WRITE, 0x07, CTRL);
@@ -118,7 +123,7 @@ mod sys {
     /// unprivileged device (`UBLK_F_UNPRIVILEGED_DEV`) has it asked, even by root (6.5).
     pub const U_CMD_GET_DEV_INFO2: u32 = ioc(READ, 0x12, CTRL);
     /// Deletes a device without waiting for its last reference to go (6.9; dispatched only from
-    /// 6.11, hotbed review 507 #3202).
+    /// 6.11, hotbed review 507 #3202: [`super::probe`]).
     pub const U_CMD_DEL_DEV_ASYNC: u32 = ioc(READ, 0x14, CTRL);
     pub const U_IO_FETCH_REQ: u32 = ioc(READ | WRITE, 0x20, IO);
     pub const U_IO_COMMIT_AND_FETCH_REQ: u32 = ioc(READ | WRITE, 0x21, IO);
@@ -245,10 +250,15 @@ mod sys {
     const _: () = assert!(size_of::<Params>() == 40);
 }
 
-/// The host's [`mounted::Backend`]: Linux's ublk, and the devices this daemon gave up undeleted.
+/// The host's [`mounted::Backend`]: Linux's ublk; whether its kernel deletes devices unwaited; the
+/// devices this daemon gave up undeleted; and the queues of those it serves, whose reads the drain
+/// fails holding nothing else.
 #[derive(Default)]
 pub(crate) struct Ublk {
+    probed: Probed,
     leftovers: Arc<Leftovers>,
+    /// The queues of the devices it started, while any holds them.
+    serving: Mutex<Vec<std::sync::Weak<Shared>>>,
 }
 
 impl mounted::Backend for Ublk {
@@ -259,6 +269,7 @@ impl mounted::Backend for Ublk {
 
     fn sweep(&self) -> Result<usize, Errno> {
         let control = Control::open(&self.leftovers)?;
+        self.probed.check(&control)?;
         sweep_on(&control, std::process::id(), alive)
     }
 
@@ -272,7 +283,85 @@ impl mounted::Backend for Ublk {
         starting: &Starting,
     ) -> Result<Box<dyn mounted::Device>, Errno> {
         let control = Control::open(&self.leftovers)?;
-        Ok(Box::new(Device::start_on(&control, source, starting)?))
+        self.probed.check(&control)?;
+        let device = Device::start_on(&control, source, starting)?;
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.retain(|shared| shared.strong_count() > 0);
+        serving.push(Arc::downgrade(&device.shared));
+        Ok(Box::new(device))
+    }
+
+    fn stop_reads(&self) {
+        let serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        for shared in serving.iter().filter_map(std::sync::Weak::upgrade) {
+            shared.stop_reads();
+        }
+    }
+}
+
+/// Whether the host's kernel deletes a device without waiting for its last opener
+/// (`DEL_DEV_ASYNC`), as every detach does ([`delete`]), probed once ([`probe`]): `ENOTSUP` for
+/// every mount if not, before any is published. A probe failing otherwise is tried again.
+#[derive(Default)]
+struct Probed(Mutex<Option<Result<(), Errno>>>);
+
+impl Probed {
+    /// What the probe through `kernel` found: probed now if it wasn't, or failed otherwise than
+    /// with an answer.
+    fn check<K: Kernel>(&self, kernel: &K) -> Result<(), Errno> {
+        let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = *probed {
+            return found;
+        }
+        let found = probe(kernel);
+        if matches!(found, Ok(()) | Err(Errno::ENOTSUP)) {
+            *probed = Some(found);
+        }
+        found
+    }
+}
+
+/// Probes through `kernel` whether its kernel deletes a device without waiting for its last
+/// opener: adds a device, never started, and deletes it with `DEL_DEV_ASYNC`. A kernel that doesn't
+/// take that ([`unsupported`]: before 6.11) has it deleted with `DEL_DEV`, which waits for nothing,
+/// as nothing ever had it open, and is refused, `ENOTSUP`: a device deleted waiting would hold a
+/// thread and its descriptors past the drain (hotbed review 516 #3305), and its deletion, unseen
+/// until done, could delete another daemon's device made since under its ID (#3304).
+fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
+    let info = sys::DevInfo {
+        nr_hw_queues: 1,
+        queue_depth: 1,
+        max_io_buf_bytes: MAX_IO_BYTES,
+        dev_id: u32::MAX,
+        flags: sys::F_CMD_IOCTL_ENCODE,
+        ublksrv_flags: owner_flags(std::process::id()),
+        ..Default::default()
+    };
+    let id = {
+        let _exclusive = kernel.exclusive()?;
+        kernel.add(info).inspect_err(|errno| {
+            log::warn!("cladefsd: adding a ublk device to probe the kernel: {errno}");
+        })?
+    }
+    .dev_id;
+    match kernel.delete_async(id) {
+        Ok(()) => Ok(()),
+        Err(errno) if unsupported(errno) => {
+            log::error!(
+                "cladefsd: the kernel deletes no ublk device without waiting for its last opener \
+                 ({errno}; Linux 6.11+ does): mounting no disks"
+            );
+            if let Err(errno) = kernel.delete_unopened(id) {
+                log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
+                kernel.leftovers().insert(id);
+            }
+            Err(Errno::ENOTSUP)
+        }
+        Err(errno) => {
+            log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
+            kernel.leftovers().insert(id);
+            Err(errno)
+        }
     }
 }
 
@@ -328,10 +417,9 @@ trait Kernel {
     /// Deletes the device `id`, which the kernel frees once nothing has its character device, or
     /// its disk, open: not waited for (`DEL_DEV_ASYNC`, hotbed review 500 #3135).
     fn delete_async(&self, id: u32) -> Result<(), Errno>;
-    /// Deletes the device `id` with `DEL_DEV`, which deletes it at once, then waits for its last
-    /// opener: that wait a thread's of its own, not the caller's; the device left ([`Leftovers`])
-    /// if it fails.
-    fn delete_waiting(&self, id: u32) -> Result<(), Errno>;
+    /// Deletes the device `id`, never started, which nothing ever had open (`DEL_DEV`): what the
+    /// probe adds, where the kernel doesn't take `DEL_DEV_ASYNC` ([`probe`]).
+    fn delete_unopened(&self, id: u32) -> Result<(), Errno>;
     /// The block device of the device `id`, claimed, as a filesystem mounted on it claims it,
     /// until dropped: `None` if something claims it already.
     fn claim(&self, id: u32) -> Result<Option<File>, Errno>;
@@ -339,21 +427,15 @@ trait Kernel {
     fn devices(&self) -> Result<Vec<u32>, Errno>;
 }
 
-/// Deletes the device `id` through `kernel`, waiting for nothing that has it open: `DEL_DEV_ASYNC`,
-/// or, where the kernel doesn't take that ([`unsupported`]: before 6.9, and in 6.9 and 6.10, whose
-/// dispatch compares its whole encoding with its number, hotbed review 507 #3202), `DEL_DEV`, whose
-/// wait is a thread's of its own ([`Kernel::delete_waiting`]).
+/// Deletes the device `id` through `kernel`, waiting for nothing that has it open, nor for the
+/// kernel to take the deletion: `DEL_DEV_ASYNC`, which a kernel that doesn't take it (before 6.11,
+/// whose dispatch compares its whole encoding with its number, hotbed review 507 #3202) refuses
+/// mounts for ([`probe`]); its own `ENOTSUPP` said `ENOTSUP`.
 fn delete<K: Kernel>(kernel: &K, id: u32) -> Result<(), Errno> {
-    match kernel.delete_async(id) {
-        Err(errno) if unsupported(errno) => {
-            log::info!(
-                "cladefsd: ublk device {id}: the kernel deletes no device unwaited ({errno}): a \
-                 thread waits"
-            );
-            kernel.delete_waiting(id)
-        }
-        deleted => deleted,
-    }
+    kernel.delete_async(id).map_err(|errno| match errno.raw() {
+        sys::ENOTSUPP => Errno::ENOTSUP,
+        _ => errno,
+    })
 }
 
 /// Whether a control command failed with `errno` as one the kernel doesn't take: its own
@@ -691,30 +773,8 @@ impl Kernel for Control {
         self.bare(sys::U_CMD_DEL_DEV_ASYNC, id)
     }
 
-    fn delete_waiting(&self, id: u32) -> Result<(), Errno> {
-        let control = Control {
-            file: self.file.try_clone().map_err(|err| {
-                log::warn!("cladefsd: deleting ublk device {id}: {CONTROL}: {err}");
-                errno_of(&err)
-            })?,
-            leftovers: Arc::clone(&self.leftovers),
-        };
-        // A thread outside the simulation, as ublk is: it waits as long as the device's last
-        // opener keeps it (a filesystem mounted on it, its disk taken away).
-        let waiting = std::thread::Builder::new().name(format!("ublkdel{id}")).spawn(move || {
-            match control.bare(sys::U_CMD_DEL_DEV, id) {
-                // Its wait interrupted: deleted all the same, freed once its last opener goes.
-                Ok(()) | Err(Errno::EINTR) => {}
-                Err(errno) => {
-                    log::warn!("cladefsd: deleting ublk device {id}: {errno}");
-                    control.leftovers.insert(id);
-                }
-            }
-        });
-        waiting.map(drop).map_err(|err| {
-            log::warn!("cladefsd: deleting ublk device {id}: a thread: {err}");
-            errno_of(&err)
-        })
+    fn delete_unopened(&self, id: u32) -> Result<(), Errno> {
+        self.bare(sys::U_CMD_DEL_DEV, id)
     }
 
     fn claim(&self, id: u32) -> Result<Option<File>, Errno> {

@@ -43,6 +43,10 @@ struct FakeState {
     cancelled: BTreeSet<u32>,
     /// Whether a detach waits until it no longer is.
     hold_detaches: bool,
+    /// Whether an unforced detach's claim of its device's block device waits until the device's
+    /// reads fail, as one behind the kernel's reading of it (its partitions) waits for a read that
+    /// waits for object storage out of reach.
+    stall_claims: bool,
     /// Detaches under way, and the detaches asked.
     detaching: usize,
     detaches: usize,
@@ -114,6 +118,13 @@ impl Backend for FakeBackend {
         self.0.with(|state| state.left)
     }
 
+    fn stop_reads(&self) {
+        self.0.with(|state| {
+            let attached = state.attached.clone();
+            state.stopping.extend(attached);
+        });
+    }
+
     fn start(
         &self,
         source: Arc<dyn Source>,
@@ -166,9 +177,11 @@ impl Device for FakeDevice {
         })
     }
 
-    fn detach(&mut self, _force: bool) -> Result<(), Errno> {
+    fn detach(&mut self, force: bool) -> Result<(), Errno> {
         self.fake.with(|state| state.detaching += 1);
         self.fake.wait(|state| !state.hold_detaches);
+        let id = self.id;
+        self.fake.wait(|state| force || !state.stall_claims || state.stopping.contains(&id));
         self.fake.with(|state| {
             state.detaching -= 1;
             state.detaches += 1;
@@ -485,6 +498,35 @@ fn the_drain_lets_go_of_a_disk_it_cannot_detach() {
         assert_eq!(state.detaches, 1);
         assert_eq!(state.detached, BTreeSet::new());
         assert_eq!(state.dropped_attached, BTreeSet::from([0]));
+    });
+}
+
+/// The drain fails every mounted disk's reads before it waits for anything, holding no slot: so an
+/// unmount in flight, its claim of the block device waiting behind the kernel's reading of it,
+/// whose reads wait for object storage out of reach, ends, and the drain detaches what is left
+/// within its bound, rather than waiting for that unmount, holding the slot, until the bound ends
+/// (review 516 #3307).
+#[test]
+fn the_drain_fails_reads_an_unmount_in_flight_waits_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    fake.with(|state| state.stall_claims = true);
+    let unmounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { unmount(&daemon, key, false).await }
+    });
+    fake.wait_until("the unmount claiming", |state| state.detaching == 1);
+    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
+    assert_eq!(drained, Ok(()));
+    assert_eq!(daemon.block_on(unmounting).unwrap(), Ok(()));
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.stopping, BTreeSet::from([0]), "its reads failed");
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
     });
 }
 
