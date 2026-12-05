@@ -40,8 +40,9 @@
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
+use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::local::LocalFileSystem;
-use object_store::path::Path;
+use object_store::path::{Path, PathPart};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt as _, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -133,6 +134,136 @@ impl Local {
             Err(err) if err.is_panic() => panic!("a write under its lock panicked: {err}"),
             Err(err) => Err(generic(format!("a write under its lock, cancelled: {err}"))),
         }
+    }
+
+    /// Whether `name` is an object file rather than a `LocalFileSystem` `#<digits>` staging file.
+    fn is_valid_file_name(name: &str) -> bool {
+        match name.split_once('#') {
+            Some((_, suffix)) if !suffix.is_empty() => {
+                !suffix.as_bytes().iter().all(|b| b.is_ascii_digit())
+            }
+            _ => true,
+        }
+    }
+
+    /// Scans one filesystem directory level in `O(max)` memory (board 16052): streams `read_dir`
+    /// entries into a bounded top-(max + 1) `BTreeMap` without calling `stat()` on skipped entries
+    /// or materializing the full directory.
+    fn scan_page(
+        dir: &std::path::Path,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        offset: Option<&str>,
+        max: usize,
+    ) -> Result<(Vec<(Path, bool)>, Option<String>)> {
+        let raw_prefix = prefix.unwrap_or("");
+        let (dir_prefix_str, name_prefix) = match raw_prefix.rsplit_once('/') {
+            Some((parent, tail)) => (parent, tail),
+            None => ("", raw_prefix),
+        };
+        let dir_path_obj =
+            if dir_prefix_str.is_empty() { Path::default() } else { Path::parse(dir_prefix_str)? };
+        let mut fs_dir = dir.to_path_buf();
+        for part in dir_path_obj.parts() {
+            fs_dir.push(part.as_ref());
+        }
+        let entries = match std::fs::read_dir(&fs_dir) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok((Vec::new(), None));
+            }
+            Err(err) => {
+                return Err(generic(format!("reading directory {}: {err}", fs_dir.display())));
+            }
+        };
+        // Bounded top-(max + 1) set ordered by canonical delimited listing key (`<path>/` for
+        // directories, `<path>` for files), matching `crate::bucket::Listing::page`.
+        let cap = max.saturating_add(1);
+        let mut top: std::collections::BTreeMap<String, (Path, bool)> =
+            std::collections::BTreeMap::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(generic(format!(
+                        "iterating directory {}: {err}",
+                        fs_dir.display()
+                    )));
+                }
+            };
+            let Ok(file_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if dir_path_obj.as_ref().is_empty() && file_name.starts_with(LOCK) {
+                continue;
+            }
+            if !name_prefix.is_empty() && !file_name.starts_with(name_prefix) {
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(generic(format!("stat {}: {err}", entry.path().display())));
+                }
+            };
+            let is_dir = if file_type.is_dir() {
+                true
+            } else if file_type.is_file() {
+                false
+            } else if file_type.is_symlink() {
+                match std::fs::metadata(entry.path()) {
+                    Ok(meta) => meta.is_dir(),
+                    // Broken or vanished symlinks are skipped, matching `LocalFileSystem`.
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            if !is_dir && !Self::is_valid_file_name(&file_name) {
+                continue;
+            }
+            let location = Path::from_iter(
+                dir_path_obj.parts().chain(std::iter::once(PathPart::from(file_name.as_str()))),
+            );
+            let sort_key = if is_dir {
+                format!("{}/", location.as_ref())
+            } else {
+                location.as_ref().to_owned()
+            };
+            if let Some(after) = after
+                && sort_key.as_str() <= after
+            {
+                continue;
+            }
+            if let Some(offset) = offset
+                && sort_key.as_str() <= offset
+            {
+                continue;
+            }
+            if top.len() == cap {
+                if let Some((largest, _)) = top.last_key_value()
+                    && sort_key.as_str() >= largest.as_str()
+                {
+                    continue;
+                }
+                top.pop_last();
+            }
+            top.insert(sort_key, (location, is_dir));
+        }
+        let has_more = top.len() > max;
+        if has_more {
+            top.pop_last();
+        }
+        let next = if has_more { top.last_key_value().map(|(k, _)| k.clone()) } else { None };
+        let items = top.into_values().collect();
+        Ok((items, next))
     }
 
     /// Whether `meta` is an object's, not a lock's.
@@ -568,6 +699,58 @@ impl ObjectStore for Local {
     }
 }
 
+#[async_trait]
+impl PaginatedListStore for Local {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> Result<PaginatedListResult> {
+        if opts.delimiter.as_deref() != Some("/") {
+            return Err(object_store::Error::NotImplemented {
+                operation: "`list_paginated` without `/` delimiter".into(),
+                implementer: self.to_string(),
+            });
+        }
+        let max = opts.max_keys.unwrap_or(crate::bucket::LIST_PAGE).max(1);
+        let dir = Arc::clone(&self.dir);
+        let prefix = prefix.map(str::to_owned);
+        let after = opts.page_token;
+        let offset = opts.offset;
+        let scan = move || {
+            Self::scan_page(&dir, prefix.as_deref(), after.as_deref(), offset.as_deref(), max)
+        };
+        #[cfg(not(madsim))]
+        let (items, page_token) = match tokio::runtime::Handle::try_current() {
+            Ok(rt) => rt
+                .spawn_blocking(scan)
+                .await
+                .map_err(|err| generic(format!("listing local bucket page: {err}")))??,
+            Err(_) => scan()?,
+        };
+        #[cfg(madsim)]
+        let (items, page_token) = scan()?;
+        let mut common_prefixes = Vec::new();
+        let mut objects = Vec::with_capacity(items.len());
+        for (location, is_dir) in items {
+            if is_dir {
+                common_prefixes.push(location);
+            } else {
+                match self.files.head(&location).await {
+                    Ok(meta) => objects.push(meta),
+                    // Deleted concurrently between `read_dir` and `head`.
+                    Err(object_store::Error::NotFound { .. }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(PaginatedListResult {
+            result: ListResult { common_prefixes, objects, extensions: Default::default() },
+            page_token,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LOCK, LOCKS, lock_of};
@@ -885,5 +1068,58 @@ mod tests {
             runtime.shutdown_background();
             panic!("{msg}");
         }
+    }
+
+    /// Board 16052: `Local` implements `PaginatedListStore` directly via bounded `O(max)` directory
+    /// streaming rather than materializing whole directories into `list_with_delimiter`.
+    #[test]
+    fn list_paginated_streams_bounded_pages_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = file(dir.path());
+        futures::executor::block_on(async {
+            for i in 0..45u32 {
+                let key = format!("day/obj-{i:03}.idx");
+                bucket.put(&key, b"x".to_vec().into(), PutMode::Create).await.unwrap();
+            }
+            for sub in ["alpha", "mid", "zeta"] {
+                let key = format!("day/{sub}/child");
+                bucket.put(&key, b"y".to_vec().into(), PutMode::Create).await.unwrap();
+            }
+            // Write a lock-like root entry and a staging temp file that must both be excluded.
+            std::fs::write(dir.path().join(format!("{LOCK}00")), b"").unwrap();
+            std::fs::write(dir.path().join("day/staged#12345"), b"").unwrap();
+
+            let mut after: Option<String> = None;
+            let mut seen_objects = Vec::new();
+            let mut seen_prefixes = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let page = bucket
+                    .list_delimited("day/", crate::bucket::Page { after: after.as_deref(), max: 7 })
+                    .await
+                    .unwrap();
+                pages += 1;
+                assert!(page.objects.len() + page.prefixes.len() <= 7);
+                seen_prefixes.extend(page.prefixes);
+                seen_objects.extend(page.objects.into_iter().map(|m| m.key));
+                match page.next {
+                    Some(token) => after = Some(token),
+                    None => break,
+                }
+            }
+            assert!(pages >= 7, "48 entries at max=7 should span at least 7 pages, got {pages}");
+            assert_eq!(seen_prefixes, vec!["day/alpha/", "day/mid/", "day/zeta/"]);
+            let expected_objects: Vec<String> =
+                (0..45u32).map(|i| format!("day/obj-{i:03}.idx")).collect();
+            assert_eq!(seen_objects, expected_objects);
+
+            // Root listing must exclude `.cladefs-lock.*` files.
+            let root = bucket
+                .list_delimited("", crate::bucket::Page { after: None, max: 10 })
+                .await
+                .unwrap();
+            assert_eq!(root.prefixes, vec!["day/"]);
+            assert!(root.objects.is_empty(), "lock files must be hidden: {:?}", root.objects);
+        });
     }
 }

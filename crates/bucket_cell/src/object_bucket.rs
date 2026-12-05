@@ -1274,7 +1274,11 @@ pub(crate) fn reach<V: AsRef<str>>(
             let local =
                 crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
             let appends = Appends::Local(local.clone());
-            (Arc::new(local), None, None, Path::default(), Clock::Host, appends, String::new())
+            let (backend, pages) = {
+                let local = Arc::new(local);
+                (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
+            };
+            (backend, None, pages, Path::default(), Clock::Host, appends, String::new())
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
@@ -1453,10 +1457,37 @@ fn cloud<V: AsRef<str>>(
             let region = builder
                 .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
                 .unwrap_or_else(|| "us-east-1".to_owned());
-            let origin_endpoint = builder
-                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
-                .unwrap_or_default();
+            let s3_endpoint = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Endpoint)
+                .or_else(|| {
+                    builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                });
+            let virtual_hosted = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest)
+                .as_deref()
+                == Some("true");
             let s3 = Arc::new(builder.build()?);
+            let s3_display = s3.to_string();
+            let resolved_bucket = s3_display
+                .strip_prefix("AmazonS3(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(bucket_name);
+            // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination so changing
+            // `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT`, `AWS_REGION`, or virtual-host mode binds
+            // unformatted CAS `.origin` markers to the exact target store (board 16098).
+            let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
+                (Some(ep), _, true) => ep.trim_end_matches('/').to_owned(),
+                (Some(ep), _, false) => format!("{}/{resolved_bucket}", ep.trim_end_matches('/')),
+                (None, true, _) => {
+                    format!("https://{resolved_bucket}.s3express.{region}.amazonaws.com")
+                }
+                (None, false, true) => {
+                    format!("https://{resolved_bucket}.s3.{region}.amazonaws.com")
+                }
+                (None, false, false) => {
+                    format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
+                }
+            };
             let s3_no_retry: Arc<dyn ObjectStore> =
                 Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
             let backend: Arc<dyn ObjectStore> = s3.clone();
@@ -1482,15 +1513,28 @@ fn cloud<V: AsRef<str>>(
         }
         Scheme::GoogleCloudStorage => {
             let builder = configured!(object_store::gcp::GoogleCloudStorageBuilder);
-            let origin_endpoint = options
-                .iter()
-                .rev()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case("google_endpoint") || k.eq_ignore_ascii_case("endpoint")
-                })
-                .map(|(_, v)| v.as_ref().to_owned())
+            let gcs_base_url =
+                builder.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
+            let service_account_key =
+                builder.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
+            let service_account_path =
+                builder.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
+            let gcs = builder.build()?;
+            let gcs_display = gcs.to_string();
+            let resolved_bucket = gcs_display
+                .strip_prefix("GoogleCloudStorage(")
+                .and_then(|s| s.strip_suffix(')'))
                 .unwrap_or_default();
-            let (backend, pages) = paged(builder.build()?);
+            // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
+            // precedence: `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON
+            // `gcs_base_url` > default `https://storage.googleapis.com` (board 16098).
+            let base_url = gcs_origin_base_url(
+                gcs_base_url,
+                service_account_key.as_deref(),
+                service_account_path.as_deref(),
+            )?;
+            let origin_endpoint = format!("{}/{resolved_bucket}", base_url.trim_end_matches('/'));
+            let (backend, pages) = paged(gcs);
             let no_retry: Arc<dyn ObjectStore> = Arc::new(
                 configured!(object_store::gcp::GoogleCloudStorageBuilder)
                     .with_retry(no_retry_cfg())
@@ -1504,10 +1548,51 @@ fn cloud<V: AsRef<str>>(
         }
         Scheme::MicrosoftAzure => {
             let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
-            let origin_endpoint = builder
-                .get_config_value(&object_store::azure::AzureConfigKey::Endpoint)
-                .unwrap_or_default();
-            let (backend, pages) = paged(builder.build()?);
+            let use_emulator = builder
+                .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
+                .as_deref()
+                == Some("true");
+            let use_fabric = builder
+                .get_config_value(&object_store::azure::AzureConfigKey::UseFabricEndpoint)
+                .as_deref()
+                == Some("true");
+            let explicit_endpoint =
+                builder.get_config_value(&object_store::azure::AzureConfigKey::Endpoint);
+            let account_cfg =
+                builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
+            let azure = builder.build()?;
+            let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
+            // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
+            // emulator URL + account + container, or explicit endpoint / default
+            // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
+            // container (board 16098).
+            let origin_endpoint = if use_emulator {
+                let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
+                    Ok(v) => v,
+                    Err(std::env::VarError::NotPresent) => "http://127.0.0.1:10000".to_owned(),
+                    Err(err) => {
+                        return Err(object_store::Error::Generic {
+                            store: "cladefs",
+                            source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
+                        });
+                    }
+                };
+                format!(
+                    "emulator:{}|account={account}|container={container}",
+                    storage_url.trim_end_matches('/')
+                )
+            } else {
+                let storage_url = match explicit_endpoint {
+                    Some(ep) => ep,
+                    None if use_fabric => format!("https://{account}.blob.fabric.microsoft.com"),
+                    None => format!("https://{account}.blob.core.windows.net"),
+                };
+                format!(
+                    "{}|account={account}|container={container}",
+                    storage_url.trim_end_matches('/')
+                )
+            };
+            let (backend, pages) = paged(azure);
             let no_retry: Arc<dyn ObjectStore> = Arc::new(
                 configured!(object_store::azure::MicrosoftAzureBuilder)
                     .with_retry(no_retry_cfg())
@@ -1523,6 +1608,58 @@ fn cloud<V: AsRef<str>>(
         }
     };
     Ok((backend, no_retry, pages, path, clock, appends, origin_endpoint))
+}
+
+/// Resolves the effective GCS base URL matching `object_store::gcp::GoogleCloudStorageBuilder`:
+/// explicit `BaseUrl` (`google_base_url` / `base_url`) > `gcs_base_url` inside service-account
+/// credentials > `https://storage.googleapis.com` (board 16098).
+fn gcs_origin_base_url(
+    explicit: Option<String>,
+    service_account_key: Option<&str>,
+    service_account_path: Option<&str>,
+) -> object_store::Result<String> {
+    const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
+    if let Some(base) = explicit {
+        return Ok(base);
+    }
+    let json_text = match (service_account_key, service_account_path) {
+        (Some(key), _) => Some(key.to_owned()),
+        (None, Some(path)) => {
+            // Host credential file read outside the simulation, matching
+            // `object_store::gcp::ServiceAccountCredentials::from_file`.
+            Some(std::fs::read_to_string(path).map_err(|err| object_store::Error::Generic {
+                store: "cladefs",
+                source:
+                    format!("reading GCS service account {path} for origin endpoint: {err}").into(),
+            })?)
+        }
+        (None, None) => None,
+    };
+    if let Some(raw) = json_text {
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|err| object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("parsing GCS service account JSON for origin endpoint: {err}")
+                    .into(),
+            })?;
+        if let Some(base) = value.get("gcs_base_url").and_then(serde_json::Value::as_str) {
+            return Ok(base.to_owned());
+        }
+    }
+    Ok(DEFAULT_GCS_BASE_URL.to_owned())
+}
+
+/// Extracts `(account, container)` from `MicrosoftAzure`'s `Display` representation
+/// (`MicrosoftAzure { account: <account>, container: <container> }`), falling back to the
+/// configured account name if needed (board 16098).
+fn parse_azure_display(display: &str, account_cfg: Option<String>) -> (String, String) {
+    if let Some(inner) =
+        display.strip_prefix("MicrosoftAzure { account: ").and_then(|s| s.strip_suffix(" }"))
+        && let Some((account, container)) = inner.split_once(", container: ")
+    {
+        return (account.to_owned(), container.to_owned());
+    }
+    (account_cfg.unwrap_or_default(), String::new())
 }
 
 /// What a request's failure means to cells. Failures other than the ones the protocol answers
@@ -5710,5 +5847,147 @@ pub(crate) mod tests {
             );
             server.abort();
         });
+    }
+
+    /// Board 16098 (review 582 #3729): `origin_endpoint()` must bind to the resolved storage
+    /// destination for S3, GCS (`google_base_url`, `base_url`, service-account `gcs_base_url`),
+    /// and Azure (`account_name`, default URL, fabric endpoint, custom endpoint, emulator).
+    #[test]
+    fn origin_endpoint_tracks_resolved_destinations_for_s3_gcs_and_azure() {
+        // S3: `aws_endpoint_url_s3` overrides `aws_endpoint`, and region/endpoint changes differ.
+        let s3_ep_a = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_endpoint".to_owned(), "http://127.0.0.1:9001".to_owned()),
+                ("aws_allow_http".to_owned(), "true".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let s3_ep_b = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_endpoint".to_owned(), "http://127.0.0.1:9001".to_owned()),
+                ("aws_endpoint_url_s3".to_owned(), "http://127.0.0.1:9002".to_owned()),
+                ("aws_allow_http".to_owned(), "true".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_ne!(s3_ep_a.origin_endpoint, s3_ep_b.origin_endpoint);
+        assert!(s3_ep_b.origin_endpoint.contains("127.0.0.1:9002"), "{}", s3_ep_b.origin_endpoint);
+
+        // GCS: `google_base_url`, `base_url`, and service-account `gcs_base_url` all resolve cleanly.
+        let fake_sa_plain = r#"{"private_key":"k","private_key_id":"id","client_email":"a@b","disable_oauth":true}"#;
+        let fake_sa_with_url = r#"{"private_key":"k","private_key_id":"id","client_email":"a@b","disable_oauth":true,"gcs_base_url":"http://127.0.0.1:4444"}"#;
+        let gcs_default = reach(
+            "gs://same-bucket",
+            vec![("google_service_account_key".to_owned(), fake_sa_plain.to_owned())],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let gcs_base_a = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_service_account_key".to_owned(), fake_sa_plain.to_owned()),
+                ("google_base_url".to_owned(), "http://127.0.0.1:4441".to_owned()),
+                ("allow_http".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let gcs_base_b = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_service_account_key".to_owned(), fake_sa_plain.to_owned()),
+                ("base_url".to_owned(), "http://127.0.0.1:4442".to_owned()),
+                ("allow_http".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let gcs_sa_url = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_service_account_key".to_owned(), fake_sa_with_url.to_owned()),
+                ("allow_http".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let sa_file_dir = tempfile::tempdir().unwrap();
+        let sa_file = sa_file_dir.path().join("sa.json");
+        std::fs::write(&sa_file, fake_sa_with_url).unwrap();
+        let gcs_sa_file = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_service_account".to_owned(), sa_file.to_string_lossy().into_owned()),
+                ("allow_http".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_ne!(gcs_default.origin_endpoint, gcs_base_a.origin_endpoint);
+        assert_ne!(gcs_base_a.origin_endpoint, gcs_base_b.origin_endpoint);
+        assert_ne!(gcs_base_b.origin_endpoint, gcs_sa_url.origin_endpoint);
+        assert_eq!(gcs_sa_url.origin_endpoint, gcs_sa_file.origin_endpoint);
+        assert!(
+            gcs_sa_url.origin_endpoint.contains("127.0.0.1:4444"),
+            "{}",
+            gcs_sa_url.origin_endpoint
+        );
+
+        // Azure: changing `azure_storage_account_name` with the same `az://container` and no
+        // endpoint override must yield distinct origins; fabric and emulator modes must too.
+        let dummy_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let az_acct_a = reach(
+            "az://same-container",
+            vec![
+                ("azure_storage_account_name".to_owned(), "accountalpha".to_owned()),
+                ("azure_storage_access_key".to_owned(), dummy_key.to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let az_acct_b = reach(
+            "az://same-container",
+            vec![
+                ("azure_storage_account_name".to_owned(), "accountbeta".to_owned()),
+                ("azure_storage_access_key".to_owned(), dummy_key.to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let az_fabric = reach(
+            "az://same-container",
+            vec![
+                ("azure_storage_account_name".to_owned(), "accountalpha".to_owned()),
+                ("azure_storage_access_key".to_owned(), dummy_key.to_owned()),
+                ("azure_use_fabric_endpoint".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let az_emu = reach(
+            "az://same-container",
+            vec![("azure_storage_use_emulator".to_owned(), "true".to_owned())],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_ne!(az_acct_a.origin_endpoint, az_acct_b.origin_endpoint);
+        assert_ne!(az_acct_a.origin_endpoint, az_fabric.origin_endpoint);
+        assert_ne!(az_acct_a.origin_endpoint, az_emu.origin_endpoint);
+        assert!(
+            az_acct_a.origin_endpoint.contains("accountalpha.blob.core.windows.net"),
+            "{}",
+            az_acct_a.origin_endpoint
+        );
+        assert!(
+            az_acct_b.origin_endpoint.contains("accountbeta.blob.core.windows.net"),
+            "{}",
+            az_acct_b.origin_endpoint
+        );
     }
 }

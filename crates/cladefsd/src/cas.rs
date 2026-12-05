@@ -650,6 +650,17 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         self.map.is_empty()
     }
 
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let drop_keys: Vec<K> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
+        for key in drop_keys {
+            self.remove(&key);
+        }
+    }
+
     /// Changes what `key` holds by `change`, from what it held or its default, weighed again: the
     /// most recently used.
     fn update(&mut self, key: K, change: impl FnOnce(&mut V))
@@ -768,6 +779,18 @@ pub(crate) struct Cas {
     /// Whether what the bucket holds of the CAS was read, as the daemon started
     /// ([`remote::keep_up`]).
     indexed: tokio::sync::watch::Sender<bool>,
+    /// Recovered `.up` packs awaiting verification against durable bucket manifests during startup
+    /// `bootstrap` so legacy pre-manifest-gating `.up` files lacking a manifest are published
+    /// without causing manifest churn on normal restarts (board 16051).
+    unverified_up: Mutex<HashMap<Arc<str>, Arc<store::Pack>>>,
+    /// Becomes `true` once every recovered `.up` pack has been reconciled against `_cas/index/`
+    /// manifests (immediately `true` when no `.up` files were recovered; board 16051).
+    up_reconciled: tokio::sync::watch::Sender<bool>,
+    /// Serializes blocking pack unlinks across `evict_asked` and synchronous `evict_for_write`
+    /// calls on `runtime.off_workers` so concurrent puts observe completed unlinks and never
+    /// double-spend physical disk headroom (board 16099). Lock order: acquired ONLY on
+    /// `off_workers`, strictly outside `index`, `store.packs`, and `pack.named`.
+    unlink_lock: Mutex<()>,
     evicting: Evicting,
     announcing: Announcing,
     /// The blobs read from elsewhere being kept on this host's disk as a cache: each once at a
@@ -926,6 +949,14 @@ impl Cas {
         let index_entries = settings.index_entries;
         let memory_bytes = settings.memory_bytes;
         let cache_fill_limit_kib = bytes_to_kib(cache_fill_bytes);
+        let mut unverified_up: HashMap<Arc<str>, Arc<store::Pack>> = HashMap::new();
+        for pack in &recovered {
+            if pack.is_uploaded_own() {
+                let key: Arc<str> = Arc::from(pack.key(&settings));
+                unverified_up.insert(key, Arc::clone(pack));
+            }
+        }
+        let reconciled_initially = unverified_up.is_empty();
         let cas = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             mesh,
@@ -947,6 +978,9 @@ impl Cas {
             circuits: PeerCircuits::default(),
             refresher: remote::Refresher::new(),
             indexed: tokio::sync::watch::channel(false).0,
+            unverified_up: Mutex::new(unverified_up),
+            up_reconciled: tokio::sync::watch::channel(reconciled_initially).0,
+            unlink_lock: Mutex::new(()),
             evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
             announcing: Announcing::default(),
             caching: Mutex::default(),
@@ -1325,29 +1359,84 @@ impl Cas {
         self.evict_soon(self.settings.disk_bytes);
     }
 
-    /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
-    /// down to `cap.saturating_sub(needed)` so prospective durable writes have physical disk space
-    /// before writing or retrying admission (review 578 #3718).
-    async fn evict_for_write(self: &Arc<Self>, needed_bytes: u64) {
-        if !self.store.has_evictable() {
+    /// Marks recovered `.up` pack `key` as confirmed present in a durable bucket manifest during
+    /// startup `bootstrap` so it will not be re-manifested (board 16051).
+    pub(crate) fn mark_up_manifested(&self, key: &str) {
+        if *self.up_reconciled.borrow() {
             return;
         }
+        self.unverified_up.lock().unwrap().remove(key);
+    }
+
+    /// Snapshot of recovered `.up` packs still not observed in any bucket manifest (board 16051).
+    pub(crate) fn unverified_up_packs(&self) -> Vec<(Arc<str>, Arc<store::Pack>)> {
+        self.unverified_up
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, p)| (Arc::clone(k), Arc::clone(p)))
+            .collect()
+    }
+
+    /// Completes legacy `.up` reconciliation after `bootstrap` verifies every remaining
+    /// unmanifested `.up` pack against the bucket, queuing missing manifests and unblocking
+    /// `Flush` (board 16051).
+    pub(crate) fn finish_up_reconciliation(
+        &self,
+        missing_manifests: Vec<(format::Listed, Arc<store::Pack>)>,
+    ) {
+        self.unverified_up.lock().unwrap().clear();
+        self.uploads.queue_pending_manifests(missing_manifests);
+        self.up_reconciled.send_replace(true);
+    }
+
+    /// Whether physical disk commitment (`evictable_bytes + non_evictable`) currently exceeds the
+    /// live CAS disk cap (`disk_bytes.min(spare_for_cas())`) while evictable packs occupy disk
+    /// space (board 16099).
+    fn needs_evict_for_write(&self) -> bool {
+        let (evictable, non_evictable) = self.store.committed_parts();
+        if evictable == 0 {
+            return false;
+        }
         let cap = self.settings.disk_bytes.min(self.store.disk().spare_for_cas());
-        let target = cap.saturating_sub(needed_bytes);
-        if self.store.bytes() <= target {
-            return;
+        evictable.saturating_add(non_evictable) > cap
+    }
+
+    /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
+    /// until `evictable_bytes + non_evictable <= cap`, accounting for ALL concurrent admitted
+    /// writes and failing with `RESOURCE_EXHAUSTED` if required unlinks fail to free physical
+    /// headroom (review 578 #3718, board 16099 / review 582 #3730).
+    async fn evict_for_write(self: &Arc<Self>) -> Result<(), Status> {
+        if !self.needs_evict_for_write() {
+            return Ok(());
         }
         let cas = Arc::clone(self);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.runtime.off_workers(move || {
-            let chosen = cas.store.select(target);
+            let _unlink = cas.unlink_lock.lock().unwrap();
+            let cap = cas.settings.disk_bytes.min(cas.store.disk().spare_for_cas());
+            let chosen = cas.store.select_for_committed(cap);
             if !chosen.is_empty() {
                 cas.forget_local(&chosen);
                 cas.store.remove(chosen);
             }
-            let _ = done_tx.send(());
+            let (evictable, non_evictable) = cas.store.committed_parts();
+            let live_cap = cas.settings.disk_bytes.min(cas.store.disk().spare_for_cas());
+            let total = evictable.saturating_add(non_evictable);
+            let outcome = if evictable > 0 && total > live_cap {
+                Err(Status::resource_exhausted(format!(
+                    "CAS failed to reclaim evictable packs to fit {total} committed bytes within \
+                     {live_cap} byte disk allowance ({evictable} evictable bytes remain on disk)"
+                )))
+            } else {
+                Ok(())
+            };
+            let _ = done_tx.send(outcome);
         });
-        let _ = done_rx.await;
+        match done_rx.await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Status::unavailable("CAS eviction worker stopped")),
+        }
     }
 
     /// Gives back packs until all take `most` of the disk at most, oldest first, off the runtime's
@@ -1377,6 +1466,7 @@ impl Cas {
         loop {
             let most = self.evicting.asked.swap(u64::MAX, Ordering::SeqCst);
             if most != u64::MAX {
+                let _unlink = self.unlink_lock.lock().unwrap();
                 let chosen = self.store.select(most);
                 // Out of the store, then forgotten: a place of one of them being noted meanwhile
                 // finds it gone, or is forgotten here ([`Cas::place`]).
@@ -1622,7 +1712,6 @@ impl Cas {
                         }
                     };
                     self.writer.reclaim_cache().await;
-                    self.evict_for_write(packed).await;
                     match self.store.admit(packed) {
                         Ok(reservation) => reservation,
                         Err(refused) => {
@@ -1637,9 +1726,9 @@ impl Cas {
                 }
             };
             // Ensure sealed evictable cache packs are physically unlinked before writing `pack_of`
-            // while holding a bounded memory permit across the await (review 578 #3716, #3718).
-            let cap = self.settings.disk_bytes.min(self.store.disk().spare_for_cas());
-            if self.store.has_evictable() && self.store.bytes() > cap.saturating_sub(packed) {
+            // across all concurrent admitted puts while holding a bounded memory permit across the
+            // await (review 578 #3716, #3718, board 16099).
+            if self.needs_evict_for_write() {
                 let _mem_permit = match self.writer.try_reserve_memory(retained_large()) {
                     Ok(permit) => permit,
                     Err(err) => {
@@ -1648,7 +1737,11 @@ impl Cas {
                         continue;
                     }
                 };
-                self.evict_for_write(packed).await;
+                if let Err(refused) = self.evict_for_write().await {
+                    drop(reservation);
+                    answers[at] = Err(refused);
+                    continue;
+                }
             }
             let written = local_cell::upload::blocking(|| {
                 self.store.pack_of(std::slice::from_ref(&record), reservation.total())
@@ -1710,14 +1803,9 @@ impl Cas {
                             ) {
                                 Ok(reservation) => Ok(reservation),
                                 Err(_) if self.store.cache_pinned() > 0 => {
-                                    // Reclaim space pinned by partial `.copen` cache packs and
-                                    // physically unlink evicted cache files before retrying
-                                    // admission (review 571 #3672, review 578 #3718).
+                                    // Reclaim space pinned by partial `.copen` cache packs before
+                                    // retrying admission (review 571 #3672, review 578 #3718).
                                     self.writer.reclaim_cache().await;
-                                    self.evict_for_write(
-                                        records_bytes.saturating_add(format::TRAILER),
-                                    )
-                                    .await;
                                     self.store.admit_for_open(
                                         records_bytes,
                                         records.len(),
@@ -1728,29 +1816,34 @@ impl Cas {
                             };
                             match admitted {
                                 Err(refused) => Err(refused),
-                                Ok(reservation) => {
-                                    self.evict_for_write(reservation.total()).await;
-                                    // `reservation` and `mem_permit` move into `Command::Append` so
-                                    // canceling this future or failing in the writer releases both
-                                    // disk and memory reservations automatically (review 570 #3664,
-                                    // review 578 #3716).
-                                    self.writer
-                                        .append_with_permit(records, reservation, mem_permit)
-                                        .await
-                                        .map_err(|err| {
-                                            if err.kind() == std::io::ErrorKind::WouldBlock {
-                                                Status::resource_exhausted(err.to_string())
-                                            } else {
-                                                log::error!(
-                                                    "cladefsd: CAS: keeping blobs on the host's \
-                                                     disk: {err}"
-                                                );
-                                                Status::unavailable(format!(
-                                                    "keeping blobs on the host's disk: {err}"
-                                                ))
-                                            }
-                                        })
-                                }
+                                Ok(reservation) => match self.evict_for_write().await {
+                                    Err(refused) => {
+                                        drop(reservation);
+                                        Err(refused)
+                                    }
+                                    Ok(()) => {
+                                        // `reservation` and `mem_permit` move into
+                                        // `Command::Append` so canceling this future or failing in
+                                        // the writer releases both disk and memory reservations
+                                        // automatically (review 570 #3664, review 578 #3716).
+                                        self.writer
+                                            .append_with_permit(records, reservation, mem_permit)
+                                            .await
+                                            .map_err(|err| {
+                                                if err.kind() == std::io::ErrorKind::WouldBlock {
+                                                    Status::resource_exhausted(err.to_string())
+                                                } else {
+                                                    log::error!(
+                                                        "cladefsd: CAS: keeping blobs on the \
+                                                         host's disk: {err}"
+                                                    );
+                                                    Status::unavailable(format!(
+                                                        "keeping blobs on the host's disk: {err}"
+                                                    ))
+                                                }
+                                            })
+                                    }
+                                },
                             }
                         }
                     }
@@ -2932,6 +3025,12 @@ impl Cas {
         self.writer.seal().await.map_err(|err| {
             Status::unavailable(format!("closing the blobs given on the host's disk: {err}"))
         })?;
+        // Wait for startup legacy `.up` manifest reconciliation before waiting on manifests so
+        // `Flush` never succeeds before any unmanifested legacy `.up` pack has a durable manifest
+        // published in `_cas/index/` (board 16051).
+        if !*self.up_reconciled.borrow() {
+            let _ = self.up_reconciled.subscribe().wait_for(|done| *done).await;
+        }
         flush.wait().await
     }
 

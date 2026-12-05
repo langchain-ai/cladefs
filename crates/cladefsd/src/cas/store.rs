@@ -323,6 +323,11 @@ impl Pack {
             && self.state() == State::Sealed
     }
 
+    /// Whether it is a host-owned pack whose file is already named `.up` (board 16051).
+    pub(crate) fn is_uploaded_own(&self) -> bool {
+        self.kind == Kind::Own && self.state() == State::Uploaded
+    }
+
     /// Its blobs, as its table says.
     pub(crate) fn entries(&self) -> Vec<(Sha, Stored)> {
         self.entries.lock().unwrap().clone()
@@ -442,6 +447,11 @@ struct Packs {
     by_id: HashMap<PackId, Arc<Pack>>,
     /// Those that may be given back, oldest first: uploaded, or caches closed.
     evictable: VecDeque<PackId>,
+    /// Physical bytes of every evictable pack on disk (those in `evictable` plus any currently
+    /// popped for unlink until `Pack::unlink` succeeds; board 16099). Combined with
+    /// `non_evictable()` this gives the exact worst-case physical disk commitment across all
+    /// live packs and all concurrent admitted writes.
+    evictable_bytes: u64,
     /// What all of them take, those being given back among them until their files are gone.
     bytes: u64,
     /// What the blobs given and not yet uploaded take, as admitted.
@@ -707,6 +717,7 @@ impl Store {
             packs.dirty = packs.dirty.saturating_add(physical);
         } else {
             packs.evictable.push_back(pack.id);
+            packs.evictable_bytes = packs.evictable_bytes.saturating_add(physical);
         }
         packs.by_id.insert(pack.id, Arc::clone(&pack));
         packs.sync_disk(&self.disk);
@@ -766,10 +777,12 @@ impl Store {
         self.packs.lock().unwrap().cache_pinned
     }
 
-    /// Whether any sealed cache or uploaded packs are currently available for eviction (review 578
-    /// #3718).
-    pub(crate) fn has_evictable(&self) -> bool {
-        !self.packs.lock().unwrap().evictable.is_empty()
+    /// Returns `(evictable_bytes, non_evictable_bytes)` so synchronous write-time eviction sees
+    /// every concurrent admitted write plus every evictable pack still occupying physical disk
+    /// space (board 16099).
+    pub(crate) fn committed_parts(&self) -> (u64, u64) {
+        let packs = self.packs.lock().unwrap();
+        (packs.evictable_bytes, packs.non_evictable())
     }
 
     /// Revalidates whether currently reserved non-evictable CAS bytes (including an already
@@ -1003,6 +1016,7 @@ impl Store {
                 let pinned = pack.admitted.swap(0, Ordering::Relaxed);
                 packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
                 packs.evictable.push_back(pack.id);
+                packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
                 packs.sync_disk(&self.disk);
             }
         }
@@ -1074,6 +1088,9 @@ impl Store {
                 } else {
                     packs.dirty = packs.dirty.saturating_sub(admitted);
                 }
+                packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
+            } else {
+                packs.evictable.retain(|&id| id != pack.id);
             }
             packs.sync_disk(&self.disk);
         }
@@ -1120,6 +1137,7 @@ impl Store {
             }
             if packs.by_id.contains_key(&pack.id) {
                 packs.evictable.push_back(pack.id);
+                packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
             }
             packs.sync_disk(&self.disk);
         }
@@ -1304,6 +1322,25 @@ impl Store {
         chosen
     }
 
+    /// Packs to give back, oldest first, until `evictable_bytes + non_evictable <= cap`, so
+    /// concurrent admitted writes never double-spend the same physical disk headroom (board 16099).
+    pub(crate) fn select_for_committed(&self, cap: u64) -> Vec<Arc<Pack>> {
+        let mut packs = self.packs.lock().unwrap();
+        let non_evictable = packs.non_evictable();
+        let mut freed = 0u64;
+        let mut chosen = Vec::new();
+        while packs.evictable_bytes.saturating_add(non_evictable).saturating_sub(freed) > cap {
+            let Some(id) = packs.evictable.pop_front() else { break };
+            let Some(pack) = packs.by_id.remove(&id) else { continue };
+            freed = freed.saturating_add(pack.size());
+            chosen.push(pack);
+        }
+        if !chosen.is_empty() {
+            bucket_cell::buggify::probe("cas_disk_evict");
+        }
+        chosen
+    }
+
     /// Removes the files of `chosen` ([`Store::select`]'s), with no lock of the store's held (each
     /// pack's name's alone, [`Pack::unlink`]): each counted no more once its file is gone; one
     /// whose removal failed put back, given back first, to be tried again as the next eviction
@@ -1327,6 +1364,7 @@ impl Store {
             }
             let mut packs = self.packs.lock().unwrap();
             packs.bytes = packs.bytes.saturating_sub(pack.size());
+            packs.evictable_bytes = packs.evictable_bytes.saturating_sub(pack.size());
             packs.sync_disk(&self.disk);
         }
     }

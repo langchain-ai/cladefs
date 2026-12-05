@@ -178,6 +178,10 @@ struct Conn<S> {
     writable: bool,
     /// The host closed its end; FIN passed on to the guest.
     host_eof: bool,
+    /// The guest sent an orderly FIN (socket reached `CloseWait`/`LastAck`/`Closing`/`TimeWait`),
+    /// tracked independently of `recv_queue()` so an accepted RST with buffered data is never
+    /// mistaken for a graceful close (board 16089).
+    guest_fin: bool,
     /// The guest closed its end; FIN passed on to the host.
     host_shut: bool,
     /// Remove once smoltcp has sent what it owes (the RST after an abort).
@@ -691,6 +695,7 @@ impl<H: HostNet> Stack<H> {
                         readable: false,
                         writable: false,
                         host_eof: false,
+                        guest_fin: false,
                         host_shut: false,
                         remove: false,
                     },
@@ -1095,6 +1100,15 @@ impl<H: HostNet> Stack<H> {
                 }
                 continue;
             }
+            if matches!(
+                socket.state(),
+                tcp::State::CloseWait
+                    | tcp::State::LastAck
+                    | tcp::State::Closing
+                    | tcp::State::TimeWait
+            ) {
+                conn.guest_fin = true;
+            }
             match socket.state() {
                 // The replayed SYN did not reach the socket: never use a
                 // listener another connection's SYN could reach.
@@ -1102,16 +1116,21 @@ impl<H: HostNet> Stack<H> {
                     finished.push(id);
                     continue;
                 }
-                // Both ends closed (not reset: a reset empties the receive
-                // buffer); the guest's last data, and its FIN, go to the
-                // host before the connection does. In TIME-WAIT, smoltcp's
-                // timer bounds the wait for a host that never takes it; in
-                // CLOSED (after LAST-ACK), the host stream's own failure or
-                // close does.
-                tcp::State::Closed | tcp::State::TimeWait
-                    if !conn.host_shut
-                        && (socket.state() == tcp::State::TimeWait || socket.recv_queue() > 0) =>
-                {
+                // Orderly close (not a reset, which leaves buffered bytes in
+                // smoltcp's receive queue while transitioning directly to
+                // `Closed`; board 16089): drain the guest's remaining data and
+                // pass its FIN on to the host before retiring the connection.
+                // In TIME-WAIT, smoltcp's timer bounds the wait for a host that
+                // never takes it; in CLOSED (after LAST-ACK or TIME-WAIT), both
+                // `guest_fin` and `host_eof` must have been observed.
+                tcp::State::TimeWait if !conn.host_shut => {
+                    progress |= relay_one(conn, socket, &self.shared);
+                    if conn.host_shut {
+                        finished.push(id);
+                    }
+                    continue;
+                }
+                tcp::State::Closed if !conn.host_shut && conn.guest_fin && conn.host_eof => {
                     progress |= relay_one(conn, socket, &self.shared);
                     if conn.host_shut {
                         finished.push(id);
@@ -1282,15 +1301,7 @@ fn relay_data<S: HostStream>(conn: &mut Conn<S>, socket: &mut tcp::Socket<'_>) -
         }
     }
     // The guest sent FIN and everything before it went to the host.
-    let guest_closed = matches!(
-        socket.state(),
-        tcp::State::CloseWait
-            | tcp::State::LastAck
-            | tcp::State::Closing
-            | tcp::State::TimeWait
-            | tcp::State::Closed
-    );
-    if guest_closed && !conn.host_shut && socket.recv_queue() == 0 {
+    if conn.guest_fin && !conn.host_shut && socket.recv_queue() == 0 {
         stream.shutdown_write();
         conn.host_shut = true;
         progress = true;
@@ -2440,6 +2451,180 @@ mod tests {
                 b"from-40002",
                 "host stream id2 (opened for guest port 40002) received wrong guest's data"
             );
+        }
+    }
+
+    /// Board 16089 (review 577 #3715): an accepted guest RST with buffered bytes still in
+    /// smoltcp's receive queue must abort the host stream (`reset_on_drop`) rather than draining
+    /// the buffered prefix and delivering an orderly `shutdown_write` EOF, while an orderly
+    /// FIN -> LAST-ACK -> CLOSED with buffered bytes still drains cleanly to EOF.
+    #[test]
+    fn buffered_guest_data_does_not_turn_reset_into_orderly_eof() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct StreamState {
+            written: Vec<u8>,
+            allow_write: bool,
+            read_eof: bool,
+            shut: bool,
+            reset: bool,
+        }
+
+        struct RecordingStream(Rc<RefCell<StreamState>>);
+
+        impl Read for RecordingStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.borrow().read_eof {
+                    Ok(0)
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            }
+        }
+
+        impl Write for RecordingStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let mut st = self.0.borrow_mut();
+                if !st.allow_write {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                st.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl HostStream for RecordingStream {
+            fn connect_result(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn shutdown_write(&self) {
+                self.0.borrow_mut().shut = true;
+            }
+            fn reset_on_drop(&self) {
+                self.0.borrow_mut().reset = true;
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingHost {
+            state: Rc<RefCell<StreamState>>,
+        }
+
+        impl HostNet for RecordingHost {
+            type Stream = RecordingStream;
+            fn connect(&mut self, _id: u64, _dst: SocketAddrV4) -> io::Result<Self::Stream> {
+                Ok(RecordingStream(Rc::clone(&self.state)))
+            }
+            fn resolve(&mut self, _id: u64, _name: String) {}
+            fn decide(&mut self, _id: u64, _request: ConnectionRequest, _decider: Decider) {}
+        }
+
+        let one = Ipv4Addr::new(1, 1, 1, 1);
+        let dst = SocketAddrV4::new(one, 443);
+
+        // Part 1: guest sends data while host write is backpressured, then sends RST.
+        {
+            let state = Rc::new(RefCell::new(StreamState::default()));
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                RecordingHost { state: Rc::clone(&state) },
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(41001, one, 443));
+            s.poll(g.tick());
+            let id = s.connection_ids()[0];
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+            let ack = tcp_out(&mut s)[0].0.seq_number + 1;
+
+            // Complete handshake + send partial payload that hits WouldBlock and stays buffered.
+            s.guest_frame(segment(41001, dst, TcpControl::Psh, 1, ack, b"partial-prefix"));
+            s.poll(g.tick());
+            let _ = tcp_out(&mut s);
+            assert!(state.borrow().written.is_empty());
+
+            // Guest aborts with RST while bytes are still buffered in smoltcp's recv_queue.
+            let next_seq = 1 + b"partial-prefix".len() as i32;
+            s.guest_frame(segment(41001, dst, TcpControl::Rst, next_seq, ack, &[]));
+            s.poll(g.tick());
+
+            // Even if host becomes writable afterwards, the connection was already aborted.
+            state.borrow_mut().allow_write = true;
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+
+            let st = state.borrow();
+            assert!(st.reset, "guest RST with buffered data must reset the host stream");
+            assert!(!st.shut, "guest RST with buffered data must never deliver orderly EOF");
+            assert!(s.connection_ids().is_empty());
+        }
+
+        // Part 2: orderly FIN + host EOF -> LAST-ACK -> CLOSED with buffered guest data still
+        // drains to orderly EOF without reset once the host resumes reading/writing.
+        {
+            let state = Rc::new(RefCell::new(StreamState::default()));
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                RecordingHost { state: Rc::clone(&state) },
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(41002, one, 443));
+            s.poll(g.tick());
+            let id = s.connection_ids()[0];
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+            let ack = tcp_out(&mut s)[0].0.seq_number + 1;
+
+            // Guest sends complete payload + FIN while host write is backpressured.
+            s.guest_frame(segment(41002, dst, TcpControl::Fin, 1, ack, b"complete-body"));
+            s.poll(g.tick());
+            let _ = tcp_out(&mut s);
+
+            // Host closes its read half (EOF -> sends FIN, moving CloseWait -> LastAck).
+            state.borrow_mut().read_eof = true;
+            s.host_event(id, Ready { readable: true, writable: false, closed: false });
+            s.poll(g.tick());
+            let out = tcp_out(&mut s);
+            let fin_ack = out
+                .iter()
+                .find(|(r, _)| r.control == TcpControl::Fin)
+                .map(|(r, _)| r.seq_number + 1)
+                .expect("stack must send FIN after host EOF");
+
+            // Guest ACKs stack's FIN -> socket moves LastAck -> Closed while data is still buffered.
+            let guest_after_fin = 1 + b"complete-body".len() as i32 + 1;
+            s.guest_frame(segment(41002, dst, TcpControl::None, guest_after_fin, fin_ack, &[]));
+            s.poll(g.tick());
+
+            // Host unblocks writing: buffered guest bytes must drain cleanly to orderly EOF.
+            state.borrow_mut().allow_write = true;
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+
+            let st = state.borrow();
+            assert_eq!(st.written, b"complete-body");
+            assert!(st.shut, "orderly close after LAST-ACK must deliver orderly EOF");
+            assert!(!st.reset, "orderly close must not reset the host stream");
+            assert!(s.connection_ids().is_empty());
         }
     }
 }

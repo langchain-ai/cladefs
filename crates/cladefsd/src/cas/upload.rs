@@ -622,6 +622,22 @@ impl Uploads {
         self.kicked.notify_one();
     }
 
+    /// Enqueues recovered legacy `.up` packs that lack a durable bucket manifest and requests an
+    /// immediate manifest write so peerless readers and `Flush` observe them (board 16051).
+    pub(crate) fn queue_pending_manifests(&self, items: Vec<(Listed, Arc<Pack>)>) {
+        if items.is_empty() {
+            return;
+        }
+        {
+            let mut progress = self.progress.lock().unwrap();
+            for (listed, pack) in items {
+                progress.listed.push(PendingManifest { listed, pack });
+            }
+            progress.manifests_asked = progress.manifests_asked.saturating_add(1);
+        }
+        self.kicked.notify_one();
+    }
+
     /// Pack `seq` is in the bucket, or no blob of it is left to be, as [`Progress::pack_done`]
     /// says.
     fn pack_done(&self, seq: u64, lost: Option<(u64, &str)>) {

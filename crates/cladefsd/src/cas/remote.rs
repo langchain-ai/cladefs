@@ -22,7 +22,7 @@ use super::format::{self, ActionResult, Listed, Sha, Table};
 use super::{Cas, Digest, Remote};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, Listing, Page, PutMode};
 use futures::StreamExt as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -417,6 +417,10 @@ pub(crate) struct Refresher {
     /// is true (review 564 #3629).
     bucket_bloom: BucketBloom,
     bloom_complete: AtomicBool,
+    #[cfg(test)]
+    known_manifests_len: AtomicU64,
+    #[cfg(test)]
+    known_packs_len: AtomicU64,
 }
 
 impl Refresher {
@@ -430,8 +434,29 @@ impl Refresher {
             has_evicted_progress: AtomicBool::new(false),
             bucket_bloom: BucketBloom::new(),
             bloom_complete: AtomicBool::new(false),
+            #[cfg(test)]
+            known_manifests_len: AtomicU64::new(0),
+            #[cfg(test)]
+            known_packs_len: AtomicU64::new(0),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn known_counts(&self) -> (u64, u64) {
+        (
+            self.known_manifests_len.load(Ordering::Acquire),
+            self.known_packs_len.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg(test)]
+    fn record_known(&self, manifests: usize, packs: usize) {
+        self.known_manifests_len.store(manifests as u64, Ordering::Release);
+        self.known_packs_len.store(packs as u64, Ordering::Release);
+    }
+
+    #[cfg(not(test))]
+    fn record_known(&self, _manifests: usize, _packs: usize) {}
 
     /// Records `digest` in the bucket presence filter so evicted negative lookups never skip it.
     pub(crate) fn note_bucket_digest(&self, digest: Digest) {
@@ -760,71 +785,175 @@ fn learn(cas: &Cas, key: &Arc<str>, table: Table) {
     }
 }
 
-/// What `cas` read of the bucket's index: the manifests, the packs listed in one or read, and the
-/// latest UTC `yyyymmdd` day up through which incremental refreshes have succeeded continuously
-/// (board 16055 / review 565 #3634).
-#[derive(Default)]
-struct Known {
-    manifests: HashSet<String>,
-    packs: HashSet<Arc<str>>,
-    manifests_covered_day: Option<String>,
-    packs_covered_day: Option<String>,
+/// Floor and ceiling for [`Known`]'s bounded manifest and pack key caches (board 15953): scaled to
+/// `index_entries` within `[KNOWN_MIN_ENTRIES, KNOWN_MAX_ENTRIES]` while historical days older
+/// than the active polling window are pruned unconditionally.
+const KNOWN_MIN_ENTRIES: u64 = 1_024;
+const KNOWN_MAX_ENTRIES: u64 = 65_536;
+
+/// Page size used by streaming manifest and pack discovery listings (board 15953).
+const DISCOVERY_PAGE: usize = 1_000;
+
+/// Extracts the UTC `yyyymmdd` day directory component immediately under `root`, if valid.
+fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
+    let rest = key.strip_prefix(root)?;
+    let (day, _) = rest.split_once('/')?;
+    (day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit())).then_some(day)
 }
 
-/// Reads the manifests under `prefix` not read yet, streaming incrementally up to
-/// [`MANIFEST_READS_AT_ONCE`] in flight so decoded manifest bodies are dropped immediately instead
-/// of retained until the whole batch completes (review 501 finding 3157, review 517 finding 3311).
-async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
-    let listed = bucket_cell::bucket::list(&*cas.bucket, prefix)
-        .await
-        .map_err(|err| format!("listing {prefix}: {err}"))?;
-    let new: Vec<String> = listed
-        .into_iter()
-        .map(|meta| meta.key)
-        .filter(|key| key.ends_with(".idx") && !known.manifests.contains(key))
-        .collect();
-    if new.is_empty() {
-        return Ok(0);
+/// What `cas` read of the bucket's index: bounded caches of recently-polled manifests and packs,
+/// the latest UTC `yyyymmdd` day up through which incremental refreshes have succeeded
+/// continuously (board 16055 / review 565 #3634), and the highest historical day completed and
+/// pruned during `bootstrap` (board 15953).
+struct Known {
+    manifests: super::Bounded<String, ()>,
+    packs: super::Bounded<Arc<str>, ()>,
+    manifests_covered_day: Option<String>,
+    packs_covered_day: Option<String>,
+    bootstrap_done_through: Option<String>,
+}
+
+impl Known {
+    fn new(index_entries: u64) -> Self {
+        let cap = index_entries.clamp(KNOWN_MIN_ENTRIES, KNOWN_MAX_ENTRIES);
+        Self {
+            manifests: super::Bounded::new(cap, |_| 1),
+            packs: super::Bounded::new(cap, |_| 1),
+            manifests_covered_day: None,
+            packs_covered_day: None,
+            bootstrap_done_through: None,
+        }
     }
-    let mut reads = futures::stream::iter(new)
-        .map(|key| async move {
-            let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
-            (key, res)
-        })
-        .buffer_unordered(MANIFEST_READS_AT_ONCE);
+
+    fn prune_manifests_before(&mut self, manifests_root: &str, min_day: &str) {
+        self.manifests
+            .retain_keys(|key| key_day(key, manifests_root).is_none_or(|day| day >= min_day));
+    }
+
+    fn prune_packs_before(&mut self, packs_root: &str, min_day: &str) {
+        self.packs.retain_keys(|key| key_day(key, packs_root).is_none_or(|day| day >= min_day));
+    }
+
+    fn prune_through(&mut self, manifests_root: &str, packs_root: &str, done_day: &str) {
+        self.manifests
+            .retain_keys(|key| key_day(key, manifests_root).is_none_or(|day| day > done_day));
+        self.packs.retain_keys(|key| key_day(key, packs_root).is_none_or(|day| day > done_day));
+    }
+
+    fn prune_covered(&mut self, cas: &Cas) {
+        let manifests_root = cas.settings.manifests();
+        let packs_root = cas.settings.packs();
+        if let Some(min_manifest_day) = self.manifests_covered_day.clone() {
+            self.prune_manifests_before(&manifests_root, &min_manifest_day);
+        }
+        let min_pack_day = match (&self.manifests_covered_day, &self.packs_covered_day) {
+            (Some(a), Some(b)) => Some(a.min(b).clone()),
+            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        if let Some(min_pack_day) = min_pack_day {
+            self.prune_packs_before(&packs_root, &min_pack_day);
+        }
+        cas.refresher.record_known(self.manifests.len(), self.packs.len());
+    }
+}
+
+/// Lists all immediate day subdirectories under `root` using paginated delimited listings so
+/// bootstrap never materializes the entire bucket's object list in memory (board 15953).
+async fn list_day_prefixes(cas: &Cas, root: &str) -> Result<BTreeSet<String>, String> {
+    let mut days = BTreeSet::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
+        let listing = cas
+            .bucket
+            .list_delimited(root, page)
+            .await
+            .map_err(|err| format!("listing {root}: {err}"))?;
+        for prefix in listing.prefixes {
+            if let Some(day) = prefix.strip_prefix(root).and_then(|s| s.strip_suffix('/')) {
+                if days.len() >= MAX_DAY_PREFIXES && !days.contains(day) {
+                    return Err(format!(
+                        "listing {root}: exceeded {MAX_DAY_PREFIXES} day prefixes"
+                    ));
+                }
+                days.insert(day.to_owned());
+            }
+        }
+        match listing.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(days)
+}
+
+/// Reads the manifests under day prefix `prefix` not read yet, paginating listings and streaming
+/// up to [`MANIFEST_READS_AT_ONCE`] manifest downloads in flight so decoded manifest bodies and
+/// full-directory listings are never retained in memory (review 501 finding 3157, review 517
+/// finding 3311, board 15953).
+async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let mut read_count = 0usize;
     let mut first_err: Option<String> = None;
-    while let Some((key, res)) = reads.next().await {
-        match res {
-            Ok(Some(bytes)) => {
-                known.manifests.insert(key.clone());
-                match format::decode_manifest(&bytes, &cas.settings.packs()) {
-                    Ok(listed) => {
-                        for Listed { key, table } in listed {
-                            learn(cas, &key, table);
-                            known.packs.insert(key);
+    let mut after: Option<String> = None;
+    loop {
+        let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
+        let listing = cas
+            .bucket
+            .list_delimited(prefix, page)
+            .await
+            .map_err(|err| format!("listing {prefix}: {err}"))?;
+        let new: Vec<String> = listing
+            .objects
+            .into_iter()
+            .map(|meta| meta.key)
+            .filter(|key| key.ends_with(".idx") && known.manifests.peek(key).is_none())
+            .collect();
+        if !new.is_empty() {
+            let mut reads = futures::stream::iter(new)
+                .map(|key| async move {
+                    let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
+                    (key, res)
+                })
+                .buffer_unordered(MANIFEST_READS_AT_ONCE);
+            while let Some((key, res)) = reads.next().await {
+                match res {
+                    Ok(Some(bytes)) => {
+                        known.manifests.insert(key.clone(), ());
+                        match format::decode_manifest(&bytes, &cas.settings.packs()) {
+                            Ok(listed) => {
+                                for Listed { key, table } in listed {
+                                    cas.mark_up_manifested(&key);
+                                    learn(cas, &key, table);
+                                    known.packs.insert(key, ());
+                                }
+                                read_count += 1;
+                            }
+                            Err(err) => {
+                                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                            }
                         }
-                        read_count += 1;
                     }
-                    Err(err) => {
+                    Ok(None) => {
+                        // Deleted since it was listed: what it listed is read as packs are.
+                        known.manifests.insert(key, ());
+                    }
+                    Err(Unread::Corrupt(err)) => {
+                        known.manifests.insert(key, ());
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                        log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                        log::error!("cladefsd: CAS: {err}: skipped");
+                    }
+                    Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
+                        // Not known: read again on the next poll or bootstrap retry.
+                        first_err.get_or_insert(err);
                     }
                 }
             }
-            Ok(None) => {
-                // Deleted since it was listed: what it listed is read as packs are.
-                known.manifests.insert(key);
-            }
-            Err(Unread::Corrupt(err)) => {
-                known.manifests.insert(key);
-                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                log::error!("cladefsd: CAS: {err}: skipped");
-            }
-            Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
-                // Not known: read again on the next poll or bootstrap retry.
-                first_err.get_or_insert(err);
-            }
+        }
+        match listing.next {
+            Some(next) => after = Some(next),
+            None => break,
         }
     }
     if let Some(err) = first_err {
@@ -833,47 +962,59 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     Ok(read_count)
 }
 
-/// Reads the suffix tables of packs under `prefix` not yet in `known.packs`, streaming
-/// incrementally up to [`READS_AT_ONCE`] in flight (review 517 finding 3311).
+/// Reads the suffix tables of packs under day prefix `prefix` not yet in `known.packs`,
+/// paginating listings and streaming up to [`READS_AT_ONCE`] table reads in flight so decoded
+/// tables and full-directory listings are never accumulated in memory (review 517 finding 3311,
+/// board 15953).
 async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let packs_root = cas.settings.packs();
-    let listed = bucket_cell::bucket::list(&*cas.bucket, prefix)
-        .await
-        .map_err(|err| format!("listing {prefix}: {err}"))?;
-    let unlisted: Vec<(Arc<str>, u64)> = listed
-        .into_iter()
-        .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
-        .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-        .filter(|(key, _)| !known.packs.contains(key))
-        .collect();
-    if unlisted.is_empty() {
-        return Ok(0);
-    }
-    let mut reads = futures::stream::iter(unlisted)
-        .map(|(key, size)| async move {
-            let table = read_table(cas, &key, size).await;
-            (key, table)
-        })
-        .buffer_unordered(READS_AT_ONCE);
     let mut learned = 0usize;
     let mut first_err: Option<String> = None;
-    while let Some((key, table)) = reads.next().await {
-        match table {
-            Ok(table) => {
-                learn(cas, &key, table);
-                known.packs.insert(key);
-                learned += 1;
+    let mut after: Option<String> = None;
+    loop {
+        let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
+        let listing = cas
+            .bucket
+            .list_delimited(prefix, page)
+            .await
+            .map_err(|err| format!("listing {prefix}: {err}"))?;
+        let unlisted: Vec<(Arc<str>, u64)> = listing
+            .objects
+            .into_iter()
+            .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
+            .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+            .filter(|(key, _)| known.packs.peek(key).is_none())
+            .collect();
+        if !unlisted.is_empty() {
+            let mut reads = futures::stream::iter(unlisted)
+                .map(|(key, size)| async move {
+                    let table = read_table(cas, &key, size).await;
+                    (key, table)
+                })
+                .buffer_unordered(READS_AT_ONCE);
+            while let Some((key, table)) = reads.next().await {
+                match table {
+                    Ok(table) => {
+                        learn(cas, &key, table);
+                        known.packs.insert(key, ());
+                        learned += 1;
+                    }
+                    Err(Unread::Corrupt(err)) => {
+                        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                        log::error!("cladefsd: CAS: {err}: its blobs not found through it");
+                        known.packs.insert(key, ());
+                    }
+                    // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
+                    Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
+                        log::warn!("cladefsd: CAS: {err}: will retry");
+                        first_err.get_or_insert(err);
+                    }
+                }
             }
-            Err(Unread::Corrupt(err)) => {
-                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-                known.packs.insert(key);
-            }
-            // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
-            Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
-                log::warn!("cladefsd: CAS: {err}: will retry");
-                first_err.get_or_insert(err);
-            }
+        }
+        match listing.next {
+            Some(next) => after = Some(next),
+            None => break,
         }
     }
     if let Some(err) = first_err {
@@ -882,17 +1023,94 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     Ok(learned)
 }
 
-/// What the bucket holds of the CAS, as the daemon starts: every manifest, then the table of
-/// every pack none lists.
+/// Reconciles any recovered legacy `.up` packs that were NOT listed in any durable bucket
+/// manifest during `bootstrap` (board 16051): verifies each still exists in the bucket with its
+/// expected size before queueing a manifest write, avoiding any manifest churn on normal restarts
+/// where all `.up` packs are already manifested.
+async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
+    if *cas.up_reconciled.borrow() {
+        return Ok(());
+    }
+    let remaining = cas.unverified_up_packs();
+    let mut missing_manifests = Vec::new();
+    for (key, pack) in remaining {
+        let head = tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await;
+        match head {
+            Ok(Ok(meta)) if meta.size == pack.size() => {
+                log::info!(
+                    "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
+                     publishing one"
+                );
+                missing_manifests.push((Listed { key, table: pack.table() }, pack));
+            }
+            Ok(Ok(meta)) => {
+                log::warn!(
+                    "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: \
+                     skipping manifest reconciliation",
+                    meta.size,
+                    pack.size()
+                );
+            }
+            Ok(Err(Error::NotFound)) => {
+                log::info!(
+                    "cladefsd: CAS: recovered {key} is no longer in the bucket: skipping manifest \
+                     reconciliation"
+                );
+            }
+            Ok(Err(err)) => {
+                return Err(format!("verifying recovered uploaded pack {key}: {err}"));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "verifying recovered uploaded pack {key}: no answer within {DEADLINE:?}"
+                ));
+            }
+        }
+    }
+    cas.finish_up_reconciliation(missing_manifests);
+    Ok(())
+}
+
+/// What the bucket holds of the CAS, as the daemon starts: every manifest and unlisted pack
+/// streamed day-by-day in ascending order so newest blobs stay hottest in `Cas::index` while
+/// historical discovery keys older than the active polling window are pruned immediately
+/// (board 15953), followed by legacy `.up` manifest reconciliation (board 16051).
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     // Record `yesterday` (the oldest day that can still accept unmanifested packs during `today`
     // under `upload.rs::is_recent_day`) so a late previous-day pack uploaded after `bootstrap` is
     // still caught up after day rollover or a multi-day gap (review 566 #3638).
     let started_covered = format::date(cas.bucket_now().saturating_sub(86_400_000));
-    let manifests = read_manifests(cas, &cas.settings.manifests(), known).await?;
-    let packs_read = read_unlisted_packs(cas, &cas.settings.packs(), known).await?;
+    let manifests_root = cas.settings.manifests();
+    let packs_root = cas.settings.packs();
+    let manifest_days = list_day_prefixes(cas, &manifests_root).await?;
+    let pack_days = list_day_prefixes(cas, &packs_root).await?;
+    let all_days: BTreeSet<String> = manifest_days.union(&pack_days).cloned().collect();
+    let mut manifests = 0usize;
+    let mut packs_read = 0usize;
+    for day in all_days {
+        if known.bootstrap_done_through.as_deref().is_some_and(|done| day.as_str() <= done) {
+            continue;
+        }
+        if manifest_days.contains(&day) {
+            let prefix = format!("{manifests_root}{day}/");
+            manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
+        }
+        if pack_days.contains(&day) {
+            let prefix = format!("{packs_root}{day}/");
+            packs_read = packs_read.saturating_add(read_unlisted_packs(cas, &prefix, known).await?);
+        }
+        if day.len() == 8
+            && day.bytes().all(|b| b.is_ascii_digit())
+            && day.as_str() < started_covered.as_str()
+        {
+            known.prune_through(&manifests_root, &packs_root, &day);
+            known.bootstrap_done_through = Some(day);
+        }
+    }
+    reconcile_unverified_up(cas).await?;
     known.manifests_covered_day = Some(started_covered.clone());
     known.packs_covered_day = Some(started_covered);
+    known.prune_covered(cas);
     cas.refresher.mark_bloom_complete();
     bucket_cell::buggify::probe("cas_bucket_bootstrap");
     log::info!("cladefsd: CAS: read {manifests} index manifests and {packs_read} packs' tables");
@@ -996,6 +1214,7 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
     }
     if first_err.is_none() {
         advance_covered_day(&mut known.manifests_covered_day, started_day);
+        known.prune_covered(cas);
     }
     (learned, first_err)
 }
@@ -1027,6 +1246,7 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
     }
     if first_err.is_none() {
         advance_covered_day(&mut known.packs_covered_day, started_day);
+        known.prune_covered(cas);
     }
     (learned, first_err)
 }
@@ -1036,7 +1256,7 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
 /// `FindMissingBlobs` misses), the manifests and unlisted packs of today and yesterday not read
 /// yet.
 pub(crate) async fn keep_up(cas: Arc<Cas>) {
-    let mut known = Known::default();
+    let mut known = Known::new(cas.settings.index_entries);
     let mut failures = 0u32;
     while let Err(err) = bootstrap(&cas, &mut known).await {
         failures = failures.saturating_add(1);

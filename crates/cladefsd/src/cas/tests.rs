@@ -5133,6 +5133,228 @@ async fn retired_output_not_published_across_await_retry_or_admission() {
     );
 }
 
+/// Board 16099 (review 582 #3730): two concurrent puts that each individually fit alongside a
+/// sealed cache pack, but together exceed `disk_bytes`, must evict the sealed cache pack before
+/// writing so physical disk usage never exceeds `disk_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_puts_evict_shared_physical_headroom() {
+    let cluster = Cluster::new();
+    let cap: u64 = 100 << 10;
+    let tight = Settings {
+        disk_bytes: cap,
+        large_blob_bytes: 16 << 10,
+        memory_bytes: 0,
+        flush: NEVER,
+        manifest_every: NEVER,
+        ..settings()
+    };
+    let node = cluster.node("a", tight, false);
+    // Seed a 60 KiB uploaded & manifested `.up` evictable pack on disk.
+    let cache_blob = noise(901, 60 << 10);
+    node.put(&[&cache_blob]).await;
+    node.flush().await;
+    let evictable_before = node.cas.store.committed_parts().0;
+    assert!(evictable_before >= 60 << 10, "expected >= 60 KiB evictable, got {evictable_before}");
+
+    // Block uploads so both concurrent 30 KiB puts stay dirty throughout their writes.
+    let (_gate, _held) = hold(&cluster, "_cas/packs/");
+    let blob_a = noise(902, 30 << 10);
+    let blob_b = noise(903, 30 << 10);
+    let cas_a = Arc::clone(&node.cas);
+    let cas_b = Arc::clone(&node.cas);
+    let (res_a, res_b) =
+        tokio::join!(async move { cas_a.put(vec![(digest(&blob_a), blob_a)]).await }, async move {
+            cas_b.put(vec![(digest(&blob_b), blob_b)]).await
+        },);
+    assert!(res_a[0].is_ok(), "put A failed: {:?}", res_a[0]);
+    assert!(res_b[0].is_ok(), "put B failed: {:?}", res_b[0]);
+    assert!(
+        node.cas.store.bytes() <= cap,
+        "physical disk bytes {} exceeded cap {cap} after concurrent puts",
+        node.cas.store.bytes()
+    );
+    assert_eq!(
+        node.cas.store.committed_parts().0,
+        0,
+        "sealed 60 KiB pack must have been evicted to accommodate both 30 KiB puts"
+    );
+}
+
+/// Board 15953: `bootstrap` streams day-by-day, prunes historical `< yesterday` discovery keys
+/// from `Known` once ingested, and keeps single-day `Known` state strictly bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
+    let cluster = Cluster::new();
+    let mut historical_blobs = Vec::new();
+    // Seed 10 historical days (older than yesterday) with both manifests and unlisted packs.
+    for day_idx in 1..=10u32 {
+        let day = format!("202501{:02}", day_idx);
+        let blob = noise(1000 + day_idx as u64, 512);
+        let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+        let pack_bytes = {
+            let mut b = rec.encode();
+            let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+            b.extend_from_slice(&table.encode(b.len() as u64));
+            b
+        };
+        let pack_key: Arc<str> = Arc::from(format!("_cas/packs/{day}/{day_idx:032x}.pack"));
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        if day_idx % 2 == 0 {
+            let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+            let mkey = format!("_cas/index/{day}/{day_idx:016x}-0000000000000001.idx");
+            let mbytes = format::encode_manifest(&[format::Listed { key: pack_key, table }]);
+            cluster.raw.put(&mkey, mbytes.into(), PutMode::Create).await.unwrap();
+        }
+        historical_blobs.push(blob);
+    }
+
+    // Seed one recent pack + manifest for today.
+    let today_blob = noise(1099, 512);
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let rec = format::Record::of(format::sha256(&today_blob), &today_blob, 0);
+    let pack_bytes = {
+        let mut b = rec.encode();
+        let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+        b.extend_from_slice(&table.encode(b.len() as u64));
+        b
+    };
+    let today_pack: Arc<str> = Arc::from(format!("_cas/packs/{today}/{:032x}.pack", 99u64));
+    cluster.raw.put(&today_pack, pack_bytes.into(), PutMode::Create).await.unwrap();
+    let today_manifest = format!("_cas/index/{today}/{:016x}-0000000000000001.idx", 99u64);
+    let mbytes = format::encode_manifest(&[format::Listed {
+        key: today_pack,
+        table: Table { entries: vec![(rec.sha, rec.stored_at(0))] },
+    }]);
+    cluster.raw.put(&today_manifest, mbytes.into(), PutMode::Create).await.unwrap();
+
+    let reader = cluster.node(
+        "reader",
+        Settings { index_entries: 64, memory_bytes: 0, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    reader.cas.indexed().await;
+    let (known_manifests, known_packs) = reader.cas.refresher.known_counts();
+    assert_eq!(
+        known_manifests, 1,
+        "all 5 historical manifests must be pruned after bootstrap; only today's remains"
+    );
+    assert_eq!(
+        known_packs, 1,
+        "all 10 historical packs must be pruned after bootstrap; only today's remains"
+    );
+    for blob in &historical_blobs {
+        assert_eq!(reader.get(blob).await.as_deref(), Ok(&blob[..]));
+    }
+    assert_eq!(reader.get(&today_blob).await.as_deref(), Ok(&today_blob[..]));
+
+    // Seed 1,100 manifests in today's prefix (> 1,024 min Known cap) and confirm Known stays capped.
+    for i in 100..1_200u64 {
+        let sha = format::sha256(&format!("bounded-known-{i}").into_bytes());
+        let pkey: Arc<str> = Arc::from(format!("_cas/packs/{today}/{i:032x}.pack"));
+        let table = Table {
+            entries: vec![(
+                sha,
+                format::Stored {
+                    offset: format::HEADER,
+                    len: 16,
+                    raw_len: 16,
+                    encoding: format::Encoding::Raw,
+                    crc: 0,
+                },
+            )],
+        };
+        let mkey = format!("_cas/index/{today}/{i:016x}-0000000000000001.idx");
+        let bytes = format::encode_manifest(&[format::Listed { key: pkey, table }]);
+        cluster.raw.put(&mkey, bytes.into(), PutMode::Create).await.unwrap();
+    }
+    let reader2 = cluster.node(
+        "reader2",
+        Settings { index_entries: 1, memory_bytes: 0, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    reader2.cas.indexed().await;
+    let (km2, kp2) = reader2.cas.refresher.known_counts();
+    assert!(km2 <= 1_024, "Known.manifests must stay bounded at <= 1,024, got {km2}");
+    assert!(kp2 <= 1_024, "Known.packs must stay bounded at <= 1,024, got {kp2}");
+}
+
+/// Board 16051 (review 562 #3616): a legacy `.up` pack recovered after upgrading from a binary
+/// that renamed `.pack -> .up` before writing its manifest must be reconciled against durable
+/// bucket manifests before `Flush` succeeds, while normal restarts where `.up` packs are already
+/// manifested cause zero additional manifest writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_legacy_up_pack_without_manifest_is_reconciled_before_flush() {
+    let cluster = Cluster::new();
+    let blob = noise(1101, 2048);
+
+    // Put blob on `writer` with `manifest_every = NEVER` so the pack uploads to `_cas/packs/`
+    // without publishing any manifest in `_cas/index/`.
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.is_empty() || writer1.cas.store.dirty() != 0 {
+        assert!(Instant::now() < deadline, "pack never uploaded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cluster.keys("_cas/index/").await.is_empty(), "no manifest should exist yet");
+    drop(writer1);
+
+    // Simulate a legacy pre-board-15987 crash: rename the local `.pack` file to `.up` on disk
+    // while `_cas/index/` still has no manifest for it.
+    let mut renamed = 0usize;
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            let up = path.with_extension("up");
+            std::fs::rename(&path, &up).unwrap();
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 1, "expected exactly one .pack file to convert to legacy .up");
+
+    // Restart into the new build and immediately call `flush()`. Reconciliation must publish a
+    // durable manifest for the legacy `.up` pack before `flush()` returns.
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    writer2.flush().await;
+    let manifests_after = cluster.keys("_cas/index/").await.len();
+    assert_eq!(manifests_after, 1, "legacy .up pack must be published in _cas/index/ before Flush");
+
+    // A peerless reader with `_cas/packs/` LIST blocked must still discover the blob via
+    // `_cas/index/`.
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+    cluster.objects.rule(Op::List, "_cas/packs/", 8, Act::Refuse);
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+    drop(writer2);
+
+    // Normal restart where the `.up` pack IS already manifested must produce ZERO additional
+    // manifest writes (no R2 manifest churn).
+    let writer3 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    writer3.cas.indexed().await;
+    writer3.flush().await;
+    assert_eq!(
+        cluster.keys("_cas/index/").await.len(),
+        manifests_after,
+        "already-manifested .up pack must not trigger redundant manifest writes on restart"
+    );
+}
+
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
 /// injector, so that its threads are filtered; the test's own thread exempt.
 #[cfg(target_os = "linux")]
@@ -5240,8 +5462,10 @@ mod disk {
         });
     }
 
-    /// Finding 3177: a pack whose file fails to be removed stays counted, and is given back once
-    /// its removal is tried again and answers.
+    /// Finding 3177 & board 16099 (review 582 #3730): a pack whose file fails to be removed stays
+    /// counted, a put that requires unlinking it to stay within `disk_bytes` is refused rather
+    /// than exceeding the physical disk cap, and once removal answers again the pack is given back
+    /// and new puts succeed.
     #[test]
     fn packs_whose_removal_fails_stay_counted() {
         let removing = failing(removals());
@@ -5251,21 +5475,37 @@ mod disk {
             let tight = Settings { disk_bytes: 1 << 20, large_blob_bytes: 64 << 10, ..settings() };
             let node = cluster.node("a", tight, false);
             let window = injector.fault(removing.clone());
-            for seed in 0..8 {
+            // First 3 x 256 KiB packs fit within 1 MiB.
+            for seed in 0..3 {
                 node.put(&[&noise(seed, 256 << 10)]).await;
             }
             node.flush().await;
+            assert_eq!(node.files().len(), 3);
+            assert!(node.cas.store.bytes() > 3 * (256 << 10), "{}", node.cas.store.bytes());
+            // A 4th 256 KiB put requires unlinking an uploaded pack; with unlink failing, it must
+            // be refused with RESOURCE_EXHAUSTED and all 3 packs must stay counted on disk.
+            let fourth = noise(3, 256 << 10);
+            let res = node.cas.put(vec![(digest(&fourth), fourth.clone())]).await;
+            assert_eq!(
+                res[0].as_ref().unwrap_err().code(),
+                tonic::Code::ResourceExhausted,
+                "put requiring failed unlink must be refused: {:?}",
+                res[0]
+            );
+            node.cas.evict_soon(0);
             assert!(
                 eventually(|| !node.cas.evicting.running.load(Ordering::SeqCst)).await,
                 "never done"
             );
-            let files = node.files().len();
-            assert_eq!(files, 8);
-            assert!(node.cas.store.bytes() > 8 * (256 << 10), "{}", node.cas.store.bytes());
+            assert_eq!(node.files().len(), 3);
+            assert!(node.cas.store.bytes() > 3 * (256 << 10), "{}", node.cas.store.bytes());
             assert!(window.end().total() > 0);
-            node.cas.evict_soon(node.cas.settings.disk_bytes);
-            assert!(eventually(|| node.cas.store.bytes() <= 1 << 20).await);
-            assert!(node.files().len() < 8);
+            node.cas.evict_soon(512 << 10);
+            assert!(eventually(|| node.cas.store.bytes() <= 512 << 10).await);
+            assert!(node.files().len() < 3);
+            // Once unlinks work again, the 4th put succeeds cleanly within the 1 MiB cap.
+            node.put(&[&fourth]).await;
+            assert!(node.cas.store.bytes() <= 1 << 20, "{}", node.cas.store.bytes());
         });
     }
 
