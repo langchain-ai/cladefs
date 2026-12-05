@@ -1028,6 +1028,11 @@ impl FastWalSink {
         self.head_acked.load(Ordering::Acquire)
     }
 
+    /// Host memory governor budget for charging driver-allocated buffers (`#4063`, `#4066`).
+    pub(crate) fn hot_budget(&self) -> Option<Arc<HotBudget>> {
+        self.hot_budget.clone()
+    }
+
     /// Notified by the cold uploader whenever the cold bucket head advances to `epoch`.
     /// Lets the fast WAL writer reclaim rolled WAL segments (`rolledTombstoneOnDelete`) and drops
     /// queued commits already covered by the cold head immediately (even while the writer task is

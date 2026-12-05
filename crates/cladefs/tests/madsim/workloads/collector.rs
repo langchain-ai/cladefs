@@ -327,11 +327,26 @@ async fn check_no_deleted_fast_wal(
                 }
                 bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } => {
                     if !live_shared.contains(&(host_incarnation, stream_epoch)) {
-                        return Err(format!(
-                            "fast bucket {url} still holds orphaned shared WAL {} \
-                             (incarnation={host_incarnation}, stream={stream_epoch})",
-                            meta.key
-                        ));
+                        // A 24-byte `CFTX` empty fence MUST be retained to block late offset-0
+                        // writer appends (review 649 `#4056`); any data segment or `CFTT` rolled
+                        // tombstone on a dead fenced stream must be reclaimed.
+                        let is_cftx = if meta.size == 24 {
+                            bucket_cell::bucket::get(&*bucket, &meta.key)
+                                .await
+                                .map_err(|err| format!("reading {}: {err}", meta.key))?
+                                .is_some_and(|obj| {
+                                    obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX"
+                                })
+                        } else {
+                            false
+                        };
+                        if !is_cftx {
+                            return Err(format!(
+                                "fast bucket {url} still holds unreclaimed shared WAL {} \
+                                 (size={}, incarnation={host_incarnation}, stream={stream_epoch})",
+                                meta.key, meta.size
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -348,7 +363,7 @@ async fn check_no_deleted_fast_wal(
 #[madsim::test]
 async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
     let (bucket, faults) = crate::world();
-    let fast = crate::fast_buckets();
+    let fast = crate::fast_buckets_per_cell();
     let (nodes, _roots) = crate::hosts_keeping(3, &bucket, crate::Kept::NONE, Some(fast.clone()));
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
     let manager = crate::manager();
@@ -506,8 +521,9 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .host_incarnation;
     assert_ne!(old_inc, new_inc, "restarted daemon must mint a new host_incarnation");
 
-    // Run production Sweep with exclusive fast buckets: old incarnation's stream MUST be swept,
-    // new incarnation's stream MUST remain intact.
+    // Run production Sweep with exclusive fast buckets: old incarnation's fenced stream MUST be
+    // compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0 appends
+    // still blocked, `#4056`), while the new incarnation's stream remains intact.
     let gc_node = collector_node(&bucket, HEALED_AT);
     let sweep_bucket = bucket.clone();
     let fast_buckets = fast.named_buckets();
@@ -518,25 +534,38 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .unwrap();
 
     check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
-    let mut old_left = 0usize;
+    let mut old_data_left = 0usize;
+    let mut old_cftx_by_stream: std::collections::BTreeMap<u64, usize> =
+        std::collections::BTreeMap::new();
     let mut new_present = 0usize;
     for (_, fb) in fast.named_buckets() {
         for meta in bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
             .await
             .unwrap()
         {
-            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
+            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } =
                 bucket_cell::layout::kind(&meta.key)
             {
                 if host_incarnation == old_inc {
-                    old_left += 1;
+                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
+                    if obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX" {
+                        *old_cftx_by_stream.entry(stream_epoch).or_default() += 1;
+                    } else {
+                        old_data_left += 1;
+                    }
                 } else if host_incarnation == new_inc {
                     new_present += 1;
                 }
             }
         }
     }
-    assert_eq!(old_left, 0, "old incarnation {old_inc} shared WAL objects must be swept");
+    assert_eq!(old_data_left, 0, "old incarnation {old_inc} shared WAL data must be reclaimed");
+    for (stream_epoch, count) in &old_cftx_by_stream {
+        assert!(
+            *count <= 1,
+            "at most one 24-byte CFTX fence may remain per retired stream ({old_inc}, {stream_epoch}): {count}"
+        );
+    }
     assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
 }
 

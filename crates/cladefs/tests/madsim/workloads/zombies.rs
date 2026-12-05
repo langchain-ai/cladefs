@@ -342,6 +342,9 @@ needs!(fast_wal_sweeps_needs_tombstones, wal_sweep_tombstones, FAST_ZOMBIES_PER_
 /// Opens `cell` on the current simulated host while the cold bucket is reachable, THEN pauses
 /// `cold_faults` so all `writes` commits stay strictly in-flight in the fast WAL (never uploaded
 /// to the cold bucket), and finally restores `cold_faults` to `Odds::NONE`.
+/// Writes `writes` 4 KiB commits while the cold bucket fails all requests, leaving `cold_faults`
+/// paused on return so callers can assert cold absence and crash the host BEFORE cold catches up
+/// (review 649 `#4071`).
 async fn write_while_cold_paused(
     cell: u64,
     round: u64,
@@ -366,12 +369,13 @@ async fn write_while_cold_paused(
         told.uploaded.lock().unwrap().insert(sequence, block);
     }
     guest.close();
-    cold_faults.set(Odds::NONE);
 }
 
-/// Review 624 `#3946`: exercises a live in-flight `storage v4 -> v5` ratchet upgrade across
-/// multiple hosts with unuploaded v4 per-cell fast WAL commits, host crash + cross-zone takeover
-/// recovery onto v5 host-shared streams, and subsequent v5 shared commits surviving another crash.
+/// Review 624 `#3946` & review 649 `#4071`: exercises a live in-flight `storage v4 -> v5` ratchet
+/// upgrade across multiple hosts with unuploaded v4 per-cell fast WAL commits (asserted absent
+/// from cold at host death), host crash + cross-zone takeover recovery onto v5 host-shared
+/// streams, and subsequent v5 shared commits (also asserted absent from cold at host death)
+/// surviving another crash.
 #[madsim::test]
 async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
     use bucket_cell::layout::CellId;
@@ -379,6 +383,7 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
 
     // Start a cold bucket ratcheted at storage v4 (per-cell v1 fast WAL).
     let objects = Arc::new(object_store::memory::InMemory::new());
+    let cold_inspect = Arc::new(bucket_cell::object_bucket::ObjectBucket::new(objects.clone(), ""));
     let seeded = Arc::new(Seeded::new(objects.clone(), madsim::rand::random(), Odds::NONE));
     madsim::task::spawn(seeded.clone().schedule(Duration::from_micros(200)));
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
@@ -405,13 +410,33 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
     let told = Arc::new(crate::Told::default());
     let handle = madsim::runtime::Handle::current();
 
-    // Create and write on host 2 (even -> inline 4 KiB commits in fast WAL) while storage == 4:
-    // MUST use per-cell v1 WAL (`shared == None`).
+    // Helper inspecting cold storage directly (without healing `seeded` faults) to verify how
+    // many acknowledged sequences are currently missing from cold storage (`#4071`).
+    let missing_in_cold = |cid: CellId, seqs: Vec<u64>| {
+        let cold_inspect = cold_inspect.clone();
+        async move {
+            let recovered =
+                bucket_cell::recovery::recover(&*cold_inspect, cid, None).await.unwrap();
+            seqs.into_iter()
+                .filter(|seq| {
+                    !recovered
+                        .state
+                        .extents
+                        .contains_key(&cladefs::ExtentId { cell: cid.id, sequence: *seq })
+                })
+                .count()
+        }
+    };
+
+    // Phase 1 (v4): write 4 commits on host 2 while cold bucket is paused (`fail_before = 1.0`).
     let cell = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
     let cid = CellId { tenant: 0, id: cell };
     let node1 = handle.get_node(nodes[1].id()).unwrap();
     node1.spawn(write_while_cold_paused(cell, 0, 4, seeded.clone(), told.clone())).await.unwrap();
-    let head_v4 = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+
+    // Inspect cold directly while `seeded` is STILL paused: must be on v4 per-cell fast WAL AND
+    // missing acknowledged v4 extents from cold storage at the moment host 2 dies!
+    let head_v4 = bucket_cell::head::get(&*cold_inspect, cid).await.unwrap().unwrap();
     assert!(
         head_v4
             .fast_wal
@@ -421,22 +446,28 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
             .is_none(),
         "storage=4 must keep cell on per-cell v1 fast WAL"
     );
+    let v4_seqs: Vec<u64> = told.uploaded.lock().unwrap().keys().copied().collect();
+    assert!(
+        missing_in_cold(cid, v4_seqs).await > 0,
+        "v4 phase must leave acknowledged commits absent from cold before host 2 dies"
+    );
 
-    // Ratchet the live bucket from storage v4 -> v5 while v4 commits are in flight, then kill
-    // host 2 and lose its disk before host 1 takes over!
+    // Kill host 2 and lose its disk BEFORE healing cold storage!
+    host_fs::lose(nodes[1].id());
+    node_local::kill(nodes[1].id()).await;
+    seeded.set(Odds::NONE);
+
+    // Ratchet the bucket from storage v4 -> v5, then host 1 takes over: MUST recover all v4
+    // per-cell WAL commits AND activate on a v5 shared stream!
     let next_gates = Gates { storage: 5, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
     bucket_cell::gates::ratchet(&*bucket, Some(5), None).await.unwrap();
     ratchet.advance(next_gates).unwrap();
-    host_fs::lose(nodes[1].id());
-    node_local::kill(nodes[1].id()).await;
-
-    // Host 1 takes over: MUST recover all v4 per-cell commits AND activate on a v5 shared stream!
     manager
         .spawn(async move { crate::try_take(1, cell, crate::token_of(1)).await })
         .await
         .unwrap()
         .unwrap();
-    let head_v5 = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    let head_v5 = bucket_cell::head::get(&*cold_inspect, cid).await.unwrap().unwrap();
     assert!(
         head_v5
             .fast_wal
@@ -446,23 +477,40 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
             .is_some(),
         "post-ratchet takeover at storage=5 must activate on host-shared v5 fast WAL"
     );
+    // Verify phase 1 (v4 WAL) recovery on host 1 before proceeding to phase 2.
+    let node0 = handle.get_node(nodes[0].id()).unwrap();
+    let expected_v4 = told.uploaded.lock().unwrap().clone();
+    let lost_v4 = node0
+        .spawn(crate::lost_in(cell, cell, expected_v4, std::collections::BTreeMap::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lost_v4.is_empty(), "v4 WAL recovery lost durable blocks: {lost_v4:?}");
 
-    // Restart host 2 (even -> inline 4 KiB commits) to take over on v5, write more commits under
-    // v5 shared fast WAL with cold bucket paused, kill host 2, take over on host 3, and verify
-    // EVERY v4 + v5 commit reads back intact!
+    // Phase 2 (v5): restart host 2 (even -> inline 4 KiB commits) to take over on v5, write 4
+    // more commits under v5 shared fast WAL with cold paused, assert cold absence BEFORE killing
+    // host 2, then heal cold, take over on host 3, and verify EVERY v4 + v5 commit reads back!
     crate::restart_host(nodes[1].id()).await;
     manager
         .spawn(async move { crate::try_take(2, cell, crate::token_of(2)).await })
         .await
         .unwrap()
         .unwrap();
+    let v4_count = told.uploaded.lock().unwrap().len();
     let node1_v5 = handle.get_node(nodes[1].id()).unwrap();
     node1_v5
         .spawn(write_while_cold_paused(cell, 1, 4, seeded.clone(), told.clone()))
         .await
         .unwrap();
+    let all_seqs: Vec<u64> = told.uploaded.lock().unwrap().keys().copied().collect();
+    assert!(all_seqs.len() > v4_count);
+    assert!(
+        missing_in_cold(cid, all_seqs).await > 0,
+        "v5 phase must leave acknowledged shared-WAL commits absent from cold before host 2 dies"
+    );
     host_fs::lose(nodes[1].id());
     node_local::kill(nodes[1].id()).await;
+    seeded.set(Odds::NONE);
 
     manager
         .spawn(async move { crate::try_take(3, cell, crate::token_of(3)).await })

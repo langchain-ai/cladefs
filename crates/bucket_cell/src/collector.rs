@@ -205,6 +205,170 @@ impl Budget {
     }
 }
 
+/// Inspection result of the highest segment of a shared fast WAL stream (review 649 `#4056`,
+/// `#4057`).
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedWalTail {
+    /// Already a valid 24-byte `CFTX` empty-fence tombstone (retained to block late `offset=0`
+    /// appends).
+    EmptyFence,
+    /// A valid v2 `CFWAL002` data segment ending in a terminal 48-byte `CFWX` fence record; may be
+    /// compacted in-place to a 24-byte `CFTX` tombstone once no live cold head names the stream.
+    FencedData { by_epoch: u64 },
+    /// Open, rolled (`CFWS`/`CFTT`), corrupt, or oversized: NOT irreversibly retired.
+    NotFenced,
+}
+
+#[cfg(feature = "full")]
+struct DeadSharedStream {
+    host_incarnation: u64,
+    stream_epoch: u64,
+    stream_prefix: String,
+    max_seg: u64,
+    tail_meta: Meta,
+    compact_tail_by_epoch: Option<u64>,
+}
+
+/// Encodes a 24-byte v2 `CFTX` empty-fence tombstone matching `local_cell::fast_wal_shared`.
+#[cfg(feature = "full")]
+fn encode_shared_empty_fence(host_incarnation: u64, by_epoch: u64) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(b"CFTX");
+    out[4..8].copy_from_slice(&2u32.to_le_bytes());
+    out[8..16].copy_from_slice(&host_incarnation.to_le_bytes());
+    out[16..24].copy_from_slice(&by_epoch.max(1).to_le_bytes());
+    out
+}
+
+/// Parses untrusted bytes of a shared fast WAL tail segment strictly (no unchecked arithmetic or
+/// indexing) to determine whether it is irreversibly fenced (`CFTX` or `CFWAL002 ... CFWX`).
+#[cfg(feature = "full")]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn parse_shared_wal_tail(
+    bytes: &[u8],
+    expected_host: u64,
+    expected_stream: u64,
+    expected_seg: u64,
+) -> SharedWalTail {
+    const TOMBSTONE_LEN: usize = 24;
+    const HEADER_LEN: usize = 40;
+    const MAX_BATCH_ENTRIES: usize = 256;
+    const MAX_RECORD_PAYLOAD: usize = 16 * 1024 * 1024;
+    const ENTRY_HEADER_LEN: usize = 64;
+    const TAG_LEN: usize = 16;
+
+    fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = buf.split_at_checked(n)?;
+        *buf = tail;
+        Some(head)
+    }
+    fn take_u32(buf: &mut &[u8]) -> Option<u32> {
+        let raw: [u8; 4] = take(buf, 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    }
+    fn take_u64(buf: &mut &[u8]) -> Option<u64> {
+        let raw: [u8; 8] = take(buf, 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(raw))
+    }
+
+    if expected_host == 0 || expected_stream == 0 {
+        return SharedWalTail::NotFenced;
+    }
+
+    if bytes.len() == TOMBSTONE_LEN {
+        let mut cur = bytes;
+        let Some(magic) = take(&mut cur, 4) else { return SharedWalTail::NotFenced };
+        let Some(version) = take_u32(&mut cur) else { return SharedWalTail::NotFenced };
+        let Some(host) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+        let Some(by_epoch) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+        if magic == b"CFTX"
+            && version == 2
+            && host == expected_host
+            && by_epoch != 0
+            && cur.is_empty()
+        {
+            return SharedWalTail::EmptyFence;
+        }
+        return SharedWalTail::NotFenced;
+    }
+
+    if bytes.len() < HEADER_LEN {
+        return SharedWalTail::NotFenced;
+    }
+    let mut cur = bytes;
+    let Some(magic) = take(&mut cur, 8) else { return SharedWalTail::NotFenced };
+    let Some(version) = take_u32(&mut cur) else { return SharedWalTail::NotFenced };
+    let Some(host) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+    let Some(stream) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+    let Some(seg) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+    let Some(flags) = take_u32(&mut cur) else { return SharedWalTail::NotFenced };
+    if magic != b"CFWAL002"
+        || version != 2
+        || host != expected_host
+        || stream != expected_stream
+        || seg != expected_seg
+        || flags != 0
+    {
+        return SharedWalTail::NotFenced;
+    }
+
+    while !cur.is_empty() {
+        let Some(rec_magic) = take(&mut cur, 4) else { return SharedWalTail::NotFenced };
+        if rec_magic == b"CFWX" {
+            let Some(_tenant) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+            let Some(_id) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+            let Some(by_epoch) = take_u64(&mut cur) else { return SharedWalTail::NotFenced };
+            let Some(_key_gen) = take_u32(&mut cur) else { return SharedWalTail::NotFenced };
+            let Some(_tag) = take(&mut cur, TAG_LEN) else { return SharedWalTail::NotFenced };
+            if by_epoch != 0 && cur.is_empty() {
+                return SharedWalTail::FencedData { by_epoch };
+            }
+            return SharedWalTail::NotFenced;
+        }
+        if rec_magic == b"CFWB" {
+            let Some(count_u32) = take_u32(&mut cur) else { return SharedWalTail::NotFenced };
+            let Ok(entry_count) = usize::try_from(count_u32) else {
+                return SharedWalTail::NotFenced;
+            };
+            if entry_count == 0 || entry_count > MAX_BATCH_ENTRIES {
+                return SharedWalTail::NotFenced;
+            }
+            let mut idx = 0usize;
+            while idx < entry_count {
+                let Some(entry_hdr) = take(&mut cur, ENTRY_HEADER_LEN) else {
+                    return SharedWalTail::NotFenced;
+                };
+                let Some(ct_len_bytes) = entry_hdr.get(60..64) else {
+                    return SharedWalTail::NotFenced;
+                };
+                let Ok(ct_len_arr) = <[u8; 4]>::try_from(ct_len_bytes) else {
+                    return SharedWalTail::NotFenced;
+                };
+                let Ok(ct_len) = usize::try_from(u32::from_le_bytes(ct_len_arr)) else {
+                    return SharedWalTail::NotFenced;
+                };
+                if ct_len > MAX_RECORD_PAYLOAD {
+                    return SharedWalTail::NotFenced;
+                }
+                let Some(body_and_tag) = ct_len.checked_add(TAG_LEN) else {
+                    return SharedWalTail::NotFenced;
+                };
+                if take(&mut cur, body_and_tag).is_none() {
+                    return SharedWalTail::NotFenced;
+                }
+                let Some(next_idx) = idx.checked_add(1) else {
+                    return SharedWalTail::NotFenced;
+                };
+                idx = next_idx;
+            }
+            continue;
+        }
+        return SharedWalTail::NotFenced;
+    }
+    SharedWalTail::NotFenced
+}
+
 /// cladefs: what a dry run over a cell found ([`Collector::dry_run_cell`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DryRun {
@@ -814,10 +978,21 @@ impl Collector {
             }
         }
         // Sweep orphaned host-shared fast WAL streams (`hosts/<incarnation>/wal/<stream>/<seg>`,
-        // board 16165, review 624 #3940): delete any stream that no live cell's cold head names
-        // as active, after verifying no object in the stream changed since listing.
+        // board 16165, review 624 #3940, review 649 #4056/#4057/#4058/#4070): only when `cold` has
+        // authoritative visibility over the whole registry, and only for streams observed
+        // irreversibly fenced BEFORE scanning cold heads, retaining the terminal 24-byte `CFTX`.
         if unlisted.is_none() && !halted(refused_in_a_row) {
-            match self.sweep_shared_fast_wal(cold, fast, &mut halted, &mut refused_in_a_row).await {
+            match self
+                .sweep_shared_fast_wal(
+                    cold,
+                    scoped_to_own,
+                    own_number,
+                    fast,
+                    &mut halted,
+                    &mut refused_in_a_row,
+                )
+                .await
+            {
                 Ok((deleted, deleted_bytes)) => {
                     report.deleted += deleted;
                     report.deleted_bytes += deleted_bytes;
@@ -834,39 +1009,232 @@ impl Collector {
         Ok(FastSweepOutcome { report, refused_in_a_row, failed_count, failed, unlisted })
     }
 
-    /// Sweeps orphaned `hosts/<incarnation>/wal/<stream_epoch>/<segment>` objects in `fast` whose
-    /// `(host_incarnation, stream_epoch)` is no longer referenced by any live cell's cold head in
-    /// `cold` (board 16165, review 624 #3940). Lists `hosts/` FIRST, scans all cold heads SECOND
-    /// (failing closed if any cold head cannot be read), and re-HEADs each candidate object THIRD
-    /// to ensure its version and size did not change concurrently before deleting.
+    /// Whether `cold` has authoritative visibility over EVERY cell that can reference a shared
+    /// fast WAL stream in `self.fast_buckets` (review 649 `#4058`).
+    ///
+    /// Shared WAL keys carry no cold-bucket number, and `crate::cell::listed(cold)` lists only
+    /// `cold`'s own home bucket. Reclaiming shared streams is therefore safe ONLY when
+    /// `exclusive_fast_buckets` is set and `cold` is proven to be the sole bucket in its registry
+    /// (either a single-member root registry with `buckets.len() == 1` — including production
+    /// `Sweep::run_limited` passing `Some(&own)` for that sole root — or an unformatted
+    /// single-bucket store with no `own_number` scope). Any multi-bucket registry or non-root
+    /// member skips shared WAL reclamation.
     #[cfg(feature = "full")]
-    async fn sweep_shared_fast_wal<B: Bucket, F: Bucket>(
+    async fn shared_fast_wal_sweep_authoritative<B: Bucket>(
         &self,
         cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
+    ) -> Result<bool, Error> {
+        if !self.exclusive_fast_buckets {
+            return Ok(false);
+        }
+        if own_number.is_some_and(|n| n != crate::identity::ROOT) {
+            return Ok(false);
+        }
+        let id = crate::identity::get(cold).await?;
+        if let Some(id) = id
+            && id.number != crate::identity::ROOT
+        {
+            return Ok(false);
+        }
+        match crate::identity::registry(cold).await? {
+            Some(reg) => Ok(reg.buckets.len() == 1
+                && reg.buckets[0].number == crate::identity::ROOT
+                && id.is_none_or(|me| reg.buckets[0].id == me.id)),
+            None => Ok(id.is_none() && !(scoped_to_own && own_number.is_some())),
+        }
+    }
+
+    /// Inspects the highest segment of a shared fast WAL stream to determine whether the stream is
+    /// already irreversibly fenced (either a valid 24-byte `CFTX` empty fence or a valid v2
+    /// `CFWAL002` data segment terminating in a 48-byte `CFWX` fence record), using bounded reads
+    /// and post-read HEAD verification (review 649 `#4056`, `#4057`).
+    #[cfg(feature = "full")]
+    async fn inspect_shared_wal_tail<F: Bucket>(
+        fast: &F,
+        host_incarnation: u64,
+        stream_epoch: u64,
+        segment: u64,
+        meta: &Meta,
+    ) -> Result<SharedWalTail, Error> {
+        const SHARED_MAX_INSPECT_BYTES: u64 = 32 * 1024 * 1024;
+        if meta.size == 0 || meta.size > SHARED_MAX_INSPECT_BYTES {
+            return Ok(SharedWalTail::NotFenced);
+        }
+        let bytes = match bucket::get_range(
+            fast,
+            &meta.key,
+            bucket::ByteRange::Bounded(0..meta.size),
+        )
+        .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(bucket::Unread::Past(_)) => return Ok(SharedWalTail::NotFenced),
+            Err(bucket::Unread::Refused(refused)) => return Err(refused.into()),
+        };
+        let Some(after) = bucket::head(fast, &meta.key).await? else {
+            return Ok(SharedWalTail::NotFenced);
+        };
+        if after.version != meta.version
+            || after.size != meta.size
+            || bytes.len() as u64 != meta.size
+        {
+            return Ok(SharedWalTail::NotFenced);
+        }
+        Ok(parse_shared_wal_tail(&bytes, host_incarnation, stream_epoch, segment))
+    }
+
+    /// Discovers bounded candidate shared WAL streams that are ALREADY irreversibly fenced BEFORE
+    /// scanning cold heads (`#4057`), then scans all cold heads fail-closed to filter out any
+    /// still-referenced stream (`#4058`, `#4070`). Shared between destructive sweep and dry-run
+    /// (`#4068`).
+    #[cfg(feature = "full")]
+    async fn find_dead_fenced_shared_streams<B: Bucket, F: Bucket>(
+        &self,
+        cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
         fast: &F,
         halted: &mut impl FnMut(usize) -> bool,
         refused_in_a_row: &mut usize,
-    ) -> Result<(usize, u64), Error> {
-        let listed = bucket::list(fast, layout::SHARED_WAL_HOSTS_PREFIX).await?;
-        let mut by_stream: BTreeMap<(u64, u64), Vec<Meta>> = BTreeMap::new();
-        for meta in listed {
-            if let Kind::SharedWal { host_incarnation, stream_epoch, .. } = layout::kind(&meta.key)
-            {
-                by_stream.entry((host_incarnation, stream_epoch)).or_default().push(meta);
-            }
-        }
-        if by_stream.is_empty() {
-            return Ok((0, 0));
+    ) -> Result<Vec<DeadSharedStream>, Error> {
+        const PAGE_SIZE: usize = 256;
+        const MAX_CANDIDATE_STREAMS: usize = 512;
+
+        if !self.shared_fast_wal_sweep_authoritative(cold, scoped_to_own, own_number).await? {
+            return Ok(Vec::new());
         }
 
-        // Scan every cell in `cold` to collect every `(host_incarnation, stream_epoch)` still
-        // referenced by a live cell's cold head. Any error aborts the shared WAL sweep (fail
-        // closed so partial cold visibility can never delete a live stream).
+        // Step 1: Page `hosts/` -> `hosts/<inc>/wal/` -> `hosts/<inc>/wal/<stream>/` WITHOUT
+        // listing unrelated host metadata, and verify each candidate stream is ALREADY fenced
+        // BEFORE starting the cold head scan (review 649 `#4057`, `#4070`).
+        let mut candidates: Vec<DeadSharedStream> = Vec::new();
+        let mut host_after: Option<String> = None;
+        'hosts: loop {
+            if halted(*refused_in_a_row) || candidates.len() >= MAX_CANDIDATE_STREAMS {
+                break;
+            }
+            let host_page = bucket::list_delimited_page(
+                fast,
+                layout::SHARED_WAL_HOSTS_PREFIX,
+                bucket::Page { after: host_after.as_deref(), max: PAGE_SIZE },
+            )
+            .await?;
+            for host_prefix in &host_page.prefixes {
+                if halted(*refused_in_a_row) || candidates.len() >= MAX_CANDIDATE_STREAMS {
+                    break 'hosts;
+                }
+                let wal_prefix = format!("{host_prefix}wal/");
+                let mut stream_after: Option<String> = None;
+                loop {
+                    if halted(*refused_in_a_row) || candidates.len() >= MAX_CANDIDATE_STREAMS {
+                        break 'hosts;
+                    }
+                    let stream_page = bucket::list_delimited_page(
+                        fast,
+                        &wal_prefix,
+                        bucket::Page { after: stream_after.as_deref(), max: PAGE_SIZE },
+                    )
+                    .await?;
+                    for stream_prefix in &stream_page.prefixes {
+                        if halted(*refused_in_a_row) || candidates.len() >= MAX_CANDIDATE_STREAMS {
+                            break 'hosts;
+                        }
+                        let mut seg_after: Option<String> = None;
+                        let mut stream_id: Option<(u64, u64)> = None;
+                        let mut max_seg: Option<(u64, Meta)> = None;
+                        let mut seg_count = 0usize;
+                        loop {
+                            if halted(*refused_in_a_row) {
+                                break 'hosts;
+                            }
+                            let seg_page = bucket::list_delimited_page(
+                                fast,
+                                stream_prefix,
+                                bucket::Page { after: seg_after.as_deref(), max: PAGE_SIZE },
+                            )
+                            .await?;
+                            for meta in seg_page.objects {
+                                if let Kind::SharedWal { host_incarnation, stream_epoch, segment } =
+                                    layout::kind(&meta.key)
+                                {
+                                    stream_id = Some((host_incarnation, stream_epoch));
+                                    seg_count = seg_count.saturating_add(1);
+                                    if max_seg.as_ref().is_none_or(|(best, _)| segment > *best) {
+                                        max_seg = Some((segment, meta));
+                                    }
+                                }
+                            }
+                            match seg_page.next {
+                                Some(next) => seg_after = Some(next),
+                                None => break,
+                            }
+                        }
+                        let (Some((host_incarnation, stream_epoch)), Some((tail_seg, tail_meta))) =
+                            (stream_id, max_seg)
+                        else {
+                            continue;
+                        };
+                        match Self::inspect_shared_wal_tail(
+                            fast,
+                            host_incarnation,
+                            stream_epoch,
+                            tail_seg,
+                            &tail_meta,
+                        )
+                        .await?
+                        {
+                            SharedWalTail::EmptyFence => {
+                                // Only earlier segments (`seg < tail_seg`) may be deleted; the
+                                // terminal 24-byte `CFTX` fence MUST stay (`#4056`).
+                                if seg_count > 1 {
+                                    candidates.push(DeadSharedStream {
+                                        host_incarnation,
+                                        stream_epoch,
+                                        stream_prefix: stream_prefix.clone(),
+                                        max_seg: tail_seg,
+                                        tail_meta,
+                                        compact_tail_by_epoch: None,
+                                    });
+                                }
+                            }
+                            SharedWalTail::FencedData { by_epoch } => {
+                                candidates.push(DeadSharedStream {
+                                    host_incarnation,
+                                    stream_epoch,
+                                    stream_prefix: stream_prefix.clone(),
+                                    max_seg: tail_seg,
+                                    tail_meta,
+                                    compact_tail_by_epoch: Some(by_epoch),
+                                });
+                            }
+                            SharedWalTail::NotFenced => {}
+                        }
+                    }
+                    match stream_page.next {
+                        Some(next) => stream_after = Some(next),
+                        None => break,
+                    }
+                }
+            }
+            match host_page.next {
+                Some(next) => host_after = Some(next),
+                None => break,
+            }
+        }
+        if candidates.is_empty() || halted(*refused_in_a_row) {
+            return Ok(Vec::new());
+        }
+
+        // Step 2: Scan every cell in `cold` AFTER observing the candidate streams are fenced. Any
+        // error aborts the shared WAL sweep (fail closed so partial cold visibility can never
+        // reclaim a live stream).
         let mut active_streams: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut cold_cells = std::pin::pin!(crate::cell::listed(cold));
         while let Some(cell) = cold_cells.next().await {
             if halted(*refused_in_a_row) {
-                return Ok((0, 0));
+                return Ok(Vec::new());
             }
             let cell = cell?;
             if let Some(head) = crate::head::get(cold, cell).await?
@@ -878,41 +1246,120 @@ impl Collector {
             }
         }
 
+        candidates.retain(|c| !active_streams.contains(&(c.host_incarnation, c.stream_epoch)));
+        Ok(candidates)
+    }
+
+    /// Sweeps orphaned, already-fenced `hosts/<incarnation>/wal/<stream_epoch>/<segment>` objects
+    /// in `fast` whose `(host_incarnation, stream_epoch)` is no longer referenced by any live
+    /// cell's cold head in `cold` (board 16165, review 624 #3940, review 649
+    /// `#4056`/`#4057`/`#4058`/`#4070`). Deletes earlier segments (`seg < max_seg`) in bounded
+    /// pages and compacts a fenced data tail (`CFW2 ... CFWX`) in-place to a 24-byte `CFTX`
+    /// empty fence; NEVER deletes a `CFTX` fence.
+    #[cfg(feature = "full")]
+    async fn sweep_shared_fast_wal<B: Bucket, F: Bucket>(
+        &self,
+        cold: &B,
+        scoped_to_own: bool,
+        own_number: Option<u16>,
+        fast: &F,
+        halted: &mut impl FnMut(usize) -> bool,
+        refused_in_a_row: &mut usize,
+    ) -> Result<(usize, u64), Error> {
+        const PAGE_SIZE: usize = 256;
+        let candidates = self
+            .find_dead_fenced_shared_streams(
+                cold,
+                scoped_to_own,
+                own_number,
+                fast,
+                halted,
+                refused_in_a_row,
+            )
+            .await?;
         let mut total_deleted = 0usize;
         let mut total_bytes = 0u64;
-        for (stream, metas) in by_stream {
+        for stream in candidates {
             if halted(*refused_in_a_row) {
                 break;
             }
-            if active_streams.contains(&stream) {
-                continue;
-            }
-            // Re-HEAD every candidate in this stream after scanning `cold`: if any object's
-            // version or size changed, skip this stream on this pass.
-            let mut unchanged = Vec::with_capacity(metas.len());
-            let mut mutated = false;
-            for meta in metas {
-                match bucket::head(fast, &meta.key).await? {
-                    Some(now) if now.version == meta.version && now.size == meta.size => {
-                        unchanged.push(meta);
+            // Page through this dead fenced stream's segments, deleting strictly earlier segments
+            // (`seg < max_seg`) in bounded chunks and aborting if any unexpected `seg > max_seg`
+            // exists.
+            let mut seg_after: Option<String> = None;
+            let mut budget_hit = false;
+            let mut unexpected_newer = false;
+            loop {
+                if halted(*refused_in_a_row) {
+                    break;
+                }
+                let seg_page = bucket::list_delimited_page(
+                    fast,
+                    &stream.stream_prefix,
+                    bucket::Page { after: seg_after.as_deref(), max: PAGE_SIZE },
+                )
+                .await?;
+                let mut earlier = Vec::new();
+                for meta in seg_page.objects {
+                    if let Kind::SharedWal { host_incarnation, stream_epoch, segment } =
+                        layout::kind(&meta.key)
+                        && host_incarnation == stream.host_incarnation
+                        && stream_epoch == stream.stream_epoch
+                    {
+                        if segment > stream.max_seg {
+                            unexpected_newer = true;
+                            break;
+                        }
+                        if segment < stream.max_seg {
+                            earlier.push(meta);
+                        }
                     }
-                    Some(_) => {
-                        mutated = true;
+                }
+                if unexpected_newer {
+                    break;
+                }
+                if !earlier.is_empty() {
+                    let (deleted, bytes, within_budget) =
+                        self.delete_listed_wal_in(fast, &earlier).await?;
+                    *refused_in_a_row = 0;
+                    total_deleted += deleted;
+                    total_bytes += bytes;
+                    if !within_budget {
+                        budget_hit = true;
                         break;
                     }
-                    None => {}
+                }
+                match seg_page.next {
+                    Some(next) => seg_after = Some(next),
+                    None => break,
                 }
             }
-            if mutated || unchanged.is_empty() {
+            if unexpected_newer {
                 continue;
             }
-            let (deleted, bytes, within_budget) =
-                self.delete_listed_wal_in(fast, &unchanged).await?;
-            *refused_in_a_row = 0;
-            total_deleted += deleted;
-            total_bytes += bytes;
-            if !within_budget {
+            if budget_hit || halted(*refused_in_a_row) {
                 break;
+            }
+            // Compact a fenced data tail (`CFW2 ... CFWX`) in-place to a 24-byte `CFTX` fence
+            // rather than deleting it, so no late writer's `append(offset=0)` can ever succeed
+            // (`#4056`).
+            if let Some(by_epoch) = stream.compact_tail_by_epoch {
+                let Some(now) = bucket::head(fast, &stream.tail_meta.key).await? else {
+                    continue;
+                };
+                if now.version != stream.tail_meta.version || now.size != stream.tail_meta.size {
+                    continue;
+                }
+                let reclaimed = now.size.saturating_sub(24);
+                if !self.may_delete(1, reclaimed) {
+                    break;
+                }
+                let cftx = encode_shared_empty_fence(stream.host_incarnation, by_epoch);
+                bucket::overwrite(fast, &stream.tail_meta.key, crate::Bytes::from(cftx.to_vec()))
+                    .await?;
+                *refused_in_a_row = 0;
+                total_deleted += 1;
+                total_bytes += reclaimed;
             }
         }
         Ok((total_deleted, total_bytes))
@@ -969,6 +1416,67 @@ impl Collector {
                 && let Err(err) = on_cell(&cell_wal)
             {
                 return Ok(Err(err));
+            }
+        }
+        // Preview orphaned, already-fenced shared fast WAL streams using the exact same candidate
+        // selection as `sweep_shared_fast_wal` (review 649 `#4068`).
+        let mut refused = 0usize;
+        let shared_candidates = self
+            .find_dead_fenced_shared_streams(
+                cold,
+                scoped_to_own,
+                own_number,
+                fast,
+                &mut |_| false,
+                &mut refused,
+            )
+            .await?;
+        for stream in shared_candidates {
+            const PAGE_SIZE: usize = 256;
+            let mut seg_after: Option<String> = None;
+            let mut batch: Vec<(String, Meta)> = Vec::new();
+            let mut unexpected_newer = false;
+            loop {
+                let seg_page = bucket::list_delimited_page(
+                    fast,
+                    &stream.stream_prefix,
+                    bucket::Page { after: seg_after.as_deref(), max: PAGE_SIZE },
+                )
+                .await?;
+                for meta in seg_page.objects {
+                    if let Kind::SharedWal { host_incarnation, stream_epoch, segment } =
+                        layout::kind(&meta.key)
+                        && host_incarnation == stream.host_incarnation
+                        && stream_epoch == stream.stream_epoch
+                    {
+                        if segment > stream.max_seg {
+                            unexpected_newer = true;
+                            break;
+                        }
+                        if segment < stream.max_seg {
+                            batch.push((fast_url.to_owned(), meta));
+                        }
+                    }
+                }
+                if unexpected_newer {
+                    break;
+                }
+                if !batch.is_empty() {
+                    if let Err(err) = on_cell(&batch) {
+                        return Ok(Err(err));
+                    }
+                    batch.clear();
+                }
+                match seg_page.next {
+                    Some(next) => seg_after = Some(next),
+                    None => break,
+                }
+            }
+            if !unexpected_newer && stream.compact_tail_by_epoch.is_some() {
+                let tail = [(fast_url.to_owned(), stream.tail_meta)];
+                if let Err(err) = on_cell(&tail) {
+                    return Ok(Err(err));
+                }
             }
         }
         Ok(Ok(()))
@@ -6742,9 +7250,13 @@ mod tests {
         });
     }
 
-    /// Board 16165 / review 624 `#3940`: `sweep_fast_bucket` deletes orphaned
-    /// `hosts/<incarnation>/wal/<stream>/<seg>` objects whose `(incarnation, stream)` is no longer
-    /// named by any live cell's cold head, while keeping segments of any still-referenced stream.
+    /// Board 16165 / review 624 `#3940` / review 649 `#4056`, `#4057`, `#4058`, `#4068`:
+    /// - Reclaims ONLY already-fenced orphaned shared WAL streams: deletes earlier segments
+    ///   (`seg < max_seg`), compacts a fenced data tail (`CFW2 ... CFWX`) in-place to a 24-byte
+    ///   `CFTX` fence, and NEVER deletes `CFTX` (so a late `append(offset=0)` still fails).
+    /// - Never touches live streams or unfenced (open) streams (`#4057`).
+    /// - Skips shared WAL when `scoped_to_own` or in a multi-bucket registry (`#4058`).
+    /// - `dry_run_fast_bucket` previews the exact same reclaimable objects (`#4068`).
     #[cfg(feature = "full")]
     #[test]
     fn fast_bucket_sweep_deletes_orphaned_shared_wal_streams_and_keeps_live_ones() {
@@ -6753,6 +7265,37 @@ mod tests {
             let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
             let fast_raw = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
             let fast = Arc::new(crate::any_bucket::AnyBucket::new(fast_raw.clone()));
+
+            // Helper to synthesize a valid v2 CFWAL002 segment optionally terminated by CFWX.
+            let make_v2_segment = |host: u64, stream: u64, seg: u64, fenced_epoch: Option<u64>| {
+                let mut out = Vec::new();
+                out.extend_from_slice(b"CFWAL002");
+                out.extend_from_slice(&2u32.to_le_bytes());
+                out.extend_from_slice(&host.to_le_bytes());
+                out.extend_from_slice(&stream.to_le_bytes());
+                out.extend_from_slice(&seg.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                // One CFWB batch with 1 entry of 16 bytes ciphertext + 16 bytes tag.
+                out.extend_from_slice(b"CFWB");
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&0u64.to_le_bytes()); // tenant
+                out.extend_from_slice(&1u64.to_le_bytes()); // id
+                out.extend_from_slice(&1u64.to_le_bytes()); // cell_epoch
+                out.extend_from_slice(&1u32.to_le_bytes()); // key_gen
+                out.extend_from_slice(&[0x11; 32]); // salt
+                out.extend_from_slice(&16u32.to_le_bytes()); // ct_len
+                out.extend_from_slice(&[0x22; 16]); // ct
+                out.extend_from_slice(&[0x33; 16]); // tag
+                if let Some(by_epoch) = fenced_epoch {
+                    out.extend_from_slice(b"CFWX");
+                    out.extend_from_slice(&0u64.to_le_bytes()); // tenant
+                    out.extend_from_slice(&1u64.to_le_bytes()); // id
+                    out.extend_from_slice(&by_epoch.to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes()); // key_gen
+                    out.extend_from_slice(&[0x44; 16]); // tag
+                }
+                out
+            };
 
             // Live cell pointing at incarnation 2, stream 1.
             let live_cell = test_cell(161650);
@@ -6774,46 +7317,159 @@ mod tests {
                 .await
                 .unwrap();
 
+            // Orphaned stream (1, 1): seg 0 rolled data + seg 1 fenced data (CFW2...CFWX).
             let old_seg0 = layout::shared_wal(1, 1, 0);
             let old_seg1 = layout::shared_wal(1, 1, 1);
+            // Orphaned stream (1, 2): seg 0 data + seg 1 already CFTX.
+            let old_cftx_seg0 = layout::shared_wal(1, 2, 0);
+            let old_cftx_seg1 = layout::shared_wal(1, 2, 1);
+            // Orphaned UNFENCED stream (3, 1): MUST NOT be deleted (`#4057`).
+            let unfenced_seg0 = layout::shared_wal(3, 1, 0);
+            // Live stream (2, 1): MUST NOT be deleted even if fenced.
             let live_seg0 = layout::shared_wal(2, 1, 0);
-            bucket::create(&*fast_raw, &old_seg0, vec![0xAA; 128]).await.unwrap();
-            bucket::create(&*fast_raw, &old_seg1, vec![0xBB; 24]).await.unwrap();
-            bucket::create(&*fast_raw, &live_seg0, vec![0xCC; 256]).await.unwrap();
 
-            // Without `exclusive_fast_buckets`, nothing is deleted.
+            bucket::create(&*fast_raw, &old_seg0, make_v2_segment(1, 1, 0, None)).await.unwrap();
+            bucket::create(&*fast_raw, &old_seg1, make_v2_segment(1, 1, 1, Some(7))).await.unwrap();
+            bucket::create(&*fast_raw, &old_cftx_seg0, make_v2_segment(1, 2, 0, None))
+                .await
+                .unwrap();
+            bucket::create(&*fast_raw, &old_cftx_seg1, encode_shared_empty_fence(1, 9).to_vec())
+                .await
+                .unwrap();
+            bucket::create(&*fast_raw, &unfenced_seg0, make_v2_segment(3, 1, 0, None))
+                .await
+                .unwrap();
+            bucket::create(&*fast_raw, &live_seg0, make_v2_segment(2, 1, 0, Some(5)))
+                .await
+                .unwrap();
+
+            // 1. Without `exclusive_fast_buckets`, nothing is reclaimed.
             let r0 = Collector::new()
                 .fast_buckets(vec![("fast://zone0".into(), fast.clone())])
                 .collect(&*cold, 1)
                 .await
                 .unwrap();
             assert_eq!(r0.deleted, 0);
-            assert!(bucket::head(&*fast_raw, &old_seg0).await.unwrap().is_some());
 
-            // With `exclusive_fast_buckets(true)`, incarnation 1's unreferenced shared segments
-            // are deleted while incarnation 2's live segment stays intact.
+            // 2. With `scoped_to_own = true`, shared WAL sweep is skipped (`#4058`).
+            let scoped_r = Collector::new()
+                .exclusive_fast_buckets(true)
+                .sweep_fast_bucket(&*cold, true, Some(crate::identity::ROOT), &*fast)
+                .await
+                .unwrap();
+            assert_eq!(scoped_r.deleted, 0, "scoped_to_own sweep must skip shared WAL");
+
+            // 3. `dry_run_fast_bucket` previews the exact reclaimable objects (`#4068`).
+            let mut previewed: Vec<String> = Vec::new();
+            Collector::new()
+                .exclusive_fast_buckets(true)
+                .dry_run_fast_bucket(
+                    &*cold,
+                    false,
+                    None,
+                    "fast://zone0",
+                    &*fast,
+                    |items| -> Result<(), ()> {
+                        previewed.extend(items.iter().map(|(_, m)| m.key.clone()));
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            previewed.sort();
+            let mut expected_preview =
+                vec![old_seg0.clone(), old_seg1.clone(), old_cftx_seg0.clone()];
+            expected_preview.sort();
+            assert_eq!(
+                previewed, expected_preview,
+                "dry_run_fast_bucket must preview exact fenced reclaimable shared WAL objects"
+            );
+
+            // 4. Real sweep deletes earlier segments, compacts fenced data tail to 24-byte CFTX,
+            // retains CFTX fences (`#4056`), preserves unfenced streams (`#4057`), and preserves
+            // live streams.
             let r1 = Collector::new()
                 .fast_buckets(vec![("fast://zone0".into(), fast.clone())])
                 .exclusive_fast_buckets(true)
                 .collect(&*cold, 2)
                 .await
                 .unwrap();
-            assert!(
-                r1.deleted >= 2,
-                "expected old incarnation shared WAL segments deleted: {r1:?}"
-            );
+            assert_eq!(r1.deleted, 3, "expected 2 deleted + 1 compacted tail: {r1:?}");
             assert!(
                 bucket::head(&*fast_raw, &old_seg0).await.unwrap().is_none(),
-                "orphaned old incarnation seg 0 must be deleted"
+                "earlier segment of fenced stream (1,1) must be deleted"
+            );
+            let compacted = bucket::get(&*fast_raw, &old_seg1).await.unwrap().unwrap();
+            assert_eq!(
+                compacted.bytes.len(),
+                24,
+                "fenced data tail must be compacted in-place to 24-byte CFTX"
+            );
+            assert_eq!(&compacted.bytes[..4], b"CFTX");
+            assert!(
+                bucket::head(&*fast_raw, &old_cftx_seg0).await.unwrap().is_none(),
+                "earlier segment of CFTX-fenced stream (1,2) must be deleted"
+            );
+            let retained = bucket::get(&*fast_raw, &old_cftx_seg1).await.unwrap().unwrap();
+            assert_eq!(retained.bytes.len(), 24, "CFTX fence must be retained (`#4056`)");
+            // Late writer's offset-0 append to the retained CFTX MUST still fail!
+            assert!(
+                matches!(
+                    fast_raw.append(&old_cftx_seg1, 0, crate::Bytes::from_static(b"late")).await,
+                    Err(bucket::Error::Precondition | bucket::Error::AlreadyExists)
+                ),
+                "retained CFTX must continue blocking late offset-0 appends"
             );
             assert!(
-                bucket::head(&*fast_raw, &old_seg1).await.unwrap().is_none(),
-                "orphaned old incarnation seg 1 must be deleted"
+                bucket::head(&*fast_raw, &unfenced_seg0).await.unwrap().is_some(),
+                "unfenced stream must not be deleted (`#4057`)"
             );
             assert!(
                 bucket::head(&*fast_raw, &live_seg0).await.unwrap().is_some(),
-                "live incarnation seg 0 must be preserved"
+                "live stream must be preserved"
             );
+
+            // 5. Second pass quiesces (0 deletions; retained CFTX objects are not re-reclaimed).
+            let r2 = Collector::new()
+                .fast_buckets(vec![("fast://zone0".into(), fast.clone())])
+                .exclusive_fast_buckets(true)
+                .collect(&*cold, 3)
+                .await
+                .unwrap();
+            assert_eq!(r2.deleted, 0, "second sweep must quiesce with retained CFTX fences");
+
+            // 6. Multi-bucket registry skips shared WAL reclamation (`#4058`).
+            let root_mem = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let member_mem = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            crate::identity::format(&*root_mem, &crate::identity::Details::default())
+                .await
+                .unwrap();
+            let (_id2, reg) = crate::identity::add(
+                &*root_mem,
+                &crate::identity::Details::default(),
+                &*member_mem,
+                crate::identity::Details::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reg.buckets.len(), 2);
+            let multi_seg0 = layout::shared_wal(9, 1, 0);
+            let multi_seg1 = layout::shared_wal(9, 1, 1);
+            bucket::create(&*fast_raw, &multi_seg0, make_v2_segment(9, 1, 0, None)).await.unwrap();
+            bucket::create(&*fast_raw, &multi_seg1, encode_shared_empty_fence(9, 3).to_vec())
+                .await
+                .unwrap();
+            let r_multi = Collector::new()
+                .exclusive_fast_buckets(true)
+                .sweep_fast_bucket(&*root_mem, false, None, &*fast)
+                .await
+                .unwrap();
+            assert_eq!(
+                r_multi.deleted, 0,
+                "multi-bucket registry must skip shared WAL sweep without full-registry scan"
+            );
+            assert!(bucket::head(&*fast_raw, &multi_seg0).await.unwrap().is_some());
         });
     }
 }
