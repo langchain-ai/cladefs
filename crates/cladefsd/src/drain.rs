@@ -12,8 +12,10 @@
 //!
 //! 1. The health service says NOT_SERVING ([`super::stop_serving`]), within [`REPORTING`]: past
 //!    it, its reporter gone, the drain goes on, and fails (board 8503).
-//! 2. The daemon drains: its VM sockets take no more connections, the daemon's own and every
-//!    tenant's, their listeners shut down; the control API refuses calls (`UNAVAILABLE`); and
+//! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
+//!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
+//!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
+//!    calls (`UNAVAILABLE`); and
 //!    every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
@@ -21,8 +23,9 @@
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
 //!    ([`Work`]); closes its FUSE mount of cells, if it has one, unmounted lazily, its cells
 //!    written back and their cells closed once nothing uses it ([`super::mount::close`],
-//!    TASK-475.2); detaches its mounted disks (`super::mounted`, board 15893); closes the versions
-//!    it keeps open for forks; and waits for every cell's uploader
+//!    TASK-475.2); detaches its mounted disks (`super::mounted`, board 15893), letting go of those
+//!    whose detach fails but for a moment; closes the versions it keeps open for forks; and waits
+//!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
 //!
@@ -86,6 +89,9 @@ pub struct Left {
     pub cleanup: usize,
     /// cladefs: disks mounted still, or being mounted or unmounted (board 15893).
     pub mounted: usize,
+    /// cladefs: mounted disks let go of undetached, their detach failing, their kernel's devices
+    /// left (hotbed review 507 #3204).
+    pub undetached: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
 }
@@ -101,6 +107,7 @@ impl std::fmt::Display for Left {
             peers,
             cleanup,
             mounted,
+            undetached,
             uploaders,
         } = self;
         write!(
@@ -119,6 +126,9 @@ impl std::fmt::Display for Left {
         }
         if *mounted > 0 {
             write!(f, ", and {mounted} mounted disks")?;
+        }
+        if *undetached > 0 {
+            write!(f, ", and {undetached} mounted disks let go of undetached")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -142,6 +152,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         );
     }
     daemon.draining.send_replace(true);
+    // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
+    // unmount in flight (hotbed review 516 #3307).
+    crate::mounted::stop_reads(daemon);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let drained = async {
@@ -159,16 +172,17 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             }
             crate::promote::stop_all(daemon).await;
             // cladefs: before the versions kept open, which mounted disks pin (board 15893).
-            crate::mounted::unmount_all(daemon).await;
+            let undetached = crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-            uploaders.wait_for(|uploading| *uploading == 0).await.is_ok()
+            (uploaders.wait_for(|uploading| *uploading == 0).await.is_ok(), undetached)
         })
         .await
     };
-    match drained.await {
-        Ok(true) if !health => Ok(()),
+    let drained = drained.await;
+    match drained {
+        Ok((true, 0)) if !health => Ok(()),
         _ => Err(Left {
             health,
             accepting: daemon.accepting_work.count(),
@@ -178,6 +192,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             peers: daemon.peers_work.count().max(daemon.peer_transport.count()),
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
+            undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
         }),
     }

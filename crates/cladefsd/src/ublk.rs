@@ -11,7 +11,11 @@
 //! - **Control.** A device is added, given its parameters, started, stopped and deleted with
 //!   commands to `/dev/ublk-control`, each an io_uring `URING_CMD` of its own ring ([`control`]),
 //!   whose payload the command owns until the kernel answered it. A host with no ublk (no
-//!   `/dev/ublk-control`) mounts nothing: `ENOTSUP`, never a slower path.
+//!   `/dev/ublk-control`) mounts nothing: `ENOTSUP`, never a slower path. Nor does a kernel that
+//!   can't delete a device without waiting for its last opener (`DEL_DEV_ASYNC`, dispatched from
+//!   Linux 6.11: stock 6.9 and 6.10 answer it `ENOTSUPP`), found by a probe before the first mount
+//!   ([`Probed`], hotbed review 516 #3304, #3305). What the lifecycle asks of the host's ublk is a
+//!   [`Kernel`]'s, so that tests script it.
 //! - **One queue, one thread.** The kernel takes a queue's commands from one thread alone, the
 //!   one that fetched its first request (6.9's `ubq_daemon`), so each device has a thread of its
 //!   own running its queue ([`Queue`]): it takes requests, starts each read on the daemon's
@@ -28,25 +32,33 @@
 //!   itself from then on, so that nothing claims it between. It fails what is in flight and what
 //!   comes after (`EIO`), so that nothing a read waits for (object storage out of reach) holds it:
 //!   the kernel's `STOP_DEV` takes the disk away once its requests are answered; the queue's thread
-//!   then leaves, its ring closed, which cancels its fetches; and `DEL_DEV_ASYNC` deletes the
-//!   device, freed once nothing has it open, never waited for.
+//!   then leaves, its ring closed, which cancels its fetches; and the device is deleted, freed once
+//!   nothing has it open, never waited for ([`delete`]). Forced, nothing is asked of its block
+//!   device: its reads fail first. The daemon's drain fails every device's reads first of all,
+//!   holding nothing an unmount holds ([`Ublk`]'s `stop_reads`, hotbed review 516 #3307).
 //! - **Leftovers.** A device whose process is gone (a daemon killed) is stopped by the kernel, but
-//!   stays until deleted: [`sweep`] deletes those a cladefs daemon added whose process is gone,
-//!   which each says from its adding on ([`owner_flags`]). Adding and sweeping hold the host's
-//!   devices for one daemon at a time ([`exclusive`]), so that no sweep deletes a device being
-//!   added under an ID it found free.
+//!   stays until deleted: [`sweep_on`] deletes those a cladefs daemon added whose process is gone,
+//!   which each says from its adding on ([`owner_flags`]), and those this daemon gave up undeleted
+//!   ([`Leftovers`]), which its process alive hides from the rest. Adding and sweeping hold the
+//!   host's devices for one daemon at a time ([`exclusive`]), so that no sweep deletes a device
+//!   being added under an ID it found free.
 
 use crate::mounted::{self, Served, Source, Starting};
 use cladefs_core::Errno;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 // ublk's devices are the real host's, outside the simulation: none is built under madsim.
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
-use zerocopy::IntoBytes;
+use std::sync::{Arc, Mutex, PoisonError};
+use zerocopy::{FromBytes as _, IntoBytes};
+
+#[cfg(test)]
+mod tests;
 
 /// Linux's ublk control device: what has a host serve ublk devices.
 const CONTROL: &str = "/dev/ublk-control";
@@ -101,10 +113,17 @@ mod sys {
 
     pub const U_CMD_GET_DEV_INFO: u32 = ioc(READ, 0x02, CTRL);
     pub const U_CMD_ADD_DEV: u32 = ioc(READ | WRITE, 0x04, CTRL);
+    /// Deletes a device, then waits for its last reference to go: only a device never started,
+    /// which nothing has open, by this daemon ([`super::probe`]).
+    pub const U_CMD_DEL_DEV: u32 = ioc(READ | WRITE, 0x05, CTRL);
     pub const U_CMD_START_DEV: u32 = ioc(READ | WRITE, 0x06, CTRL);
     pub const U_CMD_STOP_DEV: u32 = ioc(READ | WRITE, 0x07, CTRL);
     pub const U_CMD_SET_PARAMS: u32 = ioc(READ | WRITE, 0x08, CTRL);
-    /// Deletes a device without waiting for its last reference to go (6.9).
+    /// A device's info, asked with the path of its character device in its payload's head, as an
+    /// unprivileged device (`UBLK_F_UNPRIVILEGED_DEV`) has it asked, even by root (6.5).
+    pub const U_CMD_GET_DEV_INFO2: u32 = ioc(READ, 0x12, CTRL);
+    /// Deletes a device without waiting for its last reference to go (6.9; dispatched only from
+    /// 6.11, hotbed review 507 #3202: [`super::probe`]).
     pub const U_CMD_DEL_DEV_ASYNC: u32 = ioc(READ, 0x14, CTRL);
     pub const U_IO_FETCH_REQ: u32 = ioc(READ | WRITE, 0x20, IO);
     pub const U_IO_COMMIT_AND_FETCH_REQ: u32 = ioc(READ | WRITE, 0x21, IO);
@@ -113,6 +132,10 @@ mod sys {
     pub const IO_RES_OK: i32 = 0;
     /// The queue is going: no request will come for the tag.
     pub const IO_RES_ABORT: i32 = -libc::ENODEV;
+
+    /// The kernel's own "operation not supported" (`include/linux/errno.h`), which a command it
+    /// doesn't know answers with, as it is.
+    pub const ENOTSUPP: i32 = 524;
 
     /// Where a request's data is read and written on `/dev/ublkcN` with `UBLK_F_USER_COPY`: past
     /// this, its queue's, its tag's, and the byte's offset in it.
@@ -227,8 +250,16 @@ mod sys {
     const _: () = assert!(size_of::<Params>() == 40);
 }
 
-/// The host's [`mounted::Backend`]: Linux's ublk.
-pub(crate) struct Ublk;
+/// The host's [`mounted::Backend`]: Linux's ublk; whether its kernel deletes devices unwaited; the
+/// devices this daemon gave up undeleted; and the queues of those it serves, whose reads the drain
+/// fails holding nothing else.
+#[derive(Default)]
+pub(crate) struct Ublk {
+    probed: Probed,
+    leftovers: Arc<Leftovers>,
+    /// The queues of the devices it started, while any holds them.
+    serving: Mutex<Vec<std::sync::Weak<Shared>>>,
+}
 
 impl mounted::Backend for Ublk {
     fn available(&self) -> bool {
@@ -237,7 +268,13 @@ impl mounted::Backend for Ublk {
     }
 
     fn sweep(&self) -> Result<usize, Errno> {
-        sweep()
+        let control = Control::open(&self.leftovers)?;
+        self.probed.check(&control)?;
+        sweep_on(&control, std::process::id(), alive)
+    }
+
+    fn left(&self) -> bool {
+        !self.leftovers.is_empty()
     }
 
     fn start(
@@ -245,11 +282,184 @@ impl mounted::Backend for Ublk {
         source: Arc<dyn Source>,
         starting: &Starting,
     ) -> Result<Box<dyn mounted::Device>, Errno> {
-        Ok(Box::new(Device::start(source, starting)?))
+        let control = Control::open(&self.leftovers)?;
+        self.probed.check(&control)?;
+        let device = Device::start_on(&control, source, starting)?;
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.retain(|shared| shared.strong_count() > 0);
+        serving.push(Arc::downgrade(&device.shared));
+        Ok(Box::new(device))
+    }
+
+    fn stop_reads(&self) {
+        let serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        for shared in serving.iter().filter_map(std::sync::Weak::upgrade) {
+            shared.stop_reads();
+        }
     }
 }
 
-/// A device served ([`Device::start`]), until detached ([`Device::detach_on`]).
+/// Whether the host's kernel deletes a device without waiting for its last opener
+/// (`DEL_DEV_ASYNC`), as every detach does ([`delete`]), probed once ([`probe`]): `ENOTSUP` for
+/// every mount if not, before any is published. A probe failing otherwise is tried again.
+#[derive(Default)]
+struct Probed(Mutex<Option<Result<(), Errno>>>);
+
+impl Probed {
+    /// What the probe through `kernel` found: probed now if it wasn't, or failed otherwise than
+    /// with an answer.
+    fn check<K: Kernel>(&self, kernel: &K) -> Result<(), Errno> {
+        let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = *probed {
+            return found;
+        }
+        let found = probe(kernel);
+        if matches!(found, Ok(()) | Err(Errno::ENOTSUP)) {
+            *probed = Some(found);
+        }
+        found
+    }
+}
+
+/// Probes through `kernel` whether its kernel deletes a device without waiting for its last
+/// opener: adds a device, never started, and deletes it with `DEL_DEV_ASYNC`. A kernel that doesn't
+/// take that ([`unsupported`]: before 6.11) has it deleted with `DEL_DEV`, which waits for nothing,
+/// as nothing ever had it open, and is refused, `ENOTSUP`: a device deleted waiting would hold a
+/// thread and its descriptors past the drain (hotbed review 516 #3305), and its deletion, unseen
+/// until done, could delete another daemon's device made since under its ID (#3304).
+fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
+    let info = sys::DevInfo {
+        nr_hw_queues: 1,
+        queue_depth: 1,
+        max_io_buf_bytes: MAX_IO_BYTES,
+        dev_id: u32::MAX,
+        flags: sys::F_CMD_IOCTL_ENCODE,
+        ublksrv_flags: owner_flags(std::process::id()),
+        ..Default::default()
+    };
+    let id = {
+        let _exclusive = kernel.exclusive()?;
+        kernel.add(info).inspect_err(|errno| {
+            log::warn!("cladefsd: adding a ublk device to probe the kernel: {errno}");
+        })?
+    }
+    .dev_id;
+    match kernel.delete_async(id) {
+        Ok(()) => Ok(()),
+        Err(errno) if unsupported(errno) => {
+            log::error!(
+                "cladefsd: the kernel deletes no ublk device without waiting for its last opener \
+                 ({errno}; Linux 6.11+ does): mounting no disks"
+            );
+            if let Err(errno) = kernel.delete_unopened(id) {
+                log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
+                kernel.leftovers().insert(id);
+            }
+            Err(Errno::ENOTSUP)
+        }
+        Err(errno) => {
+            log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
+            kernel.leftovers().insert(id);
+            Err(errno)
+        }
+    }
+}
+
+/// The devices this daemon added and gave up undeleted, their deleting failed (a start whose
+/// undoing failed, a device dropped attached, a deletion's wait failed): its sweeps delete them
+/// ([`sweep_on`]), as its own process alive has the scan for daemons gone pass them by (hotbed
+/// review 507 #3207).
+#[derive(Default)]
+struct Leftovers(Mutex<BTreeSet<u32>>);
+
+impl Leftovers {
+    fn ids(&self) -> BTreeSet<u32> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn insert(&self, id: u32) {
+        log::warn!("cladefsd: ublk device {id} left undeleted: the next sweep deletes it");
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
+    }
+
+    fn remove(&self, id: u32) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+}
+
+/// What a device's lifecycle asks of the host's ublk: its control commands, its devices' nodes,
+/// and where what it gives up undeleted is kept. The host's is [`Control`]; a test's scripts it.
+/// Each blocks: called on a blocking thread.
+trait Kernel {
+    /// The devices given up undeleted ([`Leftovers`]).
+    fn leftovers(&self) -> &Arc<Leftovers>;
+    /// The host's devices held for this daemon alone until what it returns drops ([`exclusive`]).
+    fn exclusive(&self) -> Result<impl Sized + '_, Errno>;
+    /// Adds a device, whose info `info` says, and returns its info as the kernel made it.
+    fn add(&self, info: sys::DevInfo) -> Result<sys::DevInfo, Errno>;
+    /// The info of the device `id`, asked without its character device's path (`GET_DEV_INFO`).
+    fn info(&self, id: u32) -> Result<sys::DevInfo, Errno>;
+    /// The info of the device `id`, asked with its character device's path (`GET_DEV_INFO2`).
+    fn info2(&self, id: u32) -> Result<sys::DevInfo, Errno>;
+    /// Gives the device `id` its parameters.
+    fn set_params(&self, id: u32, params: sys::Params) -> Result<(), Errno>;
+    /// The character device of the device `id`, open: its server's.
+    fn open_char(&self, id: u32) -> Result<File, Errno>;
+    /// Starts the device `id`, served by this process: once its queue fetched its requests, the
+    /// kernel adds its disk, reading it as it does (its partitions), which the queue answers.
+    fn start(&self, id: u32) -> Result<(), Errno>;
+    /// Stops the device `id`: its disk goes, once the requests it has are answered.
+    fn stop(&self, id: u32) -> Result<(), Errno>;
+    /// Deletes the device `id`, which the kernel frees once nothing has its character device, or
+    /// its disk, open: not waited for (`DEL_DEV_ASYNC`, hotbed review 500 #3135).
+    fn delete_async(&self, id: u32) -> Result<(), Errno>;
+    /// Deletes the device `id`, never started, which nothing ever had open (`DEL_DEV`): what the
+    /// probe adds, where the kernel doesn't take `DEL_DEV_ASYNC` ([`probe`]).
+    fn delete_unopened(&self, id: u32) -> Result<(), Errno>;
+    /// The block device of the device `id`, claimed, as a filesystem mounted on it claims it,
+    /// until dropped: `None` if something claims it already.
+    fn claim(&self, id: u32) -> Result<Option<File>, Errno>;
+    /// The host's devices' IDs.
+    fn devices(&self) -> Result<Vec<u32>, Errno>;
+}
+
+/// Deletes the device `id` through `kernel`, waiting for nothing that has it open, nor for the
+/// kernel to take the deletion: `DEL_DEV_ASYNC`, which a kernel that doesn't take it (before 6.11,
+/// whose dispatch compares its whole encoding with its number, hotbed review 507 #3202) refuses
+/// mounts for ([`probe`]); its own `ENOTSUPP` said `ENOTSUP`.
+fn delete<K: Kernel>(kernel: &K, id: u32) -> Result<(), Errno> {
+    kernel.delete_async(id).map_err(|errno| match errno.raw() {
+        sys::ENOTSUPP => Errno::ENOTSUP,
+        _ => errno,
+    })
+}
+
+/// Whether a control command failed with `errno` as one the kernel doesn't take: its own
+/// `ENOTSUPP` (524), `EOPNOTSUPP`, or `EINVAL`.
+fn unsupported(errno: Errno) -> bool {
+    [Errno::from_raw(sys::ENOTSUPP), Errno::ENOTSUP, Errno::EINVAL].contains(&errno)
+}
+
+/// The info of the device `id` through `kernel`: asked with its character device's path, as an
+/// unprivileged device's must be, even by root (hotbed review 507 #3214); without, where the kernel
+/// doesn't take that ([`unsupported`], before 6.5) or the path isn't there.
+fn inspect<K: Kernel>(kernel: &K, id: u32) -> Result<sys::DevInfo, Errno> {
+    match kernel.info2(id) {
+        Err(errno) if unsupported(errno) || errno == Errno::ENOENT => kernel.info(id),
+        info => info,
+    }
+}
+
+/// Whether a device asked about was gone, by `errno`: deleted since it was listed.
+fn gone(errno: Errno) -> bool {
+    errno == Errno::ENODEV || errno == Errno::ENOENT
+}
+
+/// A device served ([`Device::start_on`]), until detached ([`Device::detach_on`]).
 struct Device {
     id: u32,
     /// Its queue's thread's, and what wakes it.
@@ -260,6 +470,10 @@ struct Device {
     stopped: bool,
     /// Deleted: nothing of it left to do.
     deleted: bool,
+    /// Given up undeleted, to the sweeps ([`Device::abandon`]): nothing of it left to do here.
+    abandoned: bool,
+    /// Where it is given up to.
+    leftovers: Arc<Leftovers>,
 }
 
 /// A read done, of a tag's request of a generation, and what it read: answered by the queue.
@@ -280,6 +494,25 @@ struct Shared {
 }
 
 impl Shared {
+    /// What a queue shares, its eventfd made.
+    fn new() -> Result<Arc<Self>, Errno> {
+        // Non-blocking: the ring polls it, and the queue reads it once woken, never waiting.
+        // SAFETY: A plain system call, whose descriptor is owned at once.
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(errno_of(&std::io::Error::last_os_error()));
+        }
+        // SAFETY: `wake` is a descriptor just made, owned by nothing else.
+        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+        Ok(Arc::new(Shared {
+            done: Mutex::new(Vec::new()),
+            wake,
+            stopping: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+            failed: AtomicI32::new(0),
+        }))
+    }
+
     fn wake(&self) {
         let one = 1u64.to_ne_bytes();
         // SAFETY: Writes 8 bytes from `one`, alive, to an eventfd this owns.
@@ -328,26 +561,6 @@ fn errno_of(err: &std::io::Error) -> Errno {
     err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
 }
 
-/// The host's ublk control device, open: `ENOTSUP` if the host has none.
-fn open_control() -> Result<File, Errno> {
-    // The real host's control device, outside the simulation.
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(CONTROL);
-    opened.map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            log::warn!("cladefsd: mounting a disk: {CONTROL} not there: the host has no ublk");
-            Errno::ENOTSUP
-        }
-        _ => {
-            log::warn!("cladefsd: opening {CONTROL}: {err}");
-            errno_of(&err)
-        }
-    })
-}
-
 /// The host's ublk devices held for this daemon alone, as it adds one or sweeps those left, until
 /// dropped: an exclusive `flock` of the control device, `control`, which every daemon opens. So no
 /// daemon's sweep deletes a device another adds meanwhile under an ID it found free, nor do two
@@ -385,7 +598,6 @@ impl Drop for Exclusive<'_> {
 /// command that waits (`START_DEV`) holds for no other device's.
 mod control {
     use super::*;
-    use zerocopy::FromBytes as _;
 
     /// Sends the command `op` for `cmd` to `control`, its payload `payload` (what `cmd.addr`
     /// points at, if anything), blocking until the kernel answered it: what it answered and the
@@ -394,8 +606,9 @@ mod control {
     /// The payload is the command's from its submission until its answer, however long the wait
     /// for it and whatever interrupts it (a signal ends a wait without the answer, hotbed review
     /// 500 #3130): the kernel writes it until then. Should the wait fail otherwise, which leaves
-    /// the command the kernel's still, the payload and its ring are kept for good, never freed
-    /// under it.
+    /// the command the kernel's still, a payload lent and its ring are kept for good, never freed
+    /// under it; a command lent none has its ring closed, which cancels it, as nothing of this
+    /// process's is the kernel's for it (hotbed review 507 #3206).
     pub(super) fn command(
         control: &File,
         op: u32,
@@ -407,7 +620,8 @@ mod control {
                 log::warn!("cladefsd: a ublk control ring: {err}");
                 errno_of(&err)
             })?;
-        if !payload.is_empty() {
+        let lent = !payload.is_empty();
+        if lent {
             cmd.len = u16::try_from(payload.len()).map_err(|_| Errno::EINVAL)?;
             cmd.addr = payload.as_mut_ptr() as u64;
         }
@@ -420,7 +634,7 @@ mod control {
         loop {
             if let Some(answered) = ring.completion().next() {
                 return match answered.result() {
-                    ..0 => Err(Errno::from_raw(-answered.result())),
+                    ..0 => Err(Errno::from_raw(answered.result().saturating_neg())),
                     answered => Ok((answered, payload)),
                 };
             }
@@ -432,13 +646,19 @@ mod control {
                         err.raw_os_error(),
                         Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
                     ) => {}
-                Err(err) => {
+                Err(err) if lent => {
                     log::error!(
                         "cladefsd: a ublk control command {op:#x}: {err}: its payload kept for \
                          good, the kernel's still"
                     );
                     std::mem::forget(payload);
                     std::mem::forget(ring);
+                    return Err(errno_of(&err));
+                }
+                // Nothing of this process's is the kernel's for it: its ring closes, which
+                // cancels it, the kernel freeing what is its own.
+                Err(err) => {
+                    log::error!("cladefsd: a ublk control command {op:#x}: {err}");
                     return Err(errno_of(&err));
                 }
             }
@@ -449,42 +669,154 @@ mod control {
     pub(super) fn of(id: u32) -> sys::CtrlCmd {
         sys::CtrlCmd { dev_id: id, queue_id: u16::MAX, ..Default::default() }
     }
+}
 
-    /// Adds a device, whose info `info` says, and returns its info as the kernel made it.
-    pub(super) fn add(control: &File, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
+/// The host's ublk control device, open: the host's [`Kernel`].
+struct Control {
+    file: File,
+    leftovers: Arc<Leftovers>,
+}
+
+impl Control {
+    /// The host's ublk control device, open: `ENOTSUP` if the host has none. What it gives up
+    /// undeleted goes to `leftovers`.
+    fn open(leftovers: &Arc<Leftovers>) -> Result<Self, Errno> {
+        // The real host's control device, outside the simulation.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(CONTROL);
+        let file = opened.map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                log::warn!("cladefsd: mounting a disk: {CONTROL} not there: the host has no ublk");
+                Errno::ENOTSUP
+            }
+            _ => {
+                log::warn!("cladefsd: opening {CONTROL}: {err}");
+                errno_of(&err)
+            }
+        })?;
+        Ok(Self { file, leftovers: Arc::clone(leftovers) })
+    }
+
+    /// Sends the command `op` of the device `id`, with no payload.
+    fn bare(&self, op: u32, id: u32) -> Result<(), Errno> {
+        control::command(&self.file, op, control::of(id), Vec::new()).map(drop)
+    }
+}
+
+impl Kernel for Control {
+    fn leftovers(&self) -> &Arc<Leftovers> {
+        &self.leftovers
+    }
+
+    fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
+        exclusive(&self.file)
+    }
+
+    fn add(&self, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
         let cmd = sys::CtrlCmd { dev_id: u32::MAX, queue_id: u16::MAX, ..Default::default() };
-        let (_, made) = command(control, sys::U_CMD_ADD_DEV, cmd, info.as_bytes().to_vec())?;
+        let payload = info.as_bytes().to_vec();
+        let (_, made) = control::command(&self.file, sys::U_CMD_ADD_DEV, cmd, payload)?;
         sys::DevInfo::read_from_bytes(&made).map_err(|_| Errno::EIO)
     }
 
-    /// The info of the device `id`.
-    pub(super) fn info(control: &File, id: u32) -> Result<sys::DevInfo, Errno> {
+    fn info(&self, id: u32) -> Result<sys::DevInfo, Errno> {
         let payload = vec![0; size_of::<sys::DevInfo>()];
-        let (_, info) = command(control, sys::U_CMD_GET_DEV_INFO, of(id), payload)?;
+        let op = sys::U_CMD_GET_DEV_INFO;
+        let (_, info) = control::command(&self.file, op, control::of(id), payload)?;
         sys::DevInfo::read_from_bytes(&info).map_err(|_| Errno::EIO)
     }
 
-    /// Gives the device `id` its parameters.
-    pub(super) fn set_params(control: &File, id: u32, params: sys::Params) -> Result<(), Errno> {
-        command(control, sys::U_CMD_SET_PARAMS, of(id), params.as_bytes().to_vec()).map(drop)
+    fn info2(&self, id: u32) -> Result<sys::DevInfo, Errno> {
+        // The path first, then room for the info, which the kernel writes past it.
+        let path = char_path(id);
+        let path = path.as_os_str().as_bytes();
+        let mut payload = path.to_vec();
+        payload.resize(path.len() + size_of::<sys::DevInfo>(), 0);
+        let dev_path_len = u16::try_from(path.len()).map_err(|_| Errno::EINVAL)?;
+        let cmd = sys::CtrlCmd { dev_path_len, ..control::of(id) };
+        let (_, answered) = control::command(&self.file, sys::U_CMD_GET_DEV_INFO2, cmd, payload)?;
+        let info = answered.get(path.len()..).ok_or(Errno::EIO)?;
+        sys::DevInfo::read_from_bytes(info).map_err(|_| Errno::EIO)
     }
 
-    /// Starts the device `id`, served by this process: once its queue fetched its requests, the
-    /// kernel adds its disk, reading it as it does (its partitions), which the queue answers.
-    pub(super) fn start(control: &File, id: u32) -> Result<(), Errno> {
-        let cmd = sys::CtrlCmd { data: [u64::from(std::process::id())], ..of(id) };
-        command(control, sys::U_CMD_START_DEV, cmd, Vec::new()).map(drop)
+    fn set_params(&self, id: u32, params: sys::Params) -> Result<(), Errno> {
+        let payload = params.as_bytes().to_vec();
+        control::command(&self.file, sys::U_CMD_SET_PARAMS, control::of(id), payload).map(drop)
     }
 
-    /// Stops the device `id`: its disk goes, once the requests it has are answered.
-    pub(super) fn stop(control: &File, id: u32) -> Result<(), Errno> {
-        command(control, sys::U_CMD_STOP_DEV, of(id), Vec::new()).map(drop)
+    fn open_char(&self, id: u32) -> Result<File, Errno> {
+        // The real host's device, outside the simulation.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(char_path(id));
+        opened.map_err(|err| {
+            log::warn!("cladefsd: opening {}: {err}", char_path(id).display());
+            errno_of(&err)
+        })
     }
 
-    /// Deletes the device `id`, which the kernel frees once nothing has its character device, or
-    /// its disk, open: not waited for (hotbed review 500 #3135).
-    pub(super) fn delete(control: &File, id: u32) -> Result<(), Errno> {
-        command(control, sys::U_CMD_DEL_DEV_ASYNC, of(id), Vec::new()).map(drop)
+    fn start(&self, id: u32) -> Result<(), Errno> {
+        let cmd = sys::CtrlCmd { data: [u64::from(std::process::id())], ..control::of(id) };
+        control::command(&self.file, sys::U_CMD_START_DEV, cmd, Vec::new()).map(drop)
+    }
+
+    fn stop(&self, id: u32) -> Result<(), Errno> {
+        self.bare(sys::U_CMD_STOP_DEV, id)
+    }
+
+    fn delete_async(&self, id: u32) -> Result<(), Errno> {
+        self.bare(sys::U_CMD_DEL_DEV_ASYNC, id)
+    }
+
+    fn delete_unopened(&self, id: u32) -> Result<(), Errno> {
+        self.bare(sys::U_CMD_DEL_DEV, id)
+    }
+
+    fn claim(&self, id: u32) -> Result<Option<File>, Errno> {
+        // The real host's device, outside the simulation.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
+            .open(block_path(id));
+        match opened {
+            Ok(claim) => Ok(Some(claim)),
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => Ok(None),
+            Err(err) => {
+                log::warn!("cladefsd: opening {}: {err}", block_path(id).display());
+                Err(errno_of(&err))
+            }
+        }
+    }
+
+    fn devices(&self) -> Result<Vec<u32>, Errno> {
+        // The real host's sysfs, outside the simulation.
+        let entries = match std::fs::read_dir("/sys/class/ublk-char") {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                log::warn!("cladefsd: listing ublk devices: {err}");
+                return Err(errno_of(&err));
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                log::warn!("cladefsd: listing ublk devices: {err}");
+                errno_of(&err)
+            })?;
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|name| name.strip_prefix("ublkc"));
+            // A name of no device's ID is no device's.
+            if let Some(id) = id.and_then(|id| id.parse::<u32>().ok()) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 }
 
@@ -557,20 +889,21 @@ impl Drop for Descriptors {
 }
 
 impl Device {
-    /// Adds and starts a read-only device of `source`'s bytes, its reads run on the daemon's
-    /// runtime: once its block device ([`block_path`]) is there. Blocks meanwhile, the kernel
-    /// reading the device as it adds it: called on a blocking thread of the daemon's runtime. Its
-    /// reads fail from when `starting` is cancelled.
-    fn start(source: Arc<dyn Source>, starting: &Starting) -> Result<Self, Errno> {
-        let size = source.size();
-        if size == 0 || !size.is_multiple_of(SECTOR) {
-            return Err(Errno::EINVAL);
-        }
+    /// Adds and starts through `kernel` a read-only device of `source`'s bytes, its reads run on
+    /// the daemon's runtime: once its block device ([`block_path`]) is there. Blocks meanwhile, the
+    /// kernel reading the device as it adds it: called on a blocking thread of the daemon's
+    /// runtime. Its reads fail from when `starting` is cancelled. A device added whose start
+    /// fails is deleted, or given up to the sweeps if that fails too (hotbed review 507 #3207).
+    fn start_on<K: Kernel>(
+        kernel: &K,
+        source: Arc<dyn Source>,
+        starting: &Starting,
+    ) -> Result<Self, Errno> {
+        let dev_sectors = mounted::sectors(source.size())?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|err| {
             log::error!("cladefsd: starting a ublk device off the daemon's runtime: {err}");
             Errno::EIO
         })?;
-        let control = open_control()?;
         let info = sys::DevInfo {
             nr_hw_queues: 1,
             queue_depth: DEPTH,
@@ -581,8 +914,8 @@ impl Device {
             ..Default::default()
         };
         let info = {
-            let _exclusive = exclusive(&control)?;
-            control::add(&control, info).inspect_err(|errno| {
+            let _exclusive = kernel.exclusive()?;
+            kernel.add(info).inspect_err(|errno| {
                 log::warn!("cladefsd: adding a ublk device: {errno}");
             })?
         };
@@ -604,21 +937,12 @@ impl Device {
                     io_opt_shift: 12,
                     io_min_shift: 12,
                     max_sectors,
-                    dev_sectors: size / SECTOR,
+                    dev_sectors,
                     ..Default::default()
                 },
             };
-            control::set_params(&control, id, params).map_err(|errno| (errno, None))?;
-            // The real host's device, outside the simulation.
-            let char_dev = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(char_path(id))
-                .map_err(|err| {
-                    log::warn!("cladefsd: opening {}: {err}", char_path(id).display());
-                    (errno_of(&err), None)
-                })?;
+            kernel.set_params(id, params).map_err(|errno| (errno, None))?;
+            let char_dev = kernel.open_char(id).map_err(|errno| (errno, None))?;
             let served = Arc::new(Served::default());
             let (queue, shared) =
                 Queue::spawn(id, char_dev, info, source, runtime, Arc::clone(&served))
@@ -630,70 +954,56 @@ impl Device {
                 served,
                 stopped: false,
                 deleted: false,
+                abandoned: false,
+                leftovers: Arc::clone(kernel.leftovers()),
             };
             // A drain stops it as it starts: its reads fail from then on, the kernel's reading of
             // it as it adds it among them, so that `START_DEV` returns whatever they waited for
             // (hotbed review 500 #3137).
             starting.on_cancel(Box::new(move || shared.stop_reads()));
-            match control::start(&control, id) {
+            match kernel.start(id) {
                 Ok(()) => Ok(device),
                 Err(errno) => Err((errno, Some(device))),
             }
         })();
-        match started {
-            Ok(device) => Ok(device),
-            Err((errno, device)) => {
-                log::warn!("cladefsd: starting ublk device {id}: {errno}");
-                match device {
-                    // What isn't detached now is as it drops.
-                    Some(mut device) => {
-                        if let Err(err) = device.detach_on(&control, true) {
-                            log::warn!("cladefsd: detaching ublk device {id}: {err}");
-                        }
-                    }
-                    None => {
-                        if let Err(err) = control::delete(&control, id) {
-                            log::warn!("cladefsd: deleting ublk device {id}: {err}");
-                        }
-                    }
+        let (errno, device) = match started {
+            Ok(device) => return Ok(device),
+            Err(failed) => failed,
+        };
+        log::warn!("cladefsd: starting ublk device {id}: {errno}");
+        match device {
+            Some(mut device) => {
+                if let Err(err) = device.detach_on(kernel, true) {
+                    log::warn!("cladefsd: detaching ublk device {id}: {err}");
+                    device.abandon();
                 }
-                Err(errno)
+            }
+            None => {
+                if let Err(err) = delete(kernel, id) {
+                    log::warn!("cladefsd: deleting ublk device {id}: {err}");
+                    kernel.leftovers().insert(id);
+                }
             }
         }
+        Err(errno)
     }
 
-    /// Its block device, claimed, as a filesystem mounted on it claims it, until dropped: `None`
-    /// if something claims it already.
-    fn claim(&self) -> Result<Option<File>, Errno> {
-        // The real host's device, outside the simulation.
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
-            .open(block_path(self.id));
-        match opened {
-            Ok(claim) => Ok(Some(claim)),
-            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => Ok(None),
-            Err(err) => {
-                log::warn!("cladefsd: opening {}: {err}", block_path(self.id).display());
-                Err(errno_of(&err))
-            }
-        }
-    }
-
-    /// Detaches it through `control`, as the module says: refused, `EBUSY`, while something
-    /// claims its block device, unless `force`; its claim held through its stopping, so that
-    /// nothing claims it between (hotbed review 500 #3133); deleted, not waited for. What it did is
-    /// kept, and what failed returned, so that it is tried again from there (hotbed review 500
-    /// #3136).
-    fn detach_on(&mut self, control: &File, force: bool) -> Result<(), Errno> {
+    /// Detaches it through `kernel`, as the module says: refused, `EBUSY`, while something claims
+    /// its block device, unless `force`; its claim held through its stopping, so that nothing
+    /// claims it between (hotbed review 500 #3133); deleted, not waited for. Forced, or its reads
+    /// failing already (a detach begun, its queue failed, its start cancelled: it serves nothing a
+    /// claim would keep), nothing is asked of its block device, its reads failed first, so that
+    /// nothing waits for what they wait for, as an open of its block device may, the kernel reading
+    /// its partitions (hotbed review 507 #3205). What it did is kept, and what failed returned, so
+    /// that it is tried again from there (hotbed review 500 #3136).
+    fn detach_on<K: Kernel>(&mut self, kernel: &K, force: bool) -> Result<(), Errno> {
         if !self.stopped {
-            let claim = match self.claim() {
-                Ok(None) if !force => return Err(Errno::EBUSY),
-                Err(errno) if !force => return Err(errno),
-                claim => claim,
+            let claim = match force || self.shared.stopping.load(Ordering::Acquire) {
+                true => None,
+                false => Some(kernel.claim(self.id)?.ok_or(Errno::EBUSY)?),
             };
             self.shared.stop_reads();
-            control::stop(control, self.id).inspect_err(|errno| {
+            kernel.stop(self.id).inspect_err(|errno| {
                 log::warn!("cladefsd: stopping ublk device {}: {errno}", self.id);
             })?;
             drop(claim);
@@ -701,12 +1011,21 @@ impl Device {
             self.stopped = true;
         }
         if !self.deleted {
-            control::delete(control, self.id).inspect_err(|errno| {
+            delete(kernel, self.id).inspect_err(|errno| {
                 log::warn!("cladefsd: deleting ublk device {}: {errno}", self.id);
             })?;
             self.deleted = true;
         }
         Ok(())
+    }
+
+    /// Gives it up undetached: its queue's thread leaves, which lets go of what it reads (the
+    /// kernel stops a device whose queue's server is gone), and the device is left to the sweeps
+    /// ([`Leftovers`]).
+    fn abandon(&mut self) {
+        self.leave();
+        self.leftovers.insert(self.id);
+        self.abandoned = true;
     }
 
     /// Has its queue's thread leave, and waits for it.
@@ -733,28 +1052,29 @@ impl mounted::Device for Device {
 
     fn failed(&self) -> Option<Errno> {
         match self.shared.failed.load(Ordering::Acquire) {
+            // Its reads failing: a detach began taking it away (hotbed review 507 #3203), or its
+            // start was cancelled.
+            0 if self.shared.stopping.load(Ordering::Acquire) => Some(Errno::ENODEV),
             0 => None,
             errno => Some(Errno::from_raw(errno)),
         }
     }
 
     fn detach(&mut self, force: bool) -> Result<(), Errno> {
-        let control = open_control()?;
+        let control = Control::open(&self.leftovers)?;
         self.detach_on(&control, force)
     }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.deleted {
+        if self.deleted || self.abandoned {
             return;
         }
         log::error!("cladefsd: ublk device {} dropped attached: detaching it", self.id);
         if let Err(errno) = mounted::Device::detach(self, true) {
-            // Its thread goes all the same, its ring closed: the kernel stops a device whose
-            // queue's server is gone, and the daemon's next start deletes it (`sweep`).
             log::error!("cladefsd: detaching ublk device {}: {errno}", self.id);
-            self.leave();
+            self.abandon();
         }
     }
 }
@@ -768,6 +1088,30 @@ enum Tag {
     Reading(u64),
     /// The kernel took its fetch back: no request comes for it.
     Gone,
+}
+
+/// What a tag's command completing says ([`completion`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Completion {
+    /// A request taken: its descriptor says what.
+    Request,
+    /// Its fetch taken back as the queue stops: no request comes for it.
+    Gone,
+    /// Refused, or taken back from a queue not stopping: the queue fails, as the kernel may hold a
+    /// request of its waiting for an answer that comes no more (hotbed review 507 #3210).
+    Failed(Errno),
+}
+
+/// What a tag's command (a fetch, or an answer and a fetch) completing with `result` says, its
+/// queue stopping or not.
+fn completion(result: i32, stopping: bool) -> Completion {
+    match result {
+        sys::IO_RES_OK => Completion::Request,
+        sys::IO_RES_ABORT if stopping => Completion::Gone,
+        ..0 => Completion::Failed(Errno::from_raw(result.saturating_neg())),
+        // Above 0 only with `UBLK_F_NEED_GET_DATA`, never asked.
+        _ => Completion::Failed(Errno::EPROTO),
+    }
 }
 
 /// The user data of the ring's poll of its eventfd: past every tag's.
@@ -801,21 +1145,7 @@ impl Queue {
         runtime: tokio::runtime::Handle,
         served: Arc<Served>,
     ) -> Result<(std::thread::JoinHandle<()>, Arc<Shared>), Errno> {
-        // Non-blocking: the ring polls it, and the queue reads it once woken, never waiting.
-        // SAFETY: A plain system call, whose descriptor is owned at once.
-        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if wake < 0 {
-            return Err(errno_of(&std::io::Error::last_os_error()));
-        }
-        // SAFETY: `wake` is a descriptor just made, owned by nothing else.
-        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
-        let shared = Arc::new(Shared {
-            done: Mutex::new(Vec::new()),
-            wake,
-            stopping: AtomicBool::new(false),
-            leaving: AtomicBool::new(false),
-            failed: AtomicI32::new(0),
-        });
+        let shared = Shared::new()?;
         let depth = info.queue_depth;
         let descriptors = Descriptors::map(&char_dev, depth)?;
         // Each tag's command and the eventfd's poll at once, at most.
@@ -896,13 +1226,17 @@ impl Queue {
                     tag => self.taken(tag as u16, result),
                 }
             }
+            // A command refused failed it: it leaves its ring, as one whose ring fails.
+            if self.shared.failed.load(Ordering::Acquire) != 0 {
+                break;
+            }
         }
         log::info!("cladefsd: ublk device {}'s queue left", self.id);
     }
 
-    /// Fails the queue, its ring failing with `errno`: said to its device
-    /// ([`mounted::Device::failed`]), which the daemon then mounts anew, and its reads aborted
-    /// (hotbed review 500 #3139); the kernel fails the requests it has as its thread goes.
+    /// Fails the queue, its ring failing with `errno`, or a command of its refused: said to its
+    /// device ([`mounted::Device::failed`]), which the daemon then mounts anew, and its reads
+    /// aborted (hotbed review 500 #3139); the kernel fails the requests it has as its thread goes.
     fn fail(&mut self, errno: Errno) {
         self.shared.failed.store(errno.raw().max(1), Ordering::Release);
         self.shared.stopping.store(true, Ordering::Release);
@@ -984,9 +1318,8 @@ impl Queue {
             log::warn!("cladefsd: ublk device {}'s eventfd: {}", self.id, Errno::from_raw(-result));
         }
         self.shared.woken();
-        let done = std::mem::take(
-            &mut *self.shared.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let done =
+            std::mem::take(&mut *self.shared.done.lock().unwrap_or_else(PoisonError::into_inner));
         for (tag, generation, read) in done {
             // A read aborted as the device stopped was answered then.
             if self.tags.get(usize::from(tag)) == Some(&Tag::Reading(generation)) {
@@ -1043,22 +1376,23 @@ impl Queue {
         }
     }
 
-    /// `tag`'s command completed with `result`: a request taken, or its fetch taken back.
+    /// `tag`'s command completed with `result` ([`completion`]): a request taken, its fetch taken
+    /// back, or the queue failed.
     fn taken(&mut self, tag: u16, result: i32) {
         if usize::from(tag) >= self.tags.len() {
             log::error!("cladefsd: ublk device {}: a completion of tag {tag}", self.id);
             return;
         }
-        match result {
-            sys::IO_RES_OK => self.request(tag),
-            sys::IO_RES_ABORT => self.tags[usize::from(tag)] = Tag::Gone,
-            _ => {
-                log::warn!(
-                    "cladefsd: ublk device {}: tag {tag}'s command failed: {}",
-                    self.id,
-                    Errno::from_raw(-result)
+        match completion(result, self.shared.stopping.load(Ordering::Acquire)) {
+            Completion::Request => self.request(tag),
+            Completion::Gone => self.tags[usize::from(tag)] = Tag::Gone,
+            Completion::Failed(errno) => {
+                log::error!(
+                    "cladefsd: ublk device {}: tag {tag}'s command failed: {errno}: its queue fails",
+                    self.id
                 );
                 self.tags[usize::from(tag)] = Tag::Gone;
+                self.fail(errno);
             }
         }
     }
@@ -1112,7 +1446,7 @@ impl Queue {
                     shared
                         .done
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(PoisonError::into_inner)
                         .push((tag, generation, read));
                     shared.wake();
                 });
@@ -1136,68 +1470,69 @@ impl Drop for Queue {
     }
 }
 
-/// Deletes the devices a cladefs daemon added ([`owner_flags`]) whose process is gone, as a daemon
-/// killed leaves them: what the kernel stopped, but keeps until deleted. Those of a process alive
-/// (this one's, another daemon's, one adding a device now) stay. Holds the host's devices
-/// meanwhile ([`exclusive`]); deletes without waiting for what has a device open still, a
-/// filesystem left mounted on it (hotbed review 500 #3135). `Err` if any it found couldn't be
-/// looked at or deleted, after trying every other. Blocks: called on a blocking thread.
-fn sweep() -> Result<usize, Errno> {
-    let control = open_control()?;
-    let _exclusive = exclusive(&control)?;
-    // The real host's sysfs, outside the simulation.
-    let entries = match std::fs::read_dir("/sys/class/ublk-char") {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => {
-            log::warn!("cladefsd: listing ublk devices: {err}");
-            return Err(errno_of(&err));
-        }
-    };
+/// Deletes through `kernel` the devices this daemon gave up undeleted ([`Leftovers`]), those still
+/// its own (the daemon of process `own`'s); then those a cladefs daemon added ([`owner_flags`])
+/// whose process is gone, by `alive`, as a daemon killed leaves them: what the kernel stopped, but
+/// keeps until deleted. Those of a process alive (this one's, another daemon's, one adding a device
+/// now) stay. Holds the host's devices meanwhile ([`exclusive`]); deletes without waiting for what
+/// has a device open still, a filesystem left mounted on it (hotbed review 500 #3135). How many it
+/// deleted; `Err` if any it found couldn't be looked at or deleted, after trying every other.
+/// Blocks: called on a blocking thread.
+fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Result<usize, Errno> {
+    let _exclusive = kernel.exclusive()?;
     let (mut swept, mut failed) = (0, None);
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                log::warn!("cladefsd: listing ublk devices: {err}");
-                failed = Some(errno_of(&err));
-                break;
+    for id in kernel.leftovers().ids() {
+        match inspect(kernel, id) {
+            Ok(info) if owner_of(info.ublksrv_flags) == Some(own) => match remove(kernel, id) {
+                Ok(()) => {
+                    kernel.leftovers().remove(id);
+                    swept += 1;
+                }
+                Err(errno) => {
+                    failed.get_or_insert(errno);
+                }
+            },
+            // Deleted since it was left, its ID another's now, or none's.
+            Ok(_) => kernel.leftovers().remove(id),
+            Err(errno) if gone(errno) => kernel.leftovers().remove(id),
+            Err(errno) => {
+                log::warn!("cladefsd: ublk device {id}'s info: {errno}");
+                failed.get_or_insert(errno);
             }
-        };
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_prefix("ublkc")) else { continue };
-        let Ok(id) = id.parse::<u32>() else { continue };
-        let info = match control::info(&control, id) {
+        }
+    }
+    for id in kernel.devices()? {
+        let info = match inspect(kernel, id) {
             Ok(info) => info,
-            // Gone since listed.
-            Err(errno) if errno == Errno::from_raw(libc::ENODEV) || errno == Errno::ENOENT => {
-                continue;
-            }
+            Err(errno) if gone(errno) => continue,
             Err(errno) => {
                 log::warn!("cladefsd: ublk device {id}'s info: {errno}");
                 failed.get_or_insert(errno);
                 continue;
             }
         };
-        let Some(owner) = orphaned(info.ublksrv_flags, alive) else { continue };
+        let Some(owner) = orphaned(info.ublksrv_flags, &alive) else { continue };
         log::warn!("cladefsd: deleting ublk device {id}, left by process {owner} gone");
-        // Stopped already, as the kernel stops a device whose server is gone; deleting it stops it
-        // too.
-        if let Err(errno) = control::stop(&control, id) {
-            log::warn!("cladefsd: stopping ublk device {id}: {errno}");
-        }
-        match control::delete(&control, id) {
+        match remove(kernel, id) {
             Ok(()) => swept += 1,
             Err(errno) => {
-                log::warn!("cladefsd: deleting ublk device {id}: {errno}");
                 failed.get_or_insert(errno);
             }
         }
     }
-    match failed {
-        None => Ok(swept),
-        Some(errno) => Err(errno),
+    failed.map_or(Ok(swept), Err)
+}
+
+/// Stops and deletes through `kernel` the device `id`, left: stopped already, as the kernel stops a
+/// device whose server is gone, and deleting stops it too.
+fn remove<K: Kernel>(kernel: &K, id: u32) -> Result<(), Errno> {
+    if let Err(errno) = kernel.stop(id) {
+        // Deleting it stops it all the same: what fails that is returned.
+        log::warn!("cladefsd: stopping ublk device {id}: {errno}");
     }
+    delete(kernel, id).inspect_err(|errno| {
+        log::warn!("cladefsd: deleting ublk device {id}: {errno}");
+    })
 }
 
 /// Whether the process `pid` is alive, in the host's processes: one never started (0) is not.
@@ -1209,36 +1544,4 @@ fn alive(pid: u32) -> bool {
     // SAFETY: A plain system call, sending no signal.
     let sent = unsafe { libc::kill(pid, 0) };
     sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A device a cladefs daemon added says so, and its process, from its adding on: never taken
-    /// for a daemon gone's while that daemon is alive, nor another server's device taken for one.
-    #[test]
-    fn only_devices_of_daemons_gone_are_orphans() {
-        let alive_pids = [1, 4242, u32::MAX];
-        let alive = |pid: u32| alive_pids.contains(&pid);
-        for pid in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
-            let flags = owner_flags(pid);
-            assert_eq!(owner_of(flags), Some(pid), "{pid}'s flags {flags:#x}");
-            assert_eq!(orphaned(flags, alive), (!alive(pid)).then_some(pid), "{pid}");
-        }
-        // Other servers' flags, cladefs's of before among them: never a daemon gone's.
-        for flags in [0, 1, u64::MAX, u64::from_le_bytes(*b"CLADEUBL"), u64::from(u32::MAX)] {
-            assert_eq!(orphaned(flags, |_| false), None, "{flags:#x}");
-        }
-        assert_eq!(orphaned((OWNER_TAG + 1) << 32, |_| false), None);
-    }
-
-    /// This process is alive; one never started (0), and pids past the kernel's, are not.
-    #[test]
-    fn alive_says_which_processes_are() {
-        assert!(alive(std::process::id()));
-        assert!(!alive(0));
-        assert!(!alive(u32::MAX));
-        assert!(!alive(i32::MAX as u32));
-    }
 }

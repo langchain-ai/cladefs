@@ -255,6 +255,10 @@ pub struct OpenCell {
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
+    /// Serializes `make_version` and `drop_versions` source-path bookkeeping (`versions_made`)
+    /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
+    /// Always acquired before `opening`.
+    versions_ops: CellRwLock<()>,
     /// cladefs: the window's latest changes, which a refused fault's log tells of the page it was
     /// on ([`OpenCell::refused`], TASK-44.12).
     changes: CellMutex<WindowChanges>,
@@ -281,6 +285,17 @@ pub struct OpenCell {
     /// (board 15829, review 469 #2971).
     #[cfg(test)]
     before_made_version: std::sync::Mutex<
+        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    >,
+    /// Test observation flag set in [`OpenCell::drop_versions`] only after `versions_ops` is
+    /// acquired and right before calling `uploader.drop_versions` (review 515 #3296).
+    #[cfg(test)]
+    drop_reached_uploader: std::sync::atomic::AtomicBool,
+    /// Test hook: if set, [`OpenCell::drop_versions`] signals `entered` and awaits `proceed` right
+    /// after arming its cancellation-safe cleanup guard and before awaiting `uploader.drop_versions`
+    /// (review 518 #3310).
+    #[cfg(test)]
+    before_drop_uploader: std::sync::Mutex<
         Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     >,
     /// cladefs: invoked once after all other fields of this open cell have dropped (board 8237,
@@ -2246,6 +2261,10 @@ impl OpenCell {
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
         let admitted = self.admit(Changing::Versions)?;
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        // Serialize version-source bookkeeping with `drop_versions` (board 15845) before taking
+        // `opening.write` inside `at_rest`, so a concurrent drop can never remove a version before
+        // `made_version_on` runs and resurrect its stale source record.
+        let _versions_ops = self.versions_ops.write(&self.halt).await?;
         // cladefs: count versions, commit, and update `VERSIONS_MADE` under `at_rest`'s `opening`
         // write lock so concurrent `MakeVersion` calls serialize both `MAX_VERSIONS` (board 5554)
         // and source-path bookkeeping without pruning a newer maker's record (board 15829,
@@ -2344,12 +2363,39 @@ impl OpenCell {
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
         let admitted = self.admit(Changing::Versions)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
-        let dropped = uploader.drop_versions(ids).await.map_err(upload_errno);
-        // cladefs: forgotten as made here, dropped or not: a drop that failed may have taken
-        // effect, and one that didn't is the caller's to retry, which needs no open cell made here
-        // (TASK-610).
-        host_cell::dropped_versions_on(&self.host, self.cell(), ids);
-        Ok(dropped?)
+        let _versions_ops = self.versions_ops.write(&self.halt).await?;
+        #[cfg(test)]
+        self.drop_reached_uploader.store(true, std::sync::atomic::Ordering::Release);
+        // cladefs: forgotten as made here, dropped, failed, or cancelled: a drop that failed or
+        // was cancelled mid-flight may already have suppressed or removed the version in the
+        // uploader, and one that didn't is the caller's to retry, which needs no open cell made
+        // here (TASK-610, review 515 #3299). Dropped before `_versions_ops`.
+        struct ForgetOnDrop<'a> {
+            host: &'a crate::Host,
+            cell: CellId,
+            ids: &'a BTreeSet<u64>,
+        }
+        impl Drop for ForgetOnDrop<'_> {
+            fn drop(&mut self) {
+                host_cell::dropped_versions_on(self.host, self.cell, self.ids);
+            }
+        }
+        let _forget = ForgetOnDrop { host: &self.host, cell: self.cell(), ids };
+        #[cfg(test)]
+        self.pause_before_drop_uploader().await;
+        uploader.drop_versions(ids).await.map_err(upload_errno)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn pause_before_drop_uploader(&self) {
+        let hook = self.before_drop_uploader.lock().unwrap().take();
+        if let Some((entered, proceed)) = hook {
+            // Test harness may drop receiver before waiting.
+            let _ = entered.send(());
+            // Test harness may cancel the future without sending `proceed`.
+            let _ = proceed.await;
+        }
     }
 
     /// cladefs: shares the version `id`, if `shared`, or no longer: forks of it into other tenants'

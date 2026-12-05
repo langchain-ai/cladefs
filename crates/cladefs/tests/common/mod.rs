@@ -28,12 +28,25 @@ pub fn cell_of(client: &cladefs::CellClient) -> cladefs::CellId {
 /// sandbox omits `/usr/sbin` and `/sbin` where `e2fsprogs` installs it (board 15907, review 503
 /// #3191).
 pub fn debugfs() -> std::path::PathBuf {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
         .chain(["/usr/sbin", "/sbin", "/usr/bin", "/bin"].into_iter().map(std::path::PathBuf::from))
         .map(|dir| dir.join("debugfs"))
-        .find(|path| path.is_file())
+        .find(|path| {
+            std::fs::metadata(path).is_ok_and(|meta| {
+                #[cfg(unix)]
+                {
+                    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    meta.is_file()
+                }
+            })
+        })
         .unwrap_or_else(|| std::path::PathBuf::from("debugfs"))
 }
 

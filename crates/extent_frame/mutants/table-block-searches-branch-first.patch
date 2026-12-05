@@ -1,0 +1,18 @@
+# TableFooter::block searches the block index branch-first ((cell, sequence)) over blocks sorted in
+# ExtentId's sequence-first order ((sequence, cell)), picking the wrong block in a multi-branch,
+# multi-block checkpoint table (TASK-481 / board 2304).
+# Killer: table::tests::table_lookup_across_multiple_branches_and_blocks
+--- a/crates/extent_frame/src/table.rs
++++ b/crates/extent_frame/src/table.rs
+@@ -273,7 +273,10 @@ impl TableFooter {
+     /// The block that holds `id`, if any does, searching the block index in [`ExtentId`]'s order
+     /// (sequence number first, then cell; TASK-481 / board 2304).
+     pub fn block(&self, id: ExtentId) -> Option<&Block> {
+-        let at = self.blocks.partition_point(|block| block.first <= id).checked_sub(1)?;
++        let at = self
++            .blocks
++            .partition_point(|block| (block.first.cell, block.first.sequence) <= (id.cell, id.sequence))
++            .checked_sub(1)?;
+         self.blocks.get(at)
+     }
+ 
