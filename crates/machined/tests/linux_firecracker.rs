@@ -201,6 +201,53 @@ async fn linux_api_validation_mtls_and_drain() {
             Code::FailedPrecondition,
         ),
         (
+            "unknown cpu_template",
+            create("a", proto::MachineSpec { cpu_template: "bogus".into(), ..boot("vmlinux") })
+                .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "wrong-arch cpu_template",
+            create(
+                "a",
+                proto::MachineSpec {
+                    cpu_template: if cfg!(target_arch = "x86_64") {
+                        "V1N1".into()
+                    } else {
+                        "x86-64-v3".into()
+                    },
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::FailedPrecondition,
+        ),
+        (
+            "portable cpu_template auto",
+            create(
+                "tpl-auto",
+                proto::MachineSpec { cpu_template: "auto".into(), ..boot("vmlinux") },
+            )
+            .await,
+            Code::Ok,
+        ),
+        (
+            "portable cpu_template baseline",
+            create(
+                "tpl-base",
+                proto::MachineSpec {
+                    cpu_template: if cfg!(target_arch = "x86_64") {
+                        "x86-64-v3".into()
+                    } else {
+                        "armv8.0".into()
+                    },
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::Ok,
+        ),
+        (
             "port forward",
             create(
                 "a",

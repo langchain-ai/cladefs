@@ -648,7 +648,9 @@ sleep 60
         stat_256g.capacity
     );
 
-    let boot1_b64 = b64_encode(b"#!/bin/sh\necho persisted-256g > /reboot_marker\nsync\necho BOOT1_OK\nsleep 60\n");
+    let boot1_b64 = b64_encode(
+        b"#!/bin/sh\necho persisted-256g > /reboot_marker\nsync\necho BOOT1_OK\nsleep 60\n",
+    );
     client
         .create_machine(proto::CreateMachineRequest {
             name: "fc-256g-boot1".into(),
@@ -683,8 +685,7 @@ sleep 60
         .await
         .unwrap();
 
-    let boot2_b64 =
-        b64_encode(b"#!/bin/sh\necho BOOT2_OK=$(cat /reboot_marker)\nsleep 60\n");
+    let boot2_b64 = b64_encode(b"#!/bin/sh\necho BOOT2_OK=$(cat /reboot_marker)\nsleep 60\n");
     client
         .create_machine(proto::CreateMachineRequest {
             name: "fc-256g-boot2".into(),
@@ -713,11 +714,183 @@ sleep 60
         .start_machine(proto::StartMachineRequest { name: "fc-256g-boot2".into() })
         .await
         .unwrap();
-    let boot2_console =
-        console_has(&mut client, "fc-256g-boot2", "BOOT2_OK=persisted-256g").await;
+    let boot2_console = console_has(&mut client, "fc-256g-boot2", "BOOT2_OK=persisted-256g").await;
     assert!(boot2_console.contains("BOOT2_OK=persisted-256g"), "{boot2_console}");
     client
         .delete_machine(proto::DeleteMachineRequest { name: "fc-256g-boot2".into(), force: true })
+        .await
+        .unwrap();
+
+    // Portable CPU template end-to-end: boot with `cpu_template: "auto"`, verify template-scoped
+    // cpu_fingerprint and masked guest CPU flags, snapshot -> restore, and verify restored machine
+    // preserves both `spec.cpu_template` and the template-scoped `cpu_fingerprint` for multi-hop
+    // cross-generation live migration.
+    let tpl_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: imported.tenant,
+            cell: imported.cell,
+            version: imported.version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tpl_mem_cell = cfs
+        .create_cell(CreateCellRequest {
+            tenant: 0,
+            capacity: 256 << 20,
+            kind: CellKind::Memory.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tpl_mem_sock = dir.path().join("tpl1.mem.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: tpl_mem_cell.tenant,
+        cell: tpl_mem_cell.cell,
+        socket: tpl_mem_sock.to_string_lossy().into_owned(),
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tpl_script = b64_encode(
+        br#"#!/bin/sh
+mount -t proc proc /proc 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+echo "CPU_FLAGS=$(grep -m1 '^flags' /proc/cpuinfo)"
+echo "PORTABLE_READY"
+i=0
+while true; do
+  i=$((i + 1))
+  echo "PORTABLE_TICK=$i"
+  sleep 1
+done
+"#,
+    );
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "fc-portable-1".into(),
+            spec: Some(proto::MachineSpec {
+                vcpus: 2,
+                memory_bytes: 256 << 20,
+                boot: Some(proto::Boot {
+                    kernel: "vmlinux".into(),
+                    initramfs: initramfs
+                        .as_ref()
+                        .map(|_| "initramfs.cpio".into())
+                        .unwrap_or_default(),
+                    command_line: format!(
+                        r#"init=/bin/sh -- -c "echo {tpl_script} | base64 -d | sh""#
+                    ),
+                }),
+                root: Some(proto::Cell { tenant: tpl_fork.tenant, cell: tpl_fork.cell }),
+                memory_backend_socket: tpl_mem_sock.to_string_lossy().into_owned(),
+                cpu_template: "auto".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let tpl_started = client
+        .start_machine(proto::StartMachineRequest { name: "fc-portable-1".into() })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    let expected_tpl = if cfg!(target_arch = "x86_64") { "x86-64-v3" } else { "armv8.0" };
+    assert!(
+        tpl_started.cpu_fingerprint.ends_with(&format!(":template={expected_tpl}")),
+        "expected template-scoped cpu_fingerprint ending with :template={expected_tpl}, got {:?}",
+        tpl_started.cpu_fingerprint
+    );
+    let tpl_console = console_has(&mut client, "fc-portable-1", "PORTABLE_TICK=1").await;
+    if cfg!(target_arch = "x86_64") {
+        let flags_line = tpl_console
+            .lines()
+            .find(|l| l.contains("CPU_FLAGS="))
+            .unwrap_or_else(|| panic!("missing CPU_FLAGS line:\n{tpl_console}"));
+        for required in ["avx2", "bmi1", "bmi2", "fma", "sse4_2", "popcnt"] {
+            assert!(
+                flags_line.split_whitespace().any(|f| f == required),
+                "expected {required} in guest flags: {flags_line}"
+            );
+        }
+        for masked in ["avx512f", "pcid", "invpcid", "la57", "erms", "svm", "pku", "umip", "xsaves"]
+        {
+            assert!(
+                !flags_line.split_whitespace().any(|f| f == masked),
+                "expected {masked} to be masked from guest flags: {flags_line}"
+            );
+        }
+    }
+    client
+        .pause_machine(proto::PauseMachineRequest { name: "fc-portable-1".into() })
+        .await
+        .unwrap();
+    let tpl_snap_path = dir.path().join("fc-portable.state");
+    let tpl_snap = client
+        .snapshot_machine(proto::SnapshotMachineRequest {
+            name: "fc-portable-1".into(),
+            snapshot_path: tpl_snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            for_migration: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(tpl_snap.cpu_fingerprint, tpl_started.cpu_fingerprint);
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-portable-1".into(), force: true })
+        .await
+        .unwrap();
+
+    let tpl_mem_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: tpl_snap.memory_tenant,
+            cell: tpl_snap.memory_cell,
+            version: tpl_snap.memory_version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tpl_restore_mem_sock = dir.path().join("tpl2.mem.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: tpl_mem_fork.tenant,
+        cell: tpl_mem_fork.cell,
+        socket: tpl_restore_mem_sock.to_string_lossy().into_owned(),
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tpl_restored = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-portable-2".into(),
+            snapshot_path: tpl_snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: tpl_restore_mem_sock.to_string_lossy().into_owned(),
+            root: None,
+            network: None,
+            vsock_listen_ports: vec![],
+            labels: Default::default(),
+            resume: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    assert_eq!(tpl_restored.cpu_fingerprint, tpl_started.cpu_fingerprint);
+    assert_eq!(tpl_restored.spec.unwrap().cpu_template, expected_tpl);
+    let _ = console_has(&mut client, "fc-portable-2", "PORTABLE_TICK=").await;
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-portable-2".into(), force: true })
         .await
         .unwrap();
 

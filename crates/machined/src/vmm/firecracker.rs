@@ -37,6 +37,7 @@ use tonic::{Code, Status};
 use crate::checks;
 use crate::proto;
 use crate::vmm::cgroup::VmCgroup;
+use crate::vmm::cpu_template::{self, CpuTemplate, FirecrackerCpuConfig, HostCpu};
 use crate::vmm::fc_http;
 use crate::vmm::jail::{self, CallerSocketGrant, JailSpawnPlan, VmJail};
 use crate::vmm::net_linux::LinuxNetwork;
@@ -87,46 +88,6 @@ pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from("/usr/local/bin/firecracker"))
 }
 
-/// Stable host CPU fingerprint on Linux (architecture + CPU vendor/family/model/stepping on x86_64
-/// or implementer/architecture/variant/part/revision on aarch64) used for snapshot restore
-/// compatibility checks. Fails hard if `/proc/cpuinfo` cannot be read or lacks required fields so
-/// mismatched CPUs never collapse onto a generic arch-only fingerprint.
-fn host_cpu_fingerprint() -> Result<String, Status> {
-    let arch = std::env::consts::ARCH;
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo")
-        .map_err(|e| Status::failed_precondition(format!("reading /proc/cpuinfo: {e}")))?;
-    let wanted: &[&str] = if cfg!(target_arch = "x86_64") {
-        &["vendor_id", "cpu family", "model", "stepping"]
-    } else if cfg!(target_arch = "aarch64") {
-        &["CPU implementer", "CPU architecture", "CPU variant", "CPU part", "CPU revision"]
-    } else {
-        return Err(Status::unimplemented(format!(
-            "unsupported Linux architecture {arch:?} for CPU fingerprinting"
-        )));
-    };
-    parse_cpu_fingerprint(arch, &cpuinfo, wanted)
-}
-
-fn parse_cpu_fingerprint(arch: &str, cpuinfo: &str, wanted: &[&str]) -> Result<String, Status> {
-    let mut parts = vec![format!("linux-{arch}")];
-    for key in wanted {
-        let val = cpuinfo
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                (k.trim() == *key).then(|| v.trim())
-            })
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                Status::failed_precondition(format!(
-                    "/proc/cpuinfo missing required CPU fingerprint field {key:?}"
-                ))
-            })?;
-        parts.push(format!("{}={val}", key.replace(' ', "_")));
-    }
-    Ok(parts.join(":"))
-}
-
 /// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`] without conflating distinct
 /// failure causes (e.g. host memory pressure `ENOMEM` vs disk I/O `EIO`).
 fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
@@ -147,6 +108,10 @@ fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotMeta {
     cpu_fingerprint: String,
+    /// Canonical portable CPU template name when the VM was booted with a portable template;
+    /// omitted for legacy/host-passthrough snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_template: Option<String>,
     root_tenant: u64,
     root_cell: u64,
     has_network: bool,
@@ -754,6 +719,9 @@ pub(crate) struct Vm {
     jail_run_dir: PathBuf,
     vsock_socket: PathBuf,
     cpu_fingerprint: String,
+    /// Canonical portable CPU template name (`None` for host passthrough), preserved across
+    /// snapshots and restores.
+    cpu_template: Option<String>,
     /// Root cell attached to this VM (recorded in snapshot metadata).
     root_cell: libcladefs::CellId,
     /// Whether this VM has a virtio-net interface (`eth0`).
@@ -777,7 +745,15 @@ impl Vm {
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
         let plan = checks::plan(&ctx.images, &spec)?;
-        let cpu_fingerprint = host_cpu_fingerprint()?;
+        let host_cpu = if plan.cpu_template == CpuTemplate::None {
+            HostCpu::probe_cpuinfo_only()?
+        } else {
+            HostCpu::probe_with_kvm()?
+        };
+        let resolved_cpu = host_cpu.resolve_and_check(plan.cpu_template)?;
+        let cpu_fingerprint = resolved_cpu.fingerprint;
+        let cpu_template_name = resolved_cpu.template_name;
+        let fc_cpu_config = resolved_cpu.fc_config;
         let root_cell = plan.root;
         let cell_cap = ctx
             .cladefs
@@ -996,19 +972,21 @@ impl Vm {
         let setup_res: Result<(), Status> = async {
             wait_for_socket(&api_sock, child.as_mut()).await?;
 
-            fc_http::request(
-                &api_sock,
-                "PUT",
-                "/machine-config",
-                Some(&json!({
-                    "vcpu_count": plan.vcpus,
-                    "mem_size_mib": mem_mib,
-                    "smt": false,
-                    "track_dirty_pages": false,
-                })),
-                API_TIMEOUT,
-            )
-            .await?;
+            let mut machine_cfg = json!({
+                "vcpu_count": plan.vcpus,
+                "mem_size_mib": mem_mib,
+                "smt": false,
+                "track_dirty_pages": false,
+            });
+            if let FirecrackerCpuConfig::Static(static_name) = fc_cpu_config {
+                machine_cfg["cpu_template"] = json!(static_name);
+            }
+            fc_http::request(&api_sock, "PUT", "/machine-config", Some(&machine_cfg), API_TIMEOUT)
+                .await?;
+            if let FirecrackerCpuConfig::Custom(custom_cfg) = &fc_cpu_config {
+                fc_http::request(&api_sock, "PUT", "/cpu-config", Some(custom_cfg), API_TIMEOUT)
+                    .await?;
+            }
 
             let mut boot_body = json!({
                 "kernel_image_path": jail::JAIL_KERNEL_PATH,
@@ -1137,6 +1115,7 @@ impl Vm {
             jail_run_dir,
             ctx.vsock_socket,
             cpu_fingerprint,
+            cpu_template_name,
             root_cell,
             has_network,
             caller_memory_backend,
@@ -1168,7 +1147,6 @@ impl Vm {
         }
 
         let snapshot_path = PathBuf::from(&restore.snapshot_path);
-        let host_fp = host_cpu_fingerprint()?;
         jail::require_isolation_privileges()?;
 
         let seq = NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1246,14 +1224,34 @@ impl Vm {
             return Err(err);
         }
 
-        if meta.cpu_fingerprint != host_fp {
-            cleanup.jail = Some(jail);
-            cleanup.finish(true).await;
-            return Err(Status::failed_precondition(format!(
-                "snapshot cpu_fingerprint {:?} does not match this host {:?}",
-                meta.cpu_fingerprint, host_fp
-            )));
-        }
+        let host_cpu_res = if cpu_template::is_template_snapshot(
+            &meta.cpu_fingerprint,
+            meta.cpu_template.as_deref(),
+        ) {
+            HostCpu::probe_with_kvm()
+        } else {
+            HostCpu::probe_cpuinfo_only()
+        };
+        let host_cpu = match host_cpu_res {
+            Ok(h) => h,
+            Err(err) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(err);
+            }
+        };
+        let restored_cpu_template = match cpu_template::validate_restore(
+            &host_cpu,
+            &meta.cpu_fingerprint,
+            meta.cpu_template.as_deref(),
+        ) {
+            Ok(tpl) => tpl,
+            Err(err) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(err);
+            }
+        };
         if meta.has_network != has_network {
             cleanup.jail = Some(jail);
             cleanup.finish(true).await;
@@ -1473,6 +1471,7 @@ impl Vm {
                 balloon: restored_cfg.balloon,
                 nested_virtualization: false,
                 memory_backend_socket: restore.memory_backend_socket,
+                cpu_template: restored_cpu_template.clone().unwrap_or_default(),
             })
         }
         .await;
@@ -1495,7 +1494,8 @@ impl Vm {
             fc_log,
             jail_run_dir,
             ctx.vsock_socket,
-            host_fp,
+            meta.cpu_fingerprint,
+            restored_cpu_template,
             root_cell,
             has_network,
             true,
@@ -1513,6 +1513,7 @@ impl Vm {
         jail_run_dir: PathBuf,
         vsock_socket: PathBuf,
         cpu_fingerprint: String,
+        cpu_template: Option<String>,
         root_cell: libcladefs::CellId,
         has_network: bool,
         caller_memory_backend: bool,
@@ -1575,6 +1576,7 @@ impl Vm {
             jail_run_dir,
             vsock_socket,
             cpu_fingerprint,
+            cpu_template,
             root_cell,
             has_network,
             caller_memory_backend,
@@ -1736,6 +1738,7 @@ impl Vm {
             parse_snapshot_persist_reply(&val)?;
 
         let cpu_fingerprint = self.cpu_fingerprint.clone();
+        let cpu_template = self.cpu_template.clone();
         let root_tenant = self.root_cell.tenant;
         let root_cell = self.root_cell.id;
         let has_network = self.has_network;
@@ -1759,8 +1762,14 @@ impl Vm {
                     scratch_state.display()
                 ))
             })?;
-            let meta =
-                SnapshotMeta { cpu_fingerprint, root_tenant, root_cell, has_network, state_sha256 };
+            let meta = SnapshotMeta {
+                cpu_fingerprint,
+                cpu_template,
+                root_tenant,
+                root_cell,
+                has_network,
+                state_sha256,
+            };
             let scratch_meta = scratch.path().join("meta.json");
             write_snapshot_meta_file(&scratch_meta, &meta_path, &meta)?;
             scratch.verify_same_dir()?;
@@ -2323,36 +2332,38 @@ mod tests {
 
     #[test]
     fn host_fingerprint_is_nonempty_and_stable() {
-        let a = host_cpu_fingerprint().unwrap();
-        let b = host_cpu_fingerprint().unwrap();
+        let a = HostCpu::probe_cpuinfo_only().unwrap().raw_fingerprint;
+        let b = HostCpu::probe_cpuinfo_only().unwrap().raw_fingerprint;
         assert!(!a.is_empty());
         assert_eq!(a, b);
     }
 
     #[test]
     fn parse_cpu_fingerprint_rejects_missing_or_empty_fields() {
-        let wanted = &["vendor_id", "cpu family", "model", "stepping"];
-        let ok = parse_cpu_fingerprint(
+        let ok = HostCpu::from_cpuinfo(
             "x86_64",
             "vendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t: 1\nstepping\t: 1\n",
-            wanted,
+            Default::default(),
         )
         .unwrap();
-        assert_eq!(ok, "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=1:stepping=1");
+        assert_eq!(
+            ok.raw_fingerprint,
+            "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=1:stepping=1"
+        );
 
         // Missing field fails hard instead of collapsing to generic arch-only fingerprint.
         assert_eq!(
-            parse_cpu_fingerprint("x86_64", "vendor_id : AuthenticAMD\n", wanted)
+            HostCpu::from_cpuinfo("x86_64", "vendor_id : AuthenticAMD\n", Default::default())
                 .unwrap_err()
                 .code(),
             Code::FailedPrecondition
         );
         // Empty field fails hard.
         assert_eq!(
-            parse_cpu_fingerprint(
+            HostCpu::from_cpuinfo(
                 "x86_64",
                 "vendor_id : \ncpu family : 25\nmodel : 1\nstepping : 1\n",
-                wanted,
+                Default::default(),
             )
             .unwrap_err()
             .code(),
@@ -2369,7 +2380,8 @@ mod tests {
         assert_eq!(digest.len(), 64);
 
         let meta = SnapshotMeta {
-            cpu_fingerprint: "linux-x86_64:vendor_id=AuthenticAMD".into(),
+            cpu_fingerprint: "linux-x86_64:vendor_id=AuthenticAMD:template=x86-64-v3".into(),
+            cpu_template: Some("x86-64-v3".into()),
             root_tenant: 7,
             root_cell: 42,
             has_network: true,
@@ -2378,13 +2390,26 @@ mod tests {
         write_snapshot_meta(&snap, &meta).unwrap();
         let loaded = read_snapshot_meta(&snap).unwrap();
         assert_eq!(loaded.cpu_fingerprint, meta.cpu_fingerprint);
+        assert_eq!(loaded.cpu_template.as_deref(), Some("x86-64-v3"));
         assert_eq!(loaded.root_tenant, 7);
         assert_eq!(loaded.root_cell, 42);
         assert!(loaded.has_network);
         assert_eq!(loaded.state_sha256, digest);
 
-        // Oversized metadata sidecar is refused without unbounded read.
+        // Legacy metadata sidecar without `cpu_template` still deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "cpu_fingerprint": "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2",
+            "root_tenant": 7,
+            "root_cell": 42,
+            "has_network": false,
+            "state_sha256": digest,
+        });
         let meta_path = snapshot_meta_path(&snap);
+        std::fs::write(&meta_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let loaded_legacy = read_snapshot_meta(&snap).unwrap();
+        assert_eq!(loaded_legacy.cpu_template, None);
+
+        // Oversized metadata sidecar is refused without unbounded read.
         std::fs::write(&meta_path, vec![b' '; (MAX_SNAPSHOT_META_BYTES as usize) + 128]).unwrap();
         assert_eq!(read_snapshot_meta(&snap).unwrap_err().code(), Code::FailedPrecondition);
 
@@ -2473,6 +2498,7 @@ mod tests {
         let digest1 = sha256_file_bounded(&st1, MAX_SNAPSHOT_STATE_BYTES).unwrap();
         let meta1 = SnapshotMeta {
             cpu_fingerprint: "linux-x86_64:vendor_id=AuthenticAMD".into(),
+            cpu_template: None,
             root_tenant: 0,
             root_cell: 1,
             has_network: false,

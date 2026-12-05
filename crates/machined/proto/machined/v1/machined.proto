@@ -129,6 +129,28 @@ message MachineSpec {
   // Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
   // machine's guest RAM. Empty uses anonymous host RAM.
   string memory_backend_socket = 11;
+  // Optional portable CPU template applied to the guest vCPUs (Linux Firecracker only; empty ""
+  // uses host passthrough, which binds snapshots strictly to the source host's exact CPU model).
+  //
+  // Supported values on Linux Firecracker:
+  // - "": host passthrough (default; snapshots require identical host family/model/stepping).
+  // - "auto": selects the recommended portable baseline for the host architecture ("x86-64-v3" on
+  //   x86_64; "armv8.0" on aarch64).
+  // - "x86-64-v3": portable x86-64-v3 custom CPU template (`PUT /cpu-config`) compatible across
+  //   same-vendor x86_64 CPU generations (e.g., AMD Zen+ family 23 <-> Zen 2/3/4 family 25 <->
+  //   Zen 5 family 26, and Intel Haswell+).
+  // - "x86-64-v2": conservative portable x86-64-v2 custom CPU template (`PUT /cpu-config`) masking
+  //   AVX/AVX2/FMA/BMI1/BMI2 in addition to newer extensions.
+  // - "armv8.0": portable ARMv8.0-A custom CPU template (`PUT /cpu-config` on Linux aarch64).
+  // - "T2A", "T2CL", "T2S", "T2", "C3", "V1N1": Firecracker built-in static templates (note:
+  //   upstream Firecracker restricts static x86_64 templates to specific AWS EC2 CPU models).
+  //
+  // When a portable template is active, `Machine.cpu_fingerprint` and
+  // `SnapshotMachineResponse.cpu_fingerprint` record a template-scoped fingerprint
+  // (`linux-x86_64:vendor_id=<vendor>:template=<canonical_name>` on x86_64;
+  // `linux-aarch64:template=<canonical_name>` on aarch64), and `RestoreMachine` accepts any target
+  // host that supports that template instead of requiring identical host family/model/stepping.
+  string cpu_template = 12;
 }
 
 // A Linux kernel and how it boots.
@@ -213,9 +235,14 @@ message Machine {
   // The process its VM runs in while it runs, a helper of machined's own (one per machine, its
   // child, which ends with it): 0 while it doesn't run.
   uint32 pid = 5;
-  // The host Apple Silicon CPU fingerprint (lowercase hex SHA-256 of `hvf-arm64:<brand>`) while
-  // the machine has a live helper process; empty when created or stopped. Snapshots require a
-  // matching fingerprint on the target host.
+  // The machine's CPU compatibility fingerprint while it has a live VM/helper process; empty when
+  // created or stopped. For host passthrough, this is the exact host CPU fingerprint
+  // (`linux-x86_64:vendor_id=...:cpu_family=...:model=...:stepping=...`,
+  // `linux-aarch64:CPU_implementer=...`, or lowercase hex SHA-256 of `hvf-arm64:<brand>` on macOS).
+  // When booted with a portable `cpu_template`, this is template-scoped
+  // (`linux-x86_64:vendor_id=<vendor>:template=<canonical_name>` or
+  // `linux-aarch64:template=<canonical_name>`) and `RestoreMachine` accepts any target host that
+  // supports that template.
   string cpu_fingerprint = 6;
 }
 
@@ -398,7 +425,8 @@ message SnapshotMachineResponse {
   uint64 memory_version = 3;
   // True if the memory cell was still ephemeral when persisted.
   bool memory_ephemeral = 4;
-  // The host CPU fingerprint recorded in the snapshot.
+  // The CPU compatibility fingerprint recorded in the snapshot (exact host fingerprint for host
+  // passthrough, or template-scoped fingerprint when booted with a portable `cpu_template`).
   string cpu_fingerprint = 5;
 }
 
