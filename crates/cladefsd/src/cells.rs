@@ -103,7 +103,7 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
 }
 
 /// Holds the cell at `path` for `daemon`, which no connection opens meanwhile.
-async fn hold(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
+pub(super) async fn hold(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
     hold_within(daemon, path, CLOSING_WAIT).await
 }
 

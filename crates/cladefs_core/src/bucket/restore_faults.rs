@@ -387,8 +387,28 @@ impl Hosts {
         if told || handle.exists() && leftover == Leftover::Opened && opened().await.is_ok() {
             self.children.lock().unwrap().push((child, handle.clone()));
         } else if handle.exists() {
+            let unmade = local_cell::upload::blocking(|| {
+                local_cell::unmade_marked_host_on(crate::Host::process().local(), &handle)
+            })
+            .unwrap_or_else(|err| panic!("{case}: checking unmade state: {err}"));
+            let has_identity_or_unmade = handle.join(local_cell::DESCRIPTION).exists()
+                || handle.join("store.deleted").exists()
+                || unmade;
             let deleted = OpenCell::delete(&handle, Some(&self.bucket)).await;
-            assert_eq!(deleted.map_err(|err| err.to_string()), Ok(()), "{case}: deleting it");
+            if has_identity_or_unmade {
+                assert_eq!(deleted.map_err(|err| err.to_string()), Ok(()), "{case}: deleting it");
+            } else {
+                // Board 15630 / board 15760 / board 15940: a crash after `create_cell_dir_inode`
+                // and before `UNMADE` or `store` were written leaves an empty unmarked directory;
+                // `OpenCell::delete` removes it locally and reports `ENOENT`
+                // (`LocalRemovedMissingMetadata`).
+                assert_eq!(
+                    deleted.as_ref().err().and_then(|err| err.errno()),
+                    Some(Errno::ENOENT),
+                    "{case}: deleting empty pre-store directory must report ENOENT: {deleted:?}"
+                );
+            }
+            assert!(!handle.exists(), "{case}: it is there still");
         }
         // What the dead host had going, after what was done with what it left.
         self.gated[host].land_late();

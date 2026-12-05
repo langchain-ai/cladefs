@@ -1880,6 +1880,13 @@ struct RangeFlight {
     ticket: u64,
 }
 
+/// An in-flight part or coalesced range GET skipped during a `fetch_ahead_range` scan or claim so
+/// the caller awaits its completion before declaring coverage complete (board 15968).
+enum SkippedInFlight {
+    Range { part: u64, done: futures::future::Shared<oneshot::Receiver<()>> },
+    Part { part: u64, flight: Flight<FetchedPart> },
+}
+
 /// The GETs of parts that reads wait for, the reads of a host's fetchers, each until its last
 /// reader leaves it, together with active coalesced range-hydration parts sharing the same lock.
 #[derive(Default)]
@@ -2570,134 +2577,192 @@ impl<B: Bucket> Fetcher<B> {
             return Ok(Hydrated::default());
         }
         let mut total = Hydrated::default();
-        let mut peer_parts: Vec<(u64, Arc<dyn Peer>)> = Vec::new();
-        let mut local_missing: Vec<(u64, extent_frame::Stored)> = Vec::new();
-        for part in parts.start..end {
-            if cache.holds(key, part) {
-                continue;
-            }
-            let opened = tail.part(key, part)?;
-            // If stored bytes are already resident in `PartMemory` RAM (verified against this
-            // tail's `Stored` descriptor), write them straight to disk `PartCache` with zero
-            // bucket/peer GETs (review 372 #2218, review 492 #3096).
-            if let Some(stored_bytes) = self.shared.recent_stored(key, part, opened.stored) {
-                let cache = cache.clone();
-                let key_owned = key.to_owned();
-                let bytes_len = stored_bytes.len() as u64;
-                let stored_meta = opened.stored;
-                let raw_tail = tail.raw.clone();
-                if blocking(move || {
-                    cache.keep_part_verified(
-                        &key_owned,
-                        part,
-                        &stored_bytes,
-                        &stored_meta,
-                        &raw_tail,
-                    )
-                })
-                .unwrap_or(false)
-                {
-                    total.parts += 1;
-                    total.bytes += bytes_len;
+        let max_span = MAX_COALESCED_BYTES.min(self.shared.budgets.of(key).limits().bytes);
+        const MAX_ALIGN_GAP: u64 = 4096;
+        const MAX_OVERLAP_PASSES: usize = 8;
+        let mut remaining: Vec<u64> = (parts.start..end).collect();
+        for _pass in 0..MAX_OVERLAP_PASSES {
+            let mut peer_parts = Vec::new();
+            let mut local_missing: Vec<(u64, extent_frame::Stored)> = Vec::new();
+            let mut skipped: Vec<SkippedInFlight> = Vec::new();
+            for part in remaining {
+                if cache.holds(key, part) {
+                    continue;
                 }
-                continue;
-            }
-            if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
-                peer_parts.push((part, owner));
-            } else {
-                // Skip parts already being fetched by an in-flight part or coalesced range flight
-                // (review 372 #2226, board 15915).
-                let in_part_flight = {
-                    let parts = self.shared.memory.parts.lock().unwrap();
-                    parts.flights.contains_key(&(key.to_owned(), part, false))
-                        || parts.flights.contains_key(&(key.to_owned(), part, true))
-                        || parts.range_parts.contains_key(&(key.to_owned(), part))
-                };
-                if !in_part_flight {
-                    local_missing.push((part, opened.stored));
-                }
-            }
-        }
-        // 1. Fetch peer-owned parts from their rendezvous owners (`PartCacheOnly`).
-        for (part, owner) in peer_parts {
-            let stored_len = tail.part(key, part)?.stored.len;
-            let (flight, new, _, _reading) = self.join_kind(
-                key,
-                part,
-                &tail,
-                Priority::Ahead,
-                Some(owner),
-                false,
-                false,
-                false,
-            )?;
-            match land(flight).await? {
-                FetchedPart::Data(_, source) => {
-                    if new && cache.holds(key, part) {
+                let opened = tail.part(key, part)?;
+                // If stored bytes are already resident in `PartMemory` RAM (verified against this
+                // tail's `Stored` descriptor), write them straight to disk `PartCache` with zero
+                // bucket/peer GETs (review 372 #2218, review 492 #3096).
+                if let Some(stored_bytes) = self.shared.recent_stored(key, part, opened.stored) {
+                    let cache = cache.clone();
+                    let key_owned = key.to_owned();
+                    let bytes_len = stored_bytes.len() as u64;
+                    let stored_meta = opened.stored;
+                    let raw_tail = tail.raw.clone();
+                    if blocking(move || {
+                        cache.keep_part_verified(
+                            &key_owned,
+                            part,
+                            &stored_bytes,
+                            &stored_meta,
+                            &raw_tail,
+                        )
+                    })
+                    .unwrap_or(false)
+                    {
                         total.parts += 1;
-                        total.bytes += stored_len;
-                        if source == Source::Peer {
-                            total.peer_parts += 1;
-                            total.peer_bytes += stored_len;
-                        } else if source == Source::Bucket {
-                            total.gets += 1;
+                        total.bytes += bytes_len;
+                    }
+                    continue;
+                }
+                if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
+                    peer_parts.push((part, owner));
+                } else {
+                    // Track parts already being fetched by an in-flight part or coalesced range
+                    // flight so we avoid duplicate GETs while still awaiting coverage before
+                    // declaring success (review 372 #2226, board 15915, board 15968).
+                    let active = {
+                        let parts = self.shared.memory.parts.lock().unwrap();
+                        if let Some(entry) = parts.range_parts.get(&(key.to_owned(), part)) {
+                            Some(SkippedInFlight::Range { part, done: entry.done.clone() })
+                        } else if let Some(w) = parts
+                            .flights
+                            .get(&(key.to_owned(), part, false))
+                            .or_else(|| parts.flights.get(&(key.to_owned(), part, true)))
+                        {
+                            Some(SkippedInFlight::Part { part, flight: w.flight.clone() })
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(wait) = active {
+                        skipped.push(wait);
+                    } else {
+                        local_missing.push((part, opened.stored));
                     }
                 }
-                FetchedPart::Gone => return Ok(total),
             }
-        }
-        // 2. Group contiguous missing non-peer parts into coalesced bounded range GETs.
-        //    `extent_frame` aligns each stored part to a 4 KiB block boundary for hole-punching
-        //    in `PartCache`, so adjacent parts may have up to 4095 bytes of alignment padding
-        //    between `prev_stored.offset + prev_stored.len` and `next_stored.offset`.
-        //    Multi-part runs atomically claim their parts in `memory.parts.range_parts` inside
-        //    `fetch_coalesced_run` so overlapping range calls and foreground demand readers
-        //    coalesce without duplicate bucket GETs (review 372 #2226, board 15915).
-        const MAX_ALIGN_GAP: u64 = 4096;
-        let mut idx = 0;
-        while idx < local_missing.len() {
-            let run_start_offset = local_missing[idx].1.offset;
-            let mut run_end = idx + 1;
-            while run_end < local_missing.len() {
-                let (prev_part, prev_stored) = local_missing[run_end - 1];
-                let (next_part, next_stored) = local_missing[run_end];
-                let prev_end = prev_stored.offset.saturating_add(prev_stored.len);
-                let next_end = next_stored.offset.saturating_add(next_stored.len);
-                let contiguous = next_part == prev_part + 1
-                    && next_stored.offset >= prev_end
-                    && next_stored.offset - prev_end <= MAX_ALIGN_GAP;
-                let fits = next_end.saturating_sub(run_start_offset) <= MAX_COALESCED_BYTES;
-                if contiguous && fits {
-                    run_end += 1;
-                } else {
-                    break;
-                }
-            }
-            let run = &local_missing[idx..run_end];
-            if run.len() == 1 {
-                let (part, stored) = run[0];
-                let (flight, new, _, _reading) =
-                    self.join_kind(key, part, &tail, Priority::Ahead, None, false, false, false)?;
+            // 1. Fetch peer-owned parts from their rendezvous owners (`PartCacheOnly`).
+            for (part, owner) in peer_parts {
+                let stored_len = tail.part(key, part)?.stored.len;
+                let (flight, new, _, _reading) = self.join_kind(
+                    key,
+                    part,
+                    &tail,
+                    Priority::Ahead,
+                    Some(owner),
+                    false,
+                    false,
+                    false,
+                )?;
                 match land(flight).await? {
                     FetchedPart::Data(_, source) => {
                         if new && cache.holds(key, part) {
                             total.parts += 1;
-                            total.bytes += stored.len;
-                            if source == Source::Bucket {
+                            total.bytes += stored_len;
+                            if source == Source::Peer {
+                                total.peer_parts += 1;
+                                total.peer_bytes += stored_len;
+                            } else if source == Source::Bucket {
                                 total.gets += 1;
                             }
                         }
                     }
                     FetchedPart::Gone => return Ok(total),
                 }
-            } else {
-                let hydrated = self.shared.fetch_coalesced_run(key, run, &tail.raw).await?;
-                total.parts += hydrated.parts;
-                total.bytes += hydrated.bytes;
-                total.gets += hydrated.gets;
             }
-            idx = run_end;
+            // 2. Group contiguous missing non-peer parts into coalesced bounded range GETs.
+            //    `extent_frame` aligns each stored part to a 4 KiB block boundary for hole-punching
+            //    in `PartCache`, so adjacent parts may have up to 4095 bytes of alignment padding
+            //    between `prev_stored.offset + prev_stored.len` and `next_stored.offset`.
+            //    Grouping is bounded by both `MAX_COALESCED_BYTES` and `budget.limits().bytes`
+            //    (board 15969, review 515 #3302).
+            let mut idx = 0;
+            while idx < local_missing.len() {
+                let run_start_offset = local_missing[idx].1.offset;
+                let mut run_end = idx + 1;
+                while run_end < local_missing.len() {
+                    let (prev_part, prev_stored) = local_missing[run_end - 1];
+                    let (next_part, next_stored) = local_missing[run_end];
+                    let prev_end = prev_stored.offset.saturating_add(prev_stored.len);
+                    let next_end = next_stored.offset.saturating_add(next_stored.len);
+                    let contiguous = next_part == prev_part + 1
+                        && next_stored.offset >= prev_end
+                        && next_stored.offset - prev_end <= MAX_ALIGN_GAP;
+                    let fits = next_end.saturating_sub(run_start_offset) <= max_span;
+                    if contiguous && fits {
+                        run_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let run = &local_missing[idx..run_end];
+                if run.len() == 1 {
+                    let (part, stored) = run[0];
+                    let (flight, new, _, _reading) = self.join_kind(
+                        key,
+                        part,
+                        &tail,
+                        Priority::Ahead,
+                        None,
+                        false,
+                        false,
+                        false,
+                    )?;
+                    match land(flight).await? {
+                        FetchedPart::Data(_, source) => {
+                            if new && cache.holds(key, part) {
+                                total.parts += 1;
+                                total.bytes += stored.len;
+                                if source == Source::Bucket {
+                                    total.gets += 1;
+                                }
+                            }
+                        }
+                        FetchedPart::Gone => return Ok(total),
+                    }
+                } else {
+                    let (hydrated, run_skipped) =
+                        self.shared.fetch_coalesced_run_tracking(key, run, &tail.raw).await?;
+                    total.parts += hydrated.parts;
+                    total.bytes += hydrated.bytes;
+                    total.gets += hydrated.gets;
+                    skipped.extend(run_skipped);
+                }
+                idx = run_end;
+            }
+            if skipped.is_empty() {
+                break;
+            }
+            // 3. Await any overlapping in-flight fetches observed during scanning or claiming,
+            //    then re-check only parts still absent from `PartCache` (e.g. if an overlapping
+            //    flight was cancelled or failed) without double-counting parts hydrated by peers
+            //    or other flights (board 15968, review 515 #3301).
+            let mut next_remaining = Vec::with_capacity(skipped.len());
+            for wait in skipped {
+                match wait {
+                    SkippedInFlight::Range { part, done } => {
+                        // A cancelled sender (`Err(Canceled)`) means the overlapping range GET
+                        // ended without completing; re-checking `part` on the next pass fetches it.
+                        let _ = done.await;
+                        next_remaining.push(part);
+                    }
+                    SkippedInFlight::Part { part, flight } => match land(flight).await {
+                        Ok(FetchedPart::Gone) => return Ok(total),
+                        Ok(FetchedPart::Data(..)) => next_remaining.push(part),
+                        // An overlapping part flight error is retried on our next pass if still
+                        // absent from PartCache.
+                        Err(_) => next_remaining.push(part),
+                    },
+                }
+            }
+            next_remaining.sort_unstable();
+            next_remaining.dedup();
+            next_remaining.retain(|&part| !cache.holds(key, part));
+            if next_remaining.is_empty() {
+                break;
+            }
+            remaining = next_remaining;
         }
         Ok(total)
     }
@@ -3937,13 +4002,26 @@ impl<B: Bucket> Fetching<B> {
     /// `memory.parts.range_parts` with a cancellable budget ticket and completion signal so
     /// overlapping range calls and foreground demand reads coalesce onto the in-flight range GET
     /// without issuing duplicate bucket GETs (board 15915).
+    #[cfg(test)]
     async fn fetch_coalesced_run(
         &self,
         key: &str,
         run: &[(u64, extent_frame::Stored)],
         tail: &object::Tail,
     ) -> Result<Hydrated, Error> {
-        let Some(cache) = &self.cache else { return Ok(Hydrated::default()) };
+        let (hydrated, _) = self.fetch_coalesced_run_tracking(key, run, tail).await?;
+        Ok(hydrated)
+    }
+
+    async fn fetch_coalesced_run_tracking(
+        &self,
+        key: &str,
+        run: &[(u64, extent_frame::Stored)],
+        tail: &object::Tail,
+    ) -> Result<(Hydrated, Vec<SkippedInFlight>), Error> {
+        let Some(cache) = &self.cache else {
+            return Ok((Hydrated::default(), Vec::new()));
+        };
         struct RangeRunGuard<'a> {
             parts: &'a Mutex<Parts>,
             claimed: Vec<(String, u64)>,
@@ -3969,32 +4047,46 @@ impl<B: Bucket> Fetching<B> {
         }
         let budget = self.budgets.of(key);
         let mut total = Hydrated::default();
+        let mut skipped = Vec::new();
         let mut cursor = 0usize;
         while cursor < run.len() {
-            // Review 515 #3293: claim only maximal contiguous unclaimed sub-runs under
-            // `memory.parts` so an already-cached or already-claimed interior part splits the
-            // HTTP range GET instead of transferring that interior part twice.
+            // Review 515 #3293 / review 518 #3308 / board 15968: claim only maximal contiguous
+            // unclaimed sub-runs under `memory.parts`, classifying each candidate once and
+            // recording any active in-flight handles for parts skipped due to concurrent claims.
             let next_claim = {
                 let mut parts = self.memory.parts.lock().unwrap();
-                let is_unclaimed = |parts: &Parts, part: u64| {
-                    !cache.holds(key, part)
-                        && !parts.flights.contains_key(&(key.to_owned(), part, false))
-                        && !parts.flights.contains_key(&(key.to_owned(), part, true))
-                        && !parts.range_parts.contains_key(&(key.to_owned(), part))
+                let classify = |parts: &Parts, part: u64| -> Option<Option<SkippedInFlight>> {
+                    if cache.holds(key, part) {
+                        Some(None)
+                    } else if let Some(entry) = parts.range_parts.get(&(key.to_owned(), part)) {
+                        Some(Some(SkippedInFlight::Range { part, done: entry.done.clone() }))
+                    } else if let Some(w) = parts
+                        .flights
+                        .get(&(key.to_owned(), part, false))
+                        .or_else(|| parts.flights.get(&(key.to_owned(), part, true)))
+                    {
+                        Some(Some(SkippedInFlight::Part { part, flight: w.flight.clone() }))
+                    } else {
+                        None
+                    }
                 };
                 let mut claimed_run = Vec::new();
-                // Classify each candidate once so a concurrent cache fill cannot cause a second
-                // check on the same candidate to return an empty sub-run and stop the scan before
-                // later unclaimed parts (review 518 #3308).
                 while cursor < run.len() {
                     let item = run[cursor];
                     cursor += 1;
-                    if is_unclaimed(&parts, item.0) {
+                    if let Some(maybe_wait) = classify(&parts, item.0) {
+                        if let Some(wait) = maybe_wait {
+                            skipped.push(wait);
+                        }
+                    } else {
                         claimed_run.push(item);
                         while cursor < run.len() {
                             let next = run[cursor];
                             cursor += 1;
-                            if !is_unclaimed(&parts, next.0) {
+                            if let Some(maybe_wait) = classify(&parts, next.0) {
+                                if let Some(wait) = maybe_wait {
+                                    skipped.push(wait);
+                                }
                                 break;
                             }
                             claimed_run.push(next);
@@ -4012,7 +4104,11 @@ impl<B: Bucket> Fetching<B> {
                         Error::Corrupt(format!("{key}: coalesced range end overflows u64"))
                     })?;
                     let span_bytes = end.saturating_sub(start);
-                    let reserve = span_bytes.max(PART).min(budget.limits().bytes);
+                    // Account the full span against the bucket budget (using Budget's
+                    // oversized-single-request semantics if a span exceeds `budget.limits().bytes`)
+                    // rather than clamping and under-accounting the actual transfer (board 15969,
+                    // review 515 #3302).
+                    let reserve = span_bytes.max(PART);
                     let (ticket, given) = budget.enter(Priority::Ahead, reserve);
                     let (done_tx, done_rx) = oneshot::channel();
                     let done = done_rx.shared();
@@ -4045,7 +4141,7 @@ impl<B: Bucket> Fetching<B> {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
                     drop(slot);
-                    return Ok(total);
+                    return Ok((total, Vec::new()));
                 }
                 Err(bucket::Unread::Past(_)) => {
                     drop(slot);
@@ -4095,7 +4191,7 @@ impl<B: Bucket> Fetching<B> {
             total.bytes += bytes_kept;
             total.gets += 1;
         }
-        Ok(total)
+        Ok((total, skipped))
     }
 
     /// The stored bytes of part `part` of the object at `key`, stored as `stored` says, fetched by
@@ -7698,5 +7794,232 @@ mod tests {
             expected_total_bytes,
             "coalesced range GET bytes must not re-transfer interior parts 1..=3"
         );
+    }
+
+    /// Board 15968 (review 515 #3301): an overlapping `fetch_ahead_range` call must wait for an
+    /// already-in-flight range GET to finish before returning (preserving zero double-counting when
+    /// it succeeds), and must recover and fetch the missing parts if the original range GET is
+    /// cancelled mid-flight.
+    #[test]
+    fn overlapping_range_hydration_waits_for_in_flight_range_and_recovers_on_cancel() {
+        let mut raw = vec![0u8; (3 * PART) as usize];
+        let mut x = 0x6161_1234_9abc_def1u64;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 56) as u8;
+        }
+        let contents =
+            layout::Contents { extents: vec![(EXTENT, 0, 3 * PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj = extent_frame::framed_keyed(
+            &raw,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Encrypted),
+        );
+
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Case A: first range GET completes -> overlapping caller stays Pending until completion,
+        // then returns `parts == 0, gets == 0` with full cache coverage.
+        {
+            let bucket = holding(obj.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+
+            let mut first = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            for _ in 0..8 {
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                if mem.parts.lock().unwrap().range_parts.contains_key(&(KEY.to_owned(), 0)) {
+                    break;
+                }
+                bucket.complete(0, Fault::None);
+            }
+            assert_eq!(bucket.waiting(), 1);
+
+            let mut second = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            assert!(
+                second.as_mut().poll(&mut cx).is_pending(),
+                "overlapping range hydration must wait while first range GET is in flight"
+            );
+            assert_eq!(bucket.waiting(), 1, "overlapping caller must not issue a duplicate GET");
+
+            bucket.complete(0, Fault::None);
+            let res1 = match first.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("first range hydration should complete"),
+            };
+            assert_eq!(res1.parts, 3);
+            assert_eq!(res1.gets, 1);
+
+            let res2 = match second.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("second range hydration should complete after first lands"),
+            };
+            assert_eq!(res2.parts, 0, "second caller must not double-count parts");
+            assert_eq!(res2.gets, 0, "second caller must not issue duplicate GETs");
+            assert!(cache.holds_all(KEY), "cache must cover all parts when second caller returns");
+        }
+
+        // Case B: first range GET is cancelled/dropped mid-flight -> waiting caller wakes,
+        // re-checks PartCache, issues its own GET, and hydrates all 3 parts.
+        {
+            let bucket = holding(obj);
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+
+            let mut first = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            for _ in 0..8 {
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                if mem.parts.lock().unwrap().range_parts.contains_key(&(KEY.to_owned(), 0)) {
+                    break;
+                }
+                bucket.complete(0, Fault::None);
+            }
+            assert_eq!(bucket.waiting(), 1);
+
+            let mut second = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+
+            // Cancel the first range hydration mid-flight.
+            drop(first);
+            assert!(
+                second.as_mut().poll(&mut cx).is_pending(),
+                "second caller must issue its own range GET after first is cancelled"
+            );
+            // Complete the stale cancelled bucket request (0) and second caller's range GET (0).
+            while bucket.waiting() > 0 {
+                bucket.complete(0, Fault::None);
+            }
+            let res2 = match second.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("second caller should complete after its range GET lands"),
+            };
+            assert_eq!(res2.parts, 3);
+            assert_eq!(res2.gets, 1);
+            assert!(
+                cache.holds_all(KEY),
+                "second caller must hydrate all parts after cancellation"
+            );
+        }
+    }
+
+    /// Board 15969 (review 515 #3302): `fetch_ahead_range` bounds coalesced range grouping by
+    /// `budget.limits().bytes`, and `fetch_coalesced_run` reserves the full span bytes rather than
+    /// clamping to `budget.limits().bytes`.
+    #[test]
+    fn coalesced_range_respects_budget_byte_limit_and_reserves_full_span() {
+        let mut raw = vec![0u8; (4 * PART) as usize];
+        let mut x = 0x7171_1234_9abc_def1u64;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 56) as u8;
+        }
+        let contents =
+            layout::Contents { extents: vec![(EXTENT, 0, 4 * PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj = extent_frame::framed_keyed(
+            &raw,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Encrypted),
+        );
+
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. With a 2.5 MiB byte budget, a 4-part (4 MiB) contiguous object must split into at
+        //    least 2 bounded range GETs instead of issuing one 4 MiB GET exceeding the budget.
+        {
+            let bucket = holding(obj.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let small_budget =
+                Budgets::from(Budget::new(Limits { requests: 4, bytes: 2 * PART + (PART / 2) }));
+            let fetcher =
+                Fetcher::new(bucket.clone(), small_budget, mem.clone(), Some(cache.clone()));
+            let mut ahead = Box::pin(fetcher.fetch_ahead_range(KEY, 0..4));
+            let res = loop {
+                match ahead.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => break res.unwrap(),
+                    Poll::Pending => {
+                        assert!(bucket.waiting() > 0, "expected bucket GET");
+                        bucket.complete(0, Fault::None);
+                    }
+                }
+            };
+            assert_eq!(res.parts, 4);
+            assert!(
+                res.gets >= 2,
+                "4 MiB object under 2.5 MiB budget must split into >= 2 GETs, got {}",
+                res.gets
+            );
+            assert!(cache.holds_all(KEY));
+        }
+
+        // 2. Calling `fetch_coalesced_run` directly with a 3-part (~3 MiB) span under a 1 MiB
+        //    budget must reserve the full span bytes (not clamped to 1 MiB).
+        {
+            let bucket = holding(obj);
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let budget = Budget::new(Limits { requests: 4, bytes: PART });
+            let fetcher = Fetcher::new(
+                bucket.clone(),
+                Budgets::from(budget.clone()),
+                mem.clone(),
+                Some(cache.clone()),
+            );
+            // Prime tail cache via a single-part range fetch of part 3.
+            let mut prime = Box::pin(fetcher.fetch_ahead_range(KEY, 3..4));
+            loop {
+                match prime.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        res.unwrap();
+                        break;
+                    }
+                    Poll::Pending => bucket.complete(0, Fault::None),
+                }
+            }
+            let tail = mem.tails.lock().unwrap().ready(KEY).expect("tail cached");
+            let three: Vec<(u64, extent_frame::Stored)> =
+                (0..3u64).map(|p| (p, tail.part(KEY, p).unwrap().stored)).collect();
+            let expected_span =
+                (three[2].1.offset + three[2].1.len).saturating_sub(three[0].1.offset);
+            assert!(expected_span > PART);
+
+            let mut run_fut = Box::pin(fetcher.shared.fetch_coalesced_run(KEY, &three, &tail.raw));
+            assert!(run_fut.as_mut().poll(&mut cx).is_pending());
+            let (reqs, bytes) = in_flight(&budget);
+            assert_eq!(reqs, 1);
+            assert_eq!(
+                bytes, expected_span,
+                "oversized coalesced GET must reserve full span bytes ({expected_span}), not clamp to budget.limits().bytes ({PART})"
+            );
+            bucket.complete(0, Fault::None);
+            let res = match run_fut.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("run_fut should complete"),
+            };
+            assert_eq!(res.parts, 3);
+            assert_eq!(in_flight(&budget), (0, 0));
+        }
     }
 }

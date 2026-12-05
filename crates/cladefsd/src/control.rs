@@ -1011,6 +1011,11 @@ async fn commit_staged(
     staging: PathBuf,
 ) -> Result<PathBuf, Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
+    let expected_final_path = crate::disks::DiskPool::cell_path(&disk, made);
+    // Hold the destination cell path across publication and metadata relocation so no concurrent
+    // open/version-drop/delete can race between `rename`, clearing `UNMADE`, and updating
+    // `versions_made` / upload intervals (board 15967, review 515 #3300).
+    let _held = cells::hold(daemon, &expected_final_path).await.map_err(status)?;
     let staging_for_commit = staging.clone();
     match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
         .await
@@ -1033,13 +1038,25 @@ async fn commit_staged(
             .await
             .map_err(status)?;
             cells::move_upload_interval(daemon, &staging, &final_path);
+            cladefs_core::host_cell::move_version_source_on(
+                &daemon.host,
+                made,
+                &staging,
+                &final_path,
+            );
             Ok(final_path)
         }
         Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
             // The atomic rename already published `final_path` before parent-dir `sync_dir`
-            // failed: migrate the upload interval override directly without probing disk again
-            // (review 342 #2049, review 344 #2057).
+            // failed: migrate the upload interval override and any recorded version source path
+            // directly without probing disk again (review 342 #2049, review 344 #2057, board 15967).
             cells::move_upload_interval(daemon, &staging, &final_path);
+            cladefs_core::host_cell::move_version_source_on(
+                &daemon.host,
+                made,
+                &staging,
+                &final_path,
+            );
             Err(status(errno))
         }
         Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
@@ -1102,11 +1119,7 @@ async fn import_disk(
             return Err(cell_status(err));
         }
     };
-    let final_path = commit_staged(daemon, disk, made, staging).await?;
-    if let Some(ver) = version {
-        let named = std::collections::BTreeSet::from([ver]);
-        cladefs_core::host_cell::made_version_on(&daemon.host, made, ver, &final_path, &named);
-    }
+    let _final_path = commit_staged(daemon, disk, made, staging).await?;
     Ok((made, version))
 }
 
@@ -1431,17 +1444,7 @@ impl Cladefsd for Control {
                 return Err(cell_status(err));
             }
         };
-        let final_path = commit_staged(&self.daemon, disk, made, staging).await?;
-        if let Some(ver) = version {
-            let named = std::collections::BTreeSet::from([ver]);
-            cladefs_core::host_cell::made_version_on(
-                &self.daemon.host,
-                made,
-                ver,
-                &final_path,
-                &named,
-            );
-        }
+        let _final_path = commit_staged(&self.daemon, disk, made, staging).await?;
         Ok(Response::new(ImportMemoryResponse {
             tenant: made.tenant,
             cell: made.id,

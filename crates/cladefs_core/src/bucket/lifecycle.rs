@@ -678,6 +678,11 @@ async fn bucket_lifecycle_by_phase() {
 /// cladefs: since TASK-702.2 the host's first open of a fork of the version reads its tenant's read
 /// evidence of it behind the open, a listing of none here, waited for: 2 in 2; the second's, the
 /// evidence read once for both, 1 in 1.
+///
+/// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
+/// checkpoint GET without a LIST and `finish_fork` reuses the already-confirmed `AtVersion`
+/// checkpoint without re-probing, tightening cold copy-open to 2 in 2 and cold/warm fork to 4 in 4
+/// (board 15940).
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_ask_the_bucket_what_the_protocol_needs() {
     let (objects, mut run) = recorded(memory(), 64, Duration::from_millis(5));
@@ -703,10 +708,10 @@ async fn restores_ask_the_bucket_what_the_protocol_needs() {
     assert_eq!(
         costs,
         [
-            ("cold copy-open", (4, 4)),
-            ("cold fork", (6, 6)),
+            ("cold copy-open", (2, 2)),
+            ("cold fork", (4, 4)),
             ("cold fork-open", (3, 3)),
-            ("warm fork", (6, 6)),
+            ("warm fork", (4, 4)),
             ("warm fork-open", (2, 2)),
         ]
     );
