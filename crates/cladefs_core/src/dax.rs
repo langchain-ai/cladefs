@@ -1299,29 +1299,35 @@ impl Window {
                 ResolveStep::Compose { slices } => {
                     // Board 11685: keep all composed-page `pread`, allocation, and `pwrite` work
                     // outside `Window::state` so concurrent faults and evictions are not blocked.
-                    let (buf, deps, arena) = match read_composed_slices(&slices, self.arena)? {
-                        Some(composed) => composed,
-                        None => match assemble_composed_slices(&slices, self.arena).await {
-                            Ok((composed, slice_waited)) => {
+                    // Apply the same stale-plan reconciliation to both the resident fast path and
+                    // the page-in slow path (hotbed review 596 #3792).
+                    let composed = match read_composed_slices(&slices, self.arena) {
+                        Ok(Some(composed)) => Ok(composed),
+                        Ok(None) => assemble_composed_slices(&slices, self.arena).await.map(
+                            |(composed, slice_waited)| {
                                 waited |= slice_waited;
                                 composed
+                            },
+                        ),
+                        Err(err) => Err(err),
+                    };
+                    let (buf, deps, arena) = match composed {
+                        Ok(composed) => composed,
+                        Err(err) => {
+                            let state = self.state.with(Mutex::lock);
+                            if state.has_pte(offset) {
+                                return Ok(waited);
                             }
-                            Err(err) => {
-                                let state = self.state.with(Mutex::lock);
-                                if state.has_pte(offset) {
-                                    return Ok(waited);
-                                }
-                                let same = matches!(
-                                    self.host_page_plan(&state, offset),
-                                    HostPagePlan::Composed(ref now)
-                                        if same_compose_slices(&slices, now)
-                                );
-                                if !same {
-                                    continue;
-                                }
-                                return Err(err);
+                            let same = matches!(
+                                self.host_page_plan(&state, offset),
+                                HostPagePlan::Composed(ref now)
+                                    if same_compose_slices(&slices, now)
+                            );
+                            if !same {
+                                continue;
                             }
-                        },
+                            return Err(err);
+                        }
                     };
                     let slab = match self.slabs.alloc(arena, 1, crate::slabs::Wait::No) {
                         Ok(slab) => slab,

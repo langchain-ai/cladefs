@@ -268,19 +268,9 @@ fn macos_dax_disk_window_retry_and_concurrent_race() {
     }
 }
 
-/// Board 16110 (Hotbed board 16094): on macOS `F_DAX` + `F_DISK`, when `BlockDevice::flush()`
-/// compacts a sparse extent `E0` (copying an unmodified live block 0 to `E_new`) and reclaims
-/// dying extents once `DYING_KEPT` is reached, `flush_dax_disk_with_capacity` must remap live
-/// `DaxWindow` ranges BEFORE `OpenCell::free(E0)` runs. Otherwise `OpenCell::free(E0)` calls
-/// `Dax::map_zeros_over_extent(E0)`, which eagerly maps `zeros_phys` into `HvfSecondStage` over
-/// unmodified (`Unit::Named`) live blocks — causing silent all-zero reads (XFS `EUCLEAN`) with no
-/// subsequent fault.
 #[cfg(target_os = "macos")]
-#[test]
-fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
-    use crate::client::CellClient;
-    use bucket_cell::cell::Kind;
-    use cladefs_core::Access;
+mod macos_stage2_helpers {
+    use cladefs_core::extent_requests::protocol as doc4;
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
@@ -288,29 +278,30 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
     use zerocopy::{FromBytes as _, IntoBytes as _};
 
     /// Models HVF stage-2 mappings in host memory: records every live 4 KiB unit's `(host_ptr,
-    /// writable)` mapping so the test reads bytes straight from stage-2 without faulting when
-    /// mapped (exposing any silent `zeros_phys` remap), and asserts that the protected unmodified
-    /// sentinel block is NEVER mapped to all-zero bytes at any instant during `map()`.
-    struct LiveGuestMemory {
+    /// writable)` mapping so tests read bytes straight from stage-2 without faulting when mapped
+    /// (exposing any silent `zeros_phys` remap), and tracks `(total_maps, zero_maps)` per watched
+    /// sentinel offset.
+    pub(super) struct LiveGuestMemory {
         unit: u64,
-        sentinel_offset: u64,
-        sentinel_maps: std::sync::atomic::AtomicUsize,
-        sentinel_zero_maps: std::sync::atomic::AtomicUsize,
+        watched: Mutex<BTreeMap<u64, (usize, usize)>>,
         units: Mutex<BTreeMap<u64, (usize, bool)>>,
     }
 
     impl LiveGuestMemory {
-        fn new(unit: u64, sentinel_offset: u64) -> Self {
-            Self {
-                unit,
-                sentinel_offset,
-                sentinel_maps: std::sync::atomic::AtomicUsize::new(0),
-                sentinel_zero_maps: std::sync::atomic::AtomicUsize::new(0),
-                units: Mutex::new(BTreeMap::new()),
-            }
+        pub(super) fn new(unit: u64, watched_offsets: &[u64]) -> Self {
+            let watched = watched_offsets.iter().map(|&off| (off, (0, 0))).collect();
+            Self { unit, watched: Mutex::new(watched), units: Mutex::new(BTreeMap::new()) }
         }
 
-        fn read_if_mapped(&self, offset: u64) -> Option<Vec<u8>> {
+        pub(super) fn maps(&self, offset: u64) -> usize {
+            self.watched.lock().unwrap().get(&offset).copied().unwrap_or((0, 0)).0
+        }
+
+        pub(super) fn zero_maps(&self, offset: u64) -> usize {
+            self.watched.lock().unwrap().get(&offset).copied().unwrap_or((0, 0)).1
+        }
+
+        pub(super) fn read_if_mapped(&self, offset: u64) -> Option<Vec<u8>> {
             let guard = self.units.lock().unwrap();
             let &(ptr, _) = guard.get(&offset)?;
             // SAFETY: `HvfSecondStage` keeps every mapped `HostRun` / `PrivateMemory` alive until
@@ -319,7 +310,7 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
             Some(slice.to_vec())
         }
 
-        fn write_mapped(&self, offset: u64, data: &[u8]) {
+        pub(super) fn write_mapped(&self, offset: u64, data: &[u8]) {
             assert_eq!(data.len(), self.unit as usize);
             let guard = self.units.lock().unwrap();
             let &(ptr, writable) = guard.get(&offset).expect("unit must be mapped writable");
@@ -339,34 +330,52 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
             len: u64,
             write: bool,
         ) -> std::io::Result<()> {
-            let mut guard = self.units.lock().unwrap();
+            let mut units = self.units.lock().unwrap();
+            let mut watched = self.watched.lock().unwrap();
             for delta in (0..len).step_by(self.unit as usize) {
                 let unit_off = offset + delta;
                 let ptr = host.as_ptr() as usize + delta as usize;
-                if unit_off == self.sentinel_offset {
-                    self.sentinel_maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some((maps, zero_maps)) = watched.get_mut(&unit_off) {
+                    *maps += 1;
                     // SAFETY: Caller promises `[host, host + len)` is readable.
                     let slice =
                         unsafe { std::slice::from_raw_parts(ptr as *const u8, self.unit as usize) };
                     if slice.iter().all(|&b| b == 0) {
-                        self.sentinel_zero_maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        *zero_maps += 1;
                     }
                 }
-                guard.insert(unit_off, (ptr, write));
+                units.insert(unit_off, (ptr, write));
             }
             Ok(())
         }
 
         fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
-            let mut guard = self.units.lock().unwrap();
+            let mut units = self.units.lock().unwrap();
             for delta in (0..len).step_by(self.unit as usize) {
-                guard.remove(&(offset + delta));
+                units.remove(&(offset + delta));
             }
             Ok(())
         }
     }
 
-    fn send_disk_commit(stream: &mut UnixStream) {
+    fn send_disk_request(stream: &mut UnixStream, req: &[u8], label: &str) {
+        let resp_len = size_of::<doc4::Response>();
+        let head = doc4::StreamRequest {
+            tag: 1u64.to_le(),
+            readable: (req.len() as u32).to_le(),
+            writable: (resp_len as u32).to_le(),
+        };
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(req).unwrap();
+        let mut reply = doc4::StreamReply::default();
+        stream.read_exact(reply.as_mut_bytes()).unwrap();
+        let mut written = vec![0u8; u32::from_le(reply.written) as usize];
+        stream.read_exact(&mut written).unwrap();
+        let response = doc4::Response::read_from_bytes(&written).unwrap();
+        assert_eq!(u32::from_le(response.status), 0, "{label} failed");
+    }
+
+    pub(super) fn send_disk_commit(stream: &mut UnixStream) {
         let header = doc4::RequestHeader {
             type_: doc4::VIRTIO_EXTENT_T_COMMIT.to_le(),
             flags: 0,
@@ -375,21 +384,32 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
         let args = doc4::CommitArgs::default();
         let mut req = header.as_bytes().to_vec();
         req.extend_from_slice(args.as_bytes());
-        let resp_len = size_of::<doc4::Response>();
-        let head = doc4::StreamRequest {
-            tag: 1u64.to_le(),
-            readable: (req.len() as u32).to_le(),
-            writable: (resp_len as u32).to_le(),
-        };
-        stream.write_all(head.as_bytes()).unwrap();
-        stream.write_all(&req).unwrap();
-        let mut reply = doc4::StreamReply::default();
-        stream.read_exact(reply.as_mut_bytes()).unwrap();
-        let mut written = vec![0u8; u32::from_le(reply.written) as usize];
-        stream.read_exact(&mut written).unwrap();
-        let response = doc4::Response::read_from_bytes(&written).unwrap();
-        assert_eq!(u32::from_le(response.status), 0, "F_DISK COMMIT failed");
+        send_disk_request(stream, &req, "F_DISK COMMIT");
     }
+
+    pub(super) fn send_disk_discard(stream: &mut UnixStream, window_offset: u64, len: u64) {
+        let header =
+            doc4::RequestHeader { type_: doc4::VIRTIO_EXTENT_T_UNMAP.to_le(), flags: 0, unique: 8 };
+        let args = doc4::UnmapArgs { window_offset: window_offset.to_le(), len: len.to_le() };
+        let mut req = header.as_bytes().to_vec();
+        req.extend_from_slice(args.as_bytes());
+        send_disk_request(stream, &req, "F_DISK UNMAP/DISCARD");
+    }
+}
+
+/// Board 16110 (Hotbed board 16094, review 596 #3796): on macOS `F_DAX` + `F_DISK`, when
+/// `BlockDevice::flush()` compacts a sparse tree extent `E0` OR checkpoints a delta-journal extent
+/// `E_journal` and reclaims dying extents once `DYING_KEPT` is reached,
+/// `flush_dax_disk_with_capacity` must remap live `DaxWindow` ranges BEFORE `OpenCell::free` runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
+    use crate::client::CellClient;
+    use bucket_cell::cell::Kind;
+    use cladefs_core::Access;
+    use macos_stage2_helpers::{LiveGuestMemory, send_disk_commit};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
 
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -398,20 +418,30 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
     let window_size: u64 = 4 << 20;
     let padded_cap = cladefs_core::memory::disk_cell_capacity(logical_size);
     let cell_path = dir.path().join("compact-disk");
+    let journal_off: u64 = 1 << 20;
 
-    // Seed a disk cell with a 16-block extent `E0` where block 0 is an unmodified sentinel
-    // (simulating an XFS V5 inode/directory block) and blocks 1..16 will be overwritten so `E0`
-    // drops to 1/16 live (< 1/8 `sparse_denom`) and gets compacted + freed.
+    // 1. Tree-backed sentinel at offset 0 inside a 16-block extent `E0`; overwriting blocks 1..16
+    //    drops `E0` to 1/16 live (< 1/8 `sparse_denom`) so `E0` is compacted + freed.
     let mut sentinel = vec![0u8; unit as usize];
     for (i, b) in sentinel.iter_mut().enumerate() {
         *b = ((i % 251) as u8).wrapping_add(1);
     }
     sentinel[..4].copy_from_slice(b"XFSB");
 
+    // 2. Delta-journal-backed sentinel at `1 MiB` written in a subsequent small flush without
+    //    resize/discard so `pages::try_journal` stores it in a v3 delta-journal extent `E_journal`
+    //    that gets checkpointed + reclaimed during the test's commit loop (hotbed review 596 #3796).
+    let mut journal_sentinel = vec![0u8; unit as usize];
+    for (i, b) in journal_sentinel.iter_mut().enumerate() {
+        *b = ((i % 239) as u8).wrapping_add(7);
+    }
+    journal_sentinel[..4].copy_from_slice(b"XFSJ");
+
     {
         let daemon = crate::Daemon::process();
         let cell_path = cell_path.clone();
         let sentinel_init = sentinel.clone();
+        let journal_init = journal_sentinel.clone();
         daemon.block_on(async move {
             crate::cells::create(
                 daemon,
@@ -443,6 +473,9 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
                 initial[..unit as usize].copy_from_slice(&sentinel_init);
                 blocks.write(0, &initial).unwrap();
                 blocks.flush().unwrap();
+                // Separate small flush (no resize/discard): lands in v3 delta journal.
+                blocks.write(journal_off, &journal_init).unwrap();
+                blocks.flush().unwrap();
             })
             .await
             .unwrap();
@@ -456,7 +489,7 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
         super::serve_connection(server, super::default_tenant().unwrap())
     });
     let client = CellClient::over(stream, &cell_path, crate::client::Opening::Existing).unwrap();
-    let guest_mem = Arc::new(LiveGuestMemory::new(unit, 0));
+    let guest_mem = Arc::new(LiveGuestMemory::new(unit, &[0, journal_off]));
     let stage = client
         .create_dax_window_in_guest(
             window_size,
@@ -498,20 +531,24 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
         guest_mem.write_mapped(offset, &vec![byte; unit as usize]);
     };
 
-    // 1. Read block 0 (unmodified `Unit::Named` in `E0`).
-    assert_eq!(guest_read(0), sentinel, "initial read of block 0");
+    // 1. Read both sentinels (unmodified `Unit::Named`: tree-backed `E0` and journal-backed `E_journal`).
+    assert_eq!(guest_read(0), sentinel, "initial read of tree-backed block 0");
+    assert_eq!(
+        guest_read(journal_off),
+        journal_sentinel,
+        "initial read of journal-backed block at 1 MiB"
+    );
 
     // 2. Overwrite blocks 1..16 (leaving only block 0 live in `E0`: 1/16 < 1/8) and commit,
-    //    then drive enough commits on a scratch block so `E0` is compacted AND `reclaim.dying`
-    //    reaches `DYING_KEPT` (64) and calls `OpenCell::free(E0)`.
+    //    then drive enough commits on a scratch block so `E0` is compacted, `E_journal` is
+    //    checkpointed, and `reclaim.dying` reaches `DYING_KEPT` (64) freeing both.
     for blk in 1..16u64 {
         guest_write(blk * unit, 0x22);
     }
     send_disk_commit(&mut guest_stream);
     assert_eq!(guest_read(0), sentinel, "block 0 after making E0 sparse");
+    assert_eq!(guest_read(journal_off), journal_sentinel, "journal sentinel after first commit");
 
-    // Each commit with a dirty scratch page at 2 MiB + 0 advances `reclaim.dying` (both
-    // delta-journal checkpoints and radix-tree nodes), guaranteeing `E0` is compacted AND freed.
     let scratch_off = 2 << 20;
     for round in 0..90u32 {
         let byte = ((round % 250) + 1) as u8;
@@ -526,19 +563,183 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
         assert_eq!(
             guest_read(0),
             sentinel,
-            "block 0 corrupted (read zeros/wrong bytes) after commit round {round}"
+            "tree-backed block 0 corrupted (read zeros/wrong bytes) after commit round {round}"
+        );
+        assert_eq!(
+            guest_read(journal_off),
+            journal_sentinel,
+            "journal-backed block at 1 MiB corrupted (read zeros/wrong bytes) after commit round {round}"
         );
     }
 
     assert_eq!(
-        guest_mem.sentinel_zero_maps.load(std::sync::atomic::Ordering::SeqCst),
+        guest_mem.zero_maps(0),
         0,
-        "live unmodified block 0 was mapped to all-zero bytes during compaction/reclaim"
+        "live unmodified tree-backed block 0 was mapped to all-zero bytes during compaction/reclaim"
     );
     assert!(
-        guest_mem.sentinel_maps.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "expected block 0 to be remapped when its original sparse extent E0 became dying and was reclaimed"
+        guest_mem.maps(0) >= 2,
+        "expected tree-backed block 0 to be remapped when E0 became dying and was reclaimed"
     );
+    assert_eq!(
+        guest_mem.zero_maps(journal_off),
+        0,
+        "live unmodified journal-backed block was mapped to all-zero bytes during checkpoint/reclaim"
+    );
+    assert!(
+        guest_mem.maps(journal_off) >= 2,
+        "expected journal-backed block to be remapped when E_journal was checkpointed and reclaimed"
+    );
+
+    drop(guest_stream);
+    drop(stage);
+    drop(client);
+    served.join().unwrap();
+}
+
+/// Hotbed review 596 #3790: on Apple Silicon (16 KiB host pages, 4 KiB blocks), discarding one
+/// 4 KiB block in a cold (unpopulated) 2 MiB chunk must NOT map `zeros_phys` over the whole 16 KiB
+/// host page and silently zero-out adjacent live unmodified sibling blocks.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dax_disk_cold_discard_preserves_live_sibling_blocks() {
+    use crate::client::CellClient;
+    use bucket_cell::cell::Kind;
+    use cladefs_core::Access;
+    use macos_stage2_helpers::{LiveGuestMemory, send_disk_commit, send_disk_discard};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let unit = cladefs_core::dax::map_unit();
+    let logical_size: u64 = 4 << 20;
+    let window_size: u64 = 4 << 20;
+    let padded_cap = cladefs_core::memory::disk_cell_capacity(logical_size);
+    let cell_path = dir.path().join("cold-discard-disk");
+
+    // Block 0 (offset 0) will be discarded while chunk 0 is completely cold; sibling block 1
+    // (offset `unit`, inside the same 16 KiB host page) holds live unmodified metadata.
+    let mut sibling = vec![0u8; unit as usize];
+    for (i, b) in sibling.iter_mut().enumerate() {
+        *b = ((i % 251) as u8).wrapping_add(3);
+    }
+    sibling[..4].copy_from_slice(b"XFSB");
+
+    {
+        let daemon = crate::Daemon::process();
+        let cell_path = cell_path.clone();
+        let sibling_init = sibling.clone();
+        daemon.block_on(async move {
+            crate::cells::create(
+                daemon,
+                cell_path.clone(),
+                padded_cap,
+                cladefs_core::CellId { tenant: 0, id: 0 },
+                (None, Kind::Disk, None, None, true),
+            )
+            .await
+            .unwrap();
+            let open = Arc::new(
+                cladefs_core::OpenCell::open_with(
+                    &cell_path,
+                    cladefs_core::Opening::here_on(daemon.host.clone()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+            let open_bg = Arc::clone(&open);
+            tokio::task::spawn_blocking(move || {
+                let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
+                let blocks = block_device::BlockDevice::open(
+                    storage_device::DeviceHolder::new(dev),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .unwrap();
+                blocks.resize(logical_size).unwrap();
+                let mut page0 = vec![0x55u8; (4 * unit) as usize];
+                page0[unit as usize..(2 * unit) as usize].copy_from_slice(&sibling_init);
+                blocks.write(0, &page0).unwrap();
+                blocks.flush().unwrap();
+            })
+            .await
+            .unwrap();
+            cladefs_core::open_cell::release(open).await;
+        });
+    }
+
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || {
+        super::serve_connection(server, super::default_tenant().unwrap())
+    });
+    let client = CellClient::over(stream, &cell_path, crate::client::Opening::Existing).unwrap();
+    let guest_mem = Arc::new(LiveGuestMemory::new(unit, &[unit]));
+    let stage = client
+        .create_dax_window_in_guest(
+            window_size,
+            Arc::clone(&guest_mem) as Arc<dyn cladefs_core::dax::hvf::GuestMemory>,
+            512,
+        )
+        .unwrap();
+    let sock_path = dir.path().join("cold-discard.sock");
+    let bound = UnixListener::bind(&sock_path).unwrap();
+    let token = *b"discard-dax-tok1";
+    client
+        .guest_stream_with_dax_window(
+            false,
+            false,
+            token,
+            None,
+            true,
+            false,
+            window_size,
+            bound.as_fd(),
+        )
+        .unwrap();
+    drop(bound);
+
+    let mut guest_stream = UnixStream::connect(&sock_path).unwrap();
+    guest_stream.write_all(&token).unwrap();
+
+    let guest_read = |offset: u64| -> Vec<u8> {
+        if let Some(bytes) = guest_mem.read_if_mapped(offset) {
+            return bytes;
+        }
+        stage.fault(offset, Access::Read).unwrap();
+        guest_mem.read_if_mapped(offset).expect("mapped after read fault")
+    };
+    let guest_write = |offset: u64, byte: u8| {
+        stage.fault(offset, Access::Write).unwrap();
+        guest_mem.write_mapped(offset, &vec![byte; unit as usize]);
+    };
+
+    // 1. Chunk 0 is completely cold: discard block 0 (`0..unit`). Sibling block 1 must NOT be
+    //    mapped to zeros in stage-2.
+    send_disk_discard(&mut guest_stream, 0, unit);
+    assert_eq!(
+        guest_mem.zero_maps(unit),
+        0,
+        "cold discard of block 0 mapped zeros over live sibling block 1 in the same 16 KiB page"
+    );
+    assert_eq!(
+        guest_read(unit),
+        sibling,
+        "sibling block 1 must return live committed bytes after cold discard of block 0"
+    );
+    assert_eq!(guest_read(0), vec![0u8; unit as usize], "discarded block 0 must read as zeros");
+
+    // 2. Now chunk 0 is populated: dirty block 2 (offset `2*unit`), discard block 2, and verify
+    //    discard drops the private copy to zeros while keeping sibling block 1 intact.
+    guest_write(2 * unit, 0xEE);
+    assert_eq!(guest_read(2 * unit), vec![0xEEu8; unit as usize]);
+    send_disk_discard(&mut guest_stream, 2 * unit, unit);
+    assert_eq!(guest_read(2 * unit), vec![0u8; unit as usize]);
+    assert_eq!(guest_read(unit), sibling);
+    send_disk_commit(&mut guest_stream);
+    assert_eq!(guest_read(0), vec![0u8; unit as usize]);
+    assert_eq!(guest_read(unit), sibling);
+    assert_eq!(guest_read(2 * unit), vec![0u8; unit as usize]);
+    assert_eq!(guest_mem.zero_maps(unit), 0);
 
     drop(guest_stream);
     drop(stage);

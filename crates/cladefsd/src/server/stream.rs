@@ -2542,7 +2542,7 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     async fn flush_dax_disk(&self, disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
-        self.flush_dax_disk_with_capacity(disk, open_cell, None).await
+        self.flush_dax_disk_with_capacity(disk, open_cell, None, None).await
     }
 
     #[cfg(target_os = "macos")]
@@ -2601,6 +2601,7 @@ impl Connection {
         &self,
         disk: &mut DaxDisk,
         open_cell: &OpenCell,
+        committed_size: Option<u64>,
         capacity: Option<u64>,
     ) -> Result<(), Errno> {
         let freed_before = open_cell.window_freed_seq();
@@ -2622,6 +2623,13 @@ impl Connection {
             return Err(Errno::EIO);
         }
         disk.pending_discards.clear();
+        // Record the committed disk size immediately after `flush_with_capacity` succeeds so a
+        // subsequent remap error cannot leave `disk.size` behind the durably committed root and
+        // allow a later resize to shrink it (hotbed review 596 #3791).
+        if let Some(size) = committed_size {
+            disk.size = size;
+            self.stream_disk_size.store(size, Ordering::Release);
+        }
         let dying = disk.blocks.ready_dying_extents();
         if !dying.is_empty() {
             let ranges = open_cell.mapped_ranges_of_extents(&dying)?;
@@ -2632,14 +2640,17 @@ impl Connection {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             disk.blocks.reclaim_deferred_dying(&cancel);
             // Defense in depth: every mapping of `dying` was remapped before `reclaim_deferred_dying`
-            // ran, so `OpenCell::free` should never hit a live window mapping. If it ever did,
-            // actively remap every mapped chunk immediately rather than merely clearing
-            // `mapped_chunks` (since `zeros_phys` would already be mapped in `HvfSecondStage`).
+            // ran, so `OpenCell::free` must never hit a live window mapping. If this invariant is
+            // ever violated, mark the disk failed (an already-privatized zero page cannot be
+            // repaired by `Private::Keep` and a partial repair failure must not leave zero
+            // mappings silently active; hotbed review 596 #3793), attempt best-effort refresh of
+            // mapped chunks, and fail hard with `EIO`.
             if open_cell.window_freed_seq() != freed_before {
                 log::error!(
-                    "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; refreshing all \
-                     mapped chunks"
+                    "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; marking disk \
+                     failed and refreshing mapped chunks"
                 );
+                disk.failed = true;
                 const CHUNK: u64 = 2 << 20;
                 let chunk_ranges: Vec<std::ops::Range<u64>> = disk
                     .mapped_chunks
@@ -2649,7 +2660,14 @@ impl Connection {
                         (mapped_end > start).then_some(start..mapped_end)
                     })
                     .collect();
-                self.refresh_dax_disk_ranges(disk, open_cell, &chunk_ranges).await?;
+                if let Err(err) = self.refresh_dax_disk_ranges(disk, open_cell, &chunk_ranges).await
+                {
+                    log::error!(
+                        "cladefsd: best-effort DAX disk refresh after invariant violation failed: \
+                         {err}"
+                    );
+                }
+                return Err(Errno::EIO);
             }
         }
         Ok(())
@@ -2706,6 +2724,7 @@ impl Connection {
                 self.flush_dax_disk_with_capacity(
                     disk,
                     open_cell,
+                    Some(capacity),
                     growth.as_ref().map(|_| target_cap),
                 )
                 .await?;
@@ -2714,8 +2733,6 @@ impl Connection {
             .await;
             drop(growth);
             res?;
-            disk.size = capacity;
-            self.stream_disk_size.store(capacity, Ordering::Release);
         }
         if open_cell.info()?.capacity < target_cap {
             open_cell.set_capacity(target_cap).await?;
@@ -2776,17 +2793,36 @@ impl Connection {
             return Err(Errno::EIO);
         }
         dax_disk_add_range(&mut disk.pending_discards, at..end);
-        // Atomically replace the entire discarded range with Zeros (`Private::End`), even if
-        // `mapped_chunks` was recently cleared by compaction, so every `Unit::Private` and
-        // `Unit::CleanPrivate` in `HvfSecondStage` is dropped and freed.
-        open_cell
-            .map_many(&[WindowMapping {
-                window_offset: at,
-                len,
-                contents: cladefs_core::MappingContents::Zeros,
-            }])
-            .await?;
-        self.peer.acks.made_taking().await;
+        // Only publish `Zeros` (`Private::End`) into `DaxWindow` for chunks already populated by
+        // `ensure_dax_disk_chunk` (hotbed review 596 #3790): mapping a sub-page `Zeros` slice into
+        // an unpopulated 16 KiB Apple Silicon host page selects `HostPagePlan::DirectZeros` and
+        // eagerly maps `zeros_phys` over all 16 KiB in `HvfSecondStage`, causing live sibling
+        // blocks in that host page to silently read zeros without ever faulting into
+        // `ensure_dax_disk_chunk`. Unpopulated chunks keep the discard in `disk.pending_discards`
+        // and apply it on first fault; populated chunks already have every sibling block mapped in
+        // `DaxWindow`, so updating only `lo..hi` preserves live siblings while dropping any
+        // `Unit::Private` / `Unit::CleanPrivate` within `lo..hi`.
+        const CHUNK: u64 = 2 << 20;
+        let first_chunk = at / CHUNK;
+        let last_chunk = (end - 1) / CHUNK;
+        let mut mappings = Vec::new();
+        for chunk in first_chunk..=last_chunk {
+            let chunk_start = chunk * CHUNK;
+            let mapped_end = disk.mapped_chunks.get(&chunk).copied().unwrap_or(chunk_start);
+            let lo = at.max(chunk_start);
+            let hi = end.min(mapped_end);
+            if lo < hi {
+                mappings.push(WindowMapping {
+                    window_offset: lo,
+                    len: hi - lo,
+                    contents: cladefs_core::MappingContents::Zeros,
+                });
+            }
+        }
+        if !mappings.is_empty() {
+            open_cell.map_many(&mappings).await?;
+            self.peer.acks.made_taking().await;
+        }
         Ok(())
     }
 
