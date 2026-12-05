@@ -208,6 +208,15 @@ cladefs_rust_binary(
 )
 
 cladefs_rust_binary(
+    name = "cladefs-cas-driver",
+    srcs = ["src/bin/cladefs-cas-driver.rs"],
+    aliases = _CLADEFS_ALIASES,
+    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = _PROD_BIN_DEPS,
+)
+
+cladefs_rust_binary(
     name = "cladefs-cluster-audit",
     srcs = ["src/bin/cladefs-cluster-audit.rs"],
     aliases = _CLADEFS_ALIASES,

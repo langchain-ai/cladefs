@@ -70,6 +70,14 @@ if [ -x /bin/cladefs-chaos-client ]; then
     CHAOS_CLIENT_PID=$!
 fi
 
+# Start CAS control-socket TCP proxy when CAS is enabled (board 15894).
+if [ "${CLADEFSD_CAS_ENABLED:-0}" = "1" ] && [ -x /bin/cladefs-cas-driver ]; then
+    CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-cas-driver proxy \
+        --listen 0.0.0.0:9102 \
+        --control /run/cladefsd/control.sock > /tmp/logs/cas-proxy.log 2>&1 < /dev/null &
+    CAS_PROXY_PID=$!
+fi
+
 # Optional concurrent live GC sweeps racing against writers, forks, crashes, and Fast WAL.
 if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
     (
@@ -166,6 +174,21 @@ address = "${CLADEFSD_PEER_ADDRESS}"
 peers = ["10.0.0.2:7000", "10.0.0.3:7000"]
 tls_dir = "/tmp/peer-tls"
 TOML
+    if [ "${CLADEFSD_CAS_ENABLED:-0}" = "1" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+
+[cas]
+enabled = true
+disk_bytes = "${CLADEFSD_CAS_DISK_BYTES:-64MiB}"
+memory_bytes = "${CLADEFSD_CAS_MEMORY_BYTES:-1MiB}"
+pack_bytes = "${CLADEFSD_CAS_PACK_BYTES:-1MiB}"
+flush_ms = ${CLADEFSD_CAS_FLUSH_MS:-250}
+large_blob_bytes = "${CLADEFSD_CAS_LARGE_BLOB_BYTES:-512KiB}"
+push_below_bytes = "${CLADEFSD_CAS_PUSH_BELOW_BYTES:-16KiB}"
+index_entries = ${CLADEFSD_CAS_INDEX_ENTRIES:-4096}
+manifest_secs = ${CLADEFSD_CAS_MANIFEST_SECS:-2}
+TOML
+    fi
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
         (ulimit -n "$CLADEFSD_NOFILE" && exec /bin/cladefsd --config /tmp/cladefsd.toml) >> /tmp/logs/cladefsd.log 2>&1 < /dev/null &

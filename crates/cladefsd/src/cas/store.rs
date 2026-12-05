@@ -372,7 +372,10 @@ impl Store {
             },
         };
         let table = match table {
-            Some(table) => table,
+            Some(table) => {
+                bucket_cell::buggify::probe("cas_recover_sealed_pack");
+                table
+            }
             None => {
                 // Its records, up to the first torn one, read a record at a time: closed anew
                 // there.
@@ -382,7 +385,11 @@ impl Store {
                     direct::read_at(&file, &mut bytes, at)?;
                     Ok::<_, io::Error>(bytes)
                 })?;
+                if end < size {
+                    bucket_cell::buggify::probe("cas_recover_torn_pack");
+                }
                 if entries.is_empty() {
+                    bucket_cell::buggify::probe("cas_recover_empty_pack");
                     log::info!("cladefsd: CAS: {}: no blobs: dropped", path.display());
                     drop(file);
                     host_fs::remove_file(&path)?;
@@ -395,6 +402,7 @@ impl Store {
                 file.sync_data()?;
                 pack.size.store(end.saturating_add(tail.len() as u64), Ordering::Relaxed);
                 pack.rename(State::Sealed)?;
+                bucket_cell::buggify::probe("cas_recover_open_pack");
                 log::info!(
                     "cladefsd: CAS: {}: closed, {} blobs, as a crash left it",
                     path.display(),
@@ -455,6 +463,7 @@ impl Store {
         let mut packs = self.packs.lock().unwrap();
         let dirty = packs.dirty.saturating_add(bytes);
         if dirty > self.most {
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
             return Err(Status::resource_exhausted(format!(
                 "the host's disk holds {} bytes of blobs not yet in the bucket, of {} it may",
                 packs.dirty, self.most
@@ -568,6 +577,7 @@ impl Store {
             self.drop_pack(&pack);
             return Err(err);
         }
+        bucket_cell::buggify::probe("cas_pack_large_blob");
         Ok(pack)
     }
 
@@ -703,6 +713,9 @@ impl Store {
             let Some(pack) = packs.by_id.remove(&id) else { continue };
             freed = freed.saturating_add(pack.size());
             chosen.push(pack);
+        }
+        if !chosen.is_empty() {
+            bucket_cell::buggify::probe("cas_disk_evict");
         }
         chosen
     }
@@ -898,6 +911,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                             if packing.own.as_ref().is_some_and(|open| {
                                 open.since.checked_add(flush).is_some_and(|due| due <= Instant::now())
                             }) {
+                                bucket_cell::buggify::probe("cas_pack_rolled_flush");
                                 seal(&cas, &mut packing, Kind::Own);
                             }
                             continue;
@@ -1057,6 +1071,7 @@ fn append(
     let full = current.end >= cas.settings.pack_bytes;
     *packing.slot(kind) = Some(current);
     if full {
+        bucket_cell::buggify::probe("cas_pack_rolled_size");
         seal(cas, packing, kind);
     }
     Ok(placed.into_iter().map(|(_, stored)| (id, stored)).collect())
@@ -1116,10 +1131,14 @@ fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)>
     });
     match (sealed, current.pack.kind) {
         (Ok(()), Kind::Own) => {
+            bucket_cell::buggify::probe("cas_pack_sealed_own");
             cas.uploads.sealed(current.pack);
             Ok(())
         }
-        (Ok(()), Kind::Cache) => Ok(()),
+        (Ok(()), Kind::Cache) => {
+            bucket_cell::buggify::probe("cas_pack_sealed_cache");
+            Ok(())
+        }
         (Err(err), Kind::Cache) => {
             log::warn!(
                 "cladefsd: CAS: closing {}: {err}: dropped, a cache's",

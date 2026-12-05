@@ -46,6 +46,11 @@ mod upload;
 pub use proto::cas_server::CasServer;
 pub(crate) use service::Service;
 
+/// Computes the SHA-256 digest of `bytes`, as CAS blob and action digests use.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    format::sha256(bytes)
+}
+
 use crate::Daemon;
 use bucket_cell::host_disk::HostDisk;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -191,6 +196,7 @@ impl CircuitGuard {
                 state.open_until = Some(now + CIRCUIT_DISABLED);
                 drop(inner);
                 if !was_open {
+                    bucket_cell::buggify::probe("cas_peer_circuit_open");
                     log::warn!(
                         "cladefsd: CAS: peer {}: {why}: asked nothing for {CIRCUIT_DISABLED:?}",
                         self.address
@@ -205,6 +211,7 @@ impl CircuitGuard {
                 state.open_until = Some(now + backoff);
                 drop(inner);
                 if !was_open {
+                    bucket_cell::buggify::probe("cas_peer_circuit_open");
                     log::warn!(
                         "cladefsd: CAS: peer {}: {why}: circuit open for {backoff:?}",
                         self.address
@@ -705,6 +712,7 @@ pub(crate) fn start_on(
 /// pack, given back.
 impl bucket_cell::host_disk::Urge for Cas {
     fn urge(&self) {
+        bucket_cell::buggify::probe("cas_urge_evict");
         self.evict_soon(0);
     }
 }
@@ -823,6 +831,7 @@ impl Cas {
         }
         let guard = self.circuits.acquire_at(address, peer_gen, Instant::now());
         if guard.is_none() {
+            bucket_cell::buggify::probe("cas_peer_fast_fail");
             self.counts.peer_fast_fails.fetch_add(1, Ordering::Relaxed);
         }
         guard
@@ -1013,6 +1022,7 @@ impl Cas {
     /// Gives back memory past `room`, as the daemon's governor asks (`memory::trim_derived_caches`):
     /// its blobs' first, then its actions' results'.
     pub(crate) fn trim_memory(&self, room: u64) {
+        bucket_cell::buggify::probe("cas_trim_memory");
         let mut memory = self.memory.lock().unwrap();
         memory.evict_to(room.min(self.settings.memory_bytes));
         let left = room.saturating_sub(memory.weight);
@@ -1066,6 +1076,7 @@ impl Cas {
     async fn here(&self, digest: &Digest) -> Option<Arc<[u8]>> {
         if let Some(blob) = self.memory.lock().unwrap().get(&digest.sha) {
             if blob.len() as u64 == digest.size {
+                bucket_cell::buggify::probe("cas_hit_memory");
                 self.counts.from_memory.fetch_add(1, Ordering::Relaxed);
                 return Some(Arc::clone(blob));
             }
@@ -1079,6 +1090,7 @@ impl Cas {
         match self.store.read(local.pack, &digest.sha, &local.stored) {
             Ok(Some(blob)) => {
                 let blob: Arc<[u8]> = blob.into();
+                bucket_cell::buggify::probe("cas_hit_disk");
                 self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
                 self.remember(digest.sha, &blob);
                 Some(blob)
@@ -1086,6 +1098,7 @@ impl Cas {
             // Given back since.
             Ok(None) => None,
             Err(store::Unread::Corrupt(err)) => {
+                bucket_cell::buggify::probe("cas_corrupt_detected");
                 self.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                 log::error!(
                     "cladefsd: CAS: {} on this host's disk: {err}",
@@ -1137,6 +1150,7 @@ impl Cas {
                 (own || remote, own && !remote)
             };
             if kept {
+                bucket_cell::buggify::probe("cas_put_dedup");
                 self.counts.kept_already.fetch_add(1, Ordering::Relaxed);
                 // Found through this host alone still: its owner told again, as it may have
                 // failed to be (review 501 finding 3164).
@@ -1350,6 +1364,7 @@ impl Cas {
             let digest = &wanted[*at];
             let Some(location) = location else { continue };
             if let Some(blob) = location.data.filter(|blob| check_found(digest, blob)) {
+                bucket_cell::buggify::probe("cas_hit_peer_inline");
                 self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                 self.cache(digest, &blob);
                 found[*at] = Some(blob);
@@ -1389,6 +1404,7 @@ impl Cas {
                     if found[at].is_none()
                         && let Some(blob) = blob
                     {
+                        bucket_cell::buggify::probe("cas_hit_peer_holder");
                         self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                         self.cache(&wanted[at], &blob);
                         found[at] = Some(blob);
@@ -1418,6 +1434,7 @@ impl Cas {
         let mut unavailable: HashMap<usize, String> = HashMap::new();
         let mut discovery_err: Option<String> = None;
         if found.iter().any(Option::is_none) {
+            bucket_cell::buggify::probe("cas_peer_miss_bucket_fallback");
             self.indexed().await;
             let initial_reads: Vec<(usize, Remote)> = (0..wanted.len())
                 .filter(|at| found[*at].is_none())
@@ -1576,6 +1593,7 @@ impl Cas {
         let got = self.fetch_from(address, &asked).await;
         for (at, blob) in missing.into_iter().zip(got) {
             if let Some(blob) = blob {
+                bucket_cell::buggify::probe("cas_hit_peer_hint");
                 self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                 self.cache(&wanted[at], &blob);
                 found[at] = Some(blob);
@@ -1602,6 +1620,7 @@ impl Cas {
             match cas.writer.cache(record).await {
                 Ok((pack, stored)) => {
                     cas.place(digest.sha, digest.size, pack, stored, false);
+                    bucket_cell::buggify::probe("cas_cache_disk");
                     cas.counts.cached.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(err) => log::warn!("cladefsd: CAS: caching a blob on the host's disk: {err}"),
@@ -2022,8 +2041,14 @@ impl Cas {
     pub(crate) async fn drain(self: &Arc<Self>) -> Result<(), Status> {
         let flushed = self.flush().await;
         match &flushed {
-            Ok(()) => log::info!("cladefsd: CAS drained: every blob given is in the bucket"),
-            Err(status) => log::error!("cladefsd: CAS drained: {}", status.message()),
+            Ok(()) => {
+                bucket_cell::buggify::probe("cas_drain_ok");
+                log::info!("cladefsd: CAS drained: every blob given is in the bucket");
+            }
+            Err(status) => {
+                bucket_cell::buggify::probe("cas_drain_err");
+                log::error!("cladefsd: CAS drained: {}", status.message());
+            }
         }
         flushed
     }

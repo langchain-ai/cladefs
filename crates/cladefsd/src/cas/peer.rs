@@ -500,6 +500,9 @@ pub(crate) async fn serve_read(
         bytes = bytes.saturating_add(more);
         blobs.push(proto::CasBlob { digest: sha.to_vec(), data: blob.to_vec() });
     }
+    if !blobs.is_empty() {
+        bucket_cell::buggify::probe("cas_serve_peer_read");
+    }
     Ok(proto::CasReadResponse { blobs })
 }
 
@@ -536,6 +539,9 @@ pub(crate) fn serve_locate(
             has_data: data.is_some(),
             data: data.map(|data| data.to_vec()).unwrap_or_default(),
         });
+    }
+    if !locations.is_empty() {
+        bucket_cell::buggify::probe("cas_serve_peer_locate");
     }
     Ok(proto::CasLocateResponse { locations, site: cas.mesh.site() })
 }
@@ -577,6 +583,9 @@ pub(crate) fn serve_announce(
             false => None,
         };
         noted.push((sha, location.size, remote, data));
+    }
+    if !noted.is_empty() {
+        bucket_cell::buggify::probe("cas_serve_peer_announce");
     }
     for (sha, size, remote, data) in noted {
         let mut taken = false;

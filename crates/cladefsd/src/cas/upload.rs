@@ -403,6 +403,7 @@ impl Flush<'_> {
                 results.count
             )));
         }
+        bucket_cell::buggify::probe("cas_flush_completed");
         Ok(())
     }
 }
@@ -522,7 +523,10 @@ async fn put_pack(cas: &Cas, key: &str, bytes: &bucket_cell::Bytes) -> Put {
     match cas.bucket.put(key, bytes.clone(), PutMode::Create).await {
         Ok(_) => Put::Uploaded,
         Err(Error::AlreadyExists) => match same_object(cas, key, bytes).await {
-            Ok(true) => Put::Uploaded,
+            Ok(true) => {
+                bucket_cell::buggify::probe("cas_pack_upload_idempotent");
+                Put::Uploaded
+            }
             Ok(false) => Put::Taken,
             Err(err) => Put::Failed(err.to_string()),
         },
@@ -632,6 +636,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                 }
             }
             Ok(Checked::Damaged(whole, damaged)) => {
+                bucket_cell::buggify::probe("cas_corrupt_detected");
                 cas.counts.corrupt.fetch_add(damaged as u64, Ordering::Relaxed);
                 let why = format!(
                     "{key}: {damaged} of its blobs not as given on the host's disk: its {} others \
@@ -653,7 +658,10 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
             }
         };
         match local_cell::upload::blocking(|| repack(&cas, &pack, &records)) {
-            Ok(Some(again)) => pack = again,
+            Ok(Some(again)) => {
+                bucket_cell::buggify::probe("cas_pack_repacked");
+                pack = again;
+            }
             Ok(None) => return Uploaded { seq, pack: None, lost },
             Err(err) => {
                 let failures = failed(format!("making its blobs another pack: {err}"), &key);
@@ -675,6 +683,7 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
             );
         }
         let table = pack.table();
+        bucket_cell::buggify::probe("cas_pack_uploaded");
         cas.counts.packs_uploaded.fetch_add(1, Ordering::Relaxed);
         cas.counts.bytes_uploaded.fetch_add(pack.size(), Ordering::Relaxed);
         let peers = cas.peers().is_some();
@@ -755,6 +764,7 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             cas.spawn(async move {
                 match super::remote::put_action(&writing, &action, &publishing).await {
                     Ok(()) => {
+                        bucket_cell::buggify::probe("cas_action_published");
                         writing.counts.actions_published.fetch_add(1, Ordering::Relaxed);
                         writing.uploads.action_done(seq, None);
                     }
@@ -762,6 +772,7 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
                 }
             });
         } else if since.elapsed() > cas.settings.action_patience {
+            bucket_cell::buggify::probe("cas_action_given_up");
             cas.counts.actions_given_up.fetch_add(1, Ordering::Relaxed);
             let why = format!(
                 "the result of {}: its outputs not in the bucket after {:?}: kept by its owner \
@@ -807,6 +818,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             progress.listed.extend(later);
             return false;
         }
+        bucket_cell::buggify::probe("cas_manifest_written");
         cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
     }
     raise(&cas.uploads.manifests, asked);

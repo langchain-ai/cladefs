@@ -193,7 +193,27 @@ run_uffd_commit_vq() {
 }
 
 WORKLOAD_RC=0
-if [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
+if [ "$CHAOS_SUITE" = "cas_chaos" ]; then
+    set +e
+    set -- \
+        10.0.0.2:9102 \
+        10.0.0.3:9102 \
+        --peer-a 10.0.0.2:7000 \
+        --peer-b 10.0.0.3:7000 \
+        --agents 10.0.0.2:9100,10.0.0.3:9100 \
+        --workers "$CHAOS_WORKERS" \
+        --budget-ms "$CHAOS_BUDGET_MS" \
+        --model-out /tmp/chaos-model.json
+    if [ "${CAS_PRESSURE:-0}" = "1" ]; then
+        set -- "$@" --pressure
+    fi
+    /bin/cladefs-cas-driver orchestrate "$@"
+    WORKLOAD_RC=$?
+    set -e
+    if [ "$WORKLOAD_RC" -ne 0 ]; then
+        check_panics || true
+    fi
+elif [ "$FAST_DRIVER" = "1" ] || [ "$CHAOS_SUITE" = "multi_vm_density" ]; then
     if [ "$CHAOS_SUITE" = "uffd_commit_vq" ]; then
         set +e
         run_uffd_commit_vq

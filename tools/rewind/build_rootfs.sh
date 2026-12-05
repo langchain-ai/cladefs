@@ -4,10 +4,10 @@
 # found in the LICENSE file.
 #
 # Builds static Linux musl binaries for cladefsd, cladefsctl, cladefs-gc,
-# cladefs-memory-driver, cladefs-chaos-client, cladefs-cluster-audit,
-# cladefs-rewind-s3, and cladefs-rewind-driver via Bazel, optionally fetches
-# pinned RustFS 1.0.4, bundles busybox + e2fsprogs/xfsprogs, and builds an
-# EROFS rootfs image under target/rewind-artifacts/.
+# cladefs-memory-driver, cladefs-chaos-client, cladefs-cas-driver,
+# cladefs-cluster-audit, cladefs-rewind-s3, and cladefs-rewind-driver via Bazel,
+# optionally fetches pinned RustFS 1.0.4, bundles busybox + e2fsprogs/xfsprogs,
+# and builds an EROFS rootfs image under target/rewind-artifacts/.
 #
 # Usage:
 #   ./tools/rewind/build_rootfs.sh
@@ -136,6 +136,7 @@ run_build() {
         //:release_bins \
         //crates/cladefs:cladefs-memory-driver \
         //crates/cladefs:cladefs-chaos-client \
+        //crates/cladefs:cladefs-cas-driver \
         //crates/cladefs:cladefs-cluster-audit \
         //crates/cladefs:cladefs-rewind-s3 \
         //crates/sqlite_cladefs:cladefs-rewind-driver
@@ -479,6 +480,7 @@ PYEOF
     cp bazel-bin/crates/cladefs/cladefsctl "$STAGE/bin/cladefsctl"
     cp bazel-bin/crates/cladefs/cladefs-memory-driver "$STAGE/bin/cladefs-memory-driver"
     cp bazel-bin/crates/cladefs/cladefs-chaos-client "$STAGE/bin/cladefs-chaos-client"
+    cp bazel-bin/crates/cladefs/cladefs-cas-driver "$STAGE/bin/cladefs-cas-driver"
     cp bazel-bin/crates/cladefs/cladefs-cluster-audit "$STAGE/bin/cladefs-cluster-audit"
     cp bazel-bin/crates/cladefs/cladefs-rewind-s3 "$STAGE/bin/cladefs-rewind-s3"
     cp bazel-bin/crates/bucket_cell/cladefs-gc "$STAGE/bin/cladefs-gc"
@@ -513,6 +515,7 @@ PYEOF
             "$STAGE/bin/cladefsctl" \
             "$STAGE/bin/cladefs-memory-driver" \
             "$STAGE/bin/cladefs-chaos-client" \
+            "$STAGE/bin/cladefs-cas-driver" \
             "$STAGE/bin/cladefs-cluster-audit" \
             "$STAGE/bin/cladefs-rewind-s3" \
             "$STAGE/bin/cladefs-gc" \
@@ -524,7 +527,7 @@ PYEOF
     done
 
     if command -v file >/dev/null 2>&1; then
-        local CHECK_BINS=(busybox cladefsd cladefsctl cladefs-memory-driver cladefs-chaos-client cladefs-cluster-audit cladefs-rewind-s3 cladefs-gc cladefs-rewind-driver)
+        local CHECK_BINS=(busybox cladefsd cladefsctl cladefs-memory-driver cladefs-chaos-client cladefs-cas-driver cladefs-cluster-audit cladefs-rewind-s3 cladefs-gc cladefs-rewind-driver)
         if [ "${SKIP_RUSTFS}" != "1" ]; then
             CHECK_BINS+=(rustfs)
         fi

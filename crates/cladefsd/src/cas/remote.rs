@@ -307,11 +307,13 @@ pub(crate) async fn read(
     };
     match unpacked {
         Ok(blob) => {
+            bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
             cas.confirm_remote(digest.sha, remote.clone());
             Ok(Some(blob.into()))
         }
         Err(err) => {
+            bucket_cell::buggify::probe("cas_corrupt_detected");
             cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
             log::error!(
                 "cladefsd: CAS: {} at {}: {err}: forgotten",
@@ -510,6 +512,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     let manifests = read_manifests(cas, &cas.settings.manifests(), known).await?;
     let packs_read = read_unlisted_packs(cas, &cas.settings.packs(), known).await?;
+    bucket_cell::buggify::probe("cas_bucket_bootstrap");
     log::info!("cladefsd: CAS: read {manifests} index manifests and {packs_read} packs' tables");
     Ok(())
 }
@@ -581,11 +584,15 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
             NextWork::RunManifests => {
                 cas.counts.index_refreshes.fetch_add(1, Ordering::Relaxed);
                 let (learned, err) = poll_recent_manifests(&cas, &mut known).await;
+                if learned > 0 {
+                    bucket_cell::buggify::probe("cas_refresh_manifests");
+                }
                 cas.refresher.finish_manifests(learned, err, manifest_cooldown);
             }
             NextWork::RunPacks => {
                 let (learned, err) = poll_recent_packs(&cas, &mut known).await;
                 if learned > 0 {
+                    bucket_cell::buggify::probe("cas_refresh_packs");
                     cas.counts.packs_discovered.fetch_add(learned as u64, Ordering::Relaxed);
                 }
                 cas.refresher.finish_packs(learned, err, pack_cooldown);
