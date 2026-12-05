@@ -88,7 +88,10 @@ const CIRCUIT_DISABLED: Duration = Duration::from_secs(60);
 struct CircuitState {
     member_id: u64,
     epoch: u64,
-    verified_site: bool,
+    /// Ring generation at which this peer echoed a matching site on `CasLocate` (review 517
+    /// #3317, review 556 #3584). Tied to `peer_gen` so a late reply from an older generation can
+    /// never restore site verification cleared by a subsequent `SetPeers` / `prune`.
+    verified_site_gen: Option<u64>,
     failures: u32,
     open_until: Option<Instant>,
     probing: bool,
@@ -129,17 +132,21 @@ impl CircuitGuard {
     fn mark_site_verified(&mut self) {
         self.verified_site = true;
         let mut inner = self.circuits.lock().unwrap();
+        if self.peer_gen < inner.installed_peer_gen {
+            return;
+        }
         if let Some(state) = inner.states.get_mut(&self.address)
             && state.member_id == self.member_id
             && state.epoch == self.state_epoch
         {
-            state.verified_site = true;
+            state.verified_site_gen = Some(self.peer_gen);
         }
     }
 
     fn succeeded(mut self) {
         self.settled = true;
         let mut inner = self.circuits.lock().unwrap();
+        let allow_site = self.verified_site && self.peer_gen >= inner.installed_peer_gen;
         let Some(state) = inner.states.get(&self.address) else {
             return;
         };
@@ -158,8 +165,8 @@ impl CircuitGuard {
         state.failures = 0;
         state.open_until = None;
         state.probing = false;
-        if self.verified_site {
-            state.verified_site = true;
+        if allow_site {
+            state.verified_site_gen = Some(self.peer_gen);
         }
     }
 
@@ -196,7 +203,7 @@ impl CircuitGuard {
         state.probing = false;
         // Clear cached site verification on any failure so a restarted/replaced daemon at the same
         // address is re-verified before receiving payloads (review 526 finding 3384).
-        state.verified_site = false;
+        state.verified_site_gen = None;
         match err {
             peer::CallError::Removed => unreachable!("handled above"),
             peer::CallError::Foreign(why) => {
@@ -279,14 +286,15 @@ impl PeerCircuits {
         if state.foreign {
             return None;
         }
-        let (probing, member_id, state_epoch, verified_site) = match state.open_until {
+        let verified_site = state.verified_site_gen == Some(peer_gen);
+        let (probing, member_id, state_epoch) = match state.open_until {
             Some(until) if now < until => return None,
             Some(_) if state.probing => return None,
             Some(_) => {
                 state.probing = true;
-                (true, state.member_id, state.epoch, state.verified_site)
+                (true, state.member_id, state.epoch)
             }
-            None => (false, state.member_id, state.epoch, state.verified_site),
+            None => (false, state.member_id, state.epoch),
         };
         Some(CircuitGuard {
             circuits: Arc::clone(&self.inner),
@@ -307,10 +315,11 @@ impl PeerCircuits {
         }
         inner.states.retain(|address, _| active.contains(address));
         // Retained members keep their `member_id` and `epoch` so an active half-open probe is
-        // never stranded (review 526 #3382), while clearing `verified_site` forces re-verification
-        // if an address was reassigned across topology updates (review 526 #3384).
+        // never stranded (review 526 #3382), while clearing `verified_site_gen` forces
+        // re-verification if an address was reassigned across topology updates (review 526 #3384,
+        // review 556 #3584).
         for state in inner.states.values_mut() {
-            state.verified_site = false;
+            state.verified_site_gen = None;
         }
     }
 }

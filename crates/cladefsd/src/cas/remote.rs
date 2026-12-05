@@ -642,12 +642,13 @@ pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), S
 }
 
 /// Writes the result of `action`, wrapped with where its outputs are, replacing any there.
-/// Performs a single bucket put so transient failures return to [`super::upload`] for backoff and
-/// revalidation of `waiting.kept` against concurrent pack retirements (review 554 #3572).
+/// Performs a single non-retried HTTP attempt ([`bucket_cell::ObjectBucket::put_once`]) so
+/// transient 503s return to [`super::upload`] for backoff and revalidation of `waiting.kept`
+/// against concurrent pack retirements (review 554 #3572, review 556 #3582).
 pub(crate) async fn put_action(cas: &Cas, action: &Sha, kept: &ActionResult) -> Result<(), String> {
     let key = cas.settings.action_key(action);
     cas.bucket
-        .put(&key, kept.encode().into(), PutMode::Overwrite)
+        .put_once(&key, kept.encode().into(), PutMode::Overwrite)
         .await
         .map(drop)
         .map_err(|err| format!("{key}: {err}"))

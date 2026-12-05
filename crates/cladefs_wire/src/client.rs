@@ -1023,8 +1023,7 @@ impl CellClient {
 
     /// [`CellClient::make_private`], waiting for the daemon holding no thread.
     pub async fn make_private_async(&self, window_offset: u64, len: u64) -> Result<()> {
-        let (Some(stage), Some(faults)) = (self.client.stage.get(), self.window_faults.get())
-        else {
+        let (Some(stage), Some(faults)) = (self.client.stage(), self.window_faults.get()) else {
             return Err(Errno::EINVAL);
         };
         let start = std::time::Instant::now();
@@ -1037,7 +1036,7 @@ impl CellClient {
     /// cladefs: the runs of its window's private pages, by offset, in order: none without a
     /// window that copies on write (TASK-456.3).
     pub fn private_runs(&self) -> Result<Vec<std::ops::Range<u64>>> {
-        match self.client.stage.get() {
+        match self.client.stage() {
             Some(stage) => stage.private_runs(),
             None => Ok(Vec::new()),
         }
@@ -1046,7 +1045,7 @@ impl CellClient {
     /// cladefs: how many of its window's pages are private now (backlog doc-13), this process's
     /// memory, which it alone knows of (doc-26): a snapshot of its VM is refused while any is.
     pub fn private_pages(&self) -> u64 {
-        self.client.stage.get().map_or(0, |stage| stage.private_pages())
+        self.client.stage().map_or(0, |stage| stage.private_pages())
     }
 
     /// cladefs: whether it has a window, which copies on write
@@ -1061,7 +1060,7 @@ impl CellClient {
     /// `Prefault`, which the window leaves to the guest's first touches otherwise (TASK-112.1,
     /// TASK-276.6). Without a window, nothing.
     pub fn prefault(&self, window_offset: u64, len: u64) {
-        if let Some(stage) = self.client.stage.get() {
+        if let Some(stage) = self.client.stage() {
             stage.prefault(window_offset, len);
         }
     }
@@ -1103,13 +1102,13 @@ impl CellClient {
     /// pages and nanoseconds, which it tells the daemon ([`STAGE_COUNTS`]).
     #[cfg(any(test, feature = "testing"))]
     pub fn private_counts(&self) -> PrivateCosts {
-        self.client.stage_counts.private(self.client.stage.get())
+        self.client.stage_counts.private(self.client.stage().as_ref())
     }
 
     /// cladefs: the runs of pages its window keeps installed at most, once it is created.
     #[cfg(any(test, feature = "testing"))]
     pub fn window_budget(&self) -> Option<usize> {
-        self.client.stage.get().map(|stage| stage.budget())
+        self.client.stage().map(|stage| stage.budget())
     }
 
     /// cladefs: whether its daemon went, closing the connection: what fails from then on fails for
@@ -1241,8 +1240,14 @@ impl CellClient {
             Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped, wait_on_lost });
         let fault_thread = stage.serve(faults_of.clone())?;
         let wrapped = Arc::new(WindowStage::Platform(stage));
-        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
+        self.client.set_stage(wrapped.clone()).map_err(Error::new)?;
+        if let Err(err) =
+            self.client.request_blocking(&Request::Window { size, copying: true, budget })
+        {
+            self.client.clear_stage();
+            wrapped.release();
+            return Err(Error::from(err));
+        }
         self.client.tell_budget();
         self.copying.store(true, Ordering::Release);
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
@@ -1335,17 +1340,18 @@ impl CellClient {
         let size = stage.size();
         let budget = stage.budget() as u64;
 
-        let (wrapped, slot) = if let Some(existing) = self.client.stage.get() {
-            let WindowStage::Custom(slot) = &**existing else {
+        let (wrapped, slot, inserted) = if let Some(existing) = self.client.stage() {
+            let WindowStage::Custom(slot) = &*existing else {
                 return Err(Error::new(Errno::EEXIST));
             };
             slot.set_if_empty(stage).map_err(Error::new)?;
-            (Arc::clone(existing), Arc::clone(slot))
+            let slot = Arc::clone(slot);
+            (existing, slot, false)
         } else {
             let slot = Arc::new(CustomStageSlot::new(stage));
             let wrapped = Arc::new(WindowStage::Custom(Arc::clone(&slot)));
-            self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-            (wrapped, slot)
+            self.client.set_stage(wrapped.clone()).map_err(Error::new)?;
+            (wrapped, slot, true)
         };
 
         if !slot.window_registered.load(Ordering::Acquire) {
@@ -1353,6 +1359,9 @@ impl CellClient {
                 self.client.request_blocking(&Request::Window { size, copying: true, budget })
             {
                 slot.take();
+                if inserted {
+                    self.client.clear_stage();
+                }
                 return Err(Error::from(err));
             }
             slot.window_registered.store(true, Ordering::Release);
@@ -1399,8 +1408,8 @@ impl CellClient {
         if !matches!(*faults, Some(FaultHandle::External)) {
             return Ok(());
         }
-        let size = if let Some(existing) = self.client.stage.get() {
-            if let WindowStage::Custom(slot) = &**existing {
+        let size = if let Some(existing) = self.client.stage() {
+            if let WindowStage::Custom(slot) = &*existing {
                 let taken = match expected {
                     Some(exp) => slot.take_if(exp),
                     None => slot.take(),
@@ -1475,10 +1484,7 @@ impl CellClient {
     /// cladefs: the window's stage as the guest's RAM, once it is
     /// ([`Self::create_memory_window_in_guest_ram`]).
     pub fn guest_ram_stage(&self) -> Option<&Arc<HvfRamStage>> {
-        match self.client.stage.get().map(|stage| &**stage) {
-            Some(WindowStage::Platform(PlatformStage::Ram(stage))) => Some(stage),
-            _ => None,
-        }
+        self.client.ram_stage.get()
     }
 
     /// Makes `stage` the cell's window, which the daemon is told of, its faults served.
@@ -1500,9 +1506,24 @@ impl CellClient {
             // Its faults are the VMM's to serve, every page there before the guest runs.
             PlatformStage::Ram(_) => FaultThread,
         };
+        let ram = match &stage {
+            PlatformStage::Ram(ram) => Some(ram.clone()),
+            PlatformStage::Window(_) => None,
+        };
         let wrapped = Arc::new(WindowStage::Platform(stage));
-        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
+        self.client.set_stage(wrapped.clone()).map_err(Error::new)?;
+        if let Err(err) =
+            self.client.request_blocking(&Request::Window { size, copying: true, budget })
+        {
+            // Board 16002 / review 556 #3587: roll back the locally staged window when the daemon
+            // rejects `Request::Window` so the VM process can retry on the same connection.
+            self.client.clear_stage();
+            wrapped.release();
+            return Err(Error::from(err));
+        }
+        if let Some(ram) = ram {
+            let _ = self.client.ram_stage.set(ram);
+        }
         self.client.tell_budget();
         self.copying.store(true, Ordering::Release);
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
@@ -1518,7 +1539,7 @@ impl Drop for CellClient {
         // connection goes, for other VMs' extents, and makes none of the changes the daemon sent
         // before (TASK-79.8): the guest reaches nothing there until another connection's window
         // takes the memory over.
-        if let Some(stage) = self.client.stage.get() {
+        if let Some(stage) = self.client.stage() {
             stage.release();
         }
         // The faults stop being served: the daemon stops serving them once disconnected.
@@ -1844,7 +1865,13 @@ struct Client {
     /// cladefs: signaled as replies come, making room for requests ([`Waiting::has_room`]), to
     /// those waiting for it ([`Waiting::for_room`]).
     room: std::sync::Condvar,
-    stage: OnceLock<Arc<WindowStage>>,
+    /// Installed second stage, cleared if `Request::Window` fails so the caller can retry on the
+    /// same connection (board 16002, review 556 #3587).
+    stage: Mutex<Option<Arc<WindowStage>>>,
+    /// Guest RAM second stage on macOS, published only after `Request::Window` succeeds so
+    /// [`CellClient::guest_ram_stage`] can return `&Arc<HvfRamStage>`.
+    #[cfg(target_os = "macos")]
+    ram_stage: OnceLock<Arc<HvfRamStage>>,
     /// Byte length of this connection's pmem window (`F_PMEM_WINDOW`), if any, used to size the
     /// receiver's `MAPPINGS` reply allowance when there is no local `WindowStage` (review 268
     /// finding 1477).
@@ -1892,7 +1919,9 @@ impl Client {
             next: AtomicU64::new(1),
             waiting: Mutex::new(Some(Waiting::default())),
             room: std::sync::Condvar::new(),
-            stage: OnceLock::new(),
+            stage: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            ram_stage: OnceLock::new(),
             pmem_window_bytes: AtomicU64::new(0),
             stage_counts: StageCosts::default(),
             telling: Mutex::new(()),
@@ -2046,6 +2075,26 @@ impl Client {
         answered
     }
 
+    /// Current installed second stage, if any.
+    fn stage(&self) -> Option<Arc<WindowStage>> {
+        self.stage.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Installs `stage` if no stage is currently set (`EEXIST` otherwise).
+    fn set_stage(&self, stage: Arc<WindowStage>) -> Result<(), Errno> {
+        let mut guard = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        *guard = Some(stage);
+        Ok(())
+    }
+
+    /// Clears the installed second stage (used to roll back a rejected `Request::Window`).
+    fn clear_stage(&self) {
+        self.stage.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
     /// Receives from the daemon until it closes the connection: makes the stage operations, in
     /// order, and hands replies to their requests. cladefs: it tells the daemon what they cost,
     /// with each acknowledgement, and otherwise once [`STAGE_COUNTS_EVERY`] has passed since it
@@ -2075,7 +2124,7 @@ impl Client {
                     } else {
                         log::error!("the extent daemon went: the cell's requests fail from now on");
                     }
-                    if let Some(stage) = client.stage.get()
+                    if let Some(stage) = client.stage()
                         && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             stage.on_daemon_lost();
                         }))
@@ -2114,7 +2163,7 @@ impl Client {
         // otherwise: up to one mapping (or Mapped+Map pair) per logical block of its window
         // (TASK-79.43, board 11673).
         let mappings = || {
-            let size = self.stage.get().map_or_else(
+            let size = self.stage().map_or_else(
                 || self.pmem_window_bytes.load(Ordering::Relaxed),
                 |stage| stage.size(),
             );
@@ -2289,7 +2338,7 @@ impl Client {
             // if continuous `taking` acks kept `told` fresh, flush `STAGE_COUNTS` periodically once
             // any private pages or `PRIVATE` requests were recorded.
             if told.duration_since(told_private) >= STAGE_COUNTS_EVERY {
-                let private = self.stage_counts.private(self.stage.get());
+                let private = self.stage_counts.private(self.stage().as_ref());
                 if (private[0] | private[3]) != 0
                     && let Err(err) = self.tell_counts()
                 {
@@ -2308,7 +2357,7 @@ impl Client {
     /// cladefs: tells the daemon what the stage operations and private-page runs made so far cost,
     /// if any were made ([`STAGE_COUNTS`]).
     fn tell_stage_counts(&self) {
-        let private = self.stage_counts.private(self.stage.get());
+        let private = self.stage_counts.private(self.stage().as_ref());
         if self.stage_counts().costs[0] == 0 && (private[0] | private[3]) == 0 {
             return;
         }
@@ -2326,11 +2375,11 @@ impl Client {
     /// installed, by how (`dax::uffd::Taken`); and the runs of pages installed now (TASK-111.5).
     fn stage_counts(&self) -> StageCounts {
         let [ops, ns] = self.stage_counts.counts();
-        let stage = self.stage.get();
-        let [overwritten, left_out] = stage.map_or([0; 2], |stage| stage.taken());
-        let installed = stage.map_or(0, |stage| stage.installed());
-        let private = stage.map_or(0, |stage| stage.private_pages());
-        let budget = stage.map_or(0, |stage| stage.budget() as u64);
+        let stage = self.stage();
+        let [overwritten, left_out] = stage.as_ref().map_or([0; 2], |stage| stage.taken());
+        let installed = stage.as_ref().map_or(0, |stage| stage.installed());
+        let private = stage.as_ref().map_or(0, |stage| stage.private_pages());
+        let budget = stage.as_ref().map_or(0, |stage| stage.budget() as u64);
         StageCounts { costs: [ops, ns, overwritten, left_out], installed, private, budget }
     }
 
@@ -2340,7 +2389,7 @@ impl Client {
         let _telling = self.telling.lock().unwrap_or_else(|e| e.into_inner());
         let (header, payload) = Made::Counts {
             stage: self.stage_counts(),
-            private: self.stage_counts.private(self.stage.get()),
+            private: self.stage_counts.private(self.stage().as_ref()),
         }
         .encode();
         self.sender.send(header, &payload, &[])
@@ -2377,7 +2426,7 @@ impl Client {
     /// private pages there, or ending them, as it says (doc-26).
     fn make(&self, op: StageOp) -> std::io::Result<()> {
         use cladefs_core::dax::Private;
-        let stage = self.stage.get().ok_or_else(|| std::io::Error::other("no window"))?;
+        let stage = self.stage().ok_or_else(|| std::io::Error::other("no window"))?;
         let private = |keep| if keep { Private::Keep } else { Private::End };
         match op {
             StageOp::Remap { offset, len, keep_private, anew } => {

@@ -8799,6 +8799,10 @@ mod place;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod stream;
 
+/// Boards 16001 & 16002: cross-platform `Request::Window` + `Request::GuestStream` regressions.
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+mod dax_window;
+
 /// TASK-330.3: the daemon against a degraded bucket, for a long while.
 mod soak;
 

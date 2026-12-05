@@ -179,30 +179,35 @@ pub(crate) trait Mesh: Send + Sync {
     async fn read(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasReadRequest,
     ) -> Result<proto::CasReadResponse, CallError>;
 
     async fn locate(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasLocateRequest,
     ) -> Result<proto::CasLocateResponse, CallError>;
 
     async fn announce(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasAnnounceRequest,
     ) -> Result<(), CallError>;
 
     async fn get_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasGetActionRequest,
     ) -> Result<proto::CasGetActionResponse, CallError>;
 
     async fn put_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasPutActionRequest,
     ) -> Result<(), CallError>;
 }
@@ -212,16 +217,34 @@ pub(crate) trait Mesh: Send + Sync {
 pub(crate) struct DaemonMesh(pub Weak<Daemon>);
 
 impl DaemonMesh {
-    /// A client of the peer at `address`, and its channel, held as long as the call.
-    fn client(
+    /// A client of the peer at `address`, and its channel, verified to still belong to
+    /// `expected_gen` both before and after acquiring the pooled channel so a concurrent
+    /// `SetPeers` remove-and-readd cannot substitute a replacement channel before site
+    /// verification (board 15983, review 556 #3583).
+    fn client_at(
         &self,
         address: &str,
+        expected_gen: u64,
     ) -> Result<(crate::peers::Client, crate::peers::PeerChannel), CallError> {
         let daemon = self
             .0
             .upgrade()
             .ok_or_else(|| CallError::Transient("the daemon is gone".to_owned()))?;
-        crate::peers::client_on(&daemon, address).map_err(CallError::Transient)
+        let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(CallError::Removed)?;
+        let active_at_gen = || {
+            let (addresses, generation) = peers.active_snapshot();
+            generation == expected_gen
+                && address != peers.me()
+                && addresses.iter().any(|known| known == address)
+        };
+        if !active_at_gen() {
+            return Err(CallError::Removed);
+        }
+        let client = crate::peers::client_on(&daemon, address).map_err(CallError::Transient)?;
+        if !active_at_gen() {
+            return Err(CallError::Removed);
+        }
+        Ok(client)
     }
 }
 
@@ -301,45 +324,50 @@ impl Mesh for DaemonMesh {
     async fn read(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasReadRequest,
     ) -> Result<proto::CasReadResponse, CallError> {
-        let (mut client, _channel) = self.client(address)?;
+        let (mut client, _channel) = self.client_at(address, peer_gen)?;
         answered(READ_DEADLINE, client.cas_read(request)).await
     }
 
     async fn locate(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasLocateRequest,
     ) -> Result<proto::CasLocateResponse, CallError> {
-        let (mut client, _channel) = self.client(address)?;
+        let (mut client, _channel) = self.client_at(address, peer_gen)?;
         answered(METADATA_DEADLINE, client.cas_locate(request)).await
     }
 
     async fn announce(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasAnnounceRequest,
     ) -> Result<(), CallError> {
-        let (mut client, _channel) = self.client(address)?;
+        let (mut client, _channel) = self.client_at(address, peer_gen)?;
         answered(ANNOUNCE_DEADLINE, client.cas_announce(request)).await.map(drop)
     }
 
     async fn get_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasGetActionRequest,
     ) -> Result<proto::CasGetActionResponse, CallError> {
-        let (mut client, _channel) = self.client(address)?;
+        let (mut client, _channel) = self.client_at(address, peer_gen)?;
         answered(METADATA_DEADLINE, client.cas_get_action(request)).await
     }
 
     async fn put_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: proto::CasPutActionRequest,
     ) -> Result<(), CallError> {
-        let (mut client, _channel) = self.client(address)?;
+        let (mut client, _channel) = self.client_at(address, peer_gen)?;
         answered(METADATA_DEADLINE, client.cas_put_action(request)).await.map(drop)
     }
 }
@@ -356,7 +384,7 @@ pub(crate) async fn read(
         asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = cas.mesh.read(address, request).await?;
+    let answer = cas.mesh.read(address, peer_gen, request).await?;
     let mut given = Vec::with_capacity(answer.blobs.len());
     for blob in answer.blobs {
         let sha = sha_of(&blob.digest)
@@ -383,7 +411,7 @@ pub(crate) async fn locate(
         asker: Some(asker),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = cas.mesh.locate(address, request).await?;
+    let answer = cas.mesh.locate(address, peer_gen, request).await?;
     // A site-scoped daemon requires the responder to echo the same site (catching older daemons
     // that ignore `CasAsker.site` as well as cross-site peers; review 517 finding 3317).
     if !expected_site.is_empty() && answer.site != expected_site {
@@ -443,7 +471,7 @@ pub(crate) async fn announce(
             chunk.extend(left.next());
         }
         let request = proto::CasAnnounceRequest { asker: Some(asker.clone()), locations: chunk };
-        cas.mesh.announce(address, request).await?;
+        cas.mesh.announce(address, peer_gen, request).await?;
     }
     Ok(())
 }
@@ -458,7 +486,7 @@ pub(crate) async fn get_action(
     ensure_member(cas, address, peer_gen)?;
     let request =
         proto::CasGetActionRequest { asker: Some(cas.mesh.asker()?), action: action.to_vec() };
-    let answer = cas.mesh.get_action(address, request).await?;
+    let answer = cas.mesh.get_action(address, peer_gen, request).await?;
     if !answer.found {
         return Ok(None);
     }
@@ -484,7 +512,7 @@ pub(crate) async fn put_action(
         result: kept.result.clone(),
         outputs: kept.outputs.iter().map(output).collect(),
     };
-    cas.mesh.put_action(address, request).await
+    cas.mesh.put_action(address, peer_gen, request).await
 }
 
 /// The address of `asker`, a peer's call's, if it is one of the hosts sharing the bucket now, and

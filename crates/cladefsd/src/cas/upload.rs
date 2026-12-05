@@ -103,7 +103,7 @@ struct Progress {
     packs_left: BTreeSet<u64>,
     actions: u64,
     actions_left: BTreeSet<u64>,
-    waiting: VecDeque<Waiting>,
+    waiting: HashMap<u64, Waiting>,
     flushing: Vec<Flushing>,
     flushes: u64,
     /// Blobs given dropped as damaged that no flush returned yet: said by the next to return,
@@ -120,18 +120,18 @@ struct Progress {
     next_entry_id: u64,
     /// Resolved action results currently in `Cas::put_action`'s peer-await window before enqueue.
     pending: HashMap<u64, Arc<ActionResult>>,
-    /// Inverted index mapping each placed output `Sha` (`output.at.is_some()`) to `(entry_id,
-    /// output_idx)` in `pending` or `waiting` so [`Uploads::retire`] runs in O(1) for unrelated
-    /// retirements and O(matches) without scanning unrelated outputs or ever overflowing
-    /// (review 554 #3575/#3578).
-    by_sha: HashMap<Sha, Vec<(u64, usize)>>,
+    /// Inverted index mapping each placed output `Sha` (`output.at.is_some()`) to `entry_id ->
+    /// output indices` across `pending` and `waiting`: O(1) for unrelated retirements, O(1) per
+    /// distinct SHA in `unindex_outputs`, and O(1) entry lookup in `retire` (review 554
+    /// #3575/#3578, review 556 #3585).
+    by_sha: HashMap<Sha, HashMap<u64, Vec<usize>>>,
 }
 
 impl Progress {
     fn index_outputs(&mut self, id: u64, kept: &ActionResult) {
         for (idx, output) in kept.outputs.iter().enumerate() {
             if output.at.is_some() {
-                self.by_sha.entry(output.sha).or_default().push((id, idx));
+                self.by_sha.entry(output.sha).or_default().entry(id).or_default().push(idx);
             }
         }
     }
@@ -139,12 +139,11 @@ impl Progress {
     fn unindex_outputs(&mut self, id: u64, kept: &ActionResult) {
         for output in &kept.outputs {
             if output.at.is_some()
-                && let Some(entries) = self.by_sha.get_mut(&output.sha)
+                && let Some(by_entry) = self.by_sha.get_mut(&output.sha)
+                && by_entry.remove(&id).is_some()
+                && by_entry.is_empty()
             {
-                entries.retain(|&(eid, _)| eid != id);
-                if entries.is_empty() {
-                    self.by_sha.remove(&output.sha);
-                }
+                self.by_sha.remove(&output.sha);
             }
         }
     }
@@ -167,14 +166,15 @@ impl Progress {
     /// Returns `false` without altering `actions_left` or `flushing` when `seq` is no longer in
     /// `waiting` (e.g. a stale expiry after replacement; board 15995).
     fn action_done(&mut self, seq: u64, failed: Option<&str>, require_idle: bool) -> bool {
-        let Some(at) = self
+        let Some(&entry_id) = self
             .waiting
             .iter()
-            .position(|waiting| waiting.seq == seq && (!require_idle || !waiting.writing))
+            .find(|(_, waiting)| waiting.seq == seq && (!require_idle || !waiting.writing))
+            .map(|(id, _)| id)
         else {
             return false;
         };
-        let done = self.waiting.remove(at).expect("checked index");
+        let done = self.waiting.remove(&entry_id).expect("checked entry_id");
         self.unindex_outputs(done.id, &done.kept);
         self.actions_left.remove(&done.earliest);
         if let Some(why) = failed {
@@ -308,12 +308,12 @@ impl Uploads {
         progress.actions = progress.actions.saturating_add(1);
         let seq = progress.actions;
         // At most one waits idle of an action: this one takes its place, and its earliest number.
-        let replaced = progress
+        let replaced_id = progress
             .waiting
             .iter()
-            .position(|waiting| waiting.action == action && !waiting.writing)
-            .and_then(|at| progress.waiting.remove(at));
-        let earliest = match replaced {
+            .find(|(_, waiting)| waiting.action == action && !waiting.writing)
+            .map(|(&id, _)| id);
+        let earliest = match replaced_id.and_then(|id| progress.waiting.remove(&id)) {
             Some(replaced) => {
                 progress.unindex_outputs(replaced.id, &replaced.kept);
                 replaced.earliest
@@ -323,17 +323,20 @@ impl Uploads {
                 seq
             }
         };
-        progress.waiting.push_back(Waiting {
-            id: entry_id,
-            seq,
-            action,
-            kept,
-            since: Instant::now(),
-            writing: false,
-            failures: 0,
-            retry: None,
-            earliest,
-        });
+        progress.waiting.insert(
+            entry_id,
+            Waiting {
+                id: entry_id,
+                seq,
+                action,
+                kept,
+                since: Instant::now(),
+                writing: false,
+                failures: 0,
+                retry: None,
+                earliest,
+            },
+        );
         drop(progress);
         self.kicked.notify_one();
     }
@@ -357,41 +360,49 @@ impl Uploads {
 
     /// Forgets that the blob `sha` is at `remote` in every queued or in-flight-admission result
     /// (including entries currently being written, in case they fail and retry) using the `by_sha`
-    /// inverted index: O(1) for unrelated retirements and O(matches) with no overflow (review 527
-    /// finding 3395, board 15996, review 554 #3575/#3578).
+    /// inverted index and O(1) entry lookup by ID (review 527 finding 3395, board 15996, review
+    /// 554 #3575/#3578, review 556 #3585).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut progress = self.progress.lock().unwrap();
         progress.retire_gen = progress.retire_gen.saturating_add(1);
-        let Some(mut entries) = progress.by_sha.remove(sha) else {
+        let Some(mut by_entry) = progress.by_sha.remove(sha) else {
             return;
         };
-        entries.retain(|&(entry_id, idx)| {
+        by_entry.retain(|&entry_id, indices| {
             let kept = if let Some(kept) = progress.pending.get_mut(&entry_id) {
                 kept
-            } else if let Some(waiting) =
-                progress.waiting.iter_mut().find(|waiting| waiting.id == entry_id)
-            {
+            } else if let Some(waiting) = progress.waiting.get_mut(&entry_id) {
                 &mut waiting.kept
             } else {
                 return false;
             };
-            let matches = kept.outputs.get(idx).is_some_and(|output| {
-                output.sha == *sha
-                    && output.at.as_ref().is_some_and(|(key, stored)| {
-                        **key == *remote.key && *stored == remote.stored
-                    })
-            });
-            if matches {
-                if let Some(output) = Arc::make_mut(kept).outputs.get_mut(idx) {
-                    output.at = None;
+            let mut matched = Vec::new();
+            indices.retain(|&idx| {
+                let is_match = kept.outputs.get(idx).is_some_and(|output| {
+                    output.sha == *sha
+                        && output.at.as_ref().is_some_and(|(key, stored)| {
+                            **key == *remote.key && *stored == remote.stored
+                        })
+                });
+                if is_match {
+                    matched.push(idx);
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
+            });
+            if !matched.is_empty() {
+                let kept_mut = Arc::make_mut(kept);
+                for idx in matched {
+                    if let Some(output) = kept_mut.outputs.get_mut(idx) {
+                        output.at = None;
+                    }
+                }
             }
+            !indices.is_empty()
         });
-        if !entries.is_empty() {
-            progress.by_sha.insert(*sha, entries);
+        if !by_entry.is_empty() {
+            progress.by_sha.insert(*sha, by_entry);
         }
     }
 
@@ -445,21 +456,22 @@ impl Uploads {
     /// its action was handed meanwhile, which goes in its place, done as that one is.
     fn action_failed(&self, seq: u64, why: &str) {
         let mut progress = self.progress.lock().unwrap();
-        let Some(at) = progress.waiting.iter().position(|waiting| waiting.seq == seq) else {
+        let Some(&entry_id) =
+            progress.waiting.iter().find(|(_, waiting)| waiting.seq == seq).map(|(id, _)| id)
+        else {
             return;
         };
-        let action = progress.waiting[at].action;
-        let later = progress
+        let action = progress.waiting[&entry_id].action;
+        let later_id = progress
             .waiting
             .iter()
-            .filter(|waiting| waiting.action == action && waiting.seq > seq)
-            .map(|waiting| waiting.seq)
-            .max();
-        if let Some(later) = later {
-            let Some(failed) = progress.waiting.remove(at) else { return };
+            .filter(|(_, waiting)| waiting.action == action && waiting.seq > seq)
+            .max_by_key(|(_, waiting)| waiting.seq)
+            .map(|(&id, _)| id);
+        if let Some(later_id) = later_id {
+            let Some(failed) = progress.waiting.remove(&entry_id) else { return };
             progress.unindex_outputs(failed.id, &failed.kept);
-            let Some(taking) = progress.waiting.iter_mut().find(|waiting| waiting.seq == later)
-            else {
+            let Some(taking) = progress.waiting.get_mut(&later_id) else {
                 return;
             };
             // The failed one's earliest number is the earlier: the one left outstanding.
@@ -469,7 +481,7 @@ impl Uploads {
             }
             return;
         }
-        let waiting = &mut progress.waiting[at];
+        let waiting = progress.waiting.get_mut(&entry_id).expect("checked entry_id");
         waiting.writing = false;
         waiting.failures = waiting.failures.saturating_add(1);
         let backoff = Duration::from_millis(100u64 << waiting.failures.min(6));
@@ -860,21 +872,23 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
 /// finding 3222).
 async fn check_actions(cas: &Arc<Cas>, ask: bool) {
     let now = Instant::now();
-    let waiting: Vec<(u64, Sha, Arc<ActionResult>, Instant)> = {
+    let waiting: Vec<(u64, u64, Sha, Arc<ActionResult>, Instant)> = {
         let progress = cas.uploads.progress.lock().unwrap();
         let writing: HashSet<Sha> = progress
             .waiting
-            .iter()
+            .values()
             .filter(|waiting| waiting.writing)
             .map(|waiting| waiting.action)
             .collect();
-        let idle = progress.waiting.iter().filter(|waiting| {
+        let idle = progress.waiting.values().filter(|waiting| {
             !waiting.writing
                 && !writing.contains(&waiting.action)
                 && waiting.retry.is_none_or(|retry| retry <= now)
         });
-        idle.map(|waiting| (waiting.seq, waiting.action, Arc::clone(&waiting.kept), waiting.since))
-            .collect()
+        idle.map(|waiting| {
+            (waiting.id, waiting.seq, waiting.action, Arc::clone(&waiting.kept), waiting.since)
+        })
+        .collect()
     };
     if waiting.is_empty() {
         return;
@@ -886,7 +900,7 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
     if ask {
         let unknown: Vec<Digest> = waiting
             .iter()
-            .flat_map(|(_, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
+            .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
             .collect();
         if !unknown.is_empty() {
             // What their owners say is noted in the index as hints (`Cas::locate`), then read.
@@ -894,11 +908,14 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             cas.check_hints(&unknown).await;
         }
     }
-    for (seq, action, _, since) in waiting {
+    for (entry_id, seq, action, _, since) in waiting {
         for attempt in 0..MAX_CLAIM_RETRIES {
             let (current_kept, gen_before) = {
                 let progress = cas.uploads.progress.lock().unwrap();
-                match progress.waiting.iter().find(|waiting| waiting.seq == seq && !waiting.writing)
+                match progress
+                    .waiting
+                    .get(&entry_id)
+                    .filter(|waiting| waiting.seq == seq && !waiting.writing)
                 {
                     Some(waiting) => (Arc::clone(&waiting.kept), progress.retire_gen),
                     // Its place taken meanwhile.
@@ -910,8 +927,10 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
                 let claimed = {
                     let mut progress = cas.uploads.progress.lock().unwrap();
                     let retired = progress.retire_gen != gen_before;
-                    let Some(waiting) =
-                        progress.waiting.iter_mut().find(|w| w.seq == seq && !w.writing)
+                    let Some(waiting) = progress
+                        .waiting
+                        .get_mut(&entry_id)
+                        .filter(|waiting| waiting.seq == seq && !waiting.writing)
                     else {
                         // Its place taken meanwhile.
                         break;

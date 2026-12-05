@@ -275,8 +275,17 @@ struct FakeMesh {
 }
 
 impl FakeMesh {
-    /// The CAS at `address`, a call of `what` noted.
-    fn to(&self, address: &str, what: &'static str) -> Result<Arc<Cas>, CallError> {
+    /// The CAS at `address`, a call of `what` noted, verifying the topology generation `peer_gen`
+    /// still matches the active ring before dispatching (review 556 #3583).
+    fn to_at(
+        &self,
+        address: &str,
+        peer_gen: u64,
+        what: &'static str,
+    ) -> Result<Arc<Cas>, CallError> {
+        if self.shared.peer_gen.load(Ordering::Acquire) != peer_gen {
+            return Err(CallError::Removed);
+        }
         self.shared.calls.lock().unwrap().push((address.to_owned(), what));
         if let Some(cb) = self.shared.on_call.lock().unwrap().as_mut() {
             cb(address, what);
@@ -335,49 +344,59 @@ impl Mesh for FakeMesh {
     async fn read(
         &self,
         address: &str,
+        peer_gen: u64,
         request: peer_proto::CasReadRequest,
     ) -> Result<peer_proto::CasReadResponse, CallError> {
-        let cas = self.to(address, "read")?;
+        let cas = self.to_at(address, peer_gen, "read")?;
         peer::serve_read(&cas, request).await.map_err(said)
     }
 
     async fn locate(
         &self,
         address: &str,
+        peer_gen: u64,
         request: peer_proto::CasLocateRequest,
     ) -> Result<peer_proto::CasLocateResponse, CallError> {
         self.maybe_hold("locate").await;
         if let Some(answer) = self.shared.locate_answer.lock().unwrap().clone() {
             return Ok(answer);
         }
-        peer::serve_locate(&*self.to(address, "locate")?, request).map_err(said)
+        peer::serve_locate(&*self.to_at(address, peer_gen, "locate")?, request).map_err(said)
     }
 
     async fn announce(
         &self,
         address: &str,
+        peer_gen: u64,
         request: peer_proto::CasAnnounceRequest,
     ) -> Result<(), CallError> {
         self.maybe_hold("announce").await;
-        peer::serve_announce(&*self.to(address, "announce")?, request).map(drop).map_err(said)
+        peer::serve_announce(&*self.to_at(address, peer_gen, "announce")?, request)
+            .map(drop)
+            .map_err(said)
     }
 
     async fn get_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: peer_proto::CasGetActionRequest,
     ) -> Result<peer_proto::CasGetActionResponse, CallError> {
         self.maybe_hold("get_action").await;
-        peer::serve_get_action(&*self.to(address, "get_action")?, request).map_err(said)
+        peer::serve_get_action(&*self.to_at(address, peer_gen, "get_action")?, request)
+            .map_err(said)
     }
 
     async fn put_action(
         &self,
         address: &str,
+        peer_gen: u64,
         request: peer_proto::CasPutActionRequest,
     ) -> Result<(), CallError> {
         self.maybe_hold("put_action").await;
-        peer::serve_put_action(&*self.to(address, "put_action")?, request).map(drop).map_err(said)
+        peer::serve_put_action(&*self.to_at(address, peer_gen, "put_action")?, request)
+            .map(drop)
+            .map_err(said)
     }
 }
 
@@ -1589,19 +1608,41 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
     assert!(circuits.acquire_at("10.0.0.99:9185", 1, half_open).is_none());
 
     // Back to Closed: admits concurrent calls again at the current peer_gen.
-    let pre_prune = circuits.acquire_at(peer, 2, half_open).expect("closed admits");
+    let mut pre_prune = circuits.acquire_at(peer, 2, half_open).expect("closed admits");
+    assert!(!pre_prune.is_site_verified());
     assert!(circuits.acquire_at(peer, 2, half_open).is_some());
+
+    // Review 556 #3584: a late reply from an older `peer_gen` must NOT restore site verification
+    // cleared by `prune` for a retained peer address.
+    circuits.prune(&[peer.to_owned()], 3);
+    pre_prune.mark_site_verified();
+    pre_prune.succeeded();
+    let mut gen3 = circuits.acquire_at(peer, 3, half_open).expect("gen 3 admits");
+    assert!(
+        !gen3.is_site_verified(),
+        "stale gen 2 reply must not restore site verification for gen 3"
+    );
+    gen3.mark_site_verified();
+    gen3.succeeded();
+    let gen3_again = circuits.acquire_at(peer, 3, half_open).expect("gen 3 admits verified");
+    assert!(gen3_again.is_site_verified(), "current gen 3 verification must be cached");
+    drop(gen3_again);
+    // And a new gen 4 admission must not reuse gen 3 verification even before `prune`.
+    let gen4 = circuits.acquire_at(peer, 4, half_open).expect("gen 4 admits");
+    assert!(!gen4.is_site_verified(), "gen 4 must re-verify site rather than trusting gen 3");
+    drop(gen4);
 
     // Foreign peers are rejected until pruned by SetPeers, and stale pre-prune guards cannot
     // alter the new ring's circuit state.
+    let pre_foreign_prune = circuits.acquire_at(peer, 4, half_open).expect("gen 4 admits");
     {
         let mut inner = circuits.inner.lock().unwrap();
         inner.states.entry(peer.to_owned()).or_default().foreign = true;
     }
-    assert!(circuits.acquire_at(peer, 2, half_open + Duration::from_secs(3600)).is_none());
-    circuits.prune(&[], 3);
-    pre_prune.succeeded();
-    assert!(circuits.acquire_at(peer, 3, half_open).is_some());
+    assert!(circuits.acquire_at(peer, 4, half_open + Duration::from_secs(3600)).is_none());
+    circuits.prune(&[], 5);
+    pre_foreign_prune.succeeded();
+    assert!(circuits.acquire_at(peer, 5, half_open).is_some());
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
@@ -2234,6 +2275,54 @@ async fn retired_output_not_published_across_await_retry_or_admission() {
     a.cas.uploads.kick();
     tokio::time::timeout(PATIENCE, flush_d.wait()).await.unwrap().unwrap();
     assert_eq!(cluster.keys("_cas/ac/").await.len(), 1, "Gap D discarded unrelated durable output");
+
+    // --- Gap E (review 556 #3585): duplicate outputs in queued actions retire & unindex in O(N) ---
+    let blob_e = noise(50, 512);
+    a.put(&[&blob_e]).await;
+    a.flush().await;
+    let remote_e = a.entry(&blob_e).unwrap().remote.unwrap();
+    let sha_e = format::sha256(&blob_e);
+    let dup_outputs: Vec<Output> = (0..2_000)
+        .map(|_| Output {
+            sha: sha_e,
+            size: blob_e.len() as u64,
+            at: Some((Arc::clone(&remote_e.key), remote_e.stored)),
+        })
+        .collect();
+    let dup_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let dup_held = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&dup_gate), Arc::clone(&dup_held)));
+    a.cas.uploads.publish(
+        format::sha256(b"board-15996-dup-waiter"),
+        Arc::new(ActionResult {
+            result: b"dup-wait".to_vec(),
+            outputs: vec![Output { sha: missing_b_sha, size: 64, at: None }],
+        }),
+    );
+    tokio::time::timeout(PATIENCE, dup_held.notified()).await.unwrap();
+    a.cas.uploads.publish(
+        format::sha256(b"board-15996-dup-1"),
+        Arc::new(ActionResult { result: b"dup1".to_vec(), outputs: dup_outputs.clone() }),
+    );
+    a.cas.uploads.publish(
+        format::sha256(b"board-15996-dup-2"),
+        Arc::new(ActionResult { result: b"dup2".to_vec(), outputs: dup_outputs }),
+    );
+    // Retiring `remote_e` clears all 2,000 duplicate slots in both queued actions and cleanly
+    // unindexes them without quadratic scanning.
+    cluster.raw.delete(&remote_e.key).await.unwrap();
+    a.cas.retire(&sha_e, &remote_e);
+    churn_index(&a.cas, 120_000);
+    let flush_e = a.cas.uploads.flush();
+    dup_gate.add_permits(1);
+    let err_e = tokio::time::timeout(PATIENCE, flush_e.wait()).await.unwrap().unwrap_err();
+    assert_eq!(err_e.code(), tonic::Code::FailedPrecondition, "{err_e:?}");
+    assert_eq!(
+        cluster.keys("_cas/ac/").await.len(),
+        1,
+        "Gap E published retired duplicate-output actions"
+    );
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
