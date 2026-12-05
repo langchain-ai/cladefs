@@ -9,8 +9,8 @@ updated_date: '2026-12-05 12:00'
 
 Design, 2026-12-05, board 16161. Nothing here is built. The user chose the approach (the workerd
 cluster's leader fencing, `src/workerd/server/cluster/leader.rs`); this doc fits it to cladefs. It
-changes the frozen bucket layout: no code until the user approves the format (Format and
-ratchet, below).
+changes the frozen bucket layout; the user approved bucket layout 38 as described here
+(2026-12-05, in conversation).
 
 ## Why
 
@@ -126,9 +126,38 @@ a crashed taker could be mistaken for the cell's (the counterexample is in Colle
 next state. `make_version` returns once a state naming it counts, so readers that read states alone
 find every version they were told of. Drops and shares: a state, counted by the GET.
 
-**Fast WAL** (doc-29): activation is a state, counted by the GET, before the first append to the new
-WAL; so a taker that reads F's newest state finds every WAL its writer appended an acknowledged
-commit to. The WAL's own fencing (tombstones at takeover) is unchanged.
+**Fast WAL** (doc-29). Two fences, each where it fits:
+
+- **The WAL keeps its active fence.** A fast-WAL commit is acknowledged by its zonal append alone
+  (~2-3 ms); a GET of the regional record after each append would add a regional round trip and
+  undo the point. The taker's `Fence` appended at the old WAL's tail (offset-checked) is what
+  fences it, with no request on the commit path. Unchanged: offset-checked appends, `Rolled`,
+  `Fence`, the 36-byte tombstones, `rollBeforeNext`, the walk by segment number (no LIST in the
+  zonal bucket).
+- **Cold segments get the passive fence.** Write-once regional objects have no tail to append a
+  fence to; the GET after the write is their fence.
+
+What moves from the head:
+
+- `fast_wal` (`fsync`, `active`) is in the state. **Activation** is a state, counted by the GET,
+  before the first append to the new WAL, so a taker reading F's newest state finds every WAL its
+  writer appended an acknowledged commit to.
+- **Take** (doc-29's steps around this doc's): CAS the record; read F's newest state for `active`;
+  fence and read the old WAL; flush its commits as cold segments of E+1 (large extents copied under
+  E+1 keys); LIST F's cold segments; create `state/E+1.0` naming the flushed segments and the
+  taker's own WAL as active; the open CAS. doc-29's `keepOldWalInHead` (the head keeps naming the
+  old WAL until activation) and `activateAfterFlush` (acknowledge the flush and switch `active` in
+  one swap) become the open CAS: until it lands, `opened` still names F, whose state names the old
+  WAL. A taker crashing before it leaves the next taker the same old WAL, already fenced.
+- **WAL reclaim** (`deleteWalAfterAck`) waits for the cold acknowledgement, now a GET: on GCS, a WAL
+  object is tombstoned up to ~1 s sooner, and the degraded mode (fast bucket down, commits waiting
+  for the cold path) no longer waits for the spacing.
+- **`protectWalEpoch`**: the collector reads the active WAL epoch from the newest state of the
+  record's `opened` epoch, mid-take too (F's), and keeps that epoch's large extents at or past its
+  end, as now.
+
+specs/fast-wal (FastWal.tla) changes with it: the cold head's CAS acknowledgements become GETs, and
+`keepOldWalInHead`/`activateAfterFlush` become the open CAS.
 
 **Replication** (doc-21): members keep a commit until the writer tells them it is acknowledged, as
 now with "named by the head". The configuration stays on the record.
@@ -220,7 +249,7 @@ specs/bucket (Bucket.tla) is rewritten for the rule, in place, under 10 min a mo
 ## Order of work
 
 1. Spec (above), every model and mutation passing.
-2. The user approves format 38 (the record's fields, `state/<epoch>.<n>`'s fields).
+2. ~~The user approves format 38~~ (approved 2026-12-05).
 3. `layout` 38 and corpus; `head` split into `record` and `state`; `Writer::acknowledge` by GET;
    `head::take` as above; recovery from states; collector rules and re-read; readers.
 4. `cladefs_wasm` client and gateway; madsim world faults at each step of a take and of an
