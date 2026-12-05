@@ -880,7 +880,7 @@ impl ObjectBucket {
 /// Decodes `%XX` percent-escapes emitted by `object_store::path::Path::from` back into raw
 /// `Bucket` key strings (leaving `%2F`/`%2f` intact so an encoded slash cannot split a segment;
 /// board 16138).
-fn decode_object_path(raw: &str) -> String {
+pub(crate) fn decode_object_path(raw: &str) -> String {
     if !raw.contains('%') {
         return raw.to_owned();
     }
@@ -1385,7 +1385,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         None => (backend, no_retry, pages, appends),
     };
-    let prefix = decode_object_path(path.as_ref());
+    let prefix = path.to_string();
     Ok(Reached {
         objects,
         no_retry,
@@ -6622,6 +6622,79 @@ pub(crate) mod tests {
                 assert_eq!(sub.objects.len(), 1);
                 assert_eq!(sub.objects[0].key, "dir#1/obj#2");
                 assert_eq!(fs_bucket.get(&sub.objects[0].key).await.unwrap().bytes, b"fs-nested");
+
+                // Review 630 #3993: single-item pagination (`max = 1`) must preserve decoded
+                // logical key order (`#` 0x23 < `$` 0x24 < `%` 0x25) across page boundaries on
+                // both paginated `Local` and unpaged `InMemory`.
+                for k in ["#", "$", "%"] {
+                    mem.put(k, k.as_bytes().into(), PutMode::Create).await.unwrap();
+                    fs_bucket.put(k, k.as_bytes().into(), PutMode::Create).await.unwrap();
+                }
+                async fn collect_single_pages(b: &ObjectBucket) -> Vec<String> {
+                    let mut out = Vec::new();
+                    let mut after: Option<String> = None;
+                    loop {
+                        let page = b
+                            .list_delimited("", Page { after: after.as_deref(), max: 1 })
+                            .await
+                            .unwrap();
+                        for obj in page.objects {
+                            out.push(obj.key);
+                        }
+                        for pref in page.prefixes {
+                            out.push(pref);
+                        }
+                        match page.next {
+                            Some(tok) => after = Some(tok),
+                            None => break,
+                        }
+                    }
+                    out
+                }
+                let mem_pages = collect_single_pages(&mem).await;
+                let fs_pages = collect_single_pages(&fs_bucket).await;
+                let expected_sorted = |mut keys: Vec<String>| {
+                    keys.sort();
+                    keys
+                };
+                assert_eq!(
+                    mem_pages,
+                    expected_sorted(mem_pages.clone()),
+                    "prefix={prefix:?}: InMemory single-item pages must be globally sorted"
+                );
+                assert_eq!(
+                    fs_pages,
+                    expected_sorted(fs_pages.clone()),
+                    "prefix={prefix:?}: paginated Local single-item pages must be globally sorted"
+                );
+                let hash_pos = fs_pages.iter().position(|k| k == "#").unwrap();
+                let dollar_pos = fs_pages.iter().position(|k| k == "$").unwrap();
+                let pct_pos = fs_pages.iter().position(|k| k == "%").unwrap();
+                assert!(
+                    hash_pos < dollar_pos && dollar_pos < pct_pos,
+                    "prefix={prefix:?}: expected `#` < `$` < `%`, got {fs_pages:?}"
+                );
+            }
+
+            // Review 630 #3990: URL prefix parsing must NOT double-decode `%2523` into `#`,
+            // keeping `memory:///p%2523` and `memory:///p%23` on distinct physical roots.
+            let b_pct = ObjectBucket::from_url("memory:///p%2523").unwrap();
+            let b_hash = ObjectBucket::from_url("memory:///p%23").unwrap();
+            assert_ne!(
+                b_pct.prefix, b_hash.prefix,
+                "p%2523 and p%23 URL prefixes must remain distinct"
+            );
+            assert_ne!(
+                b_pct.path("k").as_ref(),
+                b_hash.path("k").as_ref(),
+                "p%2523 and p%23 must map to distinct physical object paths"
+            );
+            for (label, b) in [("p%2523", &b_pct), ("p%23", &b_hash)] {
+                b.put("a#b", label.as_bytes().into(), PutMode::Create).await.unwrap();
+                let listed = b.list("").await.unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].key, "a#b");
+                assert_eq!(b.get("a#b").await.unwrap().bytes, label.as_bytes());
             }
         });
     }

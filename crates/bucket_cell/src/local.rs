@@ -264,18 +264,18 @@ impl Local {
                 continue;
             };
             let location = Path::from_iter(dir_path_obj.parts().chain(std::iter::once(part)));
-            let sort_key = if is_dir {
-                format!("{}/", location.as_ref())
-            } else {
-                location.as_ref().to_owned()
-            };
+            // Order and paginate by decoded logical `Bucket` key rather than percent-encoded
+            // `Path` bytes so keys like `#` (`%23`, 0x23) sort before `$` (0x24) consistently
+            // across single-item pages and match unpaged listings (board 16138, review 630 #3993).
+            let decoded = crate::object_bucket::decode_object_path(location.as_ref());
+            let sort_key = if is_dir { format!("{decoded}/") } else { decoded };
             if let Some(after) = after
                 && sort_key.as_str() <= after
             {
                 continue;
             }
             if let Some(offset) = offset
-                && sort_key.as_str() <= offset
+                && sort_key.as_str() <= crate::object_bucket::decode_object_path(offset).as_str()
             {
                 continue;
             }

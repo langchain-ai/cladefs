@@ -1495,7 +1495,16 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             log::warn!("cladefsd: CAS: writing an index manifest: {err}: tried again");
             let mut progress = cas.uploads.progress.lock().unwrap();
             let later = std::mem::take(&mut progress.listed);
-            progress.listed.extend(published_items);
+            progress.listed.extend(published_items.into_iter().map(|mut it| {
+                // `write_manifest` may have persisted the manifest before its response was lost
+                // (e.g. network drop/503): mark `manifest_published = true` so if the pack is
+                // replaced before retry, pre-PUT verification still publishes a corrective
+                // replacement manifest before `Flush` completes (review 630 #3991).
+                if let PendingSource::ReconciledUp { manifest_published, .. } = &mut it.source {
+                    *manifest_published = true;
+                }
+                it
+            }));
             progress.listed.extend(left);
             progress.listed.extend(later);
             return false;

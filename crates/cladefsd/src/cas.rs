@@ -900,6 +900,12 @@ pub(crate) struct Cas {
     /// `FindMissingBlobs`/`PutBlob` until their manifest is durably published or the key is
     /// retired/replaced (board 16140, review 620 #3910).
     pending_reconcile_packs: Mutex<HashSet<Arc<str>>>,
+    /// Pack keys quarantined because two manifests disagreed on their table fingerprint while live
+    /// bucket verification failed transiently: tracked independently of the bounded `known.packs`
+    /// LRU so fingerprint eviction can never strand a quarantined pack without reconciling it
+    /// (board 16174, review 630 #3992). Lock order: acquired strictly after
+    /// `pending_reconcile_packs` and before `uploads.progress`.
+    conflict_quarantined_packs: Mutex<HashSet<Arc<str>>>,
     memory: Mutex<Bounded<Sha, Arc<[u8]>>>,
     actions: Mutex<Bounded<Sha, Arc<ActionResult>>>,
     /// Per-peer circuit breakers (Closed / Open with backoff / Half-Open single probe / Foreign).
@@ -1161,6 +1167,7 @@ impl Cas {
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             replaced_packs: Mutex::new(ReplacedPacks::new()),
             pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
+            conflict_quarantined_packs: Mutex::new(HashSet::new()),
             memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
                 (blob.len() as u64).saturating_add(64)
             })),
@@ -1411,6 +1418,12 @@ impl Cas {
         self.pending_reconcile_packs.lock().unwrap().contains(pack_key)
     }
 
+    /// Whether `pack_key` is currently quarantined due to a manifest fingerprint conflict whose live
+    /// bucket verification has not yet succeeded (board 16174, review 630 #3992).
+    pub(crate) fn is_conflict_quarantined(&self, pack_key: &str) -> bool {
+        self.conflict_quarantined_packs.lock().unwrap().contains(pack_key)
+    }
+
     /// Releases `pack_key` from `pending_reconcile_packs` once its manifest is published or the
     /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910).
     pub(crate) fn clear_pending_reconcile(&self, pack_key: &str) {
@@ -1434,6 +1447,7 @@ impl Cas {
         self.retired_packs.lock().unwrap().insert(Arc::clone(pack_key), ());
         self.replaced_packs.lock().unwrap().remove(pack_key);
         self.pending_reconcile_packs.lock().unwrap().remove(pack_key.as_ref());
+        self.conflict_quarantined_packs.lock().unwrap().remove(pack_key.as_ref());
         self.uploads.retire_pack(pack_key);
     }
 
@@ -1450,6 +1464,7 @@ impl Cas {
         let _retired_packs = self.retired_packs.lock().unwrap();
         let _replaced_packs = self.replaced_packs.lock().unwrap();
         self.pending_reconcile_packs.lock().unwrap().insert(Arc::clone(pack_key));
+        self.conflict_quarantined_packs.lock().unwrap().insert(Arc::clone(pack_key));
         let affected: Vec<Sha> = index
             .map
             .iter_lru()
@@ -1481,6 +1496,7 @@ impl Cas {
             let mut replaced = self.replaced_packs.lock().unwrap();
             let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
             self.pending_reconcile_packs.lock().unwrap().remove(pack_key.as_ref());
+            self.conflict_quarantined_packs.lock().unwrap().remove(pack_key.as_ref());
             let stale_shas: Vec<Sha> = index
                 .map
                 .iter_lru()
@@ -1747,7 +1763,12 @@ impl Cas {
             (removed, unverified.is_empty())
         };
         if let Some(pack) = removed {
-            self.pending_reconcile_packs.lock().unwrap().remove(key);
+            {
+                let mut pending = self.pending_reconcile_packs.lock().unwrap();
+                if !self.conflict_quarantined_packs.lock().unwrap().contains(key) {
+                    pending.remove(key);
+                }
+            }
             if pack.has_corrupt_local_table() || pack.entries() != remote_table.entries {
                 log::warn!(
                     "cladefsd: CAS: manifest for {key} does not match recovered local .up table: \

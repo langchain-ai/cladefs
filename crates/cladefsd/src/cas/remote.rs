@@ -1149,10 +1149,11 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                 for Listed { key: pack_key, table } in listed {
                                     let fp = table_fingerprint(&table);
                                     cas.mark_up_manifested(&pack_key, &table);
-                                    let conflict = known
-                                        .packs
-                                        .peek(&pack_key)
-                                        .is_some_and(|prev| prev.is_some_and(|p| p != fp));
+                                    let conflict = cas.is_conflict_quarantined(&pack_key)
+                                        || known
+                                            .packs
+                                            .peek(&pack_key)
+                                            .is_some_and(|prev| prev.is_some_and(|p| p != fp));
                                     if conflict {
                                         // Two manifests disagree on `pack_key`'s table (e.g. a
                                         // retried older manifest GET arriving after a newer
@@ -1252,16 +1253,41 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
         let mut unlisted: Vec<(Arc<str>, u64)> = Vec::new();
+        let mut quarantined_conflicts: Vec<Arc<str>> = Vec::new();
         for meta in listing.objects {
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta.key, meta.size);
                 let key = Arc::<str>::from(meta.key);
-                if cas.is_pending_reconcile(&key) {
+                if cas.is_conflict_quarantined(&key) {
+                    // Reconcile conflict-quarantined packs directly even if the conflicting
+                    // manifest was deleted or `known.packs` evicted its fingerprint (board 16174,
+                    // review 630 #3992).
+                    quarantined_conflicts.push(key);
+                } else if cas.is_pending_reconcile(&key) {
                     // Keep recovered `.up` packs out of authoritative discovery until
                     // `write_manifests` publishes or resolves them (board 16140, review 620 #3910).
                     skipped_pending = true;
                 } else if known.packs.peek(&key).is_none() {
                     unlisted.push((key, meta.size));
+                }
+            }
+        }
+        for key in quarantined_conflicts {
+            match read_table_stable(cas, &key).await {
+                Ok(StableTable::Present { table: actual, .. }) => {
+                    let actual_fp = table_fingerprint(&actual);
+                    cas.replace_pack_entries(&key, &actual);
+                    known.packs.insert(key, Some(actual_fp));
+                    learned += 1;
+                }
+                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                    cas.retire_pack(&key);
+                    known.packs.insert(key, None);
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: CAS: reconciling quarantined {key}: {err}: will retry");
+                    first_err.get_or_insert(err);
+                    skipped_pending = true;
                 }
             }
         }

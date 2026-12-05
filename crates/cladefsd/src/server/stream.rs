@@ -2494,19 +2494,9 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<(), Errno> {
-        let (units, file) = match self.request_disk_dirty().await {
-            Ok(reply) => reply,
-            Err(errno) => {
-                // If the VMM failed or sent a malformed `DISK_DIRTY_ACK` (e.g. missing transfer
-                // fd; board 16156), abort staged writes and latch `disk.failed` so no later commit
-                // can succeed on stale dirty state.
-                disk.blocks.abort();
-                disk.failed = true;
-                return Err(errno);
-            }
-        };
+        let reply = self.request_disk_dirty().await;
         let unit = cladefs_core::dax::map_unit();
-        finish_dirty_disk_transfer(&disk.blocks, &mut disk.failed, disk.size, unit, units, file)
+        apply_disk_dirty_outcome(&disk.blocks, &mut disk.failed, disk.size, unit, reply)
     }
 
     #[cfg(target_os = "macos")]
@@ -3003,6 +2993,29 @@ fn dax_disk_overlay_discards(
 /// error) aborts staged writes and marks `*failed = true` so subsequent commits cannot silently
 /// succeed on stale disk data (board 16127).
 #[cfg(any(target_os = "macos", test))]
+fn apply_disk_dirty_outcome(
+    blocks: &block_device::BlockDevice,
+    failed: &mut bool,
+    disk_size: u64,
+    unit: u64,
+    reply: Result<(u64, Option<OwnedFd>), super::DiskDirtyError>,
+) -> Result<(), Errno> {
+    let (units, file) = match reply {
+        Ok(reply) => reply,
+        Err(super::DiskDirtyError::Retryable(errno)) => return Err(errno),
+        Err(super::DiskDirtyError::Fatal(errno)) => {
+            // Malformed `DISK_DIRTY_ACK` or lost VM connection leaves VMM dirty-bit state unknown:
+            // abort staged writes and latch `failed` so no later commit can succeed on stale dirty
+            // state (board 16156, review 630 #3988/#3989).
+            let _ = blocks.abort_staged();
+            *failed = true;
+            return Err(errno);
+        }
+    };
+    finish_dirty_disk_transfer(blocks, failed, disk_size, unit, units, file)
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn finish_dirty_disk_transfer(
     blocks: &block_device::BlockDevice,
     failed: &mut bool,
@@ -3278,6 +3291,46 @@ mod dax_disk_tests {
             Ok(())
         );
         assert!(!failed);
+
+        // Retryable negative `DISK_DIRTY_ACK` (e.g. transient EIO before dirty bits change) must
+        // return the errno WITHOUT latching `failed`, allowing a subsequent retry to succeed
+        // (review 630 #3989).
+        let mut failed = false;
+        assert_eq!(
+            apply_disk_dirty_outcome(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                Err(crate::server::DiskDirtyError::Retryable(Errno::EIO)),
+            ),
+            Err(Errno::EIO)
+        );
+        assert!(!failed, "retryable negative DISK_DIRTY_ACK must not poison disk.failed");
+        assert_eq!(
+            apply_disk_dirty_outcome(&blocks, &mut failed, disk_size, unit, Ok((0, None))),
+            Ok(())
+        );
+        assert!(!failed);
+
+        // Fatal `DISK_DIRTY_ACK` (malformed reply or lost connection) must abort staged writes and
+        // poison `failed` (board 16156, review 630 #3988).
+        blocks.write(0, &vec![0xABu8; unit as usize]).unwrap();
+        let mut failed = false;
+        assert_eq!(
+            apply_disk_dirty_outcome(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                Err(crate::server::DiskDirtyError::Fatal(Errno::EINVAL)),
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert!(failed, "fatal DISK_DIRTY_ACK error must poison disk.failed");
+        let mut readback = vec![0xFFu8; unit as usize];
+        blocks.read(0, &mut readback).unwrap();
+        assert!(readback.iter().all(|&b| b == 0), "staged writes must be aborted on fatal error");
 
         // Missing fd with units > 0 -> EINVAL and failed == true.
         let mut failed = false;

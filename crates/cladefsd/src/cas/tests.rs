@@ -106,6 +106,9 @@ enum Act {
     Hold(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
     /// Held until the semaphore lets it go, then returns a transient 503 bucket error.
     HoldFail(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
+    /// Held until the semaphore lets it go, persists the object into the bucket, and then returns
+    /// a transient 503 error (simulating a lost PUT response after durable write; review 630 #3991).
+    HoldPersistFail(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
 }
 
 /// The bucket's objects, in memory, as [`Rule`]s say.
@@ -179,6 +182,12 @@ impl ObjectStore for Objects {
             Some(Act::HoldFail(gate, held)) => {
                 held.notify_one();
                 gate.acquire().await.unwrap().forget();
+                return Err(Self::failure());
+            }
+            Some(Act::HoldPersistFail(gate, held)) => {
+                held.notify_one();
+                gate.acquire().await.unwrap().forget();
+                let _ = self.inner.put_opts(location, payload, opts).await?;
                 return Err(Self::failure());
             }
             _ => {}
@@ -6476,6 +6485,187 @@ async fn conflicting_manifest_with_failing_head_quarantines_pack_before_put() {
     cold.cas.indexed().await;
     assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
     assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+}
+
+/// Review 630 #3991: if the initial `write_manifest` PUT persists stale manifest A in the bucket
+/// but its HTTP response is lost (`Err`), and the pack is replaced by B before the retry runs, the
+/// retry must still publish a corrective manifest for B before `Flush` completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_up_lost_put_response_still_publishes_corrective_manifest() {
+    let blob_a = noise(1164, 2048);
+    let blob_b = noise(1165, 2048);
+
+    let cluster = Cluster::new();
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key = cluster.keys("_cas/packs/").await.pop().unwrap();
+    let orig_len = cluster.object(&key).await.len();
+    drop(writer1);
+
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+        }
+    }
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::HoldPersistFail(Arc::clone(&gate), Arc::clone(&held)),
+    );
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    writer2.cas.indexed().await;
+    tokio::time::timeout(PATIENCE, held.notified())
+        .await
+        .expect("initial manifest PUT must reach _cas/index/");
+
+    // Overwrite `key` with same-length `pack_b`, then release the held PUT: the stale manifest A
+    // IS persisted in the bucket, yet `write_manifest` returns Err (lost response).
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_b.len(), orig_len);
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+
+    gate.add_permits(1);
+    writer2.flush().await;
+
+    let manifests = cluster.keys("_cas/index/").await;
+    assert!(
+        manifests.len() >= 2,
+        "lost-response stale manifest must be followed by a durable corrective manifest, got {manifests:?}"
+    );
+    let cold = cluster.node("cold", Settings { memory_bytes: 0, ..settings() }, false);
+    cold.cas.indexed().await;
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(
+        cold.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "cold reader must not trust stale blob_a from lost-response manifest A"
+    );
+}
+
+/// Review 630 #3992: evicting `pack_key`'s fingerprint from the bounded `known.packs` LRU after a
+/// conflict + failed `HEAD` must NOT strand `pack_key` quarantined when manifest B retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1166, 2048);
+    let blob_b = noise(1167, 2048);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let mut pack_a = rec_a.encode();
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+    let mut pack_b = rec_b.encode();
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+
+    let today = format::date(cluster.raw.now());
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000003992.pack"));
+    let m_a = format!("_cas/index/{today}/0000000000000001-0000000000003992.idx");
+    let m_b = format!("_cas/index/{today}/0000000000000002-0000000000003992.idx");
+    let m_evict = format!("_cas/index/{today}/0000000000000003-0000000000003992.idx");
+
+    cluster.raw.put(&key, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_a,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_a }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+    let node = cluster.node(
+        "node",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    node.cas.indexed().await;
+    assert!(node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap().is_empty());
+
+    // Replace `key` with `pack_b`, publish conflicting `m_b`, AND publish a third manifest naming
+    // 1,100 other packs (> `known.packs` cap of 1,024) in the same scan while `HEAD(key)` fails
+    // once.
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_b,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_b }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let filler_listed: Vec<format::Listed> = (0u64..1100)
+        .map(|i| {
+            let mut sha = [0u8; 32];
+            sha[..8].copy_from_slice(&(0x3992_0000 + i).to_le_bytes());
+            format::Listed {
+                key: Arc::from(format!("_cas/packs/{today}/{i:032x}.pack")),
+                table: Table {
+                    entries: vec![(
+                        sha,
+                        Stored {
+                            offset: format::HEADER,
+                            len: 1,
+                            raw_len: 1,
+                            encoding: format::Encoding::Raw,
+                            crc: 0,
+                        },
+                    )],
+                },
+            }
+        })
+        .collect();
+    cluster
+        .raw
+        .put(&m_evict, format::encode_manifest(&filler_listed).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    cluster.objects.rule(Op::Head, &*key, 1, Act::Refuse);
+
+    // First refresh: `m_b` hits conflict -> quarantines `key` -> `HEAD` fails; `m_evict` evicts
+    // `key`'s fingerprint from `known.packs`.
+    assert!(node.cas.refresher.refresh_manifests().await.is_err());
+    assert!(node.cas.is_conflict_quarantined(&key));
+
+    // Second refresh (now `HEAD` succeeds): even though `known.packs` evicted `key`, `m_b` must
+    // still reconcile `key` against the live bucket, clear quarantine, and make `blob_b` readable!
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert!(
+        !node.cas.is_conflict_quarantined(&key) && !node.cas.is_pending_reconcile(&key),
+        "retry must reconcile and clear conflict quarantine even after known.packs eviction"
+    );
+    assert_eq!(node.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "stale blob_a must stay rejected after reconciliation"
+    );
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

@@ -1435,7 +1435,11 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
-                                let _ = reply.send(status.map(|units| (units, file)));
+                                let _ = reply.send(
+                                    status
+                                        .map(|units| (units, file))
+                                        .map_err(DiskDirtyError::Retryable),
+                                );
                             }
                         }
                         Err(errno) => {
@@ -1465,7 +1469,7 @@ fn receive(
                                     .as_mut()
                                     .and_then(|acks| acks.remove(&message.header.id))
                                 {
-                                    let _ = reply.send(Err(errno));
+                                    let _ = reply.send(Err(DiskDirtyError::Fatal(errno)));
                                 }
                                 connection.peer.let_go(format_args!(
                                     "sent malformed DISK_DIRTY_ACK (id {}, {errno:?})",
@@ -1982,6 +1986,17 @@ const SHRINK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// What works behind a connection's cell, a task, and what stops it, dropped.
 type Behind = (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>);
 
+/// Outcome of asking the VM process for dirty DAX disk pages (`DISK_DIRTY_ACK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskDirtyError {
+    /// Valid negative `DISK_DIRTY_ACK` returned by the VMM before mutating dirty bits: caller may
+    /// retry on the next commit without poisoning `disk.failed` (review 630 #3989).
+    Retryable(Errno),
+    /// Malformed `DISK_DIRTY_ACK` or broken VM connection where dirty-bit state is unknown: caller
+    /// must abort staged writes and latch `disk.failed = true` (board 16156).
+    Fatal(Errno),
+}
+
 /// A connection's cell and window.
 pub(super) struct Connection {
     this: Weak<Connection>,
@@ -2019,7 +2034,10 @@ pub(super) struct Connection {
     disk_dirty_acks: SharedLock<
         Mutex<
             Option<
-                HashMap<u64, tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), Errno>>>,
+                HashMap<
+                    u64,
+                    tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), DiskDirtyError>>,
+                >,
             >,
         >,
     >,
@@ -2458,7 +2476,9 @@ impl Connection {
     /// cladefs: asks the VM process's second stage to re-arm dirty private disk units read-only
     /// and snapshot their bytes into a temp file (`Told::DiskDirty` / `Made::DiskDirtyAck`).
     #[cfg(all(target_os = "macos", not(madsim)))]
-    pub(super) async fn request_disk_dirty(&self) -> Result<(u64, Option<OwnedFd>), Errno> {
+    pub(super) async fn request_disk_dirty(
+        &self,
+    ) -> Result<(u64, Option<OwnedFd>), DiskDirtyError> {
         struct Pending<'a> {
             connection: &'a Connection,
             id: u64,
@@ -2475,7 +2495,7 @@ impl Connection {
         {
             let mut acks = self.disk_dirty_acks.with(Mutex::lock);
             let Some(acks) = acks.as_mut() else {
-                return Err(Errno::EIO);
+                return Err(DiskDirtyError::Fatal(Errno::EIO));
             };
             acks.insert(id, tx);
         }
@@ -2483,9 +2503,9 @@ impl Connection {
         let (header, payload) = Told::DiskDirty { id }.encode();
         if let Err(err) = self.peer.sender.send(header, payload, &[]) {
             log::warn!("cladefsd: asking a VM process for dirty disk pages: {err}");
-            return Err(Errno::EIO);
+            return Err(DiskDirtyError::Fatal(Errno::EIO));
         }
-        rx.await.unwrap_or(Err(Errno::EIO))
+        rx.await.unwrap_or(Err(DiskDirtyError::Fatal(Errno::EIO)))
     }
 
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
@@ -5728,6 +5748,8 @@ mod malformed_ack_tests {
 
         let (priv_tx, priv_rx) = tokio::sync::oneshot::channel();
         connection.privates.with(Mutex::lock).as_mut().unwrap().insert(7, priv_tx);
+        let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+        connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(41, retry_tx);
         let (dirty_tx, dirty_rx) = tokio::sync::oneshot::channel();
         connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(42, dirty_tx);
 
@@ -5747,8 +5769,20 @@ mod malformed_ack_tests {
         assert_eq!(priv_res, Err(Errno::EINVAL));
         assert!(!peer.let_go.load(Ordering::Acquire));
 
-        // 2. Send a malformed DISK_DIRTY_ACK (`units = 1`, 0 fds): must immediately wake waiter
-        //    with EINVAL, mark `peer.let_go`, and terminate `receive()`.
+        // 2. Send a valid negative DISK_DIRTY_ACK (`Err(EIO)`): wakes waiter with
+        //    `DiskDirtyError::Retryable(EIO)` without letting the VM go (review 630 #3989).
+        let (retry_hdr, retry_payload) =
+            Made::DiskDirtyAck { id: 41, status: Err(Errno::EIO) }.encode();
+        client.send(retry_hdr, &retry_payload, &[]).unwrap();
+        let retry_res = tokio::time::timeout(std::time::Duration::from_secs(2), retry_rx)
+            .await
+            .expect("valid negative DISK_DIRTY_ACK must wake waiter")
+            .unwrap();
+        assert_eq!(retry_res.unwrap_err(), DiskDirtyError::Retryable(Errno::EIO));
+        assert!(!peer.let_go.load(Ordering::Acquire));
+
+        // 3. Send a malformed DISK_DIRTY_ACK (`units = 1`, 0 fds): must immediately wake waiter
+        //    with `DiskDirtyError::Fatal(EINVAL)`, mark `peer.let_go`, and terminate `receive()`.
         let (bad_dirty_hdr, bad_dirty_payload) =
             Made::DiskDirtyAck { id: 42, status: Ok(1) }.encode();
         client.send(bad_dirty_hdr, &bad_dirty_payload, &[]).unwrap();
@@ -5757,7 +5791,7 @@ mod malformed_ack_tests {
             .await
             .expect("malformed DISK_DIRTY_ACK must wake waiter without hanging")
             .unwrap();
-        assert_eq!(dirty_res.unwrap_err(), Errno::EINVAL);
+        assert_eq!(dirty_res.unwrap_err(), DiskDirtyError::Fatal(Errno::EINVAL));
         let ended = tokio::time::timeout(std::time::Duration::from_secs(2), gone_rx)
             .await
             .expect("receive loop must terminate after malformed DISK_DIRTY_ACK")
