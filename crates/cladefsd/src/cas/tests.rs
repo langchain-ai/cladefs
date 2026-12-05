@@ -1,0 +1,1190 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! The CAS of hosts sharing a bucket, in one process (review 501): each host a [`Cas`] of its own
+//! directory, their peers' calls answered by each other's handlers ([`Mesh`]), their bucket one in
+//! memory that fails as a test says ([`Objects`]); on Linux, their disk failing as
+//! `fault_injection` says. Each test reproduces a finding of review 501 and failed before its fix;
+//! and every test checks that no task of a CAS ended, as a panic in one does ([`Node`]'s drop).
+
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::format::{self, Table};
+use super::peer::{Mesh, proto as peer_proto};
+use super::*;
+use bucket_cell::bucket::{Bucket as _, PutMode};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use std::path::PathBuf;
+use tokio::task::JoinHandle;
+
+/// A pack's interval long enough that none closes by it during a test.
+const NEVER: Duration = Duration::from_secs(86_400);
+
+/// How long a test waits for what the CAS does in the background.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A host's `[cas]` as tests start from: packs closed by flushes alone, manifests every second.
+fn settings() -> Settings {
+    Settings {
+        prefix: "_cas/".to_owned(),
+        disk: None,
+        disk_bytes: 1 << 30,
+        memory_bytes: 256 << 20,
+        pack_bytes: 16 << 20,
+        flush: NEVER,
+        large_blob_bytes: 2 << 20,
+        push_below_bytes: 64 << 10,
+        index_entries: 1 << 20,
+        manifest_every: Duration::from_secs(1),
+        level: 3,
+    }
+}
+
+/// `len` bytes of `seed`'s, which don't compress.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+fn digest(blob: &[u8]) -> Digest {
+    Digest { sha: format::sha256(blob), size: blob.len() as u64 }
+}
+
+/// Waits until `done` says so, [`PATIENCE`] at most: whether it did.
+async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// What the bucket does with a request of one kind under a prefix, [`Rule::times`] times.
+#[derive(Clone)]
+struct Rule {
+    op: Op,
+    under: String,
+    times: u32,
+    act: Act,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Put,
+    Get,
+}
+
+#[derive(Clone)]
+enum Act {
+    /// Failed, as a bucket out of service fails it: tried again by the bucket's callers.
+    Fail,
+    /// Refused, as a bucket refuses credentials it doesn't let in: never tried again by them.
+    Refuse,
+    /// A new object's put finds another object of its size there first, put just before.
+    Collide,
+    /// Held until the semaphore lets it go, the notify told as it is.
+    Hold(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
+}
+
+/// The bucket's objects, in memory, as [`Rule`]s say.
+#[derive(Debug)]
+struct Objects {
+    inner: Arc<InMemory>,
+    rules: Mutex<Vec<Rule>>,
+}
+
+impl std::fmt::Debug for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a rule of {}", self.under)
+    }
+}
+
+impl std::fmt::Display for Objects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Objects")
+    }
+}
+
+impl Objects {
+    /// The act of the first rule of `op` under which `path` is, counted.
+    fn act(&self, op: Op, path: &ObjectPath) -> Option<Act> {
+        let mut rules = self.rules.lock().unwrap();
+        let rule = rules.iter_mut().find(|rule| {
+            rule.op == op && rule.times > 0 && path.as_ref().starts_with(&rule.under)
+        })?;
+        rule.times -= 1;
+        Some(rule.act.clone())
+    }
+
+    fn refusal() -> object_store::Error {
+        let source = "Server returned non-2xx status code: 403 Forbidden".into();
+        object_store::Error::PermissionDenied { path: String::new(), source }
+    }
+
+    fn failure() -> object_store::Error {
+        let source = "HTTP status server error (503 Service Unavailable)".into();
+        object_store::Error::Generic { store: "Objects", source }
+    }
+
+    fn rule(&self, op: Op, under: &str, times: u32, act: Act) {
+        self.rules.lock().unwrap().push(Rule { op, under: under.to_owned(), times, act });
+    }
+
+    fn clear(&self) {
+        self.rules.lock().unwrap().clear();
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Objects {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        match self.act(Op::Put, location) {
+            Some(Act::Fail) => return Err(Self::failure()),
+            Some(Act::Refuse) => return Err(Self::refusal()),
+            Some(Act::Collide) if opts.mode == object_store::PutMode::Create => {
+                let other = PutPayload::from(vec![0x5a; payload.content_length()]);
+                self.inner.put_opts(location, other, PutOptions::default()).await?;
+            }
+            Some(Act::Hold(gate, held)) => {
+                held.notify_one();
+                gate.acquire().await.unwrap().forget();
+            }
+            _ => {}
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if !options.head && matches!(self.act(Op::Get, location), Some(Act::Fail)) {
+            return Err(Self::failure());
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// What the hosts of a cluster share: who is among them, each host's CAS, the calls made.
+#[derive(Default)]
+struct Shared {
+    members: Mutex<Vec<String>>,
+    hosts: Mutex<HashMap<String, Arc<Cas>>>,
+    /// Each call of a peer's made, to whom, of what.
+    calls: Mutex<Vec<(String, &'static str)>>,
+    /// The hosts no call reaches, as a crashed host's.
+    unreachable: Mutex<HashSet<String>>,
+}
+
+/// A host's peers, as its CAS asks them: the other hosts' handlers called directly.
+struct FakeMesh {
+    me: String,
+    shared: Arc<Shared>,
+}
+
+impl FakeMesh {
+    /// The CAS at `address`, a call of `what` noted.
+    fn to(&self, address: &str, what: &'static str) -> Result<Arc<Cas>, String> {
+        self.shared.calls.lock().unwrap().push((address.to_owned(), what));
+        if self.shared.unreachable.lock().unwrap().contains(address) {
+            return Err(format!("{address}: unreachable"));
+        }
+        let hosts = self.shared.hosts.lock().unwrap();
+        hosts.get(address).cloned().ok_or_else(|| format!("{address}: no such host"))
+    }
+}
+
+fn said(status: Status) -> String {
+    format!("{:?}: {}", status.code(), status.message())
+}
+
+#[async_trait::async_trait]
+impl Mesh for FakeMesh {
+    fn members(&self) -> Option<(String, Vec<String>)> {
+        (!self.me.is_empty())
+            .then(|| (self.me.clone(), self.shared.members.lock().unwrap().clone()))
+    }
+
+    fn asker(&self) -> Result<peer_proto::CasAsker, String> {
+        Ok(peer_proto::CasAsker {
+            bucket: "test".to_owned(),
+            home: 0,
+            root: 0,
+            address: self.me.clone(),
+        })
+    }
+
+    async fn read(
+        &self,
+        address: &str,
+        request: peer_proto::CasReadRequest,
+    ) -> Result<peer_proto::CasReadResponse, String> {
+        let cas = self.to(address, "read")?;
+        peer::serve_read(&cas, request).await.map_err(said)
+    }
+
+    async fn locate(
+        &self,
+        address: &str,
+        request: peer_proto::CasLocateRequest,
+    ) -> Result<peer_proto::CasLocateResponse, String> {
+        peer::serve_locate(&*self.to(address, "locate")?, request).map_err(said)
+    }
+
+    async fn announce(
+        &self,
+        address: &str,
+        request: peer_proto::CasAnnounceRequest,
+    ) -> Result<(), String> {
+        peer::serve_announce(&*self.to(address, "announce")?, request).map(drop).map_err(said)
+    }
+
+    async fn get_action(
+        &self,
+        address: &str,
+        request: peer_proto::CasGetActionRequest,
+    ) -> Result<peer_proto::CasGetActionResponse, String> {
+        peer::serve_get_action(&*self.to(address, "get_action")?, request).map_err(said)
+    }
+
+    async fn put_action(
+        &self,
+        address: &str,
+        request: peer_proto::CasPutActionRequest,
+    ) -> Result<(), String> {
+        peer::serve_put_action(&*self.to(address, "put_action")?, request).map(drop).map_err(said)
+    }
+}
+
+/// Hosts sharing a bucket, each with a directory of its own.
+struct Cluster {
+    dir: tempfile::TempDir,
+    objects: Arc<Objects>,
+    bucket: Arc<ObjectBucket>,
+    /// The bucket's objects as they are, no rule in their way: what a test looks at.
+    raw: Arc<ObjectBucket>,
+    host: Arc<bucket_cell::Host>,
+    shared: Arc<Shared>,
+}
+
+/// A host's CAS, and its tasks: none of which may end while it lives, as a panic ends one.
+struct Node {
+    cas: Arc<Cas>,
+    dir: PathBuf,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let ended = self.tasks.iter().any(JoinHandle::is_finished);
+        for task in &self.tasks {
+            task.abort();
+        }
+        if !std::thread::panicking() {
+            assert!(!ended, "a task of the CAS in {} ended", self.dir.display());
+        }
+    }
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let _ = crate::logging::to_stderr();
+        let inner = Arc::new(InMemory::new());
+        let objects = Arc::new(Objects { inner: Arc::clone(&inner), rules: Mutex::default() });
+        let bucket = Arc::new(ObjectBucket::new(Arc::clone(&objects) as _, ""));
+        let raw = Arc::new(ObjectBucket::new(inner, ""));
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            objects,
+            bucket,
+            raw,
+            host: bucket_cell::Host::new(),
+            shared: Arc::default(),
+        }
+    }
+
+    /// The peer address of host `name`.
+    fn address(name: &str) -> String {
+        format!("{name}:7000")
+    }
+
+    /// Has the hosts sharing the bucket be `names`.
+    fn members(&self, names: &[&str]) {
+        *self.shared.members.lock().unwrap() =
+            names.iter().map(|name| Self::address(name)).collect();
+    }
+
+    /// Host `name`'s CAS, as `settings` say, in its directory (its packs there kept from before):
+    /// a peer of the others if `peer`. Its tasks running.
+    fn node(&self, name: &str, settings: Settings, peer: bool) -> Node {
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = if peer { Self::address(name) } else { String::new() };
+        let mesh = Arc::new(FakeMesh { me: me.clone(), shared: Arc::clone(&self.shared) });
+        let (cas, tasks) = self.open(&dir, mesh, settings).unwrap();
+        if peer {
+            self.shared.hosts.lock().unwrap().insert(me, Arc::clone(&cas));
+        }
+        let Tasks { writing, uploading } = tasks;
+        let tasks = vec![
+            tokio::spawn(store::write(Arc::clone(&cas), writing)),
+            tokio::spawn(upload::run(Arc::clone(&cas), uploading)),
+            tokio::spawn(remote::keep_up(Arc::clone(&cas))),
+        ];
+        Node { cas, dir, tasks }
+    }
+
+    /// A CAS of the packs in `dir`, as [`Cas::open`] opens it.
+    fn open(
+        &self,
+        dir: &Path,
+        mesh: Arc<dyn Mesh>,
+        settings: Settings,
+    ) -> std::io::Result<(Arc<Cas>, Tasks)> {
+        let bucket = Arc::clone(&self.bucket);
+        local_cell::upload::blocking(|| {
+            let disk = HostDisk::of_on(&self.host, dir)?;
+            Cas::open(
+                mesh,
+                settings,
+                bucket,
+                &dir.join("cas"),
+                disk,
+                crate::run::Runtime::current(),
+            )
+        })
+    }
+
+    /// The keys of the bucket's objects under `prefix`.
+    async fn keys(&self, prefix: &str) -> Vec<String> {
+        let listed = self.raw.list(prefix).await.unwrap();
+        listed.into_iter().map(|meta| meta.key).collect()
+    }
+
+    /// The object at `key`, as it is.
+    async fn object(&self, key: &str) -> Vec<u8> {
+        self.raw.get(key).await.unwrap().bytes.to_vec()
+    }
+
+    /// The tables of the packs in the bucket, by key: each read as a cold reader reads it.
+    async fn tables(&self) -> BTreeMap<String, Result<Table, format::Corrupt>> {
+        let mut tables = BTreeMap::new();
+        for key in self.keys("_cas/packs/").await {
+            let bytes = self.object(&key).await;
+            tables.insert(key, Table::decode(&bytes, bytes.len() as u64));
+        }
+        tables
+    }
+
+    /// The blobs `blob`s are in the bucket's packs, each checked: by key, those whole.
+    async fn packed(&self) -> BTreeMap<String, Vec<Sha>> {
+        let mut packed = BTreeMap::new();
+        for key in self.keys("_cas/packs/").await {
+            let bytes = self.object(&key).await;
+            let table = Table::decode(&bytes, bytes.len() as u64).unwrap();
+            let mut whole = Vec::new();
+            for (sha, stored) in &table.entries {
+                let range = stored.offset as usize..(stored.offset + stored.len) as usize;
+                stored.unpack(sha, &bytes[range]).unwrap_or_else(|err| {
+                    panic!("{key}: {}: {err}", format::hex(sha));
+                });
+                whole.push(*sha);
+            }
+            packed.insert(key, whole);
+        }
+        packed
+    }
+}
+
+impl Node {
+    async fn put<B: AsRef<[u8]>>(&self, blobs: &[B]) {
+        let given =
+            blobs.iter().map(|blob| (digest(blob.as_ref()), blob.as_ref().to_vec())).collect();
+        let answers = self.cas.put(given).await;
+        for answer in answers {
+            answer.unwrap();
+        }
+    }
+
+    async fn get(&self, blob: &[u8]) -> Result<Vec<u8>, tonic::Code> {
+        let mut got = self.cas.get(&[digest(blob)], "").await;
+        got.remove(0).map(|blob| blob.to_vec()).map_err(|status| status.code())
+    }
+
+    async fn flush(&self) {
+        self.cas.flush().await.unwrap();
+    }
+
+    /// Its packs' files on its disk, by name.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir.join("cas"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What its index says of `blob`.
+    fn entry(&self, blob: &[u8]) -> Option<Entry> {
+        self.cas.index.lock().unwrap().peek(&format::sha256(blob)).cloned()
+    }
+}
+
+/// A blob of `len` bytes whose owner among `members` is `owner`, and, if given, among `then` is
+/// `then_owner`.
+fn owned(len: usize, members: &[&str], owner: &str, then: Option<(&[&str], &str)>) -> Vec<u8> {
+    let addresses = |names: &[&str]| -> Vec<String> {
+        names.iter().map(|name| Cluster::address(name)).collect()
+    };
+    for seed in 0.. {
+        let blob = noise(seed, len);
+        let sha = format::sha256(&blob);
+        if Cas::owner_of(&addresses(members), &sha) != Some(Cluster::address(owner).as_str()) {
+            continue;
+        }
+        if let Some((then, then_owner)) = then
+            && Cas::owner_of(&addresses(then), &sha) != Some(Cluster::address(then_owner).as_str())
+        {
+            continue;
+        }
+        return blob;
+    }
+    unreachable!()
+}
+
+/// Finding 3146: packs given back past `[cas].disk_bytes` are given back off the runtime's workers
+/// (a debug build panicked as the first was, on the uploader's task), and the store's count of
+/// them falls to within it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_past_the_disk_are_given_back_off_the_runtime() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "a",
+        Settings { disk_bytes: 1 << 20, large_blob_bytes: 64 << 10, ..settings() },
+        false,
+    );
+    let blobs: Vec<Vec<u8>> = (0..8).map(|seed| noise(seed, 256 << 10)).collect();
+    for blob in &blobs {
+        node.put(&[blob]).await;
+        node.flush().await;
+    }
+    assert!(eventually(|| node.cas.store.bytes() <= 1 << 20).await, "{}", node.cas.store.bytes());
+    assert!(node.files().len() <= 4, "{:?}", node.files());
+    for blob in &blobs {
+        assert_eq!(node.get(blob).await.as_deref(), Ok(&blob[..]), "read from the bucket");
+    }
+}
+
+/// Finding 3168: however many packs a host keeps, its CAS holds a few descriptors: none of a pack
+/// at rest, as it keeps them, and as it opens them again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_kept_hold_no_descriptors() {
+    let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let cluster = Cluster::new();
+    let tight = Settings { large_blob_bytes: 64 << 10, ..settings() };
+    let before = descriptors();
+    let blobs: Vec<Vec<u8>> = (0..120).map(|seed| noise(seed, 64 << 10)).collect();
+    {
+        let node = cluster.node("a", tight.clone(), false);
+        for blob in &blobs {
+            node.put(&[blob]).await;
+        }
+        node.flush().await;
+        assert_eq!(node.files().iter().filter(|name| name.ends_with(".up")).count(), 120);
+        let held = descriptors();
+        assert!(held <= before + 16, "{held} descriptors held, {before} before");
+    }
+    let node = cluster.node("a", tight, false);
+    let held = descriptors();
+    assert!(held <= before + 16, "{held} descriptors held as it opened again, {before} before");
+    for blob in &blobs[..10] {
+        assert_eq!(node.get(blob).await.as_deref(), Ok(&blob[..]));
+    }
+}
+
+/// Finding 3161: results of actions with no bytes and no outputs weigh something: the governor's
+/// trimming to nothing leaves none held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_action_results_are_trimmed_too() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    for at in 0..10_000u32 {
+        let action = format::sha256(&at.to_le_bytes());
+        node.cas.put_action(action, Vec::new(), &[]).await.unwrap();
+    }
+    assert!(node.cas.memory_bytes() > 0);
+    node.cas.trim_memory(0);
+    assert_eq!(node.cas.actions.lock().unwrap().map.len(), 0);
+    assert_eq!(node.cas.memory_bytes(), 0);
+}
+
+/// Finding 3172: a pack the writer makes holds no more records than its table may say, however
+/// many small blobs come before it reaches `[cas].pack_bytes`: each pack in the bucket read back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_hold_no_more_blobs_than_a_table_may() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "a",
+        Settings { pack_bytes: 256 << 20, memory_bytes: 0, index_entries: 1024, ..settings() },
+        false,
+    );
+    let count = format::MAX_ENTRIES as u32 + 5000;
+    let blobs: Vec<[u8; 4]> = (0..count).map(u32::to_le_bytes).collect();
+    for batch in blobs.chunks(MOST_DIGESTS) {
+        let given = batch.iter().map(|blob| (digest(blob), blob.to_vec())).collect();
+        for answer in node.cas.put(given).await {
+            answer.unwrap();
+        }
+    }
+    node.flush().await;
+    let tables = cluster.tables().await;
+    assert_eq!(tables.len(), 2, "{:?}", tables.keys());
+    let mut entries = 0;
+    for (key, table) in tables {
+        let table = table.unwrap_or_else(|err| panic!("{key}: {err}"));
+        assert!(table.entries.len() as u64 <= format::MAX_ENTRIES);
+        entries += table.entries.len();
+    }
+    assert_eq!(entries, count as usize);
+}
+
+/// Finding 3171: BatchPutBlobs takes as many blobs as a call names at most, and refuses more
+/// before it looks at any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_puts_take_as_many_blobs_as_a_call_names() {
+    use proto::cas_server::Cas as _;
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    let service = Service::new(Arc::clone(&node.cas));
+    let batch = |count: usize| {
+        let blob = proto::PutBlobRequest { digest: Some(digest(&[]).proto()), data: Vec::new() };
+        tonic::Request::new(proto::BatchPutBlobsRequest { blobs: vec![blob; count] })
+    };
+    let refused = service.batch_put_blobs(batch(MOST_DIGESTS + 1)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let taken = service.batch_put_blobs(batch(MOST_DIGESTS)).await.unwrap().into_inner();
+    assert_eq!(taken.statuses.len(), MOST_DIGESTS);
+    assert!(taken.statuses.iter().all(|status| status.code == 0));
+}
+
+/// Finding 3158: an owner's answer to `CasLocate` carries as many small blobs' bytes as it may,
+/// and the holders and places of all: within what a peer's message may be, however many asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locate_answers_fit_a_message() {
+    use prost::Message as _;
+    let cluster = Cluster::new();
+    cluster.members(&["a"]);
+    let node = cluster.node("a", Settings { memory_bytes: 1 << 30, ..settings() }, true);
+    let blobs: Vec<Vec<u8>> = (0..1500).map(|seed| noise(seed, 60 << 10)).collect();
+    for batch in blobs.chunks(500) {
+        let batch: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+        node.put(&batch).await;
+    }
+    let request = peer_proto::CasLocateRequest {
+        asker: None,
+        digests: blobs.iter().map(|blob| format::sha256(blob).to_vec()).collect(),
+    };
+    let answer = peer::serve_locate(&node.cas, request).unwrap();
+    assert!(answer.encoded_len() <= 16 << 20, "{} bytes", answer.encoded_len());
+    assert_eq!(answer.locations.len(), blobs.len());
+    let me = Cluster::address("a");
+    assert!(answer.locations.iter().all(|location| location.peers.contains(&me)));
+    assert!(answer.locations.iter().any(|location| location.has_data));
+}
+
+/// Finding 3163: a blob wanted twice in a batch, found through its owner, is answered at both
+/// places, and found by FindMissingBlobs at both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_wanted_twice_are_found_twice() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let b = cluster.node("b", settings(), true);
+    let blob = owned(1000, &["a", "b"], "a", None);
+    a.put(&[&blob]).await;
+    let wanted = [digest(&blob), digest(&blob)];
+    let got: Vec<Result<Vec<u8>, tonic::Code>> = b
+        .cas
+        .get(&wanted, "")
+        .await
+        .into_iter()
+        .map(|got| got.map(|blob| blob.to_vec()).map_err(|status| status.code()))
+        .collect();
+    assert_eq!(got, vec![Ok(blob.clone()), Ok(blob.clone())]);
+    let other = noise(99, 1000);
+    let missing = b.cas.find_missing(&[digest(&other), digest(&blob), digest(&blob)], false).await;
+    assert_eq!(missing, vec![digest(&other)]);
+}
+
+/// Finding 3165: a host removed from the peers is asked nothing, though an index names it a
+/// holder; and a host none of the peers is never noted as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_peers_are_asked_nothing() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b", "c"]);
+    let unpushed = Settings { push_below_bytes: 0, ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed.clone(), true);
+    let blob = owned(1000, &["a", "b", "c"], "a", Some((&["a", "c"], "a")));
+    b.put(&[&blob]).await;
+    assert_eq!(a.entry(&blob).unwrap().holders, vec![Arc::<str>::from(Cluster::address("b"))]);
+    cluster.members(&["a", "c"]);
+    let asked_before = cluster.shared.calls.lock().unwrap().len();
+    assert_eq!(a.get(&blob).await, Err(tonic::Code::NotFound));
+    let calls = cluster.shared.calls.lock().unwrap()[asked_before..].to_vec();
+    assert!(calls.iter().all(|(to, _)| *to != Cluster::address("b")), "{calls:?}");
+    // B, none of the peers now, tells the owner of another it holds it: refused.
+    let other = noise(77, 1000);
+    b.put(&[&other]).await;
+    assert!(a.entry(&other).is_none_or(|entry| entry.holders.is_empty()));
+    let request = peer_proto::CasAnnounceRequest {
+        asker: Some(peer_proto::CasAsker { address: Cluster::address("b"), ..Default::default() }),
+        locations: vec![peer::location(&digest(&other), None, None)],
+    };
+    let refused = peer::serve_announce(&a.cas, request).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+}
+
+/// Finding 3164: blobs found through their writer alone reach their owners when the peers change:
+/// a host added, now a blob's owner, finds the blob through the writer, which told it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_reach_their_new_owners_as_the_peers_change() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let unpushed = Settings { push_below_bytes: 0, ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let _b = cluster.node("b", unpushed.clone(), true);
+    let c = cluster.node("c", unpushed, true);
+    let blob = owned(1000, &["a", "b"], "a", Some((&["a", "b", "c"], "c")));
+    a.put(&[&blob]).await;
+    cluster.members(&["a", "b", "c"]);
+    assert!(
+        eventually(|| c.entry(&blob).is_some_and(|entry| !entry.holders.is_empty())).await,
+        "the new owner never told"
+    );
+    assert_eq!(c.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Finding 3175: a result whose output its sole writer held, and which crashed since, is no
+/// result: the owner's note of the holder is asked again, and found stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_whose_outputs_left_with_their_writer_are_none() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b", "c"]);
+    let unpushed = Settings { push_below_bytes: 0, ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed.clone(), true);
+    let c = cluster.node("c", unpushed, true);
+    let output = noise(5, 1000);
+    b.put(&[&output]).await;
+    // An action whose result A keeps, as its owner.
+    let members = cluster.shared.members.lock().unwrap().clone();
+    let action = (0u32..)
+        .map(|at| format::sha256(&at.to_le_bytes()))
+        .find(|action| Cas::owner_of(&members, action) == Some(Cluster::address("a").as_str()))
+        .unwrap();
+    b.cas.put_action(action, b"a result".to_vec(), &[digest(&output)]).await.unwrap();
+    assert!(a.cas.held_action(&action).is_some());
+    assert!(c.cas.get_action(action).await.unwrap().is_some(), "while its writer lives");
+    cluster.shared.unreachable.lock().unwrap().insert(Cluster::address("b"));
+    assert!(c.cas.get_action(action).await.unwrap().is_none());
+}
+
+/// Finding 3152: where a peer says an output is in the bucket counts for nothing toward writing an
+/// action's result there until read there: a place of no pack forgotten, the result never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_word_writes_no_result_to_the_bucket() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    let output = noise(9, 1000);
+    let lie = Remote {
+        key: "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack".into(),
+        stored: Stored::checked(64, 1000, 1000, format::Encoding::Raw, 0).unwrap(),
+    };
+    let request = peer_proto::CasAnnounceRequest {
+        asker: Some(peer_proto::CasAsker { address: Cluster::address("b"), ..Default::default() }),
+        locations: vec![peer::location(&digest(&output), Some(&lie), None)],
+    };
+    peer::serve_announce(&a.cas, request).unwrap();
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[digest(&output)]).await.unwrap();
+    assert!(
+        eventually(|| a.entry(&output).is_some_and(|entry| entry.hinted.is_none())).await,
+        "the peer's place never read"
+    );
+    assert!(a.entry(&output).unwrap().remote.is_none());
+    assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
+/// Finding 3154: two results of one action, the first's outputs reaching the bucket after the
+/// second's, leave the second in the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_result_of_an_action_is_the_one_kept() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", Settings { large_blob_bytes: 64 << 10, ..settings() }, false);
+    let small = noise(1, 1000);
+    let large = noise(2, 100 << 10);
+    node.put(&[&small]).await;
+    node.put(&[&large]).await;
+    let action = format::sha256(b"an action");
+    node.cas.put_action(action, b"first".to_vec(), &[digest(&small)]).await.unwrap();
+    node.cas.put_action(action, b"second".to_vec(), &[digest(&large)]).await.unwrap();
+    assert!(
+        eventually(|| node.cas.counts.actions_published.load(Ordering::Relaxed) >= 1).await,
+        "the second never written"
+    );
+    node.flush().await;
+    let bytes = cluster.object(&node.cas.settings.action_key(&action)).await;
+    let kept = ActionResult::decode(&bytes, "_cas/packs/").unwrap();
+    assert_eq!(kept.result, b"second");
+}
+
+/// Finding 3150: a manifest whose write fails is written again with its flush, which returns once
+/// the bucket takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushes_get_over_a_manifest_that_failed() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    node.put(&[&noise(1, 1000)]).await;
+    cluster.objects.rule(Op::Put, "_cas/index/", 2, Act::Fail);
+    tokio::time::timeout(PATIENCE, node.flush()).await.expect("the flush never returned");
+    assert_eq!(cluster.keys("_cas/index/").await.len(), 1);
+}
+
+/// Finding 3155: a flush returns only once the results kept before it are in the bucket, waiting
+/// out the bucket's refusals of them (an answer its callers never try again), rather than taking
+/// them for written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushes_wait_for_results_the_bucket_refuses() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    let output = noise(1, 1000);
+    node.put(&[&output]).await;
+    let action = format::sha256(b"an action");
+    cluster.objects.rule(Op::Put, "_cas/ac/", u32::MAX, Act::Refuse);
+    node.cas.put_action(action, b"a result".to_vec(), &[digest(&output)]).await.unwrap();
+    let flushed = tokio::time::timeout(Duration::from_secs(3), node.flush()).await;
+    assert!(flushed.is_err(), "a flush returned, its result not in the bucket");
+    cluster.objects.clear();
+    tokio::time::timeout(PATIENCE, node.flush()).await.expect("the flush never returned");
+    assert_eq!(cluster.keys("_cas/ac/").await.len(), 1);
+}
+
+/// Finding 3151: blobs changed on the host's disk after they were given never reach the bucket:
+/// the pack's other blobs do, in another, and every pack in the bucket is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_flipped_on_the_disk_never_reach_the_bucket() {
+    use std::os::unix::fs::FileExt as _;
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    let (flipped, kept) = (noise(1, 5000), noise(2, 5000));
+    node.put(&[&flipped, &kept]).await;
+    let local = node.entry(&flipped).unwrap().local.unwrap();
+    let files = node.files();
+    let [open] = &files[..] else { panic!("{files:?}") };
+    let file =
+        std::fs::OpenOptions::new().write(true).open(node.dir.join("cas").join(open)).unwrap();
+    file.write_all_at(&[0xff ^ noise(1, 5000)[100]], local.stored.offset + 100).unwrap();
+    file.sync_all().unwrap();
+    node.flush().await;
+    let packed = cluster.packed().await;
+    let shas: Vec<Sha> = packed.into_values().flatten().collect();
+    assert_eq!(shas, vec![format::sha256(&kept)]);
+    assert!(node.cas.counts.corrupt.load(Ordering::Relaxed) >= 1);
+}
+
+/// Finding 3174: a pack's key held by another object of its size is never taken for it, nor
+/// overwritten: its blobs go to the bucket under another key, which a cold host reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_another_object_holds_is_left_to_it() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    let blob = noise(1, 5000);
+    cluster.objects.rule(Op::Put, "_cas/packs/", 1, Act::Collide);
+    node.put(&[&blob]).await;
+    node.flush().await;
+    let tables = cluster.tables().await;
+    assert_eq!(tables.len(), 2, "{:?}", tables.keys());
+    let other: Vec<&String> =
+        tables.iter().filter(|(_, table)| table.is_err()).map(|(key, _)| key).collect();
+    assert_eq!(other.len(), 1, "the other object, left as it was");
+    assert!(cluster.object(other[0]).await.iter().all(|byte| *byte == 0x5a));
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Finding 3162: a pack the bucket holds corrupt, or not at all, is forgotten as a blob's place
+/// once read: FindMissingBlobs says the blob is missing, and its put keeps it again. A bucket that
+/// doesn't answer says nothing of it: UNAVAILABLE, the place kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn places_the_bucket_denies_are_forgotten() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", settings(), false);
+    let blob = noise(1, 5000);
+    writer.put(&[&blob]).await;
+    writer.flush().await;
+    let cold = cluster.node("cold", settings(), false);
+    assert!(cold.cas.find_missing(&[digest(&blob)], false).await.is_empty());
+    cluster.objects.rule(Op::Get, "_cas/packs/", 1, Act::Fail);
+    assert_eq!(cold.get(&blob).await, Err(tonic::Code::Unavailable));
+    assert!(cold.entry(&blob).unwrap().remote.is_some(), "kept, the bucket saying nothing");
+    let keys = cluster.keys("_cas/packs/").await;
+    let [key] = &keys[..] else { panic!("{keys:?}") };
+    let mut bytes = cluster.object(key).await;
+    bytes[100] ^= 0x10;
+    cluster.raw.put(key, bytes.into(), PutMode::Overwrite).await.unwrap();
+    assert_eq!(cold.get(&blob).await, Err(tonic::Code::NotFound));
+    assert_eq!(cold.cas.find_missing(&[digest(&blob)], false).await, vec![digest(&blob)]);
+    cold.put(&[&blob]).await;
+    assert_eq!(cold.cas.counts.kept_already.load(Ordering::Relaxed), 0);
+    cold.flush().await;
+    let fresh = cluster.node("fresh", settings(), false);
+    assert_eq!(fresh.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Finding 3167: a pack no manifest lists whose table a host fails to read as it starts, the
+/// bucket not answering, is read again: its blobs are found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_the_bucket_failed_to_give_are_read_again() {
+    let cluster = Cluster::new();
+    let blob = noise(1, 5000);
+    let record = format::Record::of(format::sha256(&blob), &blob, 3);
+    let mut pack = record.encode();
+    let end = pack.len() as u64;
+    pack.extend_from_slice(&Table { entries: vec![(record.sha, record.stored_at(0))] }.encode(end));
+    let key = "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack";
+    cluster.raw.put(key, pack.into(), PutMode::Create).await.unwrap();
+    cluster.objects.rule(Op::Get, "_cas/packs/", 2, Act::Fail);
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Finding 3170: two files of one pack's ID on the host's disk refuse the CAS's opening, neither
+/// touched: which is the pack is the operator's to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_files_of_one_pack_refuse_the_opening() {
+    let cluster = Cluster::new();
+    let dir = cluster.dir.path().join("a");
+    let cas = dir.join("cas");
+    std::fs::create_dir_all(&cas).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let files = [format!("20261204-{id}.open"), format!("20261203-{id}.up")];
+    for (at, name) in files.iter().enumerate() {
+        std::fs::write(cas.join(name), noise(at as u64, 1000)).unwrap();
+    }
+    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let refused = cluster.open(&dir, mesh, settings()).err().expect("opened");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData, "{refused}");
+    for (at, name) in files.iter().enumerate() {
+        assert_eq!(std::fs::read(cas.join(name)).unwrap(), noise(at as u64, 1000), "{name}");
+    }
+}
+
+/// Finding 3156: a pack's file of any length is recovered holding a record at a time: a sparse
+/// file of 10 GiB, open or with no table, is read within a few MiB of heap, and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_holds_a_record_at_a_time() {
+    let cluster = Cluster::new();
+    let dir = cluster.dir.path().join("a");
+    let cas = dir.join("cas");
+    std::fs::create_dir_all(&cas).unwrap();
+    let blob = noise(1, 5000);
+    let record = format::Record::of(format::sha256(&blob), &blob, 3).encode();
+    for (name, head) in [
+        ("20261204-0123456789abcdef0123456789abcdef.open", Vec::new()),
+        ("20261204-1123456789abcdef0123456789abcdef.pack", Vec::new()),
+        ("20261204-2123456789abcdef0123456789abcdef.open", record.clone()),
+    ] {
+        let file = std::fs::File::create(cas.join(name)).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &head, 0).unwrap();
+        file.set_len(10 << 30).unwrap();
+    }
+    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let held = cladefs_core::heap::held();
+    *cladefs_core::heap::CASE.lock().unwrap() = "recovering sparse packs".to_owned();
+    cladefs_core::heap::LIMIT.store(held + (64 << 20), Ordering::Relaxed);
+    let opened = cluster.open(&dir, mesh, settings());
+    cladefs_core::heap::LIMIT.store(0, Ordering::Relaxed);
+    let (cas_opened, _tasks) = opened.unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&cas)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["20261204-2123456789abcdef0123456789abcdef.pack".to_owned()]);
+    assert!(cas_opened.index.lock().unwrap().peek(&format::sha256(&blob)).is_some());
+}
+
+/// Finding 3157: a manifest or an action's result in the bucket larger than its format's largest
+/// is read no further, whatever its length: passed over as corrupt within a bounded heap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_metadata_is_read_no_further() {
+    let cluster = Cluster::new();
+    let huge = vec![7u8; 200 << 20];
+    let action = format::sha256(b"an action");
+    let manifest = format!("_cas/index/{}/0-0.idx", format::date(0));
+    cluster.raw.put(&manifest, huge.clone().into(), PutMode::Create).await.unwrap();
+    let ac = settings().action_key(&action);
+    cluster.raw.put(&ac, huge.into(), PutMode::Create).await.unwrap();
+    let held = cladefs_core::heap::held();
+    *cladefs_core::heap::CASE.lock().unwrap() = "reading oversized metadata".to_owned();
+    cladefs_core::heap::LIMIT.store(held + (190 << 20), Ordering::Relaxed);
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&noise(1, 10)).await, Err(tonic::Code::NotFound), "indexed");
+    assert!(cold.cas.get_action(action).await.unwrap().is_none());
+    cladefs_core::heap::LIMIT.store(0, Ordering::Relaxed);
+    assert_eq!(cold.cas.counts.corrupt.load(Ordering::Relaxed), 2);
+}
+
+/// Finding 3148: a blob cached from a peer stands for no put of it: the put keeps it as given, and
+/// a flush puts it in the bucket, which a cold host reads it from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_copy_stands_for_no_put() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let unpushed = Settings { push_below_bytes: 0, ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed, true);
+    let blob = noise(1, 5000);
+    a.put(&[&blob]).await;
+    assert_eq!(b.get(&blob).await.as_deref(), Ok(&blob[..]));
+    assert!(
+        eventually(|| b.entry(&blob).is_some_and(|entry| entry.local.is_some())).await,
+        "never cached"
+    );
+    b.put(&[&blob]).await;
+    assert_eq!(b.cas.counts.kept_already.load(Ordering::Relaxed), 0);
+    b.flush().await;
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Finding 3176: blobs cached as their packs are given back at once are never noted on the disk in
+/// a pack given back: every place the index holds is a pack's the store holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn places_noted_are_of_packs_held() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", Settings { push_below_bytes: 0, ..settings() }, true);
+    let b = cluster.node(
+        "b",
+        Settings { disk_bytes: 0, pack_bytes: 1, push_below_bytes: 0, ..settings() },
+        true,
+    );
+    let blobs: Vec<Vec<u8>> = (0..300).map(|seed| noise(seed, 3000)).collect();
+    for batch in blobs.chunks(50) {
+        let batch: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+        a.put(&batch).await;
+    }
+    for blob in &blobs {
+        assert_eq!(b.get(blob).await.as_deref(), Ok(&blob[..]));
+    }
+    // Every place noted of a pack held, once what was being given back is forgotten.
+    let stale = || {
+        let index = b.cas.index.lock().unwrap();
+        let places = blobs.iter().filter_map(|blob| index.peek(&format::sha256(blob))?.local);
+        places.filter(|local| !b.cas.store.holds(local.pack)).count()
+    };
+    assert!(eventually(|| stale() == 0).await, "{} places of packs given back", stale());
+}
+
+/// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
+/// injector, so that its threads are filtered; the test's own thread exempt.
+#[cfg(target_os = "linux")]
+mod disk {
+    use super::*;
+    use fault_injection::seccomp::Call;
+    use fault_injection::syscalls::{Injector, Rule, Threads};
+
+    /// The calls that rename a file.
+    fn renames() -> Vec<Call> {
+        let mut calls = vec![Call::any(libc::SYS_renameat), Call::any(libc::SYS_renameat2)];
+        #[cfg(target_arch = "x86_64")]
+        calls.push(Call::any(libc::SYS_rename));
+        calls
+    }
+
+    /// The calls that remove a file.
+    fn removals() -> Vec<Call> {
+        let mut calls = vec![Call::any(libc::SYS_unlinkat)];
+        #[cfg(target_arch = "x86_64")]
+        calls.push(Call::any(libc::SYS_unlink));
+        calls
+    }
+
+    fn failing(calls: Vec<Call>) -> Rule {
+        Rule::new(calls.into_iter().map(|call| (call, vec![libc::EIO]))).threads(Threads::All)
+    }
+
+    /// An injector of the calls of `rules`, and a runtime made after it.
+    fn rig(rules: &[&Rule]) -> (Arc<Injector>, tokio::runtime::Runtime) {
+        let injector = Injector::install(rules.iter().copied(), fault_injection::seed());
+        injector.exempt();
+        let runtime =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build();
+        (injector, runtime.unwrap())
+    }
+
+    /// Finding 3147: the first put into a new pack answers once the pack's name is durable: its
+    /// directory synced (an `fsync` of it) before it answers.
+    #[test]
+    fn a_new_packs_name_is_durable_before_its_puts_answer() {
+        let counted = Rule::new([(Call::any(libc::SYS_fsync), vec![libc::EIO])]);
+        let (injector, runtime) = rig(&[&counted]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let node = cluster.node("a", settings(), false);
+            let synced = || injector.asked().get(&libc::SYS_fsync).copied().unwrap_or(0);
+            let before = synced();
+            node.put(&[&noise(1, 1000)]).await;
+            assert!(synced() > before, "no directory synced as the pack was made");
+        });
+    }
+
+    /// Finding 3149: a pack that fails to close fails the flush, and is closed and uploaded by a
+    /// later one once the disk answers again.
+    #[test]
+    fn a_pack_that_fails_to_close_fails_the_flush_until_it_closes() {
+        let syncs = Rule::new(
+            fault_injection::syscalls::sync_calls().into_iter().map(|call| (call, vec![libc::EIO])),
+        );
+        let (injector, runtime) = rig(&[&syncs]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let node = cluster.node("a", settings(), false);
+            let blob = noise(1, 1000);
+            node.put(&[&blob]).await;
+            let window = injector.fault(syncs.clone().under(&node.dir.join("cas")));
+            let failed = node.cas.flush().await.unwrap_err();
+            assert_eq!(failed.code(), tonic::Code::Unavailable, "{failed:?}");
+            assert_eq!(cluster.keys("_cas/packs/").await, Vec::<String>::new());
+            assert!(window.end().total() > 0);
+            node.flush().await;
+            let cold = cluster.node("cold", settings(), false);
+            assert_eq!(cold.get(&blob).await.as_deref(), Ok(&blob[..]));
+        });
+    }
+
+    /// Finding 3169: a pack in the bucket gives back what it was admitted for though its file
+    /// fails to be renamed so, which is tried again until it is.
+    #[test]
+    fn uploaded_packs_are_released_though_renaming_fails() {
+        let renaming = failing(renames());
+        let (injector, runtime) = rig(&[&renaming]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let node = cluster.node("a", settings(), false);
+            node.put(&[&noise(1, 1000)]).await;
+            let (gate, held) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::default());
+            let hold = Act::Hold(Arc::clone(&gate), Arc::clone(&held));
+            cluster.objects.rule(Op::Put, "_cas/packs/", 1, hold);
+            let cas = Arc::clone(&node.cas);
+            let flushing = tokio::spawn(async move { cas.flush().await });
+            held.notified().await;
+            let window = injector.fault(renaming.clone());
+            gate.add_permits(1);
+            flushing.await.unwrap().unwrap();
+            assert_eq!(node.cas.store.dirty(), 0);
+            assert!(node.files().iter().all(|name| name.ends_with(".pack")), "{:?}", node.files());
+            assert!(window.end().total() > 0);
+            assert!(
+                eventually(|| node.files().iter().all(|name| name.ends_with(".up"))).await,
+                "{:?}",
+                node.files()
+            );
+        });
+    }
+
+    /// Finding 3177: a pack whose file fails to be removed stays counted, and is given back once
+    /// its removal is tried again and answers.
+    #[test]
+    fn packs_whose_removal_fails_stay_counted() {
+        let removing = failing(removals());
+        let (injector, runtime) = rig(&[&removing]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let tight = Settings { disk_bytes: 1 << 20, large_blob_bytes: 64 << 10, ..settings() };
+            let node = cluster.node("a", tight, false);
+            let window = injector.fault(removing.clone());
+            for seed in 0..8 {
+                node.put(&[&noise(seed, 256 << 10)]).await;
+            }
+            node.flush().await;
+            assert!(
+                eventually(|| !node.cas.evicting.running.load(Ordering::SeqCst)).await,
+                "never done"
+            );
+            let files = node.files().len();
+            assert_eq!(files, 8);
+            assert!(node.cas.store.bytes() > 8 * (256 << 10), "{}", node.cas.store.bytes());
+            assert!(window.end().total() > 0);
+            node.cas.evict_soon(node.cas.settings.disk_bytes);
+            assert!(eventually(|| node.cas.store.bytes() <= 1 << 20).await);
+            assert!(node.files().len() < 8);
+        });
+    }
+}

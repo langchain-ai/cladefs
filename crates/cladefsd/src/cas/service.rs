@@ -70,6 +70,8 @@ impl cas_server::Cas for Service {
         request: Request<proto::BatchPutBlobsRequest>,
     ) -> Result<Response<proto::BatchPutBlobsResponse>, Status> {
         let blobs = request.into_inner().blobs;
+        // As many as one call reads, before any is looked at (review 501 finding 3171).
+        at_most("blobs", blobs.len(), MOST_DIGESTS)?;
         carried(blobs.iter().map(|blob| blob.data.len() as u64).sum())?;
         let mut statuses: Vec<Option<proto::BlobStatus>> = Vec::with_capacity(blobs.len());
         let mut putting = Vec::new();
@@ -156,7 +158,7 @@ impl cas_server::Cas for Service {
             .iter()
             .map(|digest| Digest::of(Some(digest)))
             .collect::<Result<_, _>>()?;
-        let missing = self.cas.find_missing(&wanted).await;
+        let missing = self.cas.find_missing(&wanted, false).await;
         let missing = missing.into_iter().map(Digest::proto).collect();
         Ok(Response::new(proto::FindMissingBlobsResponse { missing }))
     }
@@ -203,7 +205,7 @@ impl cas_server::Cas for Service {
         &self,
         _: Request<proto::FlushRequest>,
     ) -> Result<Response<proto::FlushResponse>, Status> {
-        self.cas.flush().await;
+        self.cas.flush().await?;
         Ok(Response::new(proto::FlushResponse {}))
     }
 }

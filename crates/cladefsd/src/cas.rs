@@ -39,17 +39,21 @@ pub(crate) mod peer;
 mod remote;
 mod service;
 mod store;
+#[cfg(test)]
+mod tests;
 mod upload;
 
 pub use proto::cas_server::CasServer;
 pub(crate) use service::Service;
 
 use crate::Daemon;
+use bucket_cell::host_disk::HostDisk;
 use bucket_cell::object_bucket::ObjectBucket;
 use format::{ActionResult, MAX_BLOB, Output, SHA_LEN, Sha, Stored};
 use futures::StreamExt as _;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tonic::Status;
@@ -64,7 +68,8 @@ pub mod proto {
 /// (`cladefs_core::bucket::peers::DOWN`).
 const DOWN: Duration = cladefs_core::bucket::peers::DOWN;
 
-/// The most digests one call of the control API names (FindMissingBlobs).
+/// The most digests one call of the control API names (FindMissingBlobs, BatchGetBlobs), and blobs
+/// one BatchPutBlobs carries.
 pub(crate) const MOST_DIGESTS: usize = 16384;
 
 /// The most digests a peer's call names.
@@ -76,9 +81,16 @@ pub(crate) const MOST_BYTES: u64 = MAX_BLOB;
 /// The memory the results of actions held take at most.
 const ACTIONS_BYTES: u64 = 64 << 20;
 
+/// What an action's result held weighs beside its bytes and outputs': its place in the map, so that
+/// empty ones are bounded too (review 501 finding 3161).
+const ACTION_WEIGHT: u64 = 256;
+
 /// How long a call waits at most for what the bucket holds of the CAS to be read, as the daemon
 /// starts, before it says a blob is found nowhere.
 const INDEXED_PATIENCE: Duration = Duration::from_secs(60);
+
+/// How many blobs a peer says are in the bucket are read at once, to check it.
+const HINTS_AT_ONCE: usize = 8;
 
 /// What `[cas]` says, resolved.
 #[derive(Clone, Debug)]
@@ -177,15 +189,29 @@ pub(crate) struct Remote {
     pub stored: Stored,
 }
 
+/// Where a blob is on this host's disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Local {
+    pub pack: store::PackId,
+    pub stored: Stored,
+    /// Whether in a pack of blobs given this host, which is uploaded: not a cache's, which is
+    /// never, and given back as it may be (review 501 finding 3148).
+    pub own: bool,
+}
+
 /// What this host knows of where a blob is.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Entry {
     /// Its length.
     pub size: u64,
     /// Where on this host's disk, if it is.
-    pub local: Option<(store::PackId, Stored)>,
-    /// Where in the bucket, if it is, as far as this host knows.
+    pub local: Option<Local>,
+    /// Where in the bucket, as the bucket says: this host's upload, a manifest or pack's table or
+    /// action's wrapper read from it, or the blob read there and checked. What an action's result
+    /// written to the bucket names (review 501 finding 3152).
     pub remote: Option<Remote>,
+    /// Where in the bucket a peer says it is: read there, checked, before it counts for more.
+    pub hinted: Option<Remote>,
     /// The peers that said they hold it, most recent first: as its owner, told by them.
     pub holders: Vec<Arc<str>>,
 }
@@ -196,7 +222,15 @@ const MOST_HOLDERS: usize = 4;
 impl Entry {
     /// Whether it is anywhere, as far as this host knows.
     fn anywhere(&self) -> bool {
-        self.local.is_some() || self.remote.is_some() || !self.holders.is_empty()
+        self.local.is_some()
+            || self.remote.is_some()
+            || self.hinted.is_some()
+            || !self.holders.is_empty()
+    }
+
+    /// Where in the bucket it is, as far as this host knows: as the bucket says, or a peer.
+    fn in_bucket(&self) -> Option<&Remote> {
+        self.remote.as_ref().or(self.hinted.as_ref())
     }
 
     /// Notes that `holder` holds it.
@@ -204,6 +238,13 @@ impl Entry {
         self.holders.retain(|known| *known != holder);
         self.holders.insert(0, holder);
         self.holders.truncate(MOST_HOLDERS);
+    }
+
+    /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where.
+    fn hint(&mut self, remote: Remote) {
+        if self.remote.is_none() {
+            self.hinted = Some(remote);
+        }
     }
 }
 
@@ -282,9 +323,31 @@ pub(crate) struct Counts {
     pub manifests_written: AtomicU64,
 }
 
+/// The CAS's eviction of packs off its disk, one at a time ([`Cas::evict_soon`]).
+struct Evicting {
+    /// The least of what was asked to be left since it last looked: `u64::MAX` for nothing.
+    asked: AtomicU64,
+    running: AtomicBool,
+}
+
+/// What this host told, or failed to tell, the owners of the blobs found through it alone
+/// ([`Cas::reannounce`], review 501 finding 3164).
+#[derive(Default)]
+struct Announcing {
+    /// The hosts sharing the bucket as it last looked.
+    members: Mutex<Option<Vec<String>>>,
+    /// What failed to be told, by blob, to tell again.
+    failed: Mutex<BTreeMap<Sha, peer::proto::CasLocation>>,
+    running: AtomicBool,
+}
+
 /// The daemon's CAS. See the module docs.
 pub(crate) struct Cas {
-    daemon: Weak<Daemon>,
+    /// Itself, for the work it spawns.
+    me: Weak<Cas>,
+    mesh: Arc<dyn peer::Mesh>,
+    /// The runtime its tasks run on.
+    runtime: crate::run::Runtime,
     pub(crate) settings: Settings,
     bucket: Arc<ObjectBucket>,
     store: store::Store,
@@ -298,7 +361,16 @@ pub(crate) struct Cas {
     /// Whether what the bucket holds of the CAS was read, as the daemon started
     /// ([`remote::keep_up`]).
     indexed: tokio::sync::watch::Sender<bool>,
+    evicting: Evicting,
+    announcing: Announcing,
     pub(crate) counts: Counts,
+}
+
+/// The tasks of a CAS just opened, which run as long as it does: its writer's
+/// ([`store::write`]), its uploader's ([`upload::run`]), and its index's ([`remote::keep_up`]).
+pub(crate) struct Tasks {
+    writing: store::Writing,
+    uploading: upload::Uploading,
 }
 
 /// `daemon`'s CAS, if it keeps one.
@@ -326,52 +398,17 @@ pub(crate) fn start_on(
         .map_err(|errno| failed(format!("its bucket: {errno}")))?
         .own();
     let dir = root.join("cas");
-    let (store, recovered) = local_cell::upload::blocking(|| {
-        let disk = bucket_cell::host_disk::HostDisk::of_on(daemon.host.bucket_host(), &root)?;
-        store::Store::open(&dir, disk, &settings)
+    let mesh = Arc::new(peer::DaemonMesh(Arc::downgrade(daemon)));
+    let runtime = crate::run::Runtime::of(daemon);
+    let (cas, tasks) = local_cell::upload::blocking(|| {
+        let disk = HostDisk::of_on(daemon.host.bucket_host(), &root)?;
+        Cas::open(mesh, settings, bucket, &dir, disk, runtime)
     })
     .map_err(|err| failed(format!("its packs in {}: {err}", dir.display())))?;
-    let (writer, writing) = store::Writer::new();
-    let (uploads, uploading) = upload::Uploads::new();
-    let index_entries = settings.index_entries;
-    let memory_bytes = settings.memory_bytes;
-    let cas = Arc::new(Cas {
-        daemon: Arc::downgrade(daemon),
-        settings,
-        bucket,
-        store,
-        writer,
-        uploads,
-        index: Mutex::new(Bounded::new(index_entries, |_| 1)),
-        memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
-            (blob.len() as u64).saturating_add(64)
-        })),
-        actions: Mutex::new(Bounded::new(ACTIONS_BYTES, |action: &Arc<ActionResult>| {
-            let outputs = (action.outputs.len() as u64).saturating_mul(128);
-            (action.result.len() as u64).saturating_add(outputs)
-        })),
-        down: Mutex::default(),
-        indexed: tokio::sync::watch::channel(false).0,
-        counts: Counts::default(),
-    });
-    let recovered_packs = recovered.len();
-    for pack in recovered {
-        cas.learn_pack(&pack);
-        if pack.waits_for_upload() {
-            cas.uploads.sealed(pack);
-        }
-    }
-    log::info!(
-        "cladefsd: CAS under {} of the bucket, its packs in {} ({recovered_packs} kept)",
-        cas.settings.prefix,
-        dir.display()
-    );
     if daemon.cas.set(Arc::clone(&cas)).is_err() {
         return Err(failed("started already".to_owned()));
     }
-    // The disk holds it weakly, alive as long as the CAS is: one allocation.
-    let urged: Arc<dyn bucket_cell::host_disk::Urge> = Arc::clone(&cas) as _;
-    cas.store.disk().on_pressure(Arc::downgrade(&urged));
+    let Tasks { writing, uploading } = tasks;
     let writing_cas = Arc::clone(&cas);
     crate::run::service(daemon, "cladefsd cas writer", move || store::write(writing_cas, writing))
         .map_err(|err| failed(err.to_string()))?;
@@ -390,23 +427,77 @@ pub(crate) fn start_on(
 /// pack, given back.
 impl bucket_cell::host_disk::Urge for Cas {
     fn urge(&self) {
-        let evicted = self.store.evict_to(0);
-        self.forget_local(&evicted);
+        self.evict_soon(0);
     }
 }
 
 impl Cas {
-    /// The daemon, while it lives.
-    fn daemon(&self) -> Option<Arc<Daemon>> {
-        self.daemon.upgrade()
+    /// The CAS of `settings`, its packs in `dir` on `disk` (blocking: they are read, those a crash
+    /// left open closed, those not yet in the bucket handed to be), its bucket `bucket`, its peers
+    /// `mesh`'s, its tasks to run on `runtime` (and the [`Tasks`] its caller runs).
+    pub(crate) fn open(
+        mesh: Arc<dyn peer::Mesh>,
+        settings: Settings,
+        bucket: Arc<ObjectBucket>,
+        dir: &Path,
+        disk: Arc<HostDisk>,
+        runtime: crate::run::Runtime,
+    ) -> std::io::Result<(Arc<Self>, Tasks)> {
+        let (store, recovered) = store::Store::open(dir, disk, settings.disk_bytes)?;
+        let (writer, writing) = store::Writer::new();
+        let (uploads, uploading) = upload::Uploads::new();
+        let index_entries = settings.index_entries;
+        let memory_bytes = settings.memory_bytes;
+        let cas = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            mesh,
+            runtime,
+            settings,
+            bucket,
+            store,
+            writer,
+            uploads,
+            index: Mutex::new(Bounded::new(index_entries, |_| 1)),
+            memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
+                (blob.len() as u64).saturating_add(64)
+            })),
+            actions: Mutex::new(Bounded::new(ACTIONS_BYTES, |action: &Arc<ActionResult>| {
+                let outputs = (action.outputs.len() as u64).saturating_mul(128);
+                (action.result.len() as u64).saturating_add(outputs).saturating_add(ACTION_WEIGHT)
+            })),
+            down: Mutex::default(),
+            indexed: tokio::sync::watch::channel(false).0,
+            evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
+            announcing: Announcing::default(),
+            counts: Counts::default(),
+        });
+        let recovered_packs = recovered.len();
+        for pack in recovered {
+            cas.learn_pack(&pack);
+            if pack.waits_for_upload() {
+                cas.uploads.sealed(pack);
+            }
+        }
+        log::info!(
+            "cladefsd: CAS under {} of the bucket, its packs in {} ({recovered_packs} kept)",
+            cas.settings.prefix,
+            dir.display()
+        );
+        // The disk holds it weakly, alive as long as the CAS is: one allocation.
+        let urged: Arc<dyn bucket_cell::host_disk::Urge> = Arc::clone(&cas) as _;
+        cas.store.disk().on_pressure(Arc::downgrade(&urged));
+        Ok((cas, Tasks { writing, uploading }))
     }
 
-    /// This host's peer address and the hosts sharing the bucket, its own first; none if it asks
-    /// no peers.
+    /// Runs `future` on the CAS's runtime, as long as it takes.
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(future);
+    }
+
+    /// This host's peer address and the hosts sharing the bucket now, its own first; none if it
+    /// asks no peers.
     fn peers(&self) -> Option<(String, Vec<String>)> {
-        let daemon = self.daemon()?;
-        let peers = cladefs_core::bucket::peers_on(&daemon.host)?;
-        Some((peers.me().to_owned(), peers.addresses()))
+        self.mesh.members()
     }
 
     /// The owner of the blob (or action) whose SHA-256 is `sha` among `addresses`: by rendezvous
@@ -429,8 +520,17 @@ impl Cas {
         (owner != me).then(|| owner.to_owned())
     }
 
-    /// Whether the peer at `address` may be asked: not down since it last failed.
+    /// Whether the peer at `address` may be asked: one of the hosts sharing the bucket now, not
+    /// this one, and not down since it last failed. Every call of a peer's asks first, so that no
+    /// host removed, nor one a peer or this host's index names alone, is asked (review 501 finding
+    /// 3165).
     fn up(&self, address: &str) -> bool {
+        let member = self.peers().is_some_and(|(me, addresses)| {
+            address != me && addresses.iter().any(|known| known == address)
+        });
+        if !member {
+            return false;
+        }
         let mut down = self.down.lock().unwrap();
         match down.get(address) {
             Some(until) if Instant::now() < *until => false,
@@ -451,14 +551,18 @@ impl Cas {
     }
 
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
-    /// bucket at its key.
+    /// bucket at its key. Nothing if the pack was given back meanwhile.
     fn learn_pack(&self, pack: &store::Pack) {
         let remote = pack.uploaded_key(&self.settings);
+        let own = pack.kind() == store::Kind::Own;
         let mut index = self.index.lock().unwrap();
+        if !self.store.holds(pack.id) {
+            return;
+        }
         for (sha, stored) in pack.entries() {
             index.update(sha, |entry| {
                 entry.size = stored.raw_len;
-                entry.local = Some((pack.id, stored));
+                entry.local = Some(Local { pack: pack.id, stored, own });
                 if let Some(key) = &remote {
                     entry.remote = Some(Remote { key: Arc::clone(key), stored });
                 }
@@ -466,23 +570,117 @@ impl Cas {
         }
     }
 
-    /// Notes that the blob `sha` is in the bucket at `remote`.
+    /// Places `sha`, `size` bytes, on this host's disk at `stored` of pack `pack` (its own blobs'
+    /// if `own`), as the writer answered: unless the pack was given back since, under the index's
+    /// lock, which forgetting a pack given back takes after it leaves the store (review 501
+    /// finding 3176). A cache's place never takes a blob given's.
+    fn place(&self, sha: Sha, size: u64, pack: store::PackId, stored: Stored, own: bool) {
+        let mut index = self.index.lock().unwrap();
+        if !self.store.holds(pack) {
+            return;
+        }
+        index.update(sha, |entry| {
+            entry.size = size;
+            if own || entry.local.is_none_or(|local| !local.own) {
+                entry.local = Some(Local { pack, stored, own });
+            }
+        });
+    }
+
+    /// Notes that the blob `sha` is in the bucket at `remote`, as the bucket says.
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
         self.index.lock().unwrap().update(sha, |entry| {
             entry.size = remote.stored.raw_len;
+            if entry.hinted.as_ref() == Some(&remote) {
+                entry.hinted = None;
+            }
             entry.remote = Some(remote);
         });
     }
 
-    /// Forgets the blobs of `evicted`, packs given back, as on this host's disk.
-    fn forget_local(&self, evicted: &[(store::PackId, Vec<Sha>)]) {
+    /// Notes that a peer says the blob `sha` is in the bucket at `remote`.
+    fn learn_hint(&self, sha: Sha, remote: Remote) {
+        self.index.lock().unwrap().update(sha, |entry| {
+            entry.size = remote.stored.raw_len;
+            entry.hint(remote);
+        });
+    }
+
+    /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
+    /// (review 501 finding 3162).
+    pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut index = self.index.lock().unwrap();
-        for (pack, shas) in evicted {
-            for sha in shas {
-                let Some(entry) = index.map.peek_mut(sha) else { continue };
-                if entry.local.is_some_and(|(at, _)| at == *pack) {
+        let Some(entry) = index.map.peek_mut(sha) else { return };
+        if entry.remote.as_ref() == Some(remote) {
+            entry.remote = None;
+        }
+        if entry.hinted.as_ref() == Some(remote) {
+            entry.hinted = None;
+        }
+    }
+
+    /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
+    fn forget_holder(&self, sha: &Sha, holder: &str) {
+        let mut index = self.index.lock().unwrap();
+        if let Some(entry) = index.map.peek_mut(sha) {
+            entry.holders.retain(|known| **known != *holder);
+        }
+    }
+
+    /// Forgets the blobs of `packs`, given back or dropped, as on this host's disk.
+    fn forget_local(&self, packs: &[Arc<store::Pack>]) {
+        let mut index = self.index.lock().unwrap();
+        for pack in packs {
+            for (sha, _) in pack.entries() {
+                let Some(entry) = index.map.peek_mut(&sha) else { continue };
+                if entry.local.is_some_and(|local| local.pack == pack.id) {
                     entry.local = None;
                 }
+            }
+        }
+    }
+
+    /// Forgets that the blob `sha` is on this host's disk in pack `pack`: it isn't the blob there.
+    fn forget_placed(&self, sha: &Sha, pack: store::PackId) {
+        let mut index = self.index.lock().unwrap();
+        let Some(entry) = index.map.peek_mut(sha) else { return };
+        if entry.local.is_some_and(|local| local.pack == pack) {
+            entry.local = None;
+        }
+    }
+
+    /// Gives back packs until all take `most` of the disk at most, oldest first, off the runtime's
+    /// workers and with no lock held as their files are removed (review 501 finding 3146): one
+    /// eviction at a time, which leaves the least asked of it meanwhile.
+    fn evict_soon(&self, most: u64) {
+        if self.store.bytes() <= most {
+            return;
+        }
+        self.evicting.asked.fetch_min(most, Ordering::SeqCst);
+        if self.evicting.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(cas) = self.me.upgrade() else { return };
+        self.runtime.off_workers(move || cas.evict_asked());
+    }
+
+    /// Gives back what was asked ([`Cas::evict_soon`]) until nothing more is.
+    fn evict_asked(&self) {
+        loop {
+            let most = self.evicting.asked.swap(u64::MAX, Ordering::SeqCst);
+            if most != u64::MAX {
+                let chosen = self.store.select(most);
+                // Out of the store, then forgotten: a place of one of them being noted meanwhile
+                // finds it gone, or is forgotten here ([`Cas::place`]).
+                self.forget_local(&chosen);
+                self.store.remove(chosen);
+                continue;
+            }
+            self.evicting.running.store(false, Ordering::SeqCst);
+            if self.evicting.asked.load(Ordering::SeqCst) == u64::MAX
+                || self.evicting.running.swap(true, Ordering::SeqCst)
+            {
+                return;
             }
         }
     }
@@ -556,11 +754,11 @@ impl Cas {
             return None;
         }
         let local = self.index.lock().unwrap().get(&digest.sha).and_then(|entry| entry.local);
-        let (pack, stored) = local?;
-        if stored.raw_len != digest.size {
+        let local = local?;
+        if local.stored.raw_len != digest.size {
             return None;
         }
-        match self.store.read(pack, &digest.sha, &stored) {
+        match self.store.read(local.pack, &digest.sha, &local.stored) {
             Ok(Some(blob)) => {
                 let blob: Arc<[u8]> = blob.into();
                 self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
@@ -575,14 +773,16 @@ impl Cas {
                     "cladefsd: CAS: {} on this host's disk: {err}",
                     format::hex(&digest.sha)
                 );
-                self.forget_local(&[(pack, vec![digest.sha])]);
+                self.forget_placed(&digest.sha, local.pack);
                 None
             }
         }
     }
 
     /// Keeps blobs given: each checked against its digest, kept on this host's disk durably,
-    /// noted, and its owner told, before it answers; for each, whether it was kept.
+    /// noted, and its owner told, before it answers; for each, whether it was kept. One kept
+    /// already counts only if in a pack of this host's own blobs, or in the bucket as the bucket
+    /// says: one cached from elsewhere is kept again as given (review 501 finding 3148).
     pub(crate) async fn put(
         self: &Arc<Self>,
         blobs: Vec<(Digest, Vec<u8>)>,
@@ -593,17 +793,29 @@ impl Cas {
             true => local_cell::upload::blocking(check),
             false => check(),
         };
+        let push_below = self.settings.push_below_bytes;
         let mut small = Vec::new();
         let mut large = Vec::new();
+        let mut told = Vec::new();
         for (at, (digest, data)) in blobs.into_iter().enumerate() {
             if answers[at].is_err() {
                 continue;
             }
-            let kept = self.index.lock().unwrap().peek(&digest.sha).is_some_and(|entry| {
-                entry.size == digest.size && (entry.local.is_some() || entry.remote.is_some())
-            });
+            let (kept, dirty) = {
+                let index = self.index.lock().unwrap();
+                let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size);
+                let own = entry.and_then(|entry| entry.local).is_some_and(|local| local.own);
+                let remote = entry.is_some_and(|entry| entry.remote.is_some());
+                (own || remote, own && !remote)
+            };
             if kept {
                 self.counts.kept_already.fetch_add(1, Ordering::Relaxed);
+                // Found through this host alone still: its owner told again, as it may have
+                // failed to be (review 501 finding 3164).
+                if dirty {
+                    let small = digest.size < push_below;
+                    told.push((digest.sha, peer::location(&digest, None, small.then_some(&*data))));
+                }
                 continue;
             }
             match data.len() as u64 >= self.settings.large_blob_bytes {
@@ -634,12 +846,8 @@ impl Cas {
             };
             match written {
                 Ok(placed) => {
-                    let mut index = self.index.lock().unwrap();
                     for ((_, digest, data), (pack, stored)) in small.into_iter().zip(placed) {
-                        index.update(digest.sha, |entry| {
-                            entry.size = digest.size;
-                            entry.local = Some((pack, stored));
-                        });
+                        self.place(digest.sha, digest.size, pack, stored, true);
                         kept.push((digest, data.into()));
                     }
                 }
@@ -658,7 +866,7 @@ impl Cas {
             }
             let written = local_cell::upload::blocking(|| {
                 let record = format::Record::of(digest.sha, &data, level);
-                self.store.standalone(&record, bytes, &self.settings)
+                self.store.pack_of(std::slice::from_ref(&record), bytes)
             });
             match written {
                 Ok(pack) => {
@@ -679,45 +887,98 @@ impl Cas {
             self.counts.puts.fetch_add(1, Ordering::Relaxed);
             self.counts.put_bytes.fetch_add(digest.size, Ordering::Relaxed);
             self.remember(digest.sha, blob);
-        }
-        let push_below = self.settings.push_below_bytes;
-        let told = kept.iter().map(|(digest, blob)| {
             let small = digest.size < push_below;
-            (digest.sha, peer::location(digest, None, small.then_some(&**blob)))
-        });
-        self.announce(told.collect()).await;
+            told.push((digest.sha, peer::location(digest, None, small.then_some(&**blob))));
+        }
+        self.announce(told).await;
         answers
     }
 
     /// Tells each blob's owner, if another host, what `located` says of it: that this host holds
     /// it, where in the bucket it is once it is, and its bytes if small; waiting for their
-    /// answers, a peer's deadline at most. A failure is counted and logged, not the caller's: the
-    /// blob is found through this host, or the bucket, all the same.
+    /// answers, a peer's deadline at most. A failure is counted, logged, and kept to be told again
+    /// ([`Cas::reannounce`]), not the caller's: the blob is found through this host, or the
+    /// bucket, all the same.
     async fn announce(&self, located: Vec<(Sha, peer::proto::CasLocation)>) {
         let Some((me, addresses)) = self.peers() else { return };
-        let mut by_owner: HashMap<&str, Vec<peer::proto::CasLocation>> = HashMap::new();
+        let mut by_owner: HashMap<&str, Vec<(Sha, peer::proto::CasLocation)>> = HashMap::new();
         for (sha, location) in located {
             match Self::owner_of(&addresses, &sha) {
-                Some(owner) if owner != me => by_owner.entry(owner).or_default().push(location),
+                Some(owner) if owner != me => {
+                    by_owner.entry(owner).or_default().push((sha, location))
+                }
                 _ => {}
             }
         }
-        let told = by_owner.into_iter().map(|(owner, locations)| async move {
-            if !self.up(owner) {
+        let told = by_owner.into_iter().map(|(owner, located)| async move {
+            let failed = match self.up(owner) {
+                false => Err("down".to_owned()),
+                true => {
+                    let locations = located.iter().map(|(_, location)| location.clone()).collect();
+                    peer::announce(self, owner, locations).await
+                }
+            };
+            if let Err(err) = failed {
                 self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            if let Err(err) = peer::announce(self, owner, locations).await {
-                self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
-                self.failed(owner, &err);
+                if err != "down" {
+                    self.failed(owner, &err);
+                }
+                let mut again = self.announcing.failed.lock().unwrap();
+                for (sha, mut location) in located {
+                    // Its bytes not kept: its owner told where it is, and by whom.
+                    location.data = Vec::new();
+                    location.has_data = false;
+                    again.insert(sha, location);
+                }
             }
         });
         futures::future::join_all(told).await;
     }
 
+    /// Tells the owners of the blobs found through this host alone, those not in the bucket yet,
+    /// what they may not know: all of them, to their owners now, once the hosts sharing the bucket
+    /// change (and as the CAS starts, those it recovered); those whose telling failed, otherwise
+    /// (review 501 finding 3164). In the background, one telling at a time.
+    fn reannounce(&self) {
+        let Some((_, addresses)) = self.peers() else { return };
+        let changed = {
+            let mut members = self.announcing.members.lock().unwrap();
+            let changed = members.as_ref() != Some(&addresses);
+            *members = Some(addresses);
+            changed
+        };
+        if !changed && self.announcing.failed.lock().unwrap().is_empty() {
+            return;
+        }
+        if self.announcing.running.swap(true, Ordering::SeqCst) {
+            // Told as the next looks.
+            if changed {
+                *self.announcing.members.lock().unwrap() = None;
+            }
+            return;
+        }
+        let Some(cas) = self.me.upgrade() else { return };
+        self.spawn(async move {
+            let again = std::mem::take(&mut *cas.announcing.failed.lock().unwrap());
+            let located: Vec<(Sha, peer::proto::CasLocation)> = match changed {
+                true => {
+                    let dirty = local_cell::upload::blocking(|| cas.store.dirty_entries());
+                    let digests =
+                        dirty.into_iter().map(|(sha, stored)| Digest { sha, size: stored.raw_len });
+                    digests
+                        .map(|digest| (digest.sha, peer::location(&digest, None, None)))
+                        .collect()
+                }
+                false => again.into_iter().collect(),
+            };
+            cas.announce(located).await;
+            cas.announcing.running.store(false, Ordering::SeqCst);
+        });
+    }
+
     /// The blobs `wanted`, each from wherever it is (the .proto's order: this host, the hinted
     /// peer, its owner and the peers it names, the bucket), checked; NOT_FOUND for each found
-    /// nowhere.
+    /// nowhere, UNAVAILABLE for one the bucket may hold and didn't answer for.
     pub(crate) async fn get(
         self: &Arc<Self>,
         wanted: &[Digest],
@@ -727,13 +988,8 @@ impl Cas {
         for digest in wanted {
             found.push(self.here(digest).await);
         }
-        let peers = self.peers();
-        let me = peers.as_ref().map(|(me, _)| me.as_str()).unwrap_or_default();
         // The hinted peer, if one of the hosts sharing the bucket, and not this one.
-        let hinted = peers.as_ref().is_some_and(|(_, addresses)| {
-            !hint.is_empty() && hint != me && addresses.iter().any(|address| address == hint)
-        });
-        if hinted && found.iter().any(Option::is_none) {
+        if !hint.is_empty() && self.up(hint) && found.iter().any(Option::is_none) {
             self.read_from(hint, wanted, &mut found).await;
         }
         // What each blob's owner knows of it, or this host's index.
@@ -753,14 +1009,14 @@ impl Cas {
             if let Some(remote) = location.remote {
                 remotes.insert(*at, remote);
             }
-            for holder in location.holders.into_iter().filter(|holder| **holder != *me) {
+            for holder in location.holders {
                 holders.entry(holder).or_default().push(*at);
             }
         }
-        // The peers holding them.
+        // The peers holding them, those of the hosts sharing the bucket now alone.
         for (holder, ats) in holders {
             let ats: Vec<usize> = ats.into_iter().filter(|at| found[*at].is_none()).collect();
-            if ats.is_empty() {
+            if ats.is_empty() || !self.up(&holder) {
                 continue;
             }
             let asked: Vec<Digest> = ats.iter().map(|at| wanted[*at]).collect();
@@ -781,7 +1037,7 @@ impl Cas {
             .filter_map(|at| {
                 let remote = remotes.remove(&at).or_else(|| {
                     let index = self.index.lock().unwrap();
-                    index.peek(&wanted[at].sha).and_then(|entry| entry.remote.clone())
+                    index.peek(&wanted[at].sha).and_then(|entry| entry.in_bucket().cloned())
                 })?;
                 Some((at, remote))
             })
@@ -793,32 +1049,43 @@ impl Cas {
             let digest = wanted[at];
             reading.push(async move {
                 let blob = remote::read(self, &digest, &remote).await;
-                if let Some(blob) = &blob {
+                if let Ok(Some(blob)) = &blob {
                     self.cache(&digest, blob);
                 }
                 (at, blob)
             });
         }
-        let read: Vec<(usize, Option<Arc<[u8]>>)> =
+        let read: Vec<(usize, Result<Option<Arc<[u8]>>, String>)> =
             futures::stream::iter(reading).buffer_unordered(32).collect().await;
+        let mut unavailable: HashMap<usize, String> = HashMap::new();
         for (at, blob) in read {
-            found[at] = blob;
+            match blob {
+                Ok(blob) => found[at] = blob,
+                Err(why) => drop(unavailable.insert(at, why)),
+            }
         }
         found
             .into_iter()
             .zip(wanted)
-            .map(|(blob, digest)| {
+            .enumerate()
+            .map(|(at, (blob, digest))| {
                 blob.ok_or_else(|| {
-                    self.counts.missing.fetch_add(1, Ordering::Relaxed);
                     let sha = format::hex(&digest.sha);
-                    Status::not_found(format!("{sha}: no host has it, nor the bucket"))
+                    match unavailable.remove(&at) {
+                        Some(why) => Status::unavailable(format!("{sha}: the bucket: {why}")),
+                        None => {
+                            self.counts.missing.fetch_add(1, Ordering::Relaxed);
+                            Status::not_found(format!("{sha}: no host has it, nor the bucket"))
+                        }
+                    }
                 })
             })
             .collect()
     }
 
     /// Reads those of `wanted` not `found` yet from the peer at `address`, each checked, then kept
-    /// in memory and on this host's disk as a cache.
+    /// in memory and on this host's disk as a cache: each blob asked once, however many times it
+    /// is wanted.
     async fn read_from(
         self: &Arc<Self>,
         address: &str,
@@ -828,10 +1095,13 @@ impl Cas {
         if !self.up(address) {
             return;
         }
-        let asking: Vec<usize> = (0..wanted.len()).filter(|at| found[*at].is_none()).collect();
-        for chunk in asking.chunks(MOST_PEER_DIGESTS) {
-            let shas: Vec<Sha> = chunk.iter().map(|at| wanted[*at].sha).collect();
-            let given = match peer::read(self, address, &shas).await {
+        let mut asking: BTreeMap<Sha, Vec<usize>> = BTreeMap::new();
+        for at in (0..wanted.len()).filter(|at| found[*at].is_none()) {
+            asking.entry(wanted[at].sha).or_default().push(at);
+        }
+        let shas: Vec<Sha> = asking.keys().copied().collect();
+        for chunk in shas.chunks(MOST_PEER_DIGESTS) {
+            let given = match peer::read(self, address, chunk).await {
                 Ok(given) => given,
                 Err(err) => {
                     self.failed(address, &err);
@@ -839,9 +1109,9 @@ impl Cas {
                 }
             };
             for (sha, blob) in given {
-                for at in chunk {
+                for at in asking.get(&sha).into_iter().flatten() {
                     let digest = &wanted[*at];
-                    if digest.sha == sha && found[*at].is_none() && check_found(digest, &blob) {
+                    if found[*at].is_none() && check_found(digest, &blob) {
                         self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                         self.cache(digest, &blob);
                         found[*at] = Some(Arc::clone(&blob));
@@ -855,48 +1125,45 @@ impl Cas {
     fn cache(self: &Arc<Self>, digest: &Digest, blob: &Arc<[u8]>) {
         self.remember(digest.sha, blob);
         let local = self.index.lock().unwrap().peek(&digest.sha).is_some_and(|e| e.local.is_some());
-        let Some(daemon) = self.daemon().filter(|_| !local) else { return };
+        if local {
+            return;
+        }
         let cas = Arc::clone(self);
         let (digest, blob) = (*digest, Arc::clone(blob));
-        drop(daemon.spawn(async move {
+        self.spawn(async move {
             let level = cas.settings.level;
             let record =
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &blob, level));
             match cas.writer.cache(record).await {
-                Ok((pack, stored)) => {
-                    cas.index.lock().unwrap().update(digest.sha, |entry| {
-                        entry.size = digest.size;
-                        entry.local.get_or_insert((pack, stored));
-                    });
-                }
+                Ok((pack, stored)) => cas.place(digest.sha, digest.size, pack, stored, false),
                 Err(err) => log::warn!("cladefsd: CAS: caching a blob on the host's disk: {err}"),
             }
-        }));
+        });
     }
 
     /// What is known of where each of `shas` is: this host's index's, and, unless that says where
-    /// in the bucket it is, its owner's, if another host. In their order.
+    /// in the bucket it is, its owner's, if another host: each blob asked of it once, its answer
+    /// every place it is wanted's (review 501 finding 3163). In their order.
     async fn locate(&self, shas: Vec<Sha>) -> Vec<Option<Located>> {
         let mut located: Vec<Option<Located>> =
             shas.iter().map(|sha| self.located_here(sha)).collect();
-        let mut by_owner: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_owner: HashMap<String, BTreeMap<Sha, Vec<usize>>> = HashMap::new();
         for (at, sha) in shas.iter().enumerate() {
             if located[at].as_ref().is_some_and(|here| here.remote.is_some()) {
                 continue;
             }
             if let Some(owner) = self.other_owner(sha) {
-                by_owner.entry(owner).or_default().push(at);
+                by_owner.entry(owner).or_default().entry(*sha).or_default().push(at);
             }
         }
-        let shas = &shas;
-        let asked = by_owner.into_iter().map(|(owner, ats)| async move {
+        let asked = by_owner.into_iter().map(|(owner, wanted)| async move {
             if !self.up(&owner) {
-                return (ats, Vec::new());
+                return (wanted, Vec::new());
             }
+            let shas: Vec<Sha> = wanted.keys().copied().collect();
             let mut answers = Vec::new();
-            for chunk in ats.chunks(MOST_PEER_DIGESTS) {
-                let asked: Vec<Sha> = chunk.iter().map(|at| shas[*at]).collect();
-                match peer::locate(self, &owner, &asked).await {
+            for chunk in shas.chunks(MOST_PEER_DIGESTS) {
+                match peer::locate(self, &owner, chunk).await {
                     Ok(found) => answers.extend(found),
                     Err(err) => {
                         self.failed(&owner, &err);
@@ -904,19 +1171,24 @@ impl Cas {
                     }
                 }
             }
-            (ats, answers)
+            (wanted, answers)
         });
-        for (ats, answers) in futures::future::join_all(asked).await {
+        for (wanted, answers) in futures::future::join_all(asked).await {
             for (sha, location) in answers {
-                let Some(at) = ats.iter().find(|at| shas[**at] == sha) else { continue };
+                // An answer of a blob not asked is none.
+                let Some(ats) = wanted.get(&sha) else { continue };
                 if let Some(remote) = &location.remote {
-                    self.learn_remote(sha, remote.clone());
+                    self.learn_hint(sha, remote.clone());
                 }
-                let known = located[*at]
-                    .get_or_insert_with(|| Located { size: location.size, ..Located::default() });
-                known.data = known.data.take().or(location.data);
-                known.remote = known.remote.take().or(location.remote);
-                known.holders.extend(location.holders);
+                for at in ats {
+                    let known = located[*at].get_or_insert_with(|| Located {
+                        size: location.size,
+                        ..Located::default()
+                    });
+                    known.data = known.data.take().or_else(|| location.data.clone());
+                    known.remote = known.remote.take().or_else(|| location.remote.clone());
+                    known.holders.extend(location.holders.iter().cloned());
+                }
             }
         }
         located
@@ -929,17 +1201,49 @@ impl Cas {
         Some(Located {
             size: entry.size,
             data: None,
-            remote: entry.remote.clone(),
+            remote: entry.in_bucket().cloned(),
             holders: entry.holders.clone(),
         })
     }
 
+    /// Reads, and checks, each of `wanted` the bucket holds as a peer says alone: the place it was
+    /// read at counts as the bucket's say-so then, and one it isn't at is forgotten
+    /// ([`remote::read`]).
+    async fn check_hints(&self, wanted: &[Digest]) {
+        let hinted: Vec<(Digest, Remote)> = {
+            let index = self.index.lock().unwrap();
+            let hinted = wanted.iter().filter_map(|digest| {
+                let entry = index.peek(&digest.sha).filter(|entry| entry.remote.is_none())?;
+                Some((*digest, entry.hinted.clone()?))
+            });
+            hinted.collect()
+        };
+        let mut reading = Vec::with_capacity(hinted.len());
+        for (digest, remote) in hinted {
+            reading.push(async move {
+                // Read, it is noted; not there, forgotten; the bucket out of reach, read again
+                // as it is looked at next.
+                if let Err(err) = remote::read(self, &digest, &remote).await {
+                    log::warn!("cladefsd: CAS: checking where a peer says a blob is: {err}");
+                }
+            });
+        }
+        futures::stream::iter(reading).buffer_unordered(HINTS_AT_ONCE).collect::<Vec<()>>().await;
+    }
+
     /// Those of `wanted` no host has, nor the bucket, as far as this host and their owners know.
-    pub(crate) async fn find_missing(&self, wanted: &[Digest]) -> Vec<Digest> {
+    /// If `confirm`, one held by peers alone, as far as this host knows, counts only if one of
+    /// them says it holds it still (review 501 finding 3175): a host gone since it said so holds
+    /// nothing.
+    pub(crate) async fn find_missing(&self, wanted: &[Digest], confirm: bool) -> Vec<Digest> {
         let known = |index: &mut Bounded<Sha, Entry>, digest: &Digest| {
-            index
-                .get(&digest.sha)
-                .is_some_and(|entry| entry.anywhere() && entry.size == digest.size)
+            index.get(&digest.sha).is_some_and(|entry| {
+                entry.size == digest.size
+                    && match confirm {
+                        false => entry.anywhere(),
+                        true => entry.local.is_some() || entry.in_bucket().is_some(),
+                    }
+            })
         };
         if !wanted.iter().all(|digest| known(&mut self.index.lock().unwrap(), digest)) {
             self.indexed().await;
@@ -949,25 +1253,80 @@ impl Cas {
             (0..wanted.len()).filter(|at| !known(&mut index, &wanted[*at])).collect()
         };
         let located = self.locate(unknown.iter().map(|at| wanted[*at].sha).collect()).await;
-        unknown
-            .into_iter()
-            .zip(located)
-            .filter(|(at, location)| {
-                !location.as_ref().is_some_and(|location| {
-                    location.size == wanted[*at].size
-                        && (location.remote.is_some()
-                            || !location.holders.is_empty()
-                            || location.data.is_some())
-                })
-            })
-            .map(|(at, _)| wanted[at])
-            .collect()
+        let mut held_alone: Vec<(Sha, Vec<Arc<str>>)> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+        for (at, location) in unknown.into_iter().zip(located) {
+            let Some(location) = location.filter(|location| location.size == wanted[at].size)
+            else {
+                missing.push(at);
+                continue;
+            };
+            if location.remote.is_some() || location.data.is_some() {
+                continue;
+            }
+            if location.holders.is_empty() {
+                missing.push(at);
+            } else if confirm {
+                held_alone.push((wanted[at].sha, location.holders));
+            }
+        }
+        if !held_alone.is_empty() {
+            let confirmed = self.confirm_held(&held_alone).await;
+            let positions = (0..wanted.len()).filter(|at| {
+                held_alone.iter().any(|(sha, _)| *sha == wanted[*at].sha)
+                    && !confirmed.contains(&wanted[*at].sha)
+            });
+            missing.extend(positions);
+            missing.sort_unstable();
+            missing.dedup();
+        }
+        missing.into_iter().map(|at| wanted[at]).collect()
+    }
+
+    /// Of `held`, blobs and the peers said to hold them, those one of them says it holds now, as
+    /// its answer to `CasLocate` names itself among their holders: a peer that answers it doesn't
+    /// forgotten as one.
+    async fn confirm_held(&self, held: &[(Sha, Vec<Arc<str>>)]) -> HashSet<Sha> {
+        let mut by_holder: HashMap<Arc<str>, Vec<Sha>> = HashMap::new();
+        for (sha, holders) in held {
+            for holder in holders {
+                by_holder.entry(Arc::clone(holder)).or_default().push(*sha);
+            }
+        }
+        let asked = by_holder.into_iter().map(|(holder, shas)| async move {
+            let mut held = HashSet::new();
+            if !self.up(&holder) {
+                return held;
+            }
+            for chunk in shas.chunks(MOST_PEER_DIGESTS) {
+                match peer::locate(self, &holder, chunk).await {
+                    Ok(answers) => {
+                        for (sha, location) in answers {
+                            let holds = location.data.is_some()
+                                || location.holders.iter().any(|named| *named == holder);
+                            if holds && chunk.contains(&sha) {
+                                held.insert(sha);
+                            }
+                        }
+                        for sha in chunk.iter().filter(|sha| !held.contains(*sha)) {
+                            self.forget_holder(sha, &holder);
+                        }
+                    }
+                    Err(err) => {
+                        self.failed(&holder, &err);
+                        break;
+                    }
+                }
+            }
+            held
+        });
+        futures::future::join_all(asked).await.into_iter().flatten().collect()
     }
 
     /// The outputs `outputs` an action's result names, each with where in the bucket it is if
     /// known: FAILED_PRECONDITION if one is found nowhere.
     async fn resolve(&self, outputs: &[Digest]) -> Result<Vec<Output>, Status> {
-        let missing = self.find_missing(outputs).await;
+        let missing = self.find_missing(outputs, true).await;
         if let Some(first) = missing.first() {
             return Err(Status::failed_precondition(format!(
                 "{} of its outputs found nowhere, {} among them: put them first",
@@ -978,11 +1337,11 @@ impl Cas {
         Ok(self.outputs(outputs))
     }
 
-    /// `outputs`, each with where in the bucket it is, as far as this host knows.
+    /// `outputs`, each with where in the bucket it is, as the bucket says.
     fn outputs(&self, outputs: &[Digest]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
         let at = |digest: &Digest| {
-            let entry = index.peek(&digest.sha)?;
+            let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size)?;
             entry.remote.clone().map(|remote| (remote.key, remote.stored))
         };
         outputs
@@ -1012,17 +1371,23 @@ impl Cas {
         Ok(())
     }
 
-    /// Keeps the result of `action` a peer gave this host, its owner.
+    /// Keeps the result of `action` a peer gave this host, its owner: where it says its outputs
+    /// are in the bucket a peer's say-so.
     pub(crate) fn keep_action(&self, action: Sha, kept: ActionResult) {
-        self.learn_outputs(&kept.outputs);
+        self.learn_outputs(&kept.outputs, false);
         self.actions.lock().unwrap().insert(action, Arc::new(kept));
     }
 
-    /// Notes where in the bucket each of `outputs` is, if it says.
-    fn learn_outputs(&self, outputs: &[Output]) {
+    /// Notes where in the bucket each of `outputs` is, if it says: as the bucket says, if
+    /// `bucket`, as a peer says otherwise.
+    fn learn_outputs(&self, outputs: &[Output], bucket: bool) {
         for output in outputs {
             if let Some((key, stored)) = &output.at {
-                self.learn_remote(output.sha, Remote { key: Arc::clone(key), stored: *stored });
+                let remote = Remote { key: Arc::clone(key), stored: *stored };
+                match bucket {
+                    true => self.learn_remote(output.sha, remote),
+                    false => self.learn_hint(output.sha, remote),
+                }
             }
         }
     }
@@ -1033,12 +1398,14 @@ impl Cas {
     }
 
     /// The result of `action`: this host's, its owner's, or the bucket's; none if none of them has
-    /// one, or one of its outputs is found nowhere (a result whose outputs are lost is no result).
+    /// one, or one of its outputs is found nowhere (a result whose outputs are lost is no result),
+    /// those held by peers alone asked whether they hold them still.
     pub(crate) async fn get_action(
         self: &Arc<Self>,
         action: Sha,
     ) -> Result<Option<Arc<ActionResult>>, Status> {
         let mut found = self.held_action(&action);
+        let mut from_bucket = false;
         if found.is_none()
             && let Some(owner) = self.other_owner(&action)
             && self.up(&owner)
@@ -1050,15 +1417,16 @@ impl Cas {
         }
         if found.is_none() {
             found = remote::get_action(self, &action).await?.map(Arc::new);
+            from_bucket = found.is_some();
         }
         let Some(found) = found else { return Ok(None) };
-        self.learn_outputs(&found.outputs);
+        self.learn_outputs(&found.outputs, from_bucket);
         let outputs: Vec<Digest> = found
             .outputs
             .iter()
             .map(|output| Digest { sha: output.sha, size: output.size })
             .collect();
-        if !self.find_missing(&outputs).await.is_empty() {
+        if !self.find_missing(&outputs, true).await.is_empty() {
             return Ok(None);
         }
         self.actions.lock().unwrap().insert(action, Arc::clone(&found));
@@ -1066,16 +1434,21 @@ impl Cas {
     }
 
     /// Returns once every blob given before it, and every action result kept before it, is in the
-    /// bucket (or, a result whose outputs never reach it, given up).
-    pub(crate) async fn flush(self: &Arc<Self>) {
-        self.writer.seal().await;
-        self.uploads.flushed().await;
+    /// bucket (or, a result whose outputs never reach it, given up): UNAVAILABLE if a pack fails to
+    /// close, FAILED_PRECONDITION if a result outstanding was given up.
+    pub(crate) async fn flush(self: &Arc<Self>) -> Result<(), Status> {
+        self.writer.seal().await.map_err(|err| {
+            Status::unavailable(format!("closing the blobs given on the host's disk: {err}"))
+        })?;
+        self.uploads.flushed().await
     }
 
     /// The daemon drains: everything flushed, within what is left of the drain's bound.
     pub(crate) async fn drain(self: &Arc<Self>) {
-        self.flush().await;
-        log::info!("cladefsd: CAS drained: every blob given is in the bucket");
+        match self.flush().await {
+            Ok(()) => log::info!("cladefsd: CAS drained: every blob given is in the bucket"),
+            Err(status) => log::error!("cladefsd: CAS drained: {}", status.message()),
+        }
     }
 
     /// Its line in the daemon's stats file.

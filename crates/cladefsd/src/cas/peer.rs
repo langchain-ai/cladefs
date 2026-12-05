@@ -14,7 +14,8 @@
 
 use super::format::{self, ActionResult, Encoding, Output, Sha, Stored};
 use super::{Cas, Digest, Located, MOST_BYTES, MOST_PEER_DIGESTS, Remote, sha_of};
-use std::sync::Arc;
+use crate::Daemon;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tonic::Status;
 
@@ -26,6 +27,12 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most bytes of small blobs one announcement carries.
 const ANNOUNCE_BYTES: usize = 8 << 20;
+
+/// The most bytes of small blobs one answer of `CasLocate` carries: past them, a blob's holders
+/// and place are said without its bytes (review 501 finding 3158). With [`MOST_PEER_DIGESTS`]
+/// locations of a key and a few holders each, an answer stays well within the 64 MiB a peer's
+/// message may be.
+const LOCATE_BYTES: usize = 8 << 20;
 
 /// The most outputs and bytes of result an action's result carries ([`format::MAX_OUTPUTS`],
 /// [`format::MAX_RESULT`]).
@@ -106,26 +113,62 @@ fn digests(asked: &[Vec<u8>]) -> Result<Vec<Sha>, Status> {
     asked.iter().map(|digest| sha_of(digest)).collect()
 }
 
-/// Who this host is, as its calls of peers say it: its bucket, its region, its peer address.
-fn asker(cas: &Cas) -> Result<proto::CasAsker, String> {
-    let daemon = cas.daemon().ok_or("the daemon is gone")?;
-    let (bucket, region) = daemon.peer_region.get().cloned().ok_or("serving no peers")?;
-    let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or("asking no peers")?;
-    Ok(proto::CasAsker {
-        bucket,
-        home: region.map_or(0, |region| u32::from(region.home)),
-        root: region.map_or(0, |region| region.root),
-        address: peers.me().to_owned(),
-    })
+/// The hosts sharing the CAS's bucket, as the CAS asks them: who they are now, and their calls.
+/// The daemon's ([`DaemonMesh`]) makes the calls on its pooled peer channels; a test's answers them
+/// by other CASes of its process, or as a hostile peer would.
+#[async_trait::async_trait]
+pub(crate) trait Mesh: Send + Sync {
+    /// This host's peer address and the hosts sharing the bucket now, its own among them: none if
+    /// it asks no peers.
+    fn members(&self) -> Option<(String, Vec<String>)>;
+
+    /// Who this host is, as its calls say it.
+    fn asker(&self) -> Result<proto::CasAsker, String>;
+
+    async fn read(
+        &self,
+        address: &str,
+        request: proto::CasReadRequest,
+    ) -> Result<proto::CasReadResponse, String>;
+
+    async fn locate(
+        &self,
+        address: &str,
+        request: proto::CasLocateRequest,
+    ) -> Result<proto::CasLocateResponse, String>;
+
+    async fn announce(
+        &self,
+        address: &str,
+        request: proto::CasAnnounceRequest,
+    ) -> Result<(), String>;
+
+    async fn get_action(
+        &self,
+        address: &str,
+        request: proto::CasGetActionRequest,
+    ) -> Result<proto::CasGetActionResponse, String>;
+
+    async fn put_action(
+        &self,
+        address: &str,
+        request: proto::CasPutActionRequest,
+    ) -> Result<(), String>;
 }
 
-/// A client of the peer at `address`, and its channel, held as long as the call.
-fn client(
-    cas: &Cas,
-    address: &str,
-) -> Result<(crate::peers::Client, crate::peers::PeerChannel), String> {
-    let daemon = cas.daemon().ok_or("the daemon is gone")?;
-    crate::peers::client_on(&daemon, address)
+/// The daemon's peers, as its CAS asks them: on its pooled, mutually authenticated channels
+/// (`crate::peers`), each call answered within [`DEADLINE`].
+pub(crate) struct DaemonMesh(pub Weak<Daemon>);
+
+impl DaemonMesh {
+    /// A client of the peer at `address`, and its channel, held as long as the call.
+    fn client(
+        &self,
+        address: &str,
+    ) -> Result<(crate::peers::Client, crate::peers::PeerChannel), String> {
+        let daemon = self.0.upgrade().ok_or("the daemon is gone")?;
+        crate::peers::client_on(&daemon, address)
+    }
 }
 
 /// `call`'s answer within [`DEADLINE`], as a peer's failure says it.
@@ -139,18 +182,83 @@ async fn answered<T>(
     }
 }
 
+#[async_trait::async_trait]
+impl Mesh for DaemonMesh {
+    fn members(&self) -> Option<(String, Vec<String>)> {
+        let daemon = self.0.upgrade()?;
+        let peers = cladefs_core::bucket::peers_on(&daemon.host)?;
+        Some((peers.me().to_owned(), peers.addresses()))
+    }
+
+    fn asker(&self) -> Result<proto::CasAsker, String> {
+        let daemon = self.0.upgrade().ok_or("the daemon is gone")?;
+        let (bucket, region) = daemon.peer_region.get().cloned().ok_or("serving no peers")?;
+        let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or("asking no peers")?;
+        Ok(proto::CasAsker {
+            bucket,
+            home: region.map_or(0, |region| u32::from(region.home)),
+            root: region.map_or(0, |region| region.root),
+            address: peers.me().to_owned(),
+        })
+    }
+
+    async fn read(
+        &self,
+        address: &str,
+        request: proto::CasReadRequest,
+    ) -> Result<proto::CasReadResponse, String> {
+        let (mut client, _channel) = self.client(address)?;
+        answered(client.cas_read(request)).await
+    }
+
+    async fn locate(
+        &self,
+        address: &str,
+        request: proto::CasLocateRequest,
+    ) -> Result<proto::CasLocateResponse, String> {
+        let (mut client, _channel) = self.client(address)?;
+        answered(client.cas_locate(request)).await
+    }
+
+    async fn announce(
+        &self,
+        address: &str,
+        request: proto::CasAnnounceRequest,
+    ) -> Result<(), String> {
+        let (mut client, _channel) = self.client(address)?;
+        answered(client.cas_announce(request)).await.map(drop)
+    }
+
+    async fn get_action(
+        &self,
+        address: &str,
+        request: proto::CasGetActionRequest,
+    ) -> Result<proto::CasGetActionResponse, String> {
+        let (mut client, _channel) = self.client(address)?;
+        answered(client.cas_get_action(request)).await
+    }
+
+    async fn put_action(
+        &self,
+        address: &str,
+        request: proto::CasPutActionRequest,
+    ) -> Result<(), String> {
+        let (mut client, _channel) = self.client(address)?;
+        answered(client.cas_put_action(request)).await.map(drop)
+    }
+}
+
 /// The blobs of `shas` the peer at `address` holds: unchecked, its caller checks each.
 pub(crate) async fn read(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Arc<[u8]>)>, String> {
-    let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasReadRequest {
-        asker: Some(asker(cas)?),
+        asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = answered(client.cas_read(request)).await?;
+    let answer = cas.mesh.read(address, request).await?;
     let mut given = Vec::with_capacity(answer.blobs.len());
     for blob in answer.blobs {
         let sha = sha_of(&blob.digest).map_err(|status| status.message().to_owned())?;
@@ -159,18 +267,19 @@ pub(crate) async fn read(
     Ok(given)
 }
 
-/// What the owner at `address` knows of where each of `shas` is: each it knows of.
+/// What the host at `address` knows of where each of `shas` is: each it knows of. Where in the
+/// bucket it says one is is its say-so, a hint, until read; its holders are those of the hosts
+/// sharing the bucket now alone.
 pub(crate) async fn locate(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Located)>, String> {
-    let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasLocateRequest {
-        asker: Some(asker(cas)?),
+        asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = answered(client.cas_locate(request)).await?;
+    let answer = cas.mesh.locate(address, request).await?;
     let known: Vec<String> = cas.peers().map(|(_, addresses)| addresses).unwrap_or_default();
     let mut located = Vec::with_capacity(answer.locations.len());
     for location in answer.locations {
@@ -197,8 +306,7 @@ pub(crate) async fn announce(
     address: &str,
     locations: Vec<proto::CasLocation>,
 ) -> Result<(), String> {
-    let asker = asker(cas)?;
-    let (mut client, _channel) = client(cas, address)?;
+    let asker = cas.mesh.asker()?;
     let mut left = locations.into_iter().peekable();
     while left.peek().is_some() {
         let mut chunk = Vec::new();
@@ -214,7 +322,7 @@ pub(crate) async fn announce(
             chunk.extend(left.next());
         }
         let request = proto::CasAnnounceRequest { asker: Some(asker.clone()), locations: chunk };
-        answered(client.cas_announce(request)).await?;
+        cas.mesh.announce(address, request).await?;
     }
     Ok(())
 }
@@ -225,9 +333,9 @@ pub(crate) async fn get_action(
     address: &str,
     action: &Sha,
 ) -> Result<Option<ActionResult>, String> {
-    let (mut client, _channel) = client(cas, address)?;
-    let request = proto::CasGetActionRequest { asker: Some(asker(cas)?), action: action.to_vec() };
-    let answer = answered(client.cas_get_action(request)).await?;
+    let request =
+        proto::CasGetActionRequest { asker: Some(cas.mesh.asker()?), action: action.to_vec() };
+    let answer = cas.mesh.get_action(address, request).await?;
     if !answer.found {
         return Ok(None);
     }
@@ -244,14 +352,13 @@ pub(crate) async fn put_action(
     action: &Sha,
     kept: &ActionResult,
 ) -> Result<(), String> {
-    let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasPutActionRequest {
-        asker: Some(asker(cas)?),
+        asker: Some(cas.mesh.asker()?),
         action: action.to_vec(),
         result: kept.result.clone(),
         outputs: kept.outputs.iter().map(output).collect(),
     };
-    answered(client.cas_put_action(request)).await.map(drop)
+    cas.mesh.put_action(address, request).await
 }
 
 /// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at
@@ -284,6 +391,7 @@ pub(crate) fn serve_locate(
     let shas = digests(&request.digests)?;
     let me = cas.peers().map(|(me, _)| me);
     let mut locations = Vec::new();
+    let mut data_bytes = 0usize;
     for sha in shas {
         let Some(known) = cas.located_here(&sha) else { continue };
         let mut peers: Vec<String> = known.holders.iter().map(ToString::to_string).collect();
@@ -292,9 +400,12 @@ pub(crate) fn serve_locate(
         {
             peers.insert(0, me.clone());
         }
+        // Its bytes if small, in memory, and within what the answer carries of them.
         let data = (known.size < cas.settings.push_below_bytes)
             .then(|| cas.memory.lock().unwrap().peek(&sha).cloned())
-            .flatten();
+            .flatten()
+            .filter(|data| data_bytes.saturating_add(data.len()) <= LOCATE_BYTES);
+        data_bytes = data_bytes.saturating_add(data.as_ref().map_or(0, |data| data.len()));
         locations.push(proto::CasLocation {
             digest: sha.to_vec(),
             size: known.size,
@@ -314,6 +425,16 @@ pub(crate) fn serve_announce(
     request: proto::CasAnnounceRequest,
 ) -> Result<proto::CasAnnounceResponse, Status> {
     let holder: Arc<str> = request.asker.map(|asker| asker.address).unwrap_or_default().into();
+    // A holder this host would never ask is none it notes (review 501 finding 3165): one of the
+    // hosts sharing the bucket now, and not this one.
+    let member = cas.peers().is_some_and(|(me, addresses)| {
+        *holder != *me && addresses.iter().any(|address| **address == *holder)
+    });
+    if !member {
+        return Err(Status::failed_precondition(format!(
+            "{holder:?} is none of the hosts this one shares its bucket with"
+        )));
+    }
     if request.locations.len() > MOST_PEER_DIGESTS {
         return Err(Status::invalid_argument(format!(
             "{} locations, past {MOST_PEER_DIGESTS}",
@@ -348,8 +469,9 @@ pub(crate) fn serve_announce(
         cas.index.lock().unwrap().update(sha, |entry| {
             entry.size = size;
             entry.held_by(Arc::clone(&holder));
-            if remote.is_some() {
-                entry.remote = remote;
+            // The asker's say-so: read and checked before anything relies on it but a read.
+            if let Some(remote) = remote {
+                entry.hint(remote);
             }
         });
         if let Some(data) = data {
