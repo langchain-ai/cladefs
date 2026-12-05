@@ -255,6 +255,10 @@ pub struct OpenCell {
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
+    /// Serializes `make_version` and `drop_versions` source-path bookkeeping (`versions_made`)
+    /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
+    /// Always acquired before `opening`.
+    versions_ops: CellRwLock<()>,
     /// cladefs: the window's latest changes, which a refused fault's log tells of the page it was
     /// on ([`OpenCell::refused`], TASK-44.12).
     changes: CellMutex<WindowChanges>,
@@ -2246,6 +2250,10 @@ impl OpenCell {
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
         let admitted = self.admit(Changing::Versions)?;
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        // Serialize version-source bookkeeping with `drop_versions` (board 15845) before taking
+        // `opening.write` inside `at_rest`, so a concurrent drop can never remove a version before
+        // `made_version_on` runs and resurrect its stale source record.
+        let _versions_ops = self.versions_ops.write(&self.halt).await?;
         // cladefs: count versions, commit, and update `VERSIONS_MADE` under `at_rest`'s `opening`
         // write lock so concurrent `MakeVersion` calls serialize both `MAX_VERSIONS` (board 5554)
         // and source-path bookkeeping without pruning a newer maker's record (board 15829,
@@ -2344,6 +2352,7 @@ impl OpenCell {
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
         let admitted = self.admit(Changing::Versions)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        let _versions_ops = self.versions_ops.write(&self.halt).await?;
         let dropped = uploader.drop_versions(ids).await.map_err(upload_errno);
         // cladefs: forgotten as made here, dropped or not: a drop that failed may have taken
         // effect, and one that didn't is the caller's to retry, which needs no open cell made here

@@ -53,7 +53,7 @@ use crate::trace::{self, Source};
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -915,9 +915,6 @@ pub struct Memory {
     /// Coalesced fallback stored-byte GETs for late peer callers that joined an already-unpacking
     /// flight whose stored bytes were not kept in `PartCache` (review 372 #2233).
     stored_fallbacks: Mutex<HashMap<(String, u64), (usize, Flight<Option<Arc<[u8]>>>)>>,
-    /// Active coalesced range-hydration parts `(key, part)` in flight so overlapping range calls
-    /// never duplicate the same part GETs (review 372 #2226).
-    range_parts: Mutex<HashSet<(String, u64)>>,
     /// cladefs: the keys of the cells the host serves, which what it keeps is opened with
     /// (TASK-411.3).
     keys: Arc<HostRing>,
@@ -1040,7 +1037,6 @@ impl Memory {
             parts: Mutex::default(),
             hydrating: Mutex::default(),
             stored_fallbacks: Mutex::default(),
-            range_parts: Mutex::default(),
             keys: Arc::default(),
             fetches: Fetches::default(),
         }
@@ -1873,11 +1869,23 @@ enum FoundSourced {
     Gone,
 }
 
+/// An active coalesced range GET (`fetch_coalesced_run`) downloading a contiguous run of parts
+/// into `PartCache`. Stored inside [`Parts`] under the same lock as `flights` so overlapping
+/// `fetch_ahead_range` calls and foreground `Priority::Demand` reads coalesce onto the in-flight
+/// range GET (promoting its budget ticket on demand) instead of issuing duplicate bucket GETs
+/// (review 372 #2226, board 15915).
+struct RangeFlight {
+    done: futures::future::Shared<oneshot::Receiver<()>>,
+    budget: Arc<Budget>,
+    ticket: u64,
+}
+
 /// The GETs of parts that reads wait for, the reads of a host's fetchers, each until its last
-/// reader leaves it.
+/// reader leaves it, together with active coalesced range-hydration parts sharing the same lock.
 #[derive(Default)]
 struct Parts {
     flights: HashMap<Flown, Waited>,
+    range_parts: HashMap<(String, u64), RangeFlight>,
 }
 
 /// What a part's GET fetches, by which reads find it in flight: its object's key, the part's
@@ -2597,12 +2605,13 @@ impl<B: Bucket> Fetcher<B> {
             if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
                 peer_parts.push((part, owner));
             } else {
-                // Skip parts already being fetched by an in-flight demand/ahead part flight
-                // (review 372 #2226).
+                // Skip parts already being fetched by an in-flight part or coalesced range flight
+                // (review 372 #2226, board 15915).
                 let in_part_flight = {
-                    let flights = &self.shared.memory.parts.lock().unwrap().flights;
-                    flights.contains_key(&(key.to_owned(), part, false))
-                        || flights.contains_key(&(key.to_owned(), part, true))
+                    let parts = self.shared.memory.parts.lock().unwrap();
+                    parts.flights.contains_key(&(key.to_owned(), part, false))
+                        || parts.flights.contains_key(&(key.to_owned(), part, true))
+                        || parts.range_parts.contains_key(&(key.to_owned(), part))
                 };
                 if !in_part_flight {
                     local_missing.push((part, opened.stored));
@@ -2638,38 +2647,13 @@ impl<B: Bucket> Fetcher<B> {
                 FetchedPart::Gone => return Ok(total),
             }
         }
-        // Claim unclaimed local parts in `range_parts` so overlapping `fetch_ahead_range` calls
-        // never issue duplicate range GETs for the same parts (review 372 #2226).
-        struct RangePartsGuard<'a> {
-            set: &'a Mutex<HashSet<(String, u64)>>,
-            claimed: Vec<(String, u64)>,
-        }
-        impl Drop for RangePartsGuard<'_> {
-            fn drop(&mut self) {
-                let mut set = self.set.lock().unwrap();
-                for k in self.claimed.drain(..) {
-                    set.remove(&k);
-                }
-            }
-        }
-        let mut claimed = Vec::new();
-        {
-            let mut active = self.shared.memory.range_parts.lock().unwrap();
-            local_missing.retain(|&(part, _)| {
-                let k = (key.to_owned(), part);
-                if active.insert(k.clone()) {
-                    claimed.push(k);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        let _range_guard = RangePartsGuard { set: &self.shared.memory.range_parts, claimed };
         // 2. Group contiguous missing non-peer parts into coalesced bounded range GETs.
         //    `extent_frame` aligns each stored part to a 4 KiB block boundary for hole-punching
         //    in `PartCache`, so adjacent parts may have up to 4095 bytes of alignment padding
         //    between `prev_stored.offset + prev_stored.len` and `next_stored.offset`.
+        //    Multi-part runs atomically claim their parts in `memory.parts.range_parts` inside
+        //    `fetch_coalesced_run` so overlapping range calls and foreground demand readers
+        //    coalesce without duplicate bucket GETs (review 372 #2226, board 15915).
         const MAX_ALIGN_GAP: u64 = 4096;
         let mut idx = 0;
         while idx < local_missing.len() {
@@ -3197,7 +3181,13 @@ impl<B: Bucket> Fetcher<B> {
                 waited.keep_in_memory = true;
             }
             waited.readers += 1;
-            waited.flight.clone()
+            let flight = waited.flight.clone();
+            if priority == Priority::Demand
+                && let Some(range) = parts.range_parts.get(&(key.to_owned(), part))
+            {
+                range.budget.promote(range.ticket);
+            }
+            flight
         };
         if !new {
             let kind = if need_stored {
@@ -3468,13 +3458,40 @@ impl<B: Bucket> Fetching<B> {
             self.memory.found_part(Source::Memory, stored.len, initial_priority);
             return Ok(FetchedPart::Data(fetched, Source::Memory));
         }
+        // Board 15915: if a coalesced read-ahead range GET (`fetch_coalesced_run`) is already
+        // downloading this part into `PartCache`, promote its budget ticket on demand and wait for
+        // it to finish writing to `PartCache` before probing `PartCache` below, preventing
+        // duplicate bucket GETs on sequential scans.
+        let in_range = {
+            let parts = self.memory.parts.lock().unwrap();
+            let demand = parts.flights.get(&id).is_some_and(|w| w.priority == Priority::Demand);
+            parts.range_parts.get(&(key.to_owned(), part)).map(|entry| {
+                if demand {
+                    entry.budget.promote(entry.ticket);
+                }
+                entry.done.clone()
+            })
+        };
+        if let Some(done) = in_range {
+            let _ = done.await;
+        }
+        let (want_unpacked_for_cache, need_stored_for_cache) = self
+            .memory
+            .parts
+            .lock()
+            .unwrap()
+            .flights
+            .get(&id)
+            .map_or((initial_want_unpacked, initial_need_stored), |w| {
+                (w.want_unpacked, w.need_stored)
+            });
         let mut pre_unpacked: Option<PartBytes> = None;
         // Review 492 #3097: on Zstd plaintext reads that do not need stored bytes, read & unpack
         // directly from the cache's reused direct-I/O bounce buffer without allocating an
         // intermediate `Vec<u8>` for the ciphertext.
         let mut tried_zstd_in_place = false;
-        if initial_want_unpacked
-            && !initial_need_stored
+        if want_unpacked_for_cache
+            && !need_stored_for_cache
             && stored.encoding == extent_frame::Encoding::Zstd
             && let Ok(opened_parts) = tail.opened(&self.memory.keys, key)
         {
@@ -3914,7 +3931,10 @@ impl<B: Bucket> Fetching<B> {
     /// Fetches a contiguous run of >= 2 missing parts in one bounded range GET under
     /// `Priority::Ahead`, validates every part CRC, and writes them to `PartCache` without
     /// polluting `PartMemory`, retaining the budget reservation until the buffer is released
-    /// (board 15561, review 372 #2211/#2212/#2219).
+    /// (board 15561, review 372 #2211/#2212/#2219). Claims unclaimed parts atomically in
+    /// `memory.parts.range_parts` with a cancellable budget ticket and completion signal so
+    /// overlapping range calls and foreground demand reads coalesce onto the in-flight range GET
+    /// without issuing duplicate bucket GETs (board 15915).
     async fn fetch_coalesced_run(
         &self,
         key: &str,
@@ -3922,17 +3942,75 @@ impl<B: Bucket> Fetching<B> {
         tail: &object::Tail,
     ) -> Result<Hydrated, Error> {
         let Some(cache) = &self.cache else { return Ok(Hydrated::default()) };
-        let Some(&(_, first)) = run.first() else { return Ok(Hydrated::default()) };
-        let Some(&(_, last)) = run.last() else { return Ok(Hydrated::default()) };
-        let start = first.offset;
-        let end = last
-            .offset
-            .checked_add(last.len)
-            .ok_or_else(|| Error::Corrupt(format!("{key}: coalesced range end overflows u64")))?;
-        let span_bytes = end.saturating_sub(start);
+        struct RangeRunGuard<'a> {
+            parts: &'a Mutex<Parts>,
+            claimed: Vec<(String, u64)>,
+            pending_ticket: Option<(Arc<Budget>, u64)>,
+            done_tx: Option<oneshot::Sender<()>>,
+        }
+        impl Drop for RangeRunGuard<'_> {
+            fn drop(&mut self) {
+                if !self.claimed.is_empty() {
+                    let mut parts = self.parts.lock().unwrap();
+                    for k in self.claimed.drain(..) {
+                        parts.range_parts.remove(&k);
+                    }
+                }
+                if let Some((budget, ticket)) = self.pending_ticket.take() {
+                    budget.cancel(ticket);
+                }
+                if let Some(tx) = self.done_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
         let budget = self.budgets.of(key);
-        let reserve = span_bytes.max(PART).min(budget.limits().bytes);
-        let slot = budget.hold(Priority::Ahead, reserve).await;
+        let (claimed_run, start, end, given, mut guard) = {
+            let mut parts = self.memory.parts.lock().unwrap();
+            let claimed_run: Vec<(u64, extent_frame::Stored)> = run
+                .iter()
+                .copied()
+                .filter(|&(part, _)| {
+                    !cache.holds(key, part)
+                        && !parts.flights.contains_key(&(key.to_owned(), part, false))
+                        && !parts.flights.contains_key(&(key.to_owned(), part, true))
+                        && !parts.range_parts.contains_key(&(key.to_owned(), part))
+                })
+                .collect();
+            let Some(&(_, first)) = claimed_run.first() else {
+                return Ok(Hydrated::default());
+            };
+            let Some(&(_, last)) = claimed_run.last() else {
+                return Ok(Hydrated::default());
+            };
+            let start = first.offset;
+            let end = last.offset.checked_add(last.len).ok_or_else(|| {
+                Error::Corrupt(format!("{key}: coalesced range end overflows u64"))
+            })?;
+            let span_bytes = end.saturating_sub(start);
+            let reserve = span_bytes.max(PART).min(budget.limits().bytes);
+            let (ticket, given) = budget.enter(Priority::Ahead, reserve);
+            let (done_tx, done_rx) = oneshot::channel();
+            let done = done_rx.shared();
+            let mut claimed_keys = Vec::with_capacity(claimed_run.len());
+            for &(part, _) in &claimed_run {
+                let k = (key.to_owned(), part);
+                parts.range_parts.insert(
+                    k.clone(),
+                    RangeFlight { done: done.clone(), budget: budget.clone(), ticket },
+                );
+                claimed_keys.push(k);
+            }
+            let guard = RangeRunGuard {
+                parts: &self.memory.parts,
+                claimed: claimed_keys,
+                pending_ticket: Some((budget, ticket)),
+                done_tx: Some(done_tx),
+            };
+            (claimed_run, start, end, given, guard)
+        };
+        let slot = given.await;
+        guard.pending_ticket = None;
         trace::note(Some(Source::Bucket));
         let got = bucket::get_range(&*self.bucket, key, ByteRange::Bounded(start..end)).await;
         let fetched = match got {
@@ -3953,12 +4031,12 @@ impl<B: Bucket> Fetching<B> {
             }
         };
         self.memory.record_bucket_get(BucketGetKind::Coalesced, fetched.len() as u64);
-        let slices = validate_coalesced_run(key, start, &fetched, run)?;
+        let slices = validate_coalesced_run(key, start, &fetched, &claimed_run)?;
         let key_owned = key.to_owned();
         let (parts_kept, bytes_kept) = blocking(|| {
             let mut count = 0u64;
             let mut bytes = 0u64;
-            for ((part, range), &(_, stored)) in slices.iter().zip(run.iter()) {
+            for ((part, range), &(_, stored)) in slices.iter().zip(claimed_run.iter()) {
                 let part = *part;
                 if cache.holds(&key_owned, part) {
                     continue;
@@ -3981,9 +4059,10 @@ impl<B: Bucket> Fetching<B> {
         });
         drop(fetched);
         drop(slot);
-        for &(_, stored) in run {
+        for &(_, stored) in &claimed_run {
             self.memory.found_part(Source::Bucket, stored.len, Priority::Ahead);
         }
+        drop(guard);
         Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1, ..Hydrated::default() })
     }
 
@@ -7383,5 +7462,93 @@ mod tests {
         assert_eq!(pm.bytes(), PART, "second reader still holds the backing buffer");
         drop(c2);
         assert_eq!(pm.bytes(), 0, "dropping last reader must release the single lease");
+    }
+
+    /// Board 15915: a foreground `Priority::Demand` read arriving while `fetch_ahead_range`
+    /// (`fetch_coalesced_run`) is already downloading the part into `PartCache` must coalesce onto
+    /// the in-flight range GET (and hit `PartCache` once it lands) rather than issuing a duplicate
+    /// bucket GET.
+    #[test]
+    fn demand_read_coalesces_with_in_flight_range_read_ahead() {
+        let mut raw = vec![0u8; (3 * PART) as usize];
+        let mut x = 0x5a5a_1234_9abc_def1u64;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 56) as u8;
+        }
+        let contents =
+            layout::Contents { extents: vec![(EXTENT, 0, 3 * PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj = extent_frame::framed_keyed(
+            &raw,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Encrypted),
+        );
+        let bucket = holding(obj);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+        let mem = Memory::new();
+        let _hold = mem.keys().hold(ring());
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache));
+
+        // 1. Start `fetch_ahead_range` for parts 0..3 and let its tail GETs finish so the single
+        //    coalesced range GET for parts 0..3 is now parked in `bucket`.
+        use std::task::{Context, Poll, Waker};
+        let mut ahead = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut range_req_started = false;
+        for _ in 0..8 {
+            assert!(ahead.as_mut().poll(&mut cx).is_pending());
+            let in_range = mem.parts.lock().unwrap().range_parts.contains_key(&(KEY.to_owned(), 1));
+            if in_range {
+                range_req_started = true;
+                break;
+            }
+            assert!(bucket.waiting() > 0, "expected tail GET before coalesced range GET");
+            bucket.complete(0, Fault::None);
+        }
+        assert!(range_req_started, "fetch_ahead_range must claim parts in range_parts");
+        assert_eq!(bucket.waiting(), 1, "exactly one coalesced range GET should be in flight");
+
+        // 2. While the coalesced range GET is still in flight, start a foreground demand read for
+        //    part 1: it must wait on `range_parts` instead of issuing a second bucket GET!
+        let loc = location(3 * PART);
+        let mut demand = Box::pin(fetcher.read_chunks(EXTENT, &loc, PART, PART, Priority::Demand));
+        assert!(demand.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            bucket.waiting(),
+            1,
+            "demand read must coalesce onto in-flight range GET without issuing a duplicate GET"
+        );
+
+        // 3. Complete the single coalesced range GET -> both `ahead` and `demand` complete cleanly,
+        //    `demand` hits `PartCache` with exact bytes, and `Source::Bucket` counted 3 parts total.
+        bucket.complete(0, Fault::None);
+        let hydrated = match ahead.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("ahead should complete after coalesced range GET lands"),
+        };
+        assert_eq!(hydrated.gets, 1);
+        assert_eq!(hydrated.parts, 3);
+        let got = match demand.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("demand read should complete once coalesced range GET lands"),
+        };
+        assert_eq!(got, &raw[PART as usize..(2 * PART) as usize]);
+        let counts = mem.fetches();
+        assert_eq!(
+            counts.parts(Source::Bucket).count,
+            3,
+            "3-part object must count exactly 3 bucket part fetches (no duplicate GETs)"
+        );
+        assert_eq!(
+            counts.parts(Source::PartCache).count,
+            1,
+            "coalesced demand read must serve part 1 from PartCache"
+        );
     }
 }

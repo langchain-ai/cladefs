@@ -53,6 +53,15 @@ impl Daemon {
         Self::start_inner(inner, dir, &[dir.join("disk0")])
     }
 
+    /// Starts a fresh cold daemon with its own [`cladefs::Host`] and an explicit disk `PartCache`
+    /// configured before starting its disk governor and listeners (board 15645, board 15915).
+    pub fn cold_with_part_cache(dir: &Path, part_cache_dir: &Path, capacity: u64) -> Self {
+        super::host();
+        let inner = cladefs::cladefsd::Daemon::with_host(cladefs::Host::new());
+        inner.configure_part_cache(&[part_cache_dir.to_path_buf()], capacity).unwrap();
+        Self::start_inner(inner, dir, &[dir.join("disk0")])
+    }
+
     fn start_inner(inner: Arc<cladefs::cladefsd::Daemon>, dir: &Path, disks: &[PathBuf]) -> Self {
         inner.configure_disks(disks).unwrap();
         // Its disks governed, as a host's daemon's are, leaving a test's headroom (doc-22).

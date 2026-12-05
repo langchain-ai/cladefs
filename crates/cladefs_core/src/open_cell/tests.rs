@@ -3142,3 +3142,73 @@ async fn concurrent_make_version_preserves_versions_made_and_writer_fork_respect
     );
     Arc::try_unwrap(writer).ok().expect("only test holds writer").close().await;
 }
+
+/// Board 15845 (review 469 #2972): a concurrent `drop_versions` must serialize with `make_version`
+/// so a version observed via `versions()` while its maker is in flight cannot be dropped before
+/// `made_version_on` runs and resurrected in `versions_made`, and `made_version_on` must never
+/// insert a version absent from `named`.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
+    let (writer, _dir) = cell(64 << 20).await;
+    let extent = id(&writer, 1);
+    write(&writer, extent, 0, &pattern(17, BLOCK)).await.unwrap();
+    writer.commit(None).await.unwrap();
+
+    // Direct guard on `made_version_on`: a version absent from `named` must never be inserted.
+    host_cell::made_version_on(
+        &writer.host,
+        writer.cell(),
+        42,
+        &writer.path,
+        &std::collections::BTreeSet::new(),
+    );
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), 42).is_none(),
+        "made_version_on must not insert a version absent from named"
+    );
+
+    let writer = Arc::new(writer);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *writer.before_made_version.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+    let w_make = Arc::clone(&writer);
+    let make_task = tokio::spawn(async move { w_make.make_version(None).await });
+    entered_rx.await.unwrap();
+
+    // A concurrent list caller sees the newly committed version while `make_version` is paused
+    // right before `host_cell::made_version_on`.
+    let listed = writer.versions().await;
+    assert_eq!(listed.len(), 1);
+    let seen_id = listed[0].id;
+    let drop_ids = std::collections::BTreeSet::from([seen_id]);
+
+    // `drop_versions` must wait for `versions_ops` rather than completing ahead of `made_version_on`.
+    {
+        use futures::FutureExt as _;
+        let drop_probe = writer.drop_versions(&drop_ids);
+        let mut drop_probe = std::pin::pin!(drop_probe);
+        assert!(
+            drop_probe.as_mut().now_or_never().is_none(),
+            "drop_versions must wait until in-flight make_version finishes source bookkeeping"
+        );
+    }
+
+    let w_drop = Arc::clone(&writer);
+    let drop_task = tokio::spawn(async move { w_drop.drop_versions(&drop_ids).await });
+    let _ = proceed_tx.send(());
+
+    let made_id = make_task.await.unwrap().unwrap();
+    assert_eq!(made_id, seen_id);
+    drop_task.await.unwrap().unwrap();
+
+    assert!(
+        writer.versions().await.is_empty(),
+        "dropped version must no longer appear in versions()"
+    );
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), made_id).is_none(),
+        "dropped version must not be resurrected in versions_made"
+    );
+    Arc::try_unwrap(writer).ok().expect("only test holds writer").close().await;
+}

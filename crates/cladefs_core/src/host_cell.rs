@@ -1529,7 +1529,9 @@ pub fn made_version_on(
 ) {
     let mut made = host.host_cells().versions_made.lock().unwrap();
     made.retain(|&(of, id), _| of != cell || named.contains(&id));
-    made.insert((cell, version), path.to_owned());
+    if named.contains(&version) {
+        made.insert((cell, version), path.to_owned());
+    }
 }
 
 /// cladefs: the versions `ids` of `cell` were dropped on `host`.

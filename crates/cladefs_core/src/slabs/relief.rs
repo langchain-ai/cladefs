@@ -172,12 +172,21 @@ pub(super) fn relieve_with_on(
     slabs: &Arc<HostSlabs>,
     evict: impl FnMut(Option<ArenaId>, u64) -> u64 + Send + 'static,
 ) -> std::io::Result<()> {
+    relieve_with_on_hook(slabs, evict, || {})
+}
+
+fn relieve_with_on_hook(
+    slabs: &Arc<HostSlabs>,
+    evict: impl FnMut(Option<ArenaId>, u64) -> u64 + Send + 'static,
+    after_spawn: impl FnOnce(),
+) -> std::io::Result<()> {
     let mut started = Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         "the arenas' relief has started",
     ));
     let weak = Arc::downgrade(slabs);
-    slabs.reliever.get_or_init(|| {
+    let mut after_spawn = Some(after_spawn);
+    let published = slabs.reliever.get_or_init(|| {
         let pending = slabs.pending_governor.lock().unwrap().take();
         let reliever = Arc::new(Reliever {
             wanted: Signal::new(),
@@ -187,10 +196,27 @@ pub(super) fn relieve_with_on(
         let thread = reliever.clone();
         let spawned =
             super::sync::try_spawn("cladefs-eviction", move || relieve(&thread, weak, evict));
+        if spawned.as_ref().is_ok_and(|spawned| *spawned)
+            && let Some(hook) = after_spawn.take()
+        {
+            hook();
+        }
         let installed = spawned.as_ref().is_ok_and(|spawned| *spawned).then_some(reliever);
         started = spawned.map(drop);
         installed
     });
+    if started.is_ok()
+        && let Some(reliever) = published.as_ref()
+    {
+        // Board 15448 (review 298 #1732): once `OnceLock::get_or_init` publishes `slabs.reliever`,
+        // pick up any governor attached during startup and signal the relief thread so a scrub
+        // fallback or arena starvation that observed `reliever() == None` while the thread entered
+        // its first wait cannot strand it indefinitely.
+        if let Some(gov) = slabs.pending_governor.lock().unwrap().take() {
+            *reliever.governor.lock().unwrap() = Some(gov);
+        }
+        reliever.wanted.signal();
+    }
     started
 }
 
@@ -876,5 +902,88 @@ mod tests {
             .expect("arena_a relief should evict its own slab instead of staying poisoned");
         drop(a2);
         evictable.lock().unwrap().clear();
+    }
+
+    /// Board 15448 (review 298 #1732): a failed scrub enqueued after the relief thread starts and
+    /// enters its first indefinite wait, but before `OnceLock::get_or_init` publishes
+    /// `slabs.reliever`, sees `node.reliever() == None` and cannot wake the sleeping thread.
+    /// Signaling after publication must wake the relief thread so the queued scrub drains without
+    /// any further enqueue or poll.
+    #[cfg(not(any(feature = "shuttle", madsim)))]
+    #[test]
+    fn scrub_queued_before_reliever_publication_still_wakes_reliever() {
+        let whole = (SLAB / page_size()) as u16;
+        let slabs = HostSlabs::new();
+        let mut part = slabs.alloc(ArenaId::DEFAULT, u64::from(whole), Wait::No).unwrap();
+        let held = part.held.take().unwrap();
+        std::mem::forget(part);
+        assert!(slabs.node().populated.load(Ordering::Relaxed) > 0);
+
+        let slabs_hook = Arc::clone(&slabs);
+        let held_hook = std::sync::Mutex::new(Some(held));
+        relieve_with_on_hook(
+            &slabs,
+            |_, _| 0,
+            move || {
+                // Let the newly spawned relief thread check the empty scrub queue and enter its first
+                // indefinite wait before `slabs.reliever` is published.
+                std::thread::sleep(Duration::from_millis(50));
+                let node = slabs_hook.node();
+                assert!(
+                    node.reliever().is_none(),
+                    "reliever must not yet be published inside get_or_init"
+                );
+                let mut state = node.pending_scrub.lock().unwrap();
+                state.slabs.push(held_hook.lock().unwrap().take().unwrap());
+                state.worker_active = false;
+                state.next_retry = Some(Instant::now());
+                // Mirror `ensure_scrub_worker`'s spawn-failure fallback: `node.reliever()` is `None`,
+                // so no wake can be delivered here.
+                assert!(node.reliever().is_none());
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slabs.has_pending_scrubs() || slabs.node().populated.load(Ordering::Relaxed) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "queued scrub stranded after reliever publication (pending={}, populated={})",
+                slabs.has_pending_scrubs(),
+                slabs.node().populated.load(Ordering::Relaxed)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Companion to board 15448: a governor attached concurrently after `relieve_with_on` takes
+    /// `pending_governor` and before `OnceLock::get_or_init` publishes `slabs.reliever` must still
+    /// be picked up and run once publication completes.
+    #[cfg(not(any(feature = "shuttle", madsim)))]
+    #[test]
+    fn governor_attached_during_reliever_startup_still_runs() {
+        let slabs = HostSlabs::new();
+        let ticked = Arc::new(AtomicBool::new(false));
+        let ticked_cb = Arc::clone(&ticked);
+        let slabs_hook = Arc::clone(&slabs);
+        relieve_with_on_hook(
+            &slabs,
+            |_, _| 0,
+            move || {
+                assert!(slabs_hook.attach_governor(Duration::from_millis(10), move |_| {
+                    ticked_cb.store(true, Ordering::Release);
+                }));
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ticked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "governor attached during reliever startup never ticked"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

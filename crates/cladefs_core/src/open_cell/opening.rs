@@ -467,6 +467,7 @@ impl OpenCell {
             uploader,
             keys: None,
             opening: CellRwLock::new("opening", ()),
+            versions_ops: CellRwLock::new("versions_ops", ()),
             changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
             window_freed: Default::default(),

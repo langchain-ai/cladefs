@@ -2123,13 +2123,9 @@ fn warm_version_and_fork_warm_hydrate_cold_part_cache() {
         (base, version)
     };
 
-    // Start a fresh cold daemon with an empty PartCache sharing the bucket.
-    // SAFETY: nextest runs each test in its own process.
-    unsafe {
-        std::env::set_var("CLADEFSD_PART_CACHE", &part_cache_dir);
-        std::env::set_var("CLADEFSD_PART_CACHE_BYTES", format!("{}", 512u64 << 20));
-    }
-    let mut cold = Daemon::cold(&cold_dir);
+    // Start a fresh cold daemon with an empty PartCache sharing the bucket (board 15645 / 15915:
+    // configure the part cache explicitly rather than via removed legacy env vars).
+    let mut cold = Daemon::cold_with_part_cache(&cold_dir, &part_cache_dir, 512u64 << 20);
 
     // version == 0 -> EINVAL.
     let bad = cold.runtime.block_on(cold.client.warm_version(WarmVersionRequest {

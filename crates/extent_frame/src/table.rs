@@ -3,14 +3,15 @@
 // found in the LICENSE file.
 
 //! Tables of where a cell's extents are, which its checkpoints are, locally and in object
-//! storage (doc-7, Checkpoints): entries sorted by extent ID, in blocks of [`TABLE_BLOCK`] bytes,
-//! each with a CRC32C; after them, cladefs: an appendix, what its writer keeps that only a reader of
-//! it whole reads ([`Appendix`]); then a footer of the rest of the state, the keys of the objects
-//! the entries name, and an index of the blocks; framed as objects are ([`crate::framed`]). A
-//! reader after every extent reads the table whole; one after a single extent reads the footer,
-//! and one block. cladefs: under its cell's DEK, if it has one, authenticated, not encrypted
-//! ([`crate::Encryption::Authenticated`], TASK-411.3): metadata, which the collector reads holding
-//! no key (doc-16, What is encrypted).
+//! storage (doc-7, Checkpoints): entries sorted in [`ExtentId`]'s order (sequence number first,
+//! then cell/branch), in blocks of [`TABLE_BLOCK`] bytes, each with a CRC32C, searched in that
+//! same [`ExtentId`] order by [`TableFooter::block`] (TASK-481 / board 2304); after them, cladefs:
+//! an appendix, what its writer keeps that only a reader of it whole reads ([`Appendix`]); then a
+//! footer of the rest of the state, the keys of the objects the entries name, and an index of the
+//! blocks; framed as objects are ([`crate::framed`]). A reader after every extent reads the table
+//! whole; one after a single extent reads the footer, and one block. cladefs: under its cell's
+//! DEK, if it has one, authenticated, not encrypted ([`crate::Encryption::Authenticated`],
+//! TASK-411.3): metadata, which the collector reads holding no key (doc-16, What is encrypted).
 
 use crate::{Corrupt, Error, Keys, crc};
 #[cfg(feature = "crypto")]
@@ -269,7 +270,8 @@ impl TableFooter {
         Ok(footer)
     }
 
-    /// The block that holds `id`, if any does.
+    /// The block that holds `id`, if any does, searching the block index in [`ExtentId`]'s order
+    /// (sequence number first, then cell; TASK-481 / board 2304).
     pub fn block(&self, id: ExtentId) -> Option<&Block> {
         let at = self.blocks.partition_point(|block| block.first <= id).checked_sub(1)?;
         self.blocks.get(at)
@@ -647,5 +649,54 @@ mod tests {
         for offset in [0, end - 1, end + 1, u64::MAX] {
             assert_eq!(forged(vec![one.clone(), two.clone()], offset), appendix, "{offset}");
         }
+    }
+
+    /// TASK-481 (board 2304): a multi-branch checkpoint table spanning several 64 KiB blocks
+    /// stores entries in [`ExtentId`]'s sequence-first order, and [`TableFooter::block`] must
+    /// search in that same order so every entry across every branch resolves to its block.
+    #[test]
+    fn table_lookup_across_multiple_branches_and_blocks() {
+        let branches = [1u64, 2, 3, 10];
+        let mut entries = Vec::with_capacity(branches.len() * 1500);
+        for sequence in 1..=1500u64 {
+            for &cell in &branches {
+                let id = ExtentId::new(cell, sequence);
+                entries.push(Entry {
+                    id,
+                    key: Arc::from(format!("cell-{cell}/seg-{}", sequence / 64)),
+                    offset: sequence * 4096,
+                    len: 4096,
+                });
+            }
+        }
+        entries.sort_by_key(|entry| entry.id);
+        let bytes = encoded(&entries);
+        let footer =
+            TableFooter::decode(crate::footer(&bytes, &crate::NoKeys).unwrap(), TEST_FORMAT)
+                .unwrap();
+        assert!(
+            footer.blocks.len() >= 3,
+            "expected multi-block table across branches, got {} blocks",
+            footer.blocks.len()
+        );
+        let data = crate::data(&bytes, &crate::NoKeys).unwrap();
+        let mut decoded_blocks: std::collections::HashMap<u64, Vec<Entry>> =
+            std::collections::HashMap::new();
+        for entry in &entries {
+            let block = footer
+                .block(entry.id)
+                .unwrap_or_else(|| panic!("missing block for {:?}", entry.id));
+            let found = decoded_blocks.entry(block.offset).or_insert_with(|| {
+                let start = block.offset as usize;
+                footer.entries(&data[start..start + block.len as usize], block).unwrap()
+            });
+            assert!(
+                found.contains(entry),
+                "entry {:?} not found in block starting at {:?}",
+                entry.id,
+                block.first
+            );
+        }
+        assert_eq!(footer.block(ExtentId::new(10, 0)), None);
     }
 }
