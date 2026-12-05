@@ -323,6 +323,8 @@ CONTINUES = re.compile(r"^\s*(?:\.|\?|\)|\]|&&|\|\|)")
 # a None leaves None (not `map`, whose closure's None is a Some).
 KEEPS_NONE = ("and_then", "map", "zip", "filter")
 PASSES_NONE_OUT = ("and_then", "zip")
+# A string or char literal, escapes within it.
+LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 # How many lines a statement the rule reads whole may run to.
 STATEMENT_LINES = 12
 
@@ -371,6 +373,9 @@ def erred_again(before, after):
     a None, out of the closure or argument of one that passes it out (`and_then`, `zip`) at most
     once, to an `.ok_or(..)` or `.ok_or_else(..)` and a `?` (board 16113: the checked conversions
     of untrusted offsets, `.and_then(|n| usize::try_from(n).ok()).ok_or_else(|| corrupt(..))?`)."""
+    # Literals' brackets aren't the code's: blanked, quotes kept, so that none ends a call early.
+    before, after = (LITERAL.sub(lambda found: '""' if found.group().startswith('"') else "''", side)
+                     for side in (before, after))
     rest, out = after, False
     while True:
         rest = rest.lstrip()

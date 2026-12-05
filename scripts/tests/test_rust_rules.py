@@ -196,13 +196,15 @@ class SilentFallback(unittest.TestCase):
                 save(load().ok().unwrap_or_default(), id.ok_or(E::NoId)?)?;
                 let n = id.map(|n| usize::try_from(n).ok()).ok_or(E::Missing)?;
                 let n = save(load().ok()).ok_or(E::Missing)?;
+                let v = load().ok().map(|v| format!("({v}")).or(Some(String::from("?)"))).ok_or(E)?;
             }
             """), [(4, "silent-fallback"), (6, "silent-fallback"), (7, "silent-fallback"),
                    (8, "silent-fallback"), (11, "silent-fallback"), (12, "silent-fallback"),
                    (13, "silent-fallback"), (14, "silent-fallback"), (15, "silent-fallback"),
                    (16, "silent-fallback"), (18, "silent-fallback"), (21, "silent-fallback"),
                    (22, "silent-fallback"), (23, "silent-fallback"), (24, "silent-fallback"),
-                   (25, "silent-fallback"), (26, "silent-fallback"), (27, "silent-fallback")])
+                   (25, "silent-fallback"), (26, "silent-fallback"), (27, "silent-fallback"),
+                   (28, "silent-fallback")])
 
     def test_one_saying_why_passes_on_its_line_or_over_its_statement(self):
         self.assertEqual(self.matches("""\
@@ -252,6 +254,7 @@ class SilentFallback(unittest.TestCase):
                     .zip(usize::try_from(end).ok())
                     .and_then(|(s, e)| bytes.get(s..e))
                     .ok_or_else(|| E::Corrupt)?;
+                let len = usize::try_from(n).ok().ok_or_else(|| E::Corrupt(format!("{n})")))?;
             }
             """), [])
 
