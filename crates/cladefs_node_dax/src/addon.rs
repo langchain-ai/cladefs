@@ -45,6 +45,7 @@ struct DiskHandle {
 struct AttachedMemory {
     memory_ref: NapiRef,
     dax: Arc<DaxAttachment>,
+    is_shared: bool,
 }
 
 impl AttachedMemory {
@@ -110,10 +111,12 @@ impl DiskHandle {
                     }
                 },
                 || {
-                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                    // `PROT_NONE` during budget-driven reclaim.
-                    unsafe {
-                        node_wasm_dax_quiesce(env.0, mem);
+                    if attached.is_shared {
+                        // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                        // `PROT_NONE` during budget-driven reclaim.
+                        unsafe {
+                            node_wasm_dax_quiesce(env.0, mem);
+                        }
                     }
                 },
             )
@@ -687,6 +690,7 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
                     total_bytes,
                     disk_size,
                     read_only: handle.read_only,
+                    is_shared: span.is_shared,
                     private_budget_bytes,
                     dirty_cap,
                 },
@@ -716,7 +720,7 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
             Env::check(ref_status, "napi_create_reference")?;
         }
 
-        handle.attachment = Some(AttachedMemory { memory_ref, dax });
+        handle.attachment = Some(AttachedMemory { memory_ref, dax, is_shared: span.is_shared });
         env.undefined()
     })
 }
@@ -748,10 +752,12 @@ unsafe extern "C" fn js_disk_unmap(env: NapiEnv, info: NapiCallbackInfo) -> Napi
         if let Some(attached) = handle.attachment.as_ref() {
             let mem = attached.get_memory_value(env)?;
             attached.dax.unmap_with_quiesce(off, len, || {
-                // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                // `PROT_NONE` on discarded full host pages.
-                unsafe {
-                    node_wasm_dax_quiesce(env.0, mem);
+                if attached.is_shared {
+                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                    // `PROT_NONE` on discarded full host pages.
+                    unsafe {
+                        node_wasm_dax_quiesce(env.0, mem);
+                    }
                 }
             })?;
         } else {
@@ -803,10 +809,12 @@ unsafe extern "C" fn js_disk_reclaim(env: NapiEnv, info: NapiCallbackInfo) -> Na
             Some(attached) => {
                 let mem = attached.get_memory_value(env)?;
                 attached.dax.reclaim_with_quiesce(max_pages, || {
-                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                    // `PROT_NONE` on reclaimed host pages.
-                    unsafe {
-                        node_wasm_dax_quiesce(env.0, mem);
+                    if attached.is_shared {
+                        // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                        // `PROT_NONE` on reclaimed host pages.
+                        unsafe {
+                            node_wasm_dax_quiesce(env.0, mem);
+                        }
                     }
                 })?
             }

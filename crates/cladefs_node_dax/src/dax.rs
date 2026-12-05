@@ -27,8 +27,11 @@ pub const DAX_PAGE_SIZE: u64 = 4096;
 /// WebAssembly linear memory page size (64 KiB).
 pub const WASM_PAGE_SIZE: u64 = 65536;
 
-/// Default demand-fault coalescing chunk size (64 KiB).
+/// Initial demand-fault coalescing chunk size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// Maximum adaptive sequential demand-fault prefetch window (2 MiB).
+const MAX_FAULT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Tracks the actual RW `ram_bytes` prefix bound to each external `memory64` backing store
 /// created by [`reserve_external_memory64`], keyed by base address, until
@@ -288,6 +291,19 @@ impl V8CustomStage {
             state.mapped_hps.remove(&hp_idx);
             state.private_hps.remove(&hp_idx);
             state.evicted_private_hps.remove(&hp_idx);
+        }
+    }
+
+    fn clear_private_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (disk_off, len) in ranges {
+            let first_hp = disk_off / self.host_ps;
+            let hp_count = len / self.host_ps;
+            for hp_idx in first_hp..first_hp + hp_count {
+                state.mapped_hps.remove(&hp_idx);
+                state.private_hps.remove(&hp_idx);
+                state.evicted_private_hps.remove(&hp_idx);
+            }
         }
     }
 
@@ -701,6 +717,10 @@ struct AttachmentInner {
     pins: HashMap<u64, Vec<Arc<PlacedGuard>>>,
     /// Estimated clean private 4 KiB pages accumulated since last reclaim.
     private_pages_est: u64,
+    /// End disk offset of the last demand-fault chunk populated (for sequential prefetch detection).
+    last_fault_end: u64,
+    /// Current adaptive sequential prefetch chunk size (`FAULT_CHUNK_BYTES..=MAX_FAULT_CHUNK_BYTES`).
+    prefetch_bytes: u64,
 }
 
 /// Configuration for attaching a `BlockDevice` disk to a `memory64` linear memory window.
@@ -712,6 +732,7 @@ pub struct AttachConfig {
     pub total_bytes: u64,
     pub disk_size: u64,
     pub read_only: bool,
+    pub is_shared: bool,
     pub private_budget_bytes: u64,
     /// Optional explicit dirty-list capacity override (defaults to `max(window_pages * 2, 1024)`).
     pub dirty_cap: Option<u32>,
@@ -731,6 +752,7 @@ pub struct DaxAttachment {
     window_len: u64,
     host_ps: u64,
     read_only: bool,
+    is_shared: bool,
     private_budget_pages: u64,
     state_table: Box<[AtomicU8]>,
     dirty_list: Box<[AtomicU32]>,
@@ -881,6 +903,7 @@ impl DaxAttachment {
             window_len: cfg.window_len,
             host_ps,
             read_only: cfg.read_only,
+            is_shared: cfg.is_shared,
             private_budget_pages: cfg.private_budget_bytes / DAX_PAGE_SIZE,
             state_table,
             dirty_list,
@@ -893,6 +916,8 @@ impl DaxAttachment {
                 pending_commit_runs: Vec::new(),
                 pins: HashMap::new(),
                 private_pages_est: 0,
+                last_fault_end: 0,
+                prefetch_bytes: FAULT_CHUNK_BYTES.max(host_ps),
             }),
             counters: DaxCounters::default(),
             custom_stage: OnceLock::new(),
@@ -1059,7 +1084,7 @@ impl DaxAttachment {
         // `state_table`.
         for attempt in 0..2u8 {
             let (chunk_start, chunk_end) = if attempt == 0 {
-                self.pick_fault_chunk(&inner, hp_start, hp_end)
+                self.pick_fault_chunk(&mut inner, hp_start, hp_end)
             } else {
                 (hp_start, hp_end)
             };
@@ -1110,6 +1135,7 @@ impl DaxAttachment {
                     hp += host_ps;
                 }
                 if fault_published {
+                    inner.last_fault_end = chunk_end;
                     return;
                 }
             } else {
@@ -1124,6 +1150,7 @@ impl DaxAttachment {
                     );
                     off += DAX_PAGE_SIZE;
                 }
+                inner.last_fault_end = chunk_end;
                 return;
             }
         }
@@ -1206,25 +1233,67 @@ impl DaxAttachment {
         self.mark_dirty_pfn_for_test(pfn);
     }
 
-    /// Expands `[hp_start, hp_end)` to a 64 KiB aligned chunk when all 4 KiB pages in that chunk
-    /// are currently unmapped (`state == 0`), within `disk_size`, and clear of pending discards.
-    fn pick_fault_chunk(&self, inner: &AttachmentInner, hp_start: u64, hp_end: u64) -> (u64, u64) {
-        let chunk = FAULT_CHUNK_BYTES.max(self.host_ps);
-        let c_start = (hp_start / chunk) * chunk;
-        let aligned_disk_end = (inner.disk_size / self.host_ps) * self.host_ps;
-        let c_end = (c_start + chunk).min(aligned_disk_end);
-        if c_end <= hp_start || c_end < hp_end || !self.window_aligned_to_host_page() {
-            return (hp_start, hp_end);
-        }
-        if range_overlaps_any(&inner.pending_discards, c_start..c_end) {
-            return (hp_start, hp_end);
-        }
-        let mut off = c_start;
-        while off < c_end {
+    /// Returns true if any 4 KiB page inside `[start, end)` is already resident (`state != 0`).
+    fn range_has_resident_page(&self, start: u64, end: u64) -> bool {
+        let mut off = start;
+        while off < end {
             if self.state_table[self.disk_to_pfn(off)].load(Ordering::Acquire) != 0 {
-                return (hp_start, hp_end);
+                return true;
             }
             off += DAX_PAGE_SIZE;
+        }
+        false
+    }
+
+    /// Expands `[hp_start, hp_end)` using adaptive sequential prefetch (64 KiB up to 2 MiB on
+    /// consecutive adjacent faults; reset to 64 KiB on random seeks), clamping at the first
+    /// already-resident host page or pending discard instead of collapsing to a single host page.
+    fn pick_fault_chunk(
+        &self,
+        inner: &mut AttachmentInner,
+        hp_start: u64,
+        hp_end: u64,
+    ) -> (u64, u64) {
+        let host_ps = self.host_ps;
+        let base_chunk = FAULT_CHUNK_BYTES.max(host_ps);
+        let max_chunk = MAX_FAULT_CHUNK_BYTES.max(base_chunk);
+        let aligned_disk_end = (inner.disk_size / host_ps) * host_ps;
+        if !self.window_aligned_to_host_page() || hp_end > aligned_disk_end {
+            inner.prefetch_bytes = base_chunk;
+            return (hp_start, hp_end);
+        }
+        if range_overlaps_any(&inner.pending_discards, hp_start..hp_end) {
+            inner.prefetch_bytes = base_chunk;
+            return (hp_start, hp_end);
+        }
+
+        let (c_start, raw_end) = if inner.last_fault_end > 0 && hp_start == inner.last_fault_end {
+            inner.prefetch_bytes =
+                inner.prefetch_bytes.saturating_mul(2).clamp(base_chunk, max_chunk);
+            (hp_start, hp_start.saturating_add(inner.prefetch_bytes).min(aligned_disk_end))
+        } else {
+            inner.prefetch_bytes = base_chunk;
+            let aligned_start = (hp_start / base_chunk) * base_chunk;
+            let start = if aligned_start < hp_start
+                && !range_overlaps_any(&inner.pending_discards, aligned_start..hp_start)
+                && !self.range_has_resident_page(aligned_start, hp_start)
+            {
+                aligned_start
+            } else {
+                hp_start
+            };
+            (start, (aligned_start + base_chunk).min(aligned_disk_end))
+        };
+
+        let mut c_end = hp_end;
+        while c_end < raw_end {
+            let next_hp = c_end + host_ps;
+            if range_overlaps_any(&inner.pending_discards, c_end..next_hp)
+                || self.range_has_resident_page(c_end, next_hp)
+            {
+                break;
+            }
+            c_end = next_hp;
         }
         (c_start, c_end)
     }
@@ -1278,6 +1347,8 @@ impl DaxAttachment {
         )?;
 
         let mut handled = vec![false; num_hps];
+        let external = self.backend.client().zip(self.custom_stage.get());
+        let mut ext_batch: Vec<(WindowMapping, usize, usize)> = Vec::new();
 
         for (range, contents) in runs {
             let aligned_start = range.start.next_multiple_of(host_ps);
@@ -1306,10 +1377,26 @@ impl DaxAttachment {
                     if !ext_off.is_multiple_of(host_ps) {
                         continue;
                     }
-                    // Propagate operational errors (RPC/slab/mmap failures) instead of silently
-                    // falling back to a slow read-copy; only `Ok(false)` (supported partial-tail
-                    // layout) falls through to `populate_read_copy_host_page`.
-                    if self.try_map_arena_extent(inner, extent, ext_off, aligned_start, len)? {
+                    if external.is_some() {
+                        ext_batch.push((
+                            WindowMapping {
+                                window_offset: aligned_start,
+                                len,
+                                contents: MappingContents::Extent { extent, offset: ext_off },
+                            },
+                            first_hp,
+                            count_hp,
+                        ));
+                    } else if self.try_map_arena_extent(
+                        inner,
+                        extent,
+                        ext_off,
+                        aligned_start,
+                        len,
+                    )? {
+                        // Propagate operational errors (RPC/slab/mmap failures) instead of silently
+                        // falling back to a slow read-copy; only `Ok(false)` (supported
+                        // partial-tail layout) falls through to `populate_read_copy_host_page`.
                         for i in 0..count_hp {
                             handled[first_hp + i] = true;
                             arena_mapped[first_hp + i] = true;
@@ -1319,6 +1406,46 @@ impl DaxAttachment {
                             .fetch_add(len / DAX_PAGE_SIZE, Ordering::Relaxed);
                     }
                 }
+            }
+        }
+
+        // Batch all external `cladefsd` extent mappings in this chunk into a single
+        // `map_many_warm` IPC round-trip.
+        if let Some((client, stage)) = external
+            && !ext_batch.is_empty()
+        {
+            stage.clear_private_ranges(ext_batch.iter().map(|(m, _, _)| (m.window_offset, m.len)));
+            let mappings: Vec<WindowMapping> =
+                ext_batch.iter().map(|(m, _, _)| m.clone()).collect();
+            client.map_many_warm(&mappings).map_err(|errno| {
+                anyhow::anyhow!(
+                    "external map_many_warm({} extents, {chunk_start:#x}..{chunk_end:#x}): {errno}",
+                    mappings.len()
+                )
+            })?;
+            let mut total_arena_4k = 0u64;
+            for (m, first_hp, count_hp) in &ext_batch {
+                if !stage.all_mapped(m.window_offset, m.len) {
+                    let mut hp = m.window_offset;
+                    while hp < m.window_offset + m.len {
+                        if !stage.all_mapped(hp, host_ps) {
+                            client.fault_in(hp).map_err(|errno| {
+                                anyhow::anyhow!("external fault_in({hp:#x}): {errno}")
+                            })?;
+                        }
+                        hp += host_ps;
+                    }
+                }
+                if stage.all_mapped(m.window_offset, m.len) {
+                    for i in 0..*count_hp {
+                        handled[*first_hp + i] = true;
+                        arena_mapped[*first_hp + i] = true;
+                    }
+                    total_arena_4k += m.len / DAX_PAGE_SIZE;
+                }
+            }
+            if total_arena_4k > 0 {
+                self.counters.arena_mmap_pages.fetch_add(total_arena_4k, Ordering::Relaxed);
             }
         }
 
@@ -1333,8 +1460,7 @@ impl DaxAttachment {
     }
 
     /// Attempts to zero-copy `mmap(MAP_PRIVATE | MAP_FIXED)` a host-page-aligned sealed extent
-    /// slice directly from its shared arena fd (in-process for [`DiskBackend::Embedded`], or via
-    /// `cladefsd` `MAP_WARM` + [`V8CustomStage`] for [`DiskBackend::External`]).
+    /// slice directly from its shared arena fd in-process for [`DiskBackend::Embedded`].
     ///
     /// Returns `Ok(true)` if the entire `len` range was mapped from arena memory, or `Ok(false)`
     /// if the extent ended short of a full host page and requires a `read_copy` fallback.
@@ -1347,36 +1473,6 @@ impl DaxAttachment {
         len: u64,
     ) -> Result<bool> {
         let host_ps = self.host_ps;
-        if let Some(client) = self.backend.client() {
-            let Some(stage) = self.custom_stage.get() else {
-                return Ok(false);
-            };
-            // Every 4 KiB page in `disk_at..disk_at + len` currently has `state_table == 0`
-            // (unmapped/evicted), so clear any prior private-page marker before asking `cladefsd`
-            // to install the fresh shared arena mapping.
-            stage.clear_private_range(disk_at, len);
-            let mapping = WindowMapping {
-                window_offset: disk_at,
-                len,
-                contents: MappingContents::Extent { extent, offset: ext_off },
-            };
-            client
-                .map_many_warm(std::slice::from_ref(&mapping))
-                .map_err(|errno| anyhow::anyhow!("external map_many_warm({extent:?}): {errno}"))?;
-            if !stage.all_mapped(disk_at, len) {
-                let mut hp = disk_at;
-                while hp < disk_at + len {
-                    if !stage.all_mapped(hp, host_ps) {
-                        client.fault_in(hp).map_err(|errno| {
-                            anyhow::anyhow!("external fault_in({hp:#x}): {errno}")
-                        })?;
-                    }
-                    hp += host_ps;
-                }
-            }
-            return Ok(stage.all_mapped(disk_at, len));
-        }
-
         let Some(open_cell) = self.backend.open_cell() else {
             return Ok(false);
         };
@@ -1762,15 +1858,36 @@ impl DaxAttachment {
         for run in runs {
             let ptr = self.window_ptr(run.start)?;
             let len = (run.end - run.start) as usize;
-            let mut bytes = vec![0u8; len];
-            // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation and
-            // protected from external `STAGE_UNMAP(Keep)` by `private_hps`. Using relaxed atomic
-            // byte loads avoids Rust `&[u8]` data-race UB even if `commit_with_rearm` is called
-            // without a shared-memory write freeze.
-            unsafe {
-                let src = ptr.cast::<AtomicU8>();
-                for (i, dst) in bytes.iter_mut().enumerate() {
-                    *dst = (*src.add(i)).load(Ordering::Relaxed);
+            let mut bytes = Vec::with_capacity(len);
+            if !self.is_shared {
+                // SAFETY: Unshared `memory64` has no concurrent Wasm threads; every page in `run`
+                // is mapped readable inside `base_ptr`'s reservation and protected from external
+                // `STAGE_UNMAP(Keep)` by `private_hps`.
+                unsafe {
+                    ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), len);
+                    bytes.set_len(len);
+                }
+            } else {
+                // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation
+                // and protected from external `STAGE_UNMAP(Keep)` by `private_hps`. Using relaxed
+                // atomic word/byte loads avoids Rust `&[u8]` data-race UB even if
+                // `commit_with_rearm` is called without a shared-memory write freeze.
+                unsafe {
+                    let dst = bytes.as_mut_ptr();
+                    if (ptr as usize).is_multiple_of(8) && len.is_multiple_of(8) {
+                        let words = len / 8;
+                        let src = ptr.cast::<AtomicU64>();
+                        for i in 0..words {
+                            let val = (*src.add(i)).load(Ordering::Relaxed).to_ne_bytes();
+                            ptr::copy_nonoverlapping(val.as_ptr(), dst.add(i * 8), 8);
+                        }
+                    } else {
+                        let src = ptr.cast::<AtomicU8>();
+                        for i in 0..len {
+                            *dst.add(i) = (*src.add(i)).load(Ordering::Relaxed);
+                        }
+                    }
+                    bytes.set_len(len);
                 }
             }
             inner.pending_commit_runs.push((run, bytes));
@@ -1967,13 +2084,13 @@ impl DaxAttachment {
                 continue;
             }
             inner.pins.remove(&hp_idx);
-            if let Some(stage) = self.custom_stage.get() {
-                stage.clear_private_range(hp, host_ps);
-            }
             reclaimed_4k += sub_pages;
             match run_start {
                 Some(start) if start + run_len == hp => run_len += host_ps,
                 Some(start) => {
+                    if let Some(stage) = self.custom_stage.get() {
+                        stage.clear_private_range(start, run_len);
+                    }
                     self.map_prot_none(start, run_len)?;
                     reclaimed_runs.push((start, run_len));
                     run_start = Some(hp);
@@ -1987,6 +2104,9 @@ impl DaxAttachment {
         }
 
         if let Some(start) = run_start {
+            if let Some(stage) = self.custom_stage.get() {
+                stage.clear_private_range(start, run_len);
+            }
             self.map_prot_none(start, run_len)?;
             reclaimed_runs.push((start, run_len));
         }
@@ -2000,6 +2120,7 @@ impl DaxAttachment {
         }
 
         if reclaimed_4k > 0 {
+            inner.last_fault_end = 0;
             inner.private_pages_est = inner.private_pages_est.saturating_sub(reclaimed_4k);
             self.counters.reclaimed_pages.fetch_add(reclaimed_4k, Ordering::Relaxed);
         }
@@ -2683,6 +2804,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: Some(4),
                 },
@@ -2701,6 +2823,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -2940,6 +3063,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3026,6 +3150,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3107,6 +3232,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3139,5 +3265,114 @@ mod tests {
         unsafe {
             external_memory_deleter(mem_a.cast(), total_bytes, total_bytes as *mut c_void);
         }
+    }
+
+    #[test]
+    fn adaptive_prefetch_and_shared_snapshot_commit() {
+        use crate::daemon::{create_disk_cell, open_disk_cell};
+
+        let _daemon = test_daemon();
+        let disk_size = 2 * 1024 * 1024u64;
+        let window_len = 2 * 1024 * 1024u64;
+        let capacity = 4 * 1024 * 1024u64;
+
+        let backend = Arc::new(create_disk_cell(DEFAULT_TENANT, capacity, disk_size).unwrap());
+        let cell_id = backend.cell_id();
+        let seed = vec![0x5Au8; disk_size as usize];
+        backend.blocks().write(0, &seed).unwrap();
+        backend.blocks().flush().unwrap();
+
+        let ram_bytes = 64 * 1024usize;
+        let phys_base = 64 * 1024u64;
+        let total_bytes = (phys_base + window_len) as usize;
+        let mem = reserve_external_memory64(ram_bytes, total_bytes).unwrap();
+        // SAFETY: `mem` is a freshly reserved exclusive `total_bytes` allocation kept alive until
+        // after `att` drops.
+        let att = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&backend),
+                mem,
+                AttachConfig {
+                    ram_limit: ram_bytes as u64,
+                    phys_base,
+                    window_len,
+                    total_bytes: total_bytes as u64,
+                    disk_size,
+                    read_only: false,
+                    is_shared: true,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        }
+        .unwrap();
+
+        // Pre-populate a barrier page at 320 KiB so sequential ramp (64 -> 128 -> 256) clamps at
+        // the resident page instead of collapsing to a single host page.
+        att.handle_fault(320 * 1024, 8, false);
+        assert_eq!(att.state_table[att.disk_to_pfn(320 * 1024)].load(Ordering::Acquire), 1);
+
+        // Reset sequential tracking by faulting at 0: 64 KiB -> 128 KiB -> clamped [192K, 320K).
+        att.handle_fault(0, 8, false);
+        assert_eq!(att.state_table[att.disk_to_pfn(60 * 1024)].load(Ordering::Acquire), 1);
+        assert_eq!(att.state_table[att.disk_to_pfn(64 * 1024)].load(Ordering::Acquire), 0);
+
+        att.handle_fault(64 * 1024, 8, false);
+        // Doubled to 128 KiB: covers [64 KiB, 192 KiB).
+        assert_eq!(att.state_table[att.disk_to_pfn(188 * 1024)].load(Ordering::Acquire), 1);
+        assert_eq!(att.state_table[att.disk_to_pfn(192 * 1024)].load(Ordering::Acquire), 0);
+
+        att.handle_fault(192 * 1024, 8, false);
+        // Would ramp to 256 KiB, but clamps cleanly at the resident barrier at 320 KiB.
+        assert_eq!(att.state_table[att.disk_to_pfn(316 * 1024)].load(Ordering::Acquire), 1);
+
+        // Sequential scan across the remaining [384 KiB, 2 MiB) ramps up cleanly with far fewer
+        // faults than 64 KiB fixed chunking (26 chunks).
+        let faults_before = att.stats().missing_faults;
+        let mut off = 384 * 1024u64;
+        while off < disk_size {
+            if att.state_table[att.disk_to_pfn(off)].load(Ordering::Acquire) == 0 {
+                att.handle_fault(off, 8, false);
+            }
+            off += DAX_PAGE_SIZE;
+        }
+        let faults_used = att.stats().missing_faults - faults_before;
+        assert!(
+            faults_used <= 6,
+            "adaptive sequential prefetch over 1.6 MiB should take <= 6 faults, got {faults_used}"
+        );
+
+        // Write a non-trivial 8-byte pattern under `is_shared: true` (AtomicU64 snapshot path) and
+        // verify exact persistence after commit + reopen.
+        att.fault_write_for_test(0);
+        att.fault_write_for_test(DAX_PAGE_SIZE);
+        // SAFETY: Pages 0 and 1 are mapped RW and marked dirty.
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(
+                mem.add(phys_base as usize),
+                (2 * DAX_PAGE_SIZE) as usize,
+            );
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = ((i * 37) ^ 0xA5) as u8;
+            }
+        }
+        let committed = att.commit_with_rearm(|buf| emulate_rearm_dirty(&att, buf)).unwrap();
+        assert_eq!(committed, 2);
+
+        drop(att);
+        backend.close().unwrap();
+        drop(backend);
+        // SAFETY: Releasing external mmap reservation after `att` dropped.
+        unsafe {
+            external_memory_deleter(mem.cast(), total_bytes, total_bytes as *mut c_void);
+        }
+
+        let reopened = open_disk_cell(cell_id).unwrap();
+        let mut check = vec![0u8; (2 * DAX_PAGE_SIZE) as usize];
+        reopened.blocks().read(0, &mut check).unwrap();
+        for (i, &b) in check.iter().enumerate() {
+            assert_eq!(b, ((i * 37) ^ 0xA5) as u8, "shared snapshot byte mismatch at {i}");
+        }
+        reopened.close().unwrap();
     }
 }
