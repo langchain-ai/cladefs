@@ -2671,7 +2671,11 @@ pub(super) mod target {
             )));
         }
         if daemon.migrations.is_ref_tainted(child, origin, &bucket) {
-            return Err(Status::unavailable(format!(
+            // Taint is permanent for this daemon incarnation (board 15836): return
+            // `FailedPrecondition` (-> `ENOTSUP`, non-retryable by `unanswered()`) so source
+            // `prepare` and callers fail fast and pick another host instead of livelocking on
+            // `Unavailable` / `ENOTCONN` (board 13812).
+            return Err(Status::failed_precondition(format!(
                 "previous reference DELETE for {child} had an ambiguous outcome on this host"
             )));
         }
@@ -2789,7 +2793,11 @@ pub(super) mod target {
         // (e.g. differing only in `origin.epoch`) and still returned `Ok(())`, refuse to reuse the
         // tainted bucket reference key (review 477 #3011).
         if daemon.migrations.is_ref_tainted(child, origin, &bucket) {
-            return Err(Status::unavailable(format!(
+            // Taint is permanent for this daemon incarnation (board 15836): return
+            // `FailedPrecondition` (-> `ENOTSUP`, non-retryable by `unanswered()`) so source
+            // `prepare` and callers fail fast and pick another host instead of livelocking on
+            // `Unavailable` / `ENOTCONN` (board 13812).
+            return Err(Status::failed_precondition(format!(
                 "previous reference DELETE for {child} had an ambiguous outcome on this host"
             )));
         }
@@ -8443,7 +8451,16 @@ pub(super) mod target {
                 )
                 .await
                 .expect_err("same-migration retry must be refused after ambiguous DELETE");
-                assert_eq!(retry_err.code(), tonic::Code::Unavailable, "{retry_err:?}");
+                assert_eq!(retry_err.code(), tonic::Code::FailedPrecondition, "{retry_err:?}");
+                assert!(
+                    !super::super::unanswered(&retry_err),
+                    "tainted-ref refusal must not trigger prepare retries"
+                );
+                assert_eq!(
+                    super::super::refusal(&retry_err),
+                    Errno::ENOTSUP,
+                    "tainted-ref refusal must map to ENOTSUP so callers pick another host"
+                );
 
                 let mut different_epoch = origin;
                 different_epoch.epoch = origin.epoch.saturating_add(1);
@@ -8466,7 +8483,7 @@ pub(super) mod target {
                 .expect_err("different origin.epoch sharing bucket ref key must also be refused");
                 assert_eq!(
                     different_epoch_err.code(),
-                    tonic::Code::Unavailable,
+                    tonic::Code::FailedPrecondition,
                     "{different_epoch_err:?}"
                 );
 
@@ -8561,7 +8578,11 @@ pub(super) mod target {
                 )
                 .await
                 .expect_err("returning cell Prepare must be refused after ambiguous let_go DELETE");
-                assert_eq!(returning_err.code(), tonic::Code::Unavailable, "{returning_err:?}");
+                assert_eq!(
+                    returning_err.code(),
+                    tonic::Code::FailedPrecondition,
+                    "{returning_err:?}"
+                );
             });
         }
 

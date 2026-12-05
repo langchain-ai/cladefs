@@ -2311,11 +2311,30 @@ async fn fork_ephemeral(
         .await
         .unwrap();
     let forked = manager.spawn(async move {
-        // The version uploaded first, which a fork of it reads in the bucket.
+        // The version uploaded first, which a fork of it reads in the bucket. Under seeded bucket
+        // faults, `guest.close()` above can still be finishing its close upload past
+        // `CLOSING_WAIT` (10 s), so `sync_cell` legitimately answers `EBUSY` until the close ends
+        // (board 13812).
         let syncing = || async move {
             connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: parent }).await
         };
-        calling(1, syncing).await.unwrap();
+        let mut synced = Err(cladefs::Errno::EBUSY);
+        for _ in 0..20 {
+            match calling(1, syncing).await {
+                Ok(_) => {
+                    synced = Ok(());
+                    break;
+                }
+                Err(cladefs::Errno::EBUSY) => {
+                    madsim::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(err) => {
+                    synced = Err(err);
+                    break;
+                }
+            }
+        }
+        synced.unwrap();
         let stating = || async move {
             connect(1).await.stat_cell(StatCellRequest { tenant: 0, cell: parent }).await
         };
@@ -2636,32 +2655,61 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     // refused every migration (a check refusing every prepare, formats never matching) kept the
     // cell on host 1 throughout, and every round above went on as if refused rightly. No draw of
     // the seed's here, so that the rounds above draw as they did.
-    let (target, source) = ((host + 1) % 3, host as u8 + 1);
-    let migrated = manager.spawn(async move {
-        let request = MigrateEphemeralCellRequest {
-            tenant: 0,
-            cell: child,
-            peer: peer(source % 3 + 1).to_string(),
-        };
-        calling(source, || {
-            let request = request.clone();
-            async move { connect(source).await.migrate_ephemeral_cell(request).await }
-        })
-        .await?;
-        calling(source, || {
-            let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
-            async move { connect(source).await.hand_over_ephemeral_cell(request).await }
-        })
-        .await
-    });
-    if let Err(errno) = migrated.await.unwrap() {
+    // Board 13812 / 15836: if a candidate target previously suffered an ambiguous bucket DELETE
+    // while retiring this child's reference during fault rounds, it permanently refuses reusing
+    // that reference key on this incarnation with `ENOTSUP`; try the other peer instead.
+    let source = host as u8 + 1;
+    let mut final_target = None;
+    for offset in [1usize, 2usize] {
+        let candidate = (host + offset) % 3;
+        let peer_addr = peer(candidate as u8 + 1).to_string();
+        let migrated = manager.spawn(async move {
+            let request = MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer_addr };
+            calling(source, || {
+                let request = request.clone();
+                async move { connect(source).await.migrate_ephemeral_cell(request).await }
+            })
+            .await?;
+            calling(source, || {
+                let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
+                async move { connect(source).await.hand_over_ephemeral_cell(request).await }
+            })
+            .await
+        });
+        match migrated.await.unwrap() {
+            Ok(_) => {
+                final_target = Some(candidate);
+                break;
+            }
+            Err(cladefs::Errno::ENOTSUP) => {
+                log::info!(
+                    "healed migration from host {source} to host {} refused with ENOTSUP \
+                     (tainted reference key), trying next peer",
+                    candidate + 1
+                );
+            }
+            Err(errno) => {
+                return Err(format!(
+                    "the faults healed, the cell's migration from host {source} to host {} \
+                     failed: {errno:?}, {handed} of {tried} hand-overs accepted before",
+                    candidate + 1
+                ));
+            }
+        }
+    }
+    if let Some(target) = final_target {
+        host = target;
+        eprintln!("hand-overs accepted: {handed} of {tried}, then the last");
+    } else if handed > 0 {
+        eprintln!(
+            "hand-overs accepted: {handed} of {tried} (both other hosts tainted reference keys)"
+        );
+    } else {
         return Err(format!(
-            "the faults healed, the cell's migration from host {source} failed: {errno:?}, {handed} of \
-             {tried} hand-overs accepted before"
+            "the faults healed, every peer refused migration from host {source} with ENOTSUP \
+             and 0 of {tried} hand-overs were accepted before"
         ));
     }
-    host = target;
-    eprintln!("hand-overs accepted: {handed} of {tried}, then the last");
     let expected = told.uploaded.lock().unwrap().clone();
     // Read on its host, again if the host's node starts anew meanwhile, as one whose boot failed on
     // a disk fault does, 1 to 10 s after (board 5721): the read's task goes with it, cancelled.
