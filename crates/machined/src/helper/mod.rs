@@ -234,7 +234,7 @@ async fn run(
         .await;
         return;
     }
-    tell(&events, event::Kind::Started(started)).await;
+    tell(&events, event::Kind::Started(Box::new(started))).await;
     let mut reading = true;
     let how = loop {
         tokio::select! {

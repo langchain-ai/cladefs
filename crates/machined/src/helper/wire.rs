@@ -158,7 +158,7 @@ pub(crate) mod event {
     pub(crate) enum Kind {
         /// The machine started (running, or suspended if restored with `resume == false`).
         #[prost(message, tag = "1")]
-        Started(super::Started),
+        Started(Box<super::Started>),
         /// Its console's bytes.
         #[prost(bytes = "vec", tag = "2")]
         Console(Vec<u8>),

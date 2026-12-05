@@ -973,10 +973,10 @@ mod tests {
                 tokio::net::UnixStream::from_std(std_sock).unwrap().into_split();
             let _start = wire::read::<_, wire::Start>(&mut from).await.unwrap().unwrap();
             let started = wire::Event {
-                kind: Some(wire::event::Kind::Started(wire::Started {
+                kind: Some(wire::event::Kind::Started(Box::new(wire::Started {
                     cpu_fingerprint: "test-fp".into(),
                     restored_spec: None,
-                })),
+                }))),
             };
             wire::write(&mut to, &started).await.unwrap();
             std::future::pending::<()>().await;

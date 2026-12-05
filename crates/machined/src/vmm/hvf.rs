@@ -481,7 +481,7 @@ async fn read_events(
         match event {
             event::Kind::Started(info) => {
                 if let Some(started) = started.take() {
-                    let _ = started.send(Ok(info));
+                    let _ = started.send(Ok(*info));
                 }
             }
             event::Kind::Console(data) => {
@@ -541,10 +541,10 @@ mod tests {
                 tokio::net::UnixStream::from_std(std_sock).unwrap().into_split();
             let _start = wire::read::<_, wire::Start>(&mut from).await.unwrap().unwrap();
             let started = Event {
-                kind: Some(event::Kind::Started(wire::Started {
+                kind: Some(event::Kind::Started(Box::new(wire::Started {
                     cpu_fingerprint: "test-fp".into(),
                     restored_spec: None,
-                })),
+                }))),
             };
             wire::write(&mut to, &started).await.unwrap();
             // Intentionally never read `Command::Stop` and never exit.
