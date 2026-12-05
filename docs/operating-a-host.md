@@ -595,6 +595,18 @@ before (board 8595):
 - **A part cache it can open** (when `[disk].part_cache = true`): `<disk>/part-cache` on a
   filesystem that bypasses the page cache (`O_DIRECT`), whether or not the daemon has peers.
 
+## What disk imports need of the host
+
+`ImportImage` (`cladefsctl import`) of an ext4 disk cell builds its filesystem with the host's
+e2fsprogs, streaming the image's tree as a tar into `mke2fs -d -`. That takes **e2fsprogs 1.47.1
+or later**, the first whose `mke2fs` reads a tar, and **libarchive**, which `mke2fs` loads as it
+runs (`libarchive.so.13`: Debian's and Ubuntu's `libarchive13t64`, which their e2fsprogs only
+suggests). Ubuntu 24.04 has 1.47.0, too old; Debian 13 has 1.47.2. Before an ext4 import, the
+daemon checks the `mke2fs` on its `PATH` (then `/usr/sbin` and `/sbin`), once per daemon after it
+passes, and refuses the import with `ENOTSUP`, naming what the host lacks, where an older one
+would fail on its xattrs (board 16112). An XFS import takes xfsprogs (`mkfs.xfs`, `xfs_db`); a raw
+one, nothing.
+
 ## Access to userfaultfd
 
 On Linux, DAX windows take KVM's faults through userfaultfd, which needs

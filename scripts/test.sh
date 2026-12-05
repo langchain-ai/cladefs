@@ -19,6 +19,11 @@
 # needs Node, pnpm and wasm-bindgen, builds the Cloudflare Worker collector as it is deployed and
 # runs its checks and tests (workers/cladefs-gc).
 #
+# The workspace part's ext4 disk imports need e2fsprogs 1.47.1 or later on PATH, with libarchive,
+# whose mke2fs reads the tar they stream it (`mke2fs -d -`; docs/operating-a-host.md, board 16112):
+# on an older one they fail, refused with ENOTSUP. CI's runner builds one
+# (.github/actions/e2fsprogs).
+#
 # Every cargo call is --locked: a lock file that is not as Cargo resolves its manifests fails the
 # part, rather than being rewritten under it (board 8601).
 set -euo pipefail
