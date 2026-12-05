@@ -2776,9 +2776,11 @@ mod cli {
             use rustls::pki_types::ServerName;
             use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
             use std::os::fd::AsRawFd as _;
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             use std::sync::{Arc, OnceLock};
             use std::time::Duration;
+
+            const MAX_MOUNT_NFS_PROXY_CONNS: usize = 64;
 
             let sock_addr: SocketAddr = addr
                 .parse()
@@ -2813,20 +2815,23 @@ mod cli {
                 }
             };
 
-            let invoke_mount = |host_ip: IpAddr, port: u16| -> anyhow::Result<()> {
+            let invoke_mount = |host_ip: IpAddr, port: u16, require_resvport: bool| -> anyhow::Result<()> {
                 let host = if host_ip.is_ipv6() {
                     format!("[{host_ip}]")
                 } else {
                     host_ip.to_string()
                 };
                 let ro_opt = if read_only { ",ro" } else { "" };
+                let resvport_opt = if require_resvport { ",resvport" } else { "" };
                 #[cfg(target_os = "linux")]
                 let output = std::process::Command::new("mount")
                     .args([
                         "-t",
                         "nfs4",
                         "-o",
-                        &format!("vers={nfs_vers},port={port},proto=tcp,nodev,nosuid{ro_opt}"),
+                        &format!(
+                            "vers={nfs_vers},port={port},proto=tcp,nodev,nosuid{resvport_opt}{ro_opt}"
+                        ),
                         &format!("{host}:/"),
                     ])
                     .arg(mountpoint)
@@ -2843,7 +2848,9 @@ mod cli {
                     std::process::Command::new("mount_nfs")
                         .args([
                             "-o",
-                            &format!("vers=4,tcp,port={port},nodev,nosuid{ro_opt}"),
+                            &format!(
+                                "vers=4,tcp,port={port},nodev,nosuid{resvport_opt}{ro_opt}"
+                            ),
                             &format!("{host}:/"),
                         ])
                         .arg(mountpoint)
@@ -2868,7 +2875,7 @@ mod cli {
             };
 
             let Some(tls_dir) = tls_dir else {
-                return invoke_mount(sock_addr.ip(), sock_addr.port());
+                return invoke_mount(sock_addr.ip(), sock_addr.port(), false);
             };
 
             let tls_cfg = load_mtls_client_config(tls_dir)?;
@@ -2885,9 +2892,17 @@ mod cli {
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_accept = Arc::clone(&stop);
+            let in_flight = Arc::new(AtomicUsize::new(0));
             let proxy = std::thread::Builder::new()
                 .name("cladefs-nfs-mtls".into())
                 .spawn(move || {
+                    struct InFlightGuard(Arc<AtomicUsize>);
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+
                     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
                     while !stop_accept.load(Ordering::Acquire) {
                         let mut pfd = libc::pollfd {
@@ -2900,9 +2915,35 @@ mod cli {
                         if rc <= 0 {
                             continue;
                         }
-                        let Ok((local, _)) = listener.accept() else {
+                        let Ok((local, peer)) = listener.accept() else {
                             continue;
                         };
+                        // Enforce loopback + privileged source port (`resvport`, < 1024) so
+                        // unrelated unprivileged local users on a shared client host cannot borrow
+                        // the mount operator's mTLS client identity (review 588 #3748).
+                        if !peer.ip().is_loopback() || peer.port() >= 1024 {
+                            log::warn!(
+                                "cladefsctl: mount-nfs rejected unauthorized local peer {peer} \
+                                 (requires loopback reserved port < 1024)"
+                            );
+                            drop(local);
+                            continue;
+                        }
+                        // Cap concurrent in-flight connections including TLS handshakes so
+                        // connection churn cannot exhaust threads or FDs (review 588 #3755).
+                        let admitted = in_flight
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                (cur < MAX_MOUNT_NFS_PROXY_CONNS).then_some(cur + 1)
+                            })
+                            .is_ok();
+                        if !admitted {
+                            log::warn!(
+                                "cladefsctl: mount-nfs proxy connection cap ({MAX_MOUNT_NFS_PROXY_CONNS}) reached"
+                            );
+                            drop(local);
+                            continue;
+                        }
+                        let guard = InFlightGuard(Arc::clone(&in_flight));
                         if let Err(err) = local.set_nodelay(true) {
                             log::debug!("cladefsctl: mount-nfs local set_nodelay failed: {err}");
                         }
@@ -2912,6 +2953,7 @@ mod cli {
                         if let Ok(h) = std::thread::Builder::new()
                             .name("cladefs-nfs-conn".into())
                             .spawn(move || {
+                                let _guard = guard;
                                 let run = || -> std::io::Result<()> {
                                     let mut remote = TcpStream::connect_timeout(
                                         &sock_addr,
@@ -2953,7 +2995,7 @@ mod cli {
                     }
                 })?;
 
-            if let Err(err) = invoke_mount(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port) {
+            if let Err(err) = invoke_mount(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port, true) {
                 stop.store(true, Ordering::Release);
                 if let Err(join_err) = proxy.join() {
                     log::debug!("cladefsctl: mount-nfs proxy ended on mount error: {join_err:?}");

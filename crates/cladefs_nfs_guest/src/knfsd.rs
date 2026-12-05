@@ -26,8 +26,9 @@ pub const DEFAULT_RPC_PROC_DIR: &str = "/proc/net/rpc";
 /// Maximum `rsize`/`wsize` advertised by `knfsd` (1 MiB).
 const MAX_BLOCK_SIZE_BYTES: u32 = 1 << 20;
 
-/// Maximum per-channel read buffer size before dropping a malformed oversized line.
-const MAX_CHANNEL_BUF_BYTES: usize = MAX_UPCALL_LINE_BYTES * 2;
+/// Maximum non-blocking `read()` iterations per `drain_and_reply` call so one busy channel cannot
+/// starve the other two `sunrpc` channels.
+const MAX_READS_PER_DRAIN: usize = 64;
 
 /// Configuration for `cladefs-nfsd`.
 #[derive(Debug, Clone)]
@@ -95,20 +96,34 @@ pub fn ensure_nfsd_mounted(nfsd_proc_dir: &Path) -> io::Result<()> {
 }
 
 /// Flushes the three `sunrpc` caches (`nfsd.export`, `nfsd.fh`, `auth.unix.ip`) so no stale
-/// export or mounted-path references linger.
-pub fn flush_caches(rpc_proc_dir: &Path) {
+/// export or mounted-path references linger. Attempts every cache flush and returns the first
+/// error encountered.
+pub fn flush_caches(rpc_proc_dir: &Path) -> io::Result<()> {
     let ts = format!("{}\n", unix_now_secs().saturating_add(1));
+    let mut first_err: Option<io::Error> = None;
     for cache in ["nfsd.export", "nfsd.fh", "auth.unix.ip"] {
-        let _ = write_proc_file(&rpc_proc_dir.join(cache).join("flush"), &ts);
+        let path = rpc_proc_dir.join(cache).join("flush");
+        if let Err(err) = write_proc_file(&path, &ts)
+            && first_err.is_none()
+        {
+            first_err = Some(io::Error::new(
+                err.kind(),
+                format!("flushing sunrpc cache {}: {err}", path.display()),
+            ));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
 /// Stops all `knfsd` threads and flushes all `sunrpc` export caches so `--root` can unmount
-/// without `EBUSY`.
+/// without `EBUSY`. Always attempts both shutdown steps and returns the first failure.
 pub fn shutdown_knfsd(cfg: &Config) -> io::Result<()> {
     let threads_res = write_proc_file(&cfg.nfsd_proc_dir.join("threads"), "0\n");
-    flush_caches(&cfg.rpc_proc_dir);
-    threads_res
+    let flush_res = flush_caches(&cfg.rpc_proc_dir);
+    threads_res.and(flush_res)
 }
 
 fn bind_loopback_tcp(port: u16) -> io::Result<OwnedFd> {
@@ -181,6 +196,9 @@ struct RpcChannel {
     kind: ChannelKind,
     file: File,
     buf: Vec<u8>,
+    /// True while discarding the remainder of a single line that exceeded `MAX_UPCALL_LINE_BYTES`
+    /// until the next `\n` delimiter arrives.
+    discarding_oversized: bool,
 }
 
 impl RpcChannel {
@@ -193,44 +211,93 @@ impl RpcChannel {
             .map_err(|e| {
                 io::Error::new(e.kind(), format!("open sunrpc channel {}: {e}", path.display()))
             })?;
-        Ok(Self { kind, file, buf: Vec::new() })
+        Ok(Self { kind, file, buf: Vec::new(), discarding_oversized: false })
     }
 
     fn write_entry(&mut self, entry: &str) -> io::Result<()> {
         self.file.write_all(entry.as_bytes())
     }
 
+    /// Feeds `chunk` into the per-line buffer, immediately invoking `on_line` for every complete
+    /// `\n`-terminated line within `MAX_UPCALL_LINE_BYTES` and discarding only individual
+    /// oversized lines without dropping earlier or subsequent valid requests.
+    fn feed_chunk(
+        buf: &mut Vec<u8>,
+        discarding_oversized: &mut bool,
+        chunk: &[u8],
+        mut on_line: impl FnMut(&[u8]),
+    ) {
+        let mut rem = chunk;
+        while !rem.is_empty() {
+            if *discarding_oversized {
+                if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                    *discarding_oversized = false;
+                    rem = &rem[nl.saturating_add(1)..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                let end = nl.saturating_add(1);
+                let seg = &rem[..end];
+                rem = &rem[end..];
+                if buf.is_empty() {
+                    if seg.len() <= MAX_UPCALL_LINE_BYTES {
+                        on_line(seg);
+                    }
+                } else if buf.len().saturating_add(seg.len()) <= MAX_UPCALL_LINE_BYTES {
+                    buf.extend_from_slice(seg);
+                    on_line(buf);
+                    buf.clear();
+                } else {
+                    buf.clear();
+                }
+            } else if buf.len().saturating_add(rem.len()) <= MAX_UPCALL_LINE_BYTES {
+                buf.extend_from_slice(rem);
+                break;
+            } else {
+                buf.clear();
+                *discarding_oversized = true;
+                break;
+            }
+        }
+    }
+
     fn drain_and_reply(&mut self, policy: &ExportPolicy, now_secs: u64) {
         let mut tmp = [0u8; 4096];
-        loop {
+        let mut replies = Vec::new();
+        for _ in 0..MAX_READS_PER_DRAIN {
             match self.file.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Some(chunk) = tmp.get(..n) {
-                        if self.buf.len().saturating_add(n) > MAX_CHANNEL_BUF_BYTES {
-                            // Drop malformed oversized backlog rather than growing unboundedly.
-                            self.buf.clear();
-                            continue;
+                        let kind = self.kind;
+                        Self::feed_chunk(
+                            &mut self.buf,
+                            &mut self.discarding_oversized,
+                            chunk,
+                            |line| {
+                                let reply = match kind {
+                                    ChannelKind::Ip => policy.handle_ip_upcall(line, now_secs),
+                                    ChannelKind::Fh => policy.handle_fh_upcall(line, now_secs),
+                                    ChannelKind::Export => {
+                                        policy.handle_export_upcall(line, now_secs)
+                                    }
+                                };
+                                if let Some(resp) = reply {
+                                    replies.push(resp);
+                                }
+                            },
+                        );
+                        for resp in replies.drain(..) {
+                            let _ = self.write_entry(&resp);
                         }
-                        self.buf.extend_from_slice(chunk);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
-            }
-        }
-
-        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-            let end = nl.saturating_add(1);
-            let line: Vec<u8> = self.buf.drain(..end).collect();
-            let reply = match self.kind {
-                ChannelKind::Ip => policy.handle_ip_upcall(&line, now_secs),
-                ChannelKind::Fh => policy.handle_fh_upcall(&line, now_secs),
-                ChannelKind::Export => policy.handle_export_upcall(&line, now_secs),
-            };
-            if let Some(resp) = reply {
-                let _ = self.write_entry(&resp);
             }
         }
     }
@@ -275,14 +342,18 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
 
     ensure_nfsd_mounted(&cfg.nfsd_proc_dir)?;
 
-    // Ensure the legacy v4recovery directory exists (empty) so `knfsd` with
-    // `CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y` sees 0 prior clients and skips the 90s NFSv4 grace
-    // period in 0 ms (`NFSD: no clients to reclaim, skipping NFSv4 grace period`).
-    let _ = fs::create_dir_all("/var/lib/nfs/v4recovery");
+    // Ensure the legacy v4recovery directory exists so `knfsd` with
+    // `CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y` can track clients. Check whether prior client
+    // recovery entries already exist before deciding whether to lift the NFSv4 grace period.
+    let v4recovery_dir = Path::new("/var/lib/nfs/v4recovery");
+    let _ = fs::create_dir_all(v4recovery_dir);
+    let has_prior_clients = fs::read_dir(v4recovery_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some());
 
-    // Ensure a clean starting state before changing versions/ports.
+    // Ensure a clean starting state before changing versions/ports (best-effort on cold boot).
     let _ = write_proc_file(&cfg.nfsd_proc_dir.join("threads"), "0\n");
-    flush_caches(&cfg.rpc_proc_dir);
+    let _ = flush_caches(&cfg.rpc_proc_dir);
 
     // Enable NFSv4.0 (`+4`, for macOS mount_nfs) + NFSv4.1 + NFSv4.2 (Linux mount -t nfs4);
     // disable v3 (v2 is not compiled in Linux 7.3).
@@ -321,23 +392,25 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
         return Err(err);
     }
 
-    // Lift the 90s NFSv4 recovery grace period immediately (fresh isolated guest, zero prior
-    // clients). `v4_end_grace` schedules `laundromat_work` asynchronously, so poll until
-    // `v4_end_grace` reads `Y` (bounded to 2s) before signalling ready.
-    let grace_path = cfg.nfsd_proc_dir.join("v4_end_grace");
-    match write_proc_file(&grace_path, "Y\n") {
-        Ok(()) => {
-            let grace_deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < grace_deadline {
-                if fs::read_to_string(&grace_path).is_ok_and(|s| s.trim() == "Y") {
-                    break;
+    // Lift the 90s NFSv4 recovery grace period immediately ONLY when there are zero prior client
+    // records in `/var/lib/nfs/v4recovery`. If prior clients exist (recovery after restart), keep
+    // the grace period active so surviving clients can reclaim locks before new conflicting opens.
+    if !has_prior_clients {
+        let grace_path = cfg.nfsd_proc_dir.join("v4_end_grace");
+        match write_proc_file(&grace_path, "Y\n") {
+            Ok(()) => {
+                let grace_deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < grace_deadline {
+                    if fs::read_to_string(&grace_path).is_ok_and(|s| s.trim() == "Y") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
-        }
-        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {}
-        Err(err) => {
-            eprintln!("cladefs-nfsd: note: v4_end_grace returned: {err}");
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {}
+            Err(err) => {
+                eprintln!("cladefs-nfsd: note: v4_end_grace returned: {err}");
+            }
         }
     }
 
@@ -430,5 +503,75 @@ mod tests {
         cfg.threads = 4;
         cfg.port = 0;
         assert!(run(&cfg, stop).is_err());
+    }
+
+    #[test]
+    fn shutdown_propagates_cache_flush_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let nfsd_dir = dir.path().join("nfsd");
+        let rpc_dir = dir.path().join("rpc");
+        fs::create_dir_all(&nfsd_dir).unwrap();
+        fs::write(nfsd_dir.join("threads"), "4\n").unwrap();
+        // Create only two of the three required sunrpc caches; missing `nfsd.export/flush` must
+        // cause `shutdown_knfsd` to return an error while still flushing the others.
+        for c in ["auth.unix.ip", "nfsd.fh"] {
+            fs::create_dir_all(rpc_dir.join(c)).unwrap();
+            fs::write(rpc_dir.join(c).join("flush"), "").unwrap();
+        }
+        let cfg = Config {
+            root: dir.path().to_path_buf(),
+            port: DEFAULT_NFS_PORT,
+            threads: DEFAULT_NFS_THREADS,
+            read_only: false,
+            nfsd_proc_dir: nfsd_dir.clone(),
+            rpc_proc_dir: rpc_dir.clone(),
+        };
+        assert!(shutdown_knfsd(&cfg).is_err());
+        assert_eq!(fs::read_to_string(nfsd_dir.join("threads")).unwrap(), "0\n");
+        for c in ["auth.unix.ip", "nfsd.fh"] {
+            let flushed = fs::read_to_string(rpc_dir.join(c).join("flush")).unwrap();
+            assert!(flushed.trim().parse::<u64>().unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn feed_chunk_retains_large_valid_burst_and_skips_only_oversized_lines() {
+        let mut buf = Vec::new();
+        let mut discarding = false;
+        let mut seen = Vec::new();
+
+        // Feed >32 KiB of valid lines (well above the 16 KiB old backlog cap) across arbitrary
+        // chunk boundaries: every single line must be delivered intact.
+        let one_line = b"nfsd 127.0.0.1\n";
+        let count = 2500usize;
+        let mut burst = Vec::with_capacity(one_line.len() * count);
+        for _ in 0..count {
+            burst.extend_from_slice(one_line);
+        }
+        for chunk in burst.chunks(1024) {
+            RpcChannel::feed_chunk(&mut buf, &mut discarding, chunk, |line| {
+                seen.push(line.to_vec());
+            });
+        }
+        assert_eq!(seen.len(), count);
+        assert!(buf.is_empty());
+        assert!(!discarding);
+
+        // Now send a valid line, then a single line > MAX_UPCALL_LINE_BYTES, then another valid
+        // line: only the oversized line is dropped.
+        seen.clear();
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"before\n");
+        mixed.extend(std::iter::repeat_n(b'A', MAX_UPCALL_LINE_BYTES + 128));
+        mixed.push(b'\n');
+        mixed.extend_from_slice(b"after\n");
+        for chunk in mixed.chunks(512) {
+            RpcChannel::feed_chunk(&mut buf, &mut discarding, chunk, |line| {
+                seen.push(line.to_vec());
+            });
+        }
+        assert_eq!(seen, vec![b"before\n".to_vec(), b"after\n".to_vec()]);
+        assert!(buf.is_empty());
+        assert!(!discarding);
     }
 }

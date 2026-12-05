@@ -46,6 +46,9 @@ let bridgeSocketPath = null;
 let activeProtocol = null;
 let guestServerPid = null;
 let readOnly = false;
+let healthTimer = null;
+let commitAllowed = false;
+let unexpectedExitErr = null;
 const activeSockets = new Set();
 
 function shellQuote(s) {
@@ -303,16 +306,78 @@ async function stopProtocol() {
       ]);
     }
     // Belt-and-suspenders: ensure knfsd threads are stopped and sunrpc export caches flushed so
-    // `umount /mnt/cell` never sees EBUSY even if `cladefs-nfsd` exited abnormally.
+    // `umount /mnt/cell` never sees EBUSY even if `cladefs-nfsd` exited abnormally. Propagate any
+    // required shutdown/flush failure when `/proc/fs/nfsd/threads` is present (review 588 #3753).
     await execChecked('flush knfsd threads and caches', 'sh', [
       '-c',
-      'echo 0 > /proc/fs/nfsd/threads 2>/dev/null || true; ' +
-        'ts=$(( $(date +%s) + 1 )); ' +
-        'for c in nfsd.export nfsd.fh auth.unix.ip; do ' +
-        '  echo "$ts" > "/proc/net/rpc/$c/flush" 2>/dev/null || true; ' +
-        'done',
+      'if [ -e /proc/fs/nfsd/threads ]; then ' +
+        '  err=0; ' +
+        '  if ! echo 0 > /proc/fs/nfsd/threads; then err=1; fi; ' +
+        '  ts=$(( $(date +%s) + 1 )); ' +
+        '  for c in nfsd.export nfsd.fh auth.unix.ip; do ' +
+        '    if ! echo "$ts" > "/proc/net/rpc/$c/flush"; then err=1; fi; ' +
+        '  done; ' +
+        '  exit "$err"; ' +
+        'fi',
     ]);
   }
+}
+
+function stopHealthMonitor() {
+  if (healthTimer) {
+    clearInterval(healthTimer);
+    healthTimer = null;
+  }
+}
+
+function startHealthMonitor() {
+  stopHealthMonitor();
+  let checking = false;
+  healthTimer = setInterval(() => {
+    if (stopping || checking || !vm) return;
+    if (vm.kernel?.result) {
+      unexpectedExitErr =
+        unexpectedExitErr ?? new Error(`guest kernel exited unexpectedly (${JSON.stringify(vm.kernel.result)})`);
+      console.error(`[serve-export-worker] ${unexpectedExitErr.message}`);
+      stopping = true;
+      stopHealthMonitor();
+      void shutdownAll(false)
+        .catch(() => {})
+        .finally(() => process.exit(1));
+      return;
+    }
+    const pid = guestServerPid;
+    if (!pid || !/^\d+$/.test(pid)) return;
+    checking = true;
+    vm.exec('sh', ['-c', `kill -0 ${pid} 2>/dev/null`])
+      .then((res) => {
+        if (stopping) return;
+        if (res.exitCode !== 0 || res.signal != null) {
+          const logFile = activeProtocol === 'nfs4' ? '/tmp/cladefs-nfsd.log' : '/tmp/cladefs-9pd.log';
+          console.error(`[serve-export-worker] guest ${activeProtocol} helper pid ${pid} exited unexpectedly`);
+          stopping = true;
+          stopHealthMonitor();
+          void vm
+            ?.exec('sh', ['-c', `tail -n 20 ${logFile} 2>/dev/null || true`])
+            .then((logRes) => {
+              if (logRes?.stdout?.trim()) {
+                console.error(`[serve-export-worker] ${logFile}:\n${logRes.stdout.trim()}`);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              void shutdownAll(false)
+                .catch(() => {})
+                .finally(() => process.exit(1));
+            });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        checking = false;
+      });
+  }, 2000);
+  healthTimer.unref?.();
 }
 
 async function handleRequest(req) {
@@ -338,6 +403,8 @@ async function handleRequest(req) {
 
     connectDaemon({ socket: socketPath });
     let openedDisk = null;
+    commitAllowed = false;
+    unexpectedExitErr = null;
     try {
       openedDisk = CladefsDaxDisk.open({
         socket: socketPath,
@@ -345,6 +412,25 @@ async function handleRequest(req) {
         cell: BigInt(params.cell),
         readOnly,
       });
+      // Install the close-commit latch BEFORE booting the kernel so an unexpected guest panic
+      // (which triggers `kernel.exited` -> `dax.close()`) can never commit an unmounted/dirty
+      // filesystem (review 588 #3749).
+      const rawDiskClose = openedDisk.close.bind(openedDisk);
+      let diskClosed = false;
+      let diskCloseErr = null;
+      openedDisk.close = (opts) => {
+        if (diskClosed) {
+          if (diskCloseErr) throw diskCloseErr;
+          return;
+        }
+        diskClosed = true;
+        try {
+          return rawDiskClose({ commit: commitAllowed && (opts?.commit ?? true) });
+        } catch (err) {
+          diskCloseErr = err;
+          throw err;
+        }
+      };
 
       const mod = await loadKernelModule(fs.readFileSync(path.resolve(params.kernel)));
       const initrd = fs.readFileSync(path.resolve(params.initrd));
@@ -367,6 +453,23 @@ async function handleRequest(req) {
       });
       disk = openedDisk;
 
+      // Propagate any unexpected guest kernel exit/panic immediately so `cladefsd` sees the
+      // export fail instead of serving a dead guest (review 588 #3749).
+      if (vm.kernel?.exited && typeof vm.kernel.exited.then === 'function') {
+        void vm.kernel.exited.then((res) => {
+          if (stopping) return;
+          unexpectedExitErr = new Error(
+            `guest kernel exited unexpectedly (${res?.reason ?? JSON.stringify(res)})`
+          );
+          console.error(`[serve-export-worker] ${unexpectedExitErr.message}`);
+          stopping = true;
+          stopHealthMonitor();
+          void shutdownAll(false)
+            .catch(() => {})
+            .finally(() => process.exit(1));
+        });
+      }
+
       // Mount XFS with `nodev,nosuid` so guest-side special inodes never expose devices or
       // privileged bits inside the unkernel sandbox (review 575 #3686).
       const mountOpts = readOnly
@@ -378,6 +481,7 @@ async function handleRequest(req) {
       ]);
 
       const openGuestConn = await startProtocol(params);
+      startHealthMonitor();
 
       try {
         fs.unlinkSync(bridgeSocketPath);
@@ -416,6 +520,7 @@ async function handleRequest(req) {
   }
 
   if (op === 'stop') {
+    stopping = true;
     await shutdownAll(!readOnly);
     return { stopped: true };
   }
@@ -424,6 +529,7 @@ async function handleRequest(req) {
 }
 
 async function shutdownAll(commitDisk) {
+  stopHealthMonitor();
   for (const sock of activeSockets) {
     try {
       sock.destroy();
@@ -447,9 +553,9 @@ async function shutdownAll(commitDisk) {
     bridgeSocketPath = null;
   }
 
-  let unmountErr = null;
+  let unmountErr = unexpectedExitErr;
   let cleanUnmount = false;
-  if (vm && !vm.kernel?.result) {
+  if (vm && !vm.kernel?.result && !unmountErr) {
     try {
       await stopProtocol();
       // Require an ordinary non-lazy `umount /mnt/cell` (retrying briefly for transient EBUSY
@@ -468,8 +574,9 @@ async function shutdownAll(commitDisk) {
     } catch (err) {
       unmountErr = err;
     }
-  } else if (vm && commitDisk) {
-    // Guest kernel already exited before we could cleanly unmount `/mnt/cell` (review 587 #3744).
+  } else if (vm && !unmountErr) {
+    // Guest kernel already exited before we could cleanly stop and unmount `/mnt/cell`
+    // (review 587 #3744, review 588 #3749).
     unmountErr = new Error('guest kernel exited before clean unmount of /mnt/cell');
   }
 
@@ -478,23 +585,10 @@ async function shutdownAll(commitDisk) {
   vm = null;
   disk = null;
 
-  // Only commit dirty pages when the guest filesystem unmounted cleanly (#3694, #3744).
+  // Only allow committing dirty pages once the guest filesystem unmounted cleanly (#3694, #3749).
   const effectiveCommit = commitDisk && cleanUnmount && !unmountErr;
+  commitAllowed = effectiveCommit;
   let closeErr = null;
-  if (activeDisk) {
-    const origClose = activeDisk.close.bind(activeDisk);
-    let closed = false;
-    activeDisk.close = (opts) => {
-      if (closed) return;
-      closed = true;
-      try {
-        return origClose({ commit: effectiveCommit && (opts?.commit ?? true) });
-      } catch (err) {
-        closeErr = err;
-        throw err;
-      }
-    };
-  }
 
   if (activeVm) {
     try {
