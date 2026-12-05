@@ -257,6 +257,7 @@ pub(crate) async fn tracking_delete_ambiguity<T>(
 }
 
 fn note_tracked_delete_ambiguous() {
+    // Outside a tracked DELETE's scope: no one asked whether it was ambiguous.
     let _ = TRACKED_DELETE_AMBIGUOUS.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
@@ -777,6 +778,7 @@ impl object_store::client::HttpService for Watched {
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
         }
+        // Outside a tracked DELETE's scope: none to mark.
         let tracked_ambiguous =
             if track_delete { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let (parts, body) = hyper::Response::<reqwest::Body>::from(response).into_parts();

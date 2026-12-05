@@ -5949,6 +5949,7 @@ impl<D: Dir> LocalCell<D> {
                 Ok(())
             };
             thread_local! {
+                // Per thread: a spare buffer, zeroed whenever its cell changes; no host's state.
                 static WRITE_SCRATCH: std::cell::RefCell<(Option<u64>, Aligned)> =
                     const { std::cell::RefCell::new((None, Aligned::empty())) };
             }
@@ -5969,6 +5970,7 @@ impl<D: Dir> LocalCell<D> {
                     aligned.shrink_if_over(MAX_SCRATCH_CAP);
                     res
                 }
+                // Borrowed already, by a write within this one's: a buffer of its own.
                 Err(_) => {
                     let mut aligned = Aligned::new(need);
                     run(aligned.as_mut_slice())

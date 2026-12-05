@@ -2304,6 +2304,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) {
         let interval = self.options.interval;
         self.holders.lock().unwrap().0 = holder;
+        // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
         let writer =
             match self.start(recovering, options, &bucket, holder, initial_head, cancel).await {

@@ -2176,6 +2176,8 @@ fn read_bounded_description_at(
         return Err(Error::from(err)
             .context(format!("opening {}'s deleted description", display_dir.display())));
     }
+    // cladefs: outside the simulation: not built under madsim, whose host_fs opens descriptions
+    // itself.
     // SAFETY: `raw` is a freshly opened valid file descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(raw) };
     let meta = file.metadata()?;
@@ -2451,7 +2453,8 @@ fn write_unmade_marker_at(
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw` is a freshly opened valid file descriptor.
-    // Outside `madsim`, descriptor-bound `openat` operates directly on the pinned directory fd.
+    // cladefs: outside the simulation: descriptor-bound `openat` on the pinned directory fd, not
+    // built under madsim.
     let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(

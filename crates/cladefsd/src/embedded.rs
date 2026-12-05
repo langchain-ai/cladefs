@@ -118,6 +118,7 @@ fn io_errno(err: &std::io::Error) -> Errno {
 #[cfg(not(madsim))]
 pub(crate) fn count_open_fds() -> Result<usize, Errno> {
     let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    // cladefs: outside the simulation: procfs (devfs on macOS), and not built under madsim.
     let entries = std::fs::read_dir(dir).map_err(|err| {
         log::warn!("cladefsd: reading {dir} for FD admission: {err}");
         io_errno(&err)

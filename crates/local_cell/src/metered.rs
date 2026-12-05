@@ -133,11 +133,13 @@ impl<D: Dir> Dir for Metered<D> {
                         match self.shared.dir.open(&new, false) {
                             Ok(file) => match file.size() {
                                 Ok(len) => self.shared.footprint.replaced(&new, len),
+                                // Unsized: the conservative charge; the replace's error returned.
                                 Err(_) => self.shared.footprint.at_least(&new, bytes.len() as u64),
                             },
                             Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
                                 self.shared.footprint.removed(&new);
                             }
+                            // Unopened: the conservative charge; the replace's error returned.
                             Err(_) => {
                                 self.shared.footprint.at_least(&new, bytes.len() as u64);
                             }

@@ -1236,6 +1236,7 @@ impl LookaheadTracker {
             blocks: Some(blocks),
             weak_blocks,
         };
+        // cladefs: outside the simulation: memory_backend is not built under madsim (doc-24).
         let handle = runtime.spawn_blocking(move || {
             // Closure captures ONLY `guard` (no separate `Arc<BlockDevice>`), guaranteeing
             // `ReclaimTaskGuard::drop` always drops `blocks` before signalling idle.
@@ -5382,6 +5383,7 @@ impl Vm {
             stop_flag: stop_flag.clone(),
             publish_gate: publish_gate.clone(),
         };
+        // cladefs: outside the simulation: a VM's commit queue, served on a thread of its own.
         let thread = std::thread::Builder::new()
             .name(format!("cladefsd commit-vq {device}"))
             .spawn(move || run_commit_vq_worker(worker_cfg))
@@ -8812,6 +8814,7 @@ impl Vm {
             self.sync_vm_inflight_test_hook();
         }
         if !handles.is_empty() {
+            // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             self.runtime.block_on(async {
                 for handle in handles {
                     let _ = handle.await;

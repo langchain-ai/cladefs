@@ -24,12 +24,15 @@ use storage_device::ExtentId;
 
 struct CountingAlloc;
 
+// Relaxed in the allocator: the counting thread's own stores and loads around it are SeqCst, and
+// it counts its own allocations.
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: Delegates directly to `System` while tracking allocation bytes when `COUNTING` is set.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) {
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -38,6 +41,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) {
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -51,6 +55,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) && new_size > layout.size() {
             ALLOC_BYTES.fetch_add((new_size - layout.size()) as u64, Ordering::Relaxed);
         }

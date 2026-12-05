@@ -518,6 +518,8 @@ mod outside_tokio {
         wake: Condvar,
     }
 
+    // The process's: I/O threads every file bucket shares, each job its caller's; no host's
+    // state. File buckets are outside the simulation (doc-24).
     static POOL: OnceLock<Pool> = OnceLock::new();
 
     fn pool() -> &'static Pool {
@@ -593,6 +595,7 @@ mod outside_tokio {
         let (tx, rx) = mpsc::sync_channel(1);
         let job: Job = Box::new(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            // Its caller gone: no one to answer.
             let _ = tx.send(outcome);
         });
         let pool = pool();

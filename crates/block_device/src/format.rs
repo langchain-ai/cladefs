@@ -169,6 +169,8 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
     if blocks == 0 || blocks > MAX_EXTENT_BLOCKS || block_size == 0 {
         return None;
     }
+    // A u32 fits a usize on every target cladefs builds for; none, as for the overflows after
+    // it, is a length out of bounds, which the caller refuses.
     let payload =
         usize::try_from(blocks).ok()?.checked_mul(OWNER_BYTES)?.checked_add(OWNERS_HEADER)?;
     let bytes = payload.div_ceil(block_size).checked_mul(block_size)?;

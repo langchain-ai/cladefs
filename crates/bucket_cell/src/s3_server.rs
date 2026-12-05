@@ -98,14 +98,14 @@ impl StoredBytes {
     fn to_bytes(&self) -> Bytes {
         match self {
             Self::Frozen(b) => b.clone(),
-            Self::Appended(v) => Bytes::copy_from_slice(v),
+            Self::Appended(v) => Bytes::from(v.to_vec()), // Appended to after: a copy.
         }
     }
 
     fn slice(&self, range: std::ops::Range<usize>) -> Bytes {
         match self {
             Self::Frozen(b) => b.slice(range),
-            Self::Appended(v) => Bytes::copy_from_slice(&v[range]),
+            Self::Appended(v) => Bytes::from(v[range].to_vec()), // Appended to after: a copy.
         }
     }
 

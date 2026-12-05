@@ -457,8 +457,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         };
         match crate::gates::get(&*member).await? {
             Some(gates) => {
-                gates.validate()?;
-                let _ = member.ratchet().advance(gates);
+                member.ratchet().advance(gates)?;
                 Ok(gates.storage)
             }
             None => Ok(formats::gates::OLDEST_STORAGE),

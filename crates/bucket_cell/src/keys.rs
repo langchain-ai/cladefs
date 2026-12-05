@@ -1520,6 +1520,7 @@ impl CachingKms {
                 // transient failures elsewhere in the batch so a pool refill never drops a
                 // revocation (board 14811).
                 Err(error) if !failed.as_ref().is_some_and(revokes) => failed = Some(error),
+                // A revocation held already, which the refill fails with.
                 Err(_) => {}
             }
         }

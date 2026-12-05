@@ -349,7 +349,7 @@ impl Frames {
                 };
             for mut frame in iter {
                 debug_assert!(frame.frames.as_ref().is_some_and(|f| std::ptr::eq(&**f, self)));
-                let _ = frame.frames.take();
+                frame.frames = None;
                 let address = frame.bytes.as_ptr() as usize;
                 let base = address & !(SLAB - 1);
                 let offset = (address - base) / PAGE as usize;

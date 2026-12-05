@@ -698,6 +698,7 @@ impl<F: File> State<F> {
     /// cannot observe a post-failure zeroed `granted` alongside a pre-failure healthy flag.
     pub(crate) fn sync_snapshot(&self) {
         if let Standing::Failed { cause, .. } = &self.standing {
+            // Set once: the first cause published stays, as the standing's does.
             let _ = self.snapshot.failed.set(cause.clone());
             return;
         }

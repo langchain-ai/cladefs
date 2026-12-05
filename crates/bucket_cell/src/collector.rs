@@ -808,6 +808,7 @@ impl Collector {
                         refused_in_a_row = 0;
                     }
                     failed_count += 1;
+                    // The first failure is the one returned; `failed_count` counts the rest.
                     let _ = failed.get_or_insert(err);
                 }
             }

@@ -232,14 +232,17 @@ pub(crate) fn read_frame<F: File>(
     if frame.size() != size || size > MAX_FRAMED_BYTES {
         return Ok(None);
     }
-    let Some(tail_len) = size.checked_sub(frame.stored_len).and_then(|n| usize::try_from(n).ok())
-    else {
-        return Ok(None);
-    };
+    // The frame's size, its parts' and tail's, is the file's, at most MAX_FRAMED_BYTES: a tail
+    // past either is a frame decoded wrong, never a file a crash left torn.
+    let tail_len = size
+        .checked_sub(frame.stored_len)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("a frame's tail past its size"))?;
     let tail = read_aligned(file, frame.stored_len, tail_len)?;
     let tail = tail.as_slice();
     let Some(parts) = parts_of(tail, keys)? else { return Ok(None) };
-    let Some(footer_len) = usize::try_from(frame.footer_len).ok() else { return Ok(None) };
+    let footer_len =
+        usize::try_from(frame.footer_len).map_err(|_| anyhow::anyhow!("footer length"))?;
     let Some(footer_slice) = tail.get(..footer_len) else { return Ok(None) };
     let Ok(footer) = parts.check_footer(footer_slice) else {
         return Ok(None);
@@ -260,9 +263,11 @@ pub(crate) fn read_parts<F: File>(file: &F, keys: &dyn Keys) -> Result<Option<Pa
     let Some(last) = trailer.checked_div(ALIGN).and_then(|q| q.checked_mul(ALIGN)) else {
         return Ok(None);
     };
-    let Some(suffix_len) = size.checked_sub(last).and_then(|n| usize::try_from(n).ok()) else {
-        return Ok(None);
-    };
+    // `last` is at most the trailer's start, within the file: its suffix a block and a trailer.
+    let suffix_len = size
+        .checked_sub(last)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("a framed file's last block past its size"))?;
     let suffix = read_aligned(file, last, suffix_len)?;
     let Ok(frame) = Frame::of_trailer(suffix.as_slice()) else {
         return not_whole(suffix.as_slice());
@@ -274,9 +279,11 @@ pub(crate) fn read_parts<F: File>(file: &F, keys: &dyn Keys) -> Result<Option<Pa
     let suffix = if table >= last {
         suffix
     } else {
-        let Some(table_len) = size.checked_sub(table).and_then(|n| usize::try_from(n).ok()) else {
-            return Ok(None);
-        };
+        // The table is within the frame, whose size is the file's (checked above).
+        let table_len = size
+            .checked_sub(table)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("a frame's table past its size"))?;
         read_aligned(file, table, table_len)?
     };
     parts_of(suffix.as_slice(), keys)

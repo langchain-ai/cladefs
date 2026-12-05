@@ -172,6 +172,7 @@ impl EvictionIndex {
                 self.remove(key.id);
                 continue;
             };
+            // Relaxed: a hint; an extent that becomes resident again registers anew.
             if extent.present.load(Ordering::Relaxed) == 0 {
                 self.remove(key.id);
                 deferred_drops.push(extent);
@@ -959,6 +960,7 @@ impl ExtentCache {
             let extents = self.extents.with(Mutex::lock);
             extents
                 .values()
+                // Relaxed: a scan's hint; eviction checks each part under its table's lock.
                 .filter(|cached| cached.extent.present.load(Ordering::Relaxed) > 0)
                 .map(|cached| cached.extent.clone())
                 .collect()
@@ -2357,6 +2359,7 @@ impl CachedExtent {
     /// then when it was last used. `None` with nothing in memory to evict.
     #[cfg(test)]
     pub fn eviction_order(&self) -> Option<(bool, u64)> {
+        // Relaxed: tests' view, read when nothing else runs.
         if self.present.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -2371,6 +2374,7 @@ impl CachedExtent {
     /// DAX faults are never blocked.
     #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
     fn evict_kernel_cold(&self, max_bytes: u64) -> u64 {
+        // Relaxed: a hint; a stale zero skips one scan, the next sees it.
         if self.present.load(Ordering::Relaxed) == 0 || max_bytes == 0 {
             return 0;
         }
@@ -3904,6 +3908,7 @@ impl Source for CachedExtent {
     fn mapped(&self, window: &Arc<Window>) {
         let mut table = self.parts.with(Mutex::lock);
         table.windows.insert(window_identity(window), Arc::downgrade(window));
+        // Relaxed: `present` changes under the table's lock, held here.
         if !self.mapped.swap(true, Ordering::Relaxed)
             && self.present.load(Ordering::Relaxed) > 0
             && let Some(cache) = self.cache.upgrade()
@@ -3920,6 +3925,7 @@ impl Source for CachedExtent {
         let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
         if let Some(cache) = self.cache.upgrade() {
             cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
+            // Relaxed: `present` changes under the table's lock, held here.
             if flipped && self.present.load(Ordering::Relaxed) > 0 {
                 cache.eviction_set_mapped(
                     self.eviction_id,
