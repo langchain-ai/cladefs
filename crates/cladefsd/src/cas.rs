@@ -1072,26 +1072,37 @@ impl Cas {
     /// finding 3224, review 562 #3607), nor one of a length other than what this host knows
     /// (finding 3225).
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
-        self.refresher.note_bucket_digest(Digest { sha, size: remote.stored.raw_len });
-        let mut index = self.index.lock().unwrap();
-        let retired = self.retired.lock().unwrap();
-        let retired_packs = self.retired_packs.lock().unwrap();
-        if retired.peek(&(sha, remote.clone())).is_some()
-            || retired_packs.peek(&remote.key).is_some()
+        let digest = Digest { sha, size: remote.stored.raw_len };
+        self.refresher.note_bucket_digest(digest);
+        let mut accepted = false;
         {
-            return;
-        }
-        index.update(sha, |entry| {
-            if entry.retired.as_ref() == Some(&remote)
-                || !entry.sized(remote.stored.raw_len, &retired_packs)
+            let mut index = self.index.lock().unwrap();
+            let retired = self.retired.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            if retired.peek(&(sha, remote.clone())).is_some()
+                || retired_packs.peek(&remote.key).is_some()
             {
                 return;
             }
-            if entry.hinted.as_ref() == Some(&remote) {
-                entry.hinted = None;
-            }
-            entry.remote = Some(remote);
-        });
+            index.update(sha, |entry| {
+                if entry.retired.as_ref() == Some(&remote)
+                    || !entry.sized(remote.stored.raw_len, &retired_packs)
+                {
+                    return;
+                }
+                if entry.hinted.as_ref() == Some(&remote) {
+                    entry.hinted = None;
+                }
+                entry.remote = Some(remote.clone());
+                accepted = true;
+            });
+        }
+        // Only capture accepted (non-retired, length-valid) coordinates into `evicted_progress`
+        // so rejected stale refresh metadata can never overwrite a live captured coordinate
+        // (review 567 #3646).
+        if accepted {
+            self.refresher.capture_discovered(digest, &remote);
+        }
     }
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or

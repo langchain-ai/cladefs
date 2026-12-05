@@ -14,6 +14,7 @@ use super::format::{self, Table};
 use super::peer::{CallError, Mesh, proto as peer_proto};
 use super::*;
 use bucket_cell::bucket::{Bucket as _, PutMode};
+use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
@@ -262,6 +263,76 @@ impl ObjectStore for Objects {
     }
 }
 
+/// Mock cloud `PaginatedListStore` issuing reverse-ordered opaque continuation tokens
+/// (`"opaque-tok-99999999"`, `"opaque-tok-99999998"`, ...) and rejecting ANY `page_token` that
+/// was not issued by this store (such as a raw object key) with `403 PermissionDenied` (review 567
+/// #3643).
+#[derive(Debug)]
+struct OpaquePages {
+    objects: Arc<Objects>,
+    tokens: Mutex<HashMap<(String, String), usize>>,
+    seq: AtomicU64,
+}
+
+impl std::fmt::Display for OpaquePages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OpaquePages")
+    }
+}
+
+#[async_trait::async_trait]
+impl PaginatedListStore for OpaquePages {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
+        let key_prefix = prefix.unwrap_or("").to_owned();
+        let path = prefix.map(|p| ObjectPath::from(p.trim_end_matches('/')));
+        let mut full = self.objects.list_with_delimiter(path.as_ref()).await?;
+        full.common_prefixes.sort();
+        full.objects.sort_by(|a, b| a.location.cmp(&b.location));
+        let start = match opts.page_token {
+            None => 0,
+            Some(tok) => *self
+                .tokens
+                .lock()
+                .unwrap()
+                .get(&(key_prefix.clone(), tok))
+                .ok_or_else(Objects::refusal)?,
+        };
+        let max = opts.max_keys.unwrap_or(1_000).max(1);
+        let p_len = full.common_prefixes.len();
+        let total = p_len + full.objects.len();
+        let end = (start + max).min(total);
+        let common_prefixes = if start < p_len {
+            full.common_prefixes[start..end.min(p_len)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let objects = if end > p_len {
+            let o_start = start.saturating_sub(p_len);
+            let o_end = end - p_len;
+            full.objects[o_start..o_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let page_token = if end < total {
+            let n = self.seq.fetch_add(1, Ordering::Relaxed);
+            // Strictly decreasing lexically so any lexical ordering of page tokens fails!
+            let tok = format!("opaque-tok-{:08}", 99_999_999u64.saturating_sub(n));
+            self.tokens.lock().unwrap().insert((key_prefix, tok.clone()), end);
+            Some(tok)
+        } else {
+            None
+        };
+        Ok(PaginatedListResult {
+            result: ListResult { common_prefixes, objects, ..full },
+            page_token,
+        })
+    }
+}
+
 /// What the hosts of a cluster share: who is among them, each host's CAS, the calls made.
 #[derive(Default)]
 struct Shared {
@@ -452,6 +523,31 @@ impl Cluster {
         let inner = Arc::new(InMemory::new());
         let objects = Arc::new(Objects { inner: Arc::clone(&inner), rules: Mutex::default() });
         let bucket = Arc::new(ObjectBucket::new(Arc::clone(&objects) as _, ""));
+        let raw = Arc::new(ObjectBucket::new(inner, ""));
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            objects,
+            bucket,
+            raw,
+            host: bucket_cell::Host::new(),
+            shared: Arc::default(),
+        }
+    }
+
+    fn new_opaque() -> Self {
+        let _ = crate::logging::to_stderr();
+        let inner = Arc::new(InMemory::new());
+        let objects = Arc::new(Objects { inner: Arc::clone(&inner), rules: Mutex::default() });
+        let pages = Arc::new(OpaquePages {
+            objects: Arc::clone(&objects),
+            tokens: Mutex::default(),
+            seq: AtomicU64::new(0),
+        });
+        let bucket = Arc::new(ObjectBucket::paged(
+            Arc::clone(&objects) as _,
+            Some(pages as Arc<dyn PaginatedListStore>),
+            "",
+        ));
         let raw = Arc::new(ObjectBucket::new(inner, ""));
         Self {
             dir: tempfile::tempdir().unwrap(),
@@ -2975,6 +3071,283 @@ async fn evicted_scan_captures_concurrent_discovery_and_advances_across_slow_pag
     assert!(
         found_conc.contains_key(&late_digest),
         "first scan must harvest concurrently discovered coordinate behind its cursor (#3639)"
+    );
+}
+
+/// Review 567 #3643: `lookup_evicted` must forward exact opaque cloud continuation tokens to
+/// `ObjectBucket::list_delimited`, never send an object key as `Page::after`, and order pages by
+/// monotonic `page_index` even when cloud tokens sort reverse-lexically, across both mid-page
+/// truncation and multi-page continuation in Phase 1 (manifests) and Phase 2 (unlisted packs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_scan_opaque_cloud_tokens_advance_across_pages_and_mid_page_truncation() {
+    let cluster = Cluster::new_opaque();
+    let day = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+
+    // Seed 20 single-blob manifests and 20 separate unlisted packs (3 pages each at list_page=8).
+    let mut last_manifest_blob = Vec::new();
+    for i in 0..20u64 {
+        let blob = noise(5000 + i, 64);
+        let (pack_bytes, table) = encode_single_blob_pack(&blob);
+        let pack_key = format!("_cas/packs/{day}/1{:031x}.pack", i);
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        let manifest_bytes =
+            format::encode_manifest(&[format::Listed { key: Arc::from(pack_key), table }]);
+        let manifest_key = format!("_cas/index/{day}/{i:016x}-0000000000000001.idx");
+        cluster.raw.put(&manifest_key, manifest_bytes.into(), PutMode::Create).await.unwrap();
+        if i == 19 {
+            last_manifest_blob = blob;
+        }
+    }
+    let mut last_pack_blob = Vec::new();
+    for i in 0..20u64 {
+        let blob = noise(6000 + i, 64);
+        let (pack_bytes, _) = encode_single_blob_pack(&blob);
+        let pack_key = format!("_cas/packs/{day}/2{:031x}.pack", i);
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        if i == 19 {
+            last_pack_blob = blob;
+        }
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(6999, 64)]).await;
+
+    // 1. Phase 1 manifests: list_page=8, max_manifests=5 forces BOTH mid-page truncation (after_key
+    //    re-listing the SAME opaque page token) AND reverse-ordered opaque page-token transitions!
+    let m_target = digest(&last_manifest_blob);
+    let m_absent = digest(&noise(6998, 64));
+    let m_wanted = HashSet::from([m_target, m_absent]);
+    let empty_exclude = HashSet::new();
+    let m_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 8,
+        max_pages: 16,
+        max_manifests: 5,
+        max_packs: 0,
+        max_seen_packs: 64,
+    };
+    let mut m_done = false;
+    for _ in 0..8 {
+        let (found, err) =
+            remote::lookup_evicted_with_budget(&reader.cas, &m_wanted, &empty_exclude, m_budget)
+                .await;
+        if let Some(why) = err {
+            assert!(
+                !why.contains("403") && !why.contains("PermissionDenied"),
+                "opaque token rejected (object key sent as page_token?): {why}"
+            );
+            continue;
+        }
+        assert!(found.contains_key(&m_target), "must find manifest #19 across opaque pages");
+        assert!(!found.contains_key(&m_absent), "absent digest must be proved absent cleanly");
+        m_done = true;
+        break;
+    }
+    assert!(m_done, "Phase 1 opaque-token scan must complete within 8 retries");
+
+    // 2. Phase 2 unlisted packs: list_page=8, max_packs=5 exercises mid-page truncation and
+    //    reverse-ordered opaque page tokens across 20 manifests + 20 unlisted packs (40 packs).
+    let p_target = digest(&last_pack_blob);
+    let p_absent = digest(&noise(6997, 64));
+    let p_wanted = HashSet::from([p_target, p_absent]);
+    let p_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 8,
+        max_pages: 16,
+        max_manifests: 64,
+        max_packs: 5,
+        max_seen_packs: 64,
+    };
+    let mut p_done = false;
+    for _ in 0..8 {
+        let (found, err) =
+            remote::lookup_evicted_with_budget(&reader.cas, &p_wanted, &empty_exclude, p_budget)
+                .await;
+        if let Some(why) = err {
+            assert!(
+                !why.contains("403") && !why.contains("PermissionDenied"),
+                "opaque token rejected in Phase 2: {why}"
+            );
+            continue;
+        }
+        assert!(found.contains_key(&p_target), "must find unlisted pack #19 across opaque pages");
+        assert!(!found.contains_key(&p_absent), "absent digest must be proved absent cleanly");
+        p_done = true;
+        break;
+    }
+    assert!(p_done, "Phase 2 opaque-token scan must complete within 8 retries");
+}
+
+/// Review 567 #3644 & #3646:
+/// - `FindMissingBlobs` over a batch whose hits are split across budget windows (pack 0 and pack
+///   257) with `index_entries = 1` must retain partial hits in `evicted_progress` across
+///   `UNAVAILABLE` retries so retry 2 succeeds instead of alternating windows forever.
+/// - If a retained coordinate is retired before retry, the retry invalidates the stale coordinate
+///   and recovers an alternate live copy.
+/// - Rejected refresh metadata (a retired pack for the same digest) must NEVER overwrite a live
+///   captured coordinate in `evicted_progress` (#3646).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_missing_preserves_partial_hits_and_ignores_rejected_refresh_metadata() {
+    let cluster = Cluster::new();
+    let day = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+
+    // Pack #0 holds `early_a` and `early_b`; pack #1 holds an alternate copy of `early_a`;
+    // packs #2..#257 are filler; pack #257 holds `late_a` and `late_b`.
+    let early_a = noise(7001, 64);
+    let early_b = noise(7002, 64);
+    let late_a = noise(7003, 64);
+    let late_b = noise(7004, 64);
+    let encode_two = |b1: &[u8], b2: &[u8]| {
+        let mut bytes = Vec::new();
+        let r1 = format::Record::of(format::sha256(b1), b1, 0);
+        let s1 = r1.stored_at(0);
+        bytes.extend_from_slice(&r1.encode());
+        let r2 = format::Record::of(format::sha256(b2), b2, 0);
+        let s2 = r2.stored_at(bytes.len() as u64);
+        bytes.extend_from_slice(&r2.encode());
+        let end = bytes.len() as u64;
+        let table = Table { entries: vec![(r1.sha, s1), (r2.sha, s2)] };
+        bytes.extend_from_slice(&table.encode(end));
+        (bytes, table)
+    };
+
+    let (p0_bytes, p0_table) = encode_two(&early_a, &early_b);
+    let p0_key = format!("_cas/packs/{day}/{:032x}.pack", 0u64);
+    cluster.raw.put(&p0_key, p0_bytes.into(), PutMode::Create).await.unwrap();
+
+    let (p1_bytes, p1_table) = encode_single_blob_pack(&early_a);
+    let p1_key = format!("_cas/packs/{day}/{:032x}.pack", 1u64);
+    cluster.raw.put(&p1_key, p1_bytes.into(), PutMode::Create).await.unwrap();
+
+    for i in 2..257u64 {
+        let (bytes, _) = encode_single_blob_pack(&noise(7100 + i, 64));
+        let key = format!("_cas/packs/{day}/{:032x}.pack", i);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let (p257_bytes, _) = encode_two(&late_a, &late_b);
+    let p257_key = format!("_cas/packs/{day}/{:032x}.pack", 257u64);
+    cluster.raw.put(&p257_key, p257_bytes.into(), PutMode::Create).await.unwrap();
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(7999, 64)]).await;
+
+    // 1. Split-window batch with `index_entries = 1` (#3644): must converge within 2 calls!
+    let batch = [digest(&early_a), digest(&early_b), digest(&late_a), digest(&late_b)];
+    let mut converged = false;
+    for _ in 0..2 {
+        match reader.cas.find_missing(&batch, true).await {
+            Ok(missing) => {
+                assert!(
+                    missing.is_empty(),
+                    "split-window batch must find all 4 blobs: {missing:?}"
+                );
+                converged = true;
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}"),
+        }
+    }
+    assert!(converged, "split-window FindMissingBlobs must converge within 2 calls (#3644)");
+
+    // 2. Rejected refresh metadata (#3646) + stale retained coordinate recovery (#3644):
+    //    Evict everything, run 1 partial scan that finds `early_a` in `p0` while `late_a` is
+    //    incomplete (so `early_a` is retained in `evicted_progress` pointing at `p0`).
+    reader.put(&[&noise(7998, 64)]).await;
+    let partial_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 16,
+        max_packs: 1,
+        max_seen_packs: 64,
+    };
+    let wanted2 = HashSet::from([digest(&early_a), digest(&late_a)]);
+    let empty_exclude = HashSet::new();
+    let (found1, err1) =
+        remote::lookup_evicted_with_budget(&reader.cas, &wanted2, &empty_exclude, partial_budget)
+            .await;
+    assert_eq!(found1.get(&digest(&early_a)).map(|r| r.key.as_ref()), Some(p0_key.as_str()));
+    assert!(err1.is_some(), "max_packs=1 must leave late_a incomplete");
+
+    // Now retire a bogus pack `dead_key`, then call `learn_remote` with `dead_key` for `early_a`:
+    // it MUST be rejected and must NOT overwrite `p0` in `evicted_progress` (#3646)!
+    let dead_key: Arc<str> = Arc::from(format!("_cas/packs/{day}/{:032x}.pack", 9999u64));
+    reader.cas.retire_pack(&dead_key);
+    let dead_remote = Remote { key: Arc::clone(&dead_key), stored: p0_table.entries[0].1 };
+    reader.cas.learn_remote(digest(&early_a).sha, dead_remote);
+    // Single-digest lookup for `early_a` immediately returns `p0` (still intact and uncorrupted)!
+    let (found_live, err_live) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([digest(&early_a)]),
+        &empty_exclude,
+        partial_budget,
+    )
+    .await;
+    assert!(err_live.is_none());
+    assert_eq!(
+        found_live.get(&digest(&early_a)).map(|r| r.key.as_ref()),
+        Some(p0_key.as_str()),
+        "rejected retired refresh must not overwrite live captured coordinate (#3646)"
+    );
+
+    // Now repeat partial retention of `p0`, then RETIRE `p0` before retry: retry must invalidate
+    // the stale retained `p0` coordinate and discover the alternate live copy in `p1`!
+    reader.put(&[&noise(7997, 64)]).await;
+    let (_, err_p) =
+        remote::lookup_evicted_with_budget(&reader.cas, &wanted2, &empty_exclude, partial_budget)
+            .await;
+    assert!(err_p.is_some());
+    reader.cas.retire_pack(&Arc::<str>::from(p0_key.as_str()));
+    let _ = p1_table;
+    let recover_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 16,
+        max_packs: 2,
+        max_seen_packs: 64,
+    };
+    let (found_alt, err_alt) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([digest(&early_a)]),
+        &empty_exclude,
+        recover_budget,
+    )
+    .await;
+    assert!(err_alt.is_none(), "retired retained coordinate must rescan cleanly: {err_alt:?}");
+    assert_eq!(
+        found_alt.get(&digest(&early_a)).map(|r| r.key.as_ref()),
+        Some(p1_key.as_str()),
+        "must recover alternate live copy in pack #1 after pack #0 is retired"
     );
 }
 

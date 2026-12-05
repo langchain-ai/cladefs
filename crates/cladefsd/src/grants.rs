@@ -15,51 +15,49 @@ use cladefs_core::Errno;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-const GRANT_SPAWNING: u8 = 0;
-const GRANT_LIVE: u8 = 1;
-const GRANT_REVOKED: u8 = 2;
-
-/// Exclusive `.{name}.lock` holder for a granted tenant socket (board 15892, review 566 #3642).
-///
-/// On drop (strictly after `listener` is closed by `serve_tenant_owned`), when spawn failed or
-/// the grant was explicitly revoked (NEVER on daemon drain), removes `path`, `pin_path`, AND
-/// `lock_dir` while holding `flock(LOCK_EX)` so revocation retains zero inodes, then explicitly
-/// closes `lock` and wakes `released` so `revoke()` returns only once an immediate re-grant can
-/// safely re-acquire `.lock`.
-struct GrantSocketLock {
-    path: PathBuf,
+/// Shared ownership state for a granted tenant socket's `.{name}.lock` file lock and sidecar
+/// paths, coordinating accept-thread teardown (on drain or spawn failure) with revoking-thread
+/// cleanup (holding `Grants::granted` and `flock(LOCK_EX)` throughout so overlapping same-daemon
+/// re-grants serialize cleanly and failed cleanup can be retried; board 15892, review 566 #3642,
+/// review 567 #3645/#3648).
+struct LockState {
+    lock: Option<std::fs::File>,
     lock_dir: PathBuf,
     pin_path: PathBuf,
-    lifecycle: Arc<AtomicU8>,
-    lock: Option<std::fs::File>,
-    released: Arc<(Mutex<bool>, Condvar)>,
+    spawned: bool,
+    taken_by_revoke: bool,
 }
 
-impl Drop for GrantSocketLock {
+/// Held inside `serve_tenant_owned` strictly after `listener` is closed and before `accepting`
+/// wakes `daemon.drain()`.
+struct AcceptThreadLock {
+    socket: PathBuf,
+    state: Arc<Mutex<LockState>>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for AcceptThreadLock {
     fn drop(&mut self) {
-        if self.lifecycle.load(Ordering::Acquire) != GRANT_LIVE {
-            if let Err(err) = std::fs::remove_file(&self.path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("cladefsd: removing {}: {err}", self.path.display());
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.spawned {
+                // Thread spawn failed before `grant_many` recorded the grant: clean up the newly
+                // bound socket and sidecar while holding `flock(LOCK_EX)`.
+                let _ = remove_file_if_present(&self.socket);
+                let _ = remove_file_if_present(&state.pin_path);
+                let _ = remove_dir_if_present(&state.lock_dir);
+                drop(state.lock.take());
+            } else if !state.taken_by_revoke {
+                // Daemon drained without explicit revoke: release `flock(LOCK_EX)` while keeping
+                // the pinned socket and `.lock/pin` on disk so a restarted daemon can reclaim it.
+                drop(state.lock.take());
             }
-            if let Err(err) = std::fs::remove_file(&self.pin_path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("cladefsd: removing {}: {err}", self.pin_path.display());
-            }
-            if let Err(err) = std::fs::remove_dir(&self.lock_dir)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("cladefsd: removing {}: {err}", self.lock_dir.display());
-            }
+            // When `taken_by_revoke` is true, `revoke()` retains `state.lock` on the revoking
+            // thread until socket, pin, and `.lock` directory removal all succeed.
         }
-        // Release `flock(LOCK_EX)` BEFORE waking `revoke()` so an immediate re-grant never races.
-        drop(self.lock.take());
-        let (done, cvar) = &*self.released;
+        let (done, cvar) = &*self.closed;
         *done.lock().unwrap() = true;
         cvar.notify_all();
     }
@@ -79,12 +77,10 @@ struct Granted {
     /// Stops the accept thread on revoke without retaining a duplicate `UnixListener` descriptor
     /// that would keep the socket connectable after `drain_daemon` on macOS (review 362 #2129).
     stop: Arc<StopAccepting>,
-    /// Coordinates locked socket unlinking on revoke vs preserving pinned sockets on drain
-    /// (board 15892).
-    lifecycle: Arc<AtomicU8>,
-    /// Signaled after the accept thread closes `listener`, unlinks `socket` under `.lock`, and
-    /// releases `flock(LOCK_EX)` so `revoke` never races an immediate re-grant.
-    released: Arc<(Mutex<bool>, Condvar)>,
+    /// Shared `.lock` ownership state between the accept thread and `revoke()`.
+    lock_state: Arc<Mutex<LockState>>,
+    /// Signaled by `AcceptThreadLock::drop` strictly after `listener` is closed.
+    listener_closed: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Grants {
@@ -134,6 +130,9 @@ impl Grants {
         };
         let mut granted = self.granted.lock().unwrap();
         if let Some(grant) = granted.get(&id) {
+            if grant.lock_state.lock().unwrap().taken_by_revoke {
+                return Err(Errno::EBUSY);
+            }
             if grant.tenant.dirs() != Some(canon.as_slice()) {
                 return Err(Errno::EEXIST);
             }
@@ -151,32 +150,30 @@ impl Grants {
         // while still cleanly replacing a dead daemon's pinned socket (TASK-159, board 15892).
         let owned =
             crate::bind_daemon_socket_given(&socket, MODE, Some(uid), Some(gid)).map_err(errno)?;
-        let lifecycle = Arc::new(AtomicU8::new(GRANT_SPAWNING));
-        let released = Arc::new((Mutex::new(false), Condvar::new()));
-        let socket_lock = GrantSocketLock {
-            path: socket.clone(),
+        let lock_state = Arc::new(Mutex::new(LockState {
+            lock: Some(owned.lock),
             lock_dir: owned.lock_dir,
             pin_path: owned.pin_path,
-            lifecycle: Arc::clone(&lifecycle),
-            lock: Some(owned.lock),
-            released: Arc::clone(&released),
+            spawned: false,
+            taken_by_revoke: false,
+        }));
+        let listener_closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_guard = AcceptThreadLock {
+            socket: socket.clone(),
+            state: Arc::clone(&lock_state),
+            closed: Arc::clone(&listener_closed),
         };
         let listener = owned.listener;
         let daemon = Arc::clone(&self.daemon);
-        let (serving, stopping, thread_lifecycle) =
-            (tenant.clone(), Arc::clone(&stop), Arc::clone(&lifecycle));
+        let (serving, stopping) = (tenant.clone(), Arc::clone(&stop));
+        let state_for_thread = Arc::clone(&lock_state);
         // cladefs: outside the simulation: a tenant's VM socket (doc-24).
         crate::run::thread("cladefsd tenant", move || {
-            let _ = thread_lifecycle.compare_exchange(
-                GRANT_SPAWNING,
-                GRANT_LIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            serve_tenant_owned(&daemon, listener, socket_lock, serving, stopping, accepting_work)
+            state_for_thread.lock().unwrap().spawned = true;
+            serve_tenant_owned(&daemon, listener, thread_guard, serving, stopping, accepting_work)
         })
         .map_err(errno)?;
-        let grant = Granted { tenant, socket: socket.clone(), stop, lifecycle, released };
+        let grant = Granted { tenant, socket: socket.clone(), stop, lock_state, listener_closed };
         granted.insert(id, grant);
         Ok(socket)
     }
@@ -216,19 +213,45 @@ impl Grants {
         tenant_of(&one) == tenant_of(&other)
     }
 
-    /// Revokes the grant of the tenant of the ID `id` (`ENOENT` if it has none): its socket goes
-    /// (unlinked under its exclusive `.lock` by the accept thread before releasing `flock`), and
-    /// takes no more connections. The tenant goes once its VM processes connected do.
+    /// Revokes the grant of the tenant of the ID `id` (`ENOENT` if it has none): stops accepting,
+    /// waits for the listener descriptor to close, and removes the socket, its `.lock/pin`, and
+    /// `.lock` directory while holding both `self.granted` (serializing overlapping same-daemon
+    /// re-grants) and `flock(LOCK_EX)`. If filesystem cleanup fails, returns the error while
+    /// retaining ownership and the map entry so a retry of `revoke` can finish cleanup cleanly
+    /// (board 15892, review 567 #3645/#3648).
     pub fn revoke(&self, id: u64) -> Result<(), Errno> {
         let mut granted = self.granted.lock().unwrap();
-        let grant = granted.remove(&id).ok_or(Errno::ENOENT)?;
-        grant.lifecycle.store(GRANT_REVOKED, Ordering::Release);
-        drop(granted);
-        // Its thread stops accepting, closes the sole listener descriptor, unlinks the socket
-        // while still holding `.lock`, and releases `flock` before waking `released` (board 15892).
+        let Some(grant) = granted.get(&id) else {
+            return Err(Errno::ENOENT);
+        };
+        let cleanup_paths = {
+            let mut state = grant.lock_state.lock().unwrap();
+            if state.lock.is_none() {
+                None
+            } else {
+                state.taken_by_revoke = true;
+                Some((grant.socket.clone(), state.pin_path.clone(), state.lock_dir.clone()))
+            }
+        };
+        let Some((socket, pin_path, lock_dir)) = cleanup_paths else {
+            // The daemon already drained and released `flock(LOCK_EX)`; do not unlink a socket
+            // that a restarted daemon may already have reclaimed.
+            granted.remove(&id);
+            return Ok(());
+        };
         stop_listener(&self.daemon, &grant.stop);
-        let (done, cvar) = &*grant.released;
-        let _guard = cvar.wait_while(done.lock().unwrap(), |finished| !*finished).unwrap();
+        {
+            let (done, cvar) = &*grant.listener_closed;
+            let _guard = cvar.wait_while(done.lock().unwrap(), |closed| !*closed).unwrap();
+        }
+        // Perform socket and sidecar cleanup ON the revoking thread while holding `self.granted`
+        // and `flock(LOCK_EX)`. On any error, leave the entry in `granted` with `flock` still held
+        // so retrying `revoke(id)` finishes cleanup without leaking inodes (#3645, #3648).
+        remove_file_if_present(&socket).map_err(errno)?;
+        remove_file_if_present(&pin_path).map_err(errno)?;
+        remove_dir_if_present(&lock_dir).map_err(errno)?;
+        drop(grant.lock_state.lock().unwrap().lock.take());
+        granted.remove(&id);
         Ok(())
     }
 }
@@ -266,6 +289,22 @@ fn owner((uid, gid): (Option<u32>, Option<u32>)) -> (u32, u32) {
 fn give(socket: &Path, uid: u32, gid: u32) -> Result<(), Errno> {
     std::os::unix::fs::chown(socket, Some(uid), Some(gid)).map_err(errno)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(MODE)).map_err(errno)
+}
+
+fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_dir_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// The errno of `err`, mapping synthetic `io::ErrorKind` values (from `bind_daemon_socket_given`
@@ -446,5 +485,25 @@ mod tests {
             Err(Errno::EEXIST)
         );
         assert_eq!(std::fs::read(&reg_path).unwrap(), b"not a socket");
+
+        // Review 567 #3648: if sidecar cleanup fails during `revoke` (e.g. non-empty `.lock` dir
+        // returning ENOTEMPTY), `revoke` must return the error and retain ownership so retrying
+        // `revoke` finishes cleanup cleanly (while refusing re-grant with EBUSY until cleanup
+        // finishes).
+        let sock15 = g2.grant_many(15, std::slice::from_ref(&tdir), (None, None)).unwrap();
+        let lock_dir15 = socks.join(format!(".{}.lock", socket_name(15)));
+        let blocker = lock_dir15.join("extra");
+        std::fs::write(&blocker, b"block-rmdir").unwrap();
+        let err = g2.revoke(15).expect_err("revoke must fail when sidecar rmdir fails");
+        assert_eq!(err, Errno::ENOTEMPTY);
+        assert!(!sock15.exists(), "socket path itself was already unlinked");
+        assert_eq!(
+            g2.grant_many(15, std::slice::from_ref(&tdir), (None, None)),
+            Err(Errno::EBUSY),
+            "half-revoked grant must not be returned as live before cleanup completes"
+        );
+        std::fs::remove_file(&blocker).unwrap();
+        g2.revoke(15).expect("retry of revoke must finish sidecar cleanup");
+        assert!(!lock_dir15.exists(), "retrying revoke must remove .lock directory");
     }
 }

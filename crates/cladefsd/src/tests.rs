@@ -9127,10 +9127,13 @@ fn a_racing_revoke_preserves_the_regranted_socket() {
     std::fs::create_dir(&dir).unwrap();
     grants.grant(1, &dir, (None, None)).unwrap();
     let (send_fd, recv_fd) = mpsc::channel();
+    let revoke_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let revoke_done_t = Arc::clone(&revoke_done);
     let revoking = grants.clone();
     let revoke = std::thread::spawn(move || {
         send_fd.send(pause_socket_unlink()).unwrap();
         revoking.revoke(1).unwrap();
+        revoke_done_t.store(true, std::sync::atomic::Ordering::Release);
     });
 
     let listener = recv_fd.recv().unwrap();
@@ -9160,6 +9163,27 @@ fn a_racing_revoke_preserves_the_regranted_socket() {
     };
     // SAFETY: Answers the paused call's notification on the same listener.
     assert_eq!(unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resume) }, 0);
+    // Continue any follow-up `unlinkat` calls on the revoking thread (removing `.lock/pin` and
+    // `.lock` dir under `flock`; board 15892, review 567 #3645) until `revoke` finishes.
+    while !revoke_done.load(std::sync::atomic::Ordering::Acquire) {
+        let mut next_poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: Single pollfd referring to the live listener.
+        if unsafe { libc::poll(&mut next_poll, 1, 20) } > 0 {
+            // SAFETY: Zeroed seccomp_notif filled by kernel.
+            let mut next_notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            // SAFETY: Valid listener fd and notification buffer.
+            if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut next_notif) } == 0 {
+                let mut next_resp = libc::seccomp_notif_resp {
+                    id: next_notif.id,
+                    val: 0,
+                    error: 0,
+                    flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
+                };
+                // SAFETY: Valid listener fd and response matching `next_notif.id`.
+                let _ = unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut next_resp) };
+            }
+        }
+    }
     revoke.join().unwrap();
     grant.join().unwrap();
     let socket = early.unwrap_or_else(|_| result.recv().unwrap()).unwrap();
