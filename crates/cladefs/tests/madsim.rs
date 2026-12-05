@@ -306,7 +306,7 @@ fn forget_daemon(node: madsim::task::NodeId) {
 async fn restart_host(node: madsim::task::NodeId) {
     node_local::kill(node).await;
     forget_daemon(node);
-    madsim::runtime::Handle::current().restart(node);
+    node_local::start(node);
 }
 
 /// What a host's daemon whose boot failed says as it exits, which has its node started again, as a

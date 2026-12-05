@@ -127,6 +127,28 @@ fn reset(node: Node) {
     }
 }
 
+/// cladefs: how many times each simulated node was started ([`start`], [`starting`]): what a
+/// [`kill`] compares across its drain to tell whether the node it leaves down, or up, is still the
+/// incarnation it killed (board 16186).
+#[cfg(madsim)]
+static STARTS: std::sync::Mutex<Vec<(Node, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many times `node` was started.
+#[cfg(madsim)]
+fn starts(node: Node) -> u64 {
+    STARTS.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, count)| *count)
+}
+
+/// Counts `node` started once more.
+#[cfg(madsim)]
+fn started(node: Node) {
+    let mut starts = STARTS.lock().unwrap();
+    match starts.iter_mut().find(|(of, _)| *of == node) {
+        Some((_, count)) => *count += 1,
+        None => starts.push((node, 1)),
+    }
+}
+
 /// cladefs: the incarnation of the simulated host something was made on (board 14567): what its
 /// drop asks whether that incarnation died since, killed or started anew, so that what it had under
 /// way goes as a killed process's does, waiting for nothing and closing nothing. madsim drops a
@@ -183,7 +205,9 @@ pub fn dying() -> bool {
 pub fn starting() {
     let node = madsim::plugin::node();
     madsim::net::NetSim::current().reset_node(node);
-    reset((std::thread::current().id(), node));
+    let node = (std::thread::current().id(), node);
+    started(node);
+    reset(node);
 }
 
 /// Kills simulated `node` as a host's process dies: returns once its tasks are dropped, each seeing
@@ -194,7 +218,8 @@ pub fn starting() {
 ///
 /// cladefs: whether `node` is down still, as this kill left it: not if another's [`restart`], or
 /// madsim's own, started it again as its tasks drained, an incarnation of no kill of this one's,
-/// which it leaves as it is, resetting nothing of it. What a kill goes on to do to a host down
+/// which it leaves as it is, resetting nothing of it, whether it runs or another kill took it down
+/// again (counted by [`STARTS`], not by whether it is down: review 636 #4003). What a kill goes on to do to a host down
 /// (`host_fs::lose`, its disk replaced) waits for `true`: done to the incarnation started meanwhile,
 /// it took that one's disk from under it as it ran, and its generation bumped crashed its disk at
 /// its next call (board 16186, seed 63: a running daemon's cell directories on a disk made anew,
@@ -202,12 +227,14 @@ pub fn starting() {
 #[cfg(madsim)]
 pub async fn kill(node: madsim::task::NodeId) -> bool {
     let handle = madsim::runtime::Handle::current();
+    let key = (std::thread::current().id(), node);
+    let before = starts(key);
     handle.kill(node);
     madsim::time::sleep(DRAINED).await;
-    if !handle.is_exit(node) {
+    if starts(key) != before {
         return false;
     }
-    reset((std::thread::current().id(), node));
+    reset(key);
     true
 }
 
@@ -228,10 +255,21 @@ const DRAINED: std::time::Duration = std::time::Duration::from_secs(1);
 /// themselves gone ([`Incarnation`], board 16186).
 #[cfg(madsim)]
 pub async fn restart(node: madsim::task::NodeId) {
-    // Down still or started again meanwhile, it is killed again just below.
+    // Down still or started again meanwhile, it is killed again by its start.
     kill(node).await;
+    start(node);
+}
+
+/// cladefs: starts simulated `node` again at once, killing whatever incarnation of it is up, its
+/// sockets closed and its generation advanced with nothing between, as [`restart`] does once its
+/// kill drained: what a harness that kills a node and starts it again itself calls, after its own
+/// [`kill`] (review 636 #4004).
+#[cfg(madsim)]
+pub fn start(node: madsim::task::NodeId) {
     let handle = madsim::runtime::Handle::current();
+    let key = (std::thread::current().id(), node);
     handle.kill(node);
-    reset((std::thread::current().id(), node));
+    reset(key);
+    started(key);
     handle.restart(node);
 }
