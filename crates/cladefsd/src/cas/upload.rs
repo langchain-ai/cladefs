@@ -53,9 +53,13 @@ struct Waiting {
     /// How many times writing it failed in a row, and when it is tried again.
     failures: u32,
     retry: Option<Instant>,
-    /// The earlier results of its action whose place it took: done as it is, its outcome theirs
-    /// (review 509 finding 3235), so that a flush waiting for one waits for a write of the action.
-    covers: Vec<u64>,
+    /// The number of the earliest result of its action whose place it took, or its own: done as it
+    /// is, its outcome theirs (review 509 finding 3235), so that a flush waiting for one waits for a
+    /// write of the action. Of the numbers it stands for, this one alone is left outstanding: a
+    /// flush waiting for any of them waits for one at or past it, which this holds back; and one
+    /// action's results, however many replace each other, hold one number (review 527 finding
+    /// 3397).
+    earliest: u64,
 }
 
 /// What a flush lost of one kind: how many, and why the first was.
@@ -96,16 +100,20 @@ struct Progress {
     waiting: VecDeque<Waiting>,
     flushing: Vec<Flushing>,
     flushes: u64,
+    /// Blobs given dropped as damaged that no flush returned yet: said by the next to return,
+    /// whenever it began, as no flush may have been waiting as they were (review 527 finding 3393).
+    unreported: Lost,
     listed: Vec<Listed>,
     manifests_asked: u64,
 }
 
 impl Progress {
     /// Pack `seq` is done with: in the bucket, but for `lost`'s count of its blobs, dropped as
-    /// damaged, and why; told every flush waiting for it.
+    /// damaged, and why; told every flush waiting for it, and kept for the next to return.
     fn pack_done(&mut self, seq: u64, lost: Option<(u64, &str)>) {
         self.packs_left.remove(&seq);
         let Some((count, why)) = lost else { return };
+        self.unreported.add(count, why);
         for flushing in &mut self.flushing {
             if flushing.packs.is_none_or(|last| seq <= last) {
                 flushing.blobs.add(count, why);
@@ -117,14 +125,13 @@ impl Progress {
     /// in the bucket, or given up (`failed` says why), told every flush waiting for one of them.
     fn action_done(&mut self, seq: u64, failed: Option<&str>) {
         let at = self.waiting.iter().position(|waiting| waiting.seq == seq);
-        let covers = at.and_then(|at| self.waiting.remove(at)).map(|done| done.covers);
-        for seq in std::iter::once(seq).chain(covers.into_iter().flatten()) {
-            self.actions_left.remove(&seq);
-            let Some(why) = failed else { continue };
-            for flushing in &mut self.flushing {
-                if seq <= flushing.actions {
-                    flushing.results.add(1, why);
-                }
+        let done = at.and_then(|at| self.waiting.remove(at));
+        let earliest = done.map_or(seq, |done| done.earliest);
+        self.actions_left.remove(&earliest);
+        let Some(why) = failed else { return };
+        for flushing in &mut self.flushing {
+            if earliest <= flushing.actions {
+                flushing.results.add(1, why);
             }
         }
     }
@@ -200,16 +207,19 @@ impl Uploads {
         let mut progress = self.progress.lock().unwrap();
         progress.actions = progress.actions.saturating_add(1);
         let seq = progress.actions;
-        progress.actions_left.insert(seq);
-        let mut covers = Vec::new();
-        progress.waiting.retain_mut(|waiting| {
-            let replaced = waiting.action == action && !waiting.writing;
-            if replaced {
-                covers.push(waiting.seq);
-                covers.append(&mut waiting.covers);
+        // At most one waits idle of an action: this one takes its place, and its earliest number.
+        let replaced = progress
+            .waiting
+            .iter()
+            .position(|waiting| waiting.action == action && !waiting.writing)
+            .and_then(|at| progress.waiting.remove(at));
+        let earliest = match replaced {
+            Some(replaced) => replaced.earliest,
+            None => {
+                progress.actions_left.insert(seq);
+                seq
             }
-            !replaced
-        });
+        };
         progress.waiting.push_back(Waiting {
             seq,
             action,
@@ -218,7 +228,7 @@ impl Uploads {
             writing: false,
             failures: 0,
             retry: None,
-            covers,
+            earliest,
         });
         drop(progress);
         self.kicked.notify_one();
@@ -239,6 +249,36 @@ impl Uploads {
             results: Lost::default(),
         });
         Flush { uploads: self, id, actions }
+    }
+
+    /// Forgets that the blob `sha` is at `remote` in every result waiting that says so: a read
+    /// found it isn't (review 527 finding 3395), which the index may forget before the result is
+    /// written ([`super::Cas::outputs_known`]).
+    pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
+        let mut progress = self.progress.lock().unwrap();
+        for waiting in progress.waiting.iter_mut().filter(|waiting| !waiting.writing) {
+            let names = |output: &format::Output| {
+                output.sha == *sha
+                    && output.at.as_ref().is_some_and(|(key, stored)| {
+                        **key == *remote.key && *stored == remote.stored
+                    })
+            };
+            if waiting.kept.outputs.iter().any(names) {
+                let kept = Arc::make_mut(&mut waiting.kept);
+                for output in &mut kept.outputs {
+                    if names(&*output) {
+                        output.at = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many action results are outstanding, as numbered: one an action, however many of its
+    /// results replaced each other.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.progress.lock().unwrap().actions_left.len()
     }
 
     /// Pack `seq` is in the bucket, or no blob of it is left to be, as [`Progress::pack_done`]
@@ -271,10 +311,15 @@ impl Uploads {
             .map(|waiting| waiting.seq)
             .max();
         if let Some(later) = later {
-            let Some(mut failed) = progress.waiting.remove(at) else { return };
-            if let Some(taking) = progress.waiting.iter_mut().find(|waiting| waiting.seq == later) {
-                taking.covers.push(failed.seq);
-                taking.covers.append(&mut failed.covers);
+            let Some(failed) = progress.waiting.remove(at) else { return };
+            let Some(taking) = progress.waiting.iter_mut().find(|waiting| waiting.seq == later)
+            else {
+                return;
+            };
+            // The failed one's earliest number is the earlier: the one left outstanding.
+            let theirs = std::mem::replace(&mut taking.earliest, failed.earliest);
+            if theirs != failed.earliest {
+                progress.actions_left.remove(&theirs);
             }
             return;
         }
@@ -331,12 +376,19 @@ impl Flush<'_> {
         let _ = uploads.manifests.subscribe().wait_for(|done| *done >= asked).await;
         let (blobs, results) = {
             let mut progress = uploads.progress.lock().unwrap();
-            match progress.flushing.iter_mut().find(|f| f.id == self.id) {
+            let (mut blobs, results) = match progress.flushing.iter_mut().find(|f| f.id == self.id)
+            {
                 Some(flushing) => {
                     (std::mem::take(&mut flushing.blobs), std::mem::take(&mut flushing.results))
                 }
                 None => (Lost::default(), Lost::default()),
-            }
+            };
+            // What no flush said yet, said by this one, which returns now: dropped before it
+            // began, or as it waited (review 527 finding 3393).
+            let unreported = std::mem::take(&mut progress.unreported);
+            blobs.count = blobs.count.max(unreported.count);
+            blobs.first = unreported.first.or(blobs.first);
+            (blobs, results)
         };
         if let Some(first) = blobs.first {
             return Err(Status::data_loss(format!(

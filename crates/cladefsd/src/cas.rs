@@ -638,6 +638,9 @@ pub(crate) struct Cas {
     indexed: tokio::sync::watch::Sender<bool>,
     evicting: Evicting,
     announcing: Announcing,
+    /// The blobs read from elsewhere being kept on this host's disk as a cache: each once at a
+    /// time, however many ask (review 527 finding 3396).
+    caching: Mutex<HashSet<Sha>>,
     pub(crate) counts: Counts,
 }
 
@@ -745,6 +748,7 @@ impl Cas {
             indexed: tokio::sync::watch::channel(false).0,
             evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
             announcing: Announcing::default(),
+            caching: Mutex::default(),
             counts: Counts::default(),
         });
         let recovered_packs = recovered.len();
@@ -919,15 +923,18 @@ impl Cas {
     /// (review 501 finding 3162); noted so, so that no word but a read's says it is again
     /// (review 509 finding 3224).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
-        let mut index = self.index.lock().unwrap();
-        let Some(entry) = index.map.peek_mut(sha) else { return };
-        if entry.remote.as_ref() == Some(remote) {
-            entry.remote = None;
+        if let Some(entry) = self.index.lock().unwrap().map.peek_mut(sha) {
+            if entry.remote.as_ref() == Some(remote) {
+                entry.remote = None;
+            }
+            if entry.hinted.as_ref() == Some(remote) {
+                entry.hinted = None;
+            }
+            entry.retired = Some(remote.clone());
         }
-        if entry.hinted.as_ref() == Some(remote) {
-            entry.hinted = None;
-        }
-        entry.retired = Some(remote.clone());
+        // And of the results waiting to be written, which outlive the index's note of it (review
+        // 527 finding 3395).
+        self.uploads.retire(sha, remote);
     }
 
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
@@ -1580,10 +1587,13 @@ impl Cas {
     fn cache(&self, digest: &Digest, blob: &Arc<[u8]>) {
         self.remember(digest.sha, blob);
         let local = self.index.lock().unwrap().peek(&digest.sha).is_some_and(|e| e.local.is_some());
-        if local {
+        if local || !self.caching.lock().unwrap().insert(digest.sha) {
             return;
         }
-        let Some(cas) = self.me.upgrade() else { return };
+        let Some(cas) = self.me.upgrade() else {
+            self.caching.lock().unwrap().remove(&digest.sha);
+            return;
+        };
         let (digest, blob) = (*digest, Arc::clone(blob));
         self.spawn(async move {
             let level = cas.settings.level;
@@ -1596,6 +1606,7 @@ impl Cas {
                 }
                 Err(err) => log::warn!("cladefsd: CAS: caching a blob on the host's disk: {err}"),
             }
+            cas.caching.lock().unwrap().remove(&digest.sha);
         });
     }
 
@@ -1733,6 +1744,8 @@ impl Cas {
         // What a peer says alone of each blob, to check: where it says it is, who holds it, and
         // where it is wanted.
         let mut checks: HashMap<Sha, (Option<Remote>, Vec<Arc<str>>, Vec<usize>)> = HashMap::new();
+        // Those whose bytes a peer gave, checked.
+        let mut given: HashSet<Sha> = HashSet::new();
         for (at, location) in unknown.into_iter().zip(located) {
             let digest = wanted[at];
             let Some(location) = location.filter(|location| location.size == digest.size) else {
@@ -1748,14 +1761,21 @@ impl Cas {
                 }
                 continue;
             }
-            if let Some(blob) = location.data.filter(|blob| check_found(&digest, blob)) {
-                self.cache(&digest, &blob);
+            // Each blob looked at once, however many times wanted: its bytes checked, and kept,
+            // once (review 527 finding 3396).
+            if given.contains(&digest.sha) {
                 continue;
             }
-            let check = checks
-                .entry(digest.sha)
-                .or_insert_with(|| (location.remote, location.holders, Vec::new()));
-            check.2.push(at);
+            if let Some(check) = checks.get_mut(&digest.sha) {
+                check.2.push(at);
+                continue;
+            }
+            if let Some(blob) = location.data.filter(|blob| check_found(&digest, blob)) {
+                self.cache(&digest, &blob);
+                given.insert(digest.sha);
+                continue;
+            }
+            checks.insert(digest.sha, (location.remote, location.holders, vec![at]));
         }
         if !checks.is_empty() {
             let mut reading = Vec::new();

@@ -1629,6 +1629,119 @@ async fn stale_peer_hint_falls_through_to_r2_discovery() {
     assert_eq!(reader.get(&blob2).await.as_deref(), Ok(&blob2[..]));
 }
 
+/// Review 527 finding 3393: blobs dropped as their pack, closed at its interval, was found damaged
+/// before any flush began fail the next flush to return: not one let go of before it returns,
+/// and not the one after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losses_before_a_flush_fail_the_next() {
+    use std::os::unix::fs::FileExt as _;
+    let cluster = Cluster::new();
+    let node = cluster.node("a", Settings { flush: Duration::from_secs(1), ..settings() }, false);
+    let blob = noise(1, 5000);
+    node.put(&[&blob]).await;
+    let local = node.entry(&blob).unwrap().local.unwrap();
+    let files = node.files();
+    let [open] = &files[..] else { panic!("{files:?}") };
+    let file =
+        std::fs::OpenOptions::new().write(true).open(node.dir.join("cas").join(open)).unwrap();
+    file.write_all_at(&[0xff ^ blob[100]], local.stored.offset + 100).unwrap();
+    file.sync_all().unwrap();
+    let corrupt = || node.cas.counts.corrupt.load(Ordering::Relaxed);
+    assert!(eventually(|| corrupt() >= 1).await, "never found damaged");
+    // A flush let go of before it returns says nothing, and takes nothing from the next.
+    drop(node.cas.uploads.flush());
+    let failed = node.cas.flush().await.unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::DataLoss, "{failed:?}");
+    node.flush().await;
+}
+
+/// Review 527 finding 3395: an output's place a read found gone stays gone for a result waiting to
+/// be written, though the index forgets the blob since: the result is given up, never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn places_found_gone_stay_gone_once_the_index_forgets() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", settings(), false);
+    let gone = noise(1, 1000);
+    writer.put(&[&gone]).await;
+    writer.flush().await;
+    cluster.members(&["a", "b"]);
+    let small = Settings {
+        push_below_bytes: 0,
+        index_entries: 512,
+        action_patience: Duration::from_secs(3),
+        ..settings()
+    };
+    let a = cluster.node("a", small.clone(), true);
+    let b = cluster.node("b", small, true);
+    let later = owned(1000, &["a", "b"], "a", None);
+    b.put(&[&later]).await;
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[digest(&gone), digest(&later)]).await.unwrap();
+    let keys = cluster.keys("_cas/packs/").await;
+    let [key] = &keys[..] else { panic!("{keys:?}") };
+    cluster.raw.delete(key).await.unwrap();
+    assert_eq!(a.get(&gone).await, Err(tonic::Code::NotFound));
+    // Blobs enough that the index forgets the one gone.
+    let churn: Vec<Digest> =
+        (0..4096u32).map(|at| Digest { sha: format::sha256(&at.to_le_bytes()), size: 1 }).collect();
+    let locations = churn.iter().map(|digest| peer::location(digest, None, None)).collect();
+    let request = peer_proto::CasAnnounceRequest { asker: asker("b"), locations };
+    peer::serve_announce(&a.cas, request).unwrap();
+    assert!(a.entry(&gone).is_none(), "never forgotten");
+    b.flush().await;
+    let failed = a.cas.flush().await.unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
+    assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
+/// Review 527 finding 3396: a blob whose bytes a peer gives, wanted many times over, is checked
+/// and kept on the disk once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_wanted_many_times_are_kept_once() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b", "c"]);
+    let a = cluster.node("a", settings(), true);
+    let b = cluster.node("b", settings(), true);
+    let c = cluster.node("c", settings(), true);
+    // B's put gives its owner, A, its bytes, which A answers C's look with.
+    let blob = owned(1000, &["a", "b", "c"], "a", None);
+    b.put(&[&blob]).await;
+    assert!(a.cas.memory.lock().unwrap().peek(&format::sha256(&blob)).is_some());
+    let wanted = vec![digest(&blob); 200];
+    assert!(c.cas.find_missing(&wanted, true).await.unwrap().is_empty());
+    let cached = || c.cas.counts.cached.load(Ordering::Relaxed);
+    let settled = || cached() >= 1 && c.cas.caching.lock().unwrap().is_empty();
+    assert!(eventually(settled).await, "never kept");
+    assert_eq!(cached(), 1);
+    assert!(c.entry(&blob).is_some_and(|entry| entry.local.is_some()));
+}
+
+/// Review 527 finding 3397: an action's results replacing each other, however many, hold one
+/// number outstanding; a flush waiting for the first waits for the last, and fails as it is
+/// given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_replacing_each_other_hold_one_number() {
+    let cluster = Cluster::new();
+    let impatient = Settings { action_patience: Duration::from_secs(1), ..settings() };
+    let node = cluster.node("a", impatient, false);
+    // An output nowhere: none of them is ever written.
+    let output = Output { sha: format::sha256(&noise(1, 1000)), size: 1000, at: None };
+    let kept = |at: u32| {
+        Arc::new(ActionResult { result: at.to_le_bytes().to_vec(), outputs: vec![output.clone()] })
+    };
+    let action = format::sha256(b"an action");
+    node.cas.uploads.publish(action, kept(0));
+    let flush = node.cas.uploads.flush();
+    for at in 1..500 {
+        node.cas.uploads.publish(action, kept(at));
+    }
+    assert_eq!(node.cas.uploads.outstanding(), 1);
+    let failed = tokio::time::timeout(PATIENCE, flush.wait()).await.unwrap().unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
+    assert_eq!(node.cas.uploads.outstanding(), 0);
+    assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
 /// injector, so that its threads are filtered; the test's own thread exempt.
 #[cfg(target_os = "linux")]
