@@ -57,13 +57,9 @@
 //!   quota reserves its space already. Its size is the cell's: a write past it is refused
 //!   (`ENOSPC`), as a block device's is; `ResizeCell` of a cell whose image is open here is refused
 //!   (`EBUSY`) rather than leaving the image's size behind its cell's.
-//! - **Tenants apart.** One mount, its tenants apart by the uid and gid each tenant's grant gives
-//!   its socket (`Grant`): a tenant's directory is theirs, mode `0700`, and so are its files, the
-//!   kernel checking each access (`default_permissions`), and each lookup and open checked here
-//!   again ([`may_enter`]); a tenant not granted, the daemon's user's alone. Whoever may connect to
-//!   a tenant's socket, and take its cells, may open its files: no capability is new. Per-tenant
-//!   mounts would have the caller name a mountpoint, a host path, which no caller does
-//!   (`docs/integrator-guide.md`).
+//! - **One owner.** Tenants are logical, not users: every node is the daemon's user's, and the
+//!   mount is that user's alone, as any FUSE mount is by default (no `allow_other`), so what
+//!   reaches it is what the daemon's user runs, as with its control socket.
 //!
 //! Every request runs on one of the mount's threads, which block on the cell's I/O, as a block
 //! device's callers do (`BlockDevice`'s rule): none on the daemon's runtime.
@@ -117,17 +113,6 @@ pub(crate) enum Node {
     Meta(CellId),
 }
 
-impl Node {
-    /// The tenant whose it is, if any.
-    fn tenant(self) -> Option<u64> {
-        match self {
-            Self::Root => None,
-            Self::Tenant(tenant) => Some(tenant),
-            Self::Cell(cell) | Self::Volume(cell) | Self::Meta(cell) => Some(cell.tenant),
-        }
-    }
-}
-
 /// What a node is, as `stat(2)` says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Attr {
@@ -145,12 +130,6 @@ pub(crate) struct DirEntry {
     pub ino: u64,
     pub dir: bool,
     pub name: String,
-}
-
-/// Who asks: their uid, as the kernel says it, if it does (not through an idmapped mount).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Caller {
-    pub uid: Option<u32>,
 }
 
 /// What an `open(2)` asks to do.
@@ -559,23 +538,10 @@ pub(crate) fn open_count(daemon: &Daemon) -> usize {
     slots.values().filter(|slot| slot.try_lock().map_or(true, |slot| slot.disk.is_some())).count()
 }
 
-/// Whether `caller` may enter what is `tenant`'s, see the module docs: root, the daemon's user, or
-/// the user `tenant`'s grant gives its socket to.
-pub(crate) fn may_enter(daemon: &Daemon, caller: Caller, tenant: u64) -> bool {
-    let Some(uid) = caller.uid else { return false };
-    uid == 0 || uid == daemon_owner().0 || owner(daemon, tenant).0 == uid
-}
-
-/// The daemon's own uid and gid.
-fn daemon_owner() -> (u32, u32) {
+/// Whose every node is: the daemon's own uid and gid.
+fn owner() -> (u32, u32) {
     // SAFETY: geteuid and getegid read the process's credentials, and cannot fail.
     unsafe { (libc::geteuid(), libc::getegid()) }
-}
-
-/// Whose `tenant`'s directory and files are: its grant's uid and gid, else the daemon's.
-fn owner(daemon: &Daemon, tenant: u64) -> (u32, u32) {
-    let owners = daemon.grant_owners.lock().unwrap_or_else(PoisonError::into_inner);
-    owners.get(&tenant).copied().unwrap_or_else(daemon_owner)
 }
 
 /// What `node`, `ino`, is.
@@ -586,14 +552,13 @@ pub(crate) fn getattr(daemon: &Arc<Daemon>, ino: u64) -> Result<Attr, Errno> {
 
 fn attr(daemon: &Arc<Daemon>, ino: u64, node: Node) -> Result<Attr, Errno> {
     daemon.fuse.live()?;
-    let (uid, gid) = node.tenant().map_or_else(daemon_owner, |tenant| owner(daemon, tenant));
+    let (uid, gid) = owner();
     let (dir, perm, size) = match node {
-        Node::Root => (true, 0o755, 0),
-        Node::Tenant(_) | Node::Cell(_) => (true, 0o700, 0),
-        Node::Volume(cell) => (false, 0o600, volume_size(daemon, cell)?),
+        Node::Root | Node::Tenant(_) | Node::Cell(_) => (true, 0o755, 0),
+        Node::Volume(cell) => (false, 0o644, volume_size(daemon, cell)?),
         // Its bytes are said as it is read, as procfs's are: its size, nothing, so that what
         // reads it reads to its end.
-        Node::Meta(_) => (false, 0o400, 0),
+        Node::Meta(_) => (false, 0o444, 0),
     };
     Ok(Attr { ino, dir, size, perm, uid, gid })
 }
@@ -612,20 +577,10 @@ fn volume_size(daemon: &Arc<Daemon>, cell: CellId) -> Result<u64, Errno> {
     daemon.block_on(daemon.run(async move { cells::logical_capacity(&working, path).await }))
 }
 
-/// Looks `name` up in the directory `parent`, as `caller` asks: its inode and what it is.
-pub(crate) fn lookup(
-    daemon: &Arc<Daemon>,
-    caller: Caller,
-    parent: u64,
-    name: &OsStr,
-) -> Result<Attr, Errno> {
+/// Looks `name` up in the directory `parent`: its inode and what it is.
+pub(crate) fn lookup(daemon: &Arc<Daemon>, parent: u64, name: &OsStr) -> Result<Attr, Errno> {
     daemon.fuse.live()?;
     let parent = daemon.fuse.node(parent)?;
-    if let Some(tenant) = parent.tenant()
-        && !may_enter(daemon, caller, tenant)
-    {
-        return Err(Errno::EACCES);
-    }
     let name = name.to_str().ok_or(Errno::ENOENT)?;
     let node = match parent {
         Node::Root => {
@@ -758,15 +713,10 @@ fn is_disk(daemon: &Daemon, cell: CellId) -> Result<(), Errno> {
     }
 }
 
-/// Opens the directory `ino` for `caller`: a handle on its entries, as they are now.
-pub(crate) fn opendir(daemon: &Arc<Daemon>, caller: Caller, ino: u64) -> Result<u64, Errno> {
+/// Opens the directory `ino`: a handle on its entries, as they are now.
+pub(crate) fn opendir(daemon: &Arc<Daemon>, ino: u64) -> Result<u64, Errno> {
     daemon.fuse.live()?;
     let node = daemon.fuse.node(ino)?;
-    if let Some(tenant) = node.tenant()
-        && !may_enter(daemon, caller, tenant)
-    {
-        return Err(Errno::EACCES);
-    }
     let mut entries = vec![
         DirEntry { ino, dir: true, name: ".".to_owned() },
         DirEntry { ino: ROOT, dir: true, name: "..".to_owned() },
@@ -863,20 +813,10 @@ pub(crate) fn flush(daemon: &Arc<Daemon>, fh: u64) -> Result<(), Errno> {
     }
 }
 
-/// Opens the file `ino` for `caller` to do `access`: its handle.
-pub(crate) fn open(
-    daemon: &Arc<Daemon>,
-    caller: Caller,
-    ino: u64,
-    access: Access,
-) -> Result<u64, Errno> {
+/// Opens the file `ino` to do `access`: its handle.
+pub(crate) fn open(daemon: &Arc<Daemon>, ino: u64, access: Access) -> Result<u64, Errno> {
     daemon.fuse.live()?;
     let node = daemon.fuse.node(ino)?;
-    if let Some(tenant) = node.tenant()
-        && !may_enter(daemon, caller, tenant)
-    {
-        return Err(Errno::EACCES);
-    }
     match node {
         Node::Volume(cell) => open_volume(daemon, cell, access),
         Node::Meta(cell) => match access {

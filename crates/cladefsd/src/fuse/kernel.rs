@@ -3,18 +3,17 @@
 // found in the LICENSE file.
 
 //! cladefs: the kernel's side of the FUSE disk files (`crate::fuse`): Linux's `/dev/fuse`, through
-//! `fuser` (MIT), mounted by `mount(2)` as root, or `fusermount3` otherwise, which then needs
-//! `user_allow_other` in `/etc/fuse.conf`, as every tenant's user reaches the mount
-//! (`allow_other`), each held to its own by the kernel (`default_permissions`). Each request is a
-//! call of `crate::fuse`'s on one of the mount's threads, its answer what it returns.
+//! `fuser` (MIT), mounted by `mount(2)` as root, or `fusermount3` otherwise, the daemon's user's
+//! alone, as a FUSE mount is by default. Each request is a call of `crate::fuse`'s on one of the
+//! mount's threads, its answer what it returns.
 
-use super::{Access, Attr, Caller};
+use super::{Access, Attr};
 use crate::Daemon;
 use cladefs_core::Errno;
 use fuser::{
     FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
     LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SessionACL, WriteFlags,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, WriteFlags,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -40,13 +39,11 @@ pub(crate) fn mount(daemon: &Arc<Daemon>, mountpoint: &Path) -> Result<Session, 
     config.mount_options = vec![
         MountOption::FSName("cladefs".to_owned()),
         MountOption::Subtype("cladefs".to_owned()),
-        MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
         MountOption::NoExec,
         MountOption::NoAtime,
     ];
-    config.acl = SessionACL::All;
     config.n_threads = Some(THREADS);
     config.clone_fd = true;
     let files = Files { daemon: Arc::downgrade(daemon) };
@@ -74,10 +71,6 @@ impl Session {
 /// The daemon's disk files, as the kernel asks for them: the daemon's while it lives.
 struct Files {
     daemon: Weak<Daemon>,
-}
-
-fn caller(req: &Request) -> Caller {
-    Caller { uid: req.uid() }
 }
 
 fn errno(errno: Errno) -> fuser::Errno {
@@ -123,9 +116,9 @@ impl Filesystem for Files {
         Ok(())
     }
 
-    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let looked = self.with(|daemon| {
-            let attr = super::lookup(daemon, caller(req), parent.0, name)?;
+            let attr = super::lookup(daemon, parent.0, name)?;
             Ok(file_attr(daemon, attr))
         });
         match looked {
@@ -178,12 +171,12 @@ impl Filesystem for Files {
         }
     }
 
-    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         let access = match flags.acc_mode() {
             OpenAccMode::O_RDONLY => Access::Read,
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => Access::Write,
         };
-        match self.with(|daemon| super::open(daemon, caller(req), ino.0, access)) {
+        match self.with(|daemon| super::open(daemon, ino.0, access)) {
             // Its bytes never in the host's page cache, which would hold a cell's data outside
             // the daemon's budget; requests on it served at once.
             Ok(fh) => reply.opened(
@@ -270,8 +263,8 @@ impl Filesystem for Files {
         }
     }
 
-    fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.with(|daemon| super::opendir(daemon, caller(req), ino.0)) {
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        match self.with(|daemon| super::opendir(daemon, ino.0)) {
             Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
             Err(err) => reply.error(errno(err)),
         }

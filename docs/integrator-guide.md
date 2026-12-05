@@ -80,12 +80,10 @@ its commits upload as any closed cell's do. The image's size is the cell's: `Res
 whose file is open is refused (`EBUSY`). A punched hole (a loop device's discard, `fstrim`) frees
 its blocks.
 
-Callers name no host path: the mount is one, the daemon's. Tenants are kept apart by user: a
-tenant's directory, and all in it, belongs to the uid and gid its `Grant` gives its socket, mode
-`0700` (a tenant not granted: the daemon's user's), and the kernel checks every access
-(`default_permissions`), as the daemon does each lookup and open. Whoever may connect to a tenant's
-socket may open its files. The mount reaches every user (`allow_other`): run the daemon as root, or
-allow `user_allow_other` in `/etc/fuse.conf` for `fusermount3`.
+Callers name no host path: the mount is one, the daemon's. Tenants are logical here, not users:
+everything in the mount is the daemon's user's, and only that user reaches it, as with any FUSE
+mount by default (no `allow_other`). Loop-mount the files as that user, normally root, as with the
+daemon's control socket.
 
 ## Upgrading the daemon
 

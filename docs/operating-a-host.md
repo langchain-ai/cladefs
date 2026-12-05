@@ -734,7 +734,7 @@ What it sets, and why:
   system call filter or AppArmor profile: one missing a call the daemon makes on a rare path kills
   it, and every VM with it (hotbed question 510). A host whose daemon mounts its FUSE
   disk files (`[fuse].mountpoint`) as a user other than root drops `NoNewPrivileges`, which takes
-  away fusermount3's setuid, and allows `user_allow_other` in `/etc/fuse.conf`.
+  away fusermount3's setuid.
 
 ## Alerts
 
