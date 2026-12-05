@@ -562,8 +562,7 @@ impl<F> Packed<F> {
                 PartBytes::from_box(out)
             }
         };
-        unpacked.put(self.key, bytes.clone());
-        Ok(bytes)
+        Ok(unpacked.put(self.key, bytes))
     }
 }
 
@@ -675,8 +674,8 @@ impl Unpacked {
         self.parts.get_local(key.0, key.1)
     }
 
-    fn put(&self, key: Key, bytes: PartBytes) {
-        self.parts.put_local(key.0, key.1, bytes);
+    fn put(&self, key: Key, bytes: PartBytes) -> PartBytes {
+        self.parts.put_local(key.0, key.1, bytes)
     }
 
     fn take_spare_buf(&self, len: usize) -> Option<Box<[u8]>> {

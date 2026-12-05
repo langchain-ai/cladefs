@@ -2514,13 +2514,14 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 6;
     const WRITES: u64 = 5;
-    let (bucket, faults) = world();
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3), None);
+    let (bucket, faults, objects) = world_of_objects();
+    let (mut nodes, mut roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3), None);
     let handle = madsim::runtime::Handle::current();
     let manager = manager();
-    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let node_ids: Vec<_> = nodes.iter().map(madsim::runtime::NodeHandle::id).collect();
+    let node = |host: usize| handle.get_node(node_ids[host]).unwrap();
     let restart = |host: usize| {
-        let id = nodes[host].id();
+        let id = node_ids[host];
         async move {
             let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..3000));
             madsim::time::sleep(after).await;
@@ -2655,12 +2656,14 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     // refused every migration (a check refusing every prepare, formats never matching) kept the
     // cell on host 1 throughout, and every round above went on as if refused rightly. No draw of
     // the seed's here, so that the rounds above draw as they did.
-    // Board 13812 / 15836 / review 505 #3193: keep `migrate_ephemeral_cell` and
+    // Board 13812 / 15836 / review 505 #3193 / review 506 #3197: keep `migrate_ephemeral_cell` and
     // `hand_over_ephemeral_cell` separate and inspect the actual `tonic::Status` on prepare so
     // only a confirmed tainted-reference refusal (`ENOTSUP` naming an ambiguous DELETE on that
     // host) skips a candidate target; format/bucket `ENOTSUP` or any hand-over failure still fails
-    // immediately. If both other hosts confirmed taint during fault rounds, restart one after
-    // faults have healed so a real post-heal migration + hand-over always completes.
+    // immediately. If both existing peers confirmed taint during fault rounds, boot a genuinely
+    // fresh 4th host (new disk and fresh `ephemeral-incarnation`, never restarting a tainted host
+    // with its old incarnation; board 15942 tracks persisting taint across restarts) so a real
+    // post-heal migration + hand-over to a clean incarnation always completes.
     let source = host as u8 + 1;
     let try_final_migration = |candidate: usize| {
         let peer_addr = peer(candidate as u8 + 1).to_string();
@@ -2708,7 +2711,6 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         })
     };
     let mut final_target = None;
-    let mut tainted_candidates = Vec::new();
     for offset in [1usize, 2usize] {
         let candidate = (host + offset) % 3;
         match try_final_migration(candidate).await.unwrap() {
@@ -2722,7 +2724,6 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
                      key, trying next peer",
                     candidate + 1
                 );
-                tainted_candidates.push(candidate);
             }
             Err(why) => {
                 return Err(format!(
@@ -2736,22 +2737,45 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     let target = match final_target {
         Some(target) => target,
         None => {
-            let candidate = tainted_candidates[0];
-            node_local::kill(nodes[candidate].id()).await;
-            node_local::restart(nodes[candidate].id()).await;
-            match try_final_migration(candidate).await.unwrap() {
-                Ok(true) => candidate,
+            let fresh = nodes.len();
+            let fresh_host = fresh as u8 + 1;
+            let fresh_root = Path::new(ROOTS).join(format!("host{fresh_host}"));
+            let (root_init, bucket_init) = (fresh_root.clone(), bucket.clone());
+            let fresh_node =
+                handle
+                    .create_node()
+                    .name(format!("host{fresh_host}"))
+                    .ip(control(fresh_host).ip())
+                    .restart_on_panic_matching(BOOT_FAILED)
+                    .restart_on_panic_matching(cladefs::cladefsd::EXITS)
+                    .init(move || {
+                        let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
+                        async move {
+                            boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await
+                        }
+                    })
+                    .build();
+            nodes.push(fresh_node);
+            roots.push(fresh_root);
+            handle
+                .get_node(nodes[fresh].id())
+                .unwrap()
+                .spawn(async move {
+                    let _ = guest().await;
+                })
+                .await
+                .unwrap();
+            match try_final_migration(fresh).await.unwrap() {
+                Ok(true) => fresh,
                 Ok(false) => {
                     return Err(format!(
-                        "restarted host {} still reported tainted reference key after faults healed",
-                        candidate + 1
+                        "fresh host {fresh_host} reported tainted reference key after faults healed"
                     ));
                 }
                 Err(why) => {
                     return Err(format!(
-                        "the faults healed, migration from host {source} to restarted host {} \
-                         failed: {why}, {handed} of {tried} hand-overs accepted before",
-                        candidate + 1
+                        "the faults healed, migration from host {source} to fresh host \
+                         {fresh_host} failed: {why}, {handed} of {tried} hand-overs accepted before",
                     ));
                 }
             }
@@ -2765,8 +2789,11 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     let mut read = None;
     for _ in 0..10 {
         let expected = expected.clone();
-        let reading = node(host).spawn(async move {
+        let reading = handle.get_node(nodes[host].id()).unwrap().spawn(async move {
             let guest = guest().await;
+            let incarnation = cladefs::ephemeral_host::host_on(current_daemon().unwrap().host())
+                .unwrap()
+                .incarnation();
             let cell = guest.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
             let inherited = cladefs::ExtentId { cell: parent, sequence: 1 };
             let inherited = guest.read(inherited, 0, 4096).await;
@@ -2775,7 +2802,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
                 let extent = cladefs::ExtentId { cell, sequence };
                 read.push((sequence, guest.read(extent, 0, 4096).await));
             }
-            (cell, inherited, read)
+            (incarnation, cell, inherited, read)
         });
         match reading.await {
             Ok(done) => {
@@ -2790,7 +2817,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         }
     }
     let read = read.expect("the read's host started anew ten times");
-    let (cell, inherited, read) = read;
+    let (target_incarnation, cell, inherited, read) = read;
     assert_eq!(cell, child, "the cell read is the ephemeral one");
     if inherited.ok() != Some(block_of(99, 1)) {
         return Err("the block the cell inherits read otherwise".to_owned());
@@ -2801,16 +2828,36 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         .filter(|(sequence, block)| block.as_ref().ok() != told.get(sequence))
         .map(|(sequence, _)| sequence)
         .collect();
+    // Verify the final target's bucket reference is present in the bucket (review 506 #3197).
+    let expected_ref_suffix = format!(
+        "ephemeral.{}.{}.{}",
+        base32_id::Padded(target_incarnation),
+        base32_id::Padded(0),
+        base32_id::Padded(child),
+    );
+    let has_target_ref = futures::TryStreamExt::try_collect::<Vec<_>>(
+        object_store::ObjectStore::list(&*objects, None),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .any(|meta| meta.location.to_string().ends_with(&expected_ref_suffix));
+    if !has_target_ref {
+        return Err(format!(
+            "final host {} is missing bucket reference ending in {expected_ref_suffix}",
+            host + 1
+        ));
+    }
     // One journal entry of the cell's, its holder's: on each host's own disk, read there.
     let mut noted = Vec::new();
-    for each in 0..3 {
+    for each in 0..nodes.len() {
         let cells = roots[each].join("ephemeral/cells");
         let listed = async move {
             host_fs::may_block(|| {
                 host_fs::read_dir(cells).is_ok_and(|mut found| found.next().is_some())
             })
         };
-        if node(each).spawn(listed).await.unwrap() {
+        if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
             noted.push(each);
         }
     }

@@ -1546,8 +1546,21 @@ impl HostFetcher {
         offset: u64,
         len: u64,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Failure>> + Send + use<> {
-        let chunks = self.read_chunks(extent, location, offset, len);
-        async move { Ok(chunks.await?.to_vec()) }
+        let parts = self.parts.clone();
+        let hydrator = self.hydrator.clone();
+        let parent = bucket_cell::trace::Parent::current();
+        let reading = parent.around(async move {
+            let read = parts.read_sourced(extent, &location, offset, len, Priority::Demand).await?;
+            if read.bucket_bytes > 0
+                && let Some((hydrator, origin, own_cell)) = hydrator
+                && own_cell != Some(extent.cell)
+            {
+                hydrator.record_bucket_miss(origin, &location.key, read.bucket_bytes);
+            }
+            Ok(read.bytes)
+        });
+        let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
+        async move { unconstrained(read).await.map_err(|err| Failure::local(err, "fetching"))? }
     }
 
     /// Zero-copy counterpart to [`HostFetcher::read`] returning [`fetch::ReadChunks`] backed
@@ -1593,8 +1606,13 @@ impl HostFetcher {
         offset: u64,
         len: u64,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, Failure>> + Send + use<> {
-        let chunks = self.read_local_cached_chunks(extent, location, offset, len);
-        async move { Ok(chunks.await?.map(|chunks| chunks.to_vec())) }
+        let parts = self.parts.clone();
+        let parent = bucket_cell::trace::Parent::current();
+        let reading = parent.around(async move {
+            parts.read_local_cached(extent, &location, offset, len).await.map_err(Failure::from)
+        });
+        let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
+        async move { unconstrained(read).await.map_err(|err| Failure::local(err, "fetching"))? }
     }
 
     /// Zero-copy counterpart to [`HostFetcher::read_local_cached`] returning

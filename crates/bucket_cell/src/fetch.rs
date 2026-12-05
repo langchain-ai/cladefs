@@ -1396,10 +1396,12 @@ impl std::ops::Deref for PartBytes {
 enum Fetched {
     /// Stored bytes paired with the `extent_frame::Stored` descriptor whose CRC was verified when
     /// these bytes were admitted, so callers never skip CRC verification against a different tail
-    /// (review 492 #3096).
+    /// (review 492 #3096). `as_is_lease` ensures coalesced `as_is()` readers promoting this shared
+    /// `Arc<[u8]>` into [`PartBytes`] attach at most one [`PartLease`] (review 506 #3198).
     Stored {
         bytes: Arc<[u8]>,
         verified: extent_frame::Stored,
+        as_is_lease: Arc<std::sync::OnceLock<Arc<PartLease>>>,
     },
     Unpacked(PartBytes),
 }
@@ -1481,18 +1483,106 @@ impl PartMemory {
         }
     }
 
+    /// Charges `plain` once, optionally inserts a clone into `kept` if `insert_at_gen` matches the
+    /// current `forget_gen`, trims resident entries to `limit`, updates `peak`, and returns the
+    /// leased [`PartBytes`] (review 506 #3198/#3199).
+    fn admit_bucket_unpacked(
+        &self,
+        key: &str,
+        part: u64,
+        mut plain: PartBytes,
+        insert_at_gen: Option<u64>,
+    ) -> PartBytes {
+        self.charge(&mut plain);
+        let mut kept = self.kept.lock().unwrap();
+        if let Some(expected_gen) = insert_at_gen
+            && kept.forget_gen == expected_gen
+        {
+            kept.insert(PartKey::Bucket(Arc::from(key), part), Fetched::Unpacked(plain.clone()));
+        }
+        let limit = kept.limit;
+        self.evict_locked(&mut kept, limit);
+        let total = self.total_bytes(&kept);
+        kept.peak = kept.peak.max(total);
+        plain
+    }
+
+    /// Atomically promotes a shared [`Fetched::Stored`] `Arc<[u8]>` into a leased [`PartBytes`]
+    /// for `as_is()` readers, initializing `as_is_lease` at most once and replacing/removing any
+    /// matching resident `Fetched::Stored` entry under the `kept` lock so the same backing buffer
+    /// is never double-charged across coalesced readers or across `stored_bytes` + `live_unpacked`
+    /// (review 506 #3198).
+    fn promote_stored_as_is(
+        &self,
+        key: &str,
+        part: u64,
+        bytes: Arc<[u8]>,
+        as_is_lease: &Arc<std::sync::OnceLock<Arc<PartLease>>>,
+        insert_at_gen: Option<u64>,
+    ) -> PartBytes {
+        let mut kept = self.kept.lock().unwrap();
+        let held = bytes.len() as u64;
+        let lease = if held > 0 {
+            Some(
+                as_is_lease
+                    .get_or_init(|| {
+                        self.live_unpacked.fetch_add(held, std::sync::atomic::Ordering::AcqRel);
+                        Arc::new(PartLease {
+                            counter: Arc::clone(&self.live_unpacked),
+                            bytes: held,
+                        })
+                    })
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let plain = PartBytes { bytes: PartBacking::Slice(bytes), held, lease };
+        let id = PartKey::Bucket(Arc::from(key), part);
+        if let Some(expected_gen) = insert_at_gen
+            && kept.forget_gen == expected_gen
+        {
+            kept.insert(id, Fetched::Unpacked(plain.clone()));
+        } else if matches!(
+            kept.parts.peek(&id),
+            Some(Fetched::Stored { as_is_lease: existing, .. }) if Arc::ptr_eq(existing, as_is_lease)
+        ) && let Some(dropped) = kept.parts.remove(&id)
+        {
+            kept.remove_size(&id, &dropped);
+        }
+        let limit = kept.limit;
+        self.evict_locked(&mut kept, limit);
+        let total = self.total_bytes(&kept);
+        kept.peak = kept.peak.max(total);
+        plain
+    }
+
     /// Wraps `plain[range]` as a [`PartSlice`] accounted against this [`PartMemory`], copying
     /// small subranges (`< 1/4` of a `> 64 KiB` part) into a right-sized buffer so tiny reads
-    /// never pin an entire 1 MiB backing buffer (review 505 #3194).
+    /// never pin an entire 1 MiB backing buffer (review 505 #3194). Drops the temporary full-part
+    /// handle before charging and trimming resident entries to `limit` (review 506 #3199).
     fn slice_part(&self, mut plain: PartBytes, range: Range<usize>) -> PartSlice {
         let slice_len = range.end.saturating_sub(range.start);
         if plain.len() > 64 * 1024 && slice_len < plain.len() / 4 {
             let mut small = PartBytes::from_box(plain[range].to_vec().into_boxed_slice());
+            drop(plain);
             self.charge(&mut small);
+            let mut kept = self.kept.lock().unwrap();
+            let limit = kept.limit;
+            self.evict_locked(&mut kept, limit);
+            let total = self.total_bytes(&kept);
+            kept.peak = kept.peak.max(total);
             let len = small.len();
             return PartSlice::new(small, 0..len);
         }
-        self.charge(&mut plain);
+        if plain.lease.is_none() && plain.held > 0 {
+            self.charge(&mut plain);
+            let mut kept = self.kept.lock().unwrap();
+            let limit = kept.limit;
+            self.evict_locked(&mut kept, limit);
+            let total = self.total_bytes(&kept);
+            kept.peak = kept.peak.max(total);
+        }
         PartSlice::new(plain, range)
     }
 
@@ -1598,15 +1688,18 @@ impl PartMemory {
         }
     }
 
-    /// Inserts a local framed file's unpacked part.
-    pub fn put_local(&self, file: u64, part: u64, mut bytes: PartBytes) {
+    /// Inserts a local framed file's unpacked part, charging the allocation before cloning it
+    /// into the cache so the returned [`PartBytes`] keeps the lease even if the cache immediately
+    /// evicts it under a zero-byte limit (review 506 #3198).
+    pub fn put_local(&self, file: u64, part: u64, mut bytes: PartBytes) -> PartBytes {
         self.charge(&mut bytes);
         let mut kept = self.kept.lock().unwrap();
-        kept.insert(PartKey::Local(file, part), Fetched::Unpacked(bytes));
+        kept.insert(PartKey::Local(file, part), Fetched::Unpacked(bytes.clone()));
         let limit = kept.limit;
         self.evict_locked(&mut kept, limit);
         let total = self.total_bytes(&kept);
         kept.peak = kept.peak.max(total);
+        bytes
     }
 
     /// Drops all unpacked parts belonging to local framed file opening `file`.
@@ -1633,10 +1726,22 @@ impl PartMemory {
         part: u64,
         expected: extent_frame::Stored,
     ) -> Option<Arc<[u8]>> {
+        match self.get_bucket_stored_entry(key, part, expected) {
+            Some(Fetched::Stored { bytes, .. }) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn get_bucket_stored_entry(
+        &self,
+        key: &str,
+        part: u64,
+        expected: extent_frame::Stored,
+    ) -> Option<Fetched> {
         let mut kept = self.kept.lock().unwrap();
         match kept.parts.get(&PartKey::Bucket(Arc::from(key), part)) {
-            Some(Fetched::Stored { bytes, verified }) if *verified == expected => {
-                Some(bytes.clone())
+            Some(entry @ Fetched::Stored { verified, .. }) if *verified == expected => {
+                Some(entry.clone())
             }
             _ => None,
         }
@@ -1932,7 +2037,7 @@ impl<B: Bucket> Fetcher<B> {
         len: u64,
         priority: Priority,
     ) -> Result<Vec<u8>, Error> {
-        Ok(self.read_sourced_chunks(extent, location, offset, len, priority).await?.chunks.to_vec())
+        Ok(self.read_sourced(extent, location, offset, len, priority).await?.bytes)
     }
 
     /// Zero-copy counterpart to [`Fetcher::read`] returning [`ReadChunks`] backed directly by
@@ -1949,7 +2054,8 @@ impl<B: Bucket> Fetcher<B> {
     }
 
     /// Reads up to `len.min(dst.len() as u64)` bytes directly into `dst` without allocating an
-    /// intermediate output `Vec<u8>`, returning the number of bytes written (board 15886).
+    /// intermediate output `Vec<u8>` or temporary small-slice buffer, returning the number of
+    /// bytes written (board 15886, review 506 #3201).
     pub async fn read_into(
         &self,
         extent: ExtentId,
@@ -1960,13 +2066,35 @@ impl<B: Bucket> Fetcher<B> {
         dst: &mut [u8],
     ) -> Result<usize, Error> {
         let bounded = len.min(dst.len() as u64);
-        let chunks = self.read_chunks(extent, location, offset, bounded, priority).await?;
-        Ok(chunks.copy_into(dst))
+        let range = offset..offset.saturating_add(bounded);
+        self.located(extent, location, range, priority, |key, tail, range| async move {
+            if priority == Priority::Demand && !range.is_empty() {
+                self.read_ahead(&key, range.start / PART, (range.end - 1) / PART);
+            }
+            Ok(self
+                .data_sourced_with(
+                    &key,
+                    &tail,
+                    range,
+                    priority,
+                    |_, _| 0usize,
+                    |written, part, slice| {
+                        let n = slice.len();
+                        dst[*written..*written + n].copy_from_slice(&part[slice]);
+                        *written += n;
+                    },
+                )
+                .await?
+                .map(|(written, _, _, _)| written))
+        })
+        .await
     }
 
     /// Like [`Fetcher::read`], also returning how many uncompressed bytes of constituent parts
     /// missed all local/peer caches and were fetched from `Source::Bucket`, unconditionally
-    /// regardless of whether OTel tracing is enabled (board 15562).
+    /// regardless of whether OTel tracing is enabled (board 15562). Copies directly from each
+    /// part into the owned `Vec<u8>` without creating escaping `PartSlice` handles or temporary
+    /// small-slice buffers (review 506 #3201).
     pub async fn read_sourced(
         &self,
         extent: ExtentId,
@@ -1975,12 +2103,24 @@ impl<B: Bucket> Fetcher<B> {
         len: u64,
         priority: Priority,
     ) -> Result<ReadBytes, Error> {
-        let read = self.read_sourced_chunks(extent, location, offset, len, priority).await?;
-        Ok(ReadBytes {
-            bytes: read.chunks.to_vec(),
-            bucket_bytes: read.bucket_bytes,
-            source: read.source,
+        let range = offset..offset.saturating_add(len);
+        self.located(extent, location, range, priority, |key, tail, range| async move {
+            if priority == Priority::Demand && !range.is_empty() {
+                self.read_ahead(&key, range.start / PART, (range.end - 1) / PART);
+            }
+            Ok(self
+                .data_sourced_with(
+                    &key,
+                    &tail,
+                    range,
+                    priority,
+                    |total_len, _| Vec::with_capacity(total_len),
+                    |bytes, part, slice| bytes.extend_from_slice(&part[slice]),
+                )
+                .await?
+                .map(|(bytes, bucket_bytes, source, _)| ReadBytes { bytes, bucket_bytes, source }))
         })
+        .await
     }
 
     /// Zero-copy counterpart to [`Fetcher::read_sourced`] returning [`ReadSourcedChunks`]
@@ -2173,18 +2313,25 @@ impl<B: Bucket> Fetcher<B> {
                     opened_part.check_open()?;
                     plain
                 }
-                LocalPart::Memory(Fetched::Stored { bytes: stored, verified }) => {
+                LocalPart::Memory(Fetched::Stored { bytes: stored, verified, as_is_lease }) => {
                     if opened_part.is_unchecked() {
                         return Ok(None);
                     }
                     let crc_verified = verified == opened_part.stored;
-                    let mut plain = if opened_part.as_is() {
+                    let insert_gen = self.shared.cache.is_some().then_some(forget_gen);
+                    if opened_part.as_is() {
                         if !crc_verified {
                             opened_part.stored.check(&stored).map_err(|err| {
                                 Error::Corrupt(format!("part {number} of {key}: {err}"))
                             })?;
                         }
-                        PartBytes::from_arc(stored)
+                        self.shared.memory.recent.promote_stored_as_is(
+                            key,
+                            number,
+                            stored,
+                            &as_is_lease,
+                            insert_gen,
+                        )
                     } else {
                         let out_len = opened_part.len() as usize;
                         let mut out = self
@@ -2198,7 +2345,7 @@ impl<B: Bucket> Fetcher<B> {
                         } else {
                             opened_part.unpack_copy_into(&stored, &mut out)
                         };
-                        match unpacked {
+                        let plain = match unpacked {
                             Ok(()) => {
                                 if opened_part.stored.encoding == extent_frame::Encoding::Zstd {
                                     UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2211,37 +2358,25 @@ impl<B: Bucket> Fetcher<B> {
                                 )));
                             }
                             Err(err) => return Err(Error::from(err)),
-                        }
-                    };
-                    self.shared.memory.recent.charge(&mut plain);
-                    if self.shared.cache.is_some() {
-                        self.shared.memory.recent.put_bucket_at_gen(
-                            key,
-                            number,
-                            Fetched::Unpacked(plain.clone()),
-                            forget_gen,
-                        );
+                        };
+                        self.shared
+                            .memory
+                            .recent
+                            .admit_bucket_unpacked(key, number, plain, insert_gen)
                     }
-                    plain
                 }
-                LocalPart::DiskUnpacked(mut plain) => {
-                    self.shared.memory.recent.charge(&mut plain);
-                    if self.shared.cache.is_some() {
-                        self.shared.memory.recent.put_bucket_at_gen(
-                            key,
-                            number,
-                            Fetched::Unpacked(plain.clone()),
-                            forget_gen,
-                        );
-                    }
-                    plain
-                }
+                LocalPart::DiskUnpacked(plain) => self.shared.memory.recent.admit_bucket_unpacked(
+                    key,
+                    number,
+                    plain,
+                    self.shared.cache.is_some().then_some(forget_gen),
+                ),
                 // Review 491 #3092 & review 492 #3096: unpack owned `PartCache` `Vec<u8>` in place
                 // without copying into `Arc<[u8]>` first, skipping CRC only when the cache's
                 // verified `Stored` descriptor matches `opened_part.stored`.
                 LocalPart::Disk(cached_stored, stored) => {
                     let crc_verified = cached_stored == opened_part.stored;
-                    let mut plain = if opened_part.as_is() {
+                    let plain = if opened_part.as_is() {
                         if !crc_verified && let Err(err) = opened_part.stored.check(&stored) {
                             self.shared.forget_kept(key, number);
                             return Err(Error::Corrupt(format!("part {number} of {key}: {err}")));
@@ -2267,16 +2402,12 @@ impl<B: Bucket> Fetcher<B> {
                             Err(err) => return Err(Error::from(err)),
                         }
                     };
-                    self.shared.memory.recent.charge(&mut plain);
-                    if self.shared.cache.is_some() {
-                        self.shared.memory.recent.put_bucket_at_gen(
-                            key,
-                            number,
-                            Fetched::Unpacked(plain.clone()),
-                            forget_gen,
-                        );
-                    }
-                    plain
+                    self.shared.memory.recent.admit_bucket_unpacked(
+                        key,
+                        number,
+                        plain,
+                        self.shared.cache.is_some().then_some(forget_gen),
+                    )
                 }
             };
             let at_pos = start + written;
@@ -2686,6 +2817,41 @@ impl<B: Bucket> Fetcher<B> {
         range: Range<u64>,
         priority: Priority,
     ) -> Result<FoundSourced, Error> {
+        Ok(
+            match self
+                .data_sourced_with(
+                    key,
+                    tail,
+                    range,
+                    priority,
+                    |_, part_count| Vec::with_capacity(part_count),
+                    |slices, part, slice| {
+                        slices.push(self.shared.memory.recent.slice_part(part, slice));
+                    },
+                )
+                .await?
+            {
+                Some((slices, bucket_bytes, source, written)) => {
+                    FoundSourced::Chunks(ReadSourcedChunks {
+                        chunks: ReadChunks::from_slices(slices, written),
+                        bucket_bytes,
+                        source,
+                    })
+                }
+                None => FoundSourced::Gone,
+            },
+        )
+    }
+
+    async fn data_sourced_with<Acc>(
+        &self,
+        key: &str,
+        tail: &Arc<Tail>,
+        range: Range<u64>,
+        priority: Priority,
+        init: impl FnOnce(usize, usize) -> Acc,
+        mut on_slice: impl FnMut(&mut Acc, PartBytes, Range<usize>),
+    ) -> Result<Option<(Acc, u64, Option<Source>, usize)>, Error> {
         if range.start > range.end || range.end > tail.parts().frame.data_len {
             return Err(Error::Corrupt(format!("{range:?} past the end of {key}")));
         }
@@ -2693,12 +2859,12 @@ impl<B: Bucket> Fetcher<B> {
         let forget_gen = self.shared.memory.recent.forget_gen();
         let opened = tail.opened(&self.shared.memory.keys, key)?;
         let numbers = tail.parts().frame.parts_of(range.clone());
+        let part_count = usize::try_from(numbers.end.saturating_sub(numbers.start)).unwrap_or(0);
         let parts = numbers.clone().map(|part| self.part_counted(key, part, tail, priority));
         let parts = futures::future::try_join_all(parts).await?;
         let Range { start, end } = range;
-        let mut slices = Vec::with_capacity(
-            usize::try_from(numbers.end.saturating_sub(numbers.start)).unwrap_or(0),
-        );
+        let total_len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+        let mut acc = init(total_len, part_count);
         let mut written = 0u64;
         let mut bucket_bytes = 0u64;
         let mut farthest: Option<Source> = None;
@@ -2709,15 +2875,22 @@ impl<B: Bucket> Fetcher<B> {
                     opened_part.check_open()?;
                     (plain, source)
                 }
-                FetchedPart::Data(Fetched::Stored { bytes, verified }, source) => {
+                FetchedPart::Data(Fetched::Stored { bytes, verified, as_is_lease }, source) => {
                     let crc_verified = verified == opened_part.stored;
-                    let mut plain = if opened_part.as_is() {
+                    let insert_gen = self.shared.cache.is_some().then_some(forget_gen);
+                    let plain = if opened_part.as_is() {
                         if !crc_verified {
                             opened_part.stored.check(&bytes).map_err(|err| {
                                 Error::Corrupt(format!("part {number} of {key}: {err}"))
                             })?;
                         }
-                        PartBytes::from_arc(bytes)
+                        self.shared.memory.recent.promote_stored_as_is(
+                            key,
+                            number,
+                            bytes,
+                            &as_is_lease,
+                            insert_gen,
+                        )
                     } else {
                         let len = opened_part.len() as usize;
                         let mut out = self
@@ -2731,7 +2904,7 @@ impl<B: Bucket> Fetcher<B> {
                         } else {
                             opened_part.unpack_copy_into(&bytes, &mut out)
                         };
-                        match unpacked {
+                        let plain = match unpacked {
                             Ok(()) => {
                                 if opened_part.stored.encoding == extent_frame::Encoding::Zstd {
                                     UNPACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2744,20 +2917,15 @@ impl<B: Bucket> Fetcher<B> {
                                 )));
                             }
                             Err(err) => return Err(Error::from(err)),
-                        }
+                        };
+                        self.shared
+                            .memory
+                            .recent
+                            .admit_bucket_unpacked(key, number, plain, insert_gen)
                     };
-                    self.shared.memory.recent.charge(&mut plain);
-                    if self.shared.cache.is_some() {
-                        self.shared.memory.recent.put_bucket_at_gen(
-                            key,
-                            number,
-                            Fetched::Unpacked(plain.clone()),
-                            forget_gen,
-                        );
-                    }
                     (plain, source)
                 }
-                FetchedPart::Gone => return Ok(FoundSourced::Gone),
+                FetchedPart::Gone => return Ok(None),
             };
             farthest = Some(farthest.map_or(source, |prev| prev.max(source)));
             // Charge each fetched bucket part once (to the flight leader) so N coalesced waiters
@@ -2769,15 +2937,11 @@ impl<B: Bucket> Fetcher<B> {
             let from = ((at % PART) as usize).min(part.len());
             let to = (from + (end - at) as usize).min(part.len());
             if from < to {
-                slices.push(self.shared.memory.recent.slice_part(part, from..to));
+                on_slice(&mut acc, part, from..to);
                 written += (to - from) as u64;
             }
         }
-        Ok(FoundSourced::Chunks(ReadSourcedChunks {
-            chunks: ReadChunks::from_slices(slices, written as usize),
-            bucket_bytes,
-            source: farthest,
-        }))
+        Ok(Some((acc, bucket_bytes, farthest, written as usize)))
     }
 
     /// Reads ahead of a read of parts `first..=last` of the object at `key`: the part after them,
@@ -3296,8 +3460,7 @@ impl<B: Bucket> Fetching<B> {
                 (w.priority, w.need_stored, w.want_unpacked)
             });
         let cached = if initial_need_stored {
-            self.recent_stored(key, part, stored)
-                .map(|bytes| Fetched::Stored { bytes, verified: stored })
+            self.recent_stored_entry(key, part, stored)
         } else {
             self.recent_part(key, part)
         };
@@ -3336,17 +3499,13 @@ impl<B: Bucket> Fetching<B> {
                             .get(&id)
                             .map_or(initial_priority, |w| w.priority);
                         self.memory.found_part(Source::PartCache, stored.len, priority);
-                        let mut fetched = Fetched::Unpacked(plain);
-                        self.memory.recent.charge_fetched(&mut fetched);
-                        if self.cache.is_some() {
-                            self.memory.recent.put_bucket_at_gen(
-                                key,
-                                part,
-                                fetched.clone(),
-                                forget_gen,
-                            );
-                        }
-                        return Ok(FetchedPart::Data(fetched, Source::PartCache));
+                        let plain = self.memory.recent.admit_bucket_unpacked(
+                            key,
+                            part,
+                            plain,
+                            self.cache.is_some().then_some(forget_gen),
+                        );
+                        return Ok(FetchedPart::Data(Fetched::Unpacked(plain), Source::PartCache));
                     }
                     Some(Err(extent_frame::Error::Corrupt(err))) => {
                         log::warn!(
@@ -3388,17 +3547,16 @@ impl<B: Bucket> Fetching<B> {
                                 .get(&id)
                                 .map_or(initial_priority, |w| w.priority);
                             self.memory.found_part(Source::PartCache, stored.len, priority);
-                            let mut fetched = Fetched::Unpacked(plain);
-                            self.memory.recent.charge_fetched(&mut fetched);
-                            if self.cache.is_some() {
-                                self.memory.recent.put_bucket_at_gen(
-                                    key,
-                                    part,
-                                    fetched.clone(),
-                                    forget_gen,
-                                );
-                            }
-                            return Ok(FetchedPart::Data(fetched, Source::PartCache));
+                            let plain = self.memory.recent.admit_bucket_unpacked(
+                                key,
+                                part,
+                                plain,
+                                self.cache.is_some().then_some(forget_gen),
+                            );
+                            return Ok(FetchedPart::Data(
+                                Fetched::Unpacked(plain),
+                                Source::PartCache,
+                            ));
                         }
                         Ok(AuthenticatedCached::Stored(bytes)) => {
                             let priority = self
@@ -3543,12 +3701,13 @@ impl<B: Bucket> Fetching<B> {
             });
         if want_unpacked_now && !need_stored_now {
             if let Some(plain) = pre_unpacked {
-                let mut fetched = Fetched::Unpacked(plain);
-                self.memory.recent.charge_fetched(&mut fetched);
-                if self.cache.is_some() {
-                    self.memory.recent.put_bucket_at_gen(key, part, fetched.clone(), forget_gen);
-                }
-                return Ok(FetchedPart::Data(fetched, source));
+                let plain = self.memory.recent.admit_bucket_unpacked(
+                    key,
+                    part,
+                    plain,
+                    self.cache.is_some().then_some(forget_gen),
+                );
+                return Ok(FetchedPart::Data(Fetched::Unpacked(plain), source));
             }
             match tail.opened(&self.memory.keys, key) {
                 Ok(opened_parts) => {
@@ -3556,24 +3715,24 @@ impl<B: Bucket> Fetching<B> {
                     if !opened_part.as_is() && opened_part.check_open().is_ok() {
                         let plain =
                             unpack_owned(&opened_part, key, part, bytes, &self.memory.recent)?;
-                        let mut fetched = Fetched::Unpacked(plain);
-                        self.memory.recent.charge_fetched(&mut fetched);
-                        if self.cache.is_some() {
-                            self.memory.recent.put_bucket_at_gen(
-                                key,
-                                part,
-                                fetched.clone(),
-                                forget_gen,
-                            );
-                        }
-                        return Ok(FetchedPart::Data(fetched, source));
+                        let plain = self.memory.recent.admit_bucket_unpacked(
+                            key,
+                            part,
+                            plain,
+                            self.cache.is_some().then_some(forget_gen),
+                        );
+                        return Ok(FetchedPart::Data(Fetched::Unpacked(plain), source));
                     }
                 }
                 Err(Error::NoKey(_)) => {}
                 Err(err) => return Err(err),
             }
         }
-        let fetched = Fetched::Stored { bytes: bytes.into(), verified: stored };
+        let fetched = Fetched::Stored {
+            bytes: bytes.into(),
+            verified: stored,
+            as_is_lease: Arc::new(std::sync::OnceLock::new()),
+        };
         if self.cache.is_some() && keep_in_memory {
             let recent = &self.memory.recent;
             if need_stored_now {
@@ -3870,6 +4029,16 @@ impl<B: Bucket> Fetching<B> {
     ) -> Option<Arc<[u8]>> {
         self.cache.as_ref()?;
         self.memory.recent.get_bucket_stored(key, part, expected)
+    }
+
+    fn recent_stored_entry(
+        &self,
+        key: &str,
+        part: u64,
+        expected: extent_frame::Stored,
+    ) -> Option<Fetched> {
+        self.cache.as_ref()?;
+        self.memory.recent.get_bucket_stored_entry(key, part, expected)
     }
 
     /// What `io` does with the files of its cache, if it keeps one: as a task that blocks may,
@@ -7144,5 +7313,75 @@ mod tests {
             "expected Corrupt on stale Fetched::Stored after tail replacement, got {:?}",
             reads.result(r)
         );
+    }
+
+    /// Review 506 #3198: two coalesced unencrypted (`as_is()`) raw reads sharing one
+    /// `Fetched::Stored` flight must share a single `PartLease` so `PartMemory::bytes()` never
+    /// double-charges the same underlying `Arc<[u8]>`.
+    #[test]
+    fn coalesced_as_is_reads_share_single_part_lease() {
+        let mut raw = vec![0u8; PART as usize];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 56) as u8;
+        }
+        let contents = layout::Contents { extents: vec![(EXTENT, 0, PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj = extent_frame::framed_keyed(
+            &raw,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Authenticated),
+        );
+        let parts = extent_frame::Parts::of(&obj, &extent_frame::NoKeys).unwrap();
+        assert_eq!(parts.stored[0].encoding, extent_frame::Encoding::Raw);
+
+        let bucket = holding(obj);
+        let pm = PartMemory::new(4 * PART);
+        let mem = Memory::with_parts(pm.clone());
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), None);
+
+        // Two concurrent full-part `read_chunks` calls on the same unencrypted raw part share one
+        // `Fetched::Stored` flight; both hold the same `Arc<[u8]>` and must share one `PartLease`.
+        use std::task::{Context, Poll, Waker};
+        let loc = location(PART);
+        let mut f1 = Box::pin(fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+        let mut f2 = Box::pin(fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+        let mut r1 = None;
+        let mut r2 = None;
+        while r1.is_none() || r2.is_none() {
+            let mut cx = Context::from_waker(Waker::noop());
+            if r1.is_none()
+                && let Poll::Ready(res) = f1.as_mut().poll(&mut cx)
+            {
+                r1 = Some(res.unwrap());
+            }
+            if r2.is_none()
+                && let Poll::Ready(res) = f2.as_mut().poll(&mut cx)
+            {
+                r2 = Some(res.unwrap());
+            }
+            if bucket.waiting() > 0 {
+                bucket.complete(0, Fault::None);
+            }
+        }
+        let c1 = r1.unwrap();
+        let c2 = r2.unwrap();
+        assert_eq!(c1, raw);
+        assert_eq!(c2, raw);
+        assert_eq!(
+            pm.bytes(),
+            PART,
+            "coalesced as_is() reads sharing one Arc<[u8]> must charge PART once, got {}",
+            pm.bytes()
+        );
+        drop(c1);
+        assert_eq!(pm.bytes(), PART, "second reader still holds the backing buffer");
+        drop(c2);
+        assert_eq!(pm.bytes(), 0, "dropping last reader must release the single lease");
     }
 }

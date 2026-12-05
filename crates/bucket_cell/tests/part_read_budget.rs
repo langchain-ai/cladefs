@@ -594,6 +594,30 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 alloc_hot
             );
 
+            // Review 506 #3201: partial `read_into` (4 KiB from a resident 1 MiB part) must copy
+            // straight into the caller's destination buffer without allocating a temporary 4 KiB
+            // small-slice buffer.
+            if mode == "cold-default-read-into" {
+                let mut small_dst = [0u8; 4096];
+                let ((), alloc_partial_into) = measure_allocs(|| {
+                    rt.block_on(async {
+                        let n = cold_fetcher
+                            .read_into(ext, loc, start_off, 4096, Priority::Demand, &mut small_dst)
+                            .await
+                            .unwrap();
+                        assert_eq!(n, 4096);
+                        assert_eq!(
+                            &small_dst[..],
+                            &expected[start_off as usize..start_off as usize + 4096]
+                        );
+                    });
+                });
+                assert!(
+                    alloc_partial_into < 4096,
+                    "{label} hot 4 KiB read_into allocated {alloc_partial_into} bytes (expected < 4 KiB)"
+                );
+            }
+
             // Review 505 #3194: holding full-part `ReadChunks` across `evict_to(0)` must keep
             // `PartMemory::bytes()` charging the live backing buffers until the handles drop,
             // while holding 4 KiB subrange `ReadChunks` from all 8 parts must copy only the small
@@ -639,6 +663,55 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 );
                 drop(held_small);
                 assert_eq!(cold_mem.recent_bytes(), 0);
+
+                // Review 506 #3199: taking a small 4 KiB `ReadChunks` slice on a full 2-part
+                // `PartMemory` hit must trim an unpinned resident part so `bytes()` stays within
+                // the cache limit rather than exceeding 2 MiB while entries remain evictable.
+                let two_parts = PartMemory::new(2 * PART);
+                let two_mem = Memory::with_parts(two_parts.clone());
+                let _two_hold = two_mem.keys().hold(ring.clone());
+                let two_fetcher = Fetcher::new(
+                    bucket.clone(),
+                    Budget::new(limits),
+                    two_mem.clone(),
+                    Some(cold_cache.clone()),
+                );
+                rt.block_on(async {
+                    let _ = two_fetcher
+                        .read_chunks(ext, loc, 0, 2 * PART, Priority::Demand)
+                        .await
+                        .unwrap();
+                    assert_eq!(two_parts.bytes(), 2 * PART);
+                    let small = two_fetcher
+                        .read_chunks(ext, loc, PART, 4096, Priority::Demand)
+                        .await
+                        .unwrap();
+                    assert_eq!(small, &expected[PART as usize..PART as usize + 4096]);
+                    assert!(
+                        two_parts.bytes() <= 2 * PART,
+                        "{label} small-slice hit exceeded 2-part limit: {}",
+                        two_parts.bytes()
+                    );
+                    assert_eq!(two_parts.bytes(), PART + 4096);
+                    drop(small);
+                    assert_eq!(two_parts.bytes(), PART);
+                });
+
+                // Review 506 #3198: `put_local` on a zero-byte `PartMemory` must still attach a
+                // `PartLease` to the returned handle so `bytes()` charges the live buffer until
+                // the caller drops it.
+                let zero_parts = PartMemory::new(0);
+                let held_local = zero_parts.put_local(
+                    1,
+                    0,
+                    bucket_cell::fetch::PartBytes::from_box(
+                        vec![7u8; PART as usize].into_boxed_slice(),
+                    ),
+                );
+                assert_eq!(zero_parts.bytes(), PART);
+                assert!(zero_parts.peak() >= PART);
+                drop(held_local);
+                assert_eq!(zero_parts.bytes(), 0);
             }
         }
     }
