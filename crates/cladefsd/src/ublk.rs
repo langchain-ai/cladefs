@@ -113,9 +113,6 @@ mod sys {
 
     pub const U_CMD_GET_DEV_INFO: u32 = ioc(READ, 0x02, CTRL);
     pub const U_CMD_ADD_DEV: u32 = ioc(READ | WRITE, 0x04, CTRL);
-    /// Deletes a device, then waits for its last reference to go: only a device never started,
-    /// which nothing has open, by this daemon ([`super::probe`]).
-    pub const U_CMD_DEL_DEV: u32 = ioc(READ | WRITE, 0x05, CTRL);
     pub const U_CMD_START_DEV: u32 = ioc(READ | WRITE, 0x06, CTRL);
     pub const U_CMD_STOP_DEV: u32 = ioc(READ | WRITE, 0x07, CTRL);
     pub const U_CMD_SET_PARAMS: u32 = ioc(READ | WRITE, 0x08, CTRL);
@@ -250,6 +247,48 @@ mod sys {
     const _: () = assert!(size_of::<Params>() == 40);
 }
 
+/// Minimum Linux kernel `(major, minor)` that dispatches `UBLK_U_CMD_DEL_DEV_ASYNC`
+/// (stock 6.9 and 6.10 answer `ENOTSUPP`, and their synchronous `DEL_DEV` waits on IDR freedom,
+/// which a co-resident ublk service reusing the ID can keep false indefinitely; board 15973).
+const MIN_ASYNC_DELETE_KERNEL: (u32, u32) = (6, 11);
+
+/// Parses the leading `major.minor` pair from a Linux `utsname.release` string (e.g.
+/// `"6.11.0-generic"` or `"6.9-rc1"` -> `Some((6, 11))` / `Some((6, 9))`).
+fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_part = parts.next()?;
+    let minor_digits = minor_part.split(|c: char| !c.is_ascii_digit()).next()?;
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// The running host Linux kernel `(major, minor)` from `uname(2)`, if parseable.
+fn host_kernel_release() -> Option<(u32, u32)> {
+    // SAFETY: `libc::utsname` is a plain C struct of byte arrays; zero-initializing it is valid
+    // and `libc::uname` populates NUL-terminated strings on success.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` is a valid mutable pointer to `libc::utsname`.
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return None;
+    }
+    // SAFETY: `libc::uname` NUL-terminates `uts.release` when it returns 0.
+    let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+    parse_kernel_release(release.to_str().ok()?)
+}
+
+/// The queues of the devices this backend started, and whether drain has already stopped reads.
+#[derive(Default)]
+struct Serving {
+    queues: Vec<std::sync::Weak<Shared>>,
+    /// Set by [`Ublk::stop_reads`] during drain so any queue that finishes starting after the
+    /// pass stops its reads immediately on registration (board 15972).
+    stopped: bool,
+}
+
 /// The host's [`mounted::Backend`]: Linux's ublk; whether its kernel deletes devices unwaited; the
 /// devices this daemon gave up undeleted; and the queues of those it serves, whose reads the drain
 /// fails holding nothing else.
@@ -257,8 +296,37 @@ mod sys {
 pub(crate) struct Ublk {
     probed: Probed,
     leftovers: Arc<Leftovers>,
-    /// The queues of the devices it started, while any holds them.
-    serving: Mutex<Vec<std::sync::Weak<Shared>>>,
+    /// The queues of the devices it started, while any holds them, plus the drain stop latch.
+    serving: Mutex<Serving>,
+}
+
+impl Ublk {
+    /// Registers `shared` with this backend, immediately stopping its reads if drain has already
+    /// invoked [`Self::stop_reads`] (board 15972).
+    fn register(&self, shared: &Arc<Shared>) {
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.queues.retain(|kept| kept.strong_count() > 0);
+        serving.queues.push(Arc::downgrade(shared));
+        if serving.stopped {
+            shared.stop_reads();
+        }
+    }
+
+    /// Reclaims orphaned devices through `kernel` without allocating a probe device first, so a
+    /// full ublk host (`ublks_max` occupied by dead daemons) can free slots before probing
+    /// (board 15971).
+    fn sweep_on_kernel<K: Kernel>(
+        &self,
+        kernel: &K,
+        own: u32,
+        alive: impl Fn(u32) -> bool,
+    ) -> Result<usize, Errno> {
+        self.probed.reject_unsupported_release(kernel)?;
+        if let Some(Err(errno)) = self.probed.known() {
+            return Err(errno);
+        }
+        sweep_on(kernel, own, alive)
+    }
 }
 
 impl mounted::Backend for Ublk {
@@ -269,8 +337,7 @@ impl mounted::Backend for Ublk {
 
     fn sweep(&self) -> Result<usize, Errno> {
         let control = Control::open(&self.leftovers)?;
-        self.probed.check(&control)?;
-        sweep_on(&control, std::process::id(), alive)
+        self.sweep_on_kernel(&control, std::process::id(), alive)
     }
 
     fn left(&self) -> bool {
@@ -285,15 +352,14 @@ impl mounted::Backend for Ublk {
         let control = Control::open(&self.leftovers)?;
         self.probed.check(&control)?;
         let device = Device::start_on(&control, source, starting)?;
-        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
-        serving.retain(|shared| shared.strong_count() > 0);
-        serving.push(Arc::downgrade(&device.shared));
+        self.register(&device.shared);
         Ok(Box::new(device))
     }
 
     fn stop_reads(&self) {
-        let serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
-        for shared in serving.iter().filter_map(std::sync::Weak::upgrade) {
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        serving.stopped = true;
+        for shared in serving.queues.iter().filter_map(std::sync::Weak::upgrade) {
             shared.stop_reads();
         }
     }
@@ -306,12 +372,49 @@ impl mounted::Backend for Ublk {
 struct Probed(Mutex<Option<Result<(), Errno>>>);
 
 impl Probed {
+    /// Returns the cached probe outcome, if already determined.
+    fn known(&self) -> Option<Result<(), Errno>> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Rejects kernels whose `uname` release predates Linux 6.11 (`DEL_DEV_ASYNC`) without
+    /// allocating a probe device or calling waiting `DEL_DEV` (board 15973).
+    fn reject_unsupported_release<K: Kernel>(&self, kernel: &K) -> Result<(), Errno> {
+        let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = *probed {
+            return found;
+        }
+        if let Some((major, minor)) = kernel.release()
+            && (major, minor) < MIN_ASYNC_DELETE_KERNEL
+        {
+            log::error!(
+                "cladefsd: Linux {major}.{minor} predates {}.{} (DEL_DEV_ASYNC): mounting no disks",
+                MIN_ASYNC_DELETE_KERNEL.0,
+                MIN_ASYNC_DELETE_KERNEL.1,
+            );
+            *probed = Some(Err(Errno::ENOTSUP));
+            return Err(Errno::ENOTSUP);
+        }
+        Ok(())
+    }
+
     /// What the probe through `kernel` found: probed now if it wasn't, or failed otherwise than
     /// with an answer.
     fn check<K: Kernel>(&self, kernel: &K) -> Result<(), Errno> {
         let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = *probed {
             return found;
+        }
+        if let Some((major, minor)) = kernel.release()
+            && (major, minor) < MIN_ASYNC_DELETE_KERNEL
+        {
+            log::error!(
+                "cladefsd: Linux {major}.{minor} predates {}.{} (DEL_DEV_ASYNC): mounting no disks",
+                MIN_ASYNC_DELETE_KERNEL.0,
+                MIN_ASYNC_DELETE_KERNEL.1,
+            );
+            *probed = Some(Err(Errno::ENOTSUP));
+            return Err(Errno::ENOTSUP);
         }
         let found = probe(kernel);
         if matches!(found, Ok(()) | Err(Errno::ENOTSUP)) {
@@ -322,11 +425,11 @@ impl Probed {
 }
 
 /// Probes through `kernel` whether its kernel deletes a device without waiting for its last
-/// opener: adds a device, never started, and deletes it with `DEL_DEV_ASYNC`. A kernel that doesn't
-/// take that ([`unsupported`]: before 6.11) has it deleted with `DEL_DEV`, which waits for nothing,
-/// as nothing ever had it open, and is refused, `ENOTSUP`: a device deleted waiting would hold a
-/// thread and its descriptors past the drain (hotbed review 516 #3305), and its deletion, unseen
-/// until done, could delete another daemon's device made since under its ID (#3304).
+/// opener: adds a device, never started, and deletes it with `DEL_DEV_ASYNC`. Never issues a
+/// waiting `DEL_DEV` (which in Linux 6.9 releases `ublk_ctl_mutex` and waits on IDR freedom,
+/// stalling indefinitely if a co-resident ublk service reuses the ID; board 15973): pre-6.11
+/// kernels are rejected up front via [`Kernel::release`], and any unexpected `DEL_DEV_ASYNC`
+/// refusal records the probe device in `leftovers` and returns `ENOTSUP` without waiting.
 fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
     let info = sys::DevInfo {
         nr_hw_queues: 1,
@@ -351,10 +454,7 @@ fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
                 "cladefsd: the kernel deletes no ublk device without waiting for its last opener \
                  ({errno}; Linux 6.11+ does): mounting no disks"
             );
-            if let Err(errno) = kernel.delete_unopened(id) {
-                log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
-                kernel.leftovers().insert(id);
-            }
+            kernel.leftovers().insert(id);
             Err(Errno::ENOTSUP)
         }
         Err(errno) => {
@@ -417,9 +517,9 @@ trait Kernel {
     /// Deletes the device `id`, which the kernel frees once nothing has its character device, or
     /// its disk, open: not waited for (`DEL_DEV_ASYNC`, hotbed review 500 #3135).
     fn delete_async(&self, id: u32) -> Result<(), Errno>;
-    /// Deletes the device `id`, never started, which nothing ever had open (`DEL_DEV`): what the
-    /// probe adds, where the kernel doesn't take `DEL_DEV_ASYNC` ([`probe`]).
-    fn delete_unopened(&self, id: u32) -> Result<(), Errno>;
+    /// The host Linux kernel `(major, minor)` release, if known (used to reject pre-6.11 kernels
+    /// before probing; board 15973).
+    fn release(&self) -> Option<(u32, u32)>;
     /// The block device of the device `id`, claimed, as a filesystem mounted on it claims it,
     /// until dropped: `None` if something claims it already.
     fn claim(&self, id: u32) -> Result<Option<File>, Errno>;
@@ -773,8 +873,8 @@ impl Kernel for Control {
         self.bare(sys::U_CMD_DEL_DEV_ASYNC, id)
     }
 
-    fn delete_unopened(&self, id: u32) -> Result<(), Errno> {
-        self.bare(sys::U_CMD_DEL_DEV, id)
+    fn release(&self) -> Option<(u32, u32)> {
+        host_kernel_release()
     }
 
     fn claim(&self, id: u32) -> Result<Option<File>, Errno> {

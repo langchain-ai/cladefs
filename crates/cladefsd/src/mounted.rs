@@ -449,8 +449,13 @@ async fn mount_held(
     }
     let mounted = disk.insert(mount_now(daemon, key).await?).mounted(key);
     // A drain begun as it started stopped it (`Starting`), and detaches it with the rest.
+    // Stop reads again before releasing the slot so an unmount queued behind this mount cannot
+    // enter its exclusive open with an unstopped queue if drain began mid-finish (board 15972).
     match crate::drain::draining(daemon) {
-        true => Err(Errno::EBUSY.into()),
+        true => {
+            stop_reads(daemon);
+            Err(Errno::EBUSY.into())
+        }
         false => Ok(mounted),
     }
 }
@@ -782,12 +787,18 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
     // adds it ends, whatever they waited for (object storage out of reach), and the drain, which
     // waits for this mount, goes on (hotbed review 500 #3137).
     let device = tokio::select! {
-        started = &mut start => started,
+        biased;
         () = crate::drain::started(daemon) => {
             starting.cancel();
             start.await
         }
+        started = &mut start => started,
     }?;
+    // If drain started concurrently with `start` completing, cancel `starting` before returning
+    // the device so its queue stops reads before `mount_held` releases the slot (board 15972).
+    if crate::drain::draining(daemon) {
+        starting.cancel();
+    }
     log::info!(
         "cladefsd: version {:x} of {} mounted on {} ({size} bytes)",
         key.1,

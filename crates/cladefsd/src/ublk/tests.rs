@@ -23,6 +23,10 @@ struct Scripted {
     leftovers: Arc<Leftovers>,
     /// A device's queue's, whose reads stopping or not each `stop` says, as it is asked.
     watching: Mutex<Option<Arc<Shared>>>,
+    /// Optional scripted kernel `(major, minor)` release.
+    release: Mutex<Option<(u32, u32)>>,
+    /// Optional `ublks_max` slot cap; `add` fails with `EACCES` when `devices.len() >= cap`.
+    max_devices: Mutex<Option<usize>>,
 }
 
 impl Scripted {
@@ -72,8 +76,16 @@ impl Kernel for Scripted {
     }
 
     fn add(&self, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
-        let id = 7 + self.devices.lock().unwrap().len() as u32;
+        let (id, full) = {
+            let devices = self.devices.lock().unwrap();
+            let id = 7 + devices.len() as u32;
+            let full = self.max_devices.lock().unwrap().is_some_and(|cap| devices.len() >= cap);
+            (id, full)
+        };
         self.ask("add", id)?;
+        if full {
+            return Err(Errno::EACCES);
+        }
         let made = sys::DevInfo { dev_id: id, ..info };
         self.devices.lock().unwrap().insert(id, made);
         Ok(made)
@@ -112,10 +124,8 @@ impl Kernel for Scripted {
         Ok(())
     }
 
-    fn delete_unopened(&self, id: u32) -> Result<(), Errno> {
-        self.ask("delete_unopened", id)?;
-        self.devices.lock().unwrap().remove(&id);
-        Ok(())
+    fn release(&self) -> Option<(u32, u32)> {
+        *self.release.lock().unwrap()
     }
 
     fn claim(&self, id: u32) -> Result<Option<File>, Errno> {
@@ -201,10 +211,11 @@ fn alive_says_which_processes_are() {
 }
 
 /// A kernel that doesn't take `DEL_DEV_ASYNC` (6.9 and 6.10 answer `ENOTSUPP`, 524) mounts
-/// nothing, `ENOTSUP`, as a probe finds before any mount is published: the probe's device, never
-/// started, deleted with `DEL_DEV`, which waits for no opener, as it never had one, or left to the
-/// sweeps. A kernel that takes it is probed once; a probe failing otherwise is tried again. No
-/// deletion waits, nor is left to a thread (#3202, review 516 #3304, #3305).
+/// nothing, `ENOTSUP`, without ever issuing a waiting `DEL_DEV` (board 15973): pre-6.11 releases
+/// are rejected via `uname` before adding any probe device, and an unexpected `DEL_DEV_ASYNC`
+/// refusal on a >= 6.11 or unknown kernel leaves the probe device in `leftovers` and caches
+/// `ENOTSUP` without blocking. A kernel that takes `DEL_DEV_ASYNC` is probed once; a probe
+/// failing otherwise is tried again.
 #[test]
 fn a_kernel_without_unwaited_deletes_mounts_nothing() {
     let enotsupp = Errno::from_raw(sys::ENOTSUPP);
@@ -215,23 +226,40 @@ fn a_kernel_without_unwaited_deletes_mounts_nothing() {
         assert!(!unsupported(errno), "{errno}");
     }
 
+    // Kernel release parser handles standard, rc, distro-suffixed, and invalid strings.
+    assert_eq!(parse_kernel_release("6.9.0"), Some((6, 9)));
+    assert_eq!(parse_kernel_release("6.10-rc3"), Some((6, 10)));
+    assert_eq!(parse_kernel_release("6.11.0-14-generic"), Some((6, 11)));
+    assert_eq!(parse_kernel_release("6.18.2-cladefs"), Some((6, 18)));
+    assert_eq!(parse_kernel_release("7.0"), Some((7, 0)));
+    assert_eq!(parse_kernel_release("6.x"), None);
+    assert_eq!(parse_kernel_release("not-a-release"), None);
+    assert_eq!(parse_kernel_release(""), None);
+
+    // Pre-6.11 kernels fail immediately without calling ADD_DEV or waiting DEL_DEV (board 15973).
+    for old in [(5, 15), (6, 8), (6, 9), (6, 10)] {
+        let (kernel, probed) = (Scripted::default(), Probed::default());
+        *kernel.release.lock().unwrap() = Some(old);
+        assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{old:?}");
+        assert_eq!(kernel.asked(), Vec::<String>::new(), "pre-6.11 must not add/delete a probe");
+        assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+        assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{old:?}");
+        assert_eq!(kernel.asked(), Vec::<String>::new());
+    }
+
+    // Even on >= 6.11 (or unknown release), a `delete_async` refusal never issues a waiting
+    // `DEL_DEV`; it records the probe ID in `leftovers` and caches `ENOTSUP`.
     for refusal in [enotsupp, Errno::ENOTSUP, Errno::EINVAL] {
         let (kernel, probed) = (Scripted::default(), Probed::default());
+        *kernel.release.lock().unwrap() = Some((6, 11));
         kernel.fail("delete_async", [refusal]);
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
-        let probing = ["exclusive 0", "add 7", "delete_async 7", "delete_unopened 7"];
+        let probing = ["exclusive 0", "add 7", "delete_async 7"];
         assert_eq!(kernel.asked(), probing, "{refusal}");
-        assert_eq!(kernel.device(7).err(), Some(Errno::ENODEV), "the probe's device left");
-        assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+        assert_eq!(kernel.leftovers.ids(), BTreeSet::from([7]), "probe device recorded");
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
         assert_eq!(kernel.asked(), Vec::<String>::new(), "probed again");
     }
-
-    let (kernel, probed) = (Scripted::default(), Probed::default());
-    kernel.fail("delete_async", [enotsupp]);
-    kernel.fail("delete_unopened", [Errno::EMFILE]);
-    assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP));
-    assert_eq!(kernel.leftovers.ids(), BTreeSet::from([7]), "the probe's device not left");
 
     let (kernel, probed) = (Scripted::default(), Probed::default());
     kernel.fail("add", [Errno::EMFILE]);
@@ -380,4 +408,55 @@ fn a_command_refused_fails_its_queue() {
     }
     assert_eq!(completion(sys::IO_RES_ABORT, true), Completion::Gone);
     assert_eq!(completion(sys::IO_RES_ABORT, false), Completion::Failed(Errno::ENODEV));
+}
+
+/// A full ublk host (`ublks_max` slots occupied by dead daemons' orphans) reclaims orphans via
+/// `DEL_DEV_ASYNC` before probing allocates a device slot (board 15971).
+#[test]
+fn a_full_ublk_host_reclaims_orphans_before_probing() {
+    let kernel = Scripted::default();
+    *kernel.release.lock().unwrap() = Some((6, 11));
+    *kernel.max_devices.lock().unwrap() = Some(1);
+    let own = std::process::id();
+    let dead = own.wrapping_add(1).max(2);
+    kernel.hold(0, owner_flags(dead));
+
+    let ublk = Ublk::default();
+    // Before sweeping, the full host refuses ADD_DEV with EACCES.
+    assert_eq!(ublk.probed.check(&kernel), Err(Errno::EACCES));
+    assert_eq!(kernel.asked(), ["exclusive 0", "add 8"]);
+
+    // Sweeping issues no ADD_DEV, reclaims the orphan slot, and unblocks probing.
+    assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Ok(1));
+    assert_eq!(kernel.asked(), ["exclusive 0", "devices 0", "info2 0", "stop 0", "delete_async 0"]);
+    assert_eq!(kernel.device(0).err(), Some(Errno::ENODEV));
+
+    assert_eq!(ublk.probed.check(&kernel), Ok(()));
+    assert_eq!(kernel.asked(), ["exclusive 0", "add 7", "delete_async 7"]);
+
+    // Pre-6.11 kernels are rejected on sweep too without inspecting or deleting devices.
+    let old_kernel = Scripted::default();
+    *old_kernel.release.lock().unwrap() = Some((6, 9));
+    old_kernel.hold(0, owner_flags(dead));
+    let old_ublk = Ublk::default();
+    assert_eq!(old_ublk.sweep_on_kernel(&old_kernel, own, |pid| pid == own), Err(Errno::ENOTSUP));
+    assert_eq!(old_kernel.asked(), Vec::<String>::new());
+}
+
+/// A queue whose start finishes after drain's `stop_reads` pass stops its reads immediately on
+/// registration so a queued unmount cannot block behind it (board 15972).
+#[test]
+fn a_queue_registered_after_stop_reads_stops_immediately() {
+    let ublk = Ublk::default();
+    let before = Shared::new().unwrap();
+    let after = Shared::new().unwrap();
+
+    ublk.register(&before);
+    assert!(!before.stopping.load(Ordering::Acquire));
+
+    mounted::Backend::stop_reads(&ublk);
+    assert!(before.stopping.load(Ordering::Acquire));
+
+    ublk.register(&after);
+    assert!(after.stopping.load(Ordering::Acquire));
 }
