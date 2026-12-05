@@ -433,7 +433,9 @@ pub fn read_frame_interruptible(
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "slice bounds"));
             };
             // SAFETY: `dst` is a valid writable byte slice of length `dst.len()`.
-            let n = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
+            let n = unsafe {
+                libc::recv(fd, dst.as_mut_ptr().cast(), dst.len(), libc::MSG_DONTWAIT)
+            };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted
@@ -486,6 +488,67 @@ pub fn read_frame_interruptible(
         return Ok(None);
     }
     Ok(Some(frame))
+}
+
+/// Non-blocking/interruptible socket write for raw descriptors that wakes promptly when `stop`
+/// becomes true instead of wedging shutdown on a full send buffer (review 587 #3743).
+/// Returns `Ok(true)` when all bytes were sent, or `Ok(false)` if interrupted by `stop`.
+#[cfg(target_os = "linux")]
+pub fn write_all_interruptible(
+    fd: std::os::fd::RawFd,
+    data: &[u8],
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<bool> {
+    use std::sync::atomic::Ordering;
+
+    let mut written = 0usize;
+    while written < data.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: `pfd` is a valid single-element `pollfd` array for this call.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            continue;
+        }
+        let Some(src) = data.get(written..) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "slice bounds"));
+        };
+        // SAFETY: `src` is a valid readable byte slice of length `src.len()`.
+        let n = unsafe {
+            libc::send(fd, src.as_ptr().cast(), src.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write 9P reply frame",
+            ));
+        }
+        let n_usize = usize::try_from(n).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "negative write")
+        })?;
+        written = written.checked_add(n_usize).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "write overflow")
+        })?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

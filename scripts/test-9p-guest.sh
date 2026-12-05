@@ -57,6 +57,53 @@ sudo rm -rf "$work/root"
 mkdir "$work/root"
 podman export "$container" | sudo tar -x -C "$work/root"
 sudo install -m 0755 "$server_bin" "$work/root/cladefs-9pd"
+sudo tee "$work/root/run-9p-tests.sh" > /dev/null <<'EOF'
+#!/bin/sh
+set -eu
+
+grep -q '[[:space:]]9p$' /proc/filesystems || { echo "FAIL: 9p missing in /proc/filesystems"; exit 1; }
+
+mkdir -p /var/tmp/backing /mnt/rw /mnt/ro
+echo "seeded" > /var/tmp/backing/seed.txt
+
+/cladefs-9pd --root /var/tmp/backing --tcp 127.0.0.1:15640 >/var/tmp/9pd-rw.log 2>&1 &
+rw_pid=$!
+sleep 1
+
+mount -t 9p -o trans=tcp,port=15640,version=9p2000.L,msize=1048576,cache=loose 127.0.0.1 /mnt/rw
+[ "$(cat /mnt/rw/seed.txt)" = "seeded" ]
+mkdir /mnt/rw/dir
+echo "hello from 9p" > /mnt/rw/dir/file.txt
+ln -s file.txt /mnt/rw/dir/sym.txt
+ln /mnt/rw/dir/file.txt /mnt/rw/dir/hard.txt
+[ "$(readlink /mnt/rw/dir/sym.txt)" = "file.txt" ]
+[ "$(cat /mnt/rw/dir/hard.txt)" = "hello from 9p" ]
+mv /mnt/rw/dir/file.txt /mnt/rw/dir/moved.txt
+sync
+umount /mnt/rw
+kill -TERM "$rw_pid" || true
+wait "$rw_pid" || true
+
+[ "$(cat /var/tmp/backing/dir/moved.txt)" = "hello from 9p" ]
+
+/cladefs-9pd --root /var/tmp/backing --tcp 127.0.0.1:15641 --read-only >/var/tmp/9pd-ro.log 2>&1 &
+ro_pid=$!
+sleep 1
+
+# Mount WITHOUT client `-o ro` so the write actually reaches `cladefs-9pd --read-only` and
+# proves server-side EROFS enforcement (review 575 #3704).
+mount -t 9p -o trans=tcp,port=15641,version=9p2000.L,msize=1048576,cache=none 127.0.0.1 /mnt/ro
+[ "$(cat /mnt/ro/dir/moved.txt)" = "hello from 9p" ]
+if touch /mnt/ro/should-fail 2>/dev/null; then
+    echo "FAIL: write succeeded on read-only 9P export"
+    exit 1
+fi
+umount /mnt/ro
+kill -TERM "$ro_pid" || true
+wait "$ro_pid" || true
+echo "PASS: all 9P guest kernel mount checks passed"
+EOF
+sudo chmod 0755 "$work/root/run-9p-tests.sh"
 sudo tee "$work/root/init" > /dev/null <<'EOF'
 #!/bin/sh
 set -eu
@@ -65,54 +112,11 @@ mount -t sysfs sys /sys
 mountpoint -q /dev || mount -t devtmpfs dev /dev
 ip link set lo up
 
-status=0
-run_tests() {
-    grep -q '[[:space:]]9p$' /proc/filesystems || { echo "FAIL: 9p missing in /proc/filesystems"; return 1; }
-
-    mkdir -p /var/tmp/backing /mnt/rw /mnt/ro
-    echo "seeded" > /var/tmp/backing/seed.txt
-
-    /cladefs-9pd --root /var/tmp/backing --tcp 127.0.0.1:15640 >/var/tmp/9pd-rw.log 2>&1 &
-    rw_pid=$!
-    sleep 1
-
-    mount -t 9p -o trans=tcp,port=15640,version=9p2000.L,msize=1048576,cache=loose 127.0.0.1 /mnt/rw
-    [ "$(cat /mnt/rw/seed.txt)" = "seeded" ]
-    mkdir /mnt/rw/dir
-    echo "hello from 9p" > /mnt/rw/dir/file.txt
-    ln -s file.txt /mnt/rw/dir/sym.txt
-    ln /mnt/rw/dir/file.txt /mnt/rw/dir/hard.txt
-    [ "$(readlink /mnt/rw/dir/sym.txt)" = "file.txt" ]
-    [ "$(cat /mnt/rw/dir/hard.txt)" = "hello from 9p" ]
-    mv /mnt/rw/dir/file.txt /mnt/rw/dir/moved.txt
-    sync
-    umount /mnt/rw
-    kill -TERM "$rw_pid" || true
-    wait "$rw_pid" || true
-
-    [ "$(cat /var/tmp/backing/dir/moved.txt)" = "hello from 9p" ]
-
-    /cladefs-9pd --root /var/tmp/backing --tcp 127.0.0.1:15641 --read-only >/var/tmp/9pd-ro.log 2>&1 &
-    ro_pid=$!
-    sleep 1
-
-    # Mount WITHOUT client `-o ro` so the write actually reaches `cladefs-9pd --read-only` and
-    # proves server-side EROFS enforcement (review 575 #3704).
-    mount -t 9p -o trans=tcp,port=15641,version=9p2000.L,msize=1048576,cache=none 127.0.0.1 /mnt/ro
-    [ "$(cat /mnt/ro/dir/moved.txt)" = "hello from 9p" ]
-    if touch /mnt/ro/should-fail 2>/dev/null; then
-        echo "FAIL: write succeeded on read-only 9P export"
-        return 1
-    fi
-    umount /mnt/ro
-    kill -TERM "$ro_pid" || true
-    wait "$ro_pid" || true
-    echo "PASS: all 9P guest kernel mount checks passed"
-}
-
-# Run inside a subshell with `set -eu` active (never `if ! run_tests`, which suppresses `set -e`
-# inside the function; review 575 #3704).
-( set -eu; run_tests ) || status=1
+# Execute the test script in a separate `/bin/sh -eu` child process without `||`/`if` so
+# `set -e` is never suppressed inside the test assertions (review 587 #3738).
+set +e
+/bin/sh -eu /run-9p-tests.sh
+status=$?
 echo "9p guest tests: exit $status" > /dev/kmsg
 echo b > /proc/sysrq-trigger
 EOF

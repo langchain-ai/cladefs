@@ -448,6 +448,7 @@ async function shutdownAll(commitDisk) {
   }
 
   let unmountErr = null;
+  let cleanUnmount = false;
   if (vm && !vm.kernel?.result) {
     try {
       await stopProtocol();
@@ -463,9 +464,13 @@ async function shutdownAll(commitDisk) {
           'done; ' +
           'sync',
       ]);
+      cleanUnmount = true;
     } catch (err) {
       unmountErr = err;
     }
+  } else if (vm && commitDisk) {
+    // Guest kernel already exited before we could cleanly unmount `/mnt/cell` (review 587 #3744).
+    unmountErr = new Error('guest kernel exited before clean unmount of /mnt/cell');
   }
 
   const activeVm = vm;
@@ -473,8 +478,8 @@ async function shutdownAll(commitDisk) {
   vm = null;
   disk = null;
 
-  // If unmount failed, do not commit potentially dirty/busy XFS metadata as clean (#3694).
-  const effectiveCommit = commitDisk && !unmountErr;
+  // Only commit dirty pages when the guest filesystem unmounted cleanly (#3694, #3744).
+  const effectiveCommit = commitDisk && cleanUnmount && !unmountErr;
   let closeErr = null;
   if (activeDisk) {
     const origClose = activeDisk.close.bind(activeDisk);
