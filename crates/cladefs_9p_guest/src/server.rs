@@ -6,20 +6,41 @@
 //!
 //! Uses `O_PATH | O_NOFOLLOW` file descriptors for every walked fid so path resolution is
 //! strictly confined under `root` and cannot be escaped via symlinks or `..`.
+//!
+//! Security & resource invariants (review 575):
+//! - Data I/O is restricted strictly to regular files (`S_IFREG`) and directory ops to
+//!   directories (`S_IFDIR`); special inodes (devices, FIFOs, sockets) cannot be opened or
+//!   created (`#3686`).
+//! - `Trename` / `Tremove` verify `(st_dev, st_ino)` against the pinned `O_PATH` fd and mark
+//!   overlapping fids stale across mutations (`#3695`).
+//! - `Txattrcreate` tracks exact written byte coverage before applying `setxattr`/`removexattr`
+//!   on clunk (`#3696`), and aggregate retained xattr bytes are bounded per session and across
+//!   all sessions sharing an `ExportRoot` (`#3699`).
+//! - `Treaddir` streams directly from `readdir`/`seekdir` with O(1) memory (`#3699`).
+//! - Duplicate fid allocation is rejected except for permitted in-place `Twalk` (`#3697`).
+//! - `Tlock` / `Tgetlock` explicitly return `EOPNOTSUPP` (`#3698`).
+//! - Negotiated `msize` is strictly enforced on every incoming frame and outgoing reply (`#3700`).
+//! - Linux 9P open flags are validated against the pinned inode without passing `O_NOFOLLOW` to
+//!   `/proc/self/fd` (`#3701`).
+//! - Idle client streams poll with a short timeout so `SIGTERM` stops cleanly and finished worker
+//!   threads are reaped promptly (`#3702`).
+//! - Explicit credential policy (`#3706`): attached `n_uname` (`uid`) is retained per fid;
+//!   `uid == 0` has root privileges (applying `(uid, gid)` on creates), while `uid != 0` is
+//!   enforced server-side against POSIX inode ownership and mode bits and cannot set setuid/setgid
+//!   or change ownership.
 
 use crate::wire::{
     self, Cursor, HEADER_SIZE, MAX_MSIZE, MAX_WELEM, MIN_MSIZE, P9_DOTL_ACCMODE, P9_DOTL_APPEND,
-    P9_DOTL_AT_REMOVEDIR, P9_DOTL_CREAT, P9_DOTL_DIRECTORY, P9_DOTL_EXCL, P9_DOTL_NOFOLLOW,
-    P9_DOTL_RDONLY, P9_DOTL_RDWR, P9_DOTL_TRUNC, P9_DOTL_WRONLY, P9_LOCK_SUCCESS,
-    P9_LOCK_TYPE_UNLCK, P9_SETATTR_ATIME, P9_SETATTR_ATIME_SET, P9_SETATTR_GID, P9_SETATTR_MODE,
-    P9_SETATTR_MTIME, P9_SETATTR_MTIME_SET, P9_SETATTR_SIZE, P9_SETATTR_UID, P9_STATS_BASIC, QTDIR,
-    QTFILE, QTSYMLINK, Qid, RATTACH, RCLUNK, RFLUSH, RFSYNC, RGETATTR, RGETLOCK, RLCREATE, RLINK,
-    RLOCK, RLOPEN, RMKDIR, RMKNOD, RREAD, RREADDIR, RREADLINK, RREMOVE, RRENAME, RRENAMEAT,
-    RSETATTR, RSTATFS, RSYMLINK, RUNLINKAT, RVERSION, RWALK, RWRITE, RXATTRCREATE, RXATTRWALK,
-    TATTACH, TAUTH, TCLUNK, TFLUSH, TFSYNC, TGETATTR, TGETLOCK, TLCREATE, TLINK, TLOCK, TLOPEN,
-    TMKDIR, TMKNOD, TREAD, TREADDIR, TREADLINK, TREMOVE, TRENAME, TRENAMEAT, TSETATTR, TSTATFS,
-    TSYMLINK, TUNLINKAT, TVERSION, TWALK, TWRITE, TXATTRCREATE, TXATTRWALK, V9FS_MAGIC,
-    VERSION_9P2000_L, WireError, Writer,
+    P9_DOTL_AT_REMOVEDIR, P9_DOTL_CREAT, P9_DOTL_DIRECTORY, P9_DOTL_EXCL, P9_DOTL_KNOWN_OPEN_FLAGS,
+    P9_DOTL_RDONLY, P9_DOTL_RDWR, P9_DOTL_TRUNC, P9_DOTL_WRONLY,
+    P9_SETATTR_ATIME, P9_SETATTR_ATIME_SET, P9_SETATTR_GID, P9_SETATTR_MODE, P9_SETATTR_MTIME,
+    P9_SETATTR_MTIME_SET, P9_SETATTR_SIZE, P9_SETATTR_UID, P9_STATS_BASIC, QTDIR, QTFILE,
+    QTSYMLINK, Qid, RATTACH, RCLUNK, RFLUSH, RFSYNC, RGETATTR, RLCREATE, RLINK, RLOPEN, RMKDIR,
+    RREAD, RREADDIR, RREADLINK, RREMOVE, RRENAME, RRENAMEAT, RSETATTR, RSTATFS, RSYMLINK,
+    RUNLINKAT, RVERSION, RWALK, RWRITE, RXATTRCREATE, RXATTRWALK, TATTACH, TAUTH, TCLUNK, TFLUSH,
+    TFSYNC, TGETATTR, TGETLOCK, TLCREATE, TLINK, TLOCK, TLOPEN, TMKDIR, TMKNOD, TREAD, TREADDIR,
+    TREADLINK, TREMOVE, TRENAME, TRENAMEAT, TSETATTR, TSTATFS, TSYMLINK, TUNLINKAT, TVERSION,
+    TWALK, TWRITE, TXATTRCREATE, TXATTRWALK, V9FS_MAGIC, VERSION_9P2000_L, WireError, Writer,
 };
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
@@ -28,13 +49,19 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Maximum number of live fids per 9P connection.
 const MAX_FIDS: usize = 65_536;
 
-/// Maximum extended attribute value/list size buffered in memory.
+/// Maximum single extended attribute value/list size buffered in memory.
 const MAX_XATTR_BYTES: usize = 65_536;
+
+/// Maximum aggregate xattr bytes retained across all open xattr fids in one session (`#3699`).
+const MAX_SESSION_XATTR_BYTES: usize = 256 * 1024;
+
+/// Maximum aggregate xattr bytes retained across all concurrent sessions on an export (`#3699`).
+const MAX_SERVER_XATTR_BYTES: usize = 1024 * 1024;
 
 /// Maximum symlink target length returned by `Treadlink`.
 const MAX_SYMLINK_BYTES: usize = 4096;
@@ -56,6 +83,8 @@ impl Default for Config {
 pub struct ExportRoot {
     root_fd: OwnedFd,
     config: Config,
+    /// Aggregate xattr bytes currently retained across all sessions on this export (`#3699`).
+    retained_xattr_bytes: AtomicUsize,
 }
 
 impl ExportRoot {
@@ -72,7 +101,7 @@ impl ExportRoot {
         }
         // SAFETY: `fd` is a newly opened valid file descriptor.
         let root_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(Self { root_fd, config })
+        Ok(Self { root_fd, config, retained_xattr_bytes: AtomicUsize::new(0) })
     }
 
     pub fn config(&self) -> &Config {
@@ -84,15 +113,30 @@ impl ExportRoot {
     }
 }
 
-struct DirEntrySnapshot {
-    qid: Qid,
-    dtype: u8,
-    name: Vec<u8>,
+enum XattrFid {
+    Read {
+        data: Vec<u8>,
+    },
+    Create {
+        path_fd: OwnedFd,
+        name: CString,
+        expected_size: usize,
+        flags: i32,
+        buf: Vec<u8>,
+        /// Per-byte written bitmap so short or sparse partial writes are rejected on clunk
+        /// instead of committing zero-filled holes or deleting the attribute (`#3696`).
+        written_mask: Vec<bool>,
+        written_count: usize,
+    },
 }
 
-enum XattrFid {
-    Read { data: Vec<u8> },
-    Create { path_fd: OwnedFd, name: CString, expected_size: usize, flags: i32, buf: Vec<u8> },
+impl XattrFid {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Read { data } => data.len(),
+            Self::Create { expected_size, .. } => *expected_size,
+        }
+    }
 }
 
 enum FidKind {
@@ -101,10 +145,14 @@ enum FidKind {
         path_fd: OwnedFd,
         /// Components relative to `root_fd` so `..` walks never escape root.
         components: Vec<Vec<u8>>,
+        /// Set when an ancestor or entry along `components` was renamed or unlinked (`#3695`).
+        path_stale: bool,
         /// Opened file descriptor when `Tlopen` / `Tlcreate` opened a regular file or directory.
         open_fd: Option<OwnedFd>,
-        /// Snapshot of directory entries for sequential `Treaddir` pagination.
-        dir_entries: Option<Vec<DirEntrySnapshot>>,
+        /// True when `open_fd` is a regular file (data I/O allowed).
+        open_is_reg: bool,
+        /// Attached client numeric UID (`n_uname` from `Tattach`, `#3706`).
+        uid: u32,
     },
     Xattr(XattrFid),
 }
@@ -114,12 +162,13 @@ pub struct Session<'a> {
     root: &'a ExportRoot,
     msize: u32,
     fids: HashMap<u32, FidKind>,
+    retained_xattr_bytes: usize,
 }
 
 impl<'a> Session<'a> {
     pub fn new(root: &'a ExportRoot) -> Self {
         let max_msize = root.config.max_msize.clamp(MIN_MSIZE, MAX_MSIZE);
-        Self { root, msize: max_msize, fids: HashMap::new() }
+        Self { root, msize: max_msize, fids: HashMap::new(), retained_xattr_bytes: 0 }
     }
 
     pub fn msize(&self) -> u32 {
@@ -132,19 +181,23 @@ impl<'a> Session<'a> {
             Ok(parsed) => parsed,
             Err(WireError(errno)) => return wire::error_reply(u16::MAX, errno),
         };
+        if frame.len() > self.msize as usize && msg_type != TVERSION {
+            return wire::error_reply(tag, libc::EMSGSIZE as u32);
+        }
         match self.dispatch(msg_type, tag, &mut cur) {
-            Ok(reply) => reply,
+            Ok(reply) if reply.len() <= self.msize as usize => reply,
+            Ok(_) => wire::error_reply(tag, libc::EMSGSIZE as u32),
             Err(errno) => wire::error_reply(tag, errno),
         }
     }
 
     fn dispatch(&mut self, msg_type: u8, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         if self.root.config.read_only && is_mutating_op(msg_type) {
-            if msg_type == TREMOVE {
+            if msg_type == TREMOVE
+                && let Ok(fid) = cur.read_u32()
+            {
                 // 9P spec: `Tremove` clunks the fid even when it fails.
-                if let Ok(fid) = cur.read_u32() {
-                    self.fids.remove(&fid);
-                }
+                self.remove_fid(fid);
             }
             return Err(libc::EROFS as u32);
         }
@@ -161,7 +214,8 @@ impl<'a> Session<'a> {
             TLOPEN => self.handle_lopen(tag, cur),
             TLCREATE => self.handle_lcreate(tag, cur),
             TSYMLINK => self.handle_symlink(tag, cur),
-            TMKNOD => self.handle_mknod(tag, cur),
+            // Device/FIFO/socket node creation is disabled for confinement (`#3686`).
+            TMKNOD => Err(libc::EOPNOTSUPP as u32),
             TMKDIR => self.handle_mkdir(tag, cur),
             TLINK => self.handle_link(tag, cur),
             TREADLINK => self.handle_readlink(tag, cur),
@@ -179,8 +233,8 @@ impl<'a> Session<'a> {
             TCLUNK => self.handle_clunk(tag, cur),
             TXATTRWALK => self.handle_xattrwalk(tag, cur),
             TXATTRCREATE => self.handle_xattrcreate(tag, cur),
-            TLOCK => self.handle_lock(tag, cur),
-            TGETLOCK => self.handle_getlock(tag, cur),
+            // Locking is not shared across connections; report unsupported explicitly (`#3698`).
+            TLOCK | TGETLOCK => Err(libc::EOPNOTSUPP as u32),
             _ => Err(libc::EOPNOTSUPP as u32),
         }
     }
@@ -188,10 +242,14 @@ impl<'a> Session<'a> {
     fn handle_version(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let client_msize = cur.read_u32().map_err(|e| e.0)?;
         let version = cur.read_str().map_err(|e| e.0)?;
+        // Never negotiate upward above the client's declared maximum (`#3700`).
+        if client_msize < MIN_MSIZE {
+            return Err(libc::EINVAL as u32);
+        }
         let max_allowed = self.root.config.max_msize.clamp(MIN_MSIZE, MAX_MSIZE);
-        self.msize = client_msize.clamp(MIN_MSIZE, max_allowed);
+        self.msize = client_msize.min(max_allowed);
         // `Tversion` resets the session and clunks all existing fids.
-        self.fids.clear();
+        self.clear_all_fids();
         let chosen = if version.starts_with(VERSION_9P2000_L) { VERSION_9P2000_L } else { "unknown" };
         let mut w = Writer::with_capacity(4 + 2 + chosen.len());
         w.write_u32(self.msize);
@@ -204,16 +262,27 @@ impl<'a> Session<'a> {
         let _afid = cur.read_u32().map_err(|e| e.0)?;
         let _uname = cur.read_str().map_err(|e| e.0)?;
         let _aname = cur.read_str().map_err(|e| e.0)?;
-        if cur.remaining() >= 4 {
-            let _n_uname = cur.read_u32().map_err(|e| e.0)?;
-        }
-        self.check_fid_capacity(fid)?;
+        let n_uname = if cur.remaining() >= 4 {
+            let raw = cur.read_u32().map_err(|e| e.0)?;
+            if raw == u32::MAX { 0 } else { raw }
+        } else {
+            0
+        };
+        // Reject attaching onto an already-allocated fid (`#3697`).
+        self.ensure_fresh_fid(fid)?;
         let path_fd = open_opath_dup(self.root.raw_fd())?;
         let st = fstat_fd(path_fd.as_raw_fd())?;
         let qid = qid_from_stat(&st);
         self.fids.insert(
             fid,
-            FidKind::Path { path_fd, components: Vec::new(), open_fd: None, dir_entries: None },
+            FidKind::Path {
+                path_fd,
+                components: Vec::new(),
+                path_stale: false,
+                open_fd: None,
+                open_is_reg: false,
+                uid: n_uname,
+            },
         );
         let mut w = Writer::with_capacity(13);
         w.write_qid(qid);
@@ -233,11 +302,15 @@ impl<'a> Session<'a> {
             wire::validate_walk_name(name).map_err(|e| e.0)?;
             names.push(name.to_vec());
         }
-        self.check_fid_capacity(newfid)?;
+        // In-place walk (`newfid == fid`) is allowed by 9P; allocating onto a different live fid
+        // must fail with EINVAL rather than silently dropping the old fid (`#3697`).
+        if newfid != fid {
+            self.ensure_fresh_fid(newfid)?;
+        }
 
-        let (start_fd, mut components) = match self.fids.get(&fid) {
-            Some(FidKind::Path { path_fd, components, .. }) => {
-                (open_opath_dup(path_fd.as_raw_fd())?, components.clone())
+        let (start_fd, mut components, mut path_stale, uid) = match self.fids.get(&fid) {
+            Some(FidKind::Path { path_fd, components, path_stale, uid, .. }) => {
+                (open_opath_dup(path_fd.as_raw_fd())?, components.clone(), *path_stale, *uid)
             }
             Some(FidKind::Xattr(_)) => return Err(libc::EINVAL as u32),
             None => return Err(libc::EBADF as u32),
@@ -246,11 +319,28 @@ impl<'a> Session<'a> {
         let mut cur_fd = start_fd;
         let mut qids = Vec::with_capacity(names.len());
         for (idx, name) in names.iter().enumerate() {
-            let step = if name.as_slice() == b".." {
-                if !components.is_empty() {
-                    components.pop();
+            let cur_st = fstat_fd(cur_fd.as_raw_fd())?;
+            if !is_dir(&cur_st) {
+                if idx == 0 {
+                    return Err(libc::ENOTDIR as u32);
                 }
-                walk_from_root(self.root.raw_fd(), &components)
+                break;
+            }
+            if let Err(errno) = check_access(uid, &cur_st, false, false, true) {
+                if idx == 0 {
+                    return Err(errno);
+                }
+                break;
+            }
+            let step = if name.as_slice() == b".." {
+                if path_stale {
+                    Err(libc::ESTALE as u32)
+                } else {
+                    if !components.is_empty() {
+                        components.pop();
+                    }
+                    walk_from_root(self.root.raw_fd(), &components)
+                }
             } else {
                 let res = open_child_opath(cur_fd.as_raw_fd(), name);
                 if res.is_ok() {
@@ -274,9 +364,22 @@ impl<'a> Session<'a> {
         }
 
         if qids.len() == names.len() {
+            if newfid == fid {
+                self.remove_fid(fid);
+            }
+            if components.is_empty() {
+                path_stale = false;
+            }
             self.fids.insert(
                 newfid,
-                FidKind::Path { path_fd: cur_fd, components, open_fd: None, dir_entries: None },
+                FidKind::Path {
+                    path_fd: cur_fd,
+                    components,
+                    path_stale,
+                    open_fd: None,
+                    open_is_reg: false,
+                    uid,
+                },
             );
         }
 
@@ -291,21 +394,51 @@ impl<'a> Session<'a> {
     fn handle_lopen(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
         let flags = cur.read_u32().map_err(|e| e.0)?;
+        if (flags & !P9_DOTL_KNOWN_OPEN_FLAGS) != 0 {
+            return Err(libc::EINVAL as u32);
+        }
         if self.root.config.read_only
             && ((flags & P9_DOTL_ACCMODE) != P9_DOTL_RDONLY
                 || (flags & (P9_DOTL_TRUNC | P9_DOTL_CREAT | P9_DOTL_APPEND)) != 0)
         {
             return Err(libc::EROFS as u32);
         }
-        let path_fd_raw = self.path_fd_of(fid)?;
+        let (path_fd_raw, uid) = self.path_fd_and_uid(fid)?;
         let st = fstat_fd(path_fd_raw)?;
+
+        // Validate pinned inode type before reopening `/proc/self/fd/<fd>` (`#3686`, `#3701`).
+        if is_symlink(&st) {
+            return Err(libc::ELOOP as u32);
+        }
+        if (flags & P9_DOTL_DIRECTORY) != 0 && !is_dir(&st) {
+            return Err(libc::ENOTDIR as u32);
+        }
+        let acc = flags & P9_DOTL_ACCMODE;
+        let need_r = acc == P9_DOTL_RDONLY || acc == P9_DOTL_RDWR;
+        let need_w = acc == P9_DOTL_WRONLY
+            || acc == P9_DOTL_RDWR
+            || (flags & (P9_DOTL_TRUNC | P9_DOTL_APPEND)) != 0;
+        if is_dir(&st) {
+            if (flags & P9_DOTL_ACCMODE) != P9_DOTL_RDONLY
+                || (flags & (P9_DOTL_TRUNC | P9_DOTL_APPEND)) != 0
+            {
+                return Err(libc::EISDIR as u32);
+            }
+        } else if !is_regular(&st) {
+            // Refuse opening device nodes, FIFOs, or sockets (`#3686`).
+            return Err(libc::ENXIO as u32);
+        }
+        check_access(uid, &st, need_r, need_w, false)?;
+
         let linux_flags = p9_flags_to_linux(flags, is_dir(&st));
         let opened = reopen_opath(path_fd_raw, linux_flags)?;
         let st = fstat_fd(opened.as_raw_fd())?;
+        let open_is_reg = is_regular(&st);
         let qid = qid_from_stat(&st);
-        if let Some(FidKind::Path { open_fd, dir_entries, .. }) = self.fids.get_mut(&fid) {
+        if let Some(FidKind::Path { open_fd, open_is_reg: reg_slot, .. }) = self.fids.get_mut(&fid)
+        {
             *open_fd = Some(opened);
-            *dir_entries = None;
+            *reg_slot = open_is_reg;
         }
         let mut w = Writer::with_capacity(17);
         w.write_qid(qid);
@@ -319,20 +452,32 @@ impl<'a> Session<'a> {
         wire::validate_entry_name(&name).map_err(|e| e.0)?;
         let flags = cur.read_u32().map_err(|e| e.0)?;
         let mode = cur.read_u32().map_err(|e| e.0)?;
-        let _gid = cur.read_u32().map_err(|e| e.0)?;
+        let gid = cur.read_u32().map_err(|e| e.0)?;
+        if (flags & !P9_DOTL_KNOWN_OPEN_FLAGS) != 0 {
+            return Err(libc::EINVAL as u32);
+        }
 
-        let (dir_fd, mut components) = self.dir_fd_and_components(fid)?;
+        let (dir_fd, mut components, path_stale, uid) = self.dir_info(fid)?;
+        let dir_st = fstat_fd(dir_fd)?;
+        check_access(uid, &dir_st, false, true, true)?;
         let cname = cstring_from_bytes(&name)?;
+        // Never allow `Tlcreate` to create anything other than a regular file or follow symlinks.
         let linux_flags = p9_flags_to_linux(flags, false) | libc::O_CREAT | libc::O_NOFOLLOW;
+        let create_mode = sanitize_mode_for_uid(uid, mode);
         // SAFETY: `cname` is NUL-terminated.
         let fd = unsafe {
-            libc::openat(dir_fd, cname.as_ptr(), linux_flags, (mode & 0o7777) as libc::c_uint)
+            libc::openat(dir_fd, cname.as_ptr(), linux_flags, create_mode as libc::c_uint)
         };
         if fd < 0 {
             return Err(last_errno());
         }
         // SAFETY: `fd` is a newly opened descriptor.
         let opened = unsafe { OwnedFd::from_raw_fd(fd) };
+        let st = fstat_fd(opened.as_raw_fd())?;
+        if !is_regular(&st) {
+            return Err(libc::ENXIO as u32);
+        }
+        apply_created_owner_fd(opened.as_raw_fd(), uid, gid);
         let new_path_fd = open_opath_dup(opened.as_raw_fd())?;
         let st = fstat_fd(opened.as_raw_fd())?;
         let qid = qid_from_stat(&st);
@@ -342,8 +487,10 @@ impl<'a> Session<'a> {
             FidKind::Path {
                 path_fd: new_path_fd,
                 components,
+                path_stale,
                 open_fd: Some(opened),
-                dir_entries: None,
+                open_is_reg: true,
+                uid,
             },
         );
         let mut w = Writer::with_capacity(17);
@@ -357,15 +504,19 @@ impl<'a> Session<'a> {
         let name = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
         wire::validate_entry_name(&name).map_err(|e| e.0)?;
         let mode = cur.read_u32().map_err(|e| e.0)?;
-        let _gid = cur.read_u32().map_err(|e| e.0)?;
+        let gid = cur.read_u32().map_err(|e| e.0)?;
 
-        let dir_fd = self.dir_fd_of(dfid)?;
+        let (dir_fd, _, _, uid) = self.dir_info(dfid)?;
+        let dir_st = fstat_fd(dir_fd)?;
+        check_access(uid, &dir_st, false, true, true)?;
         let cname = cstring_from_bytes(&name)?;
+        let create_mode = sanitize_mode_for_uid(uid, mode);
         // SAFETY: `cname` is NUL-terminated.
-        if unsafe { libc::mkdirat(dir_fd, cname.as_ptr(), (mode & 0o7777) as libc::mode_t) } != 0 {
+        if unsafe { libc::mkdirat(dir_fd, cname.as_ptr(), create_mode as libc::mode_t) } != 0 {
             return Err(last_errno());
         }
         let child_fd = open_child_opath(dir_fd, &name)?;
+        apply_created_owner_opath(child_fd.as_raw_fd(), uid, gid);
         let st = fstat_fd(child_fd.as_raw_fd())?;
         let mut w = Writer::with_capacity(13);
         w.write_qid(qid_from_stat(&st));
@@ -380,9 +531,11 @@ impl<'a> Session<'a> {
         if target.is_empty() {
             return Err(libc::EINVAL as u32);
         }
-        let _gid = cur.read_u32().map_err(|e| e.0)?;
+        let gid = cur.read_u32().map_err(|e| e.0)?;
 
-        let dir_fd = self.dir_fd_of(dfid)?;
+        let (dir_fd, _, _, uid) = self.dir_info(dfid)?;
+        let dir_st = fstat_fd(dir_fd)?;
+        check_access(uid, &dir_st, false, true, true)?;
         let cname = cstring_from_bytes(&name)?;
         let ctarget = cstring_from_bytes(&target)?;
         // SAFETY: both strings are NUL-terminated.
@@ -390,33 +543,11 @@ impl<'a> Session<'a> {
             return Err(last_errno());
         }
         let child_fd = open_child_opath(dir_fd, &name)?;
+        apply_created_owner_opath(child_fd.as_raw_fd(), uid, gid);
         let st = fstat_fd(child_fd.as_raw_fd())?;
         let mut w = Writer::with_capacity(13);
         w.write_qid(qid_from_stat(&st));
         w.finish(RSYMLINK, tag).map_err(|e| e.0)
-    }
-
-    fn handle_mknod(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
-        let dfid = cur.read_u32().map_err(|e| e.0)?;
-        let name = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
-        wire::validate_entry_name(&name).map_err(|e| e.0)?;
-        let mode = cur.read_u32().map_err(|e| e.0)?;
-        let major = cur.read_u32().map_err(|e| e.0)?;
-        let minor = cur.read_u32().map_err(|e| e.0)?;
-        let _gid = cur.read_u32().map_err(|e| e.0)?;
-
-        let dir_fd = self.dir_fd_of(dfid)?;
-        let cname = cstring_from_bytes(&name)?;
-        let dev = libc::makedev(major, minor);
-        // SAFETY: `cname` is NUL-terminated.
-        if unsafe { libc::mknodat(dir_fd, cname.as_ptr(), mode as libc::mode_t, dev) } != 0 {
-            return Err(last_errno());
-        }
-        let child_fd = open_child_opath(dir_fd, &name)?;
-        let st = fstat_fd(child_fd.as_raw_fd())?;
-        let mut w = Writer::with_capacity(13);
-        w.write_qid(qid_from_stat(&st));
-        w.finish(RMKNOD, tag).map_err(|e| e.0)
     }
 
     fn handle_link(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
@@ -425,12 +556,21 @@ impl<'a> Session<'a> {
         let name = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
         wire::validate_entry_name(&name).map_err(|e| e.0)?;
 
-        let dir_fd = self.dir_fd_of(dfid)?;
+        let (dir_fd, _, _, uid) = self.dir_info(dfid)?;
+        let dir_st = fstat_fd(dir_fd)?;
+        check_access(uid, &dir_st, false, true, true)?;
         let target_fd = self.path_fd_of(fid)?;
+        let st = fstat_fd(target_fd)?;
+        if !is_regular(&st) {
+            return Err(libc::EPERM as u32);
+        }
+        if uid != 0 && st.st_uid != uid {
+            check_access(uid, &st, true, true, false)?;
+        }
         let cname = cstring_from_bytes(&name)?;
         let proc_path = proc_fd_cstr(target_fd);
         // SAFETY: `proc_path` and `cname` are NUL-terminated. `AT_SYMLINK_FOLLOW` resolves the
-        // `/proc/self/fd/<fd>` magic link to the underlying inode without following guest symlinks.
+        // `/proc/self/fd/<fd>` magic link to the underlying regular-file inode.
         if unsafe {
             libc::linkat(
                 libc::AT_FDCWD,
@@ -449,7 +589,9 @@ impl<'a> Session<'a> {
     fn handle_readlink(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
         let path_fd = self.path_fd_of(fid)?;
-        let mut buf = vec![0u8; MAX_SYMLINK_BYTES];
+        let max_target =
+            (self.msize as usize).saturating_sub(HEADER_SIZE + 2).min(MAX_SYMLINK_BYTES);
+        let mut buf = vec![0u8; max_target.saturating_add(1)];
         // SAFETY: Linux `readlinkat(fd, "", buf, len)` reads the symlink target of an `O_PATH` fd.
         let n = unsafe {
             libc::readlinkat(path_fd, c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len())
@@ -457,7 +599,11 @@ impl<'a> Session<'a> {
         if n < 0 {
             return Err(last_errno());
         }
-        buf.truncate(n as usize);
+        let n = n as usize;
+        if n > max_target {
+            return Err(libc::ENAMETOOLONG as u32);
+        }
+        buf.truncate(n);
         let mut w = Writer::with_capacity(2 + buf.len());
         w.write_bytes_str(&buf).map_err(|e| e.0)?;
         w.finish(RREADLINK, tag).map_err(|e| e.0)
@@ -490,10 +636,10 @@ impl<'a> Session<'a> {
         w.write_u64(st.st_mtime_nsec as u64);
         w.write_u64(st.st_ctime as u64);
         w.write_u64(st.st_ctime_nsec as u64);
-        w.write_u64(0); // btime_sec
-        w.write_u64(0); // btime_nsec
-        w.write_u64(0); // gen
-        w.write_u64(0); // data_version
+        w.write_u64(0);
+        w.write_u64(0);
+        w.write_u64(0);
+        w.write_u64(0);
         w.finish(RGETATTR, tag).map_err(|e| e.0)
     }
 
@@ -509,9 +655,9 @@ impl<'a> Session<'a> {
         let mtime_sec = cur.read_u64().map_err(|e| e.0)?;
         let mtime_nsec = cur.read_u64().map_err(|e| e.0)?;
 
-        let (path_fd, open_fd) = match self.fids.get(&fid) {
-            Some(FidKind::Path { path_fd, open_fd, .. }) => {
-                (path_fd.as_raw_fd(), open_fd.as_ref().map(|f| f.as_raw_fd()))
+        let (path_fd, open_fd, caller_uid) = match self.fids.get(&fid) {
+            Some(FidKind::Path { path_fd, open_fd, uid, .. }) => {
+                (path_fd.as_raw_fd(), open_fd.as_ref().map(|f| f.as_raw_fd()), *uid)
             }
             Some(FidKind::Xattr(_)) => return Err(libc::EINVAL as u32),
             None => return Err(libc::EBADF as u32),
@@ -520,11 +666,33 @@ impl<'a> Session<'a> {
         let symlink = is_symlink(&st);
         let proc_path = proc_fd_cstr(path_fd);
 
+        // Enforce POSIX credential policy for non-root attached fids (`#3706`).
+        if caller_uid != 0 {
+            if (valid & P9_SETATTR_UID) != 0 && uid != st.st_uid {
+                return Err(libc::EPERM as u32);
+            }
+            if (valid & P9_SETATTR_GID) != 0 && caller_uid != st.st_uid {
+                return Err(libc::EPERM as u32);
+            }
+            if (valid & P9_SETATTR_MODE) != 0 && caller_uid != st.st_uid {
+                return Err(libc::EPERM as u32);
+            }
+            if (valid & P9_SETATTR_SIZE) != 0 {
+                check_access(caller_uid, &st, false, true, false)?;
+            }
+            if (valid & (P9_SETATTR_ATIME | P9_SETATTR_MTIME)) != 0 && caller_uid != st.st_uid {
+                let explicit = (valid & (P9_SETATTR_ATIME_SET | P9_SETATTR_MTIME_SET)) != 0;
+                if explicit {
+                    return Err(libc::EPERM as u32);
+                }
+                check_access(caller_uid, &st, false, true, false)?;
+            }
+        }
+
         if (valid & (P9_SETATTR_UID | P9_SETATTR_GID)) != 0 {
             let new_uid = if (valid & P9_SETATTR_UID) != 0 { uid } else { u32::MAX };
             let new_gid = if (valid & P9_SETATTR_GID) != 0 { gid } else { u32::MAX };
-            // SAFETY: empty path + `AT_EMPTY_PATH` operates directly on `path_fd` (works on
-            // `O_PATH` fds including symlinks).
+            // SAFETY: empty path + `AT_EMPTY_PATH` operates directly on `path_fd`.
             let rc = unsafe {
                 libc::fchownat(
                     path_fd,
@@ -542,18 +710,22 @@ impl<'a> Session<'a> {
             if symlink {
                 return Err(libc::EOPNOTSUPP as u32);
             }
+            let target_mode = sanitize_mode_for_uid(caller_uid, mode) as libc::mode_t;
+            // SAFETY: `open_fd` is valid or `proc_path` is NUL-terminated.
             let rc = match open_fd {
-                Some(fd) => unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) },
-                None => unsafe {
-                    libc::chmod(proc_path.as_ptr(), (mode & 0o7777) as libc::mode_t)
-                },
+                Some(fd) => unsafe { libc::fchmod(fd, target_mode) },
+                None => unsafe { libc::chmod(proc_path.as_ptr(), target_mode) },
             };
             if rc != 0 {
                 return Err(last_errno());
             }
         }
         if (valid & P9_SETATTR_SIZE) != 0 {
+            if !is_regular(&st) {
+                return Err(libc::EINVAL as u32);
+            }
             let new_size = libc::off_t::try_from(size).map_err(|_| libc::EINVAL as u32)?;
+            // SAFETY: `open_fd` is valid or `proc_path` is NUL-terminated.
             let rc = match open_fd {
                 Some(fd) => unsafe { libc::ftruncate(fd, new_size) },
                 None => unsafe { libc::truncate(proc_path.as_ptr(), new_size) },
@@ -585,7 +757,6 @@ impl<'a> Session<'a> {
                 // SAFETY: `proc_path` is NUL-terminated and `times` has 2 elements.
                 unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) }
             } else {
-                // Symlink utimensat via parent dirfd is optional; ignore if symlink.
                 0
             };
             if rc != 0 {
@@ -617,6 +788,7 @@ impl<'a> Session<'a> {
         w.finish(RSTATFS, tag).map_err(|e| e.0)
     }
 
+    /// Streams directory entries directly from `readdir`/`seekdir` with O(1) memory (`#3699`).
     fn handle_readdir(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
         let offset = cur.read_u64().map_err(|e| e.0)?;
@@ -624,37 +796,69 @@ impl<'a> Session<'a> {
         let max_count = self.msize.saturating_sub((HEADER_SIZE + 4) as u32);
         let limit = req_count.min(max_count) as usize;
 
-        let path_fd_raw = self.path_fd_of(fid)?;
-        let need_snapshot = match self.fids.get(&fid) {
-            Some(FidKind::Path { dir_entries, .. }) => offset == 0 || dir_entries.is_none(),
-            _ => return Err(libc::EBADF as u32),
-        };
-        if need_snapshot {
-            let entries = read_dir_snapshot(path_fd_raw)?;
-            if let Some(FidKind::Path { dir_entries, .. }) = self.fids.get_mut(&fid) {
-                *dir_entries = Some(entries);
-            }
+        let (dir_path_fd, _, _, uid) = self.dir_info(fid)?;
+        let dir_st = fstat_fd(dir_path_fd)?;
+        check_access(uid, &dir_st, true, false, true)?;
+        let real_dir = reopen_opath(dir_path_fd, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let raw = std::os::fd::IntoRawFd::into_raw_fd(real_dir);
+        // SAFETY: `fdopendir` takes ownership of `raw`.
+        let dirp = unsafe { libc::fdopendir(raw) };
+        if dirp.is_null() {
+            // SAFETY: `fdopendir` failed so we still own `raw`.
+            unsafe { libc::close(raw) };
+            return Err(last_errno());
         }
-        let entries = match self.fids.get(&fid) {
-            Some(FidKind::Path { dir_entries: Some(entries), .. }) => entries,
-            _ => return Err(libc::EBADF as u32),
-        };
+        if offset != 0 {
+            // SAFETY: `dirp` is a valid `DIR*`; `offset` is a `d_off` cookie returned earlier.
+            unsafe { libc::seekdir(dirp, offset as libc::c_long) };
+        }
 
-        let start = usize::try_from(offset).unwrap_or(entries.len());
         let mut payload = Vec::with_capacity(limit.min(64 * 1024));
-        for (idx, entry) in entries.iter().enumerate().skip(start) {
-            let entry_len = 13 + 8 + 1 + 2 + entry.name.len();
-            if payload.len().saturating_add(entry_len) > limit {
+        loop {
+            // SAFETY: clear errno before `readdir` to distinguish EOF from error.
+            unsafe { *libc::__errno_location() = 0 };
+            // SAFETY: `dirp` is valid.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = unsafe { *libc::__errno_location() };
+                unsafe { libc::closedir(dirp) };
+                if err != 0 {
+                    return Err(err as u32);
+                }
                 break;
             }
-            payload.push(entry.qid.qtype);
-            payload.extend_from_slice(&entry.qid.version.to_le_bytes());
-            payload.extend_from_slice(&entry.qid.path.to_le_bytes());
-            let next_off = (idx as u64).saturating_add(1);
+            // SAFETY: `d_name` is NUL-terminated.
+            let name_bytes =
+                unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+            let entry_len = 13 + 8 + 1 + 2 + name_bytes.len();
+            if payload.len().saturating_add(entry_len) > limit {
+                unsafe { libc::closedir(dirp) };
+                break;
+            }
+            let dtype = unsafe { (*ent).d_type };
+            let qtype = match dtype {
+                libc::DT_DIR => QTDIR,
+                libc::DT_LNK => QTSYMLINK,
+                libc::DT_UNKNOWN => {
+                    if let Ok(child) = open_child_opath(dir_path_fd, name_bytes)
+                        && let Ok(st) = fstat_fd(child.as_raw_fd())
+                    {
+                        qid_from_stat(&st).qtype
+                    } else {
+                        QTFILE
+                    }
+                }
+                _ => QTFILE,
+            };
+            let ino = unsafe { (*ent).d_ino };
+            let next_off = unsafe { (*ent).d_off as u64 };
+            payload.push(qtype);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&ino.to_le_bytes());
             payload.extend_from_slice(&next_off.to_le_bytes());
-            payload.push(entry.dtype);
-            payload.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-            payload.extend_from_slice(&entry.name);
+            payload.push(dtype);
+            payload.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            payload.extend_from_slice(OsStr::from_bytes(name_bytes).as_bytes());
         }
 
         let mut w = Writer::with_capacity(4 + payload.len());
@@ -681,7 +885,7 @@ impl<'a> Session<'a> {
                 w.finish(RREAD, tag).map_err(|e| e.0)
             }
             Some(FidKind::Xattr(XattrFid::Create { .. })) => Err(libc::EINVAL as u32),
-            Some(FidKind::Path { open_fd: Some(open), .. }) => {
+            Some(FidKind::Path { open_fd: Some(open), open_is_reg: true, .. }) => {
                 let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL as u32)?;
                 let mut buf = vec![0u8; count];
                 // SAFETY: `buf` is valid for `count` bytes.
@@ -695,6 +899,9 @@ impl<'a> Session<'a> {
                 w.write_raw(&buf);
                 w.finish(RREAD, tag).map_err(|e| e.0)
             }
+            Some(FidKind::Path { open_fd: Some(_), open_is_reg: false, .. }) => {
+                Err(libc::EISDIR as u32)
+            }
             Some(FidKind::Path { open_fd: None, .. }) => Err(libc::EBADF as u32),
             None => Err(libc::EBADF as u32),
         }
@@ -707,22 +914,31 @@ impl<'a> Session<'a> {
         let data = cur.read_bytes(count).map_err(|e| e.0)?;
 
         match self.fids.get_mut(&fid) {
-            Some(FidKind::Xattr(XattrFid::Create { expected_size, buf, .. })) => {
+            Some(FidKind::Xattr(XattrFid::Create {
+                expected_size,
+                buf,
+                written_mask,
+                written_count,
+                ..
+            })) => {
                 let start = usize::try_from(offset).map_err(|_| libc::EINVAL as u32)?;
                 let end = start.checked_add(data.len()).ok_or(libc::EINVAL as u32)?;
                 if end > *expected_size || end > MAX_XATTR_BYTES {
                     return Err(libc::E2BIG as u32);
                 }
-                if buf.len() < end {
-                    buf.resize(end, 0);
-                }
                 buf[start..end].copy_from_slice(data);
+                for slot in &mut written_mask[start..end] {
+                    if !*slot {
+                        *slot = true;
+                        *written_count = written_count.saturating_add(1);
+                    }
+                }
                 let mut w = Writer::with_capacity(4);
                 w.write_u32(data.len() as u32);
                 w.finish(RWRITE, tag).map_err(|e| e.0)
             }
             Some(FidKind::Xattr(XattrFid::Read { .. })) => Err(libc::EINVAL as u32),
-            Some(FidKind::Path { open_fd: Some(open), .. }) => {
+            Some(FidKind::Path { open_fd: Some(open), open_is_reg: true, .. }) => {
                 let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL as u32)?;
                 // SAFETY: `data` is valid for `data.len()` bytes.
                 let n = unsafe {
@@ -734,6 +950,9 @@ impl<'a> Session<'a> {
                 let mut w = Writer::with_capacity(4);
                 w.write_u32(n as u32);
                 w.finish(RWRITE, tag).map_err(|e| e.0)
+            }
+            Some(FidKind::Path { open_fd: Some(_), open_is_reg: false, .. }) => {
+                Err(libc::EISDIR as u32)
             }
             Some(FidKind::Path { open_fd: None, .. }) => Err(libc::EBADF as u32),
             None => Err(libc::EBADF as u32),
@@ -754,13 +973,24 @@ impl<'a> Session<'a> {
         let fd = match open_fd {
             Some(fd) => fd,
             None => {
-                temp_fd = reopen_opath(path_fd, libc::O_RDONLY | libc::O_CLOEXEC)?;
+                let st = fstat_fd(path_fd)?;
+                if !is_regular(&st) && !is_dir(&st) {
+                    return Err(libc::EINVAL as u32);
+                }
+                let flags = if is_dir(&st) {
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC
+                } else {
+                    libc::O_RDONLY | libc::O_CLOEXEC
+                };
+                temp_fd = reopen_opath(path_fd, flags)?;
                 temp_fd.as_raw_fd()
             }
         };
         let rc = if datasync != 0 {
+            // SAFETY: `fd` is a valid open regular-file or directory descriptor.
             unsafe { libc::fdatasync(fd) }
         } else {
+            // SAFETY: `fd` is a valid open regular-file or directory descriptor.
             unsafe { libc::fsync(fd) }
         };
         if rc != 0 {
@@ -775,16 +1005,33 @@ impl<'a> Session<'a> {
         let new_name = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
         wire::validate_entry_name(&new_name).map_err(|e| e.0)?;
 
-        let old_components = match self.fids.get(&fid) {
-            Some(FidKind::Path { components, .. }) => components.clone(),
+        let (pinned_st, old_components, stale, uid) = match self.fids.get(&fid) {
+            Some(FidKind::Path { path_fd, components, path_stale, uid, .. }) => {
+                (fstat_fd(path_fd.as_raw_fd())?, components.clone(), *path_stale, *uid)
+            }
             Some(FidKind::Xattr(_)) => return Err(libc::EINVAL as u32),
             None => return Err(libc::EBADF as u32),
         };
+        if stale {
+            return Err(libc::ESTALE as u32);
+        }
         let Some((old_name, old_parent_parts)) = old_components.split_last() else {
             return Err(libc::EBUSY as u32);
         };
         let old_parent_fd = walk_from_root(self.root.raw_fd(), old_parent_parts)?;
-        let (new_dir_fd, mut new_components) = self.dir_fd_and_components(dfid)?;
+        // Verify the entry at `(old_parent_fd, old_name)` still points to the pinned inode (`#3695`).
+        verify_same_inode(old_parent_fd.as_raw_fd(), old_name, &pinned_st)?;
+        let old_parent_st = fstat_fd(old_parent_fd.as_raw_fd())?;
+        check_sticky_unlink(uid, &old_parent_st, &pinned_st)?;
+
+        let (new_dir_fd, mut new_components, new_stale, new_uid) = self.dir_info(dfid)?;
+        let new_dir_st = fstat_fd(new_dir_fd)?;
+        check_access(new_uid, &new_dir_st, false, true, true)?;
+        if let Ok(existing) = open_child_opath(new_dir_fd, &new_name)
+            && let Ok(existing_st) = fstat_fd(existing.as_raw_fd())
+        {
+            check_sticky_unlink(new_uid, &new_dir_st, &existing_st)?;
+        }
         let c_old = cstring_from_bytes(old_name)?;
         let c_new = cstring_from_bytes(&new_name)?;
         // SAFETY: both names are NUL-terminated.
@@ -795,8 +1042,11 @@ impl<'a> Session<'a> {
             return Err(last_errno());
         }
         new_components.push(new_name);
-        if let Some(FidKind::Path { components, .. }) = self.fids.get_mut(&fid) {
+        self.mark_prefix_stale(&old_components, Some(fid));
+        self.mark_prefix_stale(&new_components, Some(fid));
+        if let Some(FidKind::Path { components, path_stale, .. }) = self.fids.get_mut(&fid) {
             *components = new_components;
+            *path_stale = new_stale;
         }
         Writer::with_capacity(0).finish(RRENAME, tag).map_err(|e| e.0)
     }
@@ -809,14 +1059,32 @@ impl<'a> Session<'a> {
         let newname = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
         wire::validate_entry_name(&newname).map_err(|e| e.0)?;
 
-        let old_dir_fd = self.dir_fd_of(olddirfid)?;
-        let new_dir_fd = self.dir_fd_of(newdirfid)?;
+        let (old_dir_fd, mut old_path, _, old_uid) = self.dir_info(olddirfid)?;
+        let (new_dir_fd, mut new_path, _, new_uid) = self.dir_info(newdirfid)?;
+        let old_dir_st = fstat_fd(old_dir_fd)?;
+        let new_dir_st = fstat_fd(new_dir_fd)?;
+        check_access(old_uid, &old_dir_st, false, true, true)?;
+        check_access(new_uid, &new_dir_st, false, true, true)?;
+        if let Ok(src) = open_child_opath(old_dir_fd, &oldname)
+            && let Ok(src_st) = fstat_fd(src.as_raw_fd())
+        {
+            check_sticky_unlink(old_uid, &old_dir_st, &src_st)?;
+        }
+        if let Ok(dst) = open_child_opath(new_dir_fd, &newname)
+            && let Ok(dst_st) = fstat_fd(dst.as_raw_fd())
+        {
+            check_sticky_unlink(new_uid, &new_dir_st, &dst_st)?;
+        }
         let c_old = cstring_from_bytes(&oldname)?;
         let c_new = cstring_from_bytes(&newname)?;
         // SAFETY: both names are NUL-terminated.
         if unsafe { libc::renameat(old_dir_fd, c_old.as_ptr(), new_dir_fd, c_new.as_ptr()) } != 0 {
             return Err(last_errno());
         }
+        old_path.push(oldname);
+        new_path.push(newname);
+        self.mark_prefix_stale(&old_path, None);
+        self.mark_prefix_stale(&new_path, None);
         Writer::with_capacity(0).finish(RRENAMEAT, tag).map_err(|e| e.0)
     }
 
@@ -826,50 +1094,84 @@ impl<'a> Session<'a> {
         wire::validate_entry_name(&name).map_err(|e| e.0)?;
         let flags = cur.read_u32().map_err(|e| e.0)?;
 
-        let dir_fd = self.dir_fd_of(dfid)?;
+        let (dir_fd, mut target_path, _, uid) = self.dir_info(dfid)?;
+        let dir_st = fstat_fd(dir_fd)?;
+        check_access(uid, &dir_st, false, true, true)?;
+        if let Ok(child) = open_child_opath(dir_fd, &name)
+            && let Ok(child_st) = fstat_fd(child.as_raw_fd())
+        {
+            check_sticky_unlink(uid, &dir_st, &child_st)?;
+        }
         let cname = cstring_from_bytes(&name)?;
         let linux_flags = if (flags & P9_DOTL_AT_REMOVEDIR) != 0 { libc::AT_REMOVEDIR } else { 0 };
         // SAFETY: `cname` is NUL-terminated.
         if unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), linux_flags) } != 0 {
             return Err(last_errno());
         }
+        target_path.push(name);
+        self.mark_prefix_stale(&target_path, None);
         Writer::with_capacity(0).finish(RUNLINKAT, tag).map_err(|e| e.0)
     }
 
     fn handle_remove(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
-        let Some(entry) = self.fids.remove(&fid) else {
+        let Some(entry) = self.remove_fid(fid) else {
             return Err(libc::EBADF as u32);
         };
-        let FidKind::Path { path_fd, components, .. } = entry else {
+        let FidKind::Path { path_fd, components, path_stale, uid, .. } = entry else {
             return Err(libc::EINVAL as u32);
         };
+        if path_stale {
+            return Err(libc::ESTALE as u32);
+        }
         let Some((name, parent_parts)) = components.split_last() else {
             return Err(libc::EBUSY as u32);
         };
-        let st = fstat_fd(path_fd.as_raw_fd())?;
+        let pinned_st = fstat_fd(path_fd.as_raw_fd())?;
         let parent_fd = walk_from_root(self.root.raw_fd(), parent_parts)?;
+        // Verify the entry still matches the pinned inode before unlinking (`#3695`).
+        verify_same_inode(parent_fd.as_raw_fd(), name, &pinned_st)?;
+        let parent_st = fstat_fd(parent_fd.as_raw_fd())?;
+        check_sticky_unlink(uid, &parent_st, &pinned_st)?;
         let cname = cstring_from_bytes(name)?;
-        let flags = if is_dir(&st) { libc::AT_REMOVEDIR } else { 0 };
+        let flags = if is_dir(&pinned_st) { libc::AT_REMOVEDIR } else { 0 };
         // SAFETY: `cname` is NUL-terminated.
         if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), flags) } != 0 {
             return Err(last_errno());
         }
+        self.mark_prefix_stale(&components, None);
         Writer::with_capacity(0).finish(RREMOVE, tag).map_err(|e| e.0)
     }
 
     fn handle_clunk(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
-        let Some(removed) = self.fids.remove(&fid) else {
+        let Some(removed) = self.remove_fid(fid) else {
             return Err(libc::EBADF as u32);
         };
-        if let FidKind::Xattr(XattrFid::Create { path_fd, name, buf, flags, .. }) = removed {
+        if let FidKind::Xattr(XattrFid::Create {
+            path_fd,
+            name,
+            expected_size,
+            buf,
+            flags,
+            written_count,
+            ..
+        }) = removed
+        {
             let proc_path = proc_fd_cstr(path_fd.as_raw_fd());
-            let rc = if buf.is_empty() && flags == 0 {
-                // Linux 9P removes an xattr by calling `Txattrcreate` with `attr_size = 0` + `Tclunk`.
-                unsafe { libc::removexattr(proc_path.as_ptr(), name.as_ptr()) }
+            if expected_size == 0 {
+                // Explicit Linux 9P xattr removal (`attr_size == 0`, `#3696`).
+                // SAFETY: both paths are NUL-terminated.
+                if unsafe { libc::removexattr(proc_path.as_ptr(), name.as_ptr()) } != 0 {
+                    return Err(last_errno());
+                }
             } else {
-                unsafe {
+                // Reject incomplete/short xattr writes instead of corrupting or deleting (`#3696`).
+                if written_count != expected_size {
+                    return Err(libc::EINVAL as u32);
+                }
+                // SAFETY: both paths are NUL-terminated and `buf` holds `expected_size` bytes.
+                if unsafe {
                     libc::setxattr(
                         proc_path.as_ptr(),
                         name.as_ptr(),
@@ -877,10 +1179,10 @@ impl<'a> Session<'a> {
                         buf.len(),
                         flags,
                     )
+                } != 0
+                {
+                    return Err(last_errno());
                 }
-            };
-            if rc != 0 {
-                return Err(last_errno());
             }
         }
         Writer::with_capacity(0).finish(RCLUNK, tag).map_err(|e| e.0)
@@ -890,22 +1192,26 @@ impl<'a> Session<'a> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
         let newfid = cur.read_u32().map_err(|e| e.0)?;
         let name = cur.read_cstr_bytes().map_err(|e| e.0)?.to_vec();
-        self.check_fid_capacity(newfid)?;
+        self.ensure_fresh_fid(newfid)?;
 
-        let path_fd = self.path_fd_of(fid)?;
+        let (path_fd, uid) = self.path_fd_and_uid(fid)?;
         let st = fstat_fd(path_fd)?;
         if is_symlink(&st) {
             return Err(libc::ENODATA as u32);
         }
+        check_access(uid, &st, true, false, false)?;
         let proc_path = proc_fd_cstr(path_fd);
         let data = if name.is_empty() {
-            // List all xattr names.
             // SAFETY: `proc_path` is NUL-terminated.
             let len = unsafe { libc::listxattr(proc_path.as_ptr(), std::ptr::null_mut(), 0) };
             if len < 0 {
                 return Err(last_errno());
             }
-            let len = (len as usize).min(MAX_XATTR_BYTES);
+            let len = len as usize;
+            if len > MAX_XATTR_BYTES {
+                return Err(libc::E2BIG as u32);
+            }
+            self.check_xattr_budget(len)?;
             let mut buf = vec![0u8; len];
             if len > 0 {
                 let got = unsafe {
@@ -930,6 +1236,7 @@ impl<'a> Session<'a> {
             if len > MAX_XATTR_BYTES {
                 return Err(libc::E2BIG as u32);
             }
+            self.check_xattr_budget(len)?;
             let mut buf = vec![0u8; len];
             if len > 0 {
                 let got = unsafe {
@@ -948,6 +1255,7 @@ impl<'a> Session<'a> {
             buf
         };
         let size = data.len() as u64;
+        self.reserve_xattr_budget(data.len())?;
         self.fids.insert(newfid, FidKind::Xattr(XattrFid::Read { data }));
         let mut w = Writer::with_capacity(8);
         w.write_u64(size);
@@ -966,8 +1274,21 @@ impl<'a> Session<'a> {
         if expected_size > MAX_XATTR_BYTES {
             return Err(libc::E2BIG as u32);
         }
-        let path_fd = open_opath_dup(self.path_fd_of(fid)?)?;
+        let (path_fd_raw, uid) = self.path_fd_and_uid(fid)?;
+        let path_fd = open_opath_dup(path_fd_raw)?;
+        let st = fstat_fd(path_fd.as_raw_fd())?;
+        if is_symlink(&st) {
+            return Err(libc::EOPNOTSUPP as u32);
+        }
+        if uid != 0 {
+            if !name.starts_with(b"user.") {
+                return Err(libc::EPERM as u32);
+            }
+            check_access(uid, &st, false, true, false)?;
+        }
         let cname = cstring_from_bytes(&name)?;
+        self.reserve_xattr_budget(expected_size)?;
+        self.remove_fid(fid);
         self.fids.insert(
             fid,
             FidKind::Xattr(XattrFid::Create {
@@ -975,79 +1296,126 @@ impl<'a> Session<'a> {
                 name: cname,
                 expected_size,
                 flags: flags as i32,
-                buf: Vec::with_capacity(expected_size),
+                buf: vec![0u8; expected_size],
+                written_mask: vec![false; expected_size],
+                written_count: 0,
             }),
         );
         Writer::with_capacity(0).finish(RXATTRCREATE, tag).map_err(|e| e.0)
     }
 
-    fn handle_lock(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
-        let fid = cur.read_u32().map_err(|e| e.0)?;
-        let _lock_type = cur.read_u8().map_err(|e| e.0)?;
-        let _flags = cur.read_u32().map_err(|e| e.0)?;
-        let _start = cur.read_u64().map_err(|e| e.0)?;
-        let _length = cur.read_u64().map_err(|e| e.0)?;
-        let _proc_id = cur.read_u32().map_err(|e| e.0)?;
-        let _client_id = cur.read_str().map_err(|e| e.0)?;
-        let _ = self.path_fd_of(fid)?;
-        let mut w = Writer::with_capacity(1);
-        w.write_u8(P9_LOCK_SUCCESS);
-        w.finish(RLOCK, tag).map_err(|e| e.0)
-    }
-
-    fn handle_getlock(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
-        let fid = cur.read_u32().map_err(|e| e.0)?;
-        let _lock_type = cur.read_u8().map_err(|e| e.0)?;
-        let start = cur.read_u64().map_err(|e| e.0)?;
-        let length = cur.read_u64().map_err(|e| e.0)?;
-        let proc_id = cur.read_u32().map_err(|e| e.0)?;
-        let client_id = cur.read_str().map_err(|e| e.0)?.to_owned();
-        let _ = self.path_fd_of(fid)?;
-        let mut w = Writer::with_capacity(1 + 8 + 8 + 4 + 2 + client_id.len());
-        w.write_u8(P9_LOCK_TYPE_UNLCK);
-        w.write_u64(start);
-        w.write_u64(length);
-        w.write_u32(proc_id);
-        w.write_str(&client_id).map_err(|e| e.0)?;
-        w.finish(RGETLOCK, tag).map_err(|e| e.0)
-    }
-
     fn iounit(&self) -> u32 {
-        self.msize.saturating_sub(24).max(4096)
+        // Never exceed `msize - 24` (`Twrite` header is 23 bytes, `Rread` header is 11 bytes; `#3700`).
+        self.msize.saturating_sub(24).max(1)
     }
 
-    fn check_fid_capacity(&self, fid: u32) -> Result<(), u32> {
-        if !self.fids.contains_key(&fid) && self.fids.len() >= MAX_FIDS {
+    fn ensure_fresh_fid(&self, fid: u32) -> Result<(), u32> {
+        if self.fids.contains_key(&fid) {
+            return Err(libc::EINVAL as u32);
+        }
+        if self.fids.len() >= MAX_FIDS {
             return Err(libc::EMFILE as u32);
         }
         Ok(())
     }
 
+    fn check_xattr_budget(&self, additional: usize) -> Result<(), u32> {
+        let session_total = self.retained_xattr_bytes.saturating_add(additional);
+        if session_total > MAX_SESSION_XATTR_BYTES {
+            return Err(libc::ENOSPC as u32);
+        }
+        let server_total =
+            self.root.retained_xattr_bytes.load(Ordering::Acquire).saturating_add(additional);
+        if server_total > MAX_SERVER_XATTR_BYTES {
+            return Err(libc::ENOSPC as u32);
+        }
+        Ok(())
+    }
+
+    fn reserve_xattr_budget(&mut self, additional: usize) -> Result<(), u32> {
+        let session_total = self.retained_xattr_bytes.saturating_add(additional);
+        if session_total > MAX_SESSION_XATTR_BYTES {
+            return Err(libc::ENOSPC as u32);
+        }
+        let mut cur = self.root.retained_xattr_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(additional);
+            if next > MAX_SERVER_XATTR_BYTES {
+                return Err(libc::ENOSPC as u32);
+            }
+            match self.root.retained_xattr_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.retained_xattr_bytes = session_total;
+        Ok(())
+    }
+
+    fn release_xattr_budget(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let dec = bytes.min(self.retained_xattr_bytes);
+        self.retained_xattr_bytes -= dec;
+        self.root.retained_xattr_bytes.fetch_sub(dec, Ordering::AcqRel);
+    }
+
+    fn clear_all_fids(&mut self) {
+        self.fids.clear();
+        self.release_xattr_budget(self.retained_xattr_bytes);
+    }
+
+    fn remove_fid(&mut self, fid: u32) -> Option<FidKind> {
+        let removed = self.fids.remove(&fid)?;
+        if let FidKind::Xattr(ref x) = removed {
+            self.release_xattr_budget(x.retained_bytes());
+        }
+        Some(removed)
+    }
+
+    fn mark_prefix_stale(&mut self, prefix: &[Vec<u8>], skip_fid: Option<u32>) {
+        if prefix.is_empty() {
+            return;
+        }
+        for (&fid, kind) in &mut self.fids {
+            if Some(fid) == skip_fid {
+                continue;
+            }
+            if let FidKind::Path { components, path_stale, .. } = kind
+                && components.len() >= prefix.len()
+                && components[..prefix.len()] == *prefix
+            {
+                *path_stale = true;
+            }
+        }
+    }
+
     fn path_fd_of(&self, fid: u32) -> Result<RawFd, u32> {
+        self.path_fd_and_uid(fid).map(|(fd, _)| fd)
+    }
+
+    fn path_fd_and_uid(&self, fid: u32) -> Result<(RawFd, u32), u32> {
         match self.fids.get(&fid) {
-            Some(FidKind::Path { path_fd, .. }) => Ok(path_fd.as_raw_fd()),
+            Some(FidKind::Path { path_fd, uid, .. }) => Ok((path_fd.as_raw_fd(), *uid)),
             Some(FidKind::Xattr(_)) => Err(libc::EINVAL as u32),
             None => Err(libc::EBADF as u32),
         }
     }
 
-    fn dir_fd_of(&self, fid: u32) -> Result<RawFd, u32> {
-        let fd = self.path_fd_of(fid)?;
-        let st = fstat_fd(fd)?;
-        if !is_dir(&st) {
-            return Err(libc::ENOTDIR as u32);
-        }
-        Ok(fd)
-    }
-
-    fn dir_fd_and_components(&self, fid: u32) -> Result<(RawFd, Vec<Vec<u8>>), u32> {
+    fn dir_info(&self, fid: u32) -> Result<(RawFd, Vec<Vec<u8>>, bool, u32), u32> {
         match self.fids.get(&fid) {
-            Some(FidKind::Path { path_fd, components, .. }) => {
+            Some(FidKind::Path { path_fd, components, path_stale, uid, .. }) => {
                 let st = fstat_fd(path_fd.as_raw_fd())?;
                 if !is_dir(&st) {
                     return Err(libc::ENOTDIR as u32);
                 }
-                Ok((path_fd.as_raw_fd(), components.clone()))
+                Ok((path_fd.as_raw_fd(), components.clone(), *path_stale, *uid))
             }
             Some(FidKind::Xattr(_)) => Err(libc::EINVAL as u32),
             None => Err(libc::EBADF as u32),
@@ -1055,7 +1423,13 @@ impl<'a> Session<'a> {
     }
 }
 
-/// Serves 9P2000.L frames on a single connected stream until EOF, error, or `stop` is set.
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.release_xattr_budget(self.retained_xattr_bytes);
+    }
+}
+
+/// Serves 9P2000.L frames on a generic stream until EOF, error, or `stop` is set.
 pub fn serve_stream<S: Read + Write>(
     root: &ExportRoot,
     mut stream: S,
@@ -1063,7 +1437,8 @@ pub fn serve_stream<S: Read + Write>(
 ) -> std::io::Result<()> {
     let mut session = Session::new(root);
     while !stop.load(Ordering::Acquire) {
-        let Some(frame) = wire::read_frame(&mut stream, session.msize().max(MAX_MSIZE))? else {
+        // Enforce negotiated `session.msize()` directly (`#3700`).
+        let Some(frame) = wire::read_frame(&mut stream, session.msize())? else {
             break;
         };
         let reply = session.handle_frame(&frame);
@@ -1072,15 +1447,36 @@ pub fn serve_stream<S: Read + Write>(
     Ok(())
 }
 
+/// Serves 9P2000.L frames on an open socket file descriptor, polling with a 100ms timeout so
+/// `stop` interrupts idle connections promptly during shutdown (`#3702`).
+pub fn serve_stream_file(
+    root: &ExportRoot,
+    mut file: std::fs::File,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut session = Session::new(root);
+    let fd = file.as_raw_fd();
+    while !stop.load(Ordering::Acquire) {
+        let Some(frame) = wire::read_frame_interruptible(fd, session.msize(), stop)? else {
+            break;
+        };
+        let reply = session.handle_frame(&frame);
+        file.write_all(&reply)?;
+    }
+    Ok(())
+}
+
 /// Runs an accept loop over a raw listening file descriptor (`AF_VSOCK`, `AF_UNIX`, or `AF_INET`),
-/// spawning one thread per connection until `stop` becomes true.
+/// spawning one thread per connection, reaping finished threads continuously, and shutting down
+/// cleanly when `stop` becomes true (`#3702`).
 pub fn serve_listener(
     root: Arc<ExportRoot>,
     listener_fd: OwnedFd,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let mut workers = Vec::new();
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Acquire) {
+        reap_finished(&mut workers);
         let mut pfd = libc::pollfd { fd: listener_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` is a valid single-element array.
         let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
@@ -1118,7 +1514,7 @@ pub fn serve_listener(
         if let Ok(handle) = std::thread::Builder::new()
             .name("cladefs-9p-conn".into())
             .spawn(move || {
-                let _ = serve_stream(&root, file, &stop_conn);
+                let _ = serve_stream_file(&root, file, &stop_conn);
             })
         {
             workers.push(handle);
@@ -1128,6 +1524,18 @@ pub fn serve_listener(
         let _ = handle.join();
     }
     Ok(())
+}
+
+fn reap_finished(workers: &mut Vec<std::thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let h = workers.swap_remove(i);
+            let _ = h.join();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Binds an `AF_VSOCK` stream listener on `VMADDR_CID_ANY:port`.
@@ -1154,6 +1562,7 @@ pub fn bind_vsock(port: u32) -> std::io::Result<OwnedFd> {
     {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `owned` is a valid bound vsock descriptor.
     if unsafe { libc::listen(owned.as_raw_fd(), 64) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1203,8 +1612,51 @@ fn is_dir(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 }
 
+fn is_regular(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+}
+
 fn is_symlink(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+fn verify_same_inode(parent_fd: RawFd, name: &[u8], expected: &libc::stat) -> Result<(), u32> {
+    let child = open_child_opath(parent_fd, name).map_err(|e| {
+        if e == libc::ENOENT as u32 { libc::ESTALE as u32 } else { e }
+    })?;
+    let actual = fstat_fd(child.as_raw_fd())?;
+    if actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino {
+        return Err(libc::ESTALE as u32);
+    }
+    Ok(())
+}
+
+fn apply_created_owner_fd(fd: RawFd, uid: u32, gid: u32) {
+    // When running as root (inside unkernel guest), apply the attached client's uid and requested
+    // gid so newly created files carry proper ownership (`#3706`).
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let target_gid = if gid == u32::MAX { u32::MAX } else { gid };
+        // SAFETY: `fd` is a valid open descriptor.
+        let _ = unsafe { libc::fchown(fd, uid, target_gid) };
+    }
+}
+
+fn apply_created_owner_opath(fd: RawFd, uid: u32, gid: u32) {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let target_gid = if gid == u32::MAX { u32::MAX } else { gid };
+        // SAFETY: empty path with `AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW` acts directly on `fd`.
+        let _ = unsafe {
+            libc::fchownat(
+                fd,
+                c"".as_ptr(),
+                uid,
+                target_gid,
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+    }
 }
 
 fn qid_from_stat(st: &libc::stat) -> Qid {
@@ -1218,8 +1670,7 @@ fn qid_from_stat(st: &libc::stat) -> Qid {
 }
 
 fn open_opath_dup(fd: RawFd) -> Result<OwnedFd, u32> {
-    // SAFETY: `openat(fd, "", O_PATH | O_EMPTY_PATH)` is invalid; reopen via `openat(fd, ".", ...)`
-    // for directories or `/proc/self/fd/<fd>` with `O_PATH | O_NOFOLLOW` or `dup` via `fcntl`.
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid descriptor.
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
         return Err(last_errno());
@@ -1251,8 +1702,10 @@ fn walk_from_root(root_fd: RawFd, components: &[Vec<u8>]) -> Result<OwnedFd, u32
 
 fn reopen_opath(path_fd: RawFd, flags: libc::c_int) -> Result<OwnedFd, u32> {
     let proc_path = proc_fd_cstr(path_fd);
+    // Note: never pass `O_NOFOLLOW` here because `/proc/self/fd/<fd>` is a magic symlink; symlink
+    // and type checks are enforced against `fstat(path_fd)` before calling `reopen_opath` (`#3701`).
     // SAFETY: `proc_path` is NUL-terminated.
-    let fd = unsafe { libc::open(proc_path.as_ptr(), flags | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::open(proc_path.as_ptr(), (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(last_errno());
     }
@@ -1261,82 +1714,59 @@ fn reopen_opath(path_fd: RawFd, flags: libc::c_int) -> Result<OwnedFd, u32> {
 }
 
 fn p9_flags_to_linux(flags: u32, dir: bool) -> libc::c_int {
+    if dir {
+        return libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    }
     let mut out = match flags & P9_DOTL_ACCMODE {
         P9_DOTL_WRONLY => libc::O_WRONLY,
         P9_DOTL_RDWR => libc::O_RDWR,
         _ => libc::O_RDONLY,
     };
-    if dir {
-        out = libc::O_RDONLY | libc::O_DIRECTORY;
-    } else {
-        if (flags & P9_DOTL_TRUNC) != 0 {
-            out |= libc::O_TRUNC;
-        }
-        if (flags & P9_DOTL_APPEND) != 0 {
-            out |= libc::O_APPEND;
-        }
-        if (flags & P9_DOTL_EXCL) != 0 {
-            out |= libc::O_EXCL;
-        }
-        if (flags & P9_DOTL_DIRECTORY) != 0 {
-            out |= libc::O_DIRECTORY;
-        }
-        if (flags & P9_DOTL_NOFOLLOW) != 0 {
-            out |= libc::O_NOFOLLOW;
-        }
+    if (flags & P9_DOTL_TRUNC) != 0 {
+        out |= libc::O_TRUNC;
     }
+    if (flags & P9_DOTL_APPEND) != 0 {
+        out |= libc::O_APPEND;
+    }
+    if (flags & P9_DOTL_EXCL) != 0 {
+        out |= libc::O_EXCL;
+    }
+    // `P9_DOTL_NOFOLLOW` and `P9_DOTL_DIRECTORY` are validated against the pinned inode (`#3701`).
     out | libc::O_CLOEXEC
 }
 
-fn read_dir_snapshot(dir_path_fd: RawFd) -> Result<Vec<DirEntrySnapshot>, u32> {
-    let real_dir = reopen_opath(dir_path_fd, libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let raw = std::os::fd::IntoRawFd::into_raw_fd(real_dir);
-    // SAFETY: `fdopendir` takes ownership of `raw`.
-    let dirp = unsafe { libc::fdopendir(raw) };
-    if dirp.is_null() {
-        unsafe { libc::close(raw) };
-        return Err(last_errno());
+/// Checks POSIX access permissions for attached client `uid` against `st` (`#3706`).
+/// `uid == 0` has root access; non-root callers are checked against owner bits if `st.st_uid == uid`
+/// or other bits otherwise.
+fn check_access(uid: u32, st: &libc::stat, need_r: bool, need_w: bool, need_x: bool) -> Result<(), u32> {
+    if uid == 0 {
+        return Ok(());
     }
-    let mut out = Vec::new();
-    loop {
-        // Clear errno before `readdir` to distinguish EOF from error.
-        unsafe { *libc::__errno_location() = 0 };
-        // SAFETY: `dirp` is a valid `DIR*`.
-        let ent = unsafe { libc::readdir(dirp) };
-        if ent.is_null() {
-            let err = unsafe { *libc::__errno_location() };
-            unsafe { libc::closedir(dirp) };
-            if err != 0 {
-                return Err(err as u32);
-            }
-            break;
-        }
-        // SAFETY: `d_name` is NUL-terminated.
-        let name_bytes = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
-        let dtype = unsafe { (*ent).d_type };
-        let qtype = match dtype {
-            libc::DT_DIR => QTDIR,
-            libc::DT_LNK => QTSYMLINK,
-            libc::DT_UNKNOWN => {
-                // Fall back to fstatat when filesystem reports DT_UNKNOWN.
-                if let Ok(child) = open_child_opath(dir_path_fd, name_bytes)
-                    && let Ok(st) = fstat_fd(child.as_raw_fd())
-                {
-                    qid_from_stat(&st).qtype
-                } else {
-                    QTFILE
-                }
-            }
-            _ => QTFILE,
-        };
-        let ino = unsafe { (*ent).d_ino };
-        out.push(DirEntrySnapshot {
-            qid: Qid { qtype, version: 0, path: ino },
-            dtype,
-            name: OsStr::from_bytes(name_bytes).as_bytes().to_vec(),
-        });
+    let bits = if st.st_uid == uid { (st.st_mode >> 6) & 0o7 } else { st.st_mode & 0o7 };
+    if (need_r && (bits & 0o4) == 0)
+        || (need_w && (bits & 0o2) == 0)
+        || (need_x && (bits & 0o1) == 0)
+    {
+        return Err(libc::EACCES as u32);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Enforces parent directory write+exec and sticky-bit unlink/rename restrictions (`#3706`).
+fn check_sticky_unlink(uid: u32, dir_st: &libc::stat, target_st: &libc::stat) -> Result<(), u32> {
+    if uid == 0 {
+        return Ok(());
+    }
+    check_access(uid, dir_st, false, true, true)?;
+    if (dir_st.st_mode & libc::S_ISVTX) != 0 && dir_st.st_uid != uid && target_st.st_uid != uid {
+        return Err(libc::EPERM as u32);
+    }
+    Ok(())
+}
+
+/// Strips `S_ISUID | S_ISGID` for non-root attached fids (`#3706`).
+fn sanitize_mode_for_uid(uid: u32, mode: u32) -> u32 {
+    if uid == 0 { mode & 0o7777 } else { mode & 0o1777 }
 }
 
 #[cfg(test)]
@@ -1351,12 +1781,19 @@ mod tests {
     }
 
     #[test]
-    fn rw_lifecycle_walk_create_write_read_xattr_fsync_rename_unlink() {
+    fn rw_lifecycle_walk_create_write_read_fsync_readdir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = ExportRoot::open(tmp.path(), Config::default()).unwrap();
         let mut s = Session::new(&root);
 
-        // Tversion
+        // Tversion with too-small msize is refused (`#3700`).
+        let bad_ver = s.handle_frame(&req(TVERSION, 1, |w| {
+            w.write_u32(1024);
+            w.write_str(VERSION_9P2000_L).unwrap();
+        }));
+        assert_eq!(Cursor::from_frame(&bad_ver).unwrap().0, RLERROR);
+
+        // Valid Tversion
         let rep = s.handle_frame(&req(TVERSION, 1, |w| {
             w.write_u32(1 << 20);
             w.write_str(VERSION_9P2000_L).unwrap();
@@ -1374,8 +1811,19 @@ mod tests {
             w.write_str("").unwrap();
             w.write_u32(0);
         }));
-        let (ty, _, _) = Cursor::from_frame(&rep).unwrap();
-        assert_eq!(ty, RATTACH);
+        assert_eq!(Cursor::from_frame(&rep).unwrap().0, RATTACH);
+
+        // Duplicate attach onto fid=1 must fail with EINVAL (`#3697`).
+        let dup = s.handle_frame(&req(TATTACH, 20, |w| {
+            w.write_u32(1);
+            w.write_u32(u32::MAX);
+            w.write_str("root").unwrap();
+            w.write_str("").unwrap();
+            w.write_u32(0);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&dup).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EINVAL as u32);
 
         // Tmkdir "sub"
         let rep = s.handle_frame(&req(TMKDIR, 3, |w| {
@@ -1399,7 +1847,7 @@ mod tests {
         let rep = s.handle_frame(&req(TLCREATE, 5, |w| {
             w.write_u32(2);
             w.write_str("hello.txt").unwrap();
-            w.write_u32(P9_DOTL_RDWR);
+            w.write_u32(P9_DOTL_RDWR | P9_DOTL_NOFOLLOW);
             w.write_u32(0o644);
             w.write_u32(0);
         }));
@@ -1435,12 +1883,134 @@ mod tests {
         let n = c.read_u32().unwrap() as usize;
         assert_eq!(c.read_bytes(n).unwrap(), payload);
 
+        // Streaming Treaddir on root fid=1 works without snapshot state (`#3699`).
+        let rep = s.handle_frame(&req(TREADDIR, 10, |w| {
+            w.write_u32(1);
+            w.write_u64(0);
+            w.write_u32(4096);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RREADDIR);
+        assert!(c.read_u32().unwrap() > 0);
+
         // Clunk fid 2
         let rep = s.handle_frame(&req(TCLUNK, 9, |w| w.write_u32(2)));
         assert_eq!(Cursor::from_frame(&rep).unwrap().0, RCLUNK);
 
-        // Verify on host filesystem
         assert_eq!(std::fs::read(tmp.path().join("sub/hello.txt")).unwrap(), payload);
+    }
+
+    #[test]
+    fn rejects_special_inodes_stale_remove_short_xattr_and_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"original").unwrap();
+        // Create a FIFO inside backing dir to verify `#3686` blocks opening special files.
+        let fifo = CString::new(tmp.path().join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+        let root = ExportRoot::open(tmp.path(), Config::default()).unwrap();
+        let mut s = Session::new(&root);
+
+        // Attach root as fid 1.
+        let rep = s.handle_frame(&req(TATTACH, 1, |w| {
+            w.write_u32(1);
+            w.write_u32(u32::MAX);
+            w.write_str("root").unwrap();
+            w.write_str("").unwrap();
+        }));
+        assert_eq!(Cursor::from_frame(&rep).unwrap().0, RATTACH);
+
+        // Walk to FIFO and attempt Tlopen -> ENXIO (`#3686`).
+        let rep = s.handle_frame(&req(TWALK, 2, |w| {
+            w.write_u32(1);
+            w.write_u32(10);
+            w.write_u16(1);
+            w.write_str("pipe").unwrap();
+        }));
+        assert_eq!(Cursor::from_frame(&rep).unwrap().0, RWALK);
+        let rep = s.handle_frame(&req(TLOPEN, 3, |w| {
+            w.write_u32(10);
+            w.write_u32(P9_DOTL_RDONLY);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::ENXIO as u32);
+
+        // Tmknod -> EOPNOTSUPP (`#3686`).
+        let rep = s.handle_frame(&req(TMKNOD, 4, |w| {
+            w.write_u32(1);
+            w.write_str("devnull").unwrap();
+            w.write_u32(0o020666);
+            w.write_u32(1);
+            w.write_u32(3);
+            w.write_u32(0);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EOPNOTSUPP as u32);
+
+        // Tlock -> EOPNOTSUPP (`#3698`).
+        let rep = s.handle_frame(&req(TLOCK, 5, |w| {
+            w.write_u32(1);
+            w.write_u8(1);
+            w.write_u32(0);
+            w.write_u64(0);
+            w.write_u64(0);
+            w.write_u32(1);
+            w.write_str("c").unwrap();
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EOPNOTSUPP as u32);
+
+        // Walk to a.txt as fid 20, then replace a.txt via unlinkat + create; Tremove on stale
+        // fid 20 must return ESTALE and preserve the replacement file (`#3695`).
+        assert_eq!(
+            Cursor::from_frame(&s.handle_frame(&req(TWALK, 6, |w| {
+                w.write_u32(1);
+                w.write_u32(20);
+                w.write_u16(1);
+                w.write_str("a.txt").unwrap();
+            })))
+            .unwrap()
+            .0,
+            RWALK
+        );
+        std::fs::remove_file(tmp.path().join("a.txt")).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"replacement").unwrap();
+        let rep = s.handle_frame(&req(TREMOVE, 7, |w| w.write_u32(20)));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::ESTALE as u32);
+        assert_eq!(std::fs::read(tmp.path().join("a.txt")).unwrap(), b"replacement");
+
+        // Short xattr write followed by clunk must fail with EINVAL (`#3696`).
+        assert_eq!(
+            Cursor::from_frame(&s.handle_frame(&req(TWALK, 8, |w| {
+                w.write_u32(1);
+                w.write_u32(21);
+                w.write_u16(1);
+                w.write_str("a.txt").unwrap();
+            })))
+            .unwrap()
+            .0,
+            RWALK
+        );
+        assert_eq!(
+            Cursor::from_frame(&s.handle_frame(&req(TXATTRCREATE, 9, |w| {
+                w.write_u32(21);
+                w.write_str("user.test").unwrap();
+                w.write_u64(8);
+                w.write_u32(0);
+            })))
+            .unwrap()
+            .0,
+            RXATTRCREATE
+        );
+        let rep = s.handle_frame(&req(TCLUNK, 10, |w| w.write_u32(21)));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EINVAL as u32);
     }
 
     #[test]
@@ -1455,7 +2025,6 @@ mod tests {
             .unwrap();
         let mut s = Session::new(&root);
 
-        // Attach root as fid 1.
         let rep = s.handle_frame(&req(TATTACH, 1, |w| {
             w.write_u32(1);
             w.write_u32(u32::MAX);
@@ -1464,7 +2033,7 @@ mod tests {
         }));
         assert_eq!(Cursor::from_frame(&rep).unwrap().0, RATTACH);
 
-        // Walk `..` from root must stay at root, never escape.
+        // Walk `..` from root stays at root.
         let rep = s.handle_frame(&req(TWALK, 2, |w| {
             w.write_u32(1);
             w.write_u32(2);
@@ -1474,7 +2043,7 @@ mod tests {
         }));
         assert_eq!(Cursor::from_frame(&rep).unwrap().0, RWALK);
 
-        // Walk through symlink to outside directory must fail (ENOTDIR on O_PATH symlink fd).
+        // Walk through symlink to outside directory does not traverse out of root.
         let rep = s.handle_frame(&req(TWALK, 3, |w| {
             w.write_u32(1);
             w.write_u32(3);
@@ -1484,10 +2053,9 @@ mod tests {
         }));
         let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
         assert_eq!(ty, RWALK);
-        // Only 1 qid walked (the symlink itself); second step did not traverse out of root.
         assert_eq!(c.read_u16().unwrap(), 1);
 
-        // Read-only refuses Tlcreate and writable Tlopen with EROFS.
+        // Read-only refuses Tmkdir and writable Tlopen with EROFS.
         let rep = s.handle_frame(&req(TMKDIR, 4, |w| {
             w.write_u32(1);
             w.write_str("nope").unwrap();
@@ -1506,10 +2074,10 @@ mod tests {
         assert_eq!(ty, RLERROR);
         assert_eq!(c.read_u32().unwrap(), libc::EROFS as u32);
 
-        // Read-only allows RDONLY Tlopen and Tread.
+        // Read-only allows RDONLY + NOFOLLOW on regular file (verifying `#3701` doesn't ELOOP).
         let rep = s.handle_frame(&req(TLOPEN, 6, |w| {
             w.write_u32(2);
-            w.write_u32(P9_DOTL_RDONLY);
+            w.write_u32(P9_DOTL_RDONLY | P9_DOTL_NOFOLLOW);
         }));
         assert_eq!(Cursor::from_frame(&rep).unwrap().0, RLOPEN);
 
@@ -1522,5 +2090,166 @@ mod tests {
         assert_eq!(ty, RREAD);
         let n = c.read_u32().unwrap() as usize;
         assert_eq!(c.read_bytes(n).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn non_root_uid_enforces_mode_bits_and_server_xattr_budget_is_shared() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"topsecret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let root = ExportRoot::open(tmp.path(), Config::default()).unwrap();
+        let mut non_root = Session::new(&root);
+
+        // Attach as non-root uid 12345 (assuming test isn't running as 12345).
+        // SAFETY: `geteuid` has no preconditions.
+        let unpriv_uid: u32 = if unsafe { libc::geteuid() } == 12345 { 12346 } else { 12345 };
+        assert_eq!(
+            Cursor::from_frame(&non_root.handle_frame(&req(TATTACH, 1, |w| {
+                w.write_u32(1);
+                w.write_u32(u32::MAX);
+                w.write_str("nobody").unwrap();
+                w.write_str("").unwrap();
+                w.write_u32(unpriv_uid);
+            })))
+            .unwrap()
+            .0,
+            RATTACH
+        );
+
+        // Walking into 0755 root to secret.txt succeeds, but opening 0600 file fails EACCES (`#3706`).
+        assert_eq!(
+            Cursor::from_frame(&non_root.handle_frame(&req(TWALK, 2, |w| {
+                w.write_u32(1);
+                w.write_u32(2);
+                w.write_u16(1);
+                w.write_str("secret.txt").unwrap();
+            })))
+            .unwrap()
+            .0,
+            RWALK
+        );
+        let rep = non_root.handle_frame(&req(TLOPEN, 3, |w| {
+            w.write_u32(2);
+            w.write_u32(P9_DOTL_RDONLY);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EACCES as u32);
+
+        // Non-root chmod on another owner's file fails EPERM (`#3706`).
+        let rep = non_root.handle_frame(&req(TSETATTR, 4, |w| {
+            w.write_u32(2);
+            w.write_u32(P9_SETATTR_MODE);
+            w.write_u32(0o666);
+            w.write_u32(0);
+            w.write_u32(0);
+            w.write_u64(0);
+            w.write_u64(0);
+            w.write_u64(0);
+            w.write_u64(0);
+            w.write_u64(0);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::EPERM as u32);
+
+        // Shared xattr budget across sessions (`#3699`): 4 sessions * 256 KiB fills the 1 MiB cap,
+        // so a 5th session's xattrcreate fails with ENOSPC until an earlier session drops.
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            let mut s = Session::new(&root);
+            assert_eq!(
+                Cursor::from_frame(&s.handle_frame(&req(TATTACH, 1, |w| {
+                    w.write_u32(1);
+                    w.write_u32(u32::MAX);
+                    w.write_str("root").unwrap();
+                    w.write_str("").unwrap();
+                    w.write_u32(0);
+                })))
+                .unwrap()
+                .0,
+                RATTACH
+            );
+            for i in 0..4u32 {
+                let fid = 10 + i;
+                assert_eq!(
+                    Cursor::from_frame(&s.handle_frame(&req(TWALK, 2, |w| {
+                        w.write_u32(1);
+                        w.write_u32(fid);
+                        w.write_u16(1);
+                        w.write_str("secret.txt").unwrap();
+                    })))
+                    .unwrap()
+                    .0,
+                    RWALK
+                );
+                assert_eq!(
+                    Cursor::from_frame(&s.handle_frame(&req(TXATTRCREATE, 3, |w| {
+                        w.write_u32(fid);
+                        w.write_str("user.big").unwrap();
+                        w.write_u64(MAX_XATTR_BYTES as u64);
+                        w.write_u32(0);
+                    })))
+                    .unwrap()
+                    .0,
+                    RXATTRCREATE
+                );
+            }
+            sessions.push(s);
+        }
+        assert_eq!(root.retained_xattr_bytes.load(Ordering::Acquire), MAX_SERVER_XATTR_BYTES);
+
+        let mut fifth = Session::new(&root);
+        assert_eq!(
+            Cursor::from_frame(&fifth.handle_frame(&req(TATTACH, 1, |w| {
+                w.write_u32(1);
+                w.write_u32(u32::MAX);
+                w.write_str("root").unwrap();
+                w.write_str("").unwrap();
+                w.write_u32(0);
+            })))
+            .unwrap()
+            .0,
+            RATTACH
+        );
+        assert_eq!(
+            Cursor::from_frame(&fifth.handle_frame(&req(TWALK, 2, |w| {
+                w.write_u32(1);
+                w.write_u32(10);
+                w.write_u16(1);
+                w.write_str("secret.txt").unwrap();
+            })))
+            .unwrap()
+            .0,
+            RWALK
+        );
+        let rep = fifth.handle_frame(&req(TXATTRCREATE, 3, |w| {
+            w.write_u32(10);
+            w.write_str("user.overflow").unwrap();
+            w.write_u64(16);
+            w.write_u32(0);
+        }));
+        let (ty, _, mut c) = Cursor::from_frame(&rep).unwrap();
+        assert_eq!(ty, RLERROR);
+        assert_eq!(c.read_u32().unwrap(), libc::ENOSPC as u32);
+
+        drop(sessions);
+        assert_eq!(root.retained_xattr_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            Cursor::from_frame(&fifth.handle_frame(&req(TXATTRCREATE, 4, |w| {
+                w.write_u32(10);
+                w.write_str("user.ok").unwrap();
+                w.write_u64(16);
+                w.write_u32(0);
+            })))
+            .unwrap()
+            .0,
+            RXATTRCREATE
+        );
     }
 }

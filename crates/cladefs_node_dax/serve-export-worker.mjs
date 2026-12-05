@@ -4,10 +4,10 @@
 // Out-of-process `unkernel` remote-export worker spawned by `cladefsd::export` (boards 16073, 16074).
 //
 // Connects `CladefsDaxDisk` to a cell-scoped `cladefsd` Unix socket, mounts `/dev/kwdax0` as XFS
-// (`-o dax=always,discard` for RW or `-o ro,norecovery,dax=always` for RO), runs the protocol's
-// in-guest server (`cladefs-9pd` over AF_VSOCK port 5640 for `9p`; `cladefs-nfsd` driving Linux
-// `knfsd` over guest loopback TCP port 2049 for `nfs4`), and bridges incoming connections from a
-// private host Unix socket into the guest.
+// (`-o dax=always,discard,nodev,nosuid` for RW or `-o ro,norecovery,dax=always,nodev,nosuid` for RO),
+// runs the protocol's in-guest server (`cladefs-9pd` over AF_VSOCK port 5640 for `9p`;
+// `cladefs-nfsd` driving Linux `knfsd` over guest loopback TCP port 2049 for `nfs4`), and bridges
+// incoming connections from a private host Unix socket into the guest.
 
 import fs from 'node:fs';
 import net from 'node:net';
@@ -23,6 +23,20 @@ console.info = (...args) => console.error(...args);
 
 function send(msg) {
   rpcOut.write(`${JSON.stringify(msg)}\n`);
+}
+
+function extractErrno(err) {
+  if (!err || typeof err !== 'object') return null;
+  if (typeof err.code === 'string' && /^E[A-Z0-9]+$/.test(err.code)) {
+    return err.code;
+  }
+  if (typeof err.errno === 'number' && Number.isInteger(err.errno) && err.errno > 0) {
+    return err.errno;
+  }
+  const msg = typeof err.message === 'string' ? err.message : String(err);
+  const m = msg.match(/(?:^|[\s:(])(E[A-Z0-9]+)\s*\(errno\s+\d+\)/);
+  if (m) return m[1];
+  return null;
 }
 
 let vm = null;
@@ -237,40 +251,67 @@ async function startProtocol(params) {
   throw new Error(`unsupported export protocol: ${String(protocol)}`);
 }
 
+async function waitForPidExit(pid, label) {
+  // Poll `/proc/$pid` and `kill -0` because `vm.exec` runs in a separate shell that is not the
+  // parent of the background server process (review 575 #3694).
+  const script =
+    `kill -TERM ${pid} 2>/dev/null || true; ` +
+    `i=0; while kill -0 ${pid} 2>/dev/null; do ` +
+    `  if [ "$i" -ge 50 ]; then break; fi; ` +
+    `  i=$((i + 1)); sleep 0.1; ` +
+    `done; ` +
+    `if kill -0 ${pid} 2>/dev/null; then ` +
+    `  kill -KILL ${pid} 2>/dev/null || true; ` +
+    `  j=0; while kill -0 ${pid} 2>/dev/null; do ` +
+    `    if [ "$j" -ge 20 ]; then echo "${label} pid ${pid} did not exit" >&2; exit 1; fi; ` +
+    `    j=$((j + 1)); sleep 0.1; ` +
+    `  done; ` +
+    `fi`;
+  await execChecked(`stop ${label}`, 'sh', ['-c', script]);
+}
+
 async function stopProtocol() {
   if (!vm || vm.kernel?.result) return;
   if (activeProtocol === '9p') {
     const pid = guestServerPid;
     guestServerPid = null;
     if (pid && /^\d+$/.test(pid)) {
-      await vm
-        .exec('sh', ['-c', `kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true`])
-        .catch(() => {});
+      await waitForPidExit(pid, 'cladefs-9pd');
     } else {
-      await vm.exec('sh', ['-c', 'killall -TERM cladefs-9pd 2>/dev/null || true']).catch(() => {});
+      await execChecked('stop cladefs-9pd', 'sh', [
+        '-c',
+        'killall -TERM cladefs-9pd 2>/dev/null || true; ' +
+          'i=0; while pidof cladefs-9pd >/dev/null 2>&1; do ' +
+          '  if [ "$i" -ge 50 ]; then killall -KILL cladefs-9pd 2>/dev/null || true; break; fi; ' +
+          '  i=$((i + 1)); sleep 0.1; ' +
+          'done',
+      ]);
     }
   } else if (activeProtocol === 'nfs4') {
     const pid = guestServerPid;
     guestServerPid = null;
     if (pid && /^\d+$/.test(pid)) {
-      await vm
-        .exec('sh', ['-c', `kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true`])
-        .catch(() => {});
+      await waitForPidExit(pid, 'cladefs-nfsd');
     } else {
-      await vm.exec('sh', ['-c', 'killall -TERM cladefs-nfsd 2>/dev/null || true']).catch(() => {});
+      await execChecked('stop cladefs-nfsd', 'sh', [
+        '-c',
+        'killall -TERM cladefs-nfsd 2>/dev/null || true; ' +
+          'i=0; while pidof cladefs-nfsd >/dev/null 2>&1; do ' +
+          '  if [ "$i" -ge 50 ]; then killall -KILL cladefs-nfsd 2>/dev/null || true; break; fi; ' +
+          '  i=$((i + 1)); sleep 0.1; ' +
+          'done',
+      ]);
     }
     // Belt-and-suspenders: ensure knfsd threads are stopped and sunrpc export caches flushed so
     // `umount /mnt/cell` never sees EBUSY even if `cladefs-nfsd` exited abnormally.
-    await vm
-      .exec('sh', [
-        '-c',
-        'echo 0 > /proc/fs/nfsd/threads 2>/dev/null || true; ' +
-          'ts=$(( $(date +%s) + 1 )); ' +
-          'for c in nfsd.export nfsd.fh auth.unix.ip; do ' +
-          '  echo "$ts" > "/proc/net/rpc/$c/flush" 2>/dev/null || true; ' +
-          'done',
-      ])
-      .catch(() => {});
+    await execChecked('flush knfsd threads and caches', 'sh', [
+      '-c',
+      'echo 0 > /proc/fs/nfsd/threads 2>/dev/null || true; ' +
+        'ts=$(( $(date +%s) + 1 )); ' +
+        'for c in nfsd.export nfsd.fh auth.unix.ip; do ' +
+        '  echo "$ts" > "/proc/net/rpc/$c/flush" 2>/dev/null || true; ' +
+        'done',
+    ]);
   }
 }
 
@@ -326,7 +367,11 @@ async function handleRequest(req) {
       });
       disk = openedDisk;
 
-      const mountOpts = readOnly ? 'ro,norecovery,dax=always' : 'dax=always,discard';
+      // Mount XFS with `nodev,nosuid` so guest-side special inodes never expose devices or
+      // privileged bits inside the unkernel sandbox (review 575 #3686).
+      const mountOpts = readOnly
+        ? 'ro,norecovery,dax=always,nodev,nosuid'
+        : 'dax=always,discard,nodev,nosuid';
       await execChecked('mount cell xfs', 'sh', [
         '-c',
         `mkdir -p /mnt/cell && mount -t xfs -o ${mountOpts} /dev/kwdax0 /mnt/cell`,
@@ -406,9 +451,17 @@ async function shutdownAll(commitDisk) {
   if (vm && !vm.kernel?.result) {
     try {
       await stopProtocol();
+      // Require an ordinary non-lazy `umount /mnt/cell` (retrying briefly for transient EBUSY
+      // while kernel references drain); never fall back to `umount -l` and report clean commit
+      // (review 575 #3694).
       await execChecked('umount and sync cell', 'sh', [
         '-c',
-        'sync && (umount /mnt/cell || umount -l /mnt/cell) && sync',
+        'sync; ' +
+          'i=0; until umount /mnt/cell; do ' +
+          '  if [ "$i" -ge 20 ]; then exit 1; fi; ' +
+          '  i=$((i + 1)); sleep 0.1; ' +
+          'done; ' +
+          'sync',
       ]);
     } catch (err) {
       unmountErr = err;
@@ -420,6 +473,8 @@ async function shutdownAll(commitDisk) {
   vm = null;
   disk = null;
 
+  // If unmount failed, do not commit potentially dirty/busy XFS metadata as clean (#3694).
+  const effectiveCommit = commitDisk && !unmountErr;
   let closeErr = null;
   if (activeDisk) {
     const origClose = activeDisk.close.bind(activeDisk);
@@ -428,7 +483,7 @@ async function shutdownAll(commitDisk) {
       if (closed) return;
       closed = true;
       try {
-        return origClose({ commit: commitDisk && (opts?.commit ?? true) });
+        return origClose({ commit: effectiveCommit && (opts?.commit ?? true) });
       } catch (err) {
         closeErr = err;
         throw err;
@@ -446,7 +501,7 @@ async function shutdownAll(commitDisk) {
 
   if (activeDisk) {
     try {
-      activeDisk.close({ commit: commitDisk });
+      activeDisk.close({ commit: effectiveCommit });
     } catch (err) {
       if (!closeErr) closeErr = err;
     }
@@ -478,11 +533,16 @@ rl.on('line', (line) => {
         process.exit(0);
       }
     } catch (err) {
-      send({
+      const reply = {
         id,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-      });
+      };
+      const errno = extractErrno(err);
+      if (errno != null) {
+        reply.errno = errno;
+      }
+      send(reply);
       if (op === 'stop') {
         stopping = true;
         rl.close();

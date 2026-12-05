@@ -53,6 +53,14 @@ pub(super) async fn started(daemon: &Daemon) {
     let _ = draining.wait_for(|draining| *draining).await;
 }
 
+/// Returns once `daemon` is ready to disconnect established VM storage connections (after active
+/// remote exports have flushed and committed cleanly; review 575 #3683).
+pub(super) async fn closing_connections(daemon: &Daemon) {
+    let mut closing = daemon.closing_connections.subscribe();
+    // The sender lives as long as `daemon`.
+    let _ = closing.wait_for(|closing| *closing).await;
+}
+
 /// How long a drain takes at most when `[daemon].drain_secs` is unset: long enough for a few
 /// cells' last uploads, short of an orchestrator's patience before it kills.
 pub const DEFAULT_BOUND: Duration = Duration::from_secs(60);
@@ -168,14 +176,16 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).
     crate::mounted::stop_reads(daemon);
-    // cladefs: stop remote exports before closing VM sockets so `unkernel` workers flush and
-    // commit their XFS disks cleanly over their cell-scoped VM sockets (board 16073).
+    // cladefs: stop remote exports before disconnecting established VM storage connections so
+    // `unkernel` workers flush and commit their XFS disks cleanly over their cell-scoped VM
+    // sockets (board 16073, review 575 #3683).
     let exports_failed = tokio::time::timeout(
         within.saturating_sub(began.elapsed()),
         crate::export::stop_all(daemon),
     )
     .await
     .unwrap_or_else(|_| crate::export::count(daemon));
+    daemon.closing_connections.send_replace(true);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let mut cas_failed = false;

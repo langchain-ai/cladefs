@@ -1199,7 +1199,7 @@ async fn run_connection(
                     connection.end_receiving();
                     went.await
                 }
-                () = crate::drain::started(&daemon) => {
+                () = crate::drain::closing_connections(&daemon) => {
                     peer.sender.shutdown();
                     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     connection.stop_guest_stream();

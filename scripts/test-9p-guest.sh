@@ -96,10 +96,12 @@ run_tests() {
     ro_pid=$!
     sleep 1
 
-    mount -t 9p -o ro,trans=tcp,port=15641,version=9p2000.L,msize=1048576,cache=loose 127.0.0.1 /mnt/ro
+    # Mount WITHOUT client `-o ro` so the write actually reaches `cladefs-9pd --read-only` and
+    # proves server-side EROFS enforcement (review 575 #3704).
+    mount -t 9p -o trans=tcp,port=15641,version=9p2000.L,msize=1048576,cache=none 127.0.0.1 /mnt/ro
     [ "$(cat /mnt/ro/dir/moved.txt)" = "hello from 9p" ]
     if touch /mnt/ro/should-fail 2>/dev/null; then
-        echo "FAIL: write succeeded on read-only 9P mount"
+        echo "FAIL: write succeeded on read-only 9P export"
         return 1
     fi
     umount /mnt/ro
@@ -108,9 +110,9 @@ run_tests() {
     echo "PASS: all 9P guest kernel mount checks passed"
 }
 
-if ! run_tests; then
-    status=1
-fi
+# Run inside a subshell with `set -eu` active (never `if ! run_tests`, which suppresses `set -e`
+# inside the function; review 575 #3704).
+( set -eu; run_tests ) || status=1
 echo "9p guest tests: exit $status" > /dev/kmsg
 echo b > /proc/sysrq-trigger
 EOF

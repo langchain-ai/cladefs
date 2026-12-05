@@ -104,8 +104,33 @@ pub const P9_DOTL_CREAT: u32 = 0o0000_0100;
 pub const P9_DOTL_EXCL: u32 = 0o0000_0200;
 pub const P9_DOTL_TRUNC: u32 = 0o0000_1000;
 pub const P9_DOTL_APPEND: u32 = 0o0000_2000;
-pub const P9_DOTL_DIRECTORY: u32 = 0o0200_0000;
-pub const P9_DOTL_NOFOLLOW: u32 = 0o0400_0000;
+pub const P9_DOTL_NONBLOCK: u32 = 0o0000_4000;
+pub const P9_DOTL_DSYNC: u32 = 0o0001_0000;
+pub const P9_DOTL_FASYNC: u32 = 0o0002_0000;
+pub const P9_DOTL_DIRECT: u32 = 0o0004_0000;
+pub const P9_DOTL_LARGEFILE: u32 = 0o0010_0000;
+pub const P9_DOTL_DIRECTORY: u32 = 0o0020_0000;
+pub const P9_DOTL_NOFOLLOW: u32 = 0o0040_0000;
+pub const P9_DOTL_NOATIME: u32 = 0o0100_0000;
+pub const P9_DOTL_CLOEXEC: u32 = 0o0200_0000;
+pub const P9_DOTL_SYNC: u32 = 0o0400_0000;
+
+/// Mask of 9P2000.L open flags recognized by this server.
+pub const P9_DOTL_KNOWN_OPEN_FLAGS: u32 = P9_DOTL_ACCMODE
+    | P9_DOTL_CREAT
+    | P9_DOTL_EXCL
+    | P9_DOTL_TRUNC
+    | P9_DOTL_APPEND
+    | P9_DOTL_NONBLOCK
+    | P9_DOTL_DSYNC
+    | P9_DOTL_FASYNC
+    | P9_DOTL_DIRECT
+    | P9_DOTL_LARGEFILE
+    | P9_DOTL_DIRECTORY
+    | P9_DOTL_NOFOLLOW
+    | P9_DOTL_NOATIME
+    | P9_DOTL_CLOEXEC
+    | P9_DOTL_SYNC;
 
 // `Tgetattr` / `Rgetattr` mask bits (`P9_STATS_*`).
 pub const P9_STATS_BASIC: u64 = 0x0000_07ff;
@@ -366,6 +391,99 @@ pub fn read_frame(
     }
     if let Some(rest) = frame.get_mut(4..) {
         reader.read_exact(rest)?;
+    }
+    Ok(Some(frame))
+}
+
+/// Non-blocking/interruptible variant of [`read_frame`] for raw file descriptors that wakes
+/// promptly when `stop` becomes true (review 575 #3702).
+#[cfg(target_os = "linux")]
+pub fn read_frame_interruptible(
+    fd: std::os::fd::RawFd,
+    max_frame_size: u32,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::sync::atomic::Ordering;
+
+    fn read_exact_or_eof(
+        fd: std::os::fd::RawFd,
+        buf: &mut [u8],
+        allow_clean_eof: bool,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<bool> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` is a valid single-element `pollfd` array for this call.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                continue;
+            }
+            let Some(dst) = buf.get_mut(got..) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "slice bounds"));
+            };
+            // SAFETY: `dst` is a valid writable byte slice of length `dst.len()`.
+            let n = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted
+                    || err.kind() == std::io::ErrorKind::WouldBlock
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                if allow_clean_eof && got == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated 9P frame",
+                ));
+            }
+            let n_usize = usize::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "negative read")
+            })?;
+            got = got.checked_add(n_usize).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "read overflow")
+            })?;
+        }
+        Ok(true)
+    }
+
+    let mut size_buf = [0u8; 4];
+    if !read_exact_or_eof(fd, &mut size_buf, true, stop)? {
+        return Ok(None);
+    }
+    let frame_size = u32::from_le_bytes(size_buf);
+    let min_size = u32::try_from(HEADER_SIZE).unwrap_or(7);
+    if frame_size < min_size || frame_size > max_frame_size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid 9P frame size {frame_size} (allowed {min_size}..={max_frame_size})"),
+        ));
+    }
+    let total = usize::try_from(frame_size)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "frame size overflow"))?;
+    let mut frame = vec![0u8; total];
+    if let Some(slot) = frame.get_mut(0..4) {
+        slot.copy_from_slice(&size_buf);
+    }
+    if let Some(rest) = frame.get_mut(4..)
+        && !read_exact_or_eof(fd, rest, false, stop)?
+    {
+        return Ok(None);
     }
     Ok(Some(frame))
 }

@@ -2310,18 +2310,28 @@ mod cli {
         }
         #[cfg(target_os = "linux")]
         {
+            use rustls::pki_types::ServerName;
             use std::ffi::CString;
-            use std::io::{Read as _, Write as _};
             use std::net::{SocketAddr, TcpStream};
             use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
             use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::net::UnixStream;
             use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Duration;
 
             let sock_addr: SocketAddr = addr
                 .parse()
                 .with_context(|| format!("invalid 9P server address {addr:?} (expected IP:PORT)"))?;
-            let flags = if read_only { libc::MS_RDONLY } else { 0 };
+            // Mount tenant-controlled remote filesystems with `nodev,nosuid` by default
+            // (review 575 #3687).
+            let flags = libc::MS_NODEV
+                | libc::MS_NOSUID
+                | if read_only { libc::MS_RDONLY } else { 0 };
+            // Avoid `cache=loose` on shared live RW exports so concurrent mounts observe coherent
+            // updates; use `cache=loose` only for immutable/RO mounts, and `access=user` to match
+            // `cladefs-9pd`'s per-`n_uname` credential policy (review 575 #3703, #3706).
+            let cache_opt = if read_only { "cache=loose" } else { "cache=none" };
             let target_c = CString::new(mountpoint.as_os_str().as_bytes())
                 .context("mountpoint contains NUL")?;
             let fstype_c = c"9p";
@@ -2329,7 +2339,7 @@ mod cli {
             let Some(tls_dir) = tls_dir else {
                 let source_c = CString::new(sock_addr.ip().to_string())?;
                 let opts = format!(
-                    "trans=tcp,port={},version=9p2000.L,msize=1048576,cache=loose",
+                    "trans=tcp,port={},version=9p2000.L,msize=1048576,{cache_opt},access=user",
                     sock_addr.port()
                 );
                 let opts_c = CString::new(opts)?;
@@ -2351,54 +2361,27 @@ mod cli {
                 return Ok(());
             };
 
-            use rustls::pki_types::pem::PemObject as _;
-            use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-
-            let ca_path = tls_dir.join("ca.crt");
-            let cert_path = if tls_dir.join("client.crt").exists() {
-                tls_dir.join("client.crt")
-            } else {
-                tls_dir.join("peer.crt")
-            };
-            let key_path = if tls_dir.join("client.key").exists() {
-                tls_dir.join("client.key")
-            } else {
-                tls_dir.join("peer.key")
-            };
-            let mut roots = rustls::RootCertStore::empty();
-            for cert in CertificateDer::pem_file_iter(&ca_path)
-                .with_context(|| format!("reading {}", ca_path.display()))?
-            {
-                roots.add(cert?)?;
-            }
-            let certs = CertificateDer::pem_file_iter(&cert_path)
-                .with_context(|| format!("reading {}", cert_path.display()))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_file(&key_path)
-                .with_context(|| format!("reading {}", key_path.display()))?;
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let tls_cfg = Arc::new(
-                rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(roots)
-                    .with_client_auth_cert(certs, key)?,
-            );
+            let tls_cfg = load_mtls_client_config(tls_dir)?;
             let sni: ServerName<'static> = match server_name {
                 Some(name) => ServerName::try_from(name.to_owned())
                     .map_err(|e| anyhow::anyhow!("invalid --server-name {name:?}: {e}"))?,
                 None => ServerName::from(sock_addr.ip()),
             };
 
-            let mut tcp = TcpStream::connect(sock_addr)
+            let mut tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(15))
                 .with_context(|| format!("connecting to 9P mTLS server {addr}"))?;
             // TCP_NODELAY is a latency hint; proceed even if unsupported on this socket.
             if let Err(err) = tcp.set_nodelay(true) {
                 log::debug!("cladefsctl: mount-9p set_nodelay failed: {err}");
             }
+            tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+            tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
             let mut tls_conn = rustls::ClientConnection::new(tls_cfg, sni)?;
             while tls_conn.is_handshaking() {
                 tls_conn.complete_io(&mut tcp)?;
             }
+            tcp.set_read_timeout(None)?;
+            tcp.set_write_timeout(None)?;
 
             let mut fds = [-1i32; 2];
             // SAFETY: valid 2-int array for `socketpair`.
@@ -2410,120 +2393,20 @@ mod cli {
             // SAFETY: `fds[0]` is a valid descriptor returned by `socketpair`.
             let kernel_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
             // SAFETY: `fds[1]` is a valid descriptor returned by `socketpair`.
-            let mut proxy_sock = unsafe { UnixStream::from_raw_fd(fds[1]) };
+            let proxy_sock = unsafe { UnixStream::from_raw_fd(fds[1]) };
 
             tcp.set_nonblocking(true)?;
             proxy_sock.set_nonblocking(true)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_proxy = Arc::clone(&cancel);
             let proxy = std::thread::Builder::new()
                 .name("cladefs-9p-mtls".into())
-                .spawn(move || -> std::io::Result<()> {
-                    let mut to_unix: Vec<u8> = Vec::new();
-                    let mut to_unix_off = 0usize;
-                    let mut scratch = vec![0u8; 64 * 1024];
-                    let mut tcp_eof = false;
-                    let mut unix_eof = false;
-                    loop {
-                        while tls_conn.wants_write() {
-                            match tls_conn.write_tls(&mut tcp) {
-                                Ok(0) => break,
-                                Ok(_) => {}
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        if tcp_eof
-                            && to_unix_off == to_unix.len()
-                            && unix_eof
-                            && !tls_conn.wants_write()
-                        {
-                            break;
-                        }
-                        let mut pfds = [
-                            libc::pollfd {
-                                fd: tcp.as_raw_fd(),
-                                events: (if !tcp_eof
-                                    && tls_conn.wants_read()
-                                    && to_unix_off == to_unix.len()
-                                {
-                                    libc::POLLIN
-                                } else {
-                                    0
-                                }) | (if tls_conn.wants_write() { libc::POLLOUT } else { 0 }),
-                                revents: 0,
-                            },
-                            libc::pollfd {
-                                fd: proxy_sock.as_raw_fd(),
-                                events: (if !unix_eof { libc::POLLIN } else { 0 })
-                                    | (if to_unix_off < to_unix.len() { libc::POLLOUT } else { 0 }),
-                                revents: 0,
-                            },
-                        ];
-                        // SAFETY: `pfds` is a valid two-element `pollfd` array for this call.
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
-                        if rc < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            return Err(err);
-                        }
-                        if rc == 0 {
-                            continue;
-                        }
-                        if !tcp_eof && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                            match tls_conn.read_tls(&mut tcp) {
-                                Ok(0) => tcp_eof = true,
-                                Ok(_) => {
-                                    tls_conn.process_new_packets().map_err(|e| {
-                                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                                    })?;
-                                    loop {
-                                        match tls_conn.reader().read(&mut scratch) {
-                                            Ok(0) => break,
-                                            Ok(n) => to_unix.extend_from_slice(&scratch[..n]),
-                                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                                break;
-                                            }
-                                            Err(e) => return Err(e),
-                                        }
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        if to_unix_off < to_unix.len() {
-                            match proxy_sock.write(&to_unix[to_unix_off..]) {
-                                Ok(n) => {
-                                    to_unix_off += n;
-                                    if to_unix_off == to_unix.len() {
-                                        to_unix.clear();
-                                        to_unix_off = 0;
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        if !unix_eof && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                            match proxy_sock.read(&mut scratch) {
-                                Ok(0) => {
-                                    unix_eof = true;
-                                    tls_conn.send_close_notify();
-                                }
-                                Ok(n) => tls_conn.writer().write_all(&scratch[..n])?,
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
+                .spawn(move || proxy_client_tls_stream(tcp, proxy_sock, tls_conn, &cancel_proxy))?;
 
             let fd_num = kernel_fd.as_raw_fd();
             let source_c = CString::new(format!("cladefs-9p:{addr}"))?;
             let opts_c = CString::new(format!(
-                "trans=fd,rfdno={fd_num},wfdno={fd_num},version=9p2000.L,msize=1048576,cache=loose"
+                "trans=fd,rfdno={fd_num},wfdno={fd_num},version=9p2000.L,msize=1048576,{cache_opt},access=user"
             ))?;
             // SAFETY: all C strings are NUL-terminated.
             let rc = unsafe {
@@ -2538,7 +2421,9 @@ mod cli {
             drop(kernel_fd);
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
-                // Mount failed; join the proxy thread best-effort before returning the mount errno.
+                // Cancel the proxy immediately so mount failure never hangs waiting for a peer
+                // (review 575 #3688).
+                cancel.store(true, Ordering::Release);
                 if let Err(join_err) = proxy.join() {
                     log::debug!("cladefsctl: mount-9p proxy thread ended on mount error: {join_err:?}");
                 }
@@ -2648,6 +2533,192 @@ mod cli {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    trait LocalPlainStream: std::io::Read + std::io::Write + std::os::fd::AsRawFd {
+        fn shutdown_write(&self);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl LocalPlainStream for std::os::unix::net::UnixStream {
+        fn shutdown_write(&self) {
+            // Best-effort half-close; peer may already have closed the socket.
+            let _ = self.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl LocalPlainStream for std::net::TcpStream {
+        fn shutdown_write(&self) {
+            // Best-effort half-close; peer may already have closed the socket.
+            let _ = self.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
+    /// Bidirectional non-blocking mTLS client proxy shared by `mount-9p` and `mount-nfs`.
+    ///
+    /// Preserves pending plaintext when rustls applies buffer backpressure (`#3689`), propagates
+    /// `peer_has_closed` / TCP EOF to local half-close and local EOF to TLS `close_notify` + TCP
+    /// half-close (`#3688`), and exits promptly when `stop_flag` is set.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn proxy_client_tls_stream<L: LocalPlainStream>(
+        mut remote: std::net::TcpStream,
+        mut local: L,
+        mut tls_conn: rustls::ClientConnection,
+        stop_flag: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::net::Shutdown;
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::Ordering;
+
+        tls_conn.set_buffer_limit(Some(256 * 1024));
+        let mut to_local: Vec<u8> = Vec::new();
+        let mut to_local_off = 0usize;
+        let mut to_tls: Vec<u8> = Vec::new();
+        let mut to_tls_off = 0usize;
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut remote_closed = false;
+        let mut local_eof = false;
+        let mut local_shutdown = false;
+        let mut sent_close_notify = false;
+        let mut remote_shutdown = false;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            // 1. Feed any pending plaintext into rustls without ever blocking or dropping bytes.
+            while to_tls_off < to_tls.len() {
+                match tls_conn.writer().write(&to_tls[to_tls_off..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        to_tls_off += n;
+                        if to_tls_off == to_tls.len() {
+                            to_tls.clear();
+                            to_tls_off = 0;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if local_eof && to_tls_off == to_tls.len() && !sent_close_notify {
+                tls_conn.send_close_notify();
+                sent_close_notify = true;
+            }
+            // 2. Drain encrypted TLS records to `remote`.
+            while tls_conn.wants_write() {
+                match tls_conn.write_tls(&mut remote) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if sent_close_notify && !tls_conn.wants_write() && !remote_shutdown {
+                // Best-effort TCP half-close after sending TLS close_notify.
+                let _ = remote.shutdown(Shutdown::Write);
+                remote_shutdown = true;
+            }
+            if remote_closed && to_local_off == to_local.len() && !local_shutdown {
+                local.shutdown_write();
+                local_shutdown = true;
+            }
+            if local_shutdown && remote_shutdown {
+                break;
+            }
+
+            let can_read_local = !local_eof && to_tls_off == to_tls.len() && !tls_conn.wants_write();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: remote.as_raw_fd(),
+                    events: (if !remote_closed
+                        && tls_conn.wants_read()
+                        && to_local_off == to_local.len()
+                    {
+                        libc::POLLIN
+                    } else {
+                        0
+                    }) | (if tls_conn.wants_write() { libc::POLLOUT } else { 0 }),
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: local.as_raw_fd(),
+                    events: (if can_read_local { libc::POLLIN } else { 0 })
+                        | (if to_local_off < to_local.len() { libc::POLLOUT } else { 0 }),
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` is a valid two-element `pollfd` array.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                continue;
+            }
+            if !remote_closed
+                && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            {
+                match tls_conn.read_tls(&mut remote) {
+                    Ok(0) => remote_closed = true,
+                    Ok(_) => {
+                        let io_state = tls_conn.process_new_packets().map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                        })?;
+                        loop {
+                            match tls_conn.reader().read(&mut scratch) {
+                                Ok(0) => {
+                                    if io_state.peer_has_closed() {
+                                        remote_closed = true;
+                                    }
+                                    break;
+                                }
+                                Ok(n) => to_local.extend_from_slice(&scratch[..n]),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if io_state.peer_has_closed() {
+                            remote_closed = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if to_local_off < to_local.len() {
+                match local.write(&to_local[to_local_off..]) {
+                    Ok(n) => {
+                        to_local_off += n;
+                        if to_local_off == to_local.len() {
+                            to_local.clear();
+                            to_local_off = 0;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if can_read_local
+                && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            {
+                match local.read(&mut scratch) {
+                    Ok(0) => local_eof = true,
+                    Ok(n) => {
+                        to_tls.clear();
+                        to_tls.extend_from_slice(&scratch[..n]);
+                        to_tls_off = 0;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn load_mtls_client_config(
         tls_dir: &Path,
     ) -> anyhow::Result<std::sync::Arc<rustls::ClientConfig>> {
@@ -2703,8 +2774,7 @@ mod cli {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustls::pki_types::ServerName;
-            use std::io::{Read as _, Write as _};
-            use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+            use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
             use std::os::fd::AsRawFd as _;
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::{Arc, OnceLock};
@@ -2830,7 +2900,7 @@ mod cli {
                         if rc <= 0 {
                             continue;
                         }
-                        let Ok((mut local, _)) = listener.accept() else {
+                        let Ok((local, _)) = listener.accept() else {
                             continue;
                         };
                         if let Err(err) = local.set_nodelay(true) {
@@ -2865,156 +2935,7 @@ mod cli {
                                     remote.set_write_timeout(None)?;
                                     remote.set_nonblocking(true)?;
                                     local.set_nonblocking(true)?;
-                                    let mut to_local: Vec<u8> = Vec::new();
-                                    let mut to_local_off = 0usize;
-                                    let mut scratch = vec![0u8; 64 * 1024];
-                                    let mut remote_eof = false;
-                                    let mut local_eof = false;
-                                    let mut local_shutdown = false;
-                                    while !stop_conn.load(Ordering::Acquire) {
-                                        while tls_conn.wants_write() {
-                                            match tls_conn.write_tls(&mut remote) {
-                                                Ok(0) => break,
-                                                Ok(_) => {}
-                                                Err(e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock =>
-                                                {
-                                                    break;
-                                                }
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                        if remote_eof
-                                            && to_local_off == to_local.len()
-                                            && !local_shutdown
-                                        {
-                                            // Best-effort TCP half-close toward local NFS client.
-                                            let _ = local.shutdown(Shutdown::Write);
-                                            local_shutdown = true;
-                                        }
-                                        if remote_eof
-                                            && to_local_off == to_local.len()
-                                            && local_eof
-                                            && !tls_conn.wants_write()
-                                        {
-                                            break;
-                                        }
-                                        let mut pfds = [
-                                            libc::pollfd {
-                                                fd: remote.as_raw_fd(),
-                                                events: (if !remote_eof
-                                                    && tls_conn.wants_read()
-                                                    && to_local_off == to_local.len()
-                                                {
-                                                    libc::POLLIN
-                                                } else {
-                                                    0
-                                                }) | (if tls_conn.wants_write() {
-                                                    libc::POLLOUT
-                                                } else {
-                                                    0
-                                                }),
-                                                revents: 0,
-                                            },
-                                            libc::pollfd {
-                                                fd: local.as_raw_fd(),
-                                                events: (if !local_eof && !tls_conn.wants_write() {
-                                                    libc::POLLIN
-                                                } else {
-                                                    0
-                                                }) | (if to_local_off < to_local.len() {
-                                                    libc::POLLOUT
-                                                } else {
-                                                    0
-                                                }),
-                                                revents: 0,
-                                            },
-                                        ];
-                                        // SAFETY: `pfds` is a valid two-element `pollfd` array.
-                                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
-                                        if rc < 0 {
-                                            let err = std::io::Error::last_os_error();
-                                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                                continue;
-                                            }
-                                            return Err(err);
-                                        }
-                                        if rc == 0 {
-                                            continue;
-                                        }
-                                        if !remote_eof
-                                            && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP))
-                                                != 0
-                                        {
-                                            match tls_conn.read_tls(&mut remote) {
-                                                Ok(0) => remote_eof = true,
-                                                Ok(_) => {
-                                                    tls_conn.process_new_packets().map_err(
-                                                        |e| {
-                                                            std::io::Error::new(
-                                                                std::io::ErrorKind::InvalidData,
-                                                                e,
-                                                            )
-                                                        },
-                                                    )?;
-                                                    loop {
-                                                        match tls_conn.reader().read(&mut scratch) {
-                                                            Ok(0) => break,
-                                                            Ok(n) => to_local
-                                                                .extend_from_slice(&scratch[..n]),
-                                                            Err(e)
-                                                                if e.kind()
-                                                                    == std::io::ErrorKind::WouldBlock =>
-                                                            {
-                                                                break;
-                                                            }
-                                                            Err(e) => return Err(e),
-                                                        }
-                                                    }
-                                                }
-                                                Err(e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock => {}
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                        if to_local_off < to_local.len() {
-                                            match local.write(&to_local[to_local_off..]) {
-                                                Ok(n) => {
-                                                    to_local_off += n;
-                                                    if to_local_off == to_local.len() {
-                                                        to_local.clear();
-                                                        to_local_off = 0;
-                                                    }
-                                                }
-                                                Err(e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock => {}
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                        if !local_eof
-                                            && !tls_conn.wants_write()
-                                            && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP))
-                                                != 0
-                                        {
-                                            match local.read(&mut scratch) {
-                                                Ok(0) => {
-                                                    local_eof = true;
-                                                    tls_conn.send_close_notify();
-                                                }
-                                                Ok(n) => {
-                                                    tls_conn.writer().write_all(&scratch[..n])?;
-                                                }
-                                                Err(e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock => {}
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                    }
-                                    Ok(())
+                                    proxy_client_tls_stream(remote, local, tls_conn, &stop_conn)
                                 };
                                 if let Err(err) = run() {
                                     log::debug!("cladefsctl: mount-nfs connection ended: {err}");

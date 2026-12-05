@@ -51,6 +51,7 @@ pub struct VmSocketGuard {
 impl Drop for VmSocketGuard {
     fn drop(&mut self) {
         server::stop_listener(&self.daemon, &self.stop);
+        // Real host Unix socket file cleanup, outside the simulation.
         let _ = std::fs::remove_file(&self.socket);
     }
 }
@@ -66,8 +67,11 @@ pub struct Daemon {
     pub(super) reported: watch::Sender<bool>,
     /// Whether this daemon serves the control API.
     pub(super) control_serving: AtomicBool,
-    /// Whether the daemon is draining (`drain`).
+    /// Whether the daemon is draining (`drain`), refusing new work and starting graceful teardown.
     pub(super) draining: watch::Sender<bool>,
+    /// Whether the daemon has moved past export shutdown and is disconnecting established VM
+    /// storage connections (board 16073, review 575 #3683).
+    pub(super) closing_connections: watch::Sender<bool>,
     /// Active VM socket accept loops counted for drain so `drain_daemon` waits until every
     /// listening socket is actually closed (required on macOS where `shutdown(2)` on a listener is
     /// a no-op; board 13065, board 15191).
@@ -224,6 +228,7 @@ impl Daemon {
             reported: watch::channel(false).0,
             control_serving: AtomicBool::new(false),
             draining: watch::channel(false).0,
+            closing_connections: watch::channel(false).0,
             accepting_work: drain::Work::new(),
             connections_work: drain::Work::new(),
             calls_work: drain::Work::new(),
@@ -557,6 +562,7 @@ impl Daemon {
         if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
             server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting);
         }) {
+            // Real host Unix socket file cleanup on spawn failure, outside the simulation.
             let _ = std::fs::remove_file(&socket);
             return Err(err
                 .raw_os_error()

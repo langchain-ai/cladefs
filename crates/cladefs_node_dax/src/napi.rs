@@ -585,18 +585,41 @@ impl Env {
     }
 
     pub fn throw(self, err: impl std::fmt::Display) -> NapiValue {
+        self.throw_with_code(None, err)
+    }
+
+    pub fn throw_with_code(self, code: Option<&str>, err: impl std::fmt::Display) -> NapiValue {
         let mut pending = false;
         // SAFETY: Querying pending exception state on a valid `napi_env`.
         let _ = unsafe { napi_is_exception_pending(self.0, &mut pending) };
         if !pending {
             let msg = err.to_string().replace('\0', " ");
+            let ccode = code.and_then(|c| CString::new(c).ok());
             if let Ok(cmsg) = CString::new(msg) {
-                // SAFETY: `cmsg` is a valid NUL-terminated C string.
-                let _ = unsafe { napi_throw_error(self.0, ptr::null(), cmsg.as_ptr()) };
+                let code_ptr = ccode.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+                // SAFETY: `cmsg` and optional `ccode` are valid NUL-terminated C strings.
+                let _ = unsafe { napi_throw_error(self.0, code_ptr, cmsg.as_ptr()) };
             }
         }
         ptr::null_mut()
     }
+}
+
+/// Extracts a POSIX errno name (e.g. `"EBUSY"`, `"ENOENT"`) from an `anyhow::Error` chain so JS
+/// callers receive a typed `err.code` (`review 575 #3705`).
+fn error_errno_code(err: &anyhow::Error) -> Option<&'static str> {
+    err.chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<cladefs_core::Errno>()
+                .copied()
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<cladefs_core::error::Error>()
+                        .and_then(cladefs_core::error::Error::errno)
+                })
+                .and_then(cladefs_core::Errno::name)
+        })
 }
 
 /// Executes a fallible N-API callback body, converting `Err` or panics into JS exceptions.
@@ -607,7 +630,7 @@ pub fn wrap_callback(
     let env = Env(env);
     match std::panic::catch_unwind(move || f(env)) {
         Ok(Ok(val)) => val,
-        Ok(Err(err)) => env.throw(format!("{err:#}")),
+        Ok(Err(err)) => env.throw_with_code(error_errno_code(&err), format!("{err:#}")),
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_owned()

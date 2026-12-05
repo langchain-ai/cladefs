@@ -503,16 +503,14 @@ pub fn open_disk_cell_with_socket(
 ) -> Result<DiskBackend> {
     if let Some(sock) = resolve_socket(socket) {
         let client = DaemonConnection::connect(&sock)
-            .map_err(|err| {
-                anyhow::anyhow!("connecting to cladefsd at {}: {err:#}", sock.display())
-            })?
+            .with_context(|| format!("connecting to cladefsd at {}", sock.display()))?
             .open_cell(cell_id)
-            .map_err(|err| anyhow::anyhow!("opening external disk cell {cell_id}: {err:#}"))?;
+            .with_context(|| format!("opening external disk cell {cell_id}"))?;
         return DiskBackend::from_external(Arc::new(client), sock, None, read_only);
     }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.open_embedded(cell_id))
-        .map_err(|err| anyhow::anyhow!("opening disk cell {cell_id}: {err:#}"))?;
+        .with_context(|| format!("opening disk cell {cell_id}"))?;
     DiskBackend::from_embedded(daemon, cell, None, read_only)
 }
 
