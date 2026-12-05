@@ -10952,6 +10952,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
 #[test]
 #[cfg(target_os = "linux")]
 fn flush_behind_must_survive_transient_flush_error() {
+    use std::sync::Arc;
     struct FdHog {
         orig: libc::rlimit,
     }
@@ -10986,108 +10987,157 @@ fn flush_behind_must_survive_transient_flush_error() {
         }
     }
 
+    struct StepWait {
+        asked: tokio::sync::mpsc::UnboundedSender<std::time::Duration>,
+        go: tokio::sync::mpsc::UnboundedReceiver<bool>,
+    }
+
+    impl crate::server::FlushWait for StepWait {
+        async fn wait(
+            &mut self,
+            duration: std::time::Duration,
+            _stopped: &mut tokio::sync::oneshot::Receiver<()>,
+        ) -> bool {
+            if self.asked.send(duration).is_err() {
+                return false;
+            }
+            self.go.recv().await.unwrap_or(false)
+        }
+    }
+
     host();
     let dir = tempfile::tempdir().unwrap();
     let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
     let store = dir.path().join("store");
-    let daemon = crate::Daemon::process();
-    // Use an ephemeral cell (no bucket uploader) so `flush_behind` is the sole background flusher
-    // responsible for making ordered commits locally durable within `FLUSH_EVERY` (50 ms).
-    control(cladefs_core::OpenCell::create_ephemeral_closed_on(
-        &daemon.host,
-        &store,
-        1 << 24,
-        0,
-        Kind::Disk,
-        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
-    ))
-    .unwrap();
-    let (client, served) = connect(&store, 1 << 24);
-    let key = crate::cells::cell_dir_key(&store);
-    let open_cell = crate::cells::table().writer(&key).unwrap().cell().unwrap().clone();
-    assert!(open_cell.is_ephemeral(), "expected ephemeral cell with no bucket uploader");
-
-    // Confirm `flush_behind` is alive and taking periodic turns before injecting EMFILE.
-    let turns_initial = open_cell.flush_turns();
-    while open_cell.flush_turns() == turns_initial {
-        assert!(!open_cell.flush_behind_exited(), "flush_behind exited before EMFILE");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
-    // Write the extent before exhausting FDs so the raw segment file is already open; then exhaust
-    // FDs transiently before ordering the commit so `commit_ordered` succeeds in memory while
-    // `flush_behind` hits real EMFILE errors opening the segment log / syncing dirs (a transient
-    // error per board 15015 that leaves `open_cell` healthy and re-queues the commit).
-    let e1 = ExtentId { cell: client.cell(), sequence: 1 };
-    write(&client, e1, 0, &pattern(1, BLOCK)).unwrap();
-    let transient_before = open_cell.flush_transient_errors();
-    let hog = FdHog::exhaust();
-    client.commit_ordered(Some(b"ordered-1")).unwrap();
-    assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
-
-    // Wait deterministically until `flush_behind` has actually encountered at least 2 transient
-    // EMFILE turns, failing immediately if the task exits, drops the pending commit, or takes a
-    // spurious successful turn while EMFILE is active (board 15980, review 558 #3593).
-    let turns_before_emfile = open_cell.flush_turns();
-    while open_cell.flush_transient_errors() < transient_before + 2 {
-        assert!(
-            !open_cell.flush_behind_exited(),
-            "flush_behind exited permanently on transient EMFILE"
+    let daemon = Arc::clone(crate::Daemon::process());
+    // Use an ephemeral cell (no bucket uploader) and drive `flush_behind_with` step-by-step so
+    // every retry cadence decision and individual turn outcome is checked deterministically
+    // without wall-clock sleeps or deadlines (board 15980, review 559 #3599).
+    control(async {
+        cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &store,
+            1 << 24,
+            0,
+            Kind::Disk,
+            &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+        )
+        .await
+        .unwrap();
+        let open_cell = Arc::new(
+            cladefs_core::Opening::here_on(Arc::clone(&daemon.host))
+                .unwrap()
+                .open(&store)
+                .await
+                .unwrap(),
         );
-        assert!(
-            open_cell.flush_pending(),
-            "pending ordered commit disappeared while EMFILE was active"
+        assert!(open_cell.is_ephemeral(), "expected ephemeral cell with no bucket uploader");
+
+        let (asked_tx, mut asked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (go_tx, go_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let flusher = tokio::spawn(crate::server::flush_behind_with(
+            Arc::clone(&daemon),
+            Arc::clone(&open_cell),
+            stop_rx,
+            StepWait { asked: asked_tx, go: go_rx },
+        ));
+
+        // Confirm `flush_behind` starts at `FLUSH_EVERY` and completes an initial idle turn.
+        let turns_initial = open_cell.flush_turns();
+        assert_eq!(
+            asked_rx.recv().await,
+            Some(crate::server::FLUSH_EVERY),
+            "flush_behind must wait FLUSH_EVERY before its first turn"
         );
-        assert!(
-            open_cell.flush_turns() <= turns_before_emfile + 1,
-            "flush_behind reported unexpected successful turns while EMFILE was active \
-             (before={turns_before_emfile}, now={})",
+        go_tx.send(true).unwrap();
+        assert_eq!(
+            asked_rx.recv().await,
+            Some(crate::server::FLUSH_EVERY),
+            "flush_behind must remain at FLUSH_EVERY after an idle turn"
+        );
+        assert_eq!(open_cell.flush_turns(), turns_initial + 1);
+
+        // Write the extent before exhausting FDs so the raw segment file is already open; then
+        // exhaust FDs transiently before ordering the commit so `commit_ordered` succeeds in memory
+        // while `flush_behind` hits real EMFILE errors opening the segment log / syncing dirs (a
+        // transient error per board 15015 that leaves `open_cell` healthy and re-queues the
+        // commit).
+        let e1 = ExtentId { cell: open_cell.cell().id, sequence: 1 };
+        let data = pattern(1, BLOCK);
+        open_cell.write(e1, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
+        let turns_before_emfile = open_cell.flush_turns();
+
+        let expected_backoffs = [
+            crate::server::FLUSH_EVERY * 2,
+            crate::server::FLUSH_EVERY * 4,
+            crate::server::FLUSH_BACKOFF_MAX,
+        ];
+        {
+            let _hog = FdHog::exhaust();
+            open_cell.commit_ordered(Some(b"ordered-1")).await.unwrap();
+            assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
+
+            // Drive 3 explicit turns under EMFILE, checking each individual outcome and backoff
+            // step. If `flush_behind` exits or stops retrying, `asked_rx.recv()` returns `None`
+            // immediately and `_hog` restores `RLIMIT_NOFILE` on unwind.
+            for (step, expected_wait) in expected_backoffs.into_iter().enumerate() {
+                go_tx.send(true).unwrap();
+                let next_wait = asked_rx.recv().await.unwrap_or_else(|| {
+                    panic!("flush_behind exited permanently on transient EMFILE turn {}", step + 1)
+                });
+                assert_eq!(
+                    next_wait,
+                    expected_wait,
+                    "unexpected backoff after transient EMFILE turn {}",
+                    step + 1
+                );
+                assert!(
+                    open_cell.flush_pending(),
+                    "pending ordered commit disappeared during EMFILE turn {}",
+                    step + 1
+                );
+                assert_eq!(
+                    open_cell.flush_turns(),
+                    turns_before_emfile,
+                    "failed EMFILE turn {} must not increment flush_turns",
+                    step + 1
+                );
+                assert!(!open_cell.is_halted(), "transient EMFILE must not halt the cell");
+            }
+        }
+
+        // The transient EMFILE is over and the cell is still healthy; the very next turn must
+        // flush the pending ordered commit, increment `flush_turns`, and reset the retry cadence
+        // back to `FLUSH_EVERY`.
+        go_tx.send(true).unwrap();
+        let wait_after_recovery = asked_rx
+            .recv()
+            .await
+            .expect("flush_behind exited permanently after transient EMFILE instead of continuing");
+        assert_eq!(
+            wait_after_recovery,
+            crate::server::FLUSH_EVERY,
+            "recovery turn must succeed without further transient errors and reset backoff"
+        );
+        assert!(!open_cell.flush_pending(), "recovery turn must flush the pending ordered commit");
+        assert_eq!(
             open_cell.flush_turns(),
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let pending_during_emfile = open_cell.flush_pending();
-    let turns_after_emfile = open_cell.flush_turns();
-    drop(hog);
-    assert!(pending_during_emfile, "flush must remain pending while EMFILE is active");
-
-    // The transient EMFILE is over and the cell is still healthy; wait deterministically for
-    // `flush_behind` to complete a recovery turn without a fragile wall-clock deadline that can
-    // race real fsync latency under full-suite load (board 15980). If `flush_behind` ever breaks
-    // out of its loop or halts the cell, fail immediately.
-    while open_cell.flush_pending() || open_cell.flush_turns() <= turns_after_emfile {
-        assert!(
-            !open_cell.flush_behind_exited(),
-            "flush_behind exited permanently after transient EMFILE and never flushed the pending \
-             ordered commit (still_pending={}, turns_after_emfile={}, turns_now={})",
-            open_cell.flush_pending(),
-            turns_after_emfile,
-            open_cell.flush_turns(),
+            turns_before_emfile + 1,
+            "recovery turn must increment flush_turns by 1"
         );
         assert!(!open_cell.is_halted(), "transient EMFILE must not halt the cell");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let still_pending = open_cell.flush_pending();
-    let turns_after_recovery = open_cell.flush_turns();
-    let halted = open_cell.is_halted();
 
-    // Prove the cell itself is healthy (manual flush and new ordered commits still work), then
-    // clean up before asserting.
-    let manual_flush = futures::executor::block_on(async { open_cell.flush().await });
-    drop(open_cell);
-    drop(client);
-    served.join().unwrap();
-
-    assert!(!halted, "transient EMFILE must not halt the cell");
-    assert!(
-        manual_flush.is_ok(),
-        "cell itself remained healthy after transient EMFILE: {manual_flush:?}"
-    );
-    assert!(
-        !still_pending && turns_after_recovery > turns_after_emfile,
-        "flush_behind exited permanently after transient EMFILE and never flushed the pending ordered commit \
-         (still_pending={still_pending}, turns_after_emfile={turns_after_emfile}, turns_after_recovery={turns_after_recovery})"
-    );
+        // Stop the flusher cleanly and prove the cell itself remains healthy for subsequent flushes.
+        go_tx.send(false).unwrap();
+        flusher.await.unwrap();
+        let manual_flush = open_cell.flush().await;
+        assert!(
+            manual_flush.is_ok(),
+            "cell itself remained healthy after transient EMFILE: {manual_flush:?}"
+        );
+        Arc::try_unwrap(open_cell).ok().expect("sole OpenCell reference").close().await;
+    });
 }
 
 /// Growing a closed `Kind::Disk` cell (including a fork of a version whose initial cell

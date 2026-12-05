@@ -198,7 +198,13 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),
-            peers: daemon.peers_work.count().max(daemon.peer_transport.count()),
+            // Report active in-flight peer RPC handlers when any remain, or lingering peer
+            // transport / connection descriptors once all handlers have finished (review 559
+            // #3598).
+            peers: match daemon.peers_work.count() {
+                0 => daemon.peer_transport.count(),
+                active => active,
+            },
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
             undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),

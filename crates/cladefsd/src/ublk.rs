@@ -51,7 +51,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -76,27 +76,50 @@ const SECTOR: u64 = mounted::SECTOR;
 /// in the low 32 bits (`"CLAD"`). Recognized on sweep for upgrade compatibility.
 const LEGACY_OWNER_TAG: u64 = u32::from_le_bytes(*b"CLAD") as u64;
 
-/// What the devices a cladefs daemon adds say they are, in the high half of the field of their info
-/// the kernel keeps for their server (`ublksrv_flags`), untouched: `"CLD2"` ([`owner_flags`]),
-/// paired with a random non-zero 32-bit instance token bound to a kernel-lifetime-bound abstract
-/// Unix domain socket (`\0cladefsd-ublk-<token:08x>`) so PID reuse can never hide a dead daemon's
-/// orphaned device (board 15966).
-const OWNER_TAG: u64 = u32::from_le_bytes(*b"CLD2") as u64;
+/// What the devices a cladefs daemon adds say they are, in the high 20 bits of the field of their
+/// info the kernel keeps for their server (`ublksrv_flags`), untouched: `OWNER_TAG`
+/// ([`owner_flags`]), paired with a 20-bit fingerprint of `/dev/ublk-control`'s `(st_dev, st_ino)`
+/// inode and a random non-zero 24-bit instance token bound to a kernel-lifetime-bound
+/// `F_OFD_SETLK` write lock on `/dev/ublk-control` so PID reuse can never hide a dead daemon's
+/// orphaned device and separate device-node aliases never mistake a live daemon for dead (board
+/// 15966, review 558 #3591, review 559 #3596).
+const OWNER_TAG: u64 = 0xC_1D3A;
+const OWNER_TAG_SHIFT: u32 = 44;
+const INODE_BITS: u32 = 20;
+const INODE_MASK: u32 = (1 << INODE_BITS) - 1;
+const TOKEN_BITS: u32 = 24;
+const TOKEN_MASK: u32 = (1 << TOKEN_BITS) - 1;
+
+/// Per-daemon ublk owner identity stamped into `ublksrv_flags` alongside [`OWNER_TAG`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerId {
+    /// Non-zero 20-bit fingerprint of the `/dev/ublk-control` `(st_dev, st_ino)` inode holding the
+    /// OFD write lock (review 559 #3596).
+    inode: u32,
+    /// Non-zero 24-bit byte offset of the `F_OFD_SETLK` write lock on that inode.
+    token: u32,
+}
 
 /// Identity stamped into a ublk device's `ublksrv_flags` by a cladefs daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// Per-instance token tied to a bound abstract Unix socket held for the daemon's lifetime.
-    Token(u32),
+    /// Per-instance token tied to an `F_OFD_SETLK` write lock on `/dev/ublk-control` held for the
+    /// daemon's lifetime.
+    Token(OwnerId),
     /// Legacy numeric PID tag from pre-board-15966 daemons.
     LegacyPid(u32),
 }
 
-/// The server's flags of a device added by a daemon holding instance token `token`: [`OWNER_TAG`]
-/// and `token`, said from its adding on so [`sweep_on_with`] never mistakes a device being added
-/// for an orphan (hotbed review 500 #3134, board 15966).
-fn owner_flags(token: u32) -> u64 {
-    (OWNER_TAG << 32) | u64::from(token)
+/// The server's flags of a device added by a daemon holding `owner`: [`OWNER_TAG`], its control
+/// inode fingerprint, and its OFD lock token, said from its adding on so [`sweep_on_with`] never
+/// mistakes a device being added for an orphan (hotbed review 500 #3134, board 15966, review 559
+/// #3596).
+fn owner_flags(owner: OwnerId) -> u64 {
+    debug_assert!(owner.inode != 0 && owner.inode <= INODE_MASK);
+    debug_assert!(owner.token != 0 && owner.token <= TOKEN_MASK);
+    (OWNER_TAG << OWNER_TAG_SHIFT)
+        | (u64::from(owner.inode & INODE_MASK) << TOKEN_BITS)
+        | u64::from(owner.token & TOKEN_MASK)
 }
 
 /// Legacy PID-only flags (`"CLAD"`), kept for backward-compatible sweep tests.
@@ -107,38 +130,65 @@ fn legacy_owner_flags(pid: u32) -> u64 {
 
 /// The daemon identity stamped into `flags`, if a cladefs daemon added the device.
 fn owner_of(flags: u64) -> Option<Owner> {
-    let id = u32::try_from(flags & u64::from(u32::MAX)).expect("the low half of a u64");
-    match flags >> 32 {
-        OWNER_TAG => Some(Owner::Token(id)),
-        LEGACY_OWNER_TAG => Some(Owner::LegacyPid(id)),
-        _ => None,
+    if (flags >> OWNER_TAG_SHIFT) == OWNER_TAG {
+        let inode = ((flags >> TOKEN_BITS) as u32) & INODE_MASK;
+        let token = (flags as u32) & TOKEN_MASK;
+        return Some(Owner::Token(OwnerId { inode, token }));
     }
+    if (flags >> 32) == LEGACY_OWNER_TAG {
+        let id = u32::try_from(flags & u64::from(u32::MAX)).expect("the low half of a u64");
+        return Some(Owner::LegacyPid(id));
+    }
+    None
+}
+
+/// Non-zero 20-bit fingerprint of a file's `(st_dev, st_ino)` identity, used to verify that
+/// `F_OFD_GETLK` probes the same `/dev/ublk-control` inode that holds the owner's `F_OFD_SETLK`
+/// lock (review 559 #3596).
+fn inode_fingerprint(file: &File) -> Result<u32, Errno> {
+    let meta = file.metadata().map_err(|err| {
+        log::warn!("cladefsd: stat on ublk control fd: {err}");
+        errno_of(&err)
+    })?;
+    let mut h = meta.dev().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ meta.ino();
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Ok(((h as u32) & INODE_MASK).max(1))
 }
 
 /// The gone daemon identity that added a device whose kernel info is `info`, if it is orphaned:
-/// - Devices in `UBLK_S_DEV_LIVE` have a live kernel server fd and are never orphans.
 /// - Other servers' devices, this daemon's own devices (`own` / `own_pid`), and devices whose
 ///   owner is still alive according to `is_alive` are not orphans.
-/// - Transient errors probing liveness (e.g. `EMFILE`) propagate as `Err` so the sweep neither
-///   deletes a live device nor falsely marks the host swept (board 15966).
+/// - Transient or cross-inode liveness probe errors (`EMFILE`, `EXDEV`) propagate as `Err` so the
+///   sweep neither deletes a live device nor falsely marks the host swept (board 15966, review 559
+///   #3596).
+/// - If a cladefs-tagged device's owner is already gone while the kernel still reports
+///   `UBLK_S_DEV_LIVE` (delayed `ublk_nosrv_work` exit transition), preserve the device and return
+///   `Err(EAGAIN)` so `mounted::sweep` retries once it transitions to `DEAD` (review 559 #3597).
 fn orphaned(
     info: &sys::DevInfo,
-    own: Option<u32>,
+    own: Option<OwnerId>,
     own_pid: u32,
     is_alive: impl Fn(Owner) -> Result<bool, Errno>,
 ) -> Result<Option<Owner>, Errno> {
-    if info.state == sys::DEV_STATE_LIVE {
-        return Ok(None);
-    }
     let Some(owner) = owner_of(info.ublksrv_flags) else {
         return Ok(None);
     };
     match owner {
-        Owner::Token(token) if token != 0 && Some(token) == own => return Ok(None),
+        Owner::Token(id) if id.inode != 0 && id.token != 0 && Some(id) == own => return Ok(None),
         Owner::LegacyPid(pid) if pid != 0 && pid == own_pid => return Ok(None),
         _ => {}
     }
-    if is_alive(owner)? { Ok(None) } else { Ok(Some(owner)) }
+    if is_alive(owner)? {
+        return Ok(None);
+    }
+    if info.state == sys::DEV_STATE_LIVE {
+        return Err(Errno::EAGAIN);
+    }
+    Ok(Some(owner))
 }
 
 /// Builds an Open File Description (`F_OFD_*`) byte-range lock descriptor at byte `token`
@@ -155,14 +205,15 @@ fn ofd_flock(token: u32, l_type: libc::c_short) -> libc::flock {
 }
 
 /// Kernel-lifetime-bound liveness proof for a daemon's ublk devices (board 15966, review 558
-/// #3591): holds an Open File Description (`F_OFD_SETLK`) write lock at byte offset `token`
-/// (`1..=i32::MAX`) directly on `/dev/ublk-control`'s kernel inode. Because OFD locks live on the
-/// control device inode itself (independent of network or PID namespaces and independent of BSD
-/// `flock(2)`), every daemon sharing `/dev/ublk-control` sees the exact same liveness proof, and
-/// the kernel automatically releases the lock on exit or `SIGKILL`, preventing PID reuse from
-/// hiding orphaned devices.
+/// #3591, review 559 #3596): holds an Open File Description (`F_OFD_SETLK`) write lock at byte
+/// offset `id.token` (`1..=TOKEN_MASK`) directly on `/dev/ublk-control`'s kernel inode and records
+/// that inode's fingerprint in `id.inode`. Because OFD locks live on the control device inode
+/// itself (independent of network or PID namespaces and independent of BSD `flock(2)`), every
+/// daemon sharing `/dev/ublk-control` sees the exact same liveness proof, separate device-node
+/// aliases are detected via `id.inode`, and the kernel automatically releases the lock on exit or
+/// `SIGKILL`, preventing PID reuse from hiding orphaned devices.
 struct OwnerClaim {
-    token: u32,
+    id: OwnerId,
     _file: File,
 }
 
@@ -185,13 +236,14 @@ impl OwnerClaim {
                     errno_of(&err)
                 }
             })?;
+        let inode = inode_fingerprint(&file)?;
         for _ in 0..64 {
-            let token = (rand::random::<u32>() & (i32::MAX as u32)).max(1);
+            let token = (rand::random::<u32>() & TOKEN_MASK).max(1);
             let fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
             // SAFETY: `file` is an open fd we own and `fl` is a valid `libc::flock` with
             // `l_pid == 0` for `F_OFD_SETLK`.
             if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) } == 0 {
-                return Ok(Self { token, _file: file });
+                return Ok(Self { id: OwnerId { inode, token }, _file: file });
             }
             let err = std::io::Error::last_os_error();
             if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
@@ -204,13 +256,18 @@ impl OwnerClaim {
     }
 }
 
-/// Probes whether the daemon owning `token` still holds its `F_OFD_SETLK` write lock on `file`
-/// (in production, `/dev/ublk-control`).
-fn token_alive_on(file: &File, token: u32) -> Result<bool, Errno> {
-    if token == 0 || token > i32::MAX as u32 {
+/// Probes whether the daemon owning `owner` still holds its `F_OFD_SETLK` write lock on `file`
+/// (in production, `/dev/ublk-control`). Refuses with `EXDEV` if `owner.inode` does not match
+/// `control_inode`, preventing a separately instantiated `/dev/ublk-control` device node from
+/// misclassifying another daemon's device as unlocked (review 559 #3596).
+fn token_alive_on(file: &File, control_inode: u32, owner: OwnerId) -> Result<bool, Errno> {
+    if owner.inode == 0 || owner.inode != control_inode {
+        return Err(Errno::EXDEV);
+    }
+    if owner.token == 0 || owner.token > TOKEN_MASK {
         return Ok(false);
     }
-    let mut fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
+    let mut fl = ofd_flock(owner.token, libc::F_WRLCK as libc::c_short);
     // SAFETY: `file` is an open fd and `fl` is a valid `libc::flock` with `l_pid == 0` for
     // `F_OFD_GETLK`.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) } != 0 {
@@ -220,9 +277,9 @@ fn token_alive_on(file: &File, token: u32) -> Result<bool, Errno> {
 }
 
 /// Liveness check for any cladefs ublk [`Owner`] against the open `/dev/ublk-control` inode.
-fn owner_alive_on(file: &File, owner: Owner) -> Result<bool, Errno> {
+fn owner_alive_on(file: &File, control_inode: u32, owner: Owner) -> Result<bool, Errno> {
     match owner {
-        Owner::Token(token) => token_alive_on(file, token),
+        Owner::Token(id) => token_alive_on(file, control_inode, id),
         Owner::LegacyPid(pid) => Ok(alive(pid)),
     }
 }
@@ -431,30 +488,30 @@ struct Serving {
 pub(crate) struct Ublk {
     probed: Probed,
     leftovers: Arc<Leftovers>,
-    /// Kernel-lifetime-bound owner claim (abstract Unix socket), acquired lazily before adding any
-    /// device so PID reuse can never hide an orphaned device (board 15966).
+    /// Kernel-lifetime-bound owner claim (`F_OFD_SETLK` on `/dev/ublk-control`), acquired lazily
+    /// before adding any device so PID reuse can never hide an orphaned device (board 15966).
     owner: Mutex<Option<OwnerClaim>>,
     /// The queues of the devices it started, while any holds them, plus the drain stop latch.
     serving: Mutex<Serving>,
 }
 
 impl Ublk {
-    /// Returns this daemon's instance owner token, lazily acquiring its abstract Unix socket
-    /// claim before adding any ublk device (board 15966).
-    fn ensure_owner(&self) -> Result<u32, Errno> {
+    /// Returns this daemon's instance owner identity, lazily acquiring its OFD write-lock claim on
+    /// `/dev/ublk-control` before adding any ublk device (board 15966).
+    fn ensure_owner(&self) -> Result<OwnerId, Errno> {
         let mut guard = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(claim) = guard.as_ref() {
-            return Ok(claim.token);
+            return Ok(claim.id);
         }
         let claim = OwnerClaim::acquire()?;
-        let token = claim.token;
+        let id = claim.id;
         *guard = Some(claim);
-        Ok(token)
+        Ok(id)
     }
 
-    /// Returns this daemon's owner token if one has already been claimed.
-    fn owner_if_claimed(&self) -> Option<u32> {
-        self.owner.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|c| c.token)
+    /// Returns this daemon's owner identity if one has already been claimed.
+    fn owner_if_claimed(&self) -> Option<OwnerId> {
+        self.owner.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|c| c.id)
     }
 
     /// Registers `shared` with this backend, immediately stopping its reads if drain has already
@@ -476,7 +533,7 @@ impl Ublk {
     fn sweep_on_kernel<K: Kernel>(
         &self,
         kernel: &K,
-        own: Option<u32>,
+        own: Option<OwnerId>,
         own_pid: u32,
         is_alive: impl Fn(Owner) -> Result<bool, Errno>,
     ) -> Result<usize, Errno> {
@@ -506,7 +563,7 @@ impl mounted::Backend for Ublk {
         let own = self.owner_if_claimed();
         let control = Control::open(&self.leftovers, own)?;
         self.sweep_on_kernel(&control, own, std::process::id(), |owner| {
-            owner_alive_on(&control.file, owner)
+            owner_alive_on(&control.file, control.inode, owner)
         })
     }
 
@@ -690,9 +747,9 @@ impl Leftovers {
 trait Kernel {
     /// The devices given up undeleted ([`Leftovers`]).
     fn leftovers(&self) -> &Arc<Leftovers>;
-    /// This daemon's instance owner token stamped into `ublksrv_flags` when adding devices
+    /// This daemon's instance owner identity stamped into `ublksrv_flags` when adding devices
     /// (board 15966).
-    fn owner(&self) -> u32;
+    fn owner(&self) -> OwnerId;
     /// The host's devices held for this daemon alone until what it returns drops ([`exclusive`]).
     fn exclusive(&self) -> Result<impl Sized + '_, Errno>;
     /// Adds a device, whose info `info` says, and returns its info as the kernel made it.
@@ -1205,14 +1262,15 @@ mod control {
 /// The host's ublk control device, open: the host's [`Kernel`].
 struct Control {
     file: File,
+    inode: u32,
     leftovers: Arc<Leftovers>,
-    owner: Option<u32>,
+    owner: Option<OwnerId>,
 }
 
 impl Control {
     /// The host's ublk control device, open: `ENOTSUP` if the host has none. What it gives up
     /// undeleted goes to `leftovers`.
-    fn open(leftovers: &Arc<Leftovers>, owner: Option<u32>) -> Result<Self, Errno> {
+    fn open(leftovers: &Arc<Leftovers>, owner: Option<OwnerId>) -> Result<Self, Errno> {
         // The real host's control device, outside the simulation.
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -1229,7 +1287,8 @@ impl Control {
                 errno_of(&err)
             }
         })?;
-        Ok(Self { file, leftovers: Arc::clone(leftovers), owner })
+        let inode = inode_fingerprint(&file)?;
+        Ok(Self { file, inode, leftovers: Arc::clone(leftovers), owner })
     }
 
     /// Sends the command `op` of the device `id`, with no payload.
@@ -1243,8 +1302,8 @@ impl Kernel for Control {
         &self.leftovers
     }
 
-    fn owner(&self) -> u32 {
-        self.owner.expect("ublk owner token must be claimed before adding a device")
+    fn owner(&self) -> OwnerId {
+        self.owner.expect("ublk owner identity must be claimed before adding a device")
     }
 
     fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
@@ -2131,7 +2190,7 @@ impl Drop for Queue {
 #[cfg(test)]
 fn sweep_on<K: Kernel>(
     kernel: &K,
-    own: Option<u32>,
+    own: Option<OwnerId>,
     own_pid: u32,
     is_alive: impl Fn(Owner) -> Result<bool, Errno>,
 ) -> Result<usize, Errno> {
@@ -2145,7 +2204,7 @@ fn sweep_on<K: Kernel>(
 /// #3552).
 fn sweep_on_with<K: Kernel>(
     kernel: &K,
-    own: Option<u32>,
+    own: Option<OwnerId>,
     own_pid: u32,
     is_alive: impl Fn(Owner) -> Result<bool, Errno>,
 ) -> (Result<usize, Errno>, bool) {

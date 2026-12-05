@@ -1070,11 +1070,13 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
     );
 
     // Releasing the bucket read while draining concurrently must flush the full HTTP/2 response
-    // before `drain_daemon` reports success (review 463 #2954).
+    // before `drain_daemon` reports success (review 463 #2954). Both `serve_on_with` and the
+    // active HTTP/2 connection hold `daemon.peer_transport` guards until descriptor drop (review
+    // 559 #3598).
     assert_eq!(
         daemon.peer_transport.count(),
-        1,
-        "peer transport must remain tracked until HTTP/2 shutdown completes"
+        2,
+        "peer transport (server + active connection) must remain tracked until HTTP/2 shutdown completes"
     );
     let draining_daemon = Arc::clone(&daemon);
     let drain_task = runtime.spawn(async move {
@@ -1429,21 +1431,71 @@ fn scoped_set_peers_filters_by_site_and_blocks_legacy_events_clobber() {
     assert!(overlong_err.len() < 128, "error echoed unbounded site: {overlong_err}");
 }
 
-/// Board 15981 / review 558 #3590/#3594: `ActivityTrackedIo` advances `TransportActivity`
-/// monotonically on forward reads/writes, lingers in `poll_shutdown` during drain until EOF so
-/// closing never emits a Linux TCP RST under in-flight HTTP/2 responses, and releases its
-/// underlying stream immediately when `ForceClose` fires.
+/// Board 15981 / review 558 #3590/#3594 / review 559 #3598: `ActivityTrackedIo` advances
+/// `TransportActivity` monotonically on forward reads/writes, lingers in `poll_shutdown` during
+/// drain until EOF so closing never emits a Linux TCP RST under in-flight HTTP/2 responses, drops
+/// its underlying descriptor immediately when `ForceClose` fires, and holds `daemon.peer_transport`
+/// strictly until after descriptor drop.
 #[cfg(not(madsim))]
 #[test]
 fn drain_lingering_shutdown_tracks_activity_and_honors_force_close() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct DropTrackedIo {
+        inner: tokio::io::DuplexStream,
+        dropped: Arc<AtomicBool>,
+        peer_transport_on_drop: Arc<std::sync::atomic::AtomicUsize>,
+        daemon: Arc<Daemon>,
+    }
+
+    impl Drop for DropTrackedIo {
+        fn drop(&mut self) {
+            self.peer_transport_on_drop
+                .store(self.daemon.peer_transport.count(), Ordering::Release);
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl tokio::io::AsyncRead for DropTrackedIo {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DropTrackedIo {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let daemon = Daemon::new();
         let activity = Arc::new(super::TransportActivity::new());
         let force_close = Arc::new(super::ForceClose::new());
-        let active_conns = Arc::new(crate::drain::Work::new());
 
         let (mut peer, server) = tokio::io::duplex(64);
         let mut tracked = super::ActivityTrackedIo {
@@ -1452,9 +1504,10 @@ fn drain_lingering_shutdown_tracks_activity_and_honors_force_close() {
             daemon: Arc::clone(&daemon),
             force_close: Arc::clone(&force_close),
             close_listener: None,
-            _conn: active_conns.track(),
             shutdown_sent: false,
+            _transport: daemon.peer_transport.track(),
         };
+        assert_eq!(daemon.peer_transport.count(), 1);
 
         // Compare monotonic progress markers captured before and after I/O rather than upper
         // bounds on wall-clock elapsed time so scheduler pauses cannot flake the test (#3594).
@@ -1494,36 +1547,91 @@ fn drain_lingering_shutdown_tracks_activity_and_honors_force_close() {
             .expect("poll_shutdown must finish once peer sends EOF")
             .unwrap();
         drop(tracked);
-        assert_eq!(active_conns.count(), 0);
+        assert_eq!(daemon.peer_transport.count(), 0);
 
         // When a peer keeps its sending half open past the drain grace, `ForceClose::trigger`
-        // wakes `poll_shutdown`, drops the underlying stream (closing the descriptor), and lets
-        // the connection task exit cleanly (review 558 #3590).
+        // wakes `poll_shutdown` and actually drops the underlying stream (closing the descriptor,
+        // not merely sending SHUT_WR), while `daemon.peer_transport` remains non-zero until after
+        // descriptor drop (review 558 #3590, review 559 #3598).
         let (mut peer2, server2) = tokio::io::duplex(64);
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let count_at_drop2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut tracked2 = super::ActivityTrackedIo {
-            inner: Some(server2),
+            inner: Some(DropTrackedIo {
+                inner: server2,
+                dropped: Arc::clone(&dropped2),
+                peer_transport_on_drop: Arc::clone(&count_at_drop2),
+                daemon: Arc::clone(&daemon),
+            }),
             activity: Arc::clone(&activity),
             daemon: Arc::clone(&daemon),
             force_close: Arc::clone(&force_close),
             close_listener: None,
-            _conn: active_conns.track(),
             shutdown_sent: false,
+            _transport: daemon.peer_transport.track(),
         };
+        assert_eq!(daemon.peer_transport.count(), 1);
         let mut shutdown_fut2 = std::pin::pin!(tracked2.shutdown());
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut shutdown_fut2).await.is_err(),
             "second poll_shutdown must linger while peer2 stays open"
+        );
+        assert!(
+            !dropped2.load(Ordering::Acquire),
+            "descriptor must remain open while lingering before ForceClose"
         );
         force_close.trigger();
         tokio::time::timeout(Duration::from_secs(1), shutdown_fut2)
             .await
             .expect("ForceClose must wake lingering poll_shutdown immediately")
             .unwrap();
-        // Verify the underlying stream was dropped by observing EOF on `peer2` even before
-        // `tracked2` itself is dropped.
-        let mut eof = [0u8; 1];
-        assert_eq!(peer2.read(&mut eof).await.unwrap(), 0);
+        assert!(
+            dropped2.load(Ordering::Acquire),
+            "ForceClose must drop the underlying descriptor, not merely send SHUT_WR"
+        );
+        assert_eq!(
+            count_at_drop2.load(Ordering::Acquire),
+            1,
+            "daemon.peer_transport must still be held when the descriptor drops"
+        );
+        assert!(
+            peer2.write_all(b"after-force-close").await.is_err(),
+            "writing to peer2 must fail once ForceClose drops the server descriptor"
+        );
+        assert_eq!(
+            daemon.peer_transport.count(),
+            1,
+            "daemon.peer_transport must stay non-zero until ActivityTrackedIo drops"
+        );
         drop(tracked2);
-        assert_eq!(active_conns.count(), 0);
+        assert_eq!(daemon.peer_transport.count(), 0);
+
+        // Dropping an active `ActivityTrackedIo` directly (e.g. when a cancelled connection task
+        // exits) must also drop the descriptor strictly before releasing `daemon.peer_transport`.
+        let (_peer3, server3) = tokio::io::duplex(64);
+        let dropped3 = Arc::new(AtomicBool::new(false));
+        let count_at_drop3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tracked3 = super::ActivityTrackedIo {
+            inner: Some(DropTrackedIo {
+                inner: server3,
+                dropped: Arc::clone(&dropped3),
+                peer_transport_on_drop: Arc::clone(&count_at_drop3),
+                daemon: Arc::clone(&daemon),
+            }),
+            activity: Arc::clone(&activity),
+            daemon: Arc::clone(&daemon),
+            force_close: Arc::clone(&force_close),
+            close_listener: None,
+            shutdown_sent: false,
+            _transport: daemon.peer_transport.track(),
+        };
+        drop(tracked3);
+        assert!(dropped3.load(Ordering::Acquire));
+        assert_eq!(
+            count_at_drop3.load(Ordering::Acquire),
+            1,
+            "struct field drop order must close inner before decrementing daemon.peer_transport"
+        );
+        assert_eq!(daemon.peer_transport.count(), 0);
     });
 }

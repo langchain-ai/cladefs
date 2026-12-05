@@ -53,7 +53,7 @@ pub(super) const PAGE_INS: usize = 64;
 
 /// cladefs: how long a commit only ordered (`COMMIT` without `COMMIT_UPLOADED`) waits at most to be
 /// made local: the host's lag, which doc-2's requirement 11 bounds.
-const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Serves the VM processes that connect to `listener` on `daemon`, for as long as it listens
 /// ([`serve_as_guarded`]): the default tenant's ([`default_tenant_on`]). Their requests run on
@@ -3791,7 +3791,7 @@ enum FlushOutcome {
 }
 
 /// Upper bound on [`flush_behind`] backoff after consecutive transient flush errors (board 15249).
-const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One turn of [`flush_behind`]: distinguishes transient flush errors on a still-healthy cell from
 /// fatal/halted states or panics (board 15249).
@@ -3818,8 +3818,6 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
                 FlushOutcome::Stop
             } else {
                 log::warn!("cladefsd: transient error making a cell's commits durable: {err:?}");
-                #[cfg(any(test, feature = "testing"))]
-                open_cell.flush_transient_error();
                 FlushOutcome::Transient
             }
         }
@@ -3827,6 +3825,46 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
         Err(_) => {
             open_cell.halt(|| "a panic making its commits durable".into());
             FlushOutcome::Stop
+        }
+    }
+}
+
+/// Wait strategy between turns of [`flush_behind_with`] (board 15980, review 559 #3599).
+pub(crate) trait FlushWait {
+    fn wait(
+        &mut self,
+        duration: std::time::Duration,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> impl std::future::Future<Output = bool> + Send;
+}
+
+struct RealFlushWait;
+
+impl FlushWait for RealFlushWait {
+    async fn wait(
+        &mut self,
+        duration: std::time::Duration,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> bool {
+        tokio::time::timeout(duration, stopped).await.is_err()
+    }
+}
+
+/// Core retry loop of [`flush_behind`] parameterized by its wait step so tests can drive retry
+/// cadence and verify backoff and individual turn outcomes without wall-clock sleeps (board 15980,
+/// review 559 #3599).
+pub(crate) async fn flush_behind_with<W: FlushWait>(
+    daemon: Arc<Daemon>,
+    open_cell: Arc<OpenCell>,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+    mut waiter: W,
+) {
+    let mut wait = FLUSH_EVERY;
+    while waiter.wait(wait, &mut stopped).await {
+        match flush_turn(&daemon, &open_cell).await {
+            FlushOutcome::Ok => wait = FLUSH_EVERY,
+            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
+            FlushOutcome::Stop => break,
         }
     }
 }
@@ -3843,27 +3881,9 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
 pub(crate) async fn flush_behind(
     daemon: Arc<Daemon>,
     open_cell: Arc<OpenCell>,
-    mut stopped: tokio::sync::oneshot::Receiver<()>,
+    stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
-    #[cfg(any(test, feature = "testing"))]
-    struct ExitMark(Arc<OpenCell>);
-    #[cfg(any(test, feature = "testing"))]
-    impl Drop for ExitMark {
-        fn drop(&mut self) {
-            self.0.mark_flush_behind_exited();
-        }
-    }
-    #[cfg(any(test, feature = "testing"))]
-    let _exit_mark = ExitMark(Arc::clone(&open_cell));
-
-    let mut wait = FLUSH_EVERY;
-    while tokio::time::timeout(wait, &mut stopped).await.is_err() {
-        match flush_turn(&daemon, &open_cell).await {
-            FlushOutcome::Ok => wait = FLUSH_EVERY,
-            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
-            FlushOutcome::Stop => break,
-        }
-    }
+    flush_behind_with(daemon, open_cell, stopped, RealFlushWait).await;
 }
 
 /// cladefs: how many cells' flushes run at once, at most ([`flush_behind`], board 744), each on a

@@ -92,13 +92,18 @@ impl Scripted {
     }
 }
 
+/// Synthetic `OwnerId` for scripted `Kernel` unit tests that do not open `/dev/ublk-control`.
+fn test_owner(token: u32) -> OwnerId {
+    OwnerId { inode: 0x1234, token: (token & TOKEN_MASK).max(1) }
+}
+
 impl Kernel for Scripted {
     fn leftovers(&self) -> &Arc<Leftovers> {
         &self.leftovers
     }
 
-    fn owner(&self) -> u32 {
-        std::process::id()
+    fn owner(&self) -> OwnerId {
+        test_owner(std::process::id())
     }
 
     fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
@@ -178,7 +183,7 @@ impl Kernel for Scripted {
 fn started(kernel: &Scripted, id: u32) -> Device {
     let shared = Shared::new().unwrap();
     *kernel.watching.lock().unwrap() = Some(Arc::clone(&shared));
-    kernel.hold(id, owner_flags(std::process::id()));
+    kernel.hold(id, owner_flags(kernel.owner()));
     Device {
         id,
         shared,
@@ -219,27 +224,39 @@ fn on_runtime<R>(f: impl FnOnce() -> R) -> R {
 /// for a daemon gone's while that daemon is alive, nor another server's device taken for one.
 #[test]
 fn only_devices_of_daemons_gone_are_orphans() {
-    let alive_ids = [1, 4242, u32::MAX];
+    let alive_ids = [1, 4242, TOKEN_MASK];
     let is_alive = |owner: Owner| {
         let id = match owner {
-            Owner::Token(t) | Owner::LegacyPid(t) => t,
+            Owner::Token(o) => o.token,
+            Owner::LegacyPid(t) => t,
         };
         Ok(alive_ids.contains(&id))
     };
-    for id in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
-        let flags = owner_flags(id);
-        assert_eq!(owner_of(flags), Some(Owner::Token(id)), "{id}'s flags {flags:#x}");
+    for token in [1, 2, 4242, TOKEN_MASK - 1, TOKEN_MASK] {
+        let owner_id = OwnerId { inode: 0x5_4321, token };
+        let flags = owner_flags(owner_id);
+        assert_eq!(owner_of(flags), Some(Owner::Token(owner_id)), "{token}'s flags {flags:#x}");
         let dead_info =
             sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_DEAD, ..Default::default() };
         assert_eq!(
             orphaned(&dead_info, None, 0, is_alive),
-            Ok((!alive_ids.contains(&id)).then_some(Owner::Token(id))),
-            "{id}"
+            Ok((!alive_ids.contains(&token)).then_some(Owner::Token(owner_id))),
+            "{token}"
         );
+        // A LIVE device whose owner is alive is preserved cleanly (`Ok(None)`), whereas a LIVE
+        // device whose owner is already gone is preserved AND forces a sweep retry (`Err(EAGAIN)`)
+        // so `mounted::sweep` does not cache success before Linux `ublk_nosrv_work` transitions it
+        // to `DEAD` (review 559 #3597).
         let live_info =
             sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_LIVE, ..Default::default() };
-        assert_eq!(orphaned(&live_info, None, 0, |_| Ok(false)), Ok(None), "live device {id}");
-
+        assert_eq!(orphaned(&live_info, None, 0, |_| Ok(true)), Ok(None), "live owned {token}");
+        assert_eq!(
+            orphaned(&live_info, None, 0, |_| Ok(false)),
+            Err(Errno::EAGAIN),
+            "stale live device {token}"
+        );
+    }
+    for id in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
         let legacy = legacy_owner_flags(id);
         assert_eq!(owner_of(legacy), Some(Owner::LegacyPid(id)), "legacy {id}'s flags {legacy:#x}");
         let legacy_dead = sys::DevInfo {
@@ -258,7 +275,8 @@ fn only_devices_of_daemons_gone_are_orphans() {
         let info = sys::DevInfo { ublksrv_flags: flags, ..Default::default() };
         assert_eq!(orphaned(&info, None, 0, |_| Ok(false)), Ok(None), "{flags:#x}");
     }
-    let unknown = sys::DevInfo { ublksrv_flags: (OWNER_TAG + 1) << 32, ..Default::default() };
+    let unknown =
+        sys::DevInfo { ublksrv_flags: (OWNER_TAG + 1) << OWNER_TAG_SHIFT, ..Default::default() };
     assert_eq!(orphaned(&unknown, None, 0, |_| Ok(false)), Ok(None));
 }
 
@@ -399,7 +417,8 @@ fn a_device_partly_detached_serves_no_more() {
 #[test]
 fn a_start_undone_undeleted_leaves_its_device_to_the_sweeps() {
     let kernel = Scripted::default();
-    let own = std::process::id();
+    let own = kernel.owner();
+    let own_pid = std::process::id();
     let starting = Starting::default();
     for size in [mounted::MAX_SIZE + SECTOR, 0, SECTOR + 1] {
         let refused = on_runtime(|| Device::start_on(&kernel, Arc::new(Image(size)), &starting));
@@ -417,8 +436,9 @@ fn a_start_undone_undeleted_leaves_its_device_to_the_sweeps() {
 
     // Left, then deleted as it was, its ID another daemon's now: let be.
     kernel.leftovers.insert(9);
-    kernel.hold(9, owner_flags(own + 1));
-    assert_eq!(sweep_on(&kernel, Some(own), own, |_| Ok(true)), Ok(1));
+    let other = test_owner(own.token + 1);
+    kernel.hold(9, owner_flags(other));
+    assert_eq!(sweep_on(&kernel, Some(own), own_pid, |_| Ok(true)), Ok(1));
     assert_eq!(
         kernel.asked(),
         ["exclusive 0", "info2 7", "stop 7", "delete_async 7", "info2 9", "devices 0", "info2 9"]
@@ -434,11 +454,9 @@ fn a_start_undone_undeleted_leaves_its_device_to_the_sweeps() {
 #[test]
 fn the_sweep_asks_with_the_character_devices_path() {
     let kernel = Scripted::default();
+    let own = kernel.owner();
     kernel.hold(3, 0);
-    assert_eq!(
-        sweep_on(&kernel, Some(std::process::id()), std::process::id(), |_| Ok(false)),
-        Ok(0)
-    );
+    assert_eq!(sweep_on(&kernel, Some(own), std::process::id(), |_| Ok(false)), Ok(0));
     assert_eq!(kernel.asked(), ["exclusive 0", "devices 0", "info2 3"]);
 
     for errno in [Errno::from_raw(sys::ENOTSUPP), Errno::ENOTSUP, Errno::EINVAL, Errno::ENOENT] {
@@ -451,11 +469,8 @@ fn the_sweep_asks_with_the_character_devices_path() {
     assert_eq!(kernel.asked(), ["info2 3"]);
 
     // A daemon gone's, found so: deleted.
-    kernel.hold(4, owner_flags(4242));
-    assert_eq!(
-        sweep_on(&kernel, Some(std::process::id()), std::process::id(), |_| Ok(false)),
-        Ok(1)
-    );
+    kernel.hold(4, owner_flags(test_owner(4242)));
+    assert_eq!(sweep_on(&kernel, Some(own), std::process::id(), |_| Ok(false)), Ok(1));
     assert_eq!(
         kernel.asked(),
         ["exclusive 0", "devices 0", "info2 3", "info2 4", "stop 4", "delete_async 4"]
@@ -490,8 +505,9 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
     let kernel = Scripted::default();
     *kernel.release.lock().unwrap() = Some((6, 11));
     *kernel.max_devices.lock().unwrap() = Some(1);
-    let own = std::process::id();
-    let dead = own.wrapping_add(1).max(2);
+    let own = kernel.owner();
+    let own_pid = std::process::id();
+    let dead = test_owner(own.token.wrapping_add(1).max(2));
     kernel.hold(0, owner_flags(dead));
 
     let ublk = Ublk::default();
@@ -501,7 +517,7 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
 
     // Sweeping issues no ADD_DEV, reclaims the orphan slot, and unblocks probing.
     assert_eq!(
-        ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+        ublk.sweep_on_kernel(&kernel, Some(own), own_pid, |owner| Ok(owner == Owner::Token(own))),
         Ok(1)
     );
     assert_eq!(kernel.asked(), ["exclusive 0", "devices 0", "info2 0", "stop 0", "delete_async 0"]);
@@ -517,7 +533,7 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         old_kernel.hold(0, owner_flags(dead));
         let old_ublk = Ublk::default();
         assert_eq!(
-            old_ublk.sweep_on_kernel(&old_kernel, Some(own), own, |owner| {
+            old_ublk.sweep_on_kernel(&old_kernel, Some(own), own_pid, |owner| {
                 Ok(owner == Owner::Token(own))
             }),
             Err(Errno::ENOTSUP)
@@ -534,7 +550,9 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         kernel.fail("delete_async", [refusal]);
         let ublk = Ublk::default();
         assert_eq!(
-            ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+            ublk.sweep_on_kernel(&kernel, Some(own), own_pid, |owner| Ok(
+                owner == Owner::Token(own)
+            )),
             Err(Errno::ENOTSUP)
         );
         assert_eq!(
@@ -556,7 +574,9 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         kernel.fail("delete_async", [refusal]);
         let ublk = Ublk::default();
         assert_eq!(
-            ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+            ublk.sweep_on_kernel(&kernel, Some(own), own_pid, |owner| Ok(
+                owner == Owner::Token(own)
+            )),
             Err(Errno::EACCES)
         );
         assert_eq!(
@@ -593,7 +613,7 @@ fn a_queue_registered_after_stop_reads_stops_immediately() {
 #[test]
 fn reusing_a_leftover_device_id_is_not_deleted_by_sweep() {
     let kernel = Scripted::default();
-    let own = std::process::id();
+    let own = kernel.owner();
     let starting = Starting::default();
 
     // Seed leftover ID 7 (the ID `Scripted::add` will reallocate next) and let `start_on` reach
@@ -613,7 +633,7 @@ fn reusing_a_leftover_device_id_is_not_deleted_by_sweep() {
     // Simulate the live device 7 staying attached after `add` cleared it from `leftovers`, and
     // verify `sweep_on` does not touch it.
     kernel.hold(7, owner_flags(own));
-    assert_eq!(sweep_on(&kernel, Some(own), own, |_| Ok(true)), Ok(0));
+    assert_eq!(sweep_on(&kernel, Some(own), std::process::id(), |_| Ok(true)), Ok(0));
     assert!(kernel.device(7).is_ok(), "live device reusing ID 7 must not be deleted by sweep");
 
     // `probe` must also clear a reused leftover ID on `add`.
@@ -838,21 +858,25 @@ fn user_copy_unsupported_cleans_up_and_io_buf_offsets_are_valid() {
     }
 }
 
-/// Board 15966 / review 558 #3591: owner liveness is proven by an `F_OFD_SETLK` byte-range lock
-/// directly on the control device inode (independent of network/PID namespaces and independent of
-/// BSD `flock(2)`), so dropping the previous daemon's claim (even while the same PID stays alive)
-/// immediately allows the sweeper to delete its dead device, while live devices and live owner
-/// claims are preserved and transient probe errors fail the sweep cleanly.
+/// Board 15966 / review 558 #3591 / review 559 #3596-#3597: owner liveness is proven by an
+/// `F_OFD_SETLK` byte-range lock on the control device inode paired with that inode's fingerprint
+/// in `ublksrv_flags`. Dropping the previous daemon's claim (even while the same PID stays alive)
+/// lets the sweeper delete its dead device; a separate control-device inode alias fails liveness
+/// verification with `EXDEV` without deleting the device; and a stale `DEV_STATE_LIVE` device
+/// whose owner claim is gone is preserved while failing the sweep with `EAGAIN` so `mounted::sweep`
+/// retries once the kernel transitions it to `DEV_STATE_DEAD`.
 #[test]
 fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     // Verify `F_OFD_SETLK` + `F_OFD_GETLK` works on a real Linux character device (`/dev/null`),
     // matching `/dev/ublk-control`'s character device inode semantics.
     let dev_null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
+    let dev_null_inode = inode_fingerprint(&dev_null).unwrap();
     let chardev_claim = OwnerClaim::acquire_on(Path::new("/dev/null")).unwrap();
-    assert_eq!(token_alive_on(&dev_null, chardev_claim.token), Ok(true));
-    let chardev_token = chardev_claim.token;
+    assert_eq!(chardev_claim.id.inode, dev_null_inode);
+    assert_eq!(token_alive_on(&dev_null, dev_null_inode, chardev_claim.id), Ok(true));
+    let chardev_id = chardev_claim.id;
     drop(chardev_claim);
-    assert_eq!(token_alive_on(&dev_null, chardev_token), Ok(false));
+    assert_eq!(token_alive_on(&dev_null, dev_null_inode, chardev_id), Ok(false));
 
     // Also verify OFD owner locks coexist independently with BSD `flock(LOCK_EX)` (`exclusive`)
     // on the same control inode.
@@ -865,52 +889,102 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
         .write(true)
         .open(&ctrl_path)
         .unwrap();
+    let ctrl_inode = inode_fingerprint(&ctrl_file).unwrap();
 
     let claim_old = OwnerClaim::acquire_on(&ctrl_path).unwrap();
-    let old_token = claim_old.token;
-    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(true));
+    let old_id = claim_old.id;
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(true));
 
     let claim_new = OwnerClaim::acquire_on(&ctrl_path).unwrap();
-    let new_token = claim_new.token;
-    assert_ne!(old_token, new_token);
-    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
+    let new_id = claim_new.id;
+    assert_ne!(old_id.token, new_id.token);
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
 
     // Holding BSD `exclusive(&ctrl_file)` must not conflict with probing or acquiring OFD locks.
     let _excl = exclusive(&ctrl_file).unwrap();
-    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(true));
-    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
+
+    // Separate control-device alias (distinct inode, as in two mount namespaces with separate
+    // mknod `/dev/ublk-control` nodes) must NEVER classify a live owner as dead (`Ok(false)`):
+    // it returns `EXDEV` and preserves the device while failing the sweep (review 559 #3596).
+    let alias_path = dir.path().join("ublk-control-alias");
+    let alias_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&alias_path)
+        .unwrap();
+    let alias_inode = inode_fingerprint(&alias_file).unwrap();
+    assert_ne!(alias_inode, ctrl_inode);
+    assert_eq!(token_alive_on(&alias_file, alias_inode, new_id), Err(Errno::EXDEV));
+    let alias_kernel = Scripted::default();
+    alias_kernel.hold_with_state(10, owner_flags(new_id), sys::DEV_STATE_DEAD);
+    let alias_sweeper = OwnerClaim::acquire_on(&alias_path).unwrap();
+    assert_eq!(
+        sweep_on(&alias_kernel, Some(alias_sweeper.id), std::process::id(), |owner| {
+            owner_alive_on(&alias_file, alias_inode, owner)
+        }),
+        Err(Errno::EXDEV)
+    );
+    assert!(
+        alias_kernel.device(10).is_ok(),
+        "mismatched control-node inode must never delete another daemon's device"
+    );
 
     // Drop `claim_old` while the current process (`std::process::id()`) remains alive: this is
     // identical to an old daemon dying and its PID being reused by a live process.
     drop(claim_old);
-    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(false));
-    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(false));
+    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
 
     let kernel = Scripted::default();
     // Device 1: dead daemon's orphan (`DEV_STATE_DEAD`, dropped token).
-    kernel.hold_with_state(1, owner_flags(old_token), sys::DEV_STATE_DEAD);
+    kernel.hold_with_state(1, owner_flags(old_id), sys::DEV_STATE_DEAD);
     // Device 2: live daemon mid-creation (`DEV_STATE_DEAD`, live token).
-    kernel.hold_with_state(2, owner_flags(new_token), sys::DEV_STATE_DEAD);
-    // Device 3: kernel reports `DEV_STATE_LIVE` — must never be swept even with dead token.
-    kernel.hold_with_state(3, owner_flags(old_token), sys::DEV_STATE_LIVE);
+    kernel.hold_with_state(2, owner_flags(new_id), sys::DEV_STATE_DEAD);
+    // Device 3: live daemon serving (`DEV_STATE_LIVE`, live token).
+    kernel.hold_with_state(3, owner_flags(new_id), sys::DEV_STATE_LIVE);
 
     // Sweeping from a brand-new daemon (different token, same live PID) deletes ONLY device 1.
     let claim_sweeper = OwnerClaim::acquire_on(&ctrl_path).unwrap();
     assert_eq!(
-        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), |owner| {
-            owner_alive_on(&ctrl_file, owner)
+        sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
+            owner_alive_on(&ctrl_file, ctrl_inode, owner)
         }),
         Ok(1)
     );
     assert_eq!(kernel.device(1).err(), Some(Errno::ENODEV), "dead daemon orphan must be swept");
     assert!(kernel.device(2).is_ok(), "live daemon's in-progress device must stay");
-    assert!(kernel.device(3).is_ok(), "DEV_STATE_LIVE device must stay");
+    assert!(kernel.device(3).is_ok(), "live daemon's LIVE device must stay");
+
+    // Stale `DEV_STATE_LIVE` after owner death (kernel exit worker hasn't stopped device yet):
+    // preserve device 5 AND fail the sweep with `EAGAIN` so `mounted::sweep` does not cache
+    // success; once the kernel transitions it to `DEV_STATE_DEAD`, the retry sweep deletes it
+    // (review 559 #3597).
+    kernel.hold_with_state(5, owner_flags(old_id), sys::DEV_STATE_LIVE);
+    assert_eq!(
+        sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
+            owner_alive_on(&ctrl_file, ctrl_inode, owner)
+        }),
+        Err(Errno::EAGAIN)
+    );
+    assert!(kernel.device(5).is_ok(), "stale LIVE device must be preserved until kernel stops it");
+    kernel.hold_with_state(5, owner_flags(old_id), sys::DEV_STATE_DEAD);
+    assert_eq!(
+        sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
+            owner_alive_on(&ctrl_file, ctrl_inode, owner)
+        }),
+        Ok(1)
+    );
+    assert_eq!(kernel.device(5).err(), Some(Errno::ENODEV), "retry sweep must delete dead device");
 
     // Transient error checking owner liveness must fail the sweep rather than deleting or
     // reporting success.
-    kernel.hold_with_state(4, owner_flags(old_token), sys::DEV_STATE_DEAD);
+    kernel.hold_with_state(4, owner_flags(old_id), sys::DEV_STATE_DEAD);
     assert_eq!(
-        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), |_| Err(Errno::EMFILE)),
+        sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |_| Err(Errno::EMFILE)),
         Err(Errno::EMFILE)
     );
     assert!(kernel.device(4).is_ok(), "device must not be deleted on transient liveness error");

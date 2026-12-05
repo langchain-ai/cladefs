@@ -1146,13 +1146,18 @@ impl ForceClose {
 
 #[cfg(not(madsim))]
 struct ActivityTrackedIo<IO> {
+    /// Underlying socket/stream; declared BEFORE `_transport` so Rust drops (closes) the OS
+    /// descriptor before releasing `daemon.peer_transport` (review 559 #3598).
     inner: Option<IO>,
     activity: Arc<TransportActivity>,
     daemon: Arc<Daemon>,
     force_close: Arc<ForceClose>,
     close_listener: Option<event_listener::EventListener>,
-    _conn: crate::drain::Doing,
     shutdown_sent: bool,
+    /// Keeps `daemon.peer_transport` non-zero through descriptor drop even if `serve_on_with`
+    /// returns on `transport_grace` or is cancelled, so `drain_daemon` never reports drain
+    /// complete while any detached connection task still owns its descriptor (review 559 #3598).
+    _transport: crate::drain::Doing,
 }
 
 #[cfg(not(madsim))]
@@ -1441,7 +1446,6 @@ where
     let activity = Arc::new(TransportActivity::new());
     let force_close = Arc::new(ForceClose::new());
     let _force_close_guard = ForceCloseOnDrop(Arc::clone(&force_close));
-    let active_conns = Arc::new(crate::drain::Work::new());
     let failed = Arc::new(std::sync::OnceLock::new());
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<ActivityTrackedIo<IO>>>(64);
     let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
@@ -1449,7 +1453,6 @@ where
     let accept_failed = Arc::clone(&failed);
     let accept_activity = Arc::clone(&activity);
     let accept_force_close = Arc::clone(&force_close);
-    let accept_conns = Arc::clone(&active_conns);
     let mut accept_task = AbortOnDrop(Some(tokio::spawn(async move {
         let mut accepted =
             Box::pin(crate::run::accepting("a peer's", incoming, accept_failed.clone()));
@@ -1467,8 +1470,8 @@ where
                             daemon: Arc::clone(&accept_daemon),
                             force_close: Arc::clone(&accept_force_close),
                             close_listener: None,
-                            _conn: accept_conns.track(),
                             shutdown_sent: false,
+                            _transport: accept_daemon.peer_transport.track(),
                         });
                         tokio::select! {
                             biased;
@@ -1537,7 +1540,6 @@ where
                 let _ = handle.await;
             }
             force_close.trigger();
-            let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
             let original = Arc::into_inner(failed).and_then(std::sync::OnceLock::into_inner);
             return Err(original.unwrap_or(err));
         }
@@ -1556,20 +1558,17 @@ where
     if let Some(handle) = accept_task.0.take() {
         let _ = handle.await;
     }
+    // Wake every lingering detached connection task so it closes its OS descriptor and drops its
+    // `ActivityTrackedIo` (which holds a `daemon.peer_transport` guard until after descriptor
+    // drop, so `drain_daemon` waits for every descriptor within its outer drain bound; review 558
+    // #3590, review 559 #3598).
+    force_close.trigger();
     let Some(served) = served else {
-        // Wake and close every lingering detached connection task (closing their OS descriptors
-        // and releasing `Arc<Daemon>`) before dropping `_transport` (review 558 #3590).
-        force_close.trigger();
-        let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
         return Ok(());
     };
     if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
-        force_close.trigger();
-        let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
         return Ok(());
     }
-    force_close.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
     crate::run::accepted_until("the peer listener", served, failed)
 }
 
