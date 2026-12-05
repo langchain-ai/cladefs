@@ -4774,6 +4774,7 @@ fn live_promote_ephemeral_memory_survives_public_extent_promotion() {
     drop(inspect_blocks);
     inspect_embedded.open_cell().make_public().unwrap();
     drop(inspect_embedded);
+    runtime.block_on(local_cell::unclaimed_on(daemon.host.local(), &base_path)).unwrap();
 
     let pub_cell = runtime.block_on(cladefs_core::OpenCell::open(&base_path)).unwrap();
     assert!(pub_cell.is_public(), "base memory cell must reopen as public");

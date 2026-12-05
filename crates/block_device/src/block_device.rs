@@ -624,8 +624,13 @@ impl BlockDevice {
         }
         inner.pages =
             Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?;
-        let orphans = orphans(root.minted, next).map(|sequence| ExtentId::new(cell, sequence));
-        let mut freeing: Vec<_> = root.dying.iter().copied().chain(orphans).collect();
+        let orphan_extents: Vec<ExtentId> = match device.live_extents_since(root.minted).await? {
+            Some(live) => live,
+            None => {
+                orphans(root.minted, next).map(|sequence| ExtentId::new(cell, sequence)).collect()
+            }
+        };
+        let mut freeing: Vec<_> = root.dying.iter().copied().chain(orphan_extents).collect();
         if let Some((list, count)) = root.dying_list {
             let len = format::list_len(count, block_size).context("the dying extents' list")?;
             let mut buffer = device.allocate_buffer(len).await;
@@ -1662,10 +1667,12 @@ impl BlockDevice {
         };
         let version = format_version(device).max(inner.min_write_version);
         let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await?;
-        ensure!(
-            next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
-            "staged batch exceeds orphan-recovery span of {MAX_STAGED_SPAN} extents"
-        );
+        if !device.supports_exact_orphan_scan() {
+            ensure!(
+                next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
+                "staged batch exceeds orphan-recovery span of {MAX_STAGED_SPAN} extents"
+            );
+        }
         // What it minted is spent, whatever came of it.
         inner.mint = next;
         if let Err(error) = plan.write(device, None).await {
@@ -3843,5 +3850,63 @@ mod tests {
             }
         }
         assert!(saw_v3 > 0 && saw_v4 > 0, "expected crashes on both sides of 3->4 ratchet");
+    }
+
+    /// review 541 #3504: devices supporting exact orphan enumeration (`supports_exact_orphan_scan`)
+    /// are not capped by `MAX_STAGED_SPAN`, and crash recovery frees every staged orphan extent
+    /// regardless of how far past `root.minted` it was minted.
+    #[test]
+    fn exact_orphan_scan_stages_past_span_and_recovers_every_orphan() {
+        let fake = FakeDevice::new(4096, BLOCK as u32).calm().with_exact_orphan_scan();
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+        blocks.resize(BLOCK as u64 * 4).unwrap();
+        blocks.write(0, &vec![0x11; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+
+        // Advance `inner.mint` beyond `base_minted + MAX_STAGED_SPAN` and stage uncommitted writes.
+        blocks.write(BLOCK as u64, &vec![0x22; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        {
+            let mut inner = blocks.lock().unwrap();
+            inner.mint += MAX_STAGED_SPAN + 500;
+        }
+        blocks.write(BLOCK as u64 * 2, &vec![0x33; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+
+        let (before_extents, before_root) = {
+            let inner = blocks.lock().unwrap();
+            let staged_count = inner.staged.as_ref().map_or(0, |s| s.extents.len());
+            assert!(staged_count >= 2, "expected staged extents, got {staged_count}");
+            drop(inner);
+            let live = block_on(blocks.device.live_extents_since(0)).unwrap().unwrap();
+            let root = block_on(blocks.device.root()).unwrap();
+            (live, root)
+        };
+        let fake2 = FakeDevice::new(4096, BLOCK as u32).calm().with_exact_orphan_scan();
+        fake2.corrupt(|map, root| {
+            *root = before_root;
+            for ext in &before_extents {
+                let mut buf = block_on(blocks.device.allocate_buffer(BLOCK));
+                if block_on(blocks.device.read(*ext, 0, buf.as_mut())).is_ok() {
+                    map.insert(*ext, buf.as_slice().to_vec());
+                }
+            }
+        });
+        let far_orphan = ExtentId::new(fake2.cell(), MAX_STAGED_SPAN + 999);
+        fake2.corrupt(|map, _| {
+            map.insert(far_orphan, vec![0xEE; BLOCK]);
+        });
+        assert!(fake2.held(far_orphan).is_some());
+
+        let reopened = BlockDevice::open(DeviceHolder::new(fake2), Options::default()).unwrap();
+        let remaining = block_on(reopened.device.live_extents_since(0)).unwrap().unwrap();
+        assert!(
+            !remaining.contains(&far_orphan),
+            "exact orphan scan must free staged orphan past MAX_STAGED_SPAN"
+        );
+        let mut got = vec![0u8; BLOCK * 3];
+        reopened.read(0, &mut got).unwrap();
+        assert_eq!(&got[..BLOCK], &vec![0x11; BLOCK][..]);
+        assert_eq!(&got[BLOCK..], &vec![0u8; BLOCK * 2][..]);
     }
 }

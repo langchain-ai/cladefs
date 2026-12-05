@@ -99,22 +99,97 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     }
 
     impl TapGuard {
-        fn try_create(name: &str) -> Option<Self> {
-            let status = std::process::Command::new("ip")
+        fn create(name: &str) -> anyhow::Result<Self> {
+            let out = std::process::Command::new("ip")
                 .args(["tuntap", "add", "dev", name, "mode", "tap"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .ok()?;
-            if !status.success() {
-                return None;
-            }
-            let _ = std::process::Command::new("ip")
+                .output()
+                .with_context(|| format!("spawning ip tuntap add {name}"))?;
+            ensure!(
+                out.status.success(),
+                "ip tuntap add dev {name} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let guard = Self { name: name.to_owned() };
+            let out = std::process::Command::new("ip")
                 .args(["link", "set", "dev", name, "up"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            Some(Self { name: name.to_owned() })
+                .output()
+                .with_context(|| format!("spawning ip link set {name} up"))?;
+            ensure!(
+                out.status.success(),
+                "ip link set dev {name} up failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(guard)
+        }
+
+        fn activate(&self, cidr: &str, mac: &str) -> anyhow::Result<()> {
+            let out = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &self.name, "down"])
+                .output()
+                .with_context(|| format!("bringing {} down", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip link set dev {} down failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let out = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &self.name, "address", mac])
+                .output()
+                .with_context(|| format!("setting MAC on {}", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip link set dev {} address {mac} failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let out = std::process::Command::new("ip")
+                .args(["addr", "replace", cidr, "dev", &self.name])
+                .output()
+                .with_context(|| format!("assigning {cidr} to {}", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip addr replace {cidr} dev {} failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let out = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &self.name, "up"])
+                .output()
+                .with_context(|| format!("bringing {} up", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip link set dev {} up failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(())
+        }
+
+        fn deactivate(&self) -> anyhow::Result<()> {
+            let out = std::process::Command::new("ip")
+                .args(["addr", "flush", "dev", &self.name])
+                .output()
+                .with_context(|| format!("flushing addresses on {}", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip addr flush dev {} failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let out = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &self.name, "down"])
+                .output()
+                .with_context(|| format!("bringing {} down", self.name))?;
+            ensure!(
+                out.status.success(),
+                "ip link set dev {} down failed: {}",
+                self.name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(())
         }
     }
 
@@ -125,6 +200,62 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+        }
+    }
+
+    /// Background host UDP echo server bound to `0.0.0.0:0` that replies `echo:<payload>` and
+    /// records every unique payload observed across all three migration hops (review 541 #3515).
+    struct UdpEchoServer {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        seen: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl UdpEchoServer {
+        fn start() -> anyhow::Result<Self> {
+            let sock = std::net::UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
+            sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let port = sock.local_addr()?.port();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<
+                String,
+            >::new()));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let thread_seen = std::sync::Arc::clone(&seen);
+            let thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, peer)) => {
+                            let msg = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            thread_seen.lock().unwrap().insert(msg.clone());
+                            let reply = format!("echo:{msg}");
+                            let _ = sock.send_to(reply.as_bytes(), peer);
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Self { port, stop, seen, thread: Some(thread) })
+        }
+
+        fn saw(&self, msg: &str) -> bool {
+            self.seen.lock().unwrap().contains(msg)
+        }
+    }
+
+    impl Drop for UdpEchoServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
         }
     }
 
@@ -275,15 +406,25 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             }
             let _daemons = daemons;
 
-            // Create TAP interfaces for virtio-net + network_overrides when CAP_NET_ADMIN allows.
-            let pid_tag = std::process::id() % 10000;
-            let tap_a = TapGuard::try_create(&format!("clt{pid_tag}a"));
-            let tap_b =
-                tap_a.as_ref().and_then(|_| TapGuard::try_create(&format!("clt{pid_tag}b")));
-            let tap_c =
-                tap_b.as_ref().and_then(|_| TapGuard::try_create(&format!("clt{pid_tag}c")));
-            let has_net = tap_a.is_some() && tap_b.is_some() && tap_c.is_some();
-            eprintln!("live-migration-ephemeral-multi-hop: virtio-net enabled={has_net}");
+            // Require TAP interfaces for virtio-net + network_overrides and verify live UDP packet
+            // delivery across every hop (review 541 #3515).
+            let pid = std::process::id();
+            let pid_tag = pid % 10000;
+            let third = (pid >> 6) & 0xff;
+            let base = (pid & 0x3f) * 4;
+            let host_ip = format!("10.201.{third}.{}", base + 1);
+            let host_cidr = format!("{host_ip}/30");
+            let guest_ip = format!("10.201.{third}.{}", base + 2);
+            const GW_MAC: &str = "06:00:ac:10:00:01";
+            let tap_a = TapGuard::create(&format!("clt{pid_tag}a"))?;
+            let tap_b = TapGuard::create(&format!("clt{pid_tag}b"))?;
+            let tap_c = TapGuard::create(&format!("clt{pid_tag}c"))?;
+            tap_a.activate(&host_cidr, GW_MAC)?;
+            let udp_echo = UdpEchoServer::start()?;
+            eprintln!(
+                "live-migration-ephemeral-multi-hop: virtio-net host={host_ip}:{} guest={guest_ip}",
+                udp_echo.port
+            );
 
             // 1. Cold-boot VM on node A with initrd_path, ephemeral memory cell, ephemeral disk
             //    cell (`rootfs`, F_DISK + DAX window + vsock stream), vsock, virtio-net, and T2A.
@@ -300,10 +441,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             vm_a.cell_id_served("rootfs", disk_cell, DISK_CAP, 0, &socks[0]);
             vm_a.disk_window(WINDOW);
             vm_a.vsock(&uds_a);
-            if has_net {
-                vm_a.network_interface("eth0", &tap_a.as_ref().unwrap().name, "06:00:ac:10:00:02");
-                vm_a.env(c"EXPECT_NET=1");
-            }
+            vm_a.network_interface("eth0", &tap_a.name, "06:00:ac:10:00:02");
+            let host_ip_env = std::ffi::CString::new(format!("HOST_NET_IP={host_ip}"))?;
+            let guest_ip_env = std::ffi::CString::new(format!("GUEST_NET_IP={guest_ip}"))?;
+            let host_port_env = std::ffi::CString::new(format!("HOST_NET_PORT={}", udp_echo.port))?;
+            vm_a.env(&host_ip_env);
+            vm_a.env(&guest_ip_env);
+            vm_a.env(&host_port_env);
             let mut fc_a = vm_a.spawn_api(
                 &root,
                 &test_setup.test_case,
@@ -414,7 +558,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 Firecracker::spawn(dir, "node-b", &Vm::api_socket("lmfull-b"), None, &[])?;
             fc_b.memory = Some(mem_b);
 
-            let mut load_b = serde_json::json!({
+            let load_b = serde_json::json!({
                 "snapshot_path": snap_cut1,
                 "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock_b },
                 "resume_vm": true,
@@ -429,22 +573,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     &["rootfs"],
                     &uds_b,
                 )?,
-            });
-            if has_net {
-                load_b["network_overrides"] = serde_json::json!([{
+                "network_overrides": [{
                     "iface_id": "eth0",
-                    "host_dev_name": tap_b.as_ref().unwrap().name,
-                }]);
-            }
+                    "host_dev_name": tap_b.name,
+                }],
+            });
             fc_b.request("PUT", "/snapshot/load", &load_b)?;
 
-            // Clean up source node A while node B is running (including DeleteCell(mem_a)!).
+            // Clean up source node A and cut host-side gateway IP over to tap_b.
             ctrls[0].call(async |c| {
                 c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
             })?;
             drop(reader_a2);
             drop(stream_a2);
             fc_a.kill()?;
+            tap_a.deactivate()?;
+            tap_b.activate(&host_cidr, GW_MAC)?;
             ctrls[0].call(async |c| {
                 c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
             })?;
@@ -531,7 +675,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 Firecracker::spawn(dir, "node-c", &Vm::api_socket("lmfull-c"), None, &[])?;
             fc_c.memory = Some(mem_c);
 
-            let mut load_c = serde_json::json!({
+            let load_c = serde_json::json!({
                 "snapshot_path": snap_cut2,
                 "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock_c },
                 "resume_vm": true,
@@ -546,22 +690,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     &["rootfs"],
                     &uds_c,
                 )?,
-            });
-            if has_net {
-                load_c["network_overrides"] = serde_json::json!([{
+                "network_overrides": [{
                     "iface_id": "eth0",
-                    "host_dev_name": tap_c.as_ref().unwrap().name,
-                }]);
-            }
+                    "host_dev_name": tap_c.name,
+                }],
+            });
             fc_c.request("PUT", "/snapshot/load", &load_c)?;
 
-            // Clean up node B while node C runs.
+            // Clean up node B and cut host-side gateway IP over to tap_c.
             ctrls[1].call(async |c| {
                 c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
             })?;
             drop(reader_b2);
             drop(stream_b2);
             fc_b.kill()?;
+            tap_b.deactivate()?;
+            tap_c.activate(&host_cidr, GW_MAC)?;
             ctrls[1].call(async |c| {
                 c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
             })?;
@@ -570,6 +714,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             writeln!(stream_c, "on-node-c")?;
             hear(&mut BufReader::new(stream_c), "done-hop2")?;
             fc_c.kill()?;
+            for probe in ["ping-hop0", "ping-hop1", "ping-hop2"] {
+                ensure!(
+                    udp_echo.saw(probe),
+                    "host UDP echo server never received {probe:?} over migrated virtio-net"
+                );
+            }
             ctrls[2].call(async |c| {
                 c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
             })?;
@@ -886,15 +1036,41 @@ mod guest {
         role_from_host(port)
     }
 
+    fn udp_echo(host_ip: &str, host_port: u16, msg: &str) {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("binding guest UDP socket");
+        sock.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        let target = format!("{host_ip}:{host_port}");
+        let expected = format!("echo:{msg}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut buf = [0u8; 512];
+        loop {
+            let _ = sock.send_to(msg.as_bytes(), &target);
+            if let Ok((n, _)) = sock.recv_from(&mut buf)
+                && &buf[..n] == expected.as_bytes()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for UDP echo {expected:?} from {target}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     impl Test for TestLiveMigrationEphemeralMultiHop {
         fn in_guest(self: Box<Self>) {
-            let expect_net = std::env::var("EXPECT_NET").as_deref() == Ok("1");
-            if expect_net {
-                assert!(
-                    fs::exists("/sys/class/net/eth0").unwrap(),
-                    "expected virtio-net eth0 on boot"
-                );
-            }
+            let host_ip = std::env::var("HOST_NET_IP").expect("HOST_NET_IP must be set");
+            let guest_ip = std::env::var("GUEST_NET_IP").expect("GUEST_NET_IP must be set");
+            let host_port: u16 = std::env::var("HOST_NET_PORT")
+                .expect("HOST_NET_PORT must be set")
+                .parse()
+                .expect("HOST_NET_PORT must be u16");
+            assert!(fs::exists("/sys/class/net/eth0").unwrap(), "expected virtio-net eth0 on boot");
+            let guest_cidr = format!("{guest_ip}/30");
+            run("ip", &["addr", "add", &guest_cidr, "dev", "eth0"]);
+            run("ip", &["link", "set", "eth0", "up"]);
+            udp_echo(&host_ip, host_port, "ping-hop0");
 
             run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
             mount_xfs();
@@ -919,12 +1095,8 @@ mod guest {
             // Cutover 1 -> now running on node B!
             let (who, stream) = hand_off(MULTI_PORT, stream, "hop1-cutover-ready");
             assert_eq!(who, "on-node-b");
-            if expect_net {
-                assert!(
-                    fs::exists("/sys/class/net/eth0").unwrap(),
-                    "eth0 missing after hop 1 restore"
-                );
-            }
+            assert!(fs::exists("/sys/class/net/eth0").unwrap(), "eth0 missing after hop 1 restore");
+            udp_echo(&host_ip, host_port, "ping-hop1");
             assert_eq!(ram_boot, pattern(4 * MIB as usize, 0x11), "ram_boot corrupted on hop 1");
             assert_eq!(ram_hop1, pattern(4 * MIB as usize, 0x33), "ram_hop1 corrupted on hop 1");
             verify_file("/mnt/boot-file", &file_boot);
@@ -945,12 +1117,8 @@ mod guest {
             // Cutover 2 -> now running on node C!
             let (who2, mut stream) = hand_off(MULTI_PORT, stream, "hop2-cutover-ready");
             assert_eq!(who2, "on-node-c");
-            if expect_net {
-                assert!(
-                    fs::exists("/sys/class/net/eth0").unwrap(),
-                    "eth0 missing after hop 2 restore"
-                );
-            }
+            assert!(fs::exists("/sys/class/net/eth0").unwrap(), "eth0 missing after hop 2 restore");
+            udp_echo(&host_ip, host_port, "ping-hop2");
             assert_eq!(ram_boot, pattern(4 * MIB as usize, 0x11), "ram_boot corrupted on hop 2");
             assert_eq!(ram_hop1, pattern(4 * MIB as usize, 0x33), "ram_hop1 corrupted on hop 2");
             assert_eq!(ram_hop2, pattern(4 * MIB as usize, 0x66), "ram_hop2 corrupted on hop 2");

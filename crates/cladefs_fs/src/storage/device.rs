@@ -252,6 +252,14 @@ impl Device for OpenCellDevice {
         Ok(self.cell.info().map_err(Error::new)?.sequence_floor)
     }
 
+    fn supports_exact_orphan_scan(&self) -> bool {
+        true
+    }
+
+    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
+        Ok(Some(self.cell.live_extents_since(since).map_err(Error::new)?))
+    }
+
     async fn free(&self, extent: ExtentId) -> Result<(), Error> {
         self.cell.free(extent).map_err(Error::new)
     }

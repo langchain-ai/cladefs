@@ -17,12 +17,24 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use cladefs::memory_backend::{
     self as protocol, Entry, FromVmm, GuestRegion, ToVmm, write_private,
 };
 
-use crate::{Backing, GuestRam};
+use crate::{Backing, GuestRam, QuiescedRam};
+
+/// Maximum time [`MemoryBackend::connect`] waits for the backend handshake (`ToVmm::Ready`)
+/// before failing so a stalled backend cannot wedge VM startup (review 541 #3514).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time [`MemoryBackend::persist`] waits for `ToVmm::Persisted` (matching `cladefsd`'s
+/// default persist deadline) before failing and tearing down the backend socket (review 541 #3514).
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum time a single framed write to the memory backend may block.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Result returned by `cladefsd`'s memory backend after [`MemoryBackend::persist`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,17 +82,91 @@ pub struct MemoryBackend {
 enum PersistedResult {
     Ok(PersistedMemory),
     Err(String),
+    /// Malformed or invalid protocol reply: tears down the backend connection as lost.
+    ProtocolErr(String),
+}
+
+fn parse_persisted(result: &serde_json::Value) -> PersistedResult {
+    let Some(obj) = result.as_object() else {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend sent a non-object Persisted result: {result}"
+        ));
+    };
+    if let Some(err) = obj.get("error") {
+        return PersistedResult::Err(format!("the memory backend's persist failed: {err}"));
+    }
+    let Some(tenant) = obj.get("tenant").and_then(serde_json::Value::as_u64) else {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply is missing integer field \"tenant\": {result}"
+        ));
+    };
+    let Some(cell) = obj.get("cell").and_then(serde_json::Value::as_u64) else {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply is missing integer field \"cell\": {result}"
+        ));
+    };
+    let Some(version) = obj.get("version").and_then(serde_json::Value::as_u64) else {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply is missing integer field \"version\": {result}"
+        ));
+    };
+    let Some(ephemeral) = obj.get("ephemeral").and_then(serde_json::Value::as_bool) else {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply is missing boolean field \"ephemeral\": {result}"
+        ));
+    };
+    if cell == 0 {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply named cell 0: {result}"
+        ));
+    }
+    if ephemeral && version != 0 {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply reported ephemeral=true with non-zero version {version}: {result}"
+        ));
+    }
+    if !ephemeral && version == 0 {
+        return PersistedResult::ProtocolErr(format!(
+            "the memory backend's Persisted reply reported ephemeral=false with version 0: {result}"
+        ));
+    }
+    PersistedResult::Ok(PersistedMemory { tenant, cell, version, ephemeral })
+}
+
+fn set_handshake_timeouts(stream: &UnixStream, deadline: Instant) -> Result<(), String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| "timed out waiting for the memory backend handshake".to_owned())?;
+    let remaining = remaining.max(Duration::from_millis(1));
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|e| format!("setting memory backend read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(|e| format!("setting memory backend write timeout: {e}"))?;
+    Ok(())
 }
 
 impl MemoryBackend {
     /// Connects to the `ServeMemory` socket at `path`, reserves `size` bytes of guest RAM,
-    /// applies the backend's initial mappings until `Ready`, and spawns a reader thread watching
-    /// for remaps and backend disconnect (invoking `on_lost` on disconnect or remap failure).
+    /// applies the backend's initial mappings until `Ready` (bounded by [`HANDSHAKE_TIMEOUT`]),
+    /// and spawns a reader thread watching for remaps and backend disconnect (invoking `on_lost`
+    /// on disconnect or remap failure).
     pub fn connect(
         path: &Path,
         size: usize,
         on_lost: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::connect_within(path, size, HANDSHAKE_TIMEOUT, on_lost)
+    }
+
+    fn connect_within(
+        path: &Path,
+        size: usize,
+        handshake_timeout: Duration,
+        on_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let deadline = Instant::now() + handshake_timeout;
         let ram = GuestRam::reserve(size).map_err(|e| e.to_string())?;
         let stream = UnixStream::connect(path)
             .map_err(|e| format!("connecting to the memory backend at {}: {e}", path.display()))?;
@@ -94,8 +180,10 @@ impl MemoryBackend {
             guest_phys_addr: None,
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
+        set_handshake_timeouts(&stream, deadline)?;
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
         loop {
+            set_handshake_timeouts(&stream, deadline)?;
             let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
             match message {
                 ToVmm::Map { id, region, entries } => {
@@ -104,6 +192,7 @@ impl MemoryBackend {
                         Ok(()) => FromVmm::Mapped { id },
                         Err(error) => FromVmm::MapRefused { id, error: error.clone() },
                     };
+                    set_handshake_timeouts(&stream, deadline)?;
                     let _ = protocol::send(&stream, &answer, &[]);
                     applied?;
                 }
@@ -113,6 +202,14 @@ impl MemoryBackend {
                 }
             }
         }
+        // Clear read timeout for the long-lived reader loop, and keep a bounded write timeout so
+        // writes cannot block indefinitely on a wedged backend (review 541 #3514).
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| format!("clearing memory backend read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|e| format!("setting memory backend write timeout: {e}"))?;
 
         let given_ram = Arc::downgrade(&ram);
         let given_tracked = Arc::clone(&tracked);
@@ -168,28 +265,9 @@ impl MemoryBackend {
                             }
                         }
                         ToVmm::Persisted { result } => {
-                            let parsed = if let Some(err) = result.get("error") {
-                                PersistedResult::Err(format!(
-                                    "the memory backend's persist failed: {err}"
-                                ))
-                            } else {
-                                let tenant =
-                                    result.get("tenant").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let cell = result.get("cell").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let version =
-                                    result.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let ephemeral = result
-                                    .get("ephemeral")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                PersistedResult::Ok(PersistedMemory {
-                                    tenant,
-                                    cell,
-                                    version,
-                                    ephemeral,
-                                })
-                            };
-                            if persisted_tx.send(parsed).is_err() {
+                            let parsed = parse_persisted(&result);
+                            let protocol_err = matches!(parsed, PersistedResult::ProtocolErr(_));
+                            if persisted_tx.send(parsed).is_err() || protocol_err {
                                 break;
                             }
                         }
@@ -218,8 +296,20 @@ impl MemoryBackend {
     }
 
     /// Persists private and balloon-discarded pages into the memory cell while the machine is
-    /// paused, waits for the backend to remap them shared, and returns the resulting cell version.
-    pub fn persist(&mut self) -> Result<PersistedMemory, String> {
+    /// quiesced inside [`Machine::snapshot_quiesced`](crate::Machine::snapshot_quiesced)
+    /// (verified via `quiesced`; review 541 #3512), waits for the backend to remap them shared
+    /// (bounded by [`PERSIST_TIMEOUT`]; review 541 #3514), and returns the resulting cell version.
+    pub fn persist(&mut self, quiesced: &QuiescedRam<'_>) -> Result<PersistedMemory, String> {
+        if !quiesced.matches(&self.ram) {
+            return Err(
+                "MemoryBackend::persist called with a QuiescedRam token for a different Machine"
+                    .into(),
+            );
+        }
+        self.persist_within(PERSIST_TIMEOUT)
+    }
+
+    fn persist_within(&mut self, timeout: Duration) -> Result<PersistedMemory, String> {
         if self.is_lost() {
             return Err("the memory backend went".into());
         }
@@ -235,7 +325,7 @@ impl MemoryBackend {
             .with_private_runs(&given_back, |runs| {
                 write_private(&file, runs, page, |run| {
                     // SAFETY: `run` is guaranteed non-`PROT_NONE` under `GuestRam`'s read lock,
-                    // and the paused machine doesn't change it.
+                    // and `QuiescedRam` guarantees vCPUs and virtio devices are quiesced.
                     unsafe {
                         std::slice::from_raw_parts(
                             host.add(run.start as usize),
@@ -253,19 +343,34 @@ impl MemoryBackend {
         );
         drop(file);
         if let Err(e) = sent {
-            self.lost.store(true, Ordering::Release);
+            self.mark_lost();
             return Err(e.to_string());
         }
-        let result = match self.persisted.recv() {
+        let result = match self.persisted.recv_timeout(timeout) {
             Ok(PersistedResult::Ok(res)) => res,
             Ok(PersistedResult::Err(err)) => return Err(err),
-            Err(_) => {
-                self.lost.store(true, Ordering::Release);
+            Ok(PersistedResult::ProtocolErr(err)) => {
+                self.mark_lost();
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.mark_lost();
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for the memory backend to persist"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.mark_lost();
                 return Err("the memory backend went".into());
             }
         };
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
         Ok(result)
+    }
+
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+        let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
     }
 }
 
@@ -372,4 +477,126 @@ fn coalesce(list: &mut Vec<Range<u64>>) {
         }
     }
     *list = merged;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// review 541 #3511: `parse_persisted` rejects missing fields, wrong types, cell 0, and
+    /// inconsistent `(ephemeral, version)` pairs instead of defaulting them to 0 / false.
+    #[test]
+    fn parse_persisted_rejects_malformed_and_inconsistent_replies() {
+        // Valid bucket-backed version.
+        assert!(matches!(
+            parse_persisted(&serde_json::json!({
+                "tenant": 7, "cell": 42, "version": 3, "ephemeral": false
+            })),
+            PersistedResult::Ok(PersistedMemory {
+                tenant: 7,
+                cell: 42,
+                version: 3,
+                ephemeral: false
+            })
+        ));
+        // Valid ephemeral checkpoint.
+        assert!(matches!(
+            parse_persisted(&serde_json::json!({
+                "tenant": 0, "cell": 42, "version": 0, "ephemeral": true
+            })),
+            PersistedResult::Ok(PersistedMemory {
+                tenant: 0,
+                cell: 42,
+                version: 0,
+                ephemeral: true
+            })
+        ));
+        // Recoverable backend error JSON.
+        assert!(matches!(
+            parse_persisted(&serde_json::json!({ "error": "transient failure" })),
+            PersistedResult::Err(_)
+        ));
+        // Malformed / invalid replies must be ProtocolErr.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({ "tenant": 1, "cell": 2, "ephemeral": false }), // missing version
+            serde_json::json!({ "tenant": 1, "cell": 2, "version": 1 }),       // missing ephemeral
+            serde_json::json!({ "tenant": 1, "cell": 0, "version": 1, "ephemeral": false }), // cell 0
+            serde_json::json!({ "tenant": 1, "cell": 2, "version": 0, "ephemeral": false }), // non-ephemeral v0
+            serde_json::json!({ "tenant": 1, "cell": 2, "version": 5, "ephemeral": true }), // ephemeral v5
+            serde_json::json!({ "tenant": "1", "cell": 2, "version": 1, "ephemeral": false }), // wrong type
+        ] {
+            assert!(
+                matches!(parse_persisted(&bad), PersistedResult::ProtocolErr(_)),
+                "expected ProtocolErr for {bad}"
+            );
+        }
+    }
+
+    /// review 541 #3514: a backend that accepts a connection and stalls during handshake fails
+    /// within the bounded handshake timeout instead of hanging indefinitely.
+    #[test]
+    fn connect_within_times_out_on_stalled_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("stalled.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let err = MemoryBackend::connect_within(
+            &sock,
+            cladefs::pages::page_size() as usize,
+            Duration::from_millis(200),
+            || {},
+        )
+        .err()
+        .expect("stalled handshake must fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "connect_within waited too long: {:?} ({err})",
+            started.elapsed()
+        );
+        drop(server);
+    }
+
+    /// review 541 #3514: a backend that stops replying to `Persist` fails within the bounded
+    /// persist timeout, marks itself lost, and tears down the socket.
+    #[test]
+    fn persist_within_times_out_and_marks_lost_on_stalled_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("stalled-persist.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (_hs, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
+            // Read the Persist request and intentionally never answer.
+            let _ = protocol::recv::<FromVmm>(&stream);
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let lost_called = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&lost_called);
+        let mut backend = MemoryBackend::connect_within(
+            &sock,
+            cladefs::pages::page_size() as usize,
+            Duration::from_secs(2),
+            move || {
+                lost_flag.store(true, Ordering::Release);
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = backend
+            .persist_within(Duration::from_millis(200))
+            .expect_err("stalled persist must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(backend.is_lost(), "backend must be marked lost on persist timeout");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(backend);
+        drop(server);
+    }
 }

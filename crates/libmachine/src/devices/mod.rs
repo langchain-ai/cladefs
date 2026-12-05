@@ -125,6 +125,16 @@ mod pc {
             self.bus.mmio_write(addr, data, host)
         }
 
+        /// Parks the device thread until [`Pci::resume`] is called (review 541 #3507).
+        pub(crate) fn pause(&self) {
+            self._thread.pause();
+        }
+
+        /// Resumes the device thread after [`Pci::pause`] (review 541 #3507).
+        pub(crate) fn resume(&self) {
+            self._thread.resume();
+        }
+
         /// Holds every transport's lock until the returned value drops:
         /// the device thread waits, so nothing writes guest memory or
         /// changes a device meanwhile (with every vCPU stopped, nothing

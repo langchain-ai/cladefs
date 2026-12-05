@@ -618,6 +618,9 @@ pub struct FakeDevice {
     /// defaulting to `u32::MAX` (latest supported by build) so tests exercise current formats
     /// unless pinned to an older storage version via `with_storage_version` / `set_storage_version`.
     storage_version: Arc<AtomicU32>,
+    /// cladefs: whether `Device::supports_exact_orphan_scan` / `live_extents_since` are enabled
+    /// (review 541 #3504).
+    exact_orphan_scan: bool,
 }
 
 /// cladefs: a fake host's grants (doc-4's `F_GRANT`, board 14982): the most it grants, which its
@@ -666,7 +669,15 @@ impl FakeDevice {
             pre_barriers: Arc::default(),
             grants: None,
             storage_version: Arc::new(AtomicU32::new(u32::MAX)),
+            exact_orphan_scan: false,
         }
+    }
+
+    /// cladefs: enables `Device::supports_exact_orphan_scan` / `live_extents_since` on this fake
+    /// device (review 541 #3504).
+    pub fn with_exact_orphan_scan(mut self) -> Self {
+        self.exact_orphan_scan = true;
+        self
     }
 
     /// cladefs: pins the simulated storage format ratchet version returned by
@@ -1082,6 +1093,27 @@ impl Device for FakeDevice {
     async fn sequence_floor(&self) -> Result<u64, Error> {
         ensure!(!self.closed.load(Ordering::Relaxed));
         Ok(self.sequence_floor.load(Ordering::Relaxed))
+    }
+
+    fn supports_exact_orphan_scan(&self) -> bool {
+        self.exact_orphan_scan
+    }
+
+    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
+        ensure!(!self.closed.load(Ordering::Relaxed));
+        if !self.exact_orphan_scan {
+            return Ok(None);
+        }
+        let cell = self.cell;
+        let inner = self.inner.lock();
+        Ok(Some(
+            inner
+                .extents
+                .keys()
+                .copied()
+                .filter(|e| e.cell == cell && e.sequence >= since)
+                .collect(),
+        ))
     }
 
     async fn free(&self, extent: ExtentId) -> Result<(), Error> {

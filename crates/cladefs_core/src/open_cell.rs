@@ -1164,6 +1164,12 @@ impl OpenCell {
         })
     }
 
+    /// All live extents of this cell with sequence number `>= since` (review 541 #3504).
+    pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>> {
+        self.halt.check()?;
+        self.local.live_extents_since(since).map_err(errno)
+    }
+
     /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.

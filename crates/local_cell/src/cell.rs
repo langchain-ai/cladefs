@@ -6139,6 +6139,11 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
+    /// All live extents of this cell with sequence number `>= since` (review 541 #3504).
+    pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>, Error> {
+        Ok(self.state()?.extents.live_since(since))
+    }
+
     /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494
     /// #3103/#3104).
     pub fn last_commit(&self) -> Result<u64, Error> {

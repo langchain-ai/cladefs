@@ -226,6 +226,85 @@ mod platform {
         pub(crate) boot: LinuxBoot,
     }
 
+    /// Validates a [`MachineConfig`] imported from a snapshot on macOS before opening any host
+    /// devices (review 541 #3506): refuses raw host block disks and host pmems, enforces machined's
+    /// single-root-cell topology and DAX/vCPU/memory limits, and requires `restore_root` to come
+    /// from the trusted `RestoreMachineRequest` whenever the snapshot has a root extent store.
+    pub(crate) fn validate_restored_config(
+        config: &mut MachineConfig,
+        restore_root: Option<&proto::Cell>,
+    ) -> Result<(Option<proto::Cell>, u64), Status> {
+        if config.vcpus == 0 || config.vcpus > MachineConfig::MAX_VCPUS {
+            return Err(invalid(format!(
+                "snapshot has {} vCPUs: must be 1..={}",
+                config.vcpus,
+                MachineConfig::MAX_VCPUS
+            )));
+        }
+        let mem = config.mem_size as u64;
+        if mem == 0 || !mem.is_multiple_of(PAGE) {
+            return Err(invalid(format!(
+                "snapshot memory_bytes {mem}: must be a non-zero multiple of {PAGE}"
+            )));
+        }
+        if !config.disks.is_empty() {
+            return Err(invalid(format!(
+                "snapshot contains {} host file-backed disk(s): machined does not authorize host \
+                 disk paths from snapshots",
+                config.disks.len()
+            )));
+        }
+        if !config.pmems.is_empty() {
+            return Err(invalid(format!(
+                "snapshot contains {} host pmem device(s): machined does not authorize host pmem \
+                 paths from snapshots",
+                config.pmems.len()
+            )));
+        }
+        if config.extent_stores.len() > 1 {
+            return Err(invalid(format!(
+                "snapshot contains {} extent store devices: machined authorizes at most one root \
+                 cell",
+                config.extent_stores.len()
+            )));
+        }
+        let Some(store) = config.extent_stores.first_mut() else {
+            if restore_root.is_some() {
+                return Err(Status::failed_precondition(
+                    "the snapshot has no root extent store device",
+                ));
+            }
+            return Ok((None, 0));
+        };
+        if store.tag != ROOT_TAG {
+            return Err(invalid(format!(
+                "snapshot extent store tag {:?}: expected {:?}",
+                store.tag, ROOT_TAG
+            )));
+        }
+        let root_dax_window_bytes = match store.dax_window_size {
+            None => 0,
+            Some(w) if w > 0 && w <= MAX_ROOT_DAX_WINDOW && w.is_multiple_of(DAX_ALIGN) => w,
+            Some(w) => {
+                return Err(invalid(format!(
+                    "snapshot root DAX window {w}: must be a non-zero multiple of {DAX_ALIGN} and \
+                     at most {MAX_ROOT_DAX_WINDOW}"
+                )));
+            }
+        };
+        let Some(root) = restore_root else {
+            return Err(invalid(
+                "RestoreMachine must specify root when restoring a snapshot with a root extent \
+                 store",
+            ));
+        };
+        if root.cell == 0 {
+            return Err(invalid("root: cell 0 names no cell"));
+        }
+        store.cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
+        Ok((Some(*root), root_dax_window_bytes))
+    }
+
     pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
         let vcpus = match spec.vcpus {
             0 => 1,
@@ -443,6 +522,8 @@ mod platform {
 }
 
 pub(crate) use platform::plan;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use platform::validate_restored_config;
 
 #[cfg(test)]
 mod tests {
@@ -542,5 +623,65 @@ mod tests {
             };
             plan(&images, &spec).unwrap_or_else(|e| panic!("size={size:#x}: {e}"));
         }
+    }
+
+    /// review 541 #3506: restoring a snapshot on macOS must refuse host file-backed disks, host
+    /// pmems, multiple extent stores, wrong tags, and snapshots with a root cell when no trusted
+    /// `restore.root` is supplied.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn validate_restored_config_rejects_untrusted_host_devices() {
+        use libmachine::{CellId, Disk, ExtentCell, ExtentStore, MachineConfig, Pmem};
+
+        let base_store = || ExtentStore {
+            dax_window_size: Some(64 << 20),
+            disk: true,
+            ..ExtentStore::new(ROOT_TAG, ExtentCell::Existing(CellId { tenant: 9, id: 99 }), 0)
+        };
+        let valid_root = proto::Cell { tenant: 1, cell: 7 };
+
+        // Rejects host file-backed disks.
+        let mut cfg = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            disks: vec![Disk::new("/etc/passwd")],
+            extent_stores: vec![base_store()],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Rejects host pmems.
+        let mut cfg = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            pmems: vec![Pmem::new("/etc/passwd")],
+            extent_stores: vec![base_store()],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Rejects missing trusted `restore.root` when snapshot has a root extent store.
+        let mut cfg = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            extent_stores: vec![base_store()],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg, None).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Accepts valid single root store and rebinds its cell to trusted `restore.root`.
+        let (bound_root, dax) = validate_restored_config(&mut cfg, Some(&valid_root)).unwrap();
+        assert_eq!(bound_root, Some(valid_root));
+        assert_eq!(dax, 64 << 20);
+        assert_eq!(cfg.extent_stores[0].cell, ExtentCell::Existing(CellId { tenant: 1, id: 7 }));
     }
 }

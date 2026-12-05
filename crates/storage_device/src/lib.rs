@@ -236,6 +236,19 @@ pub trait Device: DeviceSend + DeviceSync {
         Ok(0)
     }
 
+    /// Whether [`Device::live_extents_since`] is implemented to enumerate all live own extents
+    /// directly without a bounded sequence-range scan (review 541 #3504).
+    fn supports_exact_orphan_scan(&self) -> bool {
+        false
+    }
+
+    /// Enumerates all live extents belonging to `self.cell()` with sequence number `>= since`
+    /// when supported, returning `Ok(None)` to fall back to bounded sequence-range probing
+    /// (review 541 #3504).
+    async fn live_extents_since(&self, _since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
+        Ok(None)
+    }
+
     /// Frees `extent`, which nothing refers to any more. Freeing an extent the device does not hold
     /// does nothing.
     async fn free(&self, extent: ExtentId) -> Result<(), Error>;

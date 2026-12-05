@@ -1893,7 +1893,7 @@ pub(crate) struct LiveBackendHandle {
 }
 
 struct SwapRequest {
-    released: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Sender<Arc<EmbeddedCell>>,
     reopen: tokio::sync::oneshot::Receiver<ReopenCell>,
 }
 
@@ -1902,32 +1902,64 @@ struct ReopenCell {
     ack: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
-/// Active pause held by `PromoteEphemeralCell` while a live `ServeMemory` handler has dropped its
-/// `BlockDevice` / `OpenCell` / `EmbeddedCell` and waits for the reopened cell.
+/// Maximum time `PromoteEphemeralCell` waits for a live `ServeMemory` handler to park for a
+/// cutover swap before failing with `EBUSY` (review 541 #3503).
+const SWAP_PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Active pause held by `PromoteEphemeralCell` while a live `ServeMemory` handler has handed over
+/// its `EmbeddedCell` (and its continuous `CellTable` `Hold`) and waits for the reopened cell.
 pub(crate) struct PausedBackend {
     arena: Arc<cladefs_core::pages::Arena>,
+    embedded: Option<Arc<EmbeddedCell>>,
     reopen: Option<tokio::sync::oneshot::Sender<ReopenCell>>,
 }
 
 impl LiveBackendHandle {
-    /// Asks the live `ServeMemory` handler to drop its memory-cell handles and park until
-    /// [`PausedBackend::resume`] or [`PausedBackend::abort`] is called. Returns `None` if the
-    /// handler exited before accepting the swap.
-    pub(crate) async fn pause_for_swap(&self) -> Option<PausedBackend> {
+    /// Asks the live `ServeMemory` handler to hand over its `EmbeddedCell` and park until
+    /// [`PausedBackend::resume`] or [`PausedBackend::abort`] is called, bounded by
+    /// [`SWAP_PAUSE_TIMEOUT`] and caller cancellation (review 541 #3502, #3503).
+    ///
+    /// Returns `Ok(None)` if the handler exited before accepting the swap, `Err(Errno::EBUSY)` if
+    /// the handler did not acknowledge before the deadline, or `Err(Errno::ECONNABORTED)` if the
+    /// caller cancelled.
+    pub(crate) async fn pause_for_swap(&self) -> Result<Option<PausedBackend>, Errno> {
+        self.pause_for_swap_within(SWAP_PAUSE_TIMEOUT).await
+    }
+
+    pub(crate) async fn pause_for_swap_within(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<PausedBackend>, Errno> {
         let (released_tx, released_rx) = tokio::sync::oneshot::channel();
         let (reopen_tx, reopen_rx) = tokio::sync::oneshot::channel();
         if self.tx.send(SwapRequest { released: released_tx, reopen: reopen_rx }).is_err() {
-            return None;
+            return Ok(None);
         }
         self.bell.ring();
-        released_rx.await.ok()?;
-        Some(PausedBackend { arena: Arc::clone(&self.arena), reopen: Some(reopen_tx) })
+        let waited =
+            cladefs_core::caller::until_gone(tokio::time::timeout(wait, released_rx)).await;
+        match waited {
+            None => Err(Errno::ECONNABORTED),
+            Some(Err(_elapsed)) => Err(Errno::EBUSY),
+            Some(Ok(Err(_closed))) => Ok(None),
+            Some(Ok(Ok(embedded))) => Ok(Some(PausedBackend {
+                arena: Arc::clone(&self.arena),
+                embedded: Some(embedded),
+                reopen: Some(reopen_tx),
+            })),
+        }
     }
 }
 
 impl PausedBackend {
     pub(crate) fn arena(&self) -> &Arc<cladefs_core::pages::Arena> {
         &self.arena
+    }
+
+    /// Takes the handed-over [`EmbeddedCell`] so the caller can release it while retaining its
+    /// `CellTable` `Hold` continuously across cutover (review 541 #3502).
+    pub(crate) fn take_embedded(&mut self) -> Option<Arc<EmbeddedCell>> {
+        self.embedded.take()
     }
 
     /// Hands `embedded` back to the parked `ServeMemory` handler and waits until it has reopened
@@ -5666,11 +5698,19 @@ impl Vm {
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
     fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
         bucket_cell::buggify::probe("mem_handle_swap");
+        if req.released.is_closed() {
+            // Caller timed out or cancelled before we started draining; skip swap cleanly
+            // (review 541 #3503).
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         if !self.drain_inflight_faults()? {
             // VM disconnected during drain: drop `req` so `pause_for_swap` sees backend exit
             // without releasing `self.memory` while workers could still be unwinding (review 387
             // finding 2330).
+            return Ok(());
+        }
+        if req.released.is_closed() {
             return Ok(());
         }
         // Hold placement-aware cache identity for this cell BEFORE closing `self.memory` so an
@@ -5679,10 +5719,21 @@ impl Vm {
         // (review 300 finding 1751).
         let placed = self.placed_memory_extents();
         let swap_hold = self.cell().hold_for_swap(&placed);
-        // Drop `blocks`, `cell`, then `embedded` (in field order) so `EmbeddedCell::drop` stops
-        // `flush_behind`, flushes and closes `OpenCell`, and releases `daemon.table`.
-        drop(self.memory.take());
-        let _ = req.released.send(());
+        // Drop `blocks` and `cell` first while keeping `embedded` alive so we hand its `CellTable`
+        // `Hold` directly to `PromoteEphemeralCell` with zero ownership gap (review 541 #3502).
+        let MemoryHandle { blocks, cell, embedded } =
+            self.memory.take().expect("memory cell attached");
+        drop(blocks);
+        drop(cell);
+        if let Err(embedded) = req.released.send(embedded) {
+            // Caller timed out/cancelled right before `send`: restore our live handle and keep the
+            // VM running without parking (review 541 #3503).
+            let cell = embedded.open_cell().clone();
+            let blocks = open_blocks(&embedded)?;
+            self.memory = Some(MemoryHandle { blocks, cell, embedded });
+            drop(swap_hold);
+            return Ok(());
+        }
         let ReopenCell { embedded, ack } = req
             .reopen
             .blocking_recv()

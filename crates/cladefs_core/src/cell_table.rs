@@ -945,6 +945,75 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
             }
         }
     }
+
+    /// Transfers this writer hold in-place to an exclusive daemon hold without releasing the path
+    /// in the cell table (review 541 #3502). Any open cell under the writer transitions into
+    /// `Open::Closing` until its `SaysClosed` callback fires, while competing openers continue to
+    /// see the path as held throughout.
+    pub fn to_daemon(&self) -> Result<(), Errno> {
+        let mut inner = self.table.inner.lock().unwrap();
+        let entry = inner.entries.get_mut(&self.key).ok_or(Errno::EIO)?;
+        match std::mem::replace(entry, Entry::Daemon(Open::Nothing)) {
+            writer @ Entry::Writer { .. } => {
+                *entry = Entry::Daemon(writer.into_open());
+                Ok(())
+            }
+            Entry::Daemon(open) => {
+                *entry = Entry::Daemon(open);
+                Ok(())
+            }
+            other => {
+                *entry = other;
+                Err(Errno::EBUSY)
+            }
+        }
+    }
+
+    /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
+    /// without releasing the hold (review 541 #3502).
+    pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            let listener = {
+                let mut inner = self.table.inner.lock().unwrap();
+                match inner.entries.get(&self.key) {
+                    Some(Entry::Daemon(open)) if open.is_closed() => return Ok(()),
+                    Some(Entry::Daemon(_)) => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(Errno::EBUSY);
+                        }
+                        inner.waiting.entry(self.key.clone()).or_default().listen()
+                    }
+                    _ => return Err(Errno::EIO),
+                }
+            };
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let waited = match left {
+                None => crate::caller::until_gone(listener).await.map(|()| Some(())),
+                Some(left) => crate::caller::until_gone(within(left, listener)).await,
+            };
+            match waited {
+                None => return Err(Errno::ECONNABORTED),
+                Some(None) => return Err(Errno::EBUSY),
+                Some(Some(())) => {}
+            }
+        }
+    }
+
+    /// Transfers this exclusive daemon hold in-place back to a writer hold for `connection`
+    /// without releasing the path in the cell table (review 541 #3502). Refused with `EBUSY` if
+    /// something is still open under the hold.
+    pub fn to_writer(&self, connection: Weak<C>) -> Result<(), Errno> {
+        let mut inner = self.table.inner.lock().unwrap();
+        let entry = inner.entries.get_mut(&self.key).ok_or(Errno::EIO)?;
+        match entry {
+            Entry::Daemon(open) if open.is_closed() => {
+                *entry = Entry::Writer { connection, cell: Weak::new(), wanted: None };
+                Ok(())
+            }
+            _ => Err(Errno::EBUSY),
+        }
+    }
 }
 
 impl<C: ?Sized, S, P> Drop for Hold<C, S, P> {
@@ -2366,5 +2435,52 @@ mod tests {
                 .unwrap();
             assert_eq!(outcome, Err(Errno::ECONNABORTED));
         });
+    }
+
+    /// review 541 #3502: transferring a writer hold in-place via `to_daemon` ->
+    /// `wait_closed_async` -> `to_writer` keeps the path continuously held with zero gap for
+    /// competing openers.
+    #[test]
+    fn hold_transfer_to_daemon_and_back_to_writer_leaves_zero_gap() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let table = Table::new();
+        let key = Path::new("cell");
+        let w1 = connection(false);
+        let (hold, _) = write(&table, key, &w1).unwrap();
+        let cell = Arc::new("open-cell");
+        hold.open(&cell).unwrap();
+
+        // Transfer writer hold -> daemon hold in-place while `cell` is still closing.
+        hold.to_daemon().unwrap();
+        let w2 = connection(false);
+        assert_eq!(
+            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
+            Some(Errno::EBUSY),
+            "competing writer must observe EBUSY while daemon hold is active"
+        );
+        assert!(table.try_hold(key).is_none(), "competing daemon hold must fail");
+        assert_eq!(
+            hold.to_writer(Arc::downgrade(&w2)),
+            Err(Errno::EBUSY),
+            "to_writer must wait until the closing cell reports closed"
+        );
+
+        // Once the closing cell reports closed, `wait_closed_async` and `to_writer` succeed while
+        // competing openers still cannot steal the path.
+        table.closed(key);
+        runtime.block_on(hold.wait_closed_async(Duration::from_secs(1))).unwrap();
+        assert_eq!(
+            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
+            Some(Errno::EBUSY)
+        );
+        let w3 = connection(false);
+        hold.to_writer(Arc::downgrade(&w3)).unwrap();
+        assert_eq!(
+            runtime.block_on(table.hold_to_write(key, Arc::downgrade(&w2), Duration::ZERO)).err(),
+            Some(Errno::EBUSY)
+        );
+        drop(cell);
+        drop(hold);
+        assert!(write(&table, key, &w2).is_ok());
     }
 }

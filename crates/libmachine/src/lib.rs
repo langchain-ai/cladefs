@@ -95,7 +95,9 @@ pub use exits::ExitCounts;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use extent::{CellId, ExtentCache, ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use machine::{ExitReason, LinuxBoot, Machine, MachineConfig, Run, SnapshotOptions, Waited};
+pub use machine::{
+    ExitReason, LinuxBoot, Machine, MachineConfig, QuiescedRam, Run, SnapshotOptions, Waited,
+};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use memory::{MemoryLayout, MemoryRegion, RegionKind};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

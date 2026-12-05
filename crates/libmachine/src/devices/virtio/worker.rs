@@ -10,7 +10,7 @@
 //! thread.
 
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use super::pci::VirtioPci;
@@ -21,9 +21,22 @@ fn io_err(op: &'static str) -> impl FnOnce(std::io::Error) -> Error {
     move |source| Error::Hypervisor { op, source }
 }
 
+struct PauseState {
+    pause_requested: bool,
+    paused: bool,
+    stopped: bool,
+}
+
+struct PauseGate {
+    state: Mutex<PauseState>,
+    cvar: Condvar,
+    wake: EventFd,
+}
+
 /// The running device thread; dropping it stops and joins the thread.
 pub(crate) struct DeviceThread {
     stop: EventFd,
+    gate: Arc<PauseGate>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -31,6 +44,8 @@ impl DeviceThread {
     pub(crate) fn spawn(devices: Vec<Arc<Mutex<VirtioPci>>>) -> Result<Self> {
         let stop =
             EventFd::new(EFD_NONBLOCK).map_err(io_err("create the device thread's stop event"))?;
+        let pause_wake =
+            EventFd::new(EFD_NONBLOCK).map_err(io_err("create the device thread's pause event"))?;
         // Each source: its event, its device and its queue (None for the
         // device's wake event).
         let mut sources = Vec::new();
@@ -44,11 +59,45 @@ impl DeviceThread {
             }
         }
         let theirs = stop.try_clone().map_err(io_err("clone the device thread's stop event"))?;
+        let gate = Arc::new(PauseGate {
+            state: Mutex::new(PauseState { pause_requested: false, paused: false, stopped: false }),
+            cvar: Condvar::new(),
+            wake: pause_wake,
+        });
+        let thread_gate = Arc::clone(&gate);
         let handle = std::thread::Builder::new()
             .name("libmachine-devices".into())
-            .spawn(move || run(&theirs, &sources, &devices))
+            .spawn(move || run(&theirs, &thread_gate, &sources, &devices))
             .map_err(io_err("start the device thread"))?;
-        Ok(Self { stop, handle: Some(handle) })
+        Ok(Self { stop, gate, handle: Some(handle) })
+    }
+
+    /// Parks the device thread so no host network/vsock wakeups or queue notifications mutate
+    /// device state or guest RAM while the machine is suspended (review 541 #3507). Idempotent.
+    /// Does not hold any `VirtioPci` lock while parked, so `Pci::quiesce()` never deadlocks.
+    pub(crate) fn pause(&self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return;
+        }
+        state.pause_requested = true;
+        let _ = self.gate.wake.write(1);
+        while !state.paused && !state.stopped {
+            state = self.gate.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Resumes the device thread after [`DeviceThread::pause`]. Idempotent.
+    pub(crate) fn resume(&self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pause_requested {
+            return;
+        }
+        state.pause_requested = false;
+        self.gate.cvar.notify_all();
+        while state.paused && !state.stopped {
+            state = self.gate.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -56,18 +105,55 @@ impl DeviceThread {
 /// for the device's wake event).
 type Source = (EventFd, usize, Option<usize>);
 
-fn run(stop: &EventFd, sources: &[Source], devices: &[Arc<Mutex<VirtioPci>>]) {
-    // The stop event last, after the sources, so that their indices are theirs.
-    let fds: Vec<RawFd> =
-        sources.iter().map(|(evt, _, _)| evt.as_raw_fd()).chain([stop.as_raw_fd()]).collect();
+fn park_if_paused(gate: &PauseGate) -> bool {
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.pause_requested {
+        return state.stopped;
+    }
+    state.paused = true;
+    gate.cvar.notify_all();
+    while state.pause_requested && !state.stopped {
+        state = gate.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.paused = false;
+    gate.cvar.notify_all();
+    state.stopped
+}
+
+fn run(stop: &EventFd, gate: &PauseGate, sources: &[Source], devices: &[Arc<Mutex<VirtioPci>>]) {
+    // Control events last: pause wake at `sources.len()`, stop at `sources.len() + 1`.
+    let pause_idx = sources.len();
+    let fds: Vec<RawFd> = sources
+        .iter()
+        .map(|(evt, _, _)| evt.as_raw_fd())
+        .chain([gate.wake.as_raw_fd(), stop.as_raw_fd()])
+        .collect();
     loop {
+        if park_if_paused(gate) {
+            break;
+        }
         let ready = match wait_readable(&fds, -1) {
             Ok(ready) => ready,
-            Err(_) => return,
+            Err(_) => break,
         };
+        // Check control events first so a pending pause or stop takes effect before servicing
+        // further device wakeups (review 541 #3507).
+        if ready.contains(&(pause_idx + 1)) {
+            break;
+        }
+        if ready.contains(&pause_idx) {
+            let _ = gate.wake.read();
+            if park_if_paused(gate) {
+                break;
+            }
+            continue;
+        }
         for i in ready {
+            if gate.state.lock().unwrap_or_else(|e| e.into_inner()).pause_requested {
+                break;
+            }
             let Some((evt, d, q)) = sources.get(i) else {
-                return;
+                continue;
             };
             // Several notifications coalesce into one read: the device
             // takes everything available each time.
@@ -80,11 +166,22 @@ fn run(stop: &EventFd, sources: &[Source], devices: &[Arc<Mutex<VirtioPci>>]) {
             }
         }
     }
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.stopped = true;
+    state.paused = false;
+    gate.cvar.notify_all();
 }
 
 impl Drop for DeviceThread {
     fn drop(&mut self) {
+        {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.stopped = true;
+            state.pause_requested = false;
+            self.gate.cvar.notify_all();
+        }
         let _ = self.stop.write(1);
+        let _ = self.gate.wake.write(1);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

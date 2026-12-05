@@ -404,6 +404,82 @@ pub(crate) async fn embed_at(
     embed(daemon, path, None, arena).await
 }
 
+impl EmbeddedCell {
+    /// Releases this embedded cell's open handles and transfers its `CellTable` `Hold` in-place to
+    /// an exclusive daemon hold without ever dropping the hold (review 541 #3502). Waits for
+    /// `flush_behind`, `OpenCell::drop`, and `local_cell::unclaimed_on` so the caller can perform
+    /// cutover operations on `path` with zero window for competing openers.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(crate) async fn release_for_swap(
+        self: Arc<Self>,
+        path: &std::path::Path,
+    ) -> Result<Hold, Errno> {
+        let daemon = Arc::clone(&self.daemon);
+        self.going.store(true, Ordering::Release);
+        let behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((stop, task)) = behind {
+            drop(stop);
+            let _ = task.await;
+        }
+        let hold =
+            self.hold.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or(Errno::EIO)?;
+        hold.to_daemon()?;
+        // Dropping `self` (without its `hold`, which we now own) lets `EmbeddedCell::drop` close
+        // `open_cell` once the last reference goes. If we hold the sole `Arc`, close `open_cell`
+        // directly before waiting on the table and local-cell claim.
+        match Arc::try_unwrap(self) {
+            Ok(mut owned) => {
+                let open_cell = owned.open_cell.take();
+                let doing = owned.doing.take();
+                // Prevent `Drop` from spawning an extra empty task now that we took every field.
+                drop(owned);
+                if let Some(open_cell) = open_cell {
+                    cladefs_core::open_cell::release(open_cell).await;
+                }
+                drop(doing);
+            }
+            Err(shared) => drop(shared),
+        }
+        hold.wait_closed_async(cells::CLOSING_WAIT).await?;
+        cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
+            .await
+            .ok_or(Errno::ECONNABORTED)?
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::WouldBlock => Errno::EBUSY,
+                _ => {
+                    log::warn!("cladefsd: waiting for {} to close for swap: {err}", path.display());
+                    Errno::EIO
+                }
+            })?;
+        Ok(hold)
+    }
+}
+
+/// Reopens the existing cell at `path` into a new [`EmbeddedCell`] by transferring an already-held
+/// exclusive daemon [`Hold`] back to a writer hold in-place (review 541 #3502), so no competing
+/// opener can acquire `path` between cutover and reopen.
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+pub(crate) async fn embed_with_hold(
+    daemon: &Arc<Daemon>,
+    path: &std::path::Path,
+    hold: Hold,
+    arena: Arc<Arena>,
+) -> Result<Arc<EmbeddedCell>, Errno> {
+    let _fd_guard = admit_embedded_fds(daemon)?;
+    let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
+    let embedded = Arc::new(EmbeddedCell {
+        daemon: Arc::clone(daemon),
+        open_cell: OnceLock::new(),
+        behind: Mutex::new(None),
+        hold: Mutex::new(None),
+        going: AtomicBool::new(false),
+        doing: Some(doing),
+    });
+    let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
+    hold.to_writer(writer)?;
+    embed_into(daemon, path, None, arena, embedded, hold).await
+}
+
 /// The cell at `path` on `daemon`, made as `new` says if given, its pages in `arena`, open in this
 /// process: held to write, as a connection's opening holds it (`server::Connection::open`),
 /// opened, and the hold given it, or let go of, with the cell closed, if anything fails.
@@ -425,6 +501,17 @@ async fn embed(
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
     let hold = cells::hold_to_write(daemon, &cells::cell_dir_key(path), writer).await?;
+    embed_into(daemon, path, new, arena, embedded, hold).await
+}
+
+async fn embed_into(
+    daemon: &Arc<Daemon>,
+    path: &std::path::Path,
+    new: Option<cells::New>,
+    arena: Arc<Arena>,
+    embedded: Arc<EmbeddedCell>,
+    hold: Hold,
+) -> Result<Arc<EmbeddedCell>, Errno> {
     // Closed before its hold lets its path go, if it fails here.
     let open_cell = Arc::new(cells::open_cell_at(daemon, path, new, Some(&arena)).await?);
     if let Err(err) = open_cell.access().may_write().and_then(|()| hold.open(&open_cell)) {

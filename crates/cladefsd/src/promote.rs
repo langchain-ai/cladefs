@@ -1437,24 +1437,44 @@ async fn promote_live_memory_inner(
     // #2108).
     let _taking = crate::migration::target::taking(&daemon, meta.cell).await;
 
-    // Briefly pause the live `ServeMemory` handler so it drops its memory cell handles, then
-    // perform the final delta upload, atomic head swap, and local directory flip.
-    let paused = live.pause_for_swap().await;
-    let (cutover, crossed_barrier) = match crate::cells::hold_cell_alone(&daemon, &path).await {
+    // Briefly pause the live `ServeMemory` handler so it hands over its `EmbeddedCell` (keeping
+    // its `CellTable` `Hold` continuously owned across cutover and reopen so no competing opener
+    // can acquire the cell during either handoff; review 541 #3502, #3503).
+    let mut paused = live.pause_for_swap().await.map_err(control_errno)?;
+    let hold_res = if let Some(ref mut p) = paused {
+        match p.take_embedded() {
+            Some(embedded) => embedded.release_for_swap(&path).await,
+            None => crate::cells::hold_cell_alone(&daemon, &path).await,
+        }
+    } else {
+        crate::cells::hold_cell_alone(&daemon, &path).await
+    };
+    let (cutover, crossed_barrier, hold) = match hold_res {
         Ok(hold) => {
-            let out =
+            let (out, crossed) =
                 finish_cutover(&daemon, &path, &meta, &bucket, &runtime, token, promoted, staged)
                     .await;
-            drop(hold);
-            out
+            (out, crossed, Some(hold))
         }
-        Err(errno) => (Err(control_errno(errno)), false),
+        Err(errno) => (Err(control_errno(errno)), false, None),
     };
 
     match cutover {
         Ok(result) => {
             if let Some(paused) = paused {
-                match crate::embedded::embed_at(&daemon, &path, paused.arena().clone()).await {
+                let reopened = match hold {
+                    Some(hold) => {
+                        crate::embedded::embed_with_hold(
+                            &daemon,
+                            &path,
+                            hold,
+                            paused.arena().clone(),
+                        )
+                        .await
+                    }
+                    None => crate::embedded::embed_at(&daemon, &path, paused.arena().clone()).await,
+                };
+                match reopened {
                     Ok(embedded) => {
                         if let Err(err) = paused.resume(embedded).await {
                             return Err(saying(
@@ -1469,6 +1489,8 @@ async fn promote_live_memory_inner(
                         return Err(saying(errno, msg));
                     }
                 }
+            } else {
+                drop(hold);
             }
             if meta.origin.is_some() {
                 retire_if_noted(&daemon, meta.cell).await?;
@@ -1479,7 +1501,21 @@ async fn promote_live_memory_inner(
         Err(status) => {
             if let Some(paused) = paused {
                 if !crossed_barrier {
-                    match crate::embedded::embed_at(&daemon, &path, paused.arena().clone()).await {
+                    let reopened = match hold {
+                        Some(hold) => {
+                            crate::embedded::embed_with_hold(
+                                &daemon,
+                                &path,
+                                hold,
+                                paused.arena().clone(),
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::embedded::embed_at(&daemon, &path, paused.arena().clone()).await
+                        }
+                    };
+                    match reopened {
                         Ok(embedded) => {
                             if let Err(err) = paused.resume(embedded).await {
                                 log::error!(
@@ -1496,11 +1532,14 @@ async fn promote_live_memory_inner(
                         }
                     }
                 } else {
+                    drop(hold);
                     paused.abort(format!(
                         "promotion of memory cell {} failed after commit barrier: {status}",
                         meta.cell
                     ));
                 }
+            } else {
+                drop(hold);
             }
             Err(status)
         }

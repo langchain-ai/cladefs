@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use libmachine::{
-    CellId, ExitReason, ExtentCell, ExtentDaemon, Machine, MemoryBackend, Snapshot,
-    SnapshotOptions, SnapshotRam, StopHandle,
+    ExitReason, ExtentDaemon, Machine, MemoryBackend, Snapshot, SnapshotOptions, SnapshotRam,
+    StopHandle,
 };
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
@@ -341,23 +341,10 @@ fn make_restore(
     config.serial_capture_limit = 0;
     config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
 
-    let mut root_cell = None;
-    if let Some(root) = &restore.root {
-        if root.cell == 0 {
-            return Err(Status::invalid_argument("root: cell 0 names no cell"));
-        }
-        let store = config.extent_stores.first_mut().ok_or_else(|| {
-            Status::failed_precondition("the snapshot has no root extent store device")
-        })?;
-        store.cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
-        root_cell = Some(*root);
-    } else if let Some(store) = config.extent_stores.first()
-        && let ExtentCell::Existing(id) = store.cell
-    {
-        root_cell = Some(proto::Cell { tenant: id.tenant, cell: id.id });
-    }
-    let root_dax_window_bytes =
-        config.extent_stores.first().and_then(|s| s.dax_window_size).unwrap_or(0);
+    // Validate imported snapshot device topology and bind host resources strictly from the
+    // trusted RestoreMachineRequest before opening any devices (review 541 #3506).
+    let (root_cell, root_dax_window_bytes) =
+        checks::validate_restored_config(&mut config, restore.root.as_ref())?;
 
     if let Some(net) = &restore.network {
         config.network = Some(checks::network(net)?);
@@ -421,6 +408,11 @@ fn run_thread(
     cmd_rx: std_mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) -> event::Kind {
+    // If restored suspended (`resume: false`), park the virtio device thread before entering the
+    // loop so host net/vsock wakeups cannot mutate guest RAM while SUSPENDED (review 541 #3507).
+    if paused {
+        machine.pause_devices();
+    }
     let mut released = false;
     let how = loop {
         if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
@@ -466,6 +458,7 @@ fn run_thread(
                 break ended(How::Stopped, "");
             }
             command::Kind::Pause(_) => {
+                machine.pause_devices();
                 paused = true;
                 let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
             }
@@ -480,6 +473,7 @@ fn run_thread(
                         ),
                     )
                 } else {
+                    machine.resume_devices();
                     paused = false;
                     reply_ok(cmd.id, None)
                 };
@@ -566,8 +560,8 @@ fn take_snapshot(
     };
     let options = SnapshotOptions { ram, for_migration: cmd.for_migration, caller_data: &[] };
     let persisted = machine
-        .snapshot_quiesced(&snapshot_path, &options, || match backend.as_mut() {
-            Some(b) => b.persist().map(Some),
+        .snapshot_quiesced(&snapshot_path, &options, |quiesced| match backend.as_mut() {
+            Some(b) => b.persist(quiesced).map(Some),
             None => Ok(None),
         })
         .map_err(errors::status)?;

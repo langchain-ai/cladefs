@@ -579,8 +579,21 @@ fn extent_devices(
         .collect()
 }
 
+/// Proof token passed to [`Machine::snapshot_quiesced`] callbacks confirming that every vCPU is
+/// stopped (`&mut Machine`) and every virtio device is quiesced (`Pci::quiesce`) for this
+/// machine's [`GuestRam`](crate::GuestRam) (review 541 #3512).
+pub struct QuiescedRam<'a> {
+    ram: Option<&'a std::sync::Arc<crate::GuestRam>>,
+}
+
+impl<'a> QuiescedRam<'a> {
+    pub(crate) fn matches(&self, ram: &std::sync::Arc<crate::GuestRam>) -> bool {
+        self.ram.is_some_and(|r| std::sync::Arc::ptr_eq(r, ram))
+    }
+}
+
 enum SnapshotAfter<'a, T> {
-    Quiesced(&'a mut dyn FnMut() -> std::result::Result<T, String>),
+    Quiesced(&'a mut dyn FnMut(&QuiescedRam<'_>) -> std::result::Result<T, String>),
     WithRam {
         before_lock: &'a mut dyn FnMut(),
         ram: &'a mut dyn FnMut(&crate::LockedRam<'_>) -> std::result::Result<T, String>,
@@ -807,7 +820,7 @@ impl Machine {
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
     ) -> Result<()> {
-        self.snapshot_quiesced(path, options, || Ok(()))
+        self.snapshot_quiesced(path, options, |_| Ok(()))
     }
 
     /// [`snapshot_with`](Machine::snapshot_with), running `finish` while all devices remain
@@ -836,13 +849,13 @@ impl Machine {
         &mut self,
         path: impl AsRef<std::path::Path>,
         options: &SnapshotOptions<'_>,
-        finish: impl FnOnce() -> std::result::Result<T, String>,
+        finish: impl FnOnce(&QuiescedRam<'_>) -> std::result::Result<T, String>,
     ) -> Result<T> {
         let mut finish = Some(finish);
         self.snapshot_inner(
             path.as_ref(),
             options,
-            SnapshotAfter::Quiesced(&mut || finish.take().expect("called once")()),
+            SnapshotAfter::Quiesced(&mut |quiesced| finish.take().expect("called once")(quiesced)),
         )
     }
 
@@ -1026,54 +1039,62 @@ impl Machine {
             let prepared =
                 crate::snapshot::Prepared::new(&header, options.caller_data, &state, options.ram)?;
             match after {
-                SnapshotAfter::Quiesced(finish) => match options.ram {
-                    crate::SnapshotRam::Inline => {
-                        let staged = mem.with_mapped_and_holes(|m, has_holes| {
-                            if has_holes {
-                                return Err(Error::Snapshot(
-                                    "cannot write inline or split snapshot RAM while GuestRam has \
-                                     Backing::None holes"
-                                        .into(),
-                                ));
-                            }
-                            prepared.stage_inline(path, m)
-                        })??;
-                        let out = finish().map_err(Error::Snapshot)?;
-                        staged.publish_replace(&mut state_published)?;
-                        Ok(out)
+                SnapshotAfter::Quiesced(finish) => {
+                    let quiesced_ram = QuiescedRam {
+                        ram: match mem {
+                            backend::GuestMem::Dynamic(ram) => Some(ram),
+                            backend::GuestMem::Fixed(_) => None,
+                        },
+                    };
+                    match options.ram {
+                        crate::SnapshotRam::Inline => {
+                            let staged = mem.with_mapped_and_holes(|m, has_holes| {
+                                if has_holes {
+                                    return Err(Error::Snapshot(
+                                        "cannot write inline or split snapshot RAM while GuestRam has \
+                                         Backing::None holes"
+                                            .into(),
+                                    ));
+                                }
+                                prepared.stage_inline(path, m)
+                            })??;
+                            let out = finish(&quiesced_ram).map_err(Error::Snapshot)?;
+                            staged.publish_replace(&mut state_published)?;
+                            Ok(out)
+                        }
+                        crate::SnapshotRam::File(_) => {
+                            let (state_anchor, ram_anchor) =
+                                pair_anchors.expect("validated pair anchors above");
+                            let staged_state = prepared.stage_state_file_at(state_anchor)?;
+                            let staged_ram = mem.with_mapped_and_holes(|m, has_holes| {
+                                if has_holes {
+                                    return Err(Error::Snapshot(
+                                        "cannot write inline or split snapshot RAM while GuestRam has \
+                                         Backing::None holes"
+                                            .into(),
+                                    ));
+                                }
+                                prepared.stage_ram_file_at(ram_anchor, m)
+                            })??;
+                            let out = finish(&quiesced_ram).map_err(Error::Snapshot)?;
+                            crate::snapshot::publish_pair_exclusive(
+                                staged_ram,
+                                staged_state,
+                                &mut state_published,
+                            )?;
+                            Ok(out)
+                        }
+                        crate::SnapshotRam::Kept => {
+                            // Stage the state file before invoking persist/finish so unwritable
+                            // state directories fail before mutating backend state, and publish only
+                            // after finish succeeds (review 370 #2191, review 371 #2207/#2208).
+                            let staged_state = prepared.stage_state_file(path)?;
+                            let out = finish(&quiesced_ram).map_err(Error::Snapshot)?;
+                            staged_state.publish_replace(&mut state_published)?;
+                            Ok(out)
+                        }
                     }
-                    crate::SnapshotRam::File(_) => {
-                        let (state_anchor, ram_anchor) =
-                            pair_anchors.expect("validated pair anchors above");
-                        let staged_state = prepared.stage_state_file_at(state_anchor)?;
-                        let staged_ram = mem.with_mapped_and_holes(|m, has_holes| {
-                            if has_holes {
-                                return Err(Error::Snapshot(
-                                    "cannot write inline or split snapshot RAM while GuestRam has \
-                                     Backing::None holes"
-                                        .into(),
-                                ));
-                            }
-                            prepared.stage_ram_file_at(ram_anchor, m)
-                        })??;
-                        let out = finish().map_err(Error::Snapshot)?;
-                        crate::snapshot::publish_pair_exclusive(
-                            staged_ram,
-                            staged_state,
-                            &mut state_published,
-                        )?;
-                        Ok(out)
-                    }
-                    crate::SnapshotRam::Kept => {
-                        // Stage the state file before invoking persist/finish so unwritable
-                        // state directories fail before mutating backend state, and publish only
-                        // after finish succeeds (review 370 #2191, review 371 #2207/#2208).
-                        let staged_state = prepared.stage_state_file(path)?;
-                        let out = finish().map_err(Error::Snapshot)?;
-                        staged_state.publish_replace(&mut state_published)?;
-                        Ok(out)
-                    }
-                },
+                }
                 SnapshotAfter::WithRam { before_lock, ram } => {
                     before_lock();
                     mem.with_mapped_and_locked_ram(|m, locked| match options.ram {
@@ -1493,6 +1514,23 @@ impl Machine {
         }
     }
 
+    /// Parks the virtio device thread while the machine is suspended so host network/vsock
+    /// wakeups cannot complete RX descriptors or mutate guest RAM until [`Machine::resume_devices`]
+    /// or [`Machine::start_run`] (review 541 #3507). Idempotent.
+    pub fn pause_devices(&mut self) {
+        if let Some(pci) = &self.live.pci {
+            pci.pause();
+        }
+    }
+
+    /// Resumes the virtio device thread after [`Machine::pause_devices`] (review 541 #3507).
+    /// Idempotent.
+    pub fn resume_devices(&mut self) {
+        if let Some(pci) = &self.live.pci {
+            pci.resume();
+        }
+    }
+
     /// Starts a run like [`run`](Machine::run) (or, with a `timeout`,
     /// [`run_for`](Machine::run_for)) and returns without waiting for it:
     /// the vCPUs run while the caller does something else, and
@@ -1502,6 +1540,7 @@ impl Machine {
     /// The timeout is enforced while someone waits on the run; a run left
     /// unwaited past its timeout ends at the next wait.
     pub fn start_run(&mut self, timeout: Option<Duration>) -> Run<'_> {
+        self.resume_devices();
         let ready = self.live.vcpus.start(timeout.map(|t| Instant::now() + t));
         Run { machine: self, ready }
     }

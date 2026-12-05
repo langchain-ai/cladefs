@@ -442,6 +442,16 @@ impl Machines {
                 state.as_str_name()
             )));
         }
+        // Restored machines have no cold-boot spec (`boot: None`): fail cleanly with
+        // FAILED_PRECONDITION before mutating state to STARTING or spawning a helper (review 541
+        // #3508).
+        if entry.spec.boot.is_none() {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} was restored from a snapshot without a boot spec and cannot be \
+                 cold-started; delete it and create or restore a new machine",
+                entry.name
+            )));
+        }
         self.boot(entry).await
     }
 
@@ -479,6 +489,13 @@ impl Machines {
 
     /// Deletes a machine: one not running, or with `force`, any, stopped first.
     pub(crate) async fn delete(&self, entry: &Arc<Entry>, force: bool) -> Result<(), Status> {
+        // When `force` is set, signal the running VM to stop (with SIGTERM/SIGKILL escalation)
+        // BEFORE awaiting `entry.turn()` so a wedged in-flight RPC (e.g. a stalled SnapshotMachine
+        // waiting on ServeMemory) is unblocked immediately instead of blocking forced deletion
+        // (review 541 #3514).
+        if force && let Some(running) = entry.running() {
+            running.vm.stop();
+        }
         let _turn = entry.turn().await?;
         if let Some(running) = entry.running() {
             if !force {
@@ -948,7 +965,15 @@ mod tests {
 
         let mut machines = test_machines(dir.path());
         machines.helper = wrapper;
-        let entry = machines.insert("stuck-vm", proto::MachineSpec::default()).unwrap();
+        let entry = machines
+            .insert(
+                "stuck-vm",
+                proto::MachineSpec {
+                    boot: Some(proto::Boot { kernel: "Image".into(), ..Default::default() }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         machines.start(&entry).await.expect("start stuck helper");
 
         let started_delete = tokio::time::Instant::now();
@@ -962,5 +987,20 @@ mod tests {
             started_delete.elapsed()
         );
         assert!(machines.list().is_empty());
+    }
+
+    /// review 541 #3508: `StartMachine` on a restored machine (`boot: None`) must fail cleanly
+    /// with `FAILED_PRECONDITION` without transitioning state to `STARTING` or spawning a helper.
+    #[tokio::test]
+    async fn start_on_restored_machine_without_boot_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = test_machines(dir.path());
+        let entry = machines.insert("restored-vm", proto::MachineSpec::default()).unwrap();
+        entry.status.send_replace(Current::new(MachineState::Stopped, None));
+
+        let err = machines.start(&entry).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(entry.status.borrow().state, MachineState::Stopped);
+        assert!(entry.status.borrow().last_exit.is_none());
     }
 }

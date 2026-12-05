@@ -428,6 +428,23 @@ impl Extents {
         self.iter().map(|(extent, entry)| (extent, entry.len()))
     }
 
+    /// All live extents owned by this cell whose sequence number is `>= since` (review 541 #3504).
+    /// Queries the persistent bucket layer with an O(log N + K) range scan and checks the local
+    /// own layer, so orphan recovery finds every staged extent regardless of sequence span.
+    pub fn live_since(&self, since: u64) -> Vec<ExtentId> {
+        let cell = self.cell.id;
+        let mut out: Vec<ExtentId> =
+            self.own.keys().copied().filter(|e| e.cell == cell && e.sequence >= since).collect();
+        let lo = ExtentId::new(cell, since);
+        let hi = ExtentId::new(cell, u64::MAX);
+        for (extent, _) in self.bucket.range(lo..=hi) {
+            if !self.hidden.contains(extent) && !self.own.contains_key(extent) {
+                out.push(*extent);
+            }
+        }
+        out
+    }
+
     /// The entries of the bucket's layer it holds there still.
     fn bucket_entries(&self) -> impl Iterator<Item = (ExtentId, &Location)> {
         (self.bucket.iter())
