@@ -1760,12 +1760,18 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 // Authenticate every tombstone before acting on it (board 12299).
                 match wire::decode_tombstone(&obj.bytes, cell, old_epoch, seg, keys)? {
                     Tombstone::EmptyFence { by_epoch } => {
-                        if by_epoch <= old_epoch || by_epoch > new_epoch {
+                        if by_epoch <= old_epoch {
                             return Err(bucket_cell::Error::Corrupt(format!(
                                 "fast WAL empty fence tombstone on {key} has invalid epoch \
                                  {by_epoch} (old={old_epoch}, new={new_epoch})"
                             ))
                             .into());
+                        }
+                        if by_epoch > new_epoch {
+                            // A strictly newer opener already took ownership of the cell and
+                            // fenced `old_epoch`'s WAL segment while we were racing to recover
+                            // (board 16016).
+                            return Err(bucket_cell::Error::Fenced.into());
                         }
                         (Vec::new(), true)
                     }
@@ -1785,6 +1791,12 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                         }
                     }
                     Tombstone::Swept { head_epoch } => {
+                        if head_epoch > new_epoch {
+                            // A strictly newer opener already recovered `old_epoch`, switched
+                            // `head.fast_wal.active` away from it, and swept this segment
+                            // (board 16016).
+                            return Err(bucket_cell::Error::Fenced.into());
+                        }
                         return Err(bucket_cell::Error::Corrupt(format!(
                             "fast WAL active segment {key} holds superseded sweep tombstone \
                              (head_epoch={head_epoch})"
@@ -1803,7 +1815,19 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                     match rec {
                         WalRecord::Batch(commits) => seg_commits.extend(commits),
                         WalRecord::Rolled => ended_by_roll = true,
-                        WalRecord::Fence { .. } => ended_by_fence = true,
+                        WalRecord::Fence { by_epoch } => {
+                            if by_epoch <= old_epoch {
+                                return Err(bucket_cell::Error::Corrupt(format!(
+                                    "fast WAL fence record on {key} has invalid epoch \
+                                     {by_epoch} (old={old_epoch}, new={new_epoch})"
+                                ))
+                                .into());
+                            }
+                            if by_epoch > new_epoch {
+                                return Err(bucket_cell::Error::Fenced.into());
+                            }
+                            ended_by_fence = true;
+                        }
                     }
                 }
                 if ended_by_fence || !rules().wal_fences {
@@ -3296,6 +3320,138 @@ mod tests {
             let err = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap_err();
             assert!(matches!(err, Failure::Bucket(bucket_cell::Error::Corrupt(_))));
             assert_eq!(w2.head().await.fast_wal.as_ref().unwrap().active, Some(active1));
+        });
+    }
+
+    /// Board 16016: when a strictly newer opener (`w3`) overtakes an in-flight takeover (`w2`)
+    /// while `head.fast_wal.active` still points to `w1`, `w3` may legitimately write an
+    /// `EmptyFence`, a `WalRecord::Fence`, or (after finishing recovery) a `Swept` tombstone
+    /// stamped with `w3.epoch() > w2.epoch()`. `w2`'s `fence_and_recover` must return `Fenced`
+    /// rather than misreporting `Corrupt`, while still rejecting impossible epochs `<= old_epoch`.
+    #[test]
+    fn fence_and_recover_returns_fenced_when_overtaken_by_newer_epoch() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = memory_bucket();
+            let fast = memory_bucket();
+            let cell = layout::test_cell(0x16016);
+            lifecycle::create(cold.as_ref(), cell, 0).await.unwrap();
+
+            let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            w1.activate_fast_wal(Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(active1.clone()),
+            }))
+            .await
+            .unwrap();
+
+            let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
+            let w3 = Arc::new(Writer::open(cold.clone(), cell, 30, 3).await.unwrap());
+            assert!(w1.epoch() < w2.epoch() && w2.epoch() < w3.epoch());
+
+            let target2 = Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+            });
+            let wal_key = layout::wal(cell, w1.epoch(), 0);
+
+            // 1. Newer opener `w3` wrote `EmptyFence { by_epoch: w3.epoch() }` -> `w2` is Fenced.
+            let newer_empty = wire::encode_tombstone(
+                cell,
+                w1.epoch(),
+                0,
+                w3.keys(),
+                Tombstone::EmptyFence { by_epoch: w3.epoch() },
+            )
+            .unwrap();
+            bucket::overwrite(&*fast, &wal_key, Bytes::from(newer_empty.to_vec())).await.unwrap();
+            let err =
+                fence_and_recover(&w2, &cold, &fast, &active1, target2.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, Failure::Bucket(bucket_cell::Error::Fenced)),
+                "expected Fenced for newer EmptyFence, got {err:?}"
+            );
+
+            // 2. Impossible `EmptyFence { by_epoch: w1.epoch() }` (<= old_epoch) -> still Corrupt.
+            let bad_empty = wire::encode_tombstone(
+                cell,
+                w1.epoch(),
+                0,
+                w2.keys(),
+                Tombstone::EmptyFence { by_epoch: w1.epoch() },
+            )
+            .unwrap();
+            bucket::overwrite(&*fast, &wal_key, Bytes::from(bad_empty.to_vec())).await.unwrap();
+            let err =
+                fence_and_recover(&w2, &cold, &fast, &active1, target2.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, Failure::Bucket(bucket_cell::Error::Corrupt(_))),
+                "expected Corrupt for <= old_epoch EmptyFence, got {err:?}"
+            );
+
+            // 3. Newer opener `w3` finished recovery and swept `w1`'s segment -> `w2` is Fenced.
+            let newer_swept = wire::encode_tombstone(
+                cell,
+                w1.epoch(),
+                0,
+                w3.keys(),
+                Tombstone::Swept { head_epoch: w3.epoch() },
+            )
+            .unwrap();
+            bucket::overwrite(&*fast, &wal_key, Bytes::from(newer_swept.to_vec())).await.unwrap();
+            let err =
+                fence_and_recover(&w2, &cold, &fast, &active1, target2.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, Failure::Bucket(bucket_cell::Error::Fenced)),
+                "expected Fenced for newer Swept tombstone, got {err:?}"
+            );
+
+            // 4. Non-empty segment fenced by newer opener `w3` (`WalRecord::Fence`) -> Fenced.
+            let (_, key_id) = w1.keys().try_encrypting().unwrap();
+            let header = WalHeader {
+                key_generation: key_id.generation,
+                cell,
+                epoch: w1.epoch(),
+                segment: 0,
+                salt: Salt::random(),
+            };
+            let header_bytes = wire::encode_header(&header);
+            let fence_rec = wire::encode_fence(
+                &header,
+                &header_bytes,
+                w3.keys(),
+                header_bytes.len() as u64,
+                w3.epoch(),
+            )
+            .unwrap();
+            let mut seg_bytes = header_bytes.to_vec();
+            seg_bytes.extend_from_slice(&fence_rec);
+            bucket::overwrite(&*fast, &wal_key, Bytes::from(seg_bytes)).await.unwrap();
+            let err =
+                fence_and_recover(&w2, &cold, &fast, &active1, target2.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, Failure::Bucket(bucket_cell::Error::Fenced)),
+                "expected Fenced for newer WalRecord::Fence, got {err:?}"
+            );
+
+            // 5. Non-empty segment fenced with impossible epoch `<= old_epoch` -> Corrupt.
+            let bad_fence_rec = wire::encode_fence(
+                &header,
+                &header_bytes,
+                w2.keys(),
+                header_bytes.len() as u64,
+                w1.epoch(),
+            )
+            .unwrap();
+            let mut bad_seg_bytes = header_bytes.to_vec();
+            bad_seg_bytes.extend_from_slice(&bad_fence_rec);
+            bucket::overwrite(&*fast, &wal_key, Bytes::from(bad_seg_bytes)).await.unwrap();
+            let err = fence_and_recover(&w2, &cold, &fast, &active1, target2).await.unwrap_err();
+            assert!(
+                matches!(err, Failure::Bucket(bucket_cell::Error::Corrupt(_))),
+                "expected Corrupt for <= old_epoch WalRecord::Fence, got {err:?}"
+            );
         });
     }
 
