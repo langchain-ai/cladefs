@@ -142,6 +142,14 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
 - Intentional Firecracker series updates must also update `.gitmodules` and
   `vendor/firecracker.rewrites` (when rewriting a series), and pass
   `scripts/firecracker-forward.sh origin/main HEAD`.
+- Every commit of the series builds against cladefs's crates as they are
+  (`scripts/firecracker-series-check.sh`, CI's `firecracker-series`). A change to the `cladefs`
+  feature may go on top of the series only while the commits below it still build with the
+  feature: one that changes what the feature takes of `crates/virtio_extent` or `crates/cladefs`
+  (a type, field or call removed or renamed) folds into the commit that needs it, a rewrite of
+  the series (`cladefs-v1.18.0-rN+1`, its line in `vendor/firecracker.rewrites`). Stacked, the
+  commits below fail, and their failures hide the next real one (board 10811; board 16100, where
+  16 stacked commits broke with the feature, and two later ones' clippy errors went unseen).
 
 ## Tasks: the board
 

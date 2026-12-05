@@ -60,3 +60,10 @@ de36a381b18679c6f8fc8fde9bee4a303d2f5fea cc076e3e0ac461021539505d35a1892d6e38e84
 # order the standalone jailer cgroup.controllers (6d5495860) and vsock teardown (0b77d9583) fixes
 # ahead of virtio-pci and cladefs so every commit in the series builds with --features cladefs.
 0b77d9583ed667cf32048235badfd8a056e4c5a7 b9e1fb29768315aca1d2965747c082581497a608
+# cladefs-v1.18.0-r9 (branch cladefs-v1.18.0-r9): fold the 16 commits r8 stacked on its cladefs
+# feature commit (264c5e235..bc1bbe386) into it, so that every commit builds against cladefs's
+# crates as they are (scripts/firecracker-series-check.sh; board 16100, as board 10811 did), and
+# fix what clippy -D warnings found in two commits from there to the tip: 6e5df7d1a's anonymous pmem
+# without the feature (a munmap with no SAFETY comment), c474eb010's commit queue with it (a cast,
+# three nested ifs).
+9043bd4b00e7c5d7bcef85d8291be6014ce75e4a 3b4b55d0b8b3275c6d67e88635fbda332c5f442d
