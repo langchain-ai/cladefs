@@ -72,30 +72,165 @@ const MAX_IO_BYTES: u32 = 512 << 10;
 /// The bytes of a sector, which requests are counted in.
 const SECTOR: u64 = mounted::SECTOR;
 
+/// Legacy server-flags tag from pre-board-15966 cladefs daemons, which stored only the numeric PID
+/// in the low 32 bits (`"CLAD"`). Recognized on sweep for upgrade compatibility.
+const LEGACY_OWNER_TAG: u64 = u32::from_le_bytes(*b"CLAD") as u64;
+
 /// What the devices a cladefs daemon adds say they are, in the high half of the field of their info
-/// the kernel keeps for their server (`ublksrv_flags`), untouched: "CLAD" ([`owner_flags`]).
-const OWNER_TAG: u64 = u32::from_le_bytes(*b"CLAD") as u64;
+/// the kernel keeps for their server (`ublksrv_flags`), untouched: `"CLD2"` ([`owner_flags`]),
+/// paired with a random non-zero 32-bit instance token bound to a kernel-lifetime-bound abstract
+/// Unix domain socket (`\0cladefsd-ublk-<token:08x>`) so PID reuse can never hide a dead daemon's
+/// orphaned device (board 15966).
+const OWNER_TAG: u64 = u32::from_le_bytes(*b"CLD2") as u64;
 
-/// The server's flags of a device the daemon of process `pid` adds: [`OWNER_TAG`] and `pid`, said
-/// from its adding on, so that [`sweep`] never takes one being added for a daemon's gone (hotbed
-/// review 500 #3134), as the server's process the kernel keeps (`ublksrv_pid`) is set only as it
-/// starts.
-fn owner_flags(pid: u32) -> u64 {
-    (OWNER_TAG << 32) | u64::from(pid)
+/// Identity stamped into a ublk device's `ublksrv_flags` by a cladefs daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// Per-instance token tied to a bound abstract Unix socket held for the daemon's lifetime.
+    Token(u32),
+    /// Legacy numeric PID tag from pre-board-15966 daemons.
+    LegacyPid(u32),
 }
 
-/// The process of the daemon that added a device whose server's flags are `flags`, if a cladefs
-/// daemon did ([`owner_flags`]).
-fn owner_of(flags: u64) -> Option<u32> {
-    let pid = u32::try_from(flags & u64::from(u32::MAX)).expect("the low half of a u64");
-    (flags >> 32 == OWNER_TAG).then_some(pid)
+/// The server's flags of a device added by a daemon holding instance token `token`: [`OWNER_TAG`]
+/// and `token`, said from its adding on so [`sweep_on_with`] never mistakes a device being added
+/// for an orphan (hotbed review 500 #3134, board 15966).
+fn owner_flags(token: u32) -> u64 {
+    (OWNER_TAG << 32) | u64::from(token)
 }
 
-/// The process of the daemon gone that added a device whose server's flags are `flags`, if one
-/// did: `alive` says which processes are. Other servers' devices, and those of a daemon alive (this
-/// one's, another's), are not a daemon gone's.
-fn orphaned(flags: u64, alive: impl Fn(u32) -> bool) -> Option<u32> {
-    owner_of(flags).filter(|pid| !alive(*pid))
+/// Legacy PID-only flags (`"CLAD"`), kept for backward-compatible sweep tests.
+#[cfg(test)]
+fn legacy_owner_flags(pid: u32) -> u64 {
+    (LEGACY_OWNER_TAG << 32) | u64::from(pid)
+}
+
+/// The daemon identity stamped into `flags`, if a cladefs daemon added the device.
+fn owner_of(flags: u64) -> Option<Owner> {
+    let id = u32::try_from(flags & u64::from(u32::MAX)).expect("the low half of a u64");
+    match flags >> 32 {
+        OWNER_TAG => Some(Owner::Token(id)),
+        LEGACY_OWNER_TAG => Some(Owner::LegacyPid(id)),
+        _ => None,
+    }
+}
+
+/// The gone daemon identity that added a device whose kernel info is `info`, if it is orphaned:
+/// - Devices in `UBLK_S_DEV_LIVE` have a live kernel server fd and are never orphans.
+/// - Other servers' devices, this daemon's own devices (`own` / `own_pid`), and devices whose
+///   owner is still alive according to `is_alive` are not orphans.
+/// - Transient errors probing liveness (e.g. `EMFILE`) propagate as `Err` so the sweep neither
+///   deletes a live device nor falsely marks the host swept (board 15966).
+fn orphaned(
+    info: &sys::DevInfo,
+    own: Option<u32>,
+    own_pid: u32,
+    is_alive: impl Fn(Owner) -> Result<bool, Errno>,
+) -> Result<Option<Owner>, Errno> {
+    if info.state == sys::DEV_STATE_LIVE {
+        return Ok(None);
+    }
+    let Some(owner) = owner_of(info.ublksrv_flags) else {
+        return Ok(None);
+    };
+    match owner {
+        Owner::Token(token) if token != 0 && Some(token) == own => return Ok(None),
+        Owner::LegacyPid(pid) if pid != 0 && pid == own_pid => return Ok(None),
+        _ => {}
+    }
+    if is_alive(owner)? { Ok(None) } else { Ok(Some(owner)) }
+}
+
+/// Builds the Linux abstract Unix socket address `\0cladefsd-ublk-<token:08x>`.
+fn abstract_sockaddr(token: u32) -> (libc::sockaddr_un, libc::socklen_t) {
+    // SAFETY: `libc::sockaddr_un` is a plain C struct; zero-initialization is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let name = format!("cladefsd-ublk-{token:08x}");
+    let bytes = name.as_bytes();
+    // Abstract namespace: leading NUL at `sun_path[0]`, followed by ASCII name bytes (no trailing
+    // NUL). `1 + 22 = 23 <= 108`.
+    for (dst, &b) in addr.sun_path[1..1 + bytes.len()].iter_mut().zip(bytes) {
+        *dst = b as libc::c_char;
+    }
+    let len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + bytes.len()) as libc::socklen_t;
+    (addr, len)
+}
+
+/// Kernel-lifetime-bound liveness proof for a daemon's ublk devices (board 15966): binds an
+/// abstract `AF_UNIX` datagram socket (`\0cladefsd-ublk-<token:08x>`, `SOCK_CLOEXEC`) that the
+/// Linux kernel automatically releases as soon as the daemon exits or is SIGKILLed, preventing
+/// PID reuse from ever masquerading as the dead daemon.
+struct OwnerClaim {
+    token: u32,
+    _socket: OwnedFd,
+}
+
+impl OwnerClaim {
+    fn acquire() -> Result<Self, Errno> {
+        // SAFETY: Plain `socket(2)` syscall; fd is immediately wrapped in `OwnedFd`.
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(errno_of(&std::io::Error::last_os_error()));
+        }
+        // SAFETY: `raw` is a freshly created, exclusively owned fd.
+        let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+        for _ in 0..64 {
+            let mut token = rand::random::<u32>();
+            if token == 0 {
+                token = 1;
+            }
+            let (addr, len) = abstract_sockaddr(token);
+            // SAFETY: `addr` and `len` describe a valid `sockaddr_un` of length `len`.
+            let bound = unsafe { libc::bind(socket.as_raw_fd(), (&raw const addr).cast(), len) };
+            if bound == 0 {
+                return Ok(Self { token, _socket: socket });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EADDRINUSE) {
+                continue;
+            }
+            log::warn!("cladefsd: binding ublk owner claim socket: {err}");
+            return Err(errno_of(&err));
+        }
+        Err(Errno::EADDRINUSE)
+    }
+}
+
+/// Probes whether the daemon owning `token` still holds its abstract Unix socket bound.
+fn token_alive(token: u32) -> Result<bool, Errno> {
+    if token == 0 {
+        return Ok(false);
+    }
+    // SAFETY: Plain `socket(2)` syscall; fd is immediately wrapped in `OwnedFd`.
+    let raw = unsafe {
+        libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
+    };
+    if raw < 0 {
+        return Err(errno_of(&std::io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a freshly created, exclusively owned fd.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (addr, len) = abstract_sockaddr(token);
+    // SAFETY: `addr` and `len` describe a valid `sockaddr_un` of length `len`.
+    let connected = unsafe { libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) };
+    if connected == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ECONNREFUSED | libc::ENOENT) => Ok(false),
+        _ => Err(errno_of(&err)),
+    }
+}
+
+/// Liveness check for any cladefs ublk [`Owner`].
+fn owner_alive(owner: Owner) -> Result<bool, Errno> {
+    match owner {
+        Owner::Token(token) => token_alive(token),
+        Owner::LegacyPid(pid) => Ok(alive(pid)),
+    }
 }
 
 /// Linux's `include/uapi/linux/ublk_cmd.h`, as of 6.9: what this module uses of it.
@@ -149,6 +284,12 @@ mod sys {
 
     pub const F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
     pub const F_USER_COPY: u64 = 1 << 7;
+
+    /// `UBLK_S_DEV_DEAD` (0): device added but not yet started, or server exited/stopped.
+    #[cfg(test)]
+    pub const DEV_STATE_DEAD: u16 = 0;
+    /// `UBLK_S_DEV_LIVE` (1): device started and actively served by a live server process.
+    pub const DEV_STATE_LIVE: u16 = 1;
 
     pub const ATTR_READ_ONLY: u32 = 1 << 0;
     pub const PARAM_TYPE_BASIC: u32 = 1 << 0;
@@ -296,11 +437,32 @@ struct Serving {
 pub(crate) struct Ublk {
     probed: Probed,
     leftovers: Arc<Leftovers>,
+    /// Kernel-lifetime-bound owner claim (abstract Unix socket), acquired lazily before adding any
+    /// device so PID reuse can never hide an orphaned device (board 15966).
+    owner: Mutex<Option<OwnerClaim>>,
     /// The queues of the devices it started, while any holds them, plus the drain stop latch.
     serving: Mutex<Serving>,
 }
 
 impl Ublk {
+    /// Returns this daemon's instance owner token, lazily acquiring its abstract Unix socket
+    /// claim before adding any ublk device (board 15966).
+    fn ensure_owner(&self) -> Result<u32, Errno> {
+        let mut guard = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(claim) = guard.as_ref() {
+            return Ok(claim.token);
+        }
+        let claim = OwnerClaim::acquire()?;
+        let token = claim.token;
+        *guard = Some(claim);
+        Ok(token)
+    }
+
+    /// Returns this daemon's owner token if one has already been claimed.
+    fn owner_if_claimed(&self) -> Option<u32> {
+        self.owner.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|c| c.token)
+    }
+
     /// Registers `shared` with this backend, immediately stopping its reads if drain has already
     /// invoked [`Self::stop_reads`] (board 15972, board 16011).
     fn register(&self, shared: &Arc<Shared>) {
@@ -320,14 +482,15 @@ impl Ublk {
     fn sweep_on_kernel<K: Kernel>(
         &self,
         kernel: &K,
-        own: u32,
-        alive: impl Fn(u32) -> bool,
+        own: Option<u32>,
+        own_pid: u32,
+        is_alive: impl Fn(Owner) -> Result<bool, Errno>,
     ) -> Result<usize, Errno> {
         self.probed.reject_unsupported_release(kernel)?;
         if let Some(Err(errno)) = self.probed.known() {
             return Err(errno);
         }
-        let (res, async_unsupported) = sweep_on_with(kernel, own, alive);
+        let (res, async_unsupported) = sweep_on_with(kernel, own, own_pid, is_alive);
         // Record after `sweep_on_with` drops the control-device flock so `Probed`'s mutex is
         // never acquired under `exclusive` (opposite lock order to `Probed::check`; review 551
         // #3552).
@@ -345,8 +508,9 @@ impl mounted::Backend for Ublk {
     }
 
     fn sweep(&self) -> Result<usize, Errno> {
-        let control = Control::open(&self.leftovers)?;
-        self.sweep_on_kernel(&control, std::process::id(), alive)
+        let own = self.owner_if_claimed();
+        let control = Control::open(&self.leftovers, own)?;
+        self.sweep_on_kernel(&control, own, std::process::id(), owner_alive)
     }
 
     fn left(&self) -> bool {
@@ -358,7 +522,8 @@ impl mounted::Backend for Ublk {
         source: Arc<dyn Source>,
         starting: &Starting,
     ) -> Result<Box<dyn mounted::Device>, Errno> {
-        let control = Control::open(&self.leftovers)?;
+        let owner = self.ensure_owner()?;
+        let control = Control::open(&self.leftovers, Some(owner))?;
         self.probed.check(&control)?;
         let device = Device::start_on(&control, source, starting)?;
         self.register(&device.shared);
@@ -463,7 +628,7 @@ fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
         max_io_buf_bytes: MAX_IO_BYTES,
         dev_id: u32::MAX,
         flags: sys::F_CMD_IOCTL_ENCODE,
-        ublksrv_flags: owner_flags(std::process::id()),
+        ublksrv_flags: owner_flags(kernel.owner()),
         ..Default::default()
     };
     let id = {
@@ -527,6 +692,9 @@ impl Leftovers {
 trait Kernel {
     /// The devices given up undeleted ([`Leftovers`]).
     fn leftovers(&self) -> &Arc<Leftovers>;
+    /// This daemon's instance owner token stamped into `ublksrv_flags` when adding devices
+    /// (board 15966).
+    fn owner(&self) -> u32;
     /// The host's devices held for this daemon alone until what it returns drops ([`exclusive`]).
     fn exclusive(&self) -> Result<impl Sized + '_, Errno>;
     /// Adds a device, whose info `info` says, and returns its info as the kernel made it.
@@ -751,44 +919,151 @@ impl Drop for Exclusive<'_> {
 /// command that waits (`START_DEV`) holds for no other device's.
 mod control {
     use super::*;
+    use std::sync::LazyLock;
 
-    /// Sends the command `op` for `cmd` to `control`, its payload `payload` (what `cmd.addr`
-    /// points at, if anything), blocking until the kernel answered it: what it answered and the
-    /// payload, or its errno.
-    ///
-    /// The payload is the command's from its submission until its answer, however long the wait
-    /// for it and whatever interrupts it (a signal ends a wait without the answer, hotbed review
-    /// 500 #3130): the kernel writes it until then. Should the wait fail otherwise, which leaves
-    /// the command the kernel's still, a payload lent and its ring are kept for good, never freed
-    /// under it; a command lent none has its ring closed, which cancels it, as nothing of this
-    /// process's is the kernel's for it (hotbed review 507 #3206).
-    pub(super) fn command(
-        control: &File,
-        op: u32,
-        mut cmd: sys::CtrlCmd,
-        mut payload: Vec<u8>,
-    ) -> Result<(i32, Vec<u8>), Errno> {
-        let mut ring =
-            IoUring::<squeue::Entry128, cqueue::Entry>::builder().build(1).map_err(|err| {
-                log::warn!("cladefsd: a ublk control ring: {err}");
-                errno_of(&err)
-            })?;
-        let lent = !payload.is_empty();
-        if lent {
-            cmd.len = u16::try_from(payload.len()).map_err(|_| Errno::EINVAL)?;
-            cmd.addr = payload.as_mut_ptr() as u64;
+    /// Hard bound on parked payload-bearing control rings awaiting late kernel completion after a
+    /// non-retried `io_uring_enter` error (board 15970).
+    pub(super) const MAX_ABANDONED: usize = 16;
+
+    /// Minimal ring abstraction so `run_on_ring` and bounded ring reclamation can be unit-tested
+    /// deterministically without `/dev/ublk-control` (board 15970).
+    pub(super) trait ControlRing: Send + 'static {
+        fn next_cqe(&mut self) -> Option<i32>;
+        fn sq_pending(&mut self) -> usize;
+        fn submit_and_wait(&mut self, want: usize) -> std::io::Result<usize>;
+    }
+
+    impl ControlRing for IoUring<squeue::Entry128, cqueue::Entry> {
+        fn next_cqe(&mut self) -> Option<i32> {
+            self.completion().next().map(|cqe| cqe.result())
         }
-        let mut bytes = [0u8; 80];
-        bytes[..size_of::<sys::CtrlCmd>()].copy_from_slice(cmd.as_bytes());
-        let entry = opcode::UringCmd80::new(types::Fd(control.as_raw_fd()), op).cmd(bytes).build();
-        // SAFETY: What the command points at, `payload`'s heap, outlives it: this returns it only
-        // once it is answered, or keeps it for good.
-        unsafe { ring.submission().push(&entry) }.map_err(|_| Errno::EIO)?;
+
+        fn sq_pending(&mut self) -> usize {
+            self.submission().len()
+        }
+
+        fn submit_and_wait(&mut self, want: usize) -> std::io::Result<usize> {
+            IoUring::submit_and_wait(self, want)
+        }
+    }
+
+    struct AbandonedCmd {
+        ring: Box<dyn ControlRing>,
+        _payload: Box<[u8]>,
+        op: u32,
+    }
+
+    #[derive(Default)]
+    struct AbandonedState {
+        parked: Vec<AbandonedCmd>,
+        in_flight_lent: usize,
+    }
+
+    /// Bounded owner for payload-bearing control rings whose `io_uring_enter` failed after the
+    /// kernel already consumed the SQE: keeps each ring and its pinned payload alive until a
+    /// non-blocking poll observes the CQE, then drops both to reclaim the fd, mmaps, and buffer
+    /// (board 15970).
+    #[derive(Default)]
+    pub(super) struct AbandonedRings(Mutex<AbandonedState>);
+
+    pub(super) struct LentPermit<'a> {
+        rings: &'a AbandonedRings,
+        active: bool,
+    }
+
+    impl Drop for LentPermit<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let mut state = self.rings.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.in_flight_lent = state.in_flight_lent.saturating_sub(1);
+            }
+        }
+    }
+
+    impl AbandonedRings {
+        fn reap_locked(state: &mut AbandonedState) -> usize {
+            state.parked.retain_mut(|entry| {
+                if entry.ring.next_cqe().is_some() {
+                    log::info!(
+                        "cladefsd: reclaimed previously parked ublk control ring for op {:#x}",
+                        entry.op
+                    );
+                    return false;
+                }
+                let _ = entry.ring.submit_and_wait(0);
+                let done = entry.ring.next_cqe().is_some();
+                if done {
+                    log::info!(
+                        "cladefsd: reclaimed previously parked ublk control ring for op {:#x}",
+                        entry.op
+                    );
+                }
+                !done
+            });
+            state.parked.len()
+        }
+
+        /// Reaps any parked rings whose commands have now completed; returns remaining count.
+        pub(super) fn reap(&self) -> usize {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::reap_locked(&mut state)
+        }
+
+        /// Reaps completed parked rings and reserves a bounded slot for a payload-bearing command
+        /// when any prior ring is parked (returning `EBUSY` once `MAX_ABANDONED` is reached).
+        pub(super) fn acquire_lent(&self) -> Result<LentPermit<'_>, Errno> {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::reap_locked(&mut state);
+            if state.parked.len() >= MAX_ABANDONED
+                || (!state.parked.is_empty()
+                    && state.parked.len() + state.in_flight_lent >= MAX_ABANDONED)
+            {
+                return Err(Errno::EBUSY);
+            }
+            state.in_flight_lent += 1;
+            Ok(LentPermit { rings: self, active: true })
+        }
+
+        fn park(
+            &self,
+            mut permit: Option<LentPermit<'_>>,
+            ring: Box<dyn ControlRing>,
+            payload: Box<[u8]>,
+            op: u32,
+        ) {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(p) = permit.as_mut()
+                && p.active
+            {
+                p.active = false;
+                state.in_flight_lent = state.in_flight_lent.saturating_sub(1);
+            }
+            state.parked.push(AbandonedCmd { ring, _payload: payload, op });
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).parked.len()
+        }
+    }
+
+    static ABANDONED: LazyLock<AbandonedRings> = LazyLock::new(AbandonedRings::default);
+
+    /// Submits and waits on `ring` for `op`, reclaiming or bounding ownership of `payload` and
+    /// `ring` if `submit_and_wait` fails with a non-retried error (board 15970).
+    pub(super) fn run_on_ring<R: ControlRing>(
+        abandoned: &AbandonedRings,
+        permit: Option<LentPermit<'_>>,
+        mut ring: R,
+        op: u32,
+        payload: Box<[u8]>,
+    ) -> Result<(i32, Vec<u8>), Errno> {
+        let lent = !payload.is_empty();
         loop {
-            if let Some(answered) = ring.completion().next() {
-                return match answered.result() {
-                    ..0 => Err(Errno::from_raw(answered.result().saturating_neg())),
-                    answered => Ok((answered, payload)),
+            if let Some(result) = ring.next_cqe() {
+                return match result {
+                    ..0 => Err(Errno::from_raw(result.saturating_neg())),
+                    answered => Ok((answered, payload.into_vec())),
                 };
             }
             match ring.submit_and_wait(1) {
@@ -800,12 +1075,31 @@ mod control {
                         Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
                     ) => {}
                 Err(err) if lent => {
+                    // Check whether the kernel already posted the CQE despite returning an error
+                    // from `io_uring_enter`.
+                    if let Some(result) = ring.next_cqe() {
+                        return match result {
+                            ..0 => Err(Errno::from_raw(result.saturating_neg())),
+                            answered => Ok((answered, payload.into_vec())),
+                        };
+                    }
+                    // If the SQE is still pending in the submission queue, the kernel never
+                    // consumed it and never borrowed `payload`: release both ring and payload now.
+                    if ring.sq_pending() > 0 {
+                        log::error!(
+                            "cladefsd: a ublk control command {op:#x}: {err}: unsubmitted, \
+                             releasing ring and payload"
+                        );
+                        return Err(errno_of(&err));
+                    }
+                    // The SQE was consumed and no CQE is ready yet: park bounded ownership so
+                    // `payload` stays pinned until the kernel completes it and `reap()` drops
+                    // both ring and payload safely (board 15970).
                     log::error!(
-                        "cladefsd: a ublk control command {op:#x}: {err}: its payload kept for \
-                         good, the kernel's still"
+                        "cladefsd: a ublk control command {op:#x}: {err}: parking ring and \
+                         payload until completion"
                     );
-                    std::mem::forget(payload);
-                    std::mem::forget(ring);
+                    abandoned.park(permit, Box::new(ring), payload, op);
                     return Err(errno_of(&err));
                 }
                 // Nothing of this process's is the kernel's for it: its ring closes, which
@@ -818,6 +1112,54 @@ mod control {
         }
     }
 
+    /// Sends the command `op` for `cmd` to `control`, its payload `payload` (what `cmd.addr`
+    /// points at, if anything), blocking until the kernel answered it: what it answered and the
+    /// payload, or its errno.
+    ///
+    /// The payload is the command's from its submission until its answer, however long the wait
+    /// for it and whatever interrupts it (a signal ends a wait without the answer, hotbed review
+    /// 500 #3130): the kernel writes it until then. If `io_uring_enter` fails before the kernel
+    /// consumes the SQE, both ring and payload are dropped immediately; if the SQE was already
+    /// consumed, bounded ownership is parked in [`ABANDONED`] and reclaimed as soon as its CQE
+    /// arrives (board 15970). A command with no payload closes its ring directly (review 507
+    /// #3206).
+    pub(super) fn command(
+        control: &File,
+        op: u32,
+        mut cmd: sys::CtrlCmd,
+        payload: Vec<u8>,
+    ) -> Result<(i32, Vec<u8>), Errno> {
+        let lent = !payload.is_empty();
+        let permit = if lent {
+            Some(ABANDONED.acquire_lent().inspect_err(|_| {
+                log::error!(
+                    "cladefsd: ublk control command {op:#x} refused: {MAX_ABANDONED} prior \
+                     payload-bearing control rings still awaiting kernel completion"
+                );
+            })?)
+        } else {
+            ABANDONED.reap();
+            None
+        };
+        let mut payload = payload.into_boxed_slice();
+        if lent {
+            cmd.len = u16::try_from(payload.len()).map_err(|_| Errno::EINVAL)?;
+            cmd.addr = payload.as_mut_ptr() as u64;
+        }
+        let mut ring =
+            IoUring::<squeue::Entry128, cqueue::Entry>::builder().build(1).map_err(|err| {
+                log::warn!("cladefsd: a ublk control ring: {err}");
+                errno_of(&err)
+            })?;
+        let mut bytes = [0u8; 80];
+        bytes[..size_of::<sys::CtrlCmd>()].copy_from_slice(cmd.as_bytes());
+        let entry = opcode::UringCmd80::new(types::Fd(control.as_raw_fd()), op).cmd(bytes).build();
+        // SAFETY: `payload` is a boxed slice whose heap allocation never moves; `run_on_ring`
+        // keeps it alive until the kernel's CQE is observed (inline or via `ABANDONED`).
+        unsafe { ring.submission().push(&entry) }.map_err(|_| Errno::EIO)?;
+        run_on_ring(&ABANDONED, permit, ring, op, payload)
+    }
+
     /// A command of the device `id` with nothing beside it.
     pub(super) fn of(id: u32) -> sys::CtrlCmd {
         sys::CtrlCmd { dev_id: id, queue_id: u16::MAX, ..Default::default() }
@@ -828,12 +1170,13 @@ mod control {
 struct Control {
     file: File,
     leftovers: Arc<Leftovers>,
+    owner: Option<u32>,
 }
 
 impl Control {
     /// The host's ublk control device, open: `ENOTSUP` if the host has none. What it gives up
     /// undeleted goes to `leftovers`.
-    fn open(leftovers: &Arc<Leftovers>) -> Result<Self, Errno> {
+    fn open(leftovers: &Arc<Leftovers>, owner: Option<u32>) -> Result<Self, Errno> {
         // The real host's control device, outside the simulation.
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -850,7 +1193,7 @@ impl Control {
                 errno_of(&err)
             }
         })?;
-        Ok(Self { file, leftovers: Arc::clone(leftovers) })
+        Ok(Self { file, leftovers: Arc::clone(leftovers), owner })
     }
 
     /// Sends the command `op` of the device `id`, with no payload.
@@ -862,6 +1205,10 @@ impl Control {
 impl Kernel for Control {
     fn leftovers(&self) -> &Arc<Leftovers> {
         &self.leftovers
+    }
+
+    fn owner(&self) -> u32 {
+        self.owner.expect("ublk owner token must be claimed before adding a device")
     }
 
     fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
@@ -1063,7 +1410,7 @@ impl Device {
             max_io_buf_bytes: MAX_IO_BYTES,
             dev_id: u32::MAX,
             flags: sys::F_CMD_IOCTL_ENCODE | sys::F_USER_COPY,
-            ublksrv_flags: owner_flags(std::process::id()),
+            ublksrv_flags: owner_flags(kernel.owner()),
             ..Default::default()
         };
         let info = {
@@ -1249,7 +1596,7 @@ impl mounted::Device for Device {
     }
 
     fn detach(&mut self, force: bool) -> Result<(), Errno> {
-        let control = Control::open(&self.leftovers)?;
+        let control = Control::open(&self.leftovers, None)?;
         self.detach_on(&control, force)
     }
 }
@@ -1740,8 +2087,13 @@ impl Drop for Queue {
 /// deleted; `Err` if any it found couldn't be looked at or deleted, after trying every other.
 /// Blocks: called on a blocking thread.
 #[cfg(test)]
-fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Result<usize, Errno> {
-    sweep_on_with(kernel, own, alive).0
+fn sweep_on<K: Kernel>(
+    kernel: &K,
+    own: Option<u32>,
+    own_pid: u32,
+    is_alive: impl Fn(Owner) -> Result<bool, Errno>,
+) -> Result<usize, Errno> {
+    sweep_on_with(kernel, own, own_pid, is_alive).0
 }
 
 /// Sweeps leftovers and orphans under `kernel.exclusive()`, returning both the sweep result and
@@ -1751,8 +2103,9 @@ fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Res
 /// #3552).
 fn sweep_on_with<K: Kernel>(
     kernel: &K,
-    own: u32,
-    alive: impl Fn(u32) -> bool,
+    own: Option<u32>,
+    own_pid: u32,
+    is_alive: impl Fn(Owner) -> Result<bool, Errno>,
 ) -> (Result<usize, Errno>, bool) {
     let _exclusive = match kernel.exclusive() {
         Ok(exclusive) => exclusive,
@@ -1761,18 +2114,20 @@ fn sweep_on_with<K: Kernel>(
     let (mut swept, mut failed, mut async_unsupported) = (0, None, false);
     for id in kernel.leftovers().ids() {
         match inspect(kernel, id) {
-            Ok(info) if owner_of(info.ublksrv_flags) == Some(own) => match remove(kernel, id) {
-                Ok(()) => {
-                    kernel.leftovers().remove(id);
-                    swept += 1;
-                }
-                Err(errno) => {
-                    if errno == Errno::ENOTSUP {
-                        async_unsupported = true;
+            Ok(info) if own.is_some() && owner_of(info.ublksrv_flags) == own.map(Owner::Token) => {
+                match remove(kernel, id) {
+                    Ok(()) => {
+                        kernel.leftovers().remove(id);
+                        swept += 1;
                     }
-                    failed.get_or_insert(errno);
+                    Err(errno) => {
+                        if errno == Errno::ENOTSUP {
+                            async_unsupported = true;
+                        }
+                        failed.get_or_insert(errno);
+                    }
                 }
-            },
+            }
             // Deleted since it was left, its ID another's now, or none's.
             Ok(_) => kernel.leftovers().remove(id),
             Err(errno) if gone(errno) => kernel.leftovers().remove(id),
@@ -1796,8 +2151,16 @@ fn sweep_on_with<K: Kernel>(
                 continue;
             }
         };
-        let Some(owner) = orphaned(info.ublksrv_flags, &alive) else { continue };
-        log::warn!("cladefsd: deleting ublk device {id}, left by process {owner} gone");
+        let owner = match orphaned(&info, own, own_pid, &is_alive) {
+            Ok(Some(owner)) => owner,
+            Ok(None) => continue,
+            Err(errno) => {
+                log::warn!("cladefsd: checking ublk device {id}'s owner: {errno}");
+                failed.get_or_insert(errno);
+                continue;
+            }
+        };
+        log::warn!("cladefsd: deleting ublk device {id}, left by {owner:?} gone");
         match remove(kernel, id) {
             Ok(()) => swept += 1,
             Err(errno) => {

@@ -1412,3 +1412,99 @@ fn scoped_set_peers_filters_by_site_and_blocks_legacy_events_clobber() {
     let overlong_err = super::check_site(&"z".repeat(4096)).unwrap_err();
     assert!(overlong_err.len() < 128, "error echoed unbounded site: {overlong_err}");
 }
+
+/// Board 15981: `Drained` keeps `peers_work` active until hyper finishes polling the response
+/// `Body`, and `ActivityTrackedIo` refreshes `TransportActivity` on forward I/O so active HTTP/2
+/// response flushes cannot be cut off mid-body by the idle transport drain grace.
+#[cfg(not(madsim))]
+#[test]
+fn drain_keeps_work_until_body_polled_and_tracks_transport_activity() {
+    use http_body::Body as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        struct OneChunkBody(Option<tonic::codegen::Bytes>);
+        impl http_body::Body for OneChunkBody {
+            type Data = tonic::codegen::Bytes;
+            type Error = Status;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                std::task::Poll::Ready(self.0.take().map(|b| Ok(http_body::Frame::data(b))))
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.0.is_none()
+            }
+        }
+
+        let daemon = Daemon::new();
+        let guard = daemon.peers_work.begin(&daemon).expect("not draining yet");
+        assert_eq!(daemon.peers_work.count(), 1);
+        let payload = tonic::body::Body::new(OneChunkBody(Some(
+            tonic::codegen::Bytes::from_static(b"part-bytes"),
+        )));
+        let body = <tonic::body::Body as crate::control::HoldBody>::hold_doing(payload, guard);
+        // Work remains tracked while the non-empty response body is alive and unpolled.
+        assert_eq!(daemon.peers_work.count(), 1);
+        {
+            let mut pinned = std::pin::pin!(body);
+            let first = std::future::poll_fn(|cx| pinned.as_mut().poll_frame(cx)).await;
+            assert!(first.is_some());
+            assert_eq!(daemon.peers_work.count(), 1, "guard held until body completes and drops");
+            assert!(std::future::poll_fn(|cx| pinned.as_mut().poll_frame(cx)).await.is_none());
+        }
+        assert_eq!(daemon.peers_work.count(), 0);
+
+        let activity = Arc::new(super::TransportActivity::new());
+        let (client, server) = tokio::io::duplex(64);
+        let mut tracked = super::ActivityTrackedIo {
+            inner: server,
+            activity: Arc::clone(&activity),
+            daemon: Arc::clone(&daemon),
+            shutdown_sent: false,
+        };
+        let mut peer = client;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(activity.idle_for() >= Duration::from_millis(30));
+
+        // Writing bytes resets idle_for.
+        tracked.write_all(b"hello").await.unwrap();
+        assert!(activity.idle_for() < Duration::from_millis(30));
+        let mut buf = [0u8; 5];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(activity.idle_for() >= Duration::from_millis(30));
+        // Reading bytes also resets idle_for.
+        peer.write_all(b"world").await.unwrap();
+        tracked.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"world");
+        assert!(activity.idle_for() < Duration::from_millis(30));
+
+        // During drain, `poll_shutdown` sends EOF to the peer and lingers draining incoming peer
+        // bytes (e.g. HTTP/2 WINDOW_UPDATE) until the peer closes its half, preventing a Linux
+        // TCP RST from aborting unread response bytes (board 15981).
+        daemon.draining.send_replace(true);
+        let mut shutdown_fut = std::pin::pin!(tracked.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut shutdown_fut).await.is_err(),
+            "poll_shutdown must linger while peer half is still open during drain"
+        );
+        peer.write_all(b"window-update").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut shutdown_fut).await.is_err(),
+            "poll_shutdown must drain incoming peer bytes without closing early"
+        );
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(1), shutdown_fut)
+            .await
+            .expect("poll_shutdown must finish once peer sends EOF")
+            .unwrap();
+    });
+}

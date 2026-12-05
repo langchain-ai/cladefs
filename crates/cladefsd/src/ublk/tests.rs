@@ -84,11 +84,21 @@ impl Scripted {
         let info = sys::DevInfo { dev_id: id, ublksrv_flags, ..Default::default() };
         self.devices.lock().unwrap().insert(id, info);
     }
+
+    /// Holds a device `id` with explicit kernel `state` (`DEV_STATE_DEAD` / `DEV_STATE_LIVE`).
+    fn hold_with_state(&self, id: u32, ublksrv_flags: u64, state: u16) {
+        let info = sys::DevInfo { dev_id: id, ublksrv_flags, state, ..Default::default() };
+        self.devices.lock().unwrap().insert(id, info);
+    }
 }
 
 impl Kernel for Scripted {
     fn leftovers(&self) -> &Arc<Leftovers> {
         &self.leftovers
+    }
+
+    fn owner(&self) -> u32 {
+        std::process::id()
     }
 
     fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
@@ -209,18 +219,47 @@ fn on_runtime<R>(f: impl FnOnce() -> R) -> R {
 /// for a daemon gone's while that daemon is alive, nor another server's device taken for one.
 #[test]
 fn only_devices_of_daemons_gone_are_orphans() {
-    let alive_pids = [1, 4242, u32::MAX];
-    let alive = |pid: u32| alive_pids.contains(&pid);
-    for pid in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
-        let flags = owner_flags(pid);
-        assert_eq!(owner_of(flags), Some(pid), "{pid}'s flags {flags:#x}");
-        assert_eq!(orphaned(flags, alive), (!alive(pid)).then_some(pid), "{pid}");
+    let alive_ids = [1, 4242, u32::MAX];
+    let is_alive = |owner: Owner| {
+        let id = match owner {
+            Owner::Token(t) | Owner::LegacyPid(t) => t,
+        };
+        Ok(alive_ids.contains(&id))
+    };
+    for id in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
+        let flags = owner_flags(id);
+        assert_eq!(owner_of(flags), Some(Owner::Token(id)), "{id}'s flags {flags:#x}");
+        let dead_info =
+            sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_DEAD, ..Default::default() };
+        assert_eq!(
+            orphaned(&dead_info, None, 0, is_alive),
+            Ok((!alive_ids.contains(&id)).then_some(Owner::Token(id))),
+            "{id}"
+        );
+        let live_info =
+            sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_LIVE, ..Default::default() };
+        assert_eq!(orphaned(&live_info, None, 0, |_| Ok(false)), Ok(None), "live device {id}");
+
+        let legacy = legacy_owner_flags(id);
+        assert_eq!(owner_of(legacy), Some(Owner::LegacyPid(id)), "legacy {id}'s flags {legacy:#x}");
+        let legacy_dead = sys::DevInfo {
+            ublksrv_flags: legacy,
+            state: sys::DEV_STATE_DEAD,
+            ..Default::default()
+        };
+        assert_eq!(
+            orphaned(&legacy_dead, None, 0, is_alive),
+            Ok((!alive_ids.contains(&id)).then_some(Owner::LegacyPid(id))),
+            "legacy {id}"
+        );
     }
     // Other servers' flags, cladefs's of before among them: never a daemon gone's.
     for flags in [0, 1, u64::MAX, u64::from_le_bytes(*b"CLADEUBL"), u64::from(u32::MAX)] {
-        assert_eq!(orphaned(flags, |_| false), None, "{flags:#x}");
+        let info = sys::DevInfo { ublksrv_flags: flags, ..Default::default() };
+        assert_eq!(orphaned(&info, None, 0, |_| Ok(false)), Ok(None), "{flags:#x}");
     }
-    assert_eq!(orphaned((OWNER_TAG + 1) << 32, |_| false), None);
+    let unknown = sys::DevInfo { ublksrv_flags: (OWNER_TAG + 1) << 32, ..Default::default() };
+    assert_eq!(orphaned(&unknown, None, 0, |_| Ok(false)), Ok(None));
 }
 
 /// This process is alive; one never started (0), and pids past the kernel's, are not.
@@ -379,7 +418,7 @@ fn a_start_undone_undeleted_leaves_its_device_to_the_sweeps() {
     // Left, then deleted as it was, its ID another daemon's now: let be.
     kernel.leftovers.insert(9);
     kernel.hold(9, owner_flags(own + 1));
-    assert_eq!(sweep_on(&kernel, own, |_| true), Ok(1));
+    assert_eq!(sweep_on(&kernel, Some(own), own, |_| Ok(true)), Ok(1));
     assert_eq!(
         kernel.asked(),
         ["exclusive 0", "info2 7", "stop 7", "delete_async 7", "info2 9", "devices 0", "info2 9"]
@@ -396,7 +435,10 @@ fn a_start_undone_undeleted_leaves_its_device_to_the_sweeps() {
 fn the_sweep_asks_with_the_character_devices_path() {
     let kernel = Scripted::default();
     kernel.hold(3, 0);
-    assert_eq!(sweep_on(&kernel, std::process::id(), |_| false), Ok(0));
+    assert_eq!(
+        sweep_on(&kernel, Some(std::process::id()), std::process::id(), |_| Ok(false)),
+        Ok(0)
+    );
     assert_eq!(kernel.asked(), ["exclusive 0", "devices 0", "info2 3"]);
 
     for errno in [Errno::from_raw(sys::ENOTSUPP), Errno::ENOTSUP, Errno::EINVAL, Errno::ENOENT] {
@@ -410,7 +452,10 @@ fn the_sweep_asks_with_the_character_devices_path() {
 
     // A daemon gone's, found so: deleted.
     kernel.hold(4, owner_flags(4242));
-    assert_eq!(sweep_on(&kernel, std::process::id(), |_| false), Ok(1));
+    assert_eq!(
+        sweep_on(&kernel, Some(std::process::id()), std::process::id(), |_| Ok(false)),
+        Ok(1)
+    );
     assert_eq!(
         kernel.asked(),
         ["exclusive 0", "devices 0", "info2 3", "info2 4", "stop 4", "delete_async 4"]
@@ -455,7 +500,10 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
     assert_eq!(kernel.asked(), ["exclusive 0", "add 8"]);
 
     // Sweeping issues no ADD_DEV, reclaims the orphan slot, and unblocks probing.
-    assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Ok(1));
+    assert_eq!(
+        ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+        Ok(1)
+    );
     assert_eq!(kernel.asked(), ["exclusive 0", "devices 0", "info2 0", "stop 0", "delete_async 0"]);
     assert_eq!(kernel.device(0).err(), Some(Errno::ENODEV));
 
@@ -469,7 +517,9 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         old_kernel.hold(0, owner_flags(dead));
         let old_ublk = Ublk::default();
         assert_eq!(
-            old_ublk.sweep_on_kernel(&old_kernel, own, |pid| pid == own),
+            old_ublk.sweep_on_kernel(&old_kernel, Some(own), own, |owner| {
+                Ok(owner == Owner::Token(own))
+            }),
             Err(Errno::ENOTSUP)
         );
         assert_eq!(old_kernel.asked(), Vec::<String>::new());
@@ -483,7 +533,10 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         kernel.hold(0, owner_flags(dead));
         kernel.fail("delete_async", [refusal]);
         let ublk = Ublk::default();
-        assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Err(Errno::ENOTSUP));
+        assert_eq!(
+            ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+            Err(Errno::ENOTSUP)
+        );
         assert_eq!(
             kernel.asked(),
             ["exclusive 0", "devices 0", "info2 0", "stop 0", "delete_async 0"]
@@ -502,7 +555,10 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         kernel.fail("info2", [Errno::EACCES]);
         kernel.fail("delete_async", [refusal]);
         let ublk = Ublk::default();
-        assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Err(Errno::EACCES));
+        assert_eq!(
+            ublk.sweep_on_kernel(&kernel, Some(own), own, |owner| Ok(owner == Owner::Token(own))),
+            Err(Errno::EACCES)
+        );
         assert_eq!(
             kernel.asked(),
             ["exclusive 0", "devices 0", "info2 0", "info2 1", "stop 1", "delete_async 1"]
@@ -557,7 +613,7 @@ fn reusing_a_leftover_device_id_is_not_deleted_by_sweep() {
     // Simulate the live device 7 staying attached after `add` cleared it from `leftovers`, and
     // verify `sweep_on` does not touch it.
     kernel.hold(7, owner_flags(own));
-    assert_eq!(sweep_on(&kernel, own, |_| true), Ok(0));
+    assert_eq!(sweep_on(&kernel, Some(own), own, |_| Ok(true)), Ok(0));
     assert!(kernel.device(7).is_ok(), "live device reusing ID 7 must not be deleted by sweep");
 
     // `probe` must also clear a reused leftover ID on `add`.
@@ -780,4 +836,203 @@ fn user_copy_unsupported_cleans_up_and_io_buf_offsets_are_valid() {
         }
         prev = Some(off);
     }
+}
+
+/// Board 15966: owner liveness is proven by a kernel-lifetime-bound abstract Unix socket token,
+/// so dropping the previous daemon's claim (even while the same PID stays alive — simulating PID
+/// reuse) immediately allows the sweeper to delete its dead device, while live devices and live
+/// owner claims are preserved and transient probe errors fail the sweep cleanly.
+#[test]
+fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
+    let claim_old = OwnerClaim::acquire().unwrap();
+    let old_token = claim_old.token;
+    assert_eq!(token_alive(old_token), Ok(true));
+
+    let claim_new = OwnerClaim::acquire().unwrap();
+    let new_token = claim_new.token;
+    assert_ne!(old_token, new_token);
+    assert_eq!(token_alive(new_token), Ok(true));
+
+    // Drop `claim_old` while the current process (`std::process::id()`) remains alive: this is
+    // identical to an old daemon dying and its PID being reused by a live process.
+    drop(claim_old);
+    assert_eq!(token_alive(old_token), Ok(false));
+    assert_eq!(token_alive(new_token), Ok(true));
+
+    let kernel = Scripted::default();
+    // Device 1: dead daemon's orphan (`DEV_STATE_DEAD`, dropped token).
+    kernel.hold_with_state(1, owner_flags(old_token), sys::DEV_STATE_DEAD);
+    // Device 2: live daemon mid-creation (`DEV_STATE_DEAD`, live token).
+    kernel.hold_with_state(2, owner_flags(new_token), sys::DEV_STATE_DEAD);
+    // Device 3: kernel reports `DEV_STATE_LIVE` — must never be swept even with dead token.
+    kernel.hold_with_state(3, owner_flags(old_token), sys::DEV_STATE_LIVE);
+
+    // Sweeping from a brand-new daemon (different token, same live PID) deletes ONLY device 1.
+    let claim_sweeper = OwnerClaim::acquire().unwrap();
+    assert_eq!(
+        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), owner_alive),
+        Ok(1)
+    );
+    assert_eq!(kernel.device(1).err(), Some(Errno::ENODEV), "dead daemon orphan must be swept");
+    assert!(kernel.device(2).is_ok(), "live daemon's in-progress device must stay");
+    assert!(kernel.device(3).is_ok(), "DEV_STATE_LIVE device must stay");
+
+    // Transient error checking owner liveness must fail the sweep rather than deleting or
+    // reporting success.
+    kernel.hold_with_state(4, owner_flags(old_token), sys::DEV_STATE_DEAD);
+    assert_eq!(
+        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), |_| Err(Errno::EMFILE)),
+        Err(Errno::EMFILE)
+    );
+    assert!(kernel.device(4).is_ok(), "device must not be deleted on transient liveness error");
+}
+
+/// Board 15970: payload-bearing control commands drop their ring and payload immediately when
+/// `io_uring_enter` fails before consuming the SQE, park bounded ownership and reclaim both once
+/// the CQE arrives if the SQE was already consumed, return immediately if the CQE is already
+/// ready, and refuse new payload-bearing commands with `EBUSY` once `MAX_ABANDONED` are parked.
+#[test]
+fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeRingState {
+        sq_pending: usize,
+        cqe: Option<i32>,
+        enter_err: Option<i32>,
+        consume_sq_on_err: bool,
+        deliver_cqe_on_err: Option<i32>,
+    }
+
+    struct FakeControlRing {
+        state: Arc<Mutex<FakeRingState>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakeControlRing {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl control::ControlRing for FakeControlRing {
+        fn next_cqe(&mut self) -> Option<i32> {
+            self.state.lock().unwrap().cqe.take()
+        }
+
+        fn sq_pending(&mut self) -> usize {
+            self.state.lock().unwrap().sq_pending
+        }
+
+        fn submit_and_wait(&mut self, want: usize) -> std::io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            if want == 0 {
+                return Ok(0);
+            }
+            if let Some(raw) = st.enter_err.take() {
+                if st.consume_sq_on_err {
+                    st.sq_pending = 0;
+                }
+                if let Some(cqe) = st.deliver_cqe_on_err.take() {
+                    st.cqe = Some(cqe);
+                }
+                return Err(std::io::Error::from_raw_os_error(raw));
+            }
+            st.sq_pending = 0;
+            Ok(1)
+        }
+    }
+
+    let abandoned = control::AbandonedRings::default();
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    // 1. Unsubmitted `EIO` (`sq_pending == 1`): ring and payload drop immediately, 0 parked.
+    for _ in 0..32 {
+        let permit = abandoned.acquire_lent().unwrap();
+        let ring = FakeControlRing {
+            state: Arc::new(Mutex::new(FakeRingState {
+                sq_pending: 1,
+                cqe: None,
+                enter_err: Some(libc::EIO),
+                consume_sq_on_err: false,
+                deliver_cqe_on_err: None,
+            })),
+            drops: Arc::clone(&drops),
+        };
+        let res = control::run_on_ring(
+            &abandoned,
+            Some(permit),
+            ring,
+            sys::U_CMD_GET_DEV_INFO2,
+            vec![0u8; 64].into_boxed_slice(),
+        );
+        assert_eq!(res, Err(Errno::EIO));
+    }
+    assert_eq!(abandoned.len(), 0, "unsubmitted enter errors must not park rings");
+    assert_eq!(drops.load(Ordering::SeqCst), 32, "every unsubmitted ring must drop immediately");
+
+    // 2. `EIO` after kernel already posted CQE: returns CQE answer and drops ring immediately.
+    let permit = abandoned.acquire_lent().unwrap();
+    let ring = FakeControlRing {
+        state: Arc::new(Mutex::new(FakeRingState {
+            sq_pending: 1,
+            cqe: None,
+            enter_err: Some(libc::EIO),
+            consume_sq_on_err: true,
+            deliver_cqe_on_err: Some(0),
+        })),
+        drops: Arc::clone(&drops),
+    };
+    let res = control::run_on_ring(
+        &abandoned,
+        Some(permit),
+        ring,
+        sys::U_CMD_GET_DEV_INFO2,
+        vec![7u8; 16].into_boxed_slice(),
+    );
+    assert_eq!(res, Ok((0, vec![7u8; 16])));
+    assert_eq!(abandoned.len(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 33);
+
+    // 3. `EIO` after SQE consumed with no CQE yet: parked until CQE arrives, then reaped.
+    let mut parked_states = Vec::new();
+    for _ in 0..control::MAX_ABANDONED {
+        let permit = abandoned.acquire_lent().unwrap();
+        let state = Arc::new(Mutex::new(FakeRingState {
+            sq_pending: 1,
+            cqe: None,
+            enter_err: Some(libc::EIO),
+            consume_sq_on_err: true,
+            deliver_cqe_on_err: None,
+        }));
+        parked_states.push(Arc::clone(&state));
+        let ring = FakeControlRing { state, drops: Arc::clone(&drops) };
+        let res = control::run_on_ring(
+            &abandoned,
+            Some(permit),
+            ring,
+            sys::U_CMD_ADD_DEV,
+            vec![0u8; 64].into_boxed_slice(),
+        );
+        assert_eq!(res, Err(Errno::EIO));
+    }
+    assert_eq!(abandoned.len(), control::MAX_ABANDONED);
+    assert_eq!(drops.load(Ordering::SeqCst), 33, "parked rings must stay alive until CQE arrives");
+
+    // Bound reached: further payload-bearing commands fail fast with `EBUSY`.
+    assert_eq!(abandoned.acquire_lent().err(), Some(Errno::EBUSY));
+
+    // Once the kernel completes one parked command, `acquire_lent` reaps it and frees the slot.
+    parked_states[0].lock().unwrap().cqe = Some(0);
+    let reclaimed_permit = abandoned.acquire_lent().unwrap();
+    assert_eq!(abandoned.len(), control::MAX_ABANDONED - 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 34);
+    drop(reclaimed_permit);
+
+    // Completing all remaining parked commands reclaims every ring.
+    for st in &parked_states[1..] {
+        st.lock().unwrap().cqe = Some(-libc::ECANCELED);
+    }
+    assert_eq!(abandoned.reap(), 0);
+    assert_eq!(abandoned.len(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 33 + control::MAX_ABANDONED);
 }

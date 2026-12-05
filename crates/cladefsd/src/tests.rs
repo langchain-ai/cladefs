@@ -11009,36 +11009,50 @@ fn flush_behind_must_survive_transient_flush_error() {
 
     // Confirm `flush_behind` is alive and taking periodic turns before injecting EMFILE.
     let turns_initial = open_cell.flush_turns();
-    let start = std::time::Instant::now();
-    while open_cell.flush_turns() == turns_initial
-        && start.elapsed() < std::time::Duration::from_secs(1)
-    {
+    while open_cell.flush_turns() == turns_initial {
+        assert!(!open_cell.flush_behind_exited(), "flush_behind exited before EMFILE");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(open_cell.flush_turns() > turns_initial, "flush_behind must be active before EMFILE");
 
     // Write the extent before exhausting FDs so the raw segment file is already open; then exhaust
-    // FDs transiently before ordering the commit so `commit_ordered` succeeds in memory while the
-    // next `flush_behind` turn hits EMFILE opening the segment log / syncing dirs (a transient
+    // FDs transiently before ordering the commit so `commit_ordered` succeeds in memory while
+    // `flush_behind` hits real EMFILE errors opening the segment log / syncing dirs (a transient
     // error per board 15015 that leaves `open_cell` healthy and re-queues the commit).
     let e1 = ExtentId { cell: client.cell(), sequence: 1 };
     write(&client, e1, 0, &pattern(1, BLOCK)).unwrap();
+    let transient_before = open_cell.flush_transient_errors();
     let hog = FdHog::exhaust();
     client.commit_ordered(Some(b"ordered-1")).unwrap();
     assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
 
-    // Let at least 4 `FLUSH_EVERY` (50 ms) turns elapse while EMFILE is active.
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Wait deterministically until `flush_behind` has actually encountered at least 2 transient
+    // EMFILE turns (failing immediately if the task exits instead of backing off; board 15980).
+    while open_cell.flush_transient_errors() < transient_before + 2 {
+        assert!(
+            !open_cell.flush_behind_exited(),
+            "flush_behind exited permanently on transient EMFILE"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let pending_during_emfile = open_cell.flush_pending();
     let turns_after_emfile = open_cell.flush_turns();
     drop(hog);
     assert!(pending_during_emfile, "flush must remain pending while EMFILE is active");
 
-    // The transient EMFILE is over and the cell is still healthy; `flush_behind` must recover and
-    // flush the pending ordered commit within a few `FLUSH_EVERY` intervals.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while open_cell.flush_pending() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(25));
+    // The transient EMFILE is over and the cell is still healthy; wait deterministically for
+    // `flush_behind` to complete a recovery turn without a fragile wall-clock deadline that can
+    // race real fsync latency under full-suite load (board 15980). If `flush_behind` ever breaks
+    // out of its loop, `flush_behind_exited()` triggers an immediate failure.
+    while open_cell.flush_pending() || open_cell.flush_turns() <= turns_after_emfile {
+        assert!(
+            !open_cell.flush_behind_exited(),
+            "flush_behind exited permanently after transient EMFILE and never flushed the pending \
+             ordered commit (still_pending={}, turns_after_emfile={}, turns_now={})",
+            open_cell.flush_pending(),
+            turns_after_emfile,
+            open_cell.flush_turns(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let still_pending = open_cell.flush_pending();
     let turns_after_recovery = open_cell.flush_turns();

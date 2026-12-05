@@ -270,6 +270,12 @@ pub struct OpenCell {
     /// ([`OpenCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
     /// load stretches, rather than in time (TASK-110).
     flush_turns: std::sync::atomic::AtomicU64,
+    /// Number of transient `flush_behind` errors observed on this cell (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    flush_transient_errors: std::sync::atomic::AtomicU64,
+    /// Set when `flush_behind` exits its loop (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    flush_behind_exited: std::sync::atomic::AtomicBool,
     /// Monotonic counter bumped whenever `OpenCell::free` replaces a live `DaxWindow` extent
     /// mapping with zeros (hotbed review 270 finding 1489).
     window_freed: std::sync::atomic::AtomicU64,
@@ -1582,6 +1588,30 @@ impl OpenCell {
     /// [`flush_turned`]: OpenCell::flush_turned
     pub fn flush_turns(&self) -> u64 {
         self.flush_turns.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records a transient flush error observed by `flush_behind` (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn flush_transient_error(&self) {
+        self.flush_transient_errors.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of transient flush errors observed by `flush_behind` (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn flush_transient_errors(&self) -> u64 {
+        self.flush_transient_errors.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks that `flush_behind` exited its loop for this cell (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_flush_behind_exited(&self) {
+        self.flush_behind_exited.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether `flush_behind` has exited its loop for this cell (board 15980).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn flush_behind_exited(&self) -> bool {
+        self.flush_behind_exited.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// cladefs: in a span of its own, `store.commit` (`bucket_cell::trace`, TASK-258), whose

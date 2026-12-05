@@ -3818,6 +3818,8 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
                 FlushOutcome::Stop
             } else {
                 log::warn!("cladefsd: transient error making a cell's commits durable: {err:?}");
+                #[cfg(any(test, feature = "testing"))]
+                open_cell.flush_transient_error();
                 FlushOutcome::Transient
             }
         }
@@ -3843,6 +3845,17 @@ pub(crate) async fn flush_behind(
     open_cell: Arc<OpenCell>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
+    #[cfg(any(test, feature = "testing"))]
+    struct ExitMark(Arc<OpenCell>);
+    #[cfg(any(test, feature = "testing"))]
+    impl Drop for ExitMark {
+        fn drop(&mut self) {
+            self.0.mark_flush_behind_exited();
+        }
+    }
+    #[cfg(any(test, feature = "testing"))]
+    let _exit_mark = ExitMark(Arc::clone(&open_cell));
+
     let mut wait = FLUSH_EVERY;
     while tokio::time::timeout(wait, &mut stopped).await.is_err() {
         match flush_turn(&daemon, &open_cell).await {

@@ -357,15 +357,76 @@ impl<S: NamedService> NamedService for Drained<S> {
     const NAME: &'static str = S::NAME;
 }
 
+#[cfg(not(madsim))]
+pin_project_lite::pin_project! {
+    /// Holds a drain work guard ([`crate::drain::Doing`]) until hyper finishes polling every
+    /// frame of an HTTP/2 response body so graceful drain never treats an RPC as finished before
+    /// its body has been handed to the transport (board 15981).
+    struct TrackedBody {
+        #[pin]
+        body: tonic::body::Body,
+        _call: crate::drain::Doing,
+    }
+}
+
+#[cfg(not(madsim))]
+impl http_body::Body for TrackedBody {
+    type Data = <tonic::body::Body as http_body::Body>::Data;
+    type Error = <tonic::body::Body as http_body::Body>::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.project().body.poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Response body that can carry a [`crate::drain::Doing`] guard until body streaming finishes.
+pub(super) trait HoldBody: Default {
+    fn hold_doing(self, call: crate::drain::Doing) -> Self {
+        drop(call);
+        self
+    }
+}
+
+impl HoldBody for () {}
+
+#[cfg(not(madsim))]
+impl HoldBody for tonic::body::Body {
+    fn hold_doing(self, call: crate::drain::Doing) -> Self {
+        tonic::body::Body::new(TrackedBody { body: self, _call: call })
+    }
+}
+
 /// cladefs: what a service answers a call it refuses with: tonic's, an HTTP response saying the
 /// status; madsim's tonic's, the status itself (TASK-685.13).
 pub(super) trait Refusal {
     fn refused(status: Status) -> Self;
+    fn hold_doing(self, call: crate::drain::Doing) -> Self
+    where
+        Self: Sized,
+    {
+        drop(call);
+        self
+    }
 }
 
-impl<Answer: Default, E> Refusal for Result<http::Response<Answer>, E> {
+impl<Answer: HoldBody, E> Refusal for Result<http::Response<Answer>, E> {
     fn refused(status: Status) -> Self {
         Ok(status.into_http())
+    }
+
+    fn hold_doing(self, call: crate::drain::Doing) -> Self {
+        self.map(|resp| resp.map(|body| body.hold_doing(call)))
     }
 }
 
@@ -406,21 +467,14 @@ where
         };
         let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
         if matches!(self.work, DrainWork::PeersCancellable) {
-            return Box::pin(async move {
-                let _call = call;
-                answered.await
-            });
+            return Box::pin(async move { answered.await.hold_doing(call) });
         }
         // cladefs: in a task of its own, which runs to its end, counted until then, whether or not
         // its caller waits for the answer (board 5599): a caller's deadline, or its stream reset,
         // drops what awaits it, which stops at whatever await it was in otherwise. Its span, the
         // one current as it is called (`grpc::Served`), current as the task runs, the parent of
         // what the call does (board 8569).
-        let work = async move {
-            let answered = answered.await;
-            drop(call);
-            answered
-        };
+        let work = async move { answered.await.hold_doing(call) };
         #[cfg(not(madsim))]
         let detached = cladefs_core::caller::detached_on(self.daemon.runtime().handle(), work);
         #[cfg(madsim)]

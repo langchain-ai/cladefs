@@ -470,6 +470,10 @@ impl OpenCell {
             versions_ops: CellRwLock::new("versions_ops", ()),
             changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            flush_transient_errors: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            flush_behind_exited: Default::default(),
             window_freed: Default::default(),
             halt,
             fetcher,

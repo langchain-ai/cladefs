@@ -180,9 +180,11 @@ struct V8StageState {
     /// reclamation once readers have drained.
     evicted_private_hps: HashSet<u64>,
     /// Host pages currently in Phase 2 of `reclaim_with_quiesce` / `unmap_with_quiesce` (their
-    /// `state_table` entries were set to `0` while peer V8 readers are draining). `STAGE_UNMAP`
-    /// MUST NOT install `PROT_NONE` on any page in this set until quiescence completes (#2803).
-    quiescing_hps: HashSet<u64>,
+    /// `state_table` entries were set to `0` while peer V8 readers are draining), refcounted so
+    /// overlapping quiesce calls do not prematurely clear each other's protection. `STAGE_UNMAP`
+    /// MUST NOT install `PROT_NONE` on any page in this map until quiescence completes (#2803,
+    /// board 16025).
+    quiescing_hps: HashMap<u64, usize>,
     /// True while `commit_with_snapshot_and_quiesce` is running `begin_commit_fn` through marking
     /// rearmed dirty host pages private, preventing `STAGE_UNMAP(Private::Keep)` from flipping a
     /// newly rearmed clean page to `state == 0` before its bytes are snapshotted (#2802).
@@ -315,10 +317,24 @@ impl V8CustomStage {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).committing = active;
     }
 
-    fn remove_quiescing_hps(&self, hps: &BTreeSet<u64>) {
+    fn add_quiescing_hps_locked(state: &mut V8StageState, hps: impl IntoIterator<Item = u64>) {
+        for hp_idx in hps {
+            *state.quiescing_hps.entry(hp_idx).or_insert(0) += 1;
+        }
+    }
+
+    fn remove_quiescing_hps(&self, hps: impl IntoIterator<Item = u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for hp_idx in hps {
-            state.quiescing_hps.remove(hp_idx);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                state.quiescing_hps.entry(hp_idx)
+            {
+                if *entry.get() <= 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
         }
     }
 
@@ -551,7 +567,7 @@ impl V8CustomStage {
                         }
                         self.evicted_pages.fetch_add(sub_pages as u64, Ordering::Relaxed);
                     } else if state.mapped_hps.contains_key(&hp_idx) {
-                        if state.quiescing_hps.contains(&hp_idx) {
+                        if state.quiescing_hps.contains_key(&hp_idx) {
                             // `reclaim_with_quiesce` / `unmap_with_quiesce` set `state == 0` and
                             // is currently draining in-flight readers (#2803). Detach from
                             // `arena_fd` via COW break rather than `PROT_NONE`; Phase 3 will
@@ -711,6 +727,20 @@ struct AttachmentInner {
     last_fault_end: u64,
     /// Current adaptive sequential prefetch chunk size (`FAULT_CHUNK_BYTES..=MAX_FAULT_CHUNK_BYTES`).
     prefetch_bytes: u64,
+    /// Monotonic global counter assigning a unique non-zero generation every time a host page is
+    /// published (`0 -> 1`), preventing Phase 3 of `reclaim_with_quiesce` / `unmap_with_quiesce`
+    /// from mistaking a post-barrier re-fault + second eviction for an unchanged all-zero page
+    /// (board 16025, review 547 #3541).
+    next_publish_gen: u64,
+    /// Latest publication generation per host page (`hp_idx = disk_off / host_ps`).
+    hp_publish_gen: HashMap<u64, u64>,
+}
+
+impl AttachmentInner {
+    fn bump_hp_publish_gen(&mut self, hp_idx: u64) {
+        self.next_publish_gen = self.next_publish_gen.wrapping_add(1).max(1);
+        self.hp_publish_gen.insert(hp_idx, self.next_publish_gen);
+    }
 }
 
 /// Configuration for attaching a `BlockDevice` disk to a `memory64` linear memory window.
@@ -931,6 +961,8 @@ impl DaxAttachment {
                 private_pages_est: 0,
                 last_fault_end: 0,
                 prefetch_bytes: FAULT_CHUNK_BYTES.max(host_ps),
+                next_publish_gen: 0,
+                hp_publish_gen: HashMap::new(),
             }),
             counters: DaxCounters::default(),
             custom_stage: OnceLock::new(),
@@ -1139,17 +1171,14 @@ impl DaxAttachment {
                 // host page private and record it in `charged_private_hps` so `STAGE_REMAP(Keep)`
                 // cannot restore discarded arena bytes and post-commit reclaim budgets it once
                 // (review 547 #3537/#3538, review 549 #3544).
-                self.mark_host_page_private_locked(
-                    &mut inner,
-                    stage_state.as_deref_mut(),
-                    hp_start / host_ps,
-                );
-                let _ = self.state_table[fault_pfn].compare_exchange(
-                    0,
-                    1,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+                let hp_idx = hp_start / host_ps;
+                self.mark_host_page_private_locked(&mut inner, stage_state.as_deref_mut(), hp_idx);
+                if self.state_table[fault_pfn]
+                    .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    inner.bump_hp_publish_gen(hp_idx);
+                }
                 return;
             }
             drop(stage_state);
@@ -1204,22 +1233,26 @@ impl DaxAttachment {
                     if !is_arena || state.mapped_hps.contains_key(&hp_idx) {
                         state.evicted_private_hps.remove(&hp_idx);
                         let hp_valid_end = (hp + host_ps).min(valid_end);
+                        let mut hp_published = false;
                         let mut off = hp;
                         while off < hp_valid_end {
                             let pfn = self.disk_to_pfn(off);
                             if is_write && pfn == fault_pfn {
                                 state.private_hps.insert(hp_idx);
                             }
-                            let _ = self.state_table[pfn].compare_exchange(
-                                0,
-                                1,
-                                Ordering::Release,
-                                Ordering::Relaxed,
-                            );
+                            if self.state_table[pfn]
+                                .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed)
+                                .is_ok()
+                            {
+                                hp_published = true;
+                            }
                             if pfn == fault_pfn {
                                 fault_published = true;
                             }
                             off += DAX_PAGE_SIZE;
+                        }
+                        if hp_published {
+                            inner.bump_hp_publish_gen(hp_idx);
                         }
                     }
                     hp += host_ps;
@@ -1229,16 +1262,26 @@ impl DaxAttachment {
                     return;
                 }
             } else {
-                let mut off = chunk_start;
-                while off < valid_end {
-                    let pfn = self.disk_to_pfn(off);
-                    let _ = self.state_table[pfn].compare_exchange(
-                        0,
-                        1,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
-                    off += DAX_PAGE_SIZE;
+                let mut hp = chunk_start;
+                while hp < valid_end {
+                    let hp_idx = hp / host_ps;
+                    let hp_valid_end = (hp + host_ps).min(valid_end);
+                    let mut hp_published = false;
+                    let mut off = hp;
+                    while off < hp_valid_end {
+                        let pfn = self.disk_to_pfn(off);
+                        if self.state_table[pfn]
+                            .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            hp_published = true;
+                        }
+                        off += DAX_PAGE_SIZE;
+                    }
+                    if hp_published {
+                        inner.bump_hp_publish_gen(hp_idx);
+                    }
+                    hp += host_ps;
                 }
                 inner.last_fault_end = chunk_end;
                 return;
@@ -2123,23 +2166,24 @@ impl DaxAttachment {
 
         struct QuiescingHpsGuard<'a> {
             stage: Option<&'a V8CustomStage>,
-            hps: &'a BTreeSet<u64>,
+            hps: &'a std::collections::BTreeMap<u64, Option<u64>>,
         }
         impl Drop for QuiescingHpsGuard<'_> {
             fn drop(&mut self) {
                 if let Some(stage) = self.stage {
-                    stage.remove_quiescing_hps(self.hps);
+                    stage.remove_quiescing_hps(self.hps.keys().copied());
                 }
             }
         }
 
         // Phase 1: flip clean host pages `1 -> 0` and collect evicted clean private copies,
-        // skipping any host page overlapping queued failed-commit writeback snapshots (#2805) and
-        // registering all candidates in `stage.quiescing_hps` before releasing `inner` (#2803).
-        let candidates: BTreeSet<u64> = {
+        // skipping any host page overlapping queued failed-commit writeback snapshots (#2805),
+        // snapshotting each candidate's publication generation (board 16025), and registering all
+        // candidates in `stage.quiescing_hps` before releasing `inner` (#2803).
+        let candidates: std::collections::BTreeMap<u64, Option<u64>> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let aligned_end = (inner.disk_size / host_ps) * host_ps;
-            let mut chosen = BTreeSet::new();
+            let mut chosen = std::collections::BTreeMap::new();
             let mut planned_4k = 0u64;
             let overlaps_pending_commit = |hp: u64| {
                 inner.pending_commit_runs.iter().any(|(r, _)| r.start < hp + host_ps && r.end > hp)
@@ -2169,7 +2213,11 @@ impl DaxAttachment {
                         pfn < self.state_table.len()
                             && self.state_table[pfn].load(Ordering::Acquire) == 0
                     });
-                    if all_zero && chosen.insert(hp_idx) {
+                    if all_zero
+                        && chosen
+                            .insert(hp_idx, inner.hp_publish_gen.get(&hp_idx).copied())
+                            .is_none()
+                    {
                         planned_4k += sub_pages;
                     }
                 }
@@ -2178,7 +2226,7 @@ impl DaxAttachment {
             let mut hp = 0u64;
             while hp < aligned_end && planned_4k < limit {
                 let hp_idx = hp / host_ps;
-                if !chosen.contains(&hp_idx) && !overlaps_pending_commit(hp) {
+                if !chosen.contains_key(&hp_idx) && !overlaps_pending_commit(hp) {
                     let mut all_clean = true;
                     for sub in 0..sub_pages {
                         let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
@@ -2205,7 +2253,11 @@ impl DaxAttachment {
                                 break;
                             }
                         }
-                        if reverted_all && chosen.insert(hp_idx) {
+                        if reverted_all
+                            && chosen
+                                .insert(hp_idx, inner.hp_publish_gen.get(&hp_idx).copied())
+                                .is_none()
+                        {
                             planned_4k += sub_pages;
                         }
                     }
@@ -2215,7 +2267,7 @@ impl DaxAttachment {
             if !chosen.is_empty()
                 && let Some(state) = stage_state.as_mut()
             {
-                state.quiescing_hps.extend(chosen.iter().copied());
+                V8CustomStage::add_quiescing_hps_locked(state, chosen.keys().copied());
             }
             chosen
         };
@@ -2230,7 +2282,9 @@ impl DaxAttachment {
         quiesce_fn();
 
         // Phase 3: re-acquire `self.inner` and install `PROT_NONE` only on host pages that are
-        // still all-`0` (not concurrently re-faulted during quiesce).
+        // still all-`0` AND were never republished after Phase 1 (preventing an obsolete barrier
+        // from unmapping a page that was re-faulted and evicted a second time during `quiesce_fn`;
+        // board 16025, review 547 #3541).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut reclaimed_4k = 0u64;
         let mut reclaimed_uncharged_4k = 0u64;
@@ -2238,9 +2292,12 @@ impl DaxAttachment {
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
-        for &hp_idx in &candidates {
+        for (&hp_idx, &snap_gen) in &candidates {
             let hp = hp_idx * host_ps;
             if hp + host_ps > self.window_len {
+                continue;
+            }
+            if inner.hp_publish_gen.get(&hp_idx).copied() != snap_gen {
                 continue;
             }
             let still_all_zero = (0..sub_pages).all(|sub| {
@@ -2250,6 +2307,7 @@ impl DaxAttachment {
             if !still_all_zero {
                 continue;
             }
+            inner.hp_publish_gen.remove(&hp_idx);
             inner.pins.remove(&hp_idx);
             if !inner.charged_private_hps.remove(&hp_idx) {
                 reclaimed_uncharged_4k += sub_pages;
@@ -2360,17 +2418,20 @@ impl DaxAttachment {
 
         struct QuiescingHpsGuard<'a> {
             stage: Option<&'a V8CustomStage>,
-            hps: &'a BTreeSet<u64>,
+            hps: &'a std::collections::BTreeMap<u64, Option<u64>>,
         }
         impl Drop for QuiescingHpsGuard<'_> {
             fn drop(&mut self) {
                 if let Some(stage) = self.stage {
-                    stage.remove_quiescing_hps(self.hps);
+                    stage.remove_quiescing_hps(self.hps.keys().copied());
                 }
             }
         }
 
-        let (full_hps, partial_zero_pages): (BTreeSet<u64>, Vec<(usize, u64)>) = {
+        let (full_hps, partial_zero_pages): (
+            std::collections::BTreeMap<u64, Option<u64>>,
+            Vec<(usize, u64)>,
+        ) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 end <= inner.disk_size,
@@ -2449,8 +2510,12 @@ impl DaxAttachment {
             if !full_hps.is_empty()
                 && let Some(state) = stage_state.as_mut()
             {
-                state.quiescing_hps.extend(full_hps.iter().copied());
+                V8CustomStage::add_quiescing_hps_locked(state, full_hps.iter().copied());
             }
+            let full_hps: std::collections::BTreeMap<u64, Option<u64>> = full_hps
+                .into_iter()
+                .map(|hp_idx| (hp_idx, inner.hp_publish_gen.get(&hp_idx).copied()))
+                .collect();
             (full_hps, partial_zero_pages)
         };
 
@@ -2521,6 +2586,7 @@ impl DaxAttachment {
                         hp_idx,
                     );
                     self.state_table[pfn].store(1, Ordering::Release);
+                    inner.bump_hp_publish_gen(hp_idx);
                 }
             }
         }
@@ -2529,9 +2595,12 @@ impl DaxAttachment {
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
-        for &hp_idx in &full_hps {
+        for (&hp_idx, &snap_gen) in &full_hps {
             let hp = hp_idx * host_ps;
             if hp + host_ps > self.window_len {
+                continue;
+            }
+            if inner.hp_publish_gen.get(&hp_idx).copied() != snap_gen {
                 continue;
             }
             let still_all_zero = (0..sub_pages).all(|sub| {
@@ -2541,6 +2610,7 @@ impl DaxAttachment {
             if !still_all_zero {
                 continue;
             }
+            inner.hp_publish_gen.remove(&hp_idx);
             inner.pins.remove(&hp_idx);
             inner.charged_private_hps.remove(&hp_idx);
             if let Some(stage) = self.custom_stage.get() {
@@ -2725,12 +2795,12 @@ impl DaxAttachment {
                         ptr::write_bytes(ptr, 0, DAX_PAGE_SIZE as usize);
                     }
                     let pfn = self.disk_to_pfn(sub);
-                    let _ = self.state_table[pfn].compare_exchange(
-                        0,
-                        1,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
+                    if self.state_table[pfn]
+                        .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        inner.bump_hp_publish_gen(tail_hp / host_ps);
+                    }
                     sub += DAX_PAGE_SIZE;
                 }
             }
@@ -4090,6 +4160,116 @@ mod tests {
         // SAFETY: Releasing external mmap reservation after `shared_att` dropped.
         unsafe {
             external_memory_deleter(raw_mem.cast(), shared_reserve, shared_reserve as *mut c_void);
+        }
+    }
+
+    /// Board 16025 (review 547 #3541): Phase 3 of `reclaim_with_quiesce` and `unmap_with_quiesce`
+    /// must not install `PROT_NONE` on a host page that was concurrently re-faulted (republished)
+    /// and then evicted back to `state == 0` during `quiesce_fn()`, because the original barrier
+    /// did not drain readers admitted after the re-fault.
+    #[test]
+    fn reclaim_and_unmap_do_not_reuse_obsolete_quiesce_barrier_after_refault_and_eviction() {
+        use crate::daemon::create_disk_cell;
+
+        let _daemon = test_daemon();
+        let host_ps = slabs::page_size();
+        let disk_size = (4 * host_ps).max(64 * 1024);
+        let capacity = 4 * 1024 * 1024u64;
+        let backend = Arc::new(create_disk_cell(DEFAULT_TENANT, capacity, disk_size).unwrap());
+        backend.blocks().write(0, &vec![0xABu8; host_ps as usize]).unwrap();
+        backend.blocks().write(host_ps, &vec![0xCDu8; host_ps as usize]).unwrap();
+        backend.blocks().flush().unwrap();
+
+        let ram_limit = (4 * host_ps).max(64 * 1024);
+        let phys_base = ram_limit;
+        let window_len = disk_size;
+        let total_bytes = phys_base + window_len;
+        let raw_mem = reserve_external_memory64(ram_limit as usize, total_bytes as usize).unwrap();
+        // SAFETY: `raw_mem` is an exclusive `total_bytes`-byte `mmap` reservation.
+        let att = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&backend),
+                raw_mem,
+                AttachConfig {
+                    ram_limit,
+                    phys_base,
+                    window_len,
+                    total_bytes,
+                    disk_size,
+                    read_only: false,
+                    is_shared: true,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        }
+        .unwrap();
+
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
+
+        // 1. `reclaim_with_quiesce`: re-fault + second eviction back to `state == 0` during
+        //    `quiesce_fn()` must prevent Phase 3 from installing `PROT_NONE`.
+        att.handle_fault(0, 8, false);
+        assert_eq!(att.state_table[att.disk_to_pfn(0)].load(Ordering::Acquire), 1);
+        // SAFETY: Single-threaded test simulating a concurrent re-fault + eviction inside quiesce.
+        let reclaimed = unsafe {
+            att.reclaim_with_quiesce(Some(sub_pages), || {
+                // Concurrent reader re-faults page 0 after barrier ack, bumping `hp_publish_gen`.
+                att.handle_fault(0, 8, false);
+                assert_eq!(att.state_table[att.disk_to_pfn(0)].load(Ordering::Acquire), 1);
+                // Simulated `STAGE_UNMAP(Keep)` flips clean PFNs back `1 -> 0` while retaining a
+                // readable copy for the post-barrier reader.
+                for sub in 0..sub_pages {
+                    let pfn = att.disk_to_pfn(sub * DAX_PAGE_SIZE);
+                    att.state_table[pfn].store(0, Ordering::Release);
+                }
+            })
+        }
+        .unwrap();
+        assert_eq!(reclaimed, 0, "Phase 3 must not reclaim a host page republished after Phase 1");
+        // Reading the window page proves it was NOT replaced with `PROT_NONE`.
+        // SAFETY: Page 0 remained mapped readable after Phase 3 skipped it.
+        let byte0 = unsafe { *att.window_ptr(0).unwrap() };
+        assert_eq!(byte0, 0xAB, "page 0 bytes must stay readable for post-barrier reader");
+
+        // 2. `unmap_with_quiesce`: same ABA race on page 1 must prevent Phase 3 from installing
+        //    `PROT_NONE` under an obsolete barrier.
+        att.handle_fault(host_ps, 8, false);
+        assert_eq!(att.state_table[att.disk_to_pfn(host_ps)].load(Ordering::Acquire), 1);
+        // SAFETY: Single-threaded test simulating a concurrent re-fault + eviction inside quiesce.
+        unsafe {
+            att.unmap_with_quiesce(host_ps, host_ps, || {
+                att.handle_fault(host_ps, 8, false);
+                assert_eq!(att.state_table[att.disk_to_pfn(host_ps)].load(Ordering::Acquire), 1);
+                for sub in 0..sub_pages {
+                    let pfn = att.disk_to_pfn(host_ps + sub * DAX_PAGE_SIZE);
+                    att.state_table[pfn].store(0, Ordering::Release);
+                }
+            })
+        }
+        .unwrap();
+        // Reading page 1 proves Phase 3 did not install `PROT_NONE` underneath the new reader.
+        // SAFETY: Page 1 remained mapped readable (zeroed after discard) after Phase 3 skipped it.
+        let _byte1 = unsafe { *att.window_ptr(host_ps).unwrap() };
+
+        // A fresh `reclaim_with_quiesce` (with a new barrier after the second eviction) can still
+        // reclaim once `state == 1` again.
+        att.handle_fault(0, 8, false);
+        // SAFETY: Single-threaded test with no concurrent accesses.
+        let fresh_reclaimed = unsafe { att.reclaim_with_quiesce(Some(sub_pages), || ()) }.unwrap();
+        assert_eq!(fresh_reclaimed, sub_pages, "fresh barrier must reclaim cleanly");
+
+        att.revoke_window();
+        drop(att);
+        backend.close().unwrap();
+        drop(backend);
+        // SAFETY: Releasing external mmap reservation after `att` dropped.
+        unsafe {
+            external_memory_deleter(
+                raw_mem.cast(),
+                total_bytes as usize,
+                total_bytes as usize as *mut c_void,
+            );
         }
     }
 }

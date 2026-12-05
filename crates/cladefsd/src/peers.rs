@@ -1054,6 +1054,154 @@ where
     serve_on_with(incoming, server, None).await
 }
 
+/// Tracks the last monotonic timestamp at which any peer transport connection made forward read
+/// or write progress so graceful drain never cuts off an active HTTP/2 response flush mid-body
+/// while still bounding stalled/partitioned peers (board 15860, board 15981).
+#[cfg(not(madsim))]
+struct TransportActivity {
+    epoch: std::time::Instant,
+    last_ms: AtomicU64,
+}
+
+#[cfg(not(madsim))]
+impl TransportActivity {
+    fn new() -> Self {
+        Self { epoch: std::time::Instant::now(), last_ms: AtomicU64::new(0) }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn touch(&self) {
+        self.last_ms.fetch_max(self.now_ms(), Ordering::Release);
+    }
+
+    fn idle_for(&self) -> Duration {
+        let now = self.now_ms();
+        let last = self.last_ms.load(Ordering::Acquire);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+#[cfg(not(madsim))]
+struct ActivityTrackedIo<IO> {
+    inner: IO,
+    activity: Arc<TransportActivity>,
+    daemon: Arc<Daemon>,
+    shutdown_sent: bool,
+}
+
+#[cfg(not(madsim))]
+impl<IO: tonic::transport::server::Connected> tonic::transport::server::Connected
+    for ActivityTrackedIo<IO>
+{
+    type ConnectInfo = IO::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+#[cfg(not(madsim))]
+impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityTrackedIo<IO> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.touch();
+        }
+        polled
+    }
+}
+
+#[cfg(not(madsim))]
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for ActivityTrackedIo<IO>
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = polled
+            && n > 0
+        {
+            self.activity.touch();
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.shutdown_sent {
+            match std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) {
+                std::task::Poll::Ready(Ok(())) => self.shutdown_sent = true,
+                other => return other,
+            }
+        }
+        // During graceful drain, linger after `SHUT_WR` (TCP FIN) draining incoming peer bytes
+        // (such as HTTP/2 WINDOW_UPDATE or TLS close_notify) until EOF so closing the socket
+        // while the peer is still reading the final response body cannot emit a Linux TCP RST
+        // that discards unread response bytes (board 15981). Bounded by `transport_grace`.
+        if crate::drain::draining(&self.daemon) {
+            let mut scratch = [0u8; 512];
+            loop {
+                let mut buf = tokio::io::ReadBuf::new(&mut scratch);
+                match tokio::io::AsyncRead::poll_read(
+                    std::pin::Pin::new(&mut self.inner),
+                    cx,
+                    &mut buf,
+                ) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    std::task::Poll::Ready(Ok(())) => {
+                        self.activity.touch();
+                    }
+                    std::task::Poll::Ready(Err(_)) => {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = polled
+            && n > 0
+        {
+            self.activity.touch();
+        }
+        polled
+    }
+}
+
 /// Serves `server` over `incoming` with listener ownership detached into a dedicated accept task
 /// so that:
 /// 1. As soon as `daemon` drains, the accept task drops `incoming` (closing the listening socket)
@@ -1114,11 +1262,13 @@ where
     // waiting for tonic to flush in-flight HTTP/2 responses before reporting drain complete
     // (review 463 #2954). Acquired BEFORE `accept_task` can drop `accepting`.
     let _transport = daemon.peer_transport.track();
+    let activity = Arc::new(TransportActivity::new());
     let failed = Arc::new(std::sync::OnceLock::new());
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<IO>>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<ActivityTrackedIo<IO>>>(64);
     let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
     let accept_daemon = Arc::clone(&daemon);
     let accept_failed = Arc::clone(&failed);
+    let accept_activity = Arc::clone(&activity);
     let mut accept_task = AbortOnDrop(Some(tokio::spawn(async move {
         let mut accepted =
             Box::pin(crate::run::accepting("a peer's", incoming, accept_failed.clone()));
@@ -1130,6 +1280,12 @@ where
                 () = tx.closed() => break false,
                 item = accepted.next() => match item {
                     Some(conn) => {
+                        let conn = conn.map(|io| ActivityTrackedIo {
+                            inner: io,
+                            activity: Arc::clone(&accept_activity),
+                            daemon: Arc::clone(&accept_daemon),
+                            shutdown_sent: false,
+                        });
                         tokio::select! {
                             biased;
                             () = &mut draining => break true,
@@ -1162,16 +1318,31 @@ where
         }
     })));
 
-    // Bound HTTP/2 transport teardown once all in-flight peer RPC handlers finish so a partitioned
-    // or crashed peer that never ACKs GOAWAY cannot wedge `daemon.peer_transport.done()` for the
-    // entire 60s drain bound, while healthy peers still flush responses immediately (board 15860,
-    // preserving review 463 #2954).
+    // Bound HTTP/2 transport teardown once all in-flight peer RPC handlers and response bodies
+    // finish so a partitioned or crashed peer that never ACKs GOAWAY cannot wedge
+    // `daemon.peer_transport.done()` for the entire 60s drain bound (board 15860), while actively
+    // transferring HTTP/2 responses refresh `activity` and are never reset mid-body under heavy
+    // load (review 463 #2954, board 15981).
     const PEER_TRANSPORT_DRAIN_GRACE: Duration = Duration::from_secs(1);
+    const PEER_TRANSPORT_DRAIN_MAX: Duration = Duration::from_secs(10);
     let transport_grace = async {
         crate::drain::started(&daemon).await;
         daemon.accepting_work.done().await;
         daemon.peers_work.done().await;
-        tokio::time::sleep(PEER_TRANSPORT_DRAIN_GRACE).await;
+        let deadline = std::time::Instant::now() + PEER_TRANSPORT_DRAIN_MAX;
+        activity.touch();
+        loop {
+            let idle = activity.idle_for();
+            if idle >= PEER_TRANSPORT_DRAIN_GRACE {
+                break;
+            }
+            let remain = (PEER_TRANSPORT_DRAIN_GRACE - idle)
+                .min(deadline.saturating_duration_since(std::time::Instant::now()));
+            if remain.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remain).await;
+        }
     };
 
     let served = tokio::select! {
