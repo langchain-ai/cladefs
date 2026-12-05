@@ -508,6 +508,19 @@ impl Device {
                     config.dax_private_max_bytes
                 };
                 config_space.private_max = private_max(window.len(), max_bytes).to_le();
+                // For a DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF) whose image has not yet
+                // been initialized before activation, `attach_dax_disk` caps the initial logical
+                // size at `window.len()` rounded down to the 4 KiB map unit. Reflect that same
+                // bound in `notices.resizing` before exposing config space so an uninitialized
+                // disk never advertises a larger cell quota prior to activation (review 534 #3424).
+                if config.disk && pmem_window.is_none() {
+                    const MAP_UNIT: u64 = 4096;
+                    let current = notices.resizing.capacity();
+                    let clamped = (current.min(window.len()) / MAP_UNIT) * MAP_UNIT;
+                    if clamped > 0 && clamped < current {
+                        notices.resizing.opened(clamped);
+                    }
+                }
                 Some(window)
             }
             None => None,

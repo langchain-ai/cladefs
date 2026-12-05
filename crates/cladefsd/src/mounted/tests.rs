@@ -715,11 +715,27 @@ fn mounted_read_buffers_are_charged_to_in_flight_budget() {
     drop(r2);
     assert_eq!(budget.held(), 0);
 
-    // Failing reads leave zero bytes charged.
+    // Failing reads leave zero bytes charged: both pre-reservation EINVAL and a backend error
+    // after acquiring the reservation (review 534 #3426), allowing a subsequent full-budget read.
     assert_eq!(
         daemon.block_on(Arc::clone(&source).read(u64::MAX - 511, 512)).unwrap_err(),
         Errno::EINVAL
     );
+    assert_eq!(budget.held(), 0);
+
+    fail::cfg("cladefsd::mounted_read_after_reserve", "return").unwrap();
+    let failed = daemon.block_on(Arc::clone(&source).read(0, 4096));
+    fail::remove("cladefsd::mounted_read_after_reserve");
+    assert_eq!(failed.unwrap_err(), Errno::EIO);
+    assert_eq!(budget.held(), 0);
+
+    let full = daemon
+        .block_on(async { tokio::time::timeout(PATIENCE, Arc::clone(&source).read(0, 8192)).await })
+        .expect("full-budget read must succeed immediately after failed read releases reservation")
+        .unwrap();
+    assert_eq!(full.len(), 8192);
+    assert_eq!(budget.held(), 8192);
+    drop(full);
     assert_eq!(budget.held(), 0);
 
     drop(source);

@@ -642,6 +642,7 @@ impl VersionImage {
         // budget before allocating it, carrying the guard through ublk's completion queue until
         // the response is copied and dropped (board 15944).
         let reservation = InFlightGuard::take(Arc::clone(&self.in_flight), alloc).await;
+        fail::fail_point!("cladefsd::mounted_read_after_reserve", |_| Err(Errno::EIO));
         let (runs, _, _lease) =
             self.blocks.runs_async_pinned(first, alloc).await.map_err(|err| {
                 log::warn!("cladefsd: a mounted disk's runs at {first}: {err:#}");

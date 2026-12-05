@@ -3537,12 +3537,14 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     drop(disk_embedded);
 
     // Part B: failed online `Connection::resize_disk` must leave `open_cell.capacity` unchanged,
-    // and attaching an already-padded `F_DISK` cell delivers an initial `CAPACITY` notice carrying
-    // the logical `BlockDevice` size while keeping raw `OPEN` quota semantics (board 15963).
+    // first attach must still upgrade a legacy unpadded disk cell's quota to `disk_cell_capacity`
+    // (board 15833), and attaching an already-padded `F_DISK` cell must preserve raw `OPEN` quota
+    // semantics while delivering an initial `CAPACITY` notice with the logical `BlockDevice` size
+    // (board 15963, review 534 #3425).
     let expected_cap = cladefs_core::memory::disk_cell_capacity(initial_size);
     assert!(expected_cap > initial_size);
     let fail_disk = versions.dir.path().join("f-disk-resize-fail-15661");
-    create_disk_cell(&runtime, &fail_disk, expected_cap);
+    create_disk_cell(&runtime, &fail_disk, initial_size);
     {
         let embedded = runtime
             .block_on(crate::embedded::embed_at(
@@ -3565,6 +3567,39 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     let vmm2 = std::sync::Arc::new(FakeVmm::start_with_wp(&backend2, versions.size, &windows));
     vmm2.serve_maps();
 
+    // First attach upgrades the legacy unpadded disk's quota from `initial_size` to `expected_cap`
+    // while advertising logical `initial_size` via `CAPACITY`.
+    {
+        let (client_sock, srv_sock) = UnixStream::pair().unwrap();
+        let srv_tenant = tenant.clone();
+        let conn_thread =
+            std::thread::spawn(move || crate::server::serve_connection(srv_sock, srv_tenant));
+        let client = cladefs_wire::CellClient::over(
+            client_sock,
+            &fail_disk,
+            cladefs_wire::codec::Opening::Create(initial_size, bucket_cell::cell::Kind::Disk),
+        )
+        .unwrap();
+        assert_eq!(client.capacity(), initial_size);
+        let vsock_path = versions.dir.path().join("resize-fail-15661-first.vsock");
+        let bound = UnixListener::bind(&vsock_path).unwrap();
+        client
+            .guest_stream(false, false, [0x41; 16], Some("disk"), true, false, bound.as_fd())
+            .unwrap();
+        drop(bound);
+        assert_eq!(client.capacity(), initial_size);
+        assert_eq!(
+            client.info().unwrap().capacity,
+            expected_cap,
+            "first F_DISK attach must upgrade legacy disk quota to disk_cell_capacity"
+        );
+        drop(client);
+        conn_thread.join().unwrap();
+    }
+
+    // Reconnect to the now-padded disk: `OPEN` preserves raw quota semantics (`expected_cap`),
+    // and `guest_stream` immediately updates `client.capacity()` and `on_capacity` to the logical
+    // `BlockDevice` size (`initial_size`).
     let (client_sock, srv_sock) = UnixStream::pair().unwrap();
     let srv_tenant = tenant.clone();
     let conn_thread =
@@ -3578,7 +3613,7 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     assert_eq!(
         client.capacity(),
         expected_cap,
-        "raw extent OPEN must keep returning the cell quota before F_DISK attach"
+        "raw extent OPEN must keep returning the padded cell quota before F_DISK attach"
     );
     let (cap_tx, cap_rx) = std::sync::mpsc::channel();
     client.on_capacity(move |cap, ask| {
