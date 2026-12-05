@@ -432,7 +432,10 @@ async fn wanted_with(
     if here.marked(parent, at).await? {
         return Ok(None);
     }
-    mirror_with(bucket, own, number, parent, at, copies).await.map(Some)
+    // Boxed (board 16216): the mirror's future is large, and one held inline in every future
+    // that waits on it is copied, wrapper by wrapper, onto the stack of whatever spawns or polls
+    // it: a cell's opening spawning its mirror overflowed madsim's thread.
+    Box::pin(mirror_with(bucket, own, number, parent, at, copies)).await.map(Some)
 }
 
 /// Mirrors `parent`'s version at `at` into this bucket, whose own bucket is `own` and number
@@ -445,7 +448,8 @@ pub async fn mirror(
     parent: CellId,
     at: u64,
 ) -> Result<Mirrored, Error> {
-    mirror_with(bucket, own, number, parent, at, None).await
+    // Boxed, as `wanted_with` boxes it (board 16216).
+    Box::pin(mirror_with(bucket, own, number, parent, at, None)).await
 }
 
 async fn mirror_with(
