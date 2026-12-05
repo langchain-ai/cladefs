@@ -346,6 +346,30 @@ alone, the test's exempt), and `bucket_cell::fault_proxy` stands between a daemo
 (black-holed, reset, 5xx/429, stalled). cladefsd's `tests::transient` is the oracle; a new path of
 the daemon's (a listener, a cell's I/O, a client of a service) gets a path in its `Rig`.
 
+## New subsystems ship with the verification stack
+
+Any new daemon subsystem, storage path, or kernel interface ships with its verification layers in
+the same change—never deferred to follow-up tasks (hotbed reviews 500–501):
+
+- **All daemon storage goes through `host_fs::Fs`.** Keep persistent and cache file I/O on
+  `host_fs::Fs` (never raw `std::fs`) so `host_fs::crash` and `fault_injection` cover it
+  automatically, and run blocking filesystem work off async workers and outside locks.
+- **No whole-file lint exemptions.** Exempt individual items with a justifying comment in
+  `scripts/rust-rules.py` rather than excluding an entire file.
+- **Fault, crash, and simulation.** Wire new multi-host or bucket-backed subsystems into the
+  `madsim` world (`crates/cladefs/tests/madsim.rs`) with `bucket_cell::fault_proxy` outage windows,
+  `SetPeers` churn, crash/restart, and `SIGTERM` drain oracles.
+- **Concurrency and drain interleavings.** Put kernel/OS backends (such as `ublk`) behind a trait
+  so `shuttle` tests exercise concurrent lifecycle calls, error paths (`ENOSPC`/partial failures),
+  and `SIGTERM` drain deterministically without requiring special host devices.
+- **Hostile bounds, budgets, and integrity.** Add writer↔decoder edge `proptest`s (`0`, `1`, `MAX`,
+  `MAX+1`, duplicates, corrupt/byzantine peers, disk bit-flips, key collisions), sparse/oversized
+  recovery checks under `cladefs_core::heap::Bounded`, and a tight-cap density test (small RAM,
+  disk, and `RLIMIT_NOFILE`) asserting `O(1)` open FDs and post-eviction fallback.
+- **Kernel/`unsafe` I/O lifetimes.** Tie kernel-borrowed buffers (e.g. `io_uring` payloads) to
+  completion in types—prefer `PollAdd` over raw pointer reads—and exercise `unsafe` kernel paths
+  under ASan with signal-interrupt stress.
+
 ## Never write a test around a bug
 
 The user's rule (2026-11-12): when a test only passes by steering clear of what the code under test
