@@ -11,12 +11,16 @@
 #
 # Usage:
 #   ./tools/rewind/build_rootfs.sh
-#   TARGET_ARCH=x86_64 LOCAL_BUILD=1 SANCOV=1 SKIP_RUSTFS=1 ./tools/rewind/build_rootfs.sh
+#   TARGET_ARCH=x86_64 LOCAL_BUILD=1 SKIP_RUSTFS=1 ./tools/rewind/build_rootfs.sh
+#   SANCOV=1 SKIP_RUSTFS=1 ./tools/rewind/build_rootfs.sh
 #
 # Environment overrides:
 #   TARGET_ARCH    Target guest architecture: aarch64 (default) or x86_64
 #   LOCAL_BUILD    1 to build directly on the current Linux host; 0 (default) via hotbed
-#   SANCOV         1 for SanCov + failpoints build; 0 (default) for release musl build
+#   REWIND_PROBES  1 (default) for probe + BUGGIFY + failpoints build (--config=rewind);
+#                  0 for plain release musl build
+#   SANCOV         1 for opt-in LLVM SanCov basic-block instrumentation (--config=rewind-sancov);
+#                  0 (default)
 #   SKIP_RUSTFS    1 to omit RustFS from the rootfs (for FAST_S3=1 / cladefs-rewind-s3 runs)
 #   REWIND_INITRD  Path to RewindVM initrd (to extract static busybox when present)
 #   OUT_DIR        Output directory (default: <repo>/target/rewind-artifacts)
@@ -28,6 +32,7 @@ cd "$REPO_ROOT"
 
 TARGET_ARCH="${TARGET_ARCH:-aarch64}"
 LOCAL_BUILD="${LOCAL_BUILD:-0}"
+REWIND_PROBES="${REWIND_PROBES:-1}"
 SANCOV="${SANCOV:-0}"
 SKIP_RUSTFS="${SKIP_RUSTFS:-0}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/rewind-artifacts}"
@@ -41,6 +46,10 @@ case "$TARGET_ARCH" in
         if [ "$SANCOV" = "1" ]; then
             BAZEL_CFG="rewind-sancov"
             EROFS_NAME="cladefs-rootfs-sancov.erofs"
+            STRIP_FLAGS="--strip-debug"
+        elif [ "$REWIND_PROBES" = "1" ]; then
+            BAZEL_CFG="rewind"
+            EROFS_NAME="cladefs-rootfs-rewind.erofs"
             STRIP_FLAGS="--strip-debug"
         else
             BAZEL_CFG="musl-aarch64"
@@ -57,6 +66,10 @@ case "$TARGET_ARCH" in
         if [ "$SANCOV" = "1" ]; then
             BAZEL_CFG="rewind-sancov-x86_64"
             EROFS_NAME="cladefs-rootfs-sancov-x86_64.erofs"
+            STRIP_FLAGS="--strip-debug"
+        elif [ "$REWIND_PROBES" = "1" ]; then
+            BAZEL_CFG="rewind-x86_64"
+            EROFS_NAME="cladefs-rootfs-rewind-x86_64.erofs"
             STRIP_FLAGS="--strip-debug"
         else
             BAZEL_CFG="musl-x86_64"

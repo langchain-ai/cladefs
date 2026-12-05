@@ -5,9 +5,9 @@
 """Tier 9: Coverage-guided RewindVM exploration of unmodified cladefs!
 
 Uses RewindVM's `Cluster.explore(mode="guided")` with:
-  - Zero-exit LLVM SanCov 8-bit edge counters across all cladefs crates (`--config=rewind-sancov`)
-  - `/dev/rewind-cov` BUGGIFY wired directly into cladefs's `bucket_cell::buggify!()` sites
-  - Named probes & continuous `probe_max` counters across cladefsd + local_cell + bucket_cell + oracle
+  - `/dev/rewind-cov` BUGGIFY wired directly into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind`)
+  - Named probes, continuous `probe_max` counters, cross-node pairs, and switch features
+  - Optional LLVM SanCov 8-bit edge counters (`--config=rewind-sancov` + `--sancov-nodes host-a,host-b`)
   - Autonomous nemesis (network partitions, heals, pauses, hard node crashes + cold restarts)
   - Real ext4 + crash-consistent `virtio-blk` DiskFaults (torn writes + partial flushes on crash)
   - Automatic failure recording + lineage minimization (`record_failure=True, minimize=True`)
@@ -50,6 +50,7 @@ def resolve_rewind_repo() -> Path:
 REWIND_REPO = resolve_rewind_repo()
 REWIND_BIN_RELEASE = REWIND_REPO / "target" / "release" / "rewind"
 REWIND_BIN_DEBUG = REWIND_REPO / "target" / "debug" / "rewind"
+ROOTFS_REWIND = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rootfs-rewind.erofs"
 ROOTFS_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rootfs-sancov.erofs"
 CLADEFSD_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefsd-sancov"
 DRIVER_SANCOV = REPO_ROOT / "target" / "rewind-artifacts" / "cladefs-rewind-driver-sancov"
@@ -75,7 +76,7 @@ def select_rewind_bin(override: str | None) -> Path:
     return REWIND_BIN_DEBUG
 
 
-def select_rootfs(override: str | None) -> Path:
+def select_rootfs(override: str | None, *, want_sancov: bool = False) -> Path:
     if override:
         return Path(override).expanduser()
     env_rootfs = os.environ.get("REWIND_ROOTFS")
@@ -83,10 +84,21 @@ def select_rootfs(override: str | None) -> Path:
         return Path(env_rootfs).expanduser()
     artifacts = REPO_ROOT / "target" / "rewind-artifacts"
     if is_linux_x86_64():
-        x86_rootfs = artifacts / "cladefs-rootfs-sancov-x86_64.erofs"
-        if x86_rootfs.exists():
-            return x86_rootfs
-    return ROOTFS_SANCOV
+        candidates = (
+            (artifacts / "cladefs-rootfs-sancov-x86_64.erofs", artifacts / "cladefs-rootfs-rewind-x86_64.erofs")
+            if want_sancov
+            else (artifacts / "cladefs-rootfs-rewind-x86_64.erofs", artifacts / "cladefs-rootfs-sancov-x86_64.erofs")
+        )
+    else:
+        candidates = (
+            (ROOTFS_SANCOV, ROOTFS_REWIND)
+            if want_sancov
+            else (ROOTFS_REWIND, ROOTFS_SANCOV)
+        )
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
 
 
 def select_kernel(rewind_bin: Path) -> Path:
@@ -192,10 +204,11 @@ def guest_script(name: str) -> str:
 
 
 async def run_explore(args: argparse.Namespace) -> int:
+    sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     rewind_bin = select_rewind_bin(args.rewind_bin)
     kernel = select_kernel(rewind_bin)
     initrd = select_initrd(rewind_bin)
-    rootfs = select_rootfs(args.rootfs)
+    rootfs = select_rootfs(args.rootfs, want_sancov=(sancov_filter != "none"))
     os.environ["REWIND_BIN"] = str(rewind_bin)
     os.environ["REWIND_KERNEL"] = str(kernel)
     os.environ["REWIND_INITRD"] = str(initrd)
@@ -272,7 +285,6 @@ async def run_explore(args: argparse.Namespace) -> int:
         max(160, bucket_mem_mib + 32) if args.colocate_driver else 128
     )
 
-    sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
         f"=== Starting Tier 9 {args.mode} exploration: {cluster_name} "
@@ -580,8 +592,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--sancov-nodes",
-        default="host-a,host-b",
-        help="Comma-separated node names for SanCov collection, or 'all', 'services', or 'none' (default: host-a,host-b)",
+        default="none",
+        help="Comma-separated node names for SanCov collection, or 'all', 'services', or 'none' (default: none)",
     )
     p.add_argument(
         "--fast-s3",

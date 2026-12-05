@@ -32,9 +32,15 @@ def with_madsim_tokio(base_aliases = None):
         merged.update(base_aliases)
     return merged
 
-_REWIND_COV_LIB_FLAGS = select({
+_REWIND_PROBES_FLAGS = select({
     "//tools/bazel:rewind_cov_enabled": [
         "--cfg=rewind_cov",
+    ],
+    "//conditions:default": [],
+})
+
+_REWIND_SANCOV_FLAGS = select({
+    "//tools/bazel:rewind_sancov_enabled": [
         "-Cpasses=sancov-module",
         "-Cllvm-args=-sanitizer-coverage-level=3",
         "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
@@ -43,20 +49,17 @@ _REWIND_COV_LIB_FLAGS = select({
     "//conditions:default": [],
 })
 
-_REWIND_COV_BIN_FLAGS = select({
-    "//tools/bazel:rewind_cov_enabled": [
-        "--cfg=rewind_cov",
-        "-Cpasses=sancov-module",
-        "-Cllvm-args=-sanitizer-coverage-level=3",
-        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
-        "-Cllvm-args=-sanitizer-coverage-pc-table",
+_REWIND_COV_LIB_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS
+
+_REWIND_COV_BIN_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
+    "//tools/bazel:rewind_sancov_enabled": [
         "-Clink-arg=-Wl,-T,$(location //tools/rewind:rewind-cov.ld)",
     ],
     "//conditions:default": [],
 })
 
 _REWIND_COV_BIN_DATA = select({
-    "//tools/bazel:rewind_cov_enabled": ["//tools/rewind:rewind-cov.ld"],
+    "//tools/bazel:rewind_sancov_enabled": ["//tools/rewind:rewind-cov.ld"],
     "//conditions:default": [],
 })
 
