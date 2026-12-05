@@ -462,8 +462,11 @@ fn govern_disks(
         let headroom_spec = disk.policy_headroom().or(config.headroom);
         let fs_headroom = crate::governor::disk_headroom(sample.size, headroom_spec);
         // What it counts that its filesystem doesn't hold yet: this disk's cells' pages dirty in
-        // the cell page cache (board 5995), and the cache's fills in flight.
-        let in_flight = disk.dirty.get() + disk.cache_writing.get();
+        // the cell page cache (board 5995), the cache's fills in flight, and CAS reservations not
+        // yet written to pack files (review 570 #3661).
+        let cas_in_flight = disk.cas_pinned.get().saturating_sub(disk.cas.get());
+        let in_flight =
+            disk.dirty.get().saturating_add(disk.cache_writing.get()).saturating_add(cas_in_flight);
         let fs_allowance =
             crate::governor::disk_allowance(disk.held(), sample.free, in_flight, fs_headroom);
         // Per-disk cap applies independently on top of filesystem free space, and when a cap is
@@ -479,7 +482,11 @@ fn govern_disks(
         let effective_size = disk.effective_capacity(sample.size);
         let cap_headroom = crate::governor::disk_headroom(effective_size, headroom_spec);
         let headroom = fs_headroom.min(cap_headroom);
-        let spare = allowance.saturating_sub(disk.cells.charged());
+        // Reserve non-evictable CAS space out of the shared disk allowance before sizing the part
+        // cache so CAS and the part cache never double-spend a capped disk (board 15951, review
+        // 570 #3661).
+        let spare =
+            allowance.saturating_sub(disk.cells.charged()).saturating_sub(disk.cas_pinned.get());
         // Derived first: each part cache shard on this disk keeps what the cells leave (capped by
         // any per-disk `cache_cap`), down a band below it once it must give back, so that it
         // doesn't evict at every look.
@@ -683,7 +690,8 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
-    let others = disk.cells.charged().saturating_sub(allotted);
+    let others =
+        disk.cells.charged().saturating_sub(allotted).saturating_add(disk.cas_pinned.get());
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {

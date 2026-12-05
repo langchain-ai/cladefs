@@ -1238,7 +1238,8 @@ async fn two_files_of_one_pack_refuse_the_opening() {
     for (at, name) in files.iter().enumerate() {
         std::fs::write(cas.join(name), noise(at as u64, 1000)).unwrap();
     }
-    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let mesh: Arc<dyn peer::Mesh> =
+        Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
     let refused = cluster.open(&dir, mesh, settings()).err().expect("opened");
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData, "{refused}");
     for (at, name) in files.iter().enumerate() {
@@ -1254,6 +1255,10 @@ async fn recovery_holds_a_record_at_a_time() {
     let dir = cluster.dir.path().join("a");
     let cas = dir.join("cas");
     std::fs::create_dir_all(&cas).unwrap();
+    local_cell::upload::blocking(|| {
+        store::write_origin_for_test(&cas, "memory:///test-bucket", "_cas/")
+    })
+    .unwrap();
     let blob = noise(1, 5000);
     let record = format::Record::of(format::sha256(&blob), &blob, 3).encode();
     for (name, head) in [
@@ -1265,7 +1270,8 @@ async fn recovery_holds_a_record_at_a_time() {
         std::os::unix::fs::FileExt::write_all_at(&file, &head, 0).unwrap();
         file.set_len(10 << 30).unwrap();
     }
-    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let mesh: Arc<dyn peer::Mesh> =
+        Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
     let held = cladefs_core::heap::held();
     *cladefs_core::heap::CASE.lock().unwrap() = "recovering sparse packs".to_owned();
     cladefs_core::heap::LIMIT.store(held + (64 << 20), Ordering::Relaxed);
@@ -3735,12 +3741,13 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
     let dir = node_v2.dir.clone();
     drop(node_v2);
 
-    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let mesh: Arc<dyn peer::Mesh> =
+        Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
     let err = cluster
         .open_with_origin_and_limits(
             &dir,
-            mesh,
-            v2_settings,
+            Arc::clone(&mesh),
+            v2_settings.clone(),
             "memory:///different-bucket",
             64 << 20,
             ACTIONS_BYTES,
@@ -3749,6 +3756,46 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
         .err()
         .expect("opening dirty CAS packs against a different bucket must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+
+    // 4. Review 570 #3655: malformed `.origin` or missing `.origin` with dirty `.open`/`.pack`
+    //    files must also fail closed with `InvalidData` without deleting dirty packs.
+    let origin_path = dir.join("cas/.origin");
+    std::fs::write(&origin_path, "corrupt-no-prefix\n").unwrap();
+    let corrupt_err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            Arc::clone(&mesh),
+            v2_settings.clone(),
+            "memory:///test-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("corrupt .origin must fail closed");
+    assert_eq!(corrupt_err.kind(), std::io::ErrorKind::InvalidData, "{corrupt_err}");
+
+    std::fs::remove_file(&origin_path).unwrap();
+    let missing_err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            mesh,
+            v2_settings,
+            "memory:///test-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("missing .origin with dirty packs must fail closed");
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::InvalidData, "{missing_err}");
+    assert!(
+        std::fs::read_dir(dir.join("cas"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".open")),
+        "dirty .open pack must not be deleted on origin refusal"
+    );
 }
 
 /// Board 15951: disk admission must reserve physical pack bytes (record headers, stored payload,
@@ -3854,8 +3901,9 @@ async fn action_writer_and_cache_backlogs_respect_memory_and_concurrency_caps() 
         "pending_action_bytes must drain cleanly to 0 after flush"
     );
 
-    // 2. Writer queue byte cap (`4 KiB`): an 8 KiB foreground append exceeds the 4 KiB writer
-    //    backlog cap, returning `RESOURCE_EXHAUSTED` while releasing its disk admission (`dirty == 0`).
+    // 2. Writer queue byte cap (`4 KiB`): both incompressible AND highly compressible (all-zero)
+    //    8 KiB foreground appends exceed the 4 KiB writer backlog cap, returning
+    //    `RESOURCE_EXHAUSTED` while releasing their disk admission (`dirty == 0`; review 570 #3663).
     let oversized_small = noise(14_002, 8192);
     let w_res = node.cas.put(vec![(digest(&oversized_small), oversized_small)]).await;
     assert_eq!(
@@ -3864,6 +3912,19 @@ async fn action_writer_and_cache_backlogs_respect_memory_and_concurrency_caps() 
         "writer queue byte cap must reject oversized append backlog"
     );
     assert_eq!(node.cas.store.dirty(), 0, "rejected append must release its disk admission");
+
+    let compressible_small = vec![0u8; 8192];
+    let c_res = node.cas.put(vec![(digest(&compressible_small), compressible_small)]).await;
+    assert_eq!(
+        c_res[0].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "compressible payload must still respect writer backlog byte cap (#3663)"
+    );
+    assert_eq!(
+        node.cas.store.dirty(),
+        0,
+        "rejected compressible append must release its disk admission"
+    );
 
     // 3. Detached `Cas::cache` byte cap (`4 KiB`): reading a 16 KiB remote blob returns the blob
     //    to the caller while skipping the oversized detached disk cache fill.
@@ -3903,6 +3964,251 @@ async fn action_writer_and_cache_backlogs_respect_memory_and_concurrency_caps() 
     node.flush().await;
     assert_eq!(node.cas.uploads.writing_actions(), 0);
     assert_eq!(node.cas.uploads.pending_action_bytes(), 0);
+}
+
+/// Review 570 #3659/#3660/#3661/#3662/#3664:
+/// - Small puts sharing an open pack reserve `format::TRAILER` once per pack, not once per put.
+/// - Aggregate best-effort cache fills stay bounded by `spare_for_cas()`, and `disk.cache`
+///   occupancy subtracts from CAS's available disk allowance (`disk.cas_pinned` mirrors dirty CAS).
+/// - Repacking a collided pack enforces managed-disk `ReadOnly` policy without dropping the old
+///   pack, and succeeds once writable again.
+/// - Dropping an uncommitted `DirtyReservation` (simulating a canceled put) releases `dirty`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_open_pack_trailer_cache_reservation_part_cache_coordination_and_repack_policy() {
+    let cluster = Cluster::new();
+
+    // 1. #3659: two sequential 1-byte puts sharing an open pack take 161 + 129 = 290 B <= 300 B,
+    //    not 161 + 161 = 322 B; the 3rd put (419 B > 300 B) is rejected.
+    let shared_node = cluster.node(
+        "shared",
+        Settings { disk_bytes: 300, pack_bytes: 16 << 20, flush: NEVER, ..settings() },
+        false,
+    );
+    let b1 = vec![1u8];
+    let b2 = vec![2u8];
+    let b3 = vec![3u8];
+    shared_node.cas.put(vec![(digest(&b1), b1)]).await.remove(0).unwrap();
+    shared_node.cas.put(vec![(digest(&b2), b2)]).await.remove(0).unwrap();
+    assert_eq!(shared_node.cas.store.dirty(), 290, "two 1-byte puts share one 32-byte trailer");
+    let third = shared_node.cas.put(vec![(digest(&b3), b3)]).await.remove(0).unwrap_err();
+    assert_eq!(third.code(), tonic::Code::ResourceExhausted, "{third:?}");
+    assert_eq!(shared_node.cas.store.dirty(), 290);
+
+    // 2. #3664: dropping an uncommitted `DirtyReservation` releases `dirty` and `disk.cas_pinned`.
+    let raii_node = cluster.node("raii", settings(), false);
+    {
+        let _res = raii_node.cas.store.admit(4096).unwrap();
+        assert_eq!(raii_node.cas.store.dirty(), 4096);
+        assert_eq!(raii_node.cas.store.disk().cas_pinned.get(), 4096);
+    }
+    assert_eq!(raii_node.cas.store.dirty(), 0);
+    assert_eq!(raii_node.cas.store.disk().cas_pinned.get(), 0);
+
+    // 3. #3660 & #3661: aggregate cache reservations cannot double-spend `spare_for_cas()`, and
+    //    part-cache bytes (`disk.cache`) reduce CAS's available disk allowance.
+    let disk = raii_node.cas.store.disk().clone();
+    disk.govern(1 << 20, 0, false);
+    let r1 = raii_node.cas.store.reserve_cache(600 << 10);
+    assert!(r1.is_some(), "first 600 KiB cache fill fits in 1 MiB spare");
+    let r2 = raii_node.cas.store.reserve_cache(600 << 10);
+    assert!(r2.is_none(), "second concurrent 600 KiB cache fill must not exceed 1 MiB spare");
+    drop(r1);
+    assert_eq!(disk.cas_pinned.get(), 0);
+
+    disk.cache.add(800 << 10);
+    let blob_300k = noise(15_001, 300 << 10);
+    let pc_err = raii_node
+        .cas
+        .put(vec![(digest(&blob_300k), blob_300k.clone())])
+        .await
+        .remove(0)
+        .unwrap_err();
+    assert_eq!(
+        pc_err.code(),
+        tonic::Code::ResourceExhausted,
+        "part-cache occupancy must reduce CAS spare allowance (#3661)"
+    );
+    disk.cache.sub(800 << 10);
+    disk.govern(u64::MAX, 0, false);
+
+    // 4. #3662: repacking a collided pack enforces `ReadOnly` policy without losing the old pack,
+    //    then completes cleanly once `ReadWrite` is restored.
+    let repacker = cluster.node("repack", Settings { flush: NEVER, ..settings() }, false);
+    let rb = noise(15_002, 2048);
+    repacker.put(&[&rb]).await;
+    let pack_name = repacker.files().into_iter().find(|n| n.ends_with(".open")).unwrap();
+    let stem = pack_name.trim_end_matches(".open");
+    let (date, id) = stem.split_once('-').unwrap();
+    let collide_key = format!("_cas/packs/{date}/{id}.pack");
+    cluster
+        .raw
+        .put(&collide_key, b"another host's bytes".to_vec().into(), PutMode::Create)
+        .await
+        .unwrap();
+
+    // Seal so the pack enters upload, then switch disk to ReadOnly before the upload completes.
+    let (gate, held) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::default());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/packs/",
+        1,
+        Act::Hold(Arc::clone(&gate), Arc::clone(&held)),
+    );
+    let flushing_cas = Arc::clone(&repacker.cas);
+    let flush_task = tokio::spawn(async move { flushing_cas.flush().await });
+    held.notified().await;
+    repacker.cas.store.disk().set_placement(bucket_cell::host_disk::DiskPlacement::ReadOnly);
+    gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !flush_task.is_finished(),
+        "repack must not succeed while managed disk is ReadOnly (#3662)"
+    );
+    assert!(
+        repacker.files().iter().any(|n| n.ends_with(".pack")),
+        "original pack must be retained when ReadOnly blocks repack"
+    );
+    repacker.cas.store.disk().set_placement(bucket_cell::host_disk::DiskPlacement::ReadWrite);
+    tokio::time::timeout(PATIENCE, flush_task).await.unwrap().unwrap().unwrap();
+    let cold = cluster.node("cold_repack", settings(), false);
+    assert_eq!(cold.get(&rb).await.as_deref(), Ok(&rb[..]));
+}
+
+/// Review 570 #3657 & #3658:
+/// - Fresh evicted lookups must not inherit a cached root day-prefix listing created before a new
+///   day was uploaded.
+/// - One lookup finishing must not clear another active lookup's partial root pagination cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_enum_generation_fencing_and_concurrent_cursor_preservation() {
+    let cluster = Cluster::new_opaque();
+
+    // Populate 6 distinct day prefixes so root listing takes 3 pages at 2 keys/page.
+    for day in 1u32..=6 {
+        let day_str = format!("202601{day:02}");
+        let key = format!("_cas/index/{day_str}/000001-01.idx");
+        let body = format::encode_manifest(&[]);
+        cluster.raw.put(&key, body.into(), PutMode::Create).await.unwrap();
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings { index_entries: 1, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    reader.cas.indexed().await;
+
+    // 1. #3658: Start absent lookup `A` with `max_pages = 1` so it saves a partial root cursor
+    //    after page 1. Then complete an unrelated lookup `B` (already in index) and verify `A`'s
+    //    partial cursor survives so `A` finishes in 2 more pages rather than restarting.
+    let absent_a = Digest { sha: format::sha256(b"r570-absent-a"), size: 12 };
+    let b_blob = noise(16_001, 256);
+    let b_d = digest(&b_blob);
+    let b_key: Arc<str> = "_cas/packs/20260101/00000000000000000000000000000001.pack".into();
+    let b_rec = format::Record::of(b_d.sha, &b_blob, 0);
+    let b_stored = b_rec.stored_at(0);
+    let mut b_bytes = b_rec.encode();
+    let b_table = format::Table { entries: vec![(b_d.sha, b_stored)] };
+    b_bytes.extend_from_slice(&b_table.encode(b_bytes.len() as u64));
+    cluster.raw.put(&b_key, b_bytes.into(), PutMode::Create).await.unwrap();
+    let b_remote = Remote { key: Arc::clone(&b_key), stored: b_stored };
+    reader.cas.learn_remote(b_d.sha, b_remote.clone());
+
+    let one_page = remote::EvictedBudget {
+        list_page: 2,
+        max_pages: 1,
+        max_manifests: 16,
+        max_packs: 0,
+        max_seen_packs: 64,
+        deadline: Duration::from_secs(5),
+    };
+    let set_a: HashSet<Digest> = [absent_a].into_iter().collect();
+    let (_, err1) =
+        remote::lookup_evicted_with_budget(&reader.cas, &set_a, &HashSet::new(), one_page).await;
+    assert!(err1.is_some(), "first 1-page attempt must pause mid-root-listing");
+
+    // Unrelated lookup for already-indexed `B` succeeds immediately — must NOT clear `A`'s cursor.
+    let set_b: HashSet<Digest> = [b_d].into_iter().collect();
+    let (found_b, err_b) =
+        remote::lookup_evicted_with_budget(&reader.cas, &set_b, &HashSet::new(), one_page).await;
+    assert!(err_b.is_none() && found_b.contains_key(&b_d));
+
+    // Keeping `max_pages = 1` while interleaving `B` on every retry would loop forever if `B`
+    // cleared `A`'s partial root cursor; with cursor preservation `A` completes all 3 root pages
+    // and 6 day listings cleanly.
+    let mut converged_a = false;
+    for _ in 0..16 {
+        let (_, e) =
+            remote::lookup_evicted_with_budget(&reader.cas, &set_a, &HashSet::new(), one_page)
+                .await;
+        if e.is_none() {
+            converged_a = true;
+            break;
+        }
+        let (fb, eb) =
+            remote::lookup_evicted_with_budget(&reader.cas, &set_b, &HashSet::new(), one_page)
+                .await;
+        assert!(eb.is_none() && fb.contains_key(&b_d));
+    }
+    assert!(converged_a, "A must converge at max_pages=1 despite interleaved B (#3658)");
+
+    // 2. #3657: Populate `complete` root listing for `A2` (paused during day scan), then upload a
+    //    brand new day `20260109/` holding `C`. Fresh lookup `[C]` must NOT inherit `A2`'s stale
+    //    `complete` root listing and must discover `C` in `20260109/`.
+    let absent_a2 = Digest { sha: format::sha256(b"r570-absent-a2"), size: 12 };
+    let set_a2: HashSet<Digest> = [absent_a2].into_iter().collect();
+    let pause_after_root = remote::EvictedBudget {
+        list_page: 2,
+        max_pages: 4,
+        max_manifests: 1,
+        max_packs: 0,
+        max_seen_packs: 64,
+        deadline: Duration::from_secs(5),
+    };
+    let (_, err_a2) =
+        remote::lookup_evicted_with_budget(&reader.cas, &set_a2, &HashSet::new(), pause_after_root)
+            .await;
+    assert!(err_a2.is_some(), "A2 pauses with a cached complete root snapshot");
+
+    // Upload brand new day `20260109/` containing `C`.
+    let c_blob = noise(16_002, 512);
+    let c_d = digest(&c_blob);
+    let c_pack_key: Arc<str> = "_cas/packs/20260109/00000000000000000000000000000009.pack".into();
+    let c_rec = format::Record::of(c_d.sha, &c_blob, 0);
+    let c_stored = c_rec.stored_at(0);
+    let mut c_bytes = c_rec.encode();
+    let c_table = format::Table { entries: vec![(c_d.sha, c_stored)] };
+    c_bytes.extend_from_slice(&c_table.encode(c_bytes.len() as u64));
+    cluster.raw.put(&c_pack_key, c_bytes.into(), PutMode::Create).await.unwrap();
+    let c_manifest =
+        format::encode_manifest(&[format::Listed { key: Arc::clone(&c_pack_key), table: c_table }]);
+    cluster
+        .raw
+        .put("_cas/index/20260109/000001-09.idx", c_manifest.into(), PutMode::Create)
+        .await
+        .unwrap();
+
+    // Fresh lookup `[C]` must ignore `A2`'s stale complete root listing and discover `C`.
+    let set_c: HashSet<Digest> = [c_d].into_iter().collect();
+    let (found_c, err_c) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &set_c,
+        &HashSet::new(),
+        remote::EvictedBudget {
+            list_page: 2,
+            max_pages: 16,
+            max_manifests: 16,
+            max_packs: 0,
+            max_seen_packs: 64,
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .await;
+    assert!(err_c.is_none(), "fresh lookup for C must not fail: {err_c:?}");
+    assert_eq!(
+        found_c.get(&c_d).map(|r| r.key.as_ref()),
+        Some(c_pack_key.as_ref()),
+        "fresh lookup must discover newly uploaded day 20260109 (#3657)"
+    );
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE

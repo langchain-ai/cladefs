@@ -858,7 +858,10 @@ impl Cas {
         disk: Arc<HostDisk>,
         runtime: crate::run::Runtime,
     ) -> std::io::Result<(Arc<Self>, Tasks)> {
-        let writer_limit = (settings.memory_bytes / 2).clamp(64 << 20, 128 << 20);
+        // Floor covers one full max-size (`MAX_BLOB`) incompressible batch's raw + queued record
+        // allocations (review 570 #3663).
+        let writer_limit =
+            (settings.memory_bytes / 2).clamp(format::MAX_BLOB * 2 + (4 << 20), 256 << 20);
         let cache_fill_limit = (settings.memory_bytes / 4).clamp(4 << 20, 32 << 20);
         Self::open_with_limits(
             mesh,
@@ -1284,7 +1287,7 @@ impl Cas {
     /// workers and with no lock held as their files are removed (review 501 finding 3146): one
     /// eviction at a time, which leaves the least asked of it meanwhile.
     fn evict_soon(&self, most: u64) {
-        let most = most.min(self.store.disk().spare());
+        let most = most.min(self.store.disk().spare_for_cas());
         if self.store.bytes() <= most {
             return;
         }
@@ -1512,22 +1515,45 @@ impl Cas {
                             .map(|(_, digest, data)| format::Record::of(digest.sha, data, level))
                             .collect::<Vec<_>>()
                     });
-                    let packed = store::packed_bytes(&records);
-                    match self.store.admit(packed) {
+                    let records_bytes = store::records_disk_bytes(&records);
+                    // Charge both retained raw caller buffers (kept alive across `append.await`
+                    // for `remember`/`announce`) and queued compressed/stored `Record` allocations
+                    // so compressible payloads cannot bypass the writer memory cap (review 570
+                    // #3663).
+                    let raw_retained: u64 = small
+                        .iter()
+                        .fold(0u64, |acc, (_, _, data)| acc.saturating_add(data.capacity() as u64));
+                    let records_retained: u64 = records.iter().fold(0u64, |acc, record| {
+                        acc.saturating_add(
+                            (record.stored.capacity() as u64).saturating_add(format::HEADER),
+                        )
+                    });
+                    let retained_bytes = raw_retained.saturating_add(records_retained);
+                    match self.store.admit_for_open(
+                        records_bytes,
+                        records.len(),
+                        self.settings.pack_bytes,
+                    ) {
                         Err(refused) => Err(refused),
-                        Ok(()) => self.writer.append(records, packed).await.map_err(|err| {
-                            self.store.release(packed);
-                            if err.kind() == std::io::ErrorKind::WouldBlock {
-                                Status::resource_exhausted(err.to_string())
-                            } else {
-                                log::error!(
-                                    "cladefsd: CAS: keeping blobs on the host's disk: {err}"
-                                );
-                                Status::unavailable(format!(
-                                    "keeping blobs on the host's disk: {err}"
-                                ))
-                            }
-                        }),
+                        Ok(reservation) => {
+                            // `reservation` moves into `Command::Append` so canceling this future
+                            // or failing in the writer releases disk admission automatically
+                            // (review 570 #3664).
+                            self.writer.append(records, reservation, retained_bytes).await.map_err(
+                                |err| {
+                                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                                        Status::resource_exhausted(err.to_string())
+                                    } else {
+                                        log::error!(
+                                            "cladefsd: CAS: keeping blobs on the host's disk: {err}"
+                                        );
+                                        Status::unavailable(format!(
+                                            "keeping blobs on the host's disk: {err}"
+                                        ))
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             };
@@ -1553,21 +1579,25 @@ impl Cas {
             let record =
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &data, level));
             let packed = store::packed_bytes(std::slice::from_ref(&record));
-            if let Err(refused) = self.store.admit(packed) {
-                answers[at] = Err(refused);
-                continue;
-            }
+            let reservation = match self.store.admit(packed) {
+                Ok(reservation) => reservation,
+                Err(refused) => {
+                    answers[at] = Err(refused);
+                    continue;
+                }
+            };
             let written = local_cell::upload::blocking(|| {
-                self.store.pack_of(std::slice::from_ref(&record), packed)
+                self.store.pack_of(std::slice::from_ref(&record), reservation.total())
             });
             match written {
                 Ok(pack) => {
+                    let _ = reservation.commit();
                     self.learn_pack(&pack);
                     self.uploads.sealed(pack);
                     kept.push((digest, data.into()));
                 }
                 Err(err) => {
-                    self.store.release(packed);
+                    drop(reservation);
                     log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
                     answers[at] = Err(Status::unavailable(format!(
                         "keeping the blob on the host's disk: {err}"
@@ -2061,13 +2091,6 @@ impl Cas {
     /// concurrency caps; boards 15951, 15952).
     fn cache(&self, digest: &Digest, blob: &Arc<[u8]>) {
         self.remember(digest.sha, blob);
-        let packed_upper = format::HEADER
-            .saturating_add(blob.len() as u64)
-            .saturating_add(format::ENTRY)
-            .saturating_add(format::TRAILER);
-        if !self.store.can_cache(packed_upper) {
-            return;
-        }
         let needed_kib = bytes_to_kib(blob.len() as u64);
         if needed_kib > self.cache_fill_limit_kib {
             return;
@@ -2076,19 +2099,21 @@ impl Cas {
             return;
         };
         let Ok(slot_permit) = self.cache_fill_slots.clone().try_acquire_owned() else {
-            drop(byte_permit);
+            return;
+        };
+        let packed_upper = format::HEADER
+            .saturating_add(blob.len() as u64)
+            .saturating_add(format::ENTRY)
+            .saturating_add(format::TRAILER);
+        let Some(disk_reservation) = self.store.reserve_cache(packed_upper) else {
             return;
         };
         let local = self.index.lock().unwrap().peek(&digest.sha).is_some_and(|e| e.local.is_some());
         if local || !self.caching.lock().unwrap().insert(digest.sha) {
-            drop(slot_permit);
-            drop(byte_permit);
             return;
         }
         let Some(cas) = self.me.upgrade() else {
             self.caching.lock().unwrap().remove(&digest.sha);
-            drop(slot_permit);
-            drop(byte_permit);
             return;
         };
         let (digest, blob) = (*digest, Arc::clone(blob));
@@ -2103,7 +2128,7 @@ impl Cas {
                 let level = cas.settings.level;
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &blob, level))
             };
-            match cas.writer.cache(record).await {
+            match cas.writer.cache(record, disk_reservation).await {
                 Ok((pack, stored)) => {
                     cas.place(digest.sha, digest.size, pack, stored, false);
                     bucket_cell::buggify::probe("cas_cache_disk");

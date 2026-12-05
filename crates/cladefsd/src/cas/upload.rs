@@ -953,8 +953,15 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
         true => None,
         false => {
             let admitted = super::store::packed_bytes(records);
-            let pack = cas.store.pack_of(records, admitted)?;
-            cas.store.readmit(admitted);
+            // Enforce managed-disk write policy and spare disk allowance BEFORE writing the
+            // replacement pack; if refused or if `pack_of` fails, `reservation` drops cleanly and
+            // `old` stays intact for retry once space/policy recovers (review 570 #3662).
+            let reservation = cas
+                .store
+                .admit_repack(admitted)
+                .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
+            let pack = cas.store.pack_of(records, reservation.total())?;
+            let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)
         }

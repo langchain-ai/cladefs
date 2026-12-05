@@ -258,7 +258,15 @@ impl Stored {
 /// A blob's bytes as a pack stores them: compressed by zstd at `level` if that is smaller.
 pub(crate) fn pack_bytes(raw: &[u8], level: i32) -> (Encoding, Vec<u8>) {
     match zstd::bulk::compress(raw, level) {
-        Ok(packed) if packed.len() < raw.len() => (Encoding::Zstd, packed),
+        Ok(mut packed) if packed.len() < raw.len() => {
+            // `zstd::bulk::compress` allocates `compress_bound(raw.len())` capacity; shrink when
+            // highly compressible payloads leave large slack capacity (board 15952, review 570
+            // #3663).
+            if packed.capacity() >= 4096 && packed.capacity() > packed.len().saturating_mul(2) {
+                packed.shrink_to_fit();
+            }
+            (Encoding::Zstd, packed)
+        }
         // Not smaller, or failed (it compresses what it is given): kept as it is.
         _ => (Encoding::Raw, raw.to_vec()),
     }

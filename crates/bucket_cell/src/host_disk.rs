@@ -113,6 +113,12 @@ impl Count {
         self.0.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Sets the count directly (used by single-owner stores such as CAS that track exact totals
+    /// under their own mutex; review 570 #3661).
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
+
     /// Counts `bytes` fewer, which it counts: a count gone below zero is an accounting's bug,
     /// which a test's build fails on.
     pub fn sub(&self, bytes: u64) {
@@ -283,6 +289,13 @@ pub struct HostDisk {
     /// cladefs: of `cells`, the bytes of their data files' pages held dirty in the cell page cache,
     /// counted as written but not yet written back to the filesystem (board 5995).
     pub dirty: Count,
+    /// Total on-disk bytes held by CAS packs on this disk (dirty, pending-manifest, and cached;
+    /// board 15951, review 570 #3661).
+    pub cas: Count,
+    /// Non-evictable CAS bytes reserved on this disk (dirty packs, pending-manifest packs, open
+    /// cache packs, and queued cache fills) so the disk governor and CAS never double-spend the
+    /// same allowance (board 15951, review 570 #3661).
+    pub cas_pinned: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
     allowance: AtomicU64,
@@ -388,6 +401,8 @@ impl HostDisk {
             cache: Count::default(),
             cache_writing: Count::default(),
             dirty: Count::default(),
+            cas: Count::default(),
+            cas_pinned: Count::default(),
             allowance: AtomicU64::new(u64::MAX),
             headroom: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
@@ -470,9 +485,9 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells' and its part cache's.
+    /// What the daemon keeps on it: its cells', its part cache's, and its CAS packs'.
     pub fn held(&self) -> u64 {
-        self.cells.bytes() + self.cache.get()
+        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.cas.get())
     }
 
     /// What the governor allows the daemon to keep on it: `u64::MAX` while none looks at it.
@@ -651,6 +666,13 @@ impl HostDisk {
             None => allowance,
         };
         effective.saturating_sub(self.cells.charged())
+    }
+
+    /// Bytes of spare capacity available to CAS non-evictable space after subtracting both cell
+    /// charges and currently held part-cache bytes so CAS and the part cache never double-spend
+    /// the same disk allowance or cap (board 15951, review 570 #3661).
+    pub fn spare_for_cas(&self) -> u64 {
+        self.spare().saturating_sub(self.cache.get())
     }
 
     /// Whether new cells may be placed on this disk (`Online` and `ReadWrite`).
