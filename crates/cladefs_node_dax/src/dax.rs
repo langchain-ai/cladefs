@@ -716,6 +716,7 @@ pub struct AttachConfig {
     pub total_bytes: u64,
     pub disk_size: u64,
     pub read_only: bool,
+    pub is_shared: bool,
     pub private_budget_bytes: u64,
     /// Optional explicit dirty-list capacity override (defaults to `max(window_pages * 2, 1024)`).
     pub dirty_cap: Option<u32>,
@@ -735,6 +736,7 @@ pub struct DaxAttachment {
     window_len: u64,
     host_ps: u64,
     read_only: bool,
+    is_shared: bool,
     private_budget_pages: u64,
     state_table: Box<[AtomicU8]>,
     dirty_list: Box<[AtomicU32]>,
@@ -885,6 +887,7 @@ impl DaxAttachment {
             window_len: cfg.window_len,
             host_ps,
             read_only: cfg.read_only,
+            is_shared: cfg.is_shared,
             private_budget_pages: cfg.private_budget_bytes / DAX_PAGE_SIZE,
             state_table,
             dirty_list,
@@ -1075,12 +1078,24 @@ impl DaxAttachment {
                 Err(err) => {
                     if attempt == 0 && (chunk_start < hp_start || chunk_end > hp_end) {
                         // A speculative prefetch range failed (e.g. warming a later extent):
-                        // reset prefetch state and retry strictly the demanded host page before
-                        // giving up.
+                        // roll back any speculative pins/mappings installed for `[chunk_start,
+                        // chunk_end)` (all pages still have `state_table == 0`), reset prefetch
+                        // state, and retry strictly the demanded host page before giving up.
                         log::warn!(
                             "cladefs_node_dax: speculative fault chunk {chunk_start:#x}..{chunk_end:#x} \
                              failed at disk_off={disk_off:#x}; retrying demanded page {hp_start:#x}..{hp_end:#x}: {err:#}"
                         );
+                        let rollback_len = chunk_end - chunk_start;
+                        for hp_idx in (chunk_start / host_ps)..(chunk_end / host_ps) {
+                            inner.pins.remove(&hp_idx);
+                        }
+                        if let Some(stage) = self.custom_stage.get() {
+                            stage.clear_private_range(chunk_start, rollback_len);
+                        }
+                        let _ = self.map_prot_none(chunk_start, rollback_len);
+                        if let Some(client) = self.backend.client() {
+                            let _ = client.unmap(chunk_start, rollback_len);
+                        }
                         inner.prefetch_bytes = FAULT_CHUNK_BYTES.max(host_ps);
                         inner.last_fault_end = 0;
                         continue;
@@ -1688,15 +1703,13 @@ impl DaxAttachment {
     }
 
     /// Re-arms dirty pages via `rearm_fn`, snapshots them into owned buffers, writes them to
-    /// `BlockDevice`, and flushes the cell. Restricted to single-threaded unit tests where no
-    /// concurrent Wasm writer can race the snapshot copy.
+    /// `BlockDevice`, and flushes the cell. Restricted to single-threaded unit tests.
     #[cfg(test)]
     pub fn commit_with_rearm<F>(&self, rearm_fn: F) -> Result<u64>
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
-        // SAFETY: Test-only single-threaded caller; no concurrent Wasm writers run during commit.
-        unsafe { self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ()) }
+        self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ())
     }
 
     /// Re-arms dirty pages via `begin_commit_fn` (wrapping `node_wasm_dax_begin_commit`, which
@@ -1712,14 +1725,8 @@ impl DaxAttachment {
     /// the snapshotted batch in `pending_commit_runs` so retrying `commit` never loses
     /// already-rearmed dirty pages.
     ///
-    /// # Safety
-    /// On shared `memory64` attachments, `begin_commit_fn` MUST freeze all concurrent Wasm writes
-    /// to the DAX window (and drain any in-flight Wasm writers) before returning, keeping them
-    /// paused until `end_commit_fn` is invoked (as `node_wasm_dax_begin_commit` /
-    /// `node_wasm_dax_end_commit` guarantee).
-    ///
     /// Returns the number of 4 KiB dirty pages committed.
-    pub unsafe fn commit_with_snapshot_and_quiesce<B, E, Q>(
+    pub fn commit_with_snapshot_and_quiesce<B, E, Q>(
         &self,
         begin_commit_fn: B,
         end_commit_fn: E,
@@ -1847,8 +1854,8 @@ impl DaxAttachment {
         // Snapshot dirty runs into owned byte buffers while shared-memory writers are paused by
         // `begin_commit_fn` and while holding the leaf `stage.state` lock (no IPC) so an external
         // `STAGE_UNMAP(Keep)` receiver cannot execute `force_cow_break` (`AtomicU64::fetch_or(0)`)
-        // concurrently with `copy_nonoverlapping`. Retain buffers in `inner.pending_commit_runs`
-        // until `BlockDevice::flush()` succeeds.
+        // concurrently with the snapshot copy. Retain buffers in `inner.pending_commit_runs` until
+        // `BlockDevice::flush()` succeeds.
         {
             let _stage_guard =
                 self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1856,13 +1863,27 @@ impl DaxAttachment {
                 let ptr = self.window_ptr(run.start)?;
                 let len = (run.end - run.start) as usize;
                 let mut bytes = Vec::with_capacity(len);
-                // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation,
-                // protected from external `STAGE_UNMAP(Keep)` / `force_cow_break` by `_stage_guard`
-                // and `private_hps`, and has no concurrent Wasm writers (unshared memory is
-                // single-threaded; shared memory is frozen by `begin_commit_fn` per `# Safety`).
-                unsafe {
-                    ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), len);
-                    bytes.set_len(len);
+                if !self.is_shared {
+                    // SAFETY: Unshared `memory64` belongs strictly to one V8 isolate (no peer
+                    // thread can write or call `SwapDaxState`), every page in `run` is mapped
+                    // readable inside `base_ptr`'s reservation, and `_stage_guard` + `private_hps`
+                    // prevent concurrent `STAGE_UNMAP(Keep)` / `force_cow_break`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), len);
+                        bytes.set_len(len);
+                    }
+                } else {
+                    // SAFETY: On shared `memory64`, use relaxed byte-wide atomic loads so even if
+                    // a peer isolate concurrently replaces DAX state and unfreezes writers, there
+                    // is no non-atomic or mixed-width data-race UB in Rust.
+                    unsafe {
+                        let src = ptr.cast::<AtomicU8>();
+                        let dst = bytes.as_mut_ptr();
+                        for i in 0..len {
+                            *dst.add(i) = (*src.add(i)).load(Ordering::Relaxed);
+                        }
+                        bytes.set_len(len);
+                    }
                 }
                 inner.pending_commit_runs.push((run, bytes));
             }
@@ -2790,6 +2811,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: Some(4),
                 },
@@ -2808,6 +2830,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3047,6 +3070,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3133,6 +3157,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3214,6 +3239,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3280,6 +3306,7 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
+                    is_shared: true,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },

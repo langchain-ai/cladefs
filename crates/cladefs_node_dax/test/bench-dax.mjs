@@ -544,7 +544,10 @@ function runDiskBench(modeLabel, v1, socketPath, wasmMod) {
       partialMs.push(performance.now() - t0);
     }
     results.unmap_1m_full = { medMs: median(fullMs) };
-    results.unmap_4k_partial = { medMs: median(partialMs) };
+    results.unmap_4k = {
+      medMs: median(partialMs),
+      partialHostPage: hostPageSize() > DAX_PAGE_SIZE,
+    };
     disk.close({ commit: false });
   }
 
@@ -649,9 +652,11 @@ async function main() {
     console.log(
       `  reclaim_16m + refault_16m    reclaim=${r.reclaim_16m.medMs.toFixed(2)} ms, refault=${r.refault_16m.medMs.toFixed(2)} ms (${r.refault_16m.mibPerSec.toFixed(0)} MiB/s)`
     );
-    console.log(
-      `  unmap (1M full / 4K partial) full=${r.unmap_1m_full.medMs.toFixed(3)} ms, partial=${r.unmap_4k_partial.medMs.toFixed(3)} ms`
-    );
+      const label4k = r.unmap_4k.partialHostPage ? '4K partial' : '4K single';
+      console.log(
+        `  unmap (1M full / ${label4k})`.padEnd(31) +
+          `full=${r.unmap_1m_full.medMs.toFixed(3)} ms, 4k=${r.unmap_4k.medMs.toFixed(3)} ms`
+      );
     console.log('');
     }
   }

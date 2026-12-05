@@ -12,9 +12,9 @@ Restore Turboshaft wasm_bulkmem_inlining (memory.copy <= 112B, memory.fill <= 14
  .../backend/arm64/code-generator-arm64.cc     | 129 +++++----
  .../backend/x64/code-generator-x64.cc         |  68 ++---
  deps/v8/src/wasm/baseline/liftoff-compiler.cc |   4 +-
- .../v8/src/wasm/turboshaft-graph-interface.cc | 252 ++++++++++++------
+ .../v8/src/wasm/turboshaft-graph-interface.cc | 255 ++++++++++++------
  deps/v8/src/wasm/wasm-external-refs.cc        |   2 +-
- 5 files changed, 261 insertions(+), 194 deletions(-)
+ 5 files changed, 264 insertions(+), 194 deletions(-)
 
 diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
 index 513935bf..10f7e592 100644
@@ -291,10 +291,14 @@ index 8ce52f87..d55de233 100644
            zone_, decoder->position(), regs_to_save,
            __ cache_state()->cached_instance_data, safepoint_info,
 diff --git a/deps/v8/src/wasm/turboshaft-graph-interface.cc b/deps/v8/src/wasm/turboshaft-graph-interface.cc
-index bf788565..6dd13b99 100644
+index bf788565..d26f1be3 100644
 --- a/deps/v8/src/wasm/turboshaft-graph-interface.cc
 +++ b/deps/v8/src/wasm/turboshaft-graph-interface.cc
-@@ -4178,39 +4178,51 @@ class TurboshaftGraphBuildingInterface
+@@ -4175,42 +4175,55 @@ class TurboshaftGraphBuildingInterface
+     IF (UNLIKELY(__ Word32Equal(result, 2))) {
+       CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
+                                                                        {});
++      instance_cache_.ReloadCachedMemory();
      }
    }
  
@@ -369,7 +373,7 @@ index bf788565..6dd13b99 100644
      // We've performed the bounds check above.
      constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
  
-@@ -4289,22 +4301,56 @@ class TurboshaftGraphBuildingInterface
+@@ -4289,22 +4302,57 @@ class TurboshaftGraphBuildingInterface
      V<WordPtr> size_op =
          MemoryAddressToUintPtrOrOOBTrap(min_address_type, size.op);
  
@@ -389,6 +393,7 @@ index bf788565..6dd13b99 100644
 +      IF (UNLIKELY(__ Word32Equal(result, 2))) {
 +        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(
 +            decoder, {});
++        instance_cache_.ReloadCachedMemory();
 +      }
 +    };
 +    const bool any_memory64 =
@@ -430,7 +435,7 @@ index bf788565..6dd13b99 100644
            return;
          }
        }
-@@ -4312,53 +4358,59 @@ class TurboshaftGraphBuildingInterface
+@@ -4312,53 +4360,59 @@ class TurboshaftGraphBuildingInterface
  #endif  // V8_TARGET_ARCH_64_BIT
  
  #if V8_TARGET_ARCH_ARM64
@@ -522,7 +527,7 @@ index bf788565..6dd13b99 100644
      // We've performed the bounds check above.
      constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
  
-@@ -4420,48 +4472,71 @@ class TurboshaftGraphBuildingInterface
+@@ -4420,48 +4474,72 @@ class TurboshaftGraphBuildingInterface
          MemoryAddressToUintPtrOrOOBTrap(address_type, dst.op);
      V<WordPtr> size_op = MemoryAddressToUintPtrOrOOBTrap(address_type, size.op);
  
@@ -541,6 +546,7 @@ index bf788565..6dd13b99 100644
 +      IF (UNLIKELY(__ Word32Equal(result, 2))) {
 +        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(
 +            decoder, {});
++        instance_cache_.ReloadCachedMemory();
 +      }
 +    };
 +
@@ -618,7 +624,7 @@ index bf788565..6dd13b99 100644
    }
  
    void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
-@@ -5999,7 +6074,8 @@ class TurboshaftGraphBuildingInterface
+@@ -5999,7 +6077,8 @@ class TurboshaftGraphBuildingInterface
          // Since memory size caching is particularly important for asm.js,
          // which never uses growable or shared memories, this limitation is
          // considered acceptable for now.
@@ -628,7 +634,7 @@ index bf788565..6dd13b99 100644
          // Trap handler enabled memories never move.
          // Memories that can't grow have no reason to move.
          // Shared memories can only be grown in-place.
-@@ -6053,9 +6129,9 @@ class TurboshaftGraphBuildingInterface
+@@ -6053,9 +6132,9 @@ class TurboshaftGraphBuildingInterface
      V<WordPtr> LoadMemSize() {
        DCHECK(has_memory_);
        LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
@@ -640,7 +646,7 @@ index bf788565..6dd13b99 100644
          kind = kind.NotLoadEliminable();
        }
        if (!memory_can_grow_ && !memory_is_memory64_) kind = kind.Immutable();
-@@ -7707,8 +7783,8 @@ class TurboshaftGraphBuildingInterface
+@@ -7707,8 +7786,8 @@ class TurboshaftGraphBuildingInterface
                  : compiler::turboshaft::SelectOp::Implementation::kBranch);
        }
        uint32_t size_and_flags =
