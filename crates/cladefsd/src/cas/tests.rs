@@ -6852,7 +6852,7 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     node.cas.retire_pack(&key2);
     assert!(node.cas.is_pack_retired(&key2));
     assert!(
-        !node.cas.confirm_reconciled_pack_if_current(&key2, &table_a.entries, q_before_retire),
+        !node.cas.confirm_reconciled_pack_if_current(&key2, &table_a, q_before_retire),
         "confirm_reconciled_pack_if_current must reject confirmation superseded by pack retirement"
     );
     assert!(
@@ -6870,14 +6870,15 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     // confirm `key2` once no newer quarantine/retirement intervenes.
     let q_after_retire = node.cas.quarantine_gen();
     assert!(
-        node.cas.confirm_reconciled_pack_if_current(&key2, &table_a.entries, q_after_retire),
+        node.cas.confirm_reconciled_pack_if_current(&key2, &table_a, q_after_retire),
         "fresh confirmation with no intervening quarantine or retirement must succeed"
     );
     assert!(!node.cas.is_pack_retired(&key2));
     assert_eq!(node.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
 
-    // 3. Review 652 #4079: a per-coordinate payload-corruption retirement (`cas.retire`) MUST NOT
-    //    be cleared by a suffix-only `confirm_reconciled_pack_if_current`.
+    // 3. Review 652 #4079 & review 656 #4142: a per-coordinate payload-corruption retirement
+    //    (`cas.retire`) MUST NOT be cleared by suffix-only `confirm_reconciled_pack_if_current`
+    //    nor restored by `learn_pack` on an intact manifested local pack.
     let blob_c = noise(0x4079, 512);
     let rec_c = format::Record::of(format::sha256(&blob_c), &blob_c, 0);
     let table_c = Table { entries: vec![(rec_c.sha, rec_c.stored_at(0))] };
@@ -6888,7 +6889,7 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     assert!(node.cas.is_retired(&rec_c.sha, &remote_c));
     let q_corrupt = node.cas.quarantine_gen();
     assert!(
-        node.cas.confirm_reconciled_pack_if_current(&key3, &table_c.entries, q_corrupt),
+        node.cas.confirm_reconciled_pack_if_current(&key3, &table_c, q_corrupt),
         "suffix confirmation must still complete without stalling"
     );
     assert!(
@@ -6929,7 +6930,11 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     assert!(node.cas.is_replaced_reject_all(&huge_key));
     let q_huge = node.cas.quarantine_gen();
     assert!(
-        node.cas.confirm_reconciled_pack_if_current(&huge_key, &huge_table.entries[..1], q_huge),
+        node.cas.confirm_reconciled_pack_if_current(
+            &huge_key,
+            &Table { entries: huge_table.entries[..1].to_vec() },
+            q_huge,
+        ),
         "RejectAll pack confirmation must return true so Flush completes"
     );
     assert!(node.cas.is_replaced_reject_all(&huge_key));
@@ -6949,6 +6954,97 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     assert!(
         node.cas.is_pack_retired(&retired_key),
         "manifest/unconditional replace_pack_entries must not clear whole-pack retirement"
+    );
+
+    // 6. Review 656 #4143: lifting a whole-pack retirement via `confirm_reconciled_pack_if_current`
+    //    must strip stale sibling coordinates absent from the confirmed live table BEFORE unmasking
+    //    `retired_packs`.
+    let sib_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004143.pack"));
+    let blob_keep = noise(0x4143, 256);
+    let blob_stale = noise(0x4144, 256);
+    let rec_keep = format::Record::of(format::sha256(&blob_keep), &blob_keep, 0);
+    let rec_stale = format::Record::of(format::sha256(&blob_stale), &blob_stale, 0);
+    let keep_stored = rec_keep.stored_at(0);
+    let stale_stored = rec_stale.stored_at(rec_keep.encode().len() as u64);
+    node.cas.learn_remote(rec_keep.sha, Remote { key: Arc::clone(&sib_key), stored: keep_stored });
+    node.cas
+        .learn_remote(rec_stale.sha, Remote { key: Arc::clone(&sib_key), stored: stale_stored });
+    node.cas.retire_pack(&sib_key);
+    let q_sib = node.cas.quarantine_gen();
+    let keep_only_table = Table { entries: vec![(rec_keep.sha, keep_stored)] };
+    assert!(
+        node.cas.confirm_reconciled_pack_if_current(&sib_key, &keep_only_table, q_sib),
+        "confirming a live table for a previously retired pack must succeed"
+    );
+    assert!(!node.cas.is_pack_retired(&sib_key));
+    assert!(
+        node.cas.find_missing(&[digest(&blob_keep)], false).await.unwrap().is_empty(),
+        "confirmed blob_keep must be indexed"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_stale)], false).await.unwrap(),
+        vec![digest(&blob_stale)],
+        "stale sibling blob_stale must be stripped before unmasking retired_packs"
+    );
+
+    // 7. Review 656 #4144: when `replaced_packs` holds an obsolete `Exact` allowlist (e.g.
+    //    `table_y`) and the live bucket pack matches `table_x`, `confirm_reconciled_pack_if_current`
+    //    must reconcile the allowlist to `table_x` and return `true` so `Flush` completes.
+    let flip_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004144.pack"));
+    let blob_x = noise(0x4145, 256);
+    let blob_y = noise(0x4146, 256);
+    let rec_x = format::Record::of(format::sha256(&blob_x), &blob_x, 0);
+    let rec_y = format::Record::of(format::sha256(&blob_y), &blob_y, 0);
+    let table_x = Table { entries: vec![(rec_x.sha, rec_x.stored_at(0))] };
+    let table_y = Table { entries: vec![(rec_y.sha, rec_y.stored_at(0))] };
+    let q_y = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&flip_key, &table_y, q_y));
+    let q_x = node.cas.quarantine_gen();
+    assert!(
+        node.cas.confirm_reconciled_pack_if_current(&flip_key, &table_x, q_x),
+        "fresh live table_x must reconcile obsolete Exact(table_y) allowlist instead of stalling Flush"
+    );
+    assert!(
+        node.cas.find_missing(&[digest(&blob_x)], false).await.unwrap().is_empty(),
+        "blob_x from live verified table_x must be indexed"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_y)], false).await.unwrap(),
+        vec![digest(&blob_y)],
+        "obsolete blob_y must be stripped when live table_x replaces Exact(table_y)"
+    );
+
+    // 8. Review 656 #4142: `learn_pack` on an intact manifested local pack must install `local`
+    //    without restoring a remote coordinate previously retired for payload corruption.
+    let blob_d = noise(0x4142, 256);
+    let rec_d = format::Record::of(format::sha256(&blob_d), &blob_d, 0);
+    let local_pack = local_cell::upload::blocking(|| {
+        let p = node.cas.store.pack_of(std::slice::from_ref(&rec_d), 4096).unwrap();
+        node.cas.store.manifested(&p).unwrap();
+        p
+    });
+    let local_remote_key = local_pack.uploaded_key(&node.cas.settings).unwrap();
+    let local_stored = local_pack.entries()[0].1;
+    let corrupt_remote = Remote { key: local_remote_key, stored: local_stored };
+    node.cas.retire(&rec_d.sha, &corrupt_remote);
+    node.cas.learn_pack(&local_pack);
+    assert!(
+        node.cas.find_missing(&[digest(&blob_d)], false).await.unwrap().is_empty(),
+        "learn_pack must still index the intact local pack copy"
+    );
+    // Once the local pack is evicted, `blob_d` must report missing because `learn_pack` must not
+    // have restored the retired corrupt remote coordinate (review 656 #4142).
+    local_cell::upload::blocking(|| {
+        node.cas.store.discard(&local_pack);
+        node.cas.forget_local_pack(&local_pack);
+    });
+    assert!(node.cas.is_retired(&rec_d.sha, &corrupt_remote));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_d)], false).await.unwrap(),
+        vec![digest(&blob_d)],
+        "learn_pack must not restore a remote coordinate retired for payload corruption"
     );
 }
 

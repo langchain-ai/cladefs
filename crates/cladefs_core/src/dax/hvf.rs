@@ -675,7 +675,7 @@ impl HvfSecondStage {
             let unnamed: Vec<u64> = {
                 let state = self.state.lock().unwrap();
                 if state.releasing {
-                    return Ok(());
+                    return Err(Errno::ENOTCONN);
                 }
                 (offset..end)
                     .step_by(self.unit as usize)
@@ -692,7 +692,7 @@ impl HvfSecondStage {
             let start = std::time::Instant::now();
             let mut state = self.state.lock().unwrap();
             if state.releasing {
-                return Ok(());
+                return Err(Errno::ENOTCONN);
             }
             let mut named = 0u64;
             let mut all = true;
@@ -2313,6 +2313,12 @@ mod tests {
         }
         assert_eq!(stage.fault(named_fail, Access::Read), Err(Errno::ENOTCONN));
         assert_eq!(stage.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::ENOTCONN));
+        // Review 656 #4141: `make_private` during incomplete release must return `ENOTCONN`
+        // rather than acknowledging `Ok(())` while the named unit remains shared.
+        assert_eq!(
+            futures::executor::block_on(stage.make_private(&Silent, named_fail, unit)),
+            Err(Errno::ENOTCONN)
+        );
         // Review 652 #4076: wire `try_unmap` during incomplete release must NOT acknowledge a
         // range that still contains a retained guest mapping, while already-unmapped ranges pass.
         assert!(

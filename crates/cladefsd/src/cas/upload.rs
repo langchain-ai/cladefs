@@ -1567,7 +1567,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             let q_gen = cas.quarantine_gen();
             match super::remote::read_reconciled_table(cas, &key, size, table_fp).await {
                 Ok(super::remote::ReconciledTable::Matched(_)) => {
-                    if !cas.confirm_reconciled_pack_if_current(&key, &listed.table.entries, q_gen) {
+                    if !cas.confirm_reconciled_pack_if_current(&key, &listed.table, q_gen) {
                         // A manifest conflict quarantine, replacement, or pack retirement arrived
                         // concurrently with post-PUT verification: keep `manifest_published = true`
                         // and retry rather than stripping retirement or confirming stale
