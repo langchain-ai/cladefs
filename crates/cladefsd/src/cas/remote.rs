@@ -329,12 +329,12 @@ impl RootEnumPhase {
         self.partials.retain(|e| e.last_progress_at.elapsed() < ROOT_ENUM_TTL);
     }
 
-    fn take_for(&mut self, min_gen: u64) -> Result<Vec<String>, Option<RootEnum>> {
+    fn take_for(&mut self, min_gen: u64) -> Result<(u64, Vec<String>), Option<RootEnum>> {
         self.prune_expired();
         if let Some(done) = self.complete.as_ref()
             && done.enum_gen >= min_gen
         {
-            return Ok(done.prefixes.clone());
+            return Ok((done.enum_gen, done.prefixes.clone()));
         }
         // Resume the most-advanced partial cursor valid for `min_gen` without disturbing older
         // cursors belonging to other in-flight lookups (#3657, #3658).
@@ -462,6 +462,13 @@ impl Refresher {
     /// (review 564 #3629).
     pub(crate) fn might_be_in_bucket(&self, digest: &Digest) -> bool {
         !self.bloom_complete.load(Ordering::Acquire) || self.bucket_bloom.might_contain(digest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manifest_advanced(&self, digest: &Digest) -> bool {
+        self.evicted_progress.lock().unwrap().peek(digest).is_some_and(|p| {
+            matches!(p.manifests, PhaseProgress::At { .. } | PhaseProgress::Complete)
+        })
     }
 
     /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +
@@ -1259,13 +1266,17 @@ pub(crate) async fn lookup_evicted_with_budget(
             (p != PhaseProgress::Complete).then_some(p)
         })
         .max();
+    // Select the OLDEST (`min`) registration cohort at the selected cursor position so newly
+    // added digests in a growing retry batch never starve an existing digest's partial root
+    // pagination cursor; only digests with `registered_gen <= used_enum_gen` are credited with
+    // the resulting progress (review 570 #3657, review 571 #3671).
     let p1_cohort_reg = p1_start.as_ref().map_or(0, |start| {
         wanted
             .iter()
             .filter(|d| !found.contains_key(*d))
             .filter_map(|d| progress_map.get(d).filter(|s| s.manifests == *start))
             .map(|s| s.registered_gen)
-            .max()
+            .min()
             .unwrap_or(new_reg_gen)
     });
     let p2_cohort_reg = p2_start.as_ref().map_or(0, |start| {
@@ -1274,7 +1285,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             .filter(|d| !found.contains_key(*d))
             .filter_map(|d| progress_map.get(d).filter(|s| s.packs == *start))
             .map(|s| s.registered_gen)
-            .max()
+            .min()
             .unwrap_or(new_reg_gen)
     });
 
@@ -1355,11 +1366,11 @@ pub(crate) async fn lookup_evicted_with_budget(
         budget_exhausted: &mut bool,
         io_err: &mut bool,
         first_err: &mut Option<String>,
-    ) -> Vec<String> {
+    ) -> (Option<u64>, Vec<String>) {
         let (enum_gen, mut day_prefixes, mut after, mut last_progress_at) = {
             let mut cache = cas.refresher.root_enum.lock().unwrap();
             match cache.slot(packs_phase).take_for(min_root_gen) {
-                Ok(prefixes) => return prefixes,
+                Ok((used_gen, prefixes)) => return (Some(used_gen), prefixes),
                 Err(Some(partial)) => (
                     partial.enum_gen,
                     partial.prefixes,
@@ -1392,7 +1403,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         last_progress_at,
                     });
                 }
-                return Vec::new();
+                return (None, Vec::new());
             };
             last_progress_at = Instant::now();
             if day_prefixes.len().saturating_add(listing.prefixes.len()) > MAX_DAY_PREFIXES {
@@ -1400,7 +1411,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 first_err.get_or_insert_with(|| {
                     format!("listing {root}: exceeded {MAX_DAY_PREFIXES} day prefixes")
                 });
-                return Vec::new();
+                return (None, Vec::new());
             }
             day_prefixes.extend(listing.prefixes);
             match listing.next {
@@ -1415,7 +1426,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         next_token: None,
                         last_progress_at,
                     });
-                    return day_prefixes;
+                    return (Some(enum_gen), day_prefixes);
                 }
             }
         }
@@ -1464,8 +1475,9 @@ pub(crate) async fn lookup_evicted_with_budget(
     // opaque page token; board 16056 / review 565 #3635, review 566 #3640, review 567 #3643,
     // review 568 #3650).
     let mut p1_end = p1_start.clone().unwrap_or(PhaseProgress::Complete);
+    let mut p1_used_gen: Option<u64> = None;
     if let Some(p1_from) = p1_start.as_ref() {
-        let manifest_days = list_day_prefixes(
+        let (used_gen, manifest_days) = list_day_prefixes(
             cas,
             &cas.settings.manifests(),
             false,
@@ -1478,6 +1490,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             &mut first_err,
         )
         .await;
+        p1_used_gen = used_gen;
 
         if !phase1_exhausted && !p1_io_err {
             let segments = forward_segments(manifest_days, p1_from);
@@ -1695,13 +1708,14 @@ pub(crate) async fn lookup_evicted_with_budget(
     // packs always make forward progress across retries (board 16057 / review 565 #3636, review
     // 566 #3640, review 567 #3643, review 568 #3650).
     let mut p2_end = p2_start.clone().unwrap_or(PhaseProgress::Complete);
+    let mut p2_used_gen: Option<u64> = None;
     if found.len() < wanted.len()
         && run_phase2
         && !remaining_until(scan_deadline).is_zero()
         && let Some(p2_from) = p2_start.as_ref()
     {
         let packs_root = cas.settings.packs();
-        let pack_days = list_day_prefixes(
+        let (used_gen, pack_days) = list_day_prefixes(
             cas,
             &packs_root,
             true,
@@ -1714,6 +1728,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             &mut first_err,
         )
         .await;
+        p2_used_gen = used_gen;
 
         if !phase2_exhausted && !p2_io_err {
             let segments = forward_segments(pack_days, p2_from);
@@ -1935,11 +1950,15 @@ pub(crate) async fn lookup_evicted_with_budget(
             let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
             let reg_gen = prev.map_or(new_reg_gen, |p| p.registered_gen);
             let next_m = match &p1_start {
-                Some(start) if prev_m == *start => p1_end.clone(),
+                Some(start) if prev_m == *start && p1_used_gen.is_some_and(|g| reg_gen <= g) => {
+                    p1_end.clone()
+                }
                 _ => prev_m,
             };
             let next_p = match &p2_start {
-                Some(start) if prev_p == *start => p2_end.clone(),
+                Some(start) if prev_p == *start && p2_used_gen.is_some_and(|g| reg_gen <= g) => {
+                    p2_end.clone()
+                }
                 _ => prev_p,
             };
             let done = next_m == PhaseProgress::Complete

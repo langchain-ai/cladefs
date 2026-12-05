@@ -3757,8 +3757,25 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
         .expect("opening dirty CAS packs against a different bucket must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
 
-    // 4. Review 570 #3655: malformed `.origin` or missing `.origin` with dirty `.open`/`.pack`
-    //    files must also fail closed with `InvalidData` without deleting dirty packs.
+    // 4. Review 570 #3655 & review 571 #3668/#3670: changing ONLY `cas.prefix` while a dirty
+    //    `.open`/`.pack` exists, malformed/empty prefix in `.origin`, oversized `.origin`, or
+    //    missing `.origin` with dirty packs must all fail closed with `InvalidData` without
+    //    deleting dirty packs.
+    let v3_settings = Settings { prefix: "_cas_v3/".to_owned(), ..v2_settings.clone() };
+    let prefix_dirty_err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            Arc::clone(&mesh),
+            v3_settings,
+            "memory:///test-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("changing cas.prefix with dirty packs must fail closed (#3668)");
+    assert_eq!(prefix_dirty_err.kind(), std::io::ErrorKind::InvalidData, "{prefix_dirty_err}");
+
     let origin_path = dir.join("cas/.origin");
     std::fs::write(&origin_path, "corrupt-no-prefix\n").unwrap();
     let corrupt_err = cluster
@@ -3774,6 +3791,40 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
         .err()
         .expect("corrupt .origin must fail closed");
     assert_eq!(corrupt_err.kind(), std::io::ErrorKind::InvalidData, "{corrupt_err}");
+
+    let valid_hash = format::hex(&format::sha256(b"memory:///test-bucket"));
+    std::fs::write(&origin_path, format!("bucket={valid_hash}\nprefix=\n")).unwrap();
+    let empty_prefix_err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            Arc::clone(&mesh),
+            v2_settings.clone(),
+            "memory:///test-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("empty prefix in .origin must be treated as corrupt (#3670)");
+    assert_eq!(empty_prefix_err.kind(), std::io::ErrorKind::InvalidData, "{empty_prefix_err}");
+
+    {
+        let oversized = std::fs::File::create(&origin_path).unwrap();
+        oversized.set_len(10 << 20).unwrap();
+    }
+    let oversized_err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            Arc::clone(&mesh),
+            v2_settings.clone(),
+            "memory:///test-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("oversized sparse .origin must be rejected without exhausting memory (#3670)");
+    assert_eq!(oversized_err.kind(), std::io::ErrorKind::InvalidData, "{oversized_err}");
 
     std::fs::remove_file(&origin_path).unwrap();
     let missing_err = cluster
@@ -3796,6 +3847,24 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
             .any(|e| e.file_name().to_string_lossy().ends_with(".open")),
         "dirty .open pack must not be deleted on origin refusal"
     );
+
+    // 5. Review 571 #3669: two formatted buckets at the same URL/endpoint, or two endpoints for
+    //    the same unformatted URL, must produce distinct origin provenance strings.
+    let b_one = ObjectBucket::new(Arc::new(InMemory::new()), "");
+    let b_two = ObjectBucket::new(Arc::new(InMemory::new()), "");
+    bucket_cell::identity::format(&b_one, &bucket_cell::identity::Details::default())
+        .await
+        .unwrap();
+    bucket_cell::identity::format(&b_two, &bucket_cell::identity::Details::default())
+        .await
+        .unwrap();
+    let orig_one = resolve_bucket_origin(&b_one, "s3://same-bucket", "https://ep-a").await.unwrap();
+    let orig_two = resolve_bucket_origin(&b_two, "s3://same-bucket", "https://ep-a").await.unwrap();
+    assert_ne!(orig_one, orig_two, "distinct formatted buckets must have distinct origins (#3669)");
+    let unfmt = ObjectBucket::new(Arc::new(InMemory::new()), "");
+    let ep_a = resolve_bucket_origin(&unfmt, "s3://same-bucket", "https://ep-a").await.unwrap();
+    let ep_b = resolve_bucket_origin(&unfmt, "s3://same-bucket", "https://ep-b").await.unwrap();
+    assert_ne!(ep_a, ep_b, "distinct endpoints must have distinct origins (#3669)");
 }
 
 /// Board 15951: disk admission must reserve physical pack bytes (record headers, stored payload,
@@ -3925,6 +3994,30 @@ async fn action_writer_and_cache_backlogs_respect_memory_and_concurrency_caps() 
         0,
         "rejected compressible append must release its disk admission"
     );
+
+    // 2b. Review 571 #3676: a mixed batch carrying an already-deduped inline `told` payload plus
+    //     a tiny new small blob must charge the `told` payload against `writer_queue_bytes` (`4 KiB`).
+    let dedup_1800 = noise(14_012, 1800);
+    let tiny_new = noise(14_011, 512);
+    node.cas.put(vec![(digest(&dedup_1800), dedup_1800.clone())]).await.remove(0).unwrap();
+    // Now `dedup_1800` is dirty-owned (`dirty = true`) and `< push_below_bytes`, so a batch with
+    // `[dedup_1800, dedup_1800, tiny_new]` copies `dedup_1800` twice into `told` (~3600 B) plus
+    // `tiny_new` raw + record (~1088 B) > 4 KiB -> rejected by writer backlog limit!
+    let mixed_res = node
+        .cas
+        .put(vec![
+            (digest(&dedup_1800), dedup_1800.clone()),
+            (digest(&dedup_1800), dedup_1800.clone()),
+            (digest(&tiny_new), tiny_new),
+        ])
+        .await;
+    assert!(mixed_res[0].is_ok() && mixed_res[1].is_ok());
+    assert_eq!(
+        mixed_res[2].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "retained inline `told` buffers must be charged against writer backlog cap (#3676)"
+    );
+    node.flush().await;
 
     // 3. Detached `Cas::cache` byte cap (`4 KiB`): reading a 16 KiB remote blob returns the blob
     //    to the caller while skipping the oversized detached disk cache fill.
@@ -4072,6 +4165,87 @@ async fn shared_open_pack_trailer_cache_reservation_part_cache_coordination_and_
     tokio::time::timeout(PATIENCE, flush_task).await.unwrap().unwrap().unwrap();
     let cold = cluster.node("cold_repack", settings(), false);
     assert_eq!(cold.get(&rb).await.as_deref(), Ok(&rb[..]));
+
+    // 5. #3672 & #3677: partial `.copen` cache packs respect `disk_bytes`, get reclaimed when
+    //    durable puts need space under a tight managed allowance, and queued cache fills respect
+    //    a lowered `HostDisk::set_cap` before writing.
+    let cap_node = cluster.node(
+        "copen_reclaim",
+        Settings { disk_bytes: 256 << 10, pack_bytes: 16 << 20, flush: NEVER, ..settings() },
+        false,
+    );
+    let cap_disk = cap_node.cas.store.disk().clone();
+    // Reserve > disk_bytes (256 KiB) for cache fails even when managed allowance is uncapped (#3672).
+    assert!(
+        cap_node.cas.store.reserve_cache(300 << 10).is_none(),
+        "reserve_cache must enforce CAS disk_bytes cap (#3672)"
+    );
+    // Lowering hard cap via `set_cap` after reserving makes `cache_write_allowed()` return false
+    // and rejects `writer.cache` with WouldBlock, releasing `cache_pinned` (#3677).
+    let res_before_cap = cap_node.cas.store.reserve_cache(64 << 10).unwrap();
+    cap_disk.set_cap(Some(1024));
+    assert!(!cap_node.cas.store.cache_write_allowed());
+    let dummy_rec = format::Record::of(format::sha256(b"r571-cap"), b"r571-cap", 0);
+    let cache_err = cap_node.cas.writer.cache(dummy_rec, res_before_cap).await.unwrap_err();
+    assert_eq!(cache_err.kind(), std::io::ErrorKind::WouldBlock, "{cache_err}");
+    assert_eq!(cap_node.cas.store.cache_pinned(), 0);
+    cap_disk.set_cap(None);
+
+    // Fill a partial `.copen` pack (~180 KiB) under a 220 KiB managed allowance, then verify a
+    // durable 100 KiB `Cas::put` reclaims the `.copen` pack and succeeds (#3672).
+    let remote_src = cluster.node("remote_src", settings(), false);
+    let cached_blob = noise(15_003, 180 << 10);
+    remote_src.put(&[&cached_blob]).await;
+    remote_src.flush().await;
+    cap_disk.govern(220 << 10, 0, false);
+    assert_eq!(cap_node.get(&cached_blob).await.as_deref(), Ok(&cached_blob[..]));
+    assert!(
+        eventually(|| cap_node.cas.counts.cached.load(Ordering::Relaxed) == 1).await,
+        "cached blob must write into open .copen pack"
+    );
+    assert!(cap_node.cas.store.cache_pinned() > 150 << 10, "partial .copen pack is pinned");
+    let durable_blob = noise(15_004, 100 << 10);
+    cap_node.cas.put(vec![(digest(&durable_blob), durable_blob.clone())]).await.remove(0).unwrap();
+    assert_eq!(
+        cap_node.cas.store.cache_pinned(),
+        0,
+        "durable put must reclaim partial .copen pack (#3672)"
+    );
+    cap_disk.govern(u64::MAX, 0, false);
+
+    // 6. #3678: a damaged pack with one intact blob and one corrupt blob whose repack is blocked
+    //    by ReadOnly and retried must increment `counts.corrupt` and flush lost-blob count ONCE,
+    //    not once per retry. Place `bad_b` (4 KiB) first so its payload lies in block 0 before
+    //    `direct::Tail`'s trailing partial block.
+    let dmg = cluster.node("dmg_once", Settings { flush: NEVER, ..settings() }, false);
+    dmg.cas.indexed().await;
+    let corrupt_before = dmg.cas.counts.corrupt.load(Ordering::Relaxed);
+    let bad_b = noise(15_006, 4096);
+    let good_b = noise(15_005, 4096);
+    dmg.put(&[&bad_b, &good_b]).await;
+    let open_name = dmg.files().into_iter().find(|n| n.ends_with(".open")).unwrap();
+    let open_path = dmg.dir.join("cas").join(&open_name);
+    let mut raw_pack = std::fs::read(&open_path).unwrap();
+    raw_pack[100] ^= 0xff;
+    std::fs::write(&open_path, &raw_pack).unwrap();
+    dmg.cas.store.disk().set_placement(bucket_cell::host_disk::DiskPlacement::ReadOnly);
+    let dmg_cas = Arc::clone(&dmg.cas);
+    let dmg_flush = tokio::spawn(async move { dmg_cas.flush().await });
+    // Let upload retry `repack` multiple times while ReadOnly.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    dmg.cas.store.disk().set_placement(bucket_cell::host_disk::DiskPlacement::ReadWrite);
+    let dmg_err = tokio::time::timeout(PATIENCE, dmg_flush).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(dmg_err.code(), tonic::Code::DataLoss, "{dmg_err:?}");
+    assert_eq!(
+        dmg.cas.counts.corrupt.load(Ordering::Relaxed) - corrupt_before,
+        1,
+        "repack retries must count the single damaged blob exactly once (#3678)"
+    );
+    assert!(
+        dmg_err.message().contains("1 "),
+        "flush DataLoss must report 1 lost blob, got: {}",
+        dmg_err.message()
+    );
 }
 
 /// Review 570 #3657 & #3658:
@@ -4208,6 +4382,33 @@ async fn root_enum_generation_fencing_and_concurrent_cursor_preservation() {
         found_c.get(&c_d).map(|r| r.key.as_ref()),
         Some(c_pack_key.as_ref()),
         "fresh lookup must discover newly uploaded day 20260109 (#3657)"
+    );
+
+    // 3. #3671: Retrying absent digest `A3` at `max_pages = 1` while adding a brand-new unresolved
+    //    digest `B_k` to the batch on EVERY retry must NOT starve `A3`'s partial root cursor.
+    let absent_a3 = Digest { sha: format::sha256(b"r571-absent-a3"), size: 12 };
+    let mut a3_batch = HashSet::from([absent_a3]);
+    let mut a3_advanced = false;
+    for k in 0u64..12 {
+        let (_, err) =
+            remote::lookup_evicted_with_budget(&reader.cas, &a3_batch, &HashSet::new(), one_page)
+                .await;
+        if err.is_none() {
+            a3_advanced = true;
+            break;
+        }
+        // Verify A3 advances past NotStarted once its 4-page root listing completes, despite a
+        // newly registered digest being added on every single retry.
+        if reader.cas.refresher.manifest_advanced(&absent_a3) {
+            a3_advanced = true;
+            break;
+        }
+        let fresh_b = Digest { sha: format::sha256(&k.to_le_bytes()), size: 12 };
+        a3_batch.insert(fresh_b);
+    }
+    assert!(
+        a3_advanced,
+        "newly added batch members must not starve an older digest's partial root cursor (#3671)"
     );
 }
 

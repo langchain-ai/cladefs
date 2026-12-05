@@ -658,14 +658,18 @@ impl HostDisk {
         }
     }
 
-    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
-    pub fn spare(&self) -> u64 {
+    /// Effective governed allowance taking any per-disk hard cap into account immediately.
+    pub fn effective_allowance(&self) -> u64 {
         let allowance = self.allowance();
-        let effective = match self.cap() {
+        match self.cap() {
             Some(cap) => allowance.min(cap),
             None => allowance,
-        };
-        effective.saturating_sub(self.cells.charged())
+        }
+    }
+
+    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
+    pub fn spare(&self) -> u64 {
+        self.effective_allowance().saturating_sub(self.cells.charged())
     }
 
     /// Bytes of spare capacity available to CAS non-evictable space after subtracting both cell
@@ -673,6 +677,13 @@ impl HostDisk {
     /// the same disk allowance or cap (board 15951, review 570 #3661).
     pub fn spare_for_cas(&self) -> u64 {
         self.spare().saturating_sub(self.cache.get())
+    }
+
+    /// Bytes of spare capacity available to the part cache after subtracting cell charges and the
+    /// live CAS footprint (`max(cas, cas_pinned)`) so part-cache fills cannot double-spend
+    /// allowance already held or reserved by CAS between governor ticks (review 571 #3674).
+    pub fn spare_for_part_cache(&self) -> u64 {
+        self.spare().saturating_sub(self.cas.get().max(self.cas_pinned.get()))
     }
 
     /// Whether new cells may be placed on this disk (`Online` and `ReadWrite`).

@@ -190,7 +190,7 @@ pub(super) async fn boot_embedded(
 
     // cladefs: the CAS (board 15894), after peers are prepared, whose region and addresses its
     // calls of peers name, and before the control API serves its calls.
-    crate::cas::start_on(daemon, &config).map_err(anyhow::Error::msg)?;
+    crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
 
     if let Some(control) = &config.daemon.control_socket {
         let tenants = match &config.daemon.tenants_dir {

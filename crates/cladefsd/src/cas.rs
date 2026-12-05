@@ -789,12 +789,41 @@ pub(crate) fn on(daemon: &Daemon) -> Option<&Arc<Cas>> {
     daemon.cas.get()
 }
 
+/// Builds the durable bucket provenance string hashed into `.origin`, binding local CAS packs to
+/// the formatted bucket's `(number, id)` identity (when formatted), configured URL, and configured
+/// S3 endpoint override so two buckets sharing a URL cannot adopt each other's packs (board 15950,
+/// review 571 #3669).
+pub(crate) async fn resolve_bucket_origin(
+    bucket: &ObjectBucket,
+    url: &str,
+    endpoint: &str,
+) -> Result<String, bucket_cell::Error> {
+    let identity = bucket_cell::identity::get(bucket).await?;
+    Ok(match identity {
+        Some(id) => {
+            format!("identity:{}:{:016x}\nurl:{url}\nendpoint:{endpoint}", id.number, id.id)
+        }
+        None => format!("unformatted\nurl:{url}\nendpoint:{endpoint}"),
+    })
+}
+
+fn configured_bucket_endpoint() -> String {
+    for var in ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"] {
+        if let Ok(val) = node_local::env::var(var)
+            && !val.is_empty()
+        {
+            return val;
+        }
+    }
+    String::new()
+}
+
 /// Starts `daemon`'s CAS as `config` says, if `[cas]` enables it: its packs on the managed disk
 /// it names (or the first) recovered (a pack a crash left open closed, every pack not yet in the
 /// bucket queued for it), its writer and uploader started, and what the bucket holds of it read
 /// in the background. After peers are prepared ([`crate::peers::prepare_on`]), before the control
 /// API serves.
-pub(crate) fn start_on(
+pub(crate) async fn start_on(
     daemon: &Arc<Daemon>,
     config: &cladefs_config::Config,
 ) -> Result<(), String> {
@@ -811,8 +840,11 @@ pub(crate) fn start_on(
     let dir = root.join("cas");
     let mesh = Arc::new(peer::DaemonMesh(Arc::downgrade(daemon)));
     let runtime = crate::run::Runtime::of(daemon);
-    let origin_bucket =
-        cladefs_core::host_cell::host_bucket_url_on(&daemon.host).unwrap_or_default();
+    let bucket_url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host).unwrap_or_default();
+    let endpoint = configured_bucket_endpoint();
+    let origin_bucket = resolve_bucket_origin(&bucket, &bucket_url, &endpoint)
+        .await
+        .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
     let (cas, tasks) = local_cell::upload::blocking(|| {
         let disk = HostDisk::of_on(daemon.host.bucket_host(), &root)?;
         Cas::open(mesh, settings, bucket, &origin_bucket, &dir, disk, runtime)
@@ -1283,11 +1315,28 @@ impl Cas {
         }
     }
 
+    /// Whether this CAS stores its packs on `disk`.
+    pub(crate) fn uses_disk(&self, disk: &Arc<HostDisk>) -> bool {
+        Arc::ptr_eq(self.store.disk(), disk)
+    }
+
+    /// Triggers background eviction of evictable CAS packs (and seals any open `.copen` cache
+    /// pack) to bring total CAS bytes within `disk_bytes.min(spare_for_cas())` (review 571 #3674).
+    pub(crate) fn trim_disk(&self) {
+        self.evict_soon(self.settings.disk_bytes);
+    }
+
     /// Gives back packs until all take `most` of the disk at most, oldest first, off the runtime's
     /// workers and with no lock held as their files are removed (review 501 finding 3146): one
     /// eviction at a time, which leaves the least asked of it meanwhile.
     fn evict_soon(&self, most: u64) {
         let most = most.min(self.store.disk().spare_for_cas());
+        if self.store.bytes() <= most && self.store.cache_pinned() <= most {
+            return;
+        }
+        if self.store.cache_pinned() > 0 {
+            self.writer.seal_cache_soon();
+        }
         if self.store.bytes() <= most {
             return;
         }
@@ -1504,6 +1553,56 @@ impl Cas {
             }
         }
         let level = self.settings.level;
+        // Process `large` blobs FIRST and release their raw payload buffers before awaiting the
+        // small-blob writer queue so mixed batches never hold uncharged multi-MiB large blobs on
+        // the suspended future's stack (review 571 #3676).
+        for (at, digest, data) in large {
+            if let Err(refused) = self.store.check_writable() {
+                answers[at] = Err(refused);
+                continue;
+            }
+            let record =
+                local_cell::upload::blocking(|| format::Record::of(digest.sha, &data, level));
+            let packed = store::packed_bytes(std::slice::from_ref(&record));
+            let reservation = match self.store.admit(packed) {
+                Ok(reservation) => reservation,
+                Err(_) if self.store.cache_pinned() > 0 => {
+                    self.writer.reclaim_cache().await;
+                    match self.store.admit(packed) {
+                        Ok(reservation) => reservation,
+                        Err(refused) => {
+                            answers[at] = Err(refused);
+                            continue;
+                        }
+                    }
+                }
+                Err(refused) => {
+                    answers[at] = Err(refused);
+                    continue;
+                }
+            };
+            let written = local_cell::upload::blocking(|| {
+                self.store.pack_of(std::slice::from_ref(&record), reservation.total())
+            });
+            match written {
+                Ok(pack) => {
+                    let _ = reservation.commit();
+                    self.learn_pack(&pack);
+                    self.uploads.sealed(pack);
+                    self.counts.puts.fetch_add(1, Ordering::Relaxed);
+                    self.counts.put_bytes.fetch_add(digest.size, Ordering::Relaxed);
+                    let inline = (digest.size < push_below).then_some(data.as_slice());
+                    told.push((digest.sha, peer::location(&digest, None, inline)));
+                }
+                Err(err) => {
+                    drop(reservation);
+                    log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
+                    answers[at] = Err(Status::unavailable(format!(
+                        "keeping the blob on the host's disk: {err}"
+                    )));
+                }
+            }
+        }
         let mut kept: Vec<(Digest, Arc<[u8]>)> = Vec::new();
         if !small.is_empty() {
             let written = match self.store.check_writable() {
@@ -1516,10 +1615,9 @@ impl Cas {
                             .collect::<Vec<_>>()
                     });
                     let records_bytes = store::records_disk_bytes(&records);
-                    // Charge both retained raw caller buffers (kept alive across `append.await`
-                    // for `remember`/`announce`) and queued compressed/stored `Record` allocations
-                    // so compressible payloads cannot bypass the writer memory cap (review 570
-                    // #3663).
+                    // Charge EVERY buffer retained across `writer.append(...).await`: caller raw
+                    // `small` inputs, queued `Record` allocations, AND inline payloads already
+                    // copied into `told` (review 570 #3663, review 571 #3676).
                     let raw_retained: u64 = small
                         .iter()
                         .fold(0u64, |acc, (_, _, data)| acc.saturating_add(data.capacity() as u64));
@@ -1528,12 +1626,30 @@ impl Cas {
                             (record.stored.capacity() as u64).saturating_add(format::HEADER),
                         )
                     });
-                    let retained_bytes = raw_retained.saturating_add(records_retained);
-                    match self.store.admit_for_open(
+                    let told_retained: u64 = told
+                        .iter()
+                        .fold(0u64, |acc, (_, loc)| acc.saturating_add(loc.data.capacity() as u64));
+                    let retained_bytes =
+                        raw_retained.saturating_add(records_retained).saturating_add(told_retained);
+                    let admitted = match self.store.admit_for_open(
                         records_bytes,
                         records.len(),
                         self.settings.pack_bytes,
                     ) {
+                        Ok(reservation) => Ok(reservation),
+                        Err(_) if self.store.cache_pinned() > 0 => {
+                            // Reclaim space pinned by partial `.copen` cache packs before refusing
+                            // durable puts (review 571 #3672).
+                            self.writer.reclaim_cache().await;
+                            self.store.admit_for_open(
+                                records_bytes,
+                                records.len(),
+                                self.settings.pack_bytes,
+                            )
+                        }
+                        Err(refused) => Err(refused),
+                    };
+                    match admitted {
                         Err(refused) => Err(refused),
                         Ok(reservation) => {
                             // `reservation` moves into `Command::Append` so canceling this future
@@ -1568,40 +1684,6 @@ impl Cas {
                     for (at, ..) in &small {
                         answers[*at] = Err(refused.clone());
                     }
-                }
-            }
-        }
-        for (at, digest, data) in large {
-            if let Err(refused) = self.store.check_writable() {
-                answers[at] = Err(refused);
-                continue;
-            }
-            let record =
-                local_cell::upload::blocking(|| format::Record::of(digest.sha, &data, level));
-            let packed = store::packed_bytes(std::slice::from_ref(&record));
-            let reservation = match self.store.admit(packed) {
-                Ok(reservation) => reservation,
-                Err(refused) => {
-                    answers[at] = Err(refused);
-                    continue;
-                }
-            };
-            let written = local_cell::upload::blocking(|| {
-                self.store.pack_of(std::slice::from_ref(&record), reservation.total())
-            });
-            match written {
-                Ok(pack) => {
-                    let _ = reservation.commit();
-                    self.learn_pack(&pack);
-                    self.uploads.sealed(pack);
-                    kept.push((digest, data.into()));
-                }
-                Err(err) => {
-                    drop(reservation);
-                    log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
-                    answers[at] = Err(Status::unavailable(format!(
-                        "keeping the blob on the host's disk: {err}"
-                    )));
                 }
             }
         }

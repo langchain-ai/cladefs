@@ -999,7 +999,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
     loop {
         let key = pack.key(&cas.settings);
         let checked = local_cell::upload::blocking(|| check(&cas, &pack));
-        let records = match checked {
+        let (records, pending_damage) = match checked {
             Ok(Checked::Whole(bytes)) => {
                 let bytes = bucket_cell::Bytes::from(bytes);
                 match put_pack(&cas, &key, &bytes).await {
@@ -1031,7 +1031,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                             "cladefsd: CAS: {key}: another object is there: its blobs uploaded \
                              under another key"
                         );
-                        whole_records(&bytes, &pack.table())
+                        (whole_records(&bytes, &pack.table()), None)
                     }
                     Put::Failed(why) => {
                         let failures = failed(why, &key);
@@ -1041,20 +1041,12 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                 }
             }
             Ok(Checked::Damaged(whole, damaged)) => {
-                bucket_cell::buggify::probe("cas_corrupt_detected");
-                cas.counts.corrupt.fetch_add(damaged as u64, Ordering::Relaxed);
                 let why = format!(
                     "{key}: {damaged} of its blobs not as given on the host's disk: its {} others \
                      uploaded in another pack",
                     whole.len()
                 );
-                log::error!("cladefsd: CAS: {why}");
-                // Every flush waiting for the pack told (review 509 finding 3218).
-                if damaged > 0 {
-                    let (count, _) = lost.get_or_insert_with(|| (0, why));
-                    *count = count.saturating_add(damaged as u64);
-                }
-                whole
+                (whole, Some((damaged, why)))
             }
             Err(err) => {
                 let failures = failed(format!("reading it from the host's disk: {err}"), &key);
@@ -1063,11 +1055,27 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
             }
         };
         match local_cell::upload::blocking(|| repack(&cas, &pack, &records)) {
-            Ok(Some(again)) => {
-                bucket_cell::buggify::probe("cas_pack_repacked");
-                pack = again;
+            Ok(repacked) => {
+                // Only record corruption and lost-blob counts once `repack` has actually retired
+                // the damaged pack so failed repack retries never overcount the same damaged blobs
+                // (review 509 finding 3218, review 571 #3678).
+                if let Some((damaged, why)) = pending_damage {
+                    bucket_cell::buggify::probe("cas_corrupt_detected");
+                    cas.counts.corrupt.fetch_add(damaged as u64, Ordering::Relaxed);
+                    log::error!("cladefsd: CAS: {why}");
+                    if damaged > 0 {
+                        let (count, _) = lost.get_or_insert_with(|| (0, why));
+                        *count = count.saturating_add(damaged as u64);
+                    }
+                }
+                match repacked {
+                    Some(again) => {
+                        bucket_cell::buggify::probe("cas_pack_repacked");
+                        pack = again;
+                    }
+                    None => return Uploaded { seq, pack: None, manifested: false, lost },
+                }
             }
-            Ok(None) => return Uploaded { seq, pack: None, manifested: false, lost },
             Err(err) => {
                 let failures = failed(format!("making its blobs another pack: {err}"), &key);
                 cas.bucket.pause(failures).await;

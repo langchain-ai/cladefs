@@ -1144,7 +1144,10 @@ fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
     if !disk.accepts_writes() {
         return Some(DiskFull::Disk);
     }
-    let (allowance, cache) = (disk.allowance(), disk.cache.get());
+    // Order `Pledge::new`'s `cells.pledged` store before reading `cas_pinned` / `cache` so
+    // concurrent cell and CAS admissions cannot both observe stale counters (review 571 #3673).
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let (allowance, cache) = (disk.effective_allowance(), disk.cache.get());
     let committed = disk.cells.charged().saturating_add(disk.cas_pinned.get());
     if committed.saturating_add(cache) > allowance {
         disk.wake_governor();

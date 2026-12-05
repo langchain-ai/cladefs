@@ -1560,9 +1560,18 @@ impl Shard {
             None => {}
         }
         kept.objects.insert(key.to_owned(), Object::writing(tail.parts.clone(), TAIL));
-        let (fits, mut evicted) = kept.make_room(self.capacity(), len);
+        let (mut fits, mut evicted) = kept.make_room(self.capacity(), len);
         if fits {
             kept.take(len);
+            // Publish `disk.cache` before re-checking live capacity (Dekker exclusion with
+            // concurrent CAS admission; review 571 #3674).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if kept.bytes > self.capacity() {
+                kept.give(len);
+                fits = false;
+            }
+        }
+        if fits {
             kept.disk.cache_writing.add(len);
         } else {
             evicted.extend(kept.freed(key, TAIL));
@@ -1658,9 +1667,16 @@ impl Shard {
                 return Ok(false);
             }
             object.busy.insert(part, Busy::Writing);
-            let (fits, mut evicted) = kept.make_room(self.capacity(), len);
+            let (mut fits, mut evicted) = kept.make_room(self.capacity(), len);
             if fits {
                 kept.take(len);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if kept.bytes > self.capacity() {
+                    kept.give(len);
+                    fits = false;
+                }
+            }
+            if fits {
                 kept.disk.cache_writing.add(len);
             } else {
                 evicted.extend(kept.freed(key, part));
@@ -1707,15 +1723,23 @@ impl Shard {
                     None
                 }
             };
-            let (fits, evicted) = kept.make_room(self.capacity(), len);
+            let (mut fits, evicted) = kept.make_room(self.capacity(), len);
             if fits {
                 kept.take(len);
-            } else {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if kept.bytes > self.capacity() {
+                    kept.give(len);
+                    fits = false;
+                }
+            }
+            if !fits {
                 if let Some((parts, kept_parts)) = replaced {
                     kept.restore_object(key, parts, kept_parts);
                 } else {
                     kept.removing.remove(key);
                 }
+                drop(kept);
+                self.evict(evicted)?;
                 return Ok(false);
             }
             (replaced, evicted)
@@ -1769,10 +1793,11 @@ impl Shard {
 
     fn capacity(&self) -> u64 {
         let base = self.budget.load(Ordering::Relaxed).min(self.governed.load(Ordering::SeqCst));
-        match self.files.disk().cache_cap() {
+        let capped = match self.files.disk().cache_cap() {
             Some(cap) => base.min(cap),
             None => base,
-        }
+        };
+        capped.min(self.files.disk().spare_for_part_cache())
     }
 
     fn allows_fills(&self) -> bool {
