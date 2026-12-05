@@ -52,7 +52,10 @@ mod linux_main {
     };
     use cladefs::cladefsd::control;
     use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
-    use cladefs::cladefsd::control::proto::{GetStatsRequest, ShrinkMemoryRequest};
+    use cladefs::cladefsd::control::proto::{
+        GetStatsRequest, PeerEndpoint, SetDiskGovernanceRequest, SetScopedPeersRequest,
+        ShrinkMemoryRequest,
+    };
     use std::collections::HashSet;
     use std::fs::File;
     use std::future::poll_fn;
@@ -442,6 +445,9 @@ mod linux_main {
         put_on: [bool; 2],
         put_seq: [u64; 2],
         put_inc: [u64; 2],
+        /// True only when every referenced output blob was ALREADY durably flushed in S3 before
+        /// `PutActionResult`, guaranteeing `action_patience` cannot expire it before `Flush`.
+        durable_outputs: bool,
         flushed: bool,
     }
 
@@ -595,6 +601,10 @@ mod linux_main {
         actions_put_ok: AtomicU64,
         actions_get_ok: AtomicU64,
         shrinks_ok: AtomicU64,
+        disk_urges_ok: AtomicU64,
+        peer_churns_ok: AtomicU64,
+        corrupt_injects_ok: AtomicU64,
+        restarts_ok: AtomicU64,
         neg_checks_ok: AtomicU64,
         transient_errs: AtomicU64,
     }
@@ -668,6 +678,36 @@ mod linux_main {
         async fn control_client(&self) -> Result<CladefsdClient<Channel>> {
             let ch = self.channel().await?;
             Ok(CladefsdClient::new(ch).max_decoding_message_size(control::MAX_MESSAGE_BYTES))
+        }
+
+        async fn agent_exec(&self, timeout_ms: u64, shell_cmd: &str) -> Option<(bool, String)> {
+            let agent_addr = self.agent.as_deref()?;
+            let mut stream = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::TcpStream::connect(agent_addr),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let line = format!("EXEC {timeout_ms} {shell_cmd}\n");
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncWriteExt::write_all(&mut stream, line.as_bytes()),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let mut buf = Vec::new();
+            tokio::time::timeout(
+                Duration::from_millis(timeout_ms.saturating_add(500)),
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let reply = String::from_utf8_lossy(&buf);
+            let (hdr, body) = reply.split_once('\n')?;
+            Some((hdr.starts_with("RC 0 "), body.trim().to_owned()))
         }
 
         async fn fetch_incarnation(&self) -> u64 {
@@ -945,6 +985,7 @@ mod linux_main {
         let oracle = Arc::new(Mutex::new(OracleState::new(base_seed)));
         let metrics = Arc::new(Metrics::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let chaos_gate = Arc::new(tokio::sync::Mutex::new(()));
         let deadline = Instant::now() + Duration::from_millis(cfg.budget_ms);
 
         // Prime initial hot pool on host-a (or host-b if host-a is down) so workers immediately
@@ -959,6 +1000,7 @@ mod linux_main {
             let metrics = Arc::clone(&metrics);
             let stop = Arc::clone(&stop);
             let agents = Arc::clone(&agents);
+            let chaos_gate = Arc::clone(&chaos_gate);
             let pressure = cfg.pressure;
             let worker_seed = splitmix64(base_seed ^ (worker_id as u64).wrapping_mul(0x9e37_79b9));
             handles.push(tokio::spawn(async move {
@@ -972,6 +1014,7 @@ mod linux_main {
                     metrics,
                     stop,
                     agents,
+                    chaos_gate,
                 )
                 .await;
             }));
@@ -1000,6 +1043,10 @@ mod linux_main {
         let aputs = metrics.actions_put_ok.load(Ordering::Relaxed);
         let agets = metrics.actions_get_ok.load(Ordering::Relaxed);
         let shrinks = metrics.shrinks_ok.load(Ordering::Relaxed);
+        let urges = metrics.disk_urges_ok.load(Ordering::Relaxed);
+        let churns = metrics.peer_churns_ok.load(Ordering::Relaxed);
+        let corrupts = metrics.corrupt_injects_ok.load(Ordering::Relaxed);
+        let restarts = metrics.restarts_ok.load(Ordering::Relaxed);
         let negs = metrics.neg_checks_ok.load(Ordering::Relaxed);
         let errs = metrics.transient_errs.load(Ordering::Relaxed);
 
@@ -1015,6 +1062,7 @@ mod linux_main {
             "CAS_CHAOS_OK seed={base_seed} puts={puts} batch_puts={batch_puts} dups={dups} \
              gets={gets} cross_host_gets={xgets} batch_gets={bgets} find_missing={fmb} \
              flushes={flushes} actions_put={aputs} actions_get={agets} shrinks={shrinks} \
+             urges={urges} peer_churns={churns} corrupts={corrupts} restarts={restarts} \
              neg_checks={negs} transient_errs={errs}"
         );
         Ok(())
@@ -1071,6 +1119,7 @@ mod linux_main {
         metrics: Arc<Metrics>,
         stop: Arc<AtomicBool>,
         agents: Arc<Vec<String>>,
+        chaos_gate: Arc<tokio::sync::Mutex<()>>,
     ) {
         let mut rng = Rng::new(seed);
         let mut step = 0u64;
@@ -1081,15 +1130,28 @@ mod linux_main {
             }
             let roll = rng.range(100);
             match roll {
-                0..=21 => op_put_blob(&hosts, &oracle, &metrics, &mut rng, false).await,
-                22..=39 => op_batch_put_blobs(&hosts, &oracle, &metrics, &mut rng).await,
-                40..=61 => op_get_blob(&hosts, &oracle, &metrics, &mut rng).await,
-                62..=75 => op_batch_get_blobs(&hosts, &oracle, &metrics, &mut rng).await,
-                76..=85 => op_find_missing(&hosts, &oracle, &metrics, &mut rng).await,
-                86..=91 => op_action_roundtrip(&hosts, &oracle, &metrics, &mut rng).await,
-                92..=95 => op_flush(&hosts, &oracle, &metrics, &mut rng).await,
-                96..=97 => {
+                0..=19 => op_put_blob(&hosts, &oracle, &metrics, &mut rng, false).await,
+                20..=35 => op_batch_put_blobs(&hosts, &oracle, &metrics, &mut rng).await,
+                36..=55 => op_get_blob(&hosts, &oracle, &metrics, &mut rng).await,
+                56..=67 => op_batch_get_blobs(&hosts, &oracle, &metrics, &mut rng).await,
+                68..=77 => op_find_missing(&hosts, &oracle, &metrics, &mut rng).await,
+                78..=85 => op_action_roundtrip(&hosts, &oracle, &metrics, &mut rng).await,
+                86..=89 => op_flush(&hosts, &oracle, &metrics, &mut rng).await,
+                90..=92 => {
                     op_eviction_and_pressure(&hosts, &oracle, &metrics, &mut rng, pressure).await
+                }
+                93..=94 => op_corrupt_up_pack(&hosts, &oracle, &metrics, &mut rng).await,
+                95 => op_peer_churn(&hosts, &metrics, &mut rng, &chaos_gate).await,
+                96..=97 => {
+                    op_restart_and_recover(
+                        &hosts,
+                        &oracle,
+                        &metrics,
+                        &mut rng,
+                        deadline,
+                        &chaos_gate,
+                    )
+                    .await
                 }
                 _ => op_negative_checks(&hosts, &metrics, &mut rng).await,
             }
@@ -1633,25 +1695,51 @@ mod linux_main {
         let host_idx = rng.range(2);
         let other = 1 - host_idx;
         if rng.chance(55) {
-            // PutActionResult referencing blobs already put on `host_idx` or flushed.
+            // PutActionResult referencing either durable/local blobs or (30% chance) an unflushed
+            // blob held on the peer so `action_patience` expiry (`cas_action_given_up`) is also
+            // exercised under partitions/delays without breaking linearizability assertions.
+            let cross_unflushed = rng.chance(30);
             let picked = {
                 let mut guard = oracle.lock().unwrap();
-                let eligible: Vec<usize> = guard
-                    .blobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.put_on[host_idx] || b.flushed)
-                    .map(|(idx, _)| idx)
-                    .collect();
+                let eligible: Vec<usize> = if cross_unflushed {
+                    let cross: Vec<usize> = guard
+                        .blobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| !b.flushed && !b.put_on[host_idx] && b.put_on[other])
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if cross.is_empty() {
+                        guard
+                            .blobs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| b.put_on[host_idx] || b.flushed)
+                            .map(|(idx, _)| idx)
+                            .collect()
+                    } else {
+                        cross
+                    }
+                } else {
+                    guard
+                        .blobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.put_on[host_idx] || b.flushed)
+                        .map(|(idx, _)| idx)
+                        .collect()
+                };
                 if eligible.is_empty() || guard.actions.len() >= 128 {
                     None
                 } else {
                     let n = (1 + rng.range(4)).min(eligible.len());
                     let mut out_indices = Vec::with_capacity(n);
                     let mut out_digests = Vec::with_capacity(n);
+                    let mut durable_outputs = true;
                     for _ in 0..n {
                         let idx = eligible[rng.range(eligible.len())];
                         if !out_indices.contains(&idx) {
+                            durable_outputs &= guard.blobs[idx].flushed;
                             out_indices.push(idx);
                             out_digests.push(guard.blobs[idx].spec.digest());
                         }
@@ -1659,10 +1747,11 @@ mod linux_main {
                     let seed = guard.alloc_seed();
                     let action_sha = cas::sha256(format!("cas-action-{seed:016x}").as_bytes());
                     let result = format!("action-result-{seed:016x}-host-{host_idx}").into_bytes();
-                    Some((action_sha, result, out_indices, out_digests))
+                    Some((action_sha, result, out_indices, out_digests, durable_outputs))
                 }
             };
-            let Some((action_sha, result, out_indices, out_digests)) = picked else {
+            let Some((action_sha, result, out_indices, out_digests, durable_outputs)) = picked
+            else {
                 return;
             };
             let inc_before = hosts[host_idx].fetch_incarnation().await;
@@ -1695,6 +1784,7 @@ mod linux_main {
                             put_on,
                             put_seq,
                             put_inc,
+                            durable_outputs,
                             flushed: false,
                         });
                     }
@@ -1744,7 +1834,7 @@ mod linux_main {
                 let act = &guard.actions[rng.range(guard.actions.len())];
                 let digests: Vec<Digest> =
                     act.output_indices.iter().map(|&idx| guard.blobs[idx].spec.digest()).collect();
-                (act.action_sha, act.result.clone(), digests, act.flushed)
+                (act.action_sha, act.result.clone(), digests, act.flushed && act.durable_outputs)
             };
             verify_get_action(
                 hosts, oracle, metrics, host_idx, target.0, &target.1, &target.2, target.3,
@@ -1900,22 +1990,65 @@ mod linux_main {
         pressure: bool,
     ) {
         let host_idx = rng.range(2);
-        // 1. Trigger memory cache trim so subsequent reads hit disk / peers / bucket instead of RAM.
-        if let Ok(mut ctrl) = hosts[host_idx].control_client().await
-            && let Ok(Ok(_)) = tokio::time::timeout(
+        // 1. Trigger memory cache trim (`cas_trim_memory`) so subsequent reads hit disk / peers /
+        //    bucket instead of RAM.
+        if let Ok(mut ctrl) = hosts[host_idx].control_client().await {
+            if let Ok(Ok(_)) = tokio::time::timeout(
                 Duration::from_millis(1200),
                 ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
             )
             .await
-        {
-            metrics.shrinks_ok.fetch_add(1, Ordering::Relaxed);
+            {
+                metrics.shrinks_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            // 2. Toggle disk headroom on `disk-0` to transition `pressure: false -> true`, waking
+            //    the disk governor to invoke `Cas::urge` (`cas_urge_evict` + `cas_disk_evict`).
+            let urge_req = SetDiskGovernanceRequest {
+                id: "disk-0".to_owned(),
+                cap_bytes: None,
+                clear_cap: false,
+                cache_cap_bytes: None,
+                clear_cache_cap: false,
+                headroom_bytes: None,
+                headroom_percent: Some(80),
+                clear_headroom: false,
+                dirty_budget_bytes: None,
+                clear_dirty_budget: false,
+                placement: None,
+            };
+            if let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(800), ctrl.set_disk_governance(urge_req))
+                    .await
+            {
+                metrics.disk_urges_ok.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let relax_req = SetDiskGovernanceRequest {
+                    id: "disk-0".to_owned(),
+                    cap_bytes: None,
+                    clear_cap: false,
+                    cache_cap_bytes: None,
+                    clear_cache_cap: false,
+                    headroom_bytes: None,
+                    headroom_percent: Some(1),
+                    clear_headroom: false,
+                    dirty_budget_bytes: None,
+                    clear_dirty_budget: false,
+                    placement: None,
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    ctrl.set_disk_governance(relax_req),
+                )
+                .await;
+            }
         }
-        // 2. Push large incompressible blobs to exercise pack roll and disk-cap eviction past
-        //    `disk_bytes = 64MiB` (even under non-pressure runs).
-        if pressure || rng.chance(60) {
+        // 3. Push large incompressible blobs to exercise pack roll, disk-cap eviction, and
+        //    `cas_disk_admit_exhausted` past the tight exploration `disk_bytes` cap.
+        let bursts = if pressure || rng.chance(60) { 2 } else { 1 };
+        for _ in 0..bursts {
             op_put_blob(hosts, oracle, metrics, rng, true).await;
         }
-        // 3. Re-read an oldest flushed blob to verify bucket fallback after eviction.
+        // 4. Re-read an oldest flushed blob to verify bucket fallback + evicted-index recovery.
         let oldest_flushed = {
             let guard = oracle.lock().unwrap();
             guard
@@ -1927,6 +2060,193 @@ mod linux_main {
         };
         if let Some(idx) = oldest_flushed {
             verify_single_get(hosts, oracle, metrics, host_idx, idx, "").await;
+        }
+    }
+
+    async fn op_corrupt_up_pack(
+        hosts: &[HostTarget; 2],
+        oracle: &Mutex<OracleState>,
+        metrics: &Metrics,
+        rng: &mut Rng,
+    ) {
+        let host_idx = rng.range(2);
+        // Corrupt 4 payload bytes (offset 64, right after the 64-byte Record header read only at
+        // recovery) inside EVERY ALREADY-UPLOADED + MANIFESTED `*.up` pack on disk so local disk
+        // reads detect CRC/SHA corruption (`cas_corrupt_detected`) and transparently fall back to
+        // the intact copy in S3/peer with zero data loss.
+        let cmd = "hit=0; \
+                   for f in /data/cells/cas/*.up; do \
+                     [ -f \"$f\" ] || continue; \
+                     printf '\\377\\000\\252\\125' | dd of=\"$f\" bs=1 seek=64 count=4 conv=notrunc 2>/dev/null; \
+                     hit=1; \
+                   done; \
+                   [ \"$hit\" = 1 ] && echo CORRUPTED || true";
+        let Some((true, out)) = hosts[host_idx].agent_exec(1200, cmd).await else {
+            return;
+        };
+        if !out.contains("CORRUPTED") {
+            return;
+        }
+        metrics.corrupt_injects_ok.fetch_add(1, Ordering::Relaxed);
+        // Clear RAM cache so subsequent reads MUST touch the corrupted `.up` pack on disk.
+        if let Ok(mut ctrl) = hosts[host_idx].control_client().await {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
+            )
+            .await;
+        }
+        let sample: Vec<usize> = {
+            let guard = oracle.lock().unwrap();
+            let mut flushed: Vec<usize> = guard
+                .blobs
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.flushed && b.spec.size > 0)
+                .map(|(idx, _)| idx)
+                .collect();
+            // Check both the newest flushed blobs (most likely still resident in the newest `.up`
+            // pack rather than evicted) and a few oldest ones.
+            let mut chosen = Vec::new();
+            for idx in flushed.iter().rev().take(8) {
+                chosen.push(*idx);
+            }
+            for idx in flushed.drain(..).take(4) {
+                if !chosen.contains(&idx) {
+                    chosen.push(idx);
+                }
+            }
+            chosen
+        };
+        for idx in sample {
+            verify_single_get(hosts, oracle, metrics, host_idx, idx, "").await;
+        }
+    }
+
+    async fn op_peer_churn(
+        hosts: &[HostTarget; 2],
+        metrics: &Metrics,
+        rng: &mut Rng,
+        chaos_gate: &tokio::sync::Mutex<()>,
+    ) {
+        let Ok(_guard) = chaos_gate.try_lock() else {
+            return;
+        };
+        let host_idx = rng.range(2);
+        let Ok(mut ctrl) = hosts[host_idx].control_client().await else {
+            return;
+        };
+        // Temporarily drop the remote peer via `SetScopedPeers` to bump `peer_gen`, prune peer
+        // circuits (`cas_peer_prune`), and exercise `cas_peer_removed_mid_call`, then restore.
+        let solo = SetScopedPeersRequest {
+            peers: vec![PeerEndpoint {
+                address: hosts[host_idx].peer_addr.clone(),
+                site: String::new(),
+            }],
+        };
+        if tokio::time::timeout(Duration::from_millis(800), ctrl.set_scoped_peers(solo))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            metrics.peer_churns_ok.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let both = SetScopedPeersRequest {
+                peers: vec![
+                    PeerEndpoint { address: hosts[0].peer_addr.clone(), site: String::new() },
+                    PeerEndpoint { address: hosts[1].peer_addr.clone(), site: String::new() },
+                ],
+            };
+            let _ =
+                tokio::time::timeout(Duration::from_millis(800), ctrl.set_scoped_peers(both)).await;
+        }
+    }
+
+    async fn op_restart_and_recover(
+        hosts: &[HostTarget; 2],
+        oracle: &Mutex<OracleState>,
+        metrics: &Metrics,
+        rng: &mut Rng,
+        deadline: Instant,
+        chaos_gate: &tokio::sync::Mutex<()>,
+    ) {
+        // Leave enough tail time for the restarted daemon to come back healthy before final verify,
+        // and cap to at most 2 intentional restarts per branch so throughput stays high.
+        if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(450)
+            || metrics.restarts_ok.load(Ordering::Relaxed) >= 2
+        {
+            return;
+        }
+        let Ok(_guard) = chaos_gate.try_lock() else {
+            return;
+        };
+        if metrics.restarts_ok.load(Ordering::Relaxed) >= 2 {
+            return;
+        }
+        let host_idx = rng.range(2);
+        let other = 1 - host_idx;
+
+        // With 50% chance, stage an expirable cross-host action (output held only on `other`
+        // without flushing `other`) right before SIGTERM so `Cas::drain` exercises both
+        // `cas_action_given_up` and `cas_drain_err`.
+        let use_sigterm = rng.chance(70);
+        if use_sigterm && rng.chance(60) {
+            let fresh_idx = {
+                let mut guard = oracle.lock().unwrap();
+                let seed = guard.alloc_seed();
+                let spec = BlobSpec::build(seed, 512, BlobShape::Incompressible);
+                guard.register_spec(spec)
+            };
+            let spec = oracle.lock().unwrap().blobs[fresh_idx].spec.clone();
+            let inc_other = hosts[other].fetch_incarnation().await;
+            if let Ok(mut other_client) = hosts[other].cas_client().await
+                && tokio::time::timeout(
+                    Duration::from_millis(800),
+                    other_client.put_blob(PutBlobRequest {
+                        digest: Some(spec.digest()),
+                        data: spec.materialize(),
+                    }),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                oracle.lock().unwrap().record_put_ok(other, fresh_idx, inc_other);
+                if let Ok(mut target_client) = hosts[host_idx].cas_client().await {
+                    let act_seed = oracle.lock().unwrap().alloc_seed();
+                    let action_sha =
+                        cas::sha256(format!("cas-drain-expire-{act_seed:016x}").as_bytes());
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        target_client.put_action_result(PutActionResultRequest {
+                            action: action_sha.to_vec(),
+                            result: b"drain-expire".to_vec(),
+                            outputs: vec![spec.digest()],
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // Stage one empty `.open` file and one torn-header `.open` file with unique random pack IDs
+        // so restart exercises `cas_recover_empty_pack` and `cas_recover_torn_pack` cleanly, then
+        // mark `/tmp/intentional-kill` and send SIGTERM (clean drain + peer ForceClose/linger) or
+        // SIGKILL (crash recovery of live `.open` packs).
+        let id1 = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
+        let id2 = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
+        let sig = if use_sigterm { "TERM" } else { "KILL" };
+        let cmd = format!(
+            "mkdir -p /data/cells/cas && \
+             : > /data/cells/cas/20261127-{id1}.open && \
+             printf 'CLADEFS_TORN_PACK_01' > /data/cells/cas/20261127-{id2}.open && \
+             touch /tmp/intentional-kill && \
+             if [ -f /run/cladefsd/cladefsd.pid ]; then \
+               kill -{sig} \"$(cat /run/cladefsd/cladefsd.pid)\" 2>/dev/null || true; \
+             fi"
+        );
+        if hosts[host_idx].agent_exec(1200, &cmd).await.is_some() {
+            metrics.restarts_ok.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            hosts[host_idx].reset_channel().await;
         }
     }
 
@@ -1981,12 +2301,39 @@ mod linux_main {
         agents: &[String],
     ) {
         let deadline = Instant::now() + FINAL_VERIFY_TIMEOUT;
-        // Best-effort shrink + flush on each host so post-eviction bucket fallback is verified.
+        // Best-effort restore full peer ring, relax disk headroom, shrink + flush on each host.
         for host_idx in 0..2 {
             if Instant::now() >= deadline {
                 break;
             }
             if let Ok(mut ctrl) = hosts[host_idx].control_client().await {
+                let both = SetScopedPeersRequest {
+                    peers: vec![
+                        PeerEndpoint { address: hosts[0].peer_addr.clone(), site: String::new() },
+                        PeerEndpoint { address: hosts[1].peer_addr.clone(), site: String::new() },
+                    ],
+                };
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), ctrl.set_scoped_peers(both))
+                        .await;
+                let relax = SetDiskGovernanceRequest {
+                    id: "disk-0".to_owned(),
+                    cap_bytes: None,
+                    clear_cap: false,
+                    cache_cap_bytes: None,
+                    clear_cache_cap: false,
+                    headroom_bytes: None,
+                    headroom_percent: Some(1),
+                    clear_headroom: false,
+                    dirty_budget_bytes: None,
+                    clear_dirty_budget: false,
+                    placement: None,
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    ctrl.set_disk_governance(relax),
+                )
+                .await;
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
                     ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
@@ -2076,13 +2423,13 @@ mod linux_main {
             }
         }
 
-        // Verify flushed action results on both hosts.
+        // Verify flushed action results (with durable outputs) on both hosts.
         let flushed_actions: Vec<([u8; 32], Vec<u8>, Vec<Digest>)> = {
             let guard = oracle.lock().unwrap();
             guard
                 .actions
                 .iter()
-                .filter(|a| a.flushed)
+                .filter(|a| a.flushed && a.durable_outputs)
                 .take(6)
                 .map(|a| {
                     let digests = a

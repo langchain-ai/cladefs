@@ -265,12 +265,12 @@ async def run_explore(args: argparse.Namespace) -> int:
     budget_ms = (
         args.budget_ms
         if args.budget_ms is not None
-        else (1200 if args.suite == "cas_chaos" else (4000 if fast_driver else 3000))
+        else (2000 if args.suite == "cas_chaos" else (4000 if fast_driver else 3000))
     )
     warm_ms = (
         args.warm_ms
         if args.warm_ms is not None
-        else (600 if args.suite == "cas_chaos" else 2500)
+        else (600 if args.suite in ("cas_chaos", "stream_block") else 2500)
     )
     workers = (
         args.workers
@@ -383,14 +383,22 @@ async def run_explore(args: argparse.Namespace) -> int:
                 env_map["CLADEFSD_JBOD_CAP_MIB"] = "24"
             if args.suite == "cas_chaos":
                 env_map["CLADEFSD_CAS_ENABLED"] = "1"
+                env_map["CLADEFSD_DISK_HEADROOM"] = "1%"
                 env_map["CLADEFSD_CAS_DISK_BYTES"] = "64MiB"
-                env_map["CLADEFSD_CAS_MEMORY_BYTES"] = "262144" if args.pressure else "1MiB"
+                env_map["CLADEFSD_CAS_MEMORY_BYTES"] = "65536" if args.pressure else "131072"
                 env_map["CLADEFSD_CAS_PACK_BYTES"] = "1MiB"
-                env_map["CLADEFSD_CAS_FLUSH_MS"] = "250"
-                env_map["CLADEFSD_CAS_LARGE_BLOB_BYTES"] = "512KiB"
+                env_map["CLADEFSD_CAS_FLUSH_MS"] = "600"
+                env_map["CLADEFSD_CAS_LARGE_BLOB_BYTES"] = "128KiB"
                 env_map["CLADEFSD_CAS_PUSH_BELOW_BYTES"] = "16KiB"
-                env_map["CLADEFSD_CAS_INDEX_ENTRIES"] = "1024" if args.pressure else "4096"
+                env_map["CLADEFSD_CAS_INDEX_ENTRIES"] = "1024"
                 env_map["CLADEFSD_CAS_MANIFEST_SECS"] = "2"
+                # Tight failpoint-only overrides so 2s exploration branches exercise disk eviction,
+                # admit exhaustion, manifest pressure, evicted-index bloom/lookup recovery, and
+                # action-patience expiry without relaxing production CasConfig validation.
+                env_map["CLADEFS_CAS_DISK_BYTES_OVERRIDE"] = "2097152" if args.pressure else "4194304"
+                env_map["CLADEFS_CAS_PACK_BYTES_OVERRIDE"] = "262144"
+                env_map["CLADEFS_CAS_INDEX_ENTRIES_OVERRIDE"] = "48" if args.pressure else "64"
+                env_map["CLADEFS_CAS_ACTION_PATIENCE_MS_OVERRIDE"] = "400"
             if args.two_bucket_nodes:
                 env_map["CLADEFSD_BUCKET_1_AWS_ENDPOINT"] = "http://10.0.0.1:9000"
                 env_map["CLADEFSD_BUCKET_2_AWS_ENDPOINT"] = "http://10.0.0.4:9000"

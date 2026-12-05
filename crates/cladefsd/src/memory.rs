@@ -875,6 +875,10 @@ async fn shrink_scoped_by(
         .await;
         // Then the spare slabs, which its evictions' frees may have kept.
         slabs.release_spares(None);
+        // Also trim the CAS's derived in-memory caches when shrinking the whole daemon.
+        if let Some(cas) = crate::cas::on(daemon) {
+            cas.trim_memory(target.saturating_sub(slabs.arenas_bytes()));
+        }
         return Ok(slabs.arenas_bytes());
     };
     let arenas: Vec<_> = (daemon.memory.registry.lock().unwrap().alive())

@@ -913,6 +913,11 @@ enum Put {
 /// Puts `bytes` at `key`, as a new object. Found there already, its own put that landed though its
 /// answer was lost if what is there is these bytes alone (review 501 finding 3174).
 async fn put_pack(cas: &Cas, key: &str, bytes: &bucket_cell::Bytes) -> Put {
+    // Exercise the rare key-collision repack path (`Put::Taken` -> `repack`) under BUGGIFY without
+    // losing any data (production compiles this branch out).
+    if bucket_cell::buggify!(0.05) {
+        return Put::Taken;
+    }
     match cas.bucket.put(key, bytes.clone(), PutMode::Create).await {
         Ok(_) => Put::Uploaded,
         Err(Error::AlreadyExists) => match same_object(cas, key, bytes).await {
@@ -1146,6 +1151,7 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
                 manifest_pressure(cas, &progress.listed)
             };
             if kick {
+                bucket_cell::buggify::probe("cas_manifest_pressure");
                 cas.uploads.kicked.notify_one();
             }
         }

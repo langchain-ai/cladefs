@@ -133,6 +133,7 @@ impl Grants {
         let mut granted = self.granted.lock().unwrap();
         if let Some(grant) = granted.get(&id) {
             if grant.lock_state.lock().unwrap().taken_by_revoke {
+                bucket_cell::buggify::probe("grant_revoke_busy");
                 return Err(Errno::EBUSY);
             }
             if grant.tenant.dirs() != Some(canon.as_slice()) {
@@ -276,6 +277,7 @@ impl Grants {
         remove_dir_if_present(&lock_dir).map_err(errno)?;
         drop(grant.lock_state.lock().unwrap().lock.take());
         granted.remove(&id);
+        bucket_cell::buggify::probe("grant_revoke_cleaned");
         Ok(())
     }
 }

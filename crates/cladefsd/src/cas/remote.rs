@@ -1222,6 +1222,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     // coordinates even during the very first scan (review 566 #3639). Assign a fresh monotonic
     // `registered_gen` to newly registered digests so they never inherit a cached root listing
     // that predates their arrival (review 570 #3657).
+    bucket_cell::buggify::probe("cas_evicted_lookup");
     let needs_new_reg =
         wanted.iter().any(|d| !found.contains_key(d) && !progress_map.contains_key(d));
     let new_reg_gen =
@@ -2025,6 +2026,9 @@ pub(crate) async fn lookup_evicted_with_budget(
         cas.refresher.root_enum.lock().unwrap().clear_cursors();
     }
 
+    if !found.is_empty() {
+        bucket_cell::buggify::probe("cas_evicted_found");
+    }
     if found.len() == wanted.len() {
         return (found, None);
     }

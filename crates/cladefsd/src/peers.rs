@@ -492,6 +492,7 @@ pub(super) fn set_local_on(
     let mut current = daemon.peers_generation.lock().unwrap();
     log::info!("cladefsd: peers (site {:?}): {}", site_on(daemon), addresses.join(","));
     let peer_gen = peers.set(addresses.clone());
+    bucket_cell::buggify::probe("peer_set_peers");
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
@@ -533,6 +534,7 @@ pub(super) fn set_generation_on(
     }
     log::info!("cladefsd: peers: {}", addresses.join(","));
     let peer_gen = peers.set(addresses.clone());
+    bucket_cell::buggify::probe("peer_set_peers");
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
@@ -1173,7 +1175,9 @@ impl<IO> ActivityTrackedIo<IO> {
 
     fn close_if_triggered(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         if self.force_close.poll_closed(&mut self.close_listener, cx) {
-            self.inner = None;
+            if self.inner.take().is_some() {
+                bucket_cell::buggify::probe("peer_force_close");
+            }
             true
         } else {
             false
@@ -1328,6 +1332,7 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
                         return std::task::Poll::Pending;
                     }
                     std::task::Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                        bucket_cell::buggify::probe("peer_drain_linger_eof");
                         return std::task::Poll::Ready(Ok(()));
                     }
                     std::task::Poll::Ready(Ok(())) => {

@@ -1551,14 +1551,31 @@ mod linux_main {
         s.set_write_timeout(Some(Duration::from_secs(3)))?;
         s.write_all(&token)?;
 
+        let check_ok = |st: u32, op: &str| -> Result<()> {
+            if st == 0 {
+                return Ok(());
+            }
+            let is_transient = matches!(
+                st as i32,
+                x if x == cladefs::Errno::EIO.raw()
+                    || x == cladefs::Errno::EAGAIN.raw()
+                    || x == cladefs::Errno::ENOSPC.raw()
+                    || x == cladefs::Errno::ESTALE.raw()
+                    || x == cladefs::Errno::ETIMEDOUT.raw()
+            );
+            if is_transient {
+                let _ = std::fs::remove_file(&listener_path);
+                anyhow::bail!("transient {op} status={st}");
+            }
+            anyhow::bail!("STREAM_CORRUPT {op} status={st}");
+        };
+
         let info_req = doc4_req(doc4::VIRTIO_EXTENT_T_INFO, 0, 1, &[], &[]);
         doc4_send(&mut s, 1, &info_req, 48 + 8)?;
         let (tag, body, status) = doc4_recv(&mut s)?;
-        ensure!(
-            tag == 1 && status == 0 && body.len() == 48,
-            "STREAM_CORRUPT INFO tag={tag} status={status} len={}",
-            body.len()
-        );
+        ensure!(tag == 1, "STREAM_CORRUPT INFO tag={tag} status={status}");
+        check_ok(status, "INFO")?;
+        ensure!(body.len() == 48, "STREAM_CORRUPT INFO len={}", body.len());
         let floor = u64::from_le_bytes(body[32..40].try_into().expect("8 bytes"));
         let next_seq = u64::from_le_bytes(body[24..32].try_into().expect("8 bytes"));
         let mut seq = next_seq.max(floor).max(1);
@@ -1576,7 +1593,7 @@ mod linux_main {
         let mut seen_tags = std::collections::BTreeSet::new();
         for _ in 0..rounds {
             let (t, _, st) = doc4_recv(&mut s)?;
-            ensure!(st == 0, "STREAM_CORRUPT pipelined WRITE tag={t} status={st}");
+            check_ok(st, &format!("pipelined WRITE tag={t}"))?;
             ensure!(seen_tags.insert(t), "STREAM_CORRUPT duplicate reply tag={t}");
         }
 
@@ -1594,7 +1611,7 @@ mod linux_main {
         }
         while !read_tags.is_empty() {
             let (t, body, st) = doc4_recv(&mut s)?;
-            ensure!(st == 0, "STREAM_CORRUPT pipelined READ tag={t} status={st}");
+            check_ok(st, &format!("pipelined READ tag={t}"))?;
             let exp = read_tags
                 .remove(&t)
                 .ok_or_else(|| anyhow!("STREAM_CORRUPT unexpected READ tag={t}"))?;
@@ -1614,13 +1631,16 @@ mod linux_main {
         );
         doc4_send(&mut s, 700, &creq, 8)?;
         let (t, _, st) = doc4_recv(&mut s)?;
-        ensure!(t == 700 && st == 0, "STREAM_CORRUPT COMMIT tag={t} status={st}");
+        ensure!(t == 700, "STREAM_CORRUPT COMMIT tag={t} status={st}");
+        check_ok(st, "COMMIT")?;
 
         // Read ROOT back and verify exact bytes.
         let rreq = doc4_req(doc4::VIRTIO_EXTENT_T_ROOT, 0, 701, &[], &[]);
         doc4_send(&mut s, 701, &rreq, 4096 + 8 + 8)?;
         let (t, body, st) = doc4_recv(&mut s)?;
-        ensure!(t == 701 && st == 0 && body.len() >= 8, "STREAM_CORRUPT ROOT status={st}");
+        ensure!(t == 701, "STREAM_CORRUPT ROOT tag={t} status={st}");
+        check_ok(st, "ROOT")?;
+        ensure!(body.len() >= 8, "STREAM_CORRUPT ROOT short body len={}", body.len());
         let rlen =
             u32::from_le_bytes(body[body.len() - 8..body.len() - 4].try_into().expect("4 bytes"))
                 as usize;
@@ -1638,17 +1658,17 @@ mod linux_main {
             &[],
         );
         doc4_send(&mut s, 702, &frz, 8)?;
-        ensure!(doc4_recv(&mut s)?.2 == 0, "STREAM_CORRUPT FREEZE failed");
+        check_ok(doc4_recv(&mut s)?.2, "FREEZE")?;
         let thaw = doc4_req(doc4::VIRTIO_EXTENT_T_FREEZE, 0, 703, &[], &[]);
         doc4_send(&mut s, 703, &thaw, 8)?;
-        ensure!(doc4_recv(&mut s)?.2 == 0, "STREAM_CORRUPT THAW failed");
+        check_ok(doc4_recv(&mut s)?.2, "THAW")?;
         let resv = doc4_req(doc4::VIRTIO_EXTENT_T_RESERVE, 0, 704, &65536u64.to_le_bytes(), &[]);
         doc4_send(&mut s, 704, &resv, 8)?;
         let _ = doc4_recv(&mut s)?;
         let stats_ok =
             doc4_req(doc4::VIRTIO_EXTENT_T_STATS, 0, 705, &1u64.to_le_bytes(), b"seals 1\n");
         doc4_send(&mut s, 705, &stats_ok, 8)?;
-        ensure!(doc4_recv(&mut s)?.2 == 0, "STREAM_CORRUPT STATS valid failed");
+        check_ok(doc4_recv(&mut s)?.2, "STATS valid")?;
         let stats_bad =
             doc4_req(doc4::VIRTIO_EXTENT_T_STATS, 0, 706, &1u64.to_le_bytes(), b"bad \xff\n");
         doc4_send(&mut s, 706, &stats_bad, 8)?;
@@ -1679,7 +1699,8 @@ mod linux_main {
         // After superseding, verify root is still intact and new INFO + write + free work!
         doc4_send(&mut s2, 900, &rreq, 4096 + 8 + 8)?;
         let (t, body, st) = doc4_recv(&mut s2)?;
-        ensure!(t == 900 && st == 0, "STREAM_CORRUPT post-supersede ROOT status={st}");
+        ensure!(t == 900, "STREAM_CORRUPT post-supersede ROOT tag={t} status={st}");
+        check_ok(st, "post-supersede ROOT")?;
         let rlen2 =
             u32::from_le_bytes(body[body.len() - 8..body.len() - 4].try_into().expect("4 bytes"))
                 as usize;
@@ -1696,14 +1717,15 @@ mod linux_main {
             fid[8..16].copy_from_slice(&fseq.to_le_bytes());
             let freq = doc4_req(doc4::VIRTIO_EXTENT_T_FREE, 0, 901, &fid, &[]);
             doc4_send(&mut s2, 901, &freq, 8)?;
-            ensure!(doc4_recv(&mut s2)?.2 == 0, "STREAM_CORRUPT FREE failed");
+            check_ok(doc4_recv(&mut s2)?.2, "FREE")?;
             let io = doc4_io_args(raw_cell, *fseq, 0, BLOCK_SIZE as u32, 0);
             let rd = doc4_req(doc4::VIRTIO_EXTENT_T_READ, 0, 902, &io, &[]);
             doc4_send(&mut s2, 902, &rd, BLOCK_SIZE as u32 + 8)?;
-            ensure!(
-                doc4_recv(&mut s2)?.2 == cladefs::Errno::ENOENT.raw() as u32,
-                "STREAM_CORRUPT READ after FREE did not return ENOENT"
-            );
+            let rd_st = doc4_recv(&mut s2)?.2;
+            if rd_st != cladefs::Errno::ENOENT.raw() as u32 {
+                check_ok(rd_st, "READ after FREE")?;
+                anyhow::bail!("STREAM_CORRUPT READ after FREE returned 0 instead of ENOENT");
+            }
         }
 
         // 4. Hostile framing on s2 (out-of-bounds readable/writable) -> daemon must close s2,
@@ -1721,7 +1743,8 @@ mod linux_main {
         s3.write_all(&token)?;
         doc4_send(&mut s3, 1000, &info_req, 48 + 8)?;
         let (t, _, st) = doc4_recv(&mut s3)?;
-        ensure!(t == 1000 && st == 0, "STREAM_CORRUPT post-hostile reconnect failed status={st}");
+        ensure!(t == 1000, "STREAM_CORRUPT post-hostile reconnect tag={t} status={st}");
+        check_ok(st, "post-hostile reconnect INFO")?;
         drop(s3);
         drop(cell);
         let _ = std::fs::remove_file(&listener_path);

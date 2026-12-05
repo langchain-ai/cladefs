@@ -145,6 +145,11 @@ cache_cap = "${CLADEFSD_PART_CACHE_BYTES:-8388608}"
 ephemeral_journal = "/data/ephemeral"
 part_cache = true
 TOML
+    if [ -n "${CLADEFSD_DISK_HEADROOM:-}" ]; then
+        cat >> /tmp/cladefsd.toml <<TOML
+headroom = "${CLADEFSD_DISK_HEADROOM}"
+TOML
+    fi
     if [ "${CLADEFSD_USE_TOML:-0}" = "1" ]; then
         JBOD_CAP="${CLADEFSD_JBOD_CAP_MIB:-48}MiB"
         cat >> /tmp/cladefsd.toml <<TOML

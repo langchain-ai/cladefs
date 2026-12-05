@@ -186,6 +186,7 @@ impl CircuitGuard {
     fn failed(mut self, cas: &Cas, err: peer::CallError) {
         self.settled = true;
         if matches!(err, peer::CallError::Removed) {
+            bucket_cell::buggify::probe("cas_peer_removed_mid_call");
             // Peer was removed from the active ring mid-batch; release any probe slot without
             // tripping or penalizing its circuit state (board 15983).
             if self.probing {
@@ -416,19 +417,27 @@ impl Settings {
         let bytes = |value: Option<cladefs_config::ByteSize>, default: u64| {
             value.map_or(default, cladefs_config::ByteSize::bytes)
         };
+        #[cfg(feature = "failpoints")]
+        let env_u64 = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        #[cfg(not(feature = "failpoints"))]
+        let env_u64 = |_name: &str| -> Option<u64> { None };
         Self {
             prefix: cas.prefix().to_owned(),
             disk: cas.disk.clone(),
-            disk_bytes: bytes(cas.disk_bytes, 16 << 30),
+            disk_bytes: env_u64("CLADEFS_CAS_DISK_BYTES_OVERRIDE")
+                .unwrap_or_else(|| bytes(cas.disk_bytes, 16 << 30)),
             memory_bytes: bytes(cas.memory_bytes, 256 << 20),
-            pack_bytes: bytes(cas.pack_bytes, 16 << 20),
+            pack_bytes: env_u64("CLADEFS_CAS_PACK_BYTES_OVERRIDE")
+                .unwrap_or_else(|| bytes(cas.pack_bytes, 16 << 20)),
             flush: Duration::from_millis(cas.flush_ms.unwrap_or(2000)),
             large_blob_bytes: bytes(cas.large_blob_bytes, 2 << 20),
             push_below_bytes: bytes(cas.push_below_bytes, 64 << 10),
-            index_entries: cas.index_entries.unwrap_or(1 << 20),
+            index_entries: env_u64("CLADEFS_CAS_INDEX_ENTRIES_OVERRIDE")
+                .unwrap_or_else(|| cas.index_entries.unwrap_or(1 << 20)),
             manifest_every: Duration::from_secs(cas.manifest_secs.unwrap_or(30)),
             level: config.bucket.zstd_level.unwrap_or(extent_frame::DEFAULT_ZSTD_LEVEL),
-            action_patience: Duration::from_secs(600),
+            action_patience: env_u64("CLADEFS_CAS_ACTION_PATIENCE_MS_OVERRIDE")
+                .map_or(Duration::from_secs(600), Duration::from_millis),
         }
     }
 
@@ -999,6 +1008,7 @@ impl Cas {
     /// Prunes circuit breaker state for peers removed by `SetPeers` / `SetScopedPeers` at ring
     /// generation `peer_gen`.
     pub(crate) fn prune_peers(&self, active: &[String], peer_gen: u64) {
+        bucket_cell::buggify::probe("cas_peer_prune");
         self.circuits.prune(active, peer_gen);
     }
 
@@ -1140,6 +1150,7 @@ impl Cas {
     /// under strict `index -> retired_packs -> progress` lock order (review 563 #3623, review 564
     /// #3628).
     pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
+        bucket_cell::buggify::probe("cas_retire_pack");
         let _index = self.index.lock().unwrap();
         self.retired_packs.lock().unwrap().insert(Arc::clone(pack_key), ());
         self.uploads.retire_pack(pack_key);
@@ -1900,6 +1911,7 @@ impl Cas {
                 self.store.lookup_local_batch(&missed, &self.settings)
             });
             if !hits.is_empty() {
+                bucket_cell::buggify::probe("cas_local_batch_fallback");
                 for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
                     self.place(sha, stored.raw_len, pack, stored, own);
                     if let Some(key) = remote_key {
@@ -2059,7 +2071,14 @@ impl Cas {
                     let still_wanted: HashSet<Digest> = (0..wanted.len())
                         .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
                         .map(|at| wanted[at])
-                        .filter(|digest| self.refresher.might_be_in_bucket(digest))
+                        .filter(|digest| {
+                            if self.refresher.might_be_in_bucket(digest) {
+                                true
+                            } else {
+                                bucket_cell::buggify::probe("cas_bloom_reject");
+                                false
+                            }
+                        })
                         .collect();
                     if still_wanted.is_empty() {
                         break;
@@ -2575,6 +2594,7 @@ impl Cas {
                     self.store.lookup_local_batch(&missed, &self.settings)
                 });
                 if !hits.is_empty() {
+                    bucket_cell::buggify::probe("cas_local_batch_fallback");
                     missing.retain(|digest| {
                         let Some(&(pack, stored, own, ref remote_key)) = hits.get(&digest.sha)
                         else {
@@ -2601,7 +2621,14 @@ impl Cas {
                 let still_wanted: HashSet<Digest> = missing
                     .iter()
                     .copied()
-                    .filter(|digest| self.refresher.might_be_in_bucket(digest))
+                    .filter(|digest| {
+                        if self.refresher.might_be_in_bucket(digest) {
+                            true
+                        } else {
+                            bucket_cell::buggify::probe("cas_bloom_reject");
+                            false
+                        }
+                    })
                     .collect();
                 if !still_wanted.is_empty() {
                     let empty_exclude = HashSet::new();
