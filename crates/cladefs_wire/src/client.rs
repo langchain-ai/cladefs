@@ -1549,19 +1549,22 @@ impl Drop for CellClient {
         self.client.tell_stage_counts();
         if released {
             self.client.close();
+            if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
+                let _ = thread.join();
+            }
         } else {
             log::error!(
                 "cladefs: DAX stage release incomplete on CellClient drop; pinning daemon \
                  connection until VM exit"
             );
-            // Stop the `window_work` worker independently of closing the pinned socket so
-            // `make_private_thread.join()` below does not deadlock waiting for `tx` to drop
-            // (review 656 #4140).
+            // Disconnect `window_work` so an idle worker exits, and detach `make_private_thread`
+            // without joining: if the worker is awaiting a fault reply on the pinned socket,
+            // joining here would hang VM teardown indefinitely (review 656 #4140, review 661
+            // #4158). When any in-flight fault resolves, `make_private`'s post-await
+            // `state.releasing` check returns `Err(Errno::ENOTCONN)` and the worker exits.
             self.client.window_work.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(self.make_private_thread.get_mut().unwrap().take());
             std::mem::forget(Arc::clone(&self.client));
-        }
-        if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
-            let _ = thread.join();
         }
     }
 }

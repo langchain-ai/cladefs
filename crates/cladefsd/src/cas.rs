@@ -537,8 +537,24 @@ pub(crate) struct Entry {
     pub holders: Vec<Arc<str>>,
     /// The last place in the bucket a read found it isn't at, or isn't it: noted again by no word
     /// of a peer's, nor of a manifest's or an action's wrapper, but a read's alone (review 509
-    /// finding 3224).
-    pub retired: Option<Remote>,
+    /// Why a `(Sha, Remote)` coordinate was retired: `PayloadCorrupt` records a failed payload
+    /// read/verification (never cleared by suffix-only metadata), whereas `Replaced` records
+    /// absence from an earlier `Exact` replacement table (superseded if a later live verified pack
+    /// restores that coordinate; review 652 #4079, review 661 #4157).
+    pub retired: Option<(Remote, RetireReason)>,
+}
+
+/// Reason a specific `(Sha, Remote)` coordinate is retired in [`Cas::retired`] and
+/// [`Entry::retired`] (review 661 #4157).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetireReason {
+    /// A payload read or verification failed (corrupt bytes or 404 on this coordinate): must not
+    /// be cleared by a suffix-only match.
+    PayloadCorrupt,
+    /// Absent from an earlier `Exact` replacement table for the same pack key: blocks stale
+    /// manifests even if `replaced_packs` evicts the pack key, while allowing a subsequent live
+    /// verified table for that pack key to supersede it.
+    Replaced,
 }
 
 /// The most peers an owner keeps as holding a blob.
@@ -591,10 +607,37 @@ impl Entry {
         self.holders.truncate(MOST_HOLDERS);
     }
 
+    fn is_retired_coord(&self, remote: &Remote) -> bool {
+        self.retired.as_ref().is_some_and(|(r, _)| r == remote)
+    }
+
+    fn is_retired_corrupt(&self, remote: &Remote) -> bool {
+        self.retired
+            .as_ref()
+            .is_some_and(|(r, reason)| r == remote && *reason == RetireReason::PayloadCorrupt)
+    }
+
+    fn retire_coord(&mut self, remote: Remote, reason: RetireReason) {
+        if reason == RetireReason::Replaced && self.is_retired_corrupt(&remote) {
+            return;
+        }
+        self.retired = Some((remote, reason));
+    }
+
+    fn clear_replaced_retirement(&mut self, remote: &Remote) {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|(r, reason)| r == remote && *reason == RetireReason::Replaced)
+        {
+            self.retired = None;
+        }
+    }
+
     /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where (in a
     /// non-retired pack), or a read found it isn't there.
     fn hint(&mut self, remote: Remote, retired_packs: &Bounded<Arc<str>, ()>) {
-        if self.live_remote(retired_packs).is_none() && self.retired.as_ref() != Some(&remote) {
+        if self.live_remote(retired_packs).is_none() && !self.is_retired_coord(&remote) {
             self.hinted = Some(remote);
         }
     }
@@ -852,6 +895,21 @@ impl ReplacedPacks {
         self.map.peek(&Arc::<str>::from(pack_key)).is_some_and(ReplacedPack::is_reject_all)
     }
 
+    /// Whether `pack_key` currently holds an `Exact` allowlist whose coordinate set differs from
+    /// `table` (including when `table` is a strict subset of `allowed`, review 661 #4156).
+    fn differs_from_exact(&self, pack_key: &str, table: &format::Table) -> bool {
+        let Some(ReplacedPack::Exact(allowed)) = self.map.peek(&Arc::<str>::from(pack_key)) else {
+            return false;
+        };
+        if table.entries.len() < allowed.len()
+            || table.entries.iter().any(|entry| !allowed.contains(entry))
+        {
+            return true;
+        }
+        let unique: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
+        unique.len() != allowed.len()
+    }
+
     fn has_reject_all(&self) -> bool {
         self.reject_all_count > 0
     }
@@ -889,7 +947,7 @@ pub(crate) struct Cas {
     /// `index_entries` evictions never resurrect coordinates proved missing or corrupt (strict
     /// `index` -> `retired` -> `retired_packs` -> `uploads.progress` lock order; review 562
     /// #3607).
-    retired: Mutex<Bounded<(Sha, Remote), ()>>,
+    retired: Mutex<Bounded<(Sha, Remote), RetireReason>>,
     /// Pack keys proved absent (`404 NotFound`) in the bucket, so a missing pack with >65,536
     /// entries consumes 1 retirement slot instead of overflowing `retired` (strict `index` ->
     /// `retired` -> `retired_packs` -> `replaced_packs` -> `pending_reconcile_packs` ->
@@ -1363,7 +1421,7 @@ impl Cas {
                 entry.size = stored.raw_len;
                 entry.local = Some(Local { pack: pack.id, stored, own });
                 if let Some(r) = entry_remote
-                    && entry.retired.as_ref() != Some(&r)
+                    && !entry.is_retired_coord(&r)
                 {
                     if entry.hinted.as_ref() == Some(&r) {
                         entry.hinted = None;
@@ -1496,10 +1554,8 @@ impl Cas {
             }
             let was_retired_pack = retired_packs.peek(pack_key).is_some();
             let replaced_reject_all = replaced.is_reject_all(pack_key.as_ref());
-            let replaced_disagrees = !replaced_reject_all
-                && table.entries.iter().any(|&(sha, stored)| {
-                    replaced.rejects(sha, &Remote { key: Arc::clone(pack_key), stored })
-                });
+            let replaced_disagrees =
+                !replaced_reject_all && replaced.differs_from_exact(pack_key.as_ref(), table);
             if was_retired_pack || replaced_disagrees {
                 !self.apply_replacement_locked(
                     pack_key,
@@ -1521,16 +1577,17 @@ impl Cas {
                 discovered.reserve(table.entries.len());
                 for &(sha, stored) in &table.entries {
                     let remote = Remote { key: Arc::clone(pack_key), stored };
-                    if retired.peek(&(sha, remote.clone())).is_some() {
+                    if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::PayloadCorrupt) {
                         continue;
                     }
                     let mut accepted = false;
                     index.update(sha, |entry| {
-                        if entry.retired.as_ref() == Some(&remote)
+                        if entry.is_retired_corrupt(&remote)
                             || !entry.sized(stored.raw_len, &retired_packs)
                         {
                             return;
                         }
+                        entry.clear_replaced_retirement(&remote);
                         if entry.hinted.as_ref() == Some(&remote) {
                             entry.hinted = None;
                         }
@@ -1538,6 +1595,7 @@ impl Cas {
                         accepted = true;
                     });
                     if accepted {
+                        retired.remove(&(sha, remote.clone()));
                         self.uploads.confirm_output(&sha, &remote);
                         discovered.push((Digest { sha, size: stored.raw_len }, remote));
                     }
@@ -1755,7 +1813,7 @@ impl Cas {
         replacement: &format::Table,
         live_pack_verified: bool,
         index: &mut Bounded<Sha, Entry>,
-        retired: &mut Bounded<(Sha, Remote), ()>,
+        retired: &mut Bounded<(Sha, Remote), RetireReason>,
         retired_packs: &mut Bounded<Arc<str>, ()>,
         replaced: &mut ReplacedPacks,
         pending: &mut HashSet<Arc<str>>,
@@ -1789,21 +1847,28 @@ impl Cas {
             if let Some(old) =
                 entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
             {
-                // Only permanently retire `(sha, old)` when `installed_exact` proved it absent
-                // from `replacement`. Under `RejectAll`, `replaced_packs` already blocks all
-                // unverified metadata for `pack_key`, whereas inserting into `retired` would
-                // hide a valid blob retained at the same coordinate during `lookup_evicted`
-                // Phase 2 live suffix reads (board 16175, review 626 #3958).
+                // Record membership invalidation as `RetireReason::Replaced` (never downgrading a
+                // `PayloadCorrupt` record) when `installed_exact` proved `(sha, old)` absent from
+                // `replacement`: stale manifests stay blocked even if `replaced_packs` evicts
+                // `pack_key`, while a later live verified pack restoring `(sha, old)` can
+                // supersede it (board 16175 / review 626 #3958, review 661 #4157).
                 if installed_exact {
-                    retired.insert((sha, old.clone()), ());
-                    entry.retired = Some(old);
+                    if !entry.is_retired_corrupt(&old)
+                        && retired.peek(&(sha, old.clone())) != Some(&RetireReason::PayloadCorrupt)
+                    {
+                        retired.insert((sha, old.clone()), RetireReason::Replaced);
+                    }
+                    entry.retire_coord(old, RetireReason::Replaced);
                 }
             }
             if let Some(old_hint) =
                 entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
             {
-                if installed_exact {
-                    retired.insert((sha, old_hint), ());
+                if installed_exact
+                    && !entry.is_retired_corrupt(&old_hint)
+                    && retired.peek(&(sha, old_hint.clone())) != Some(&RetireReason::PayloadCorrupt)
+                {
+                    retired.insert((sha, old_hint), RetireReason::Replaced);
                 }
             }
         }
@@ -1812,14 +1877,22 @@ impl Cas {
             discovered.reserve(replacement.entries.len());
             for &(sha, stored) in &replacement.entries {
                 let remote = Remote { key: Arc::clone(pack_key), stored };
-                if retired.peek(&(sha, remote.clone())).is_some() {
-                    continue;
+                match retired.peek(&(sha, remote.clone())).copied() {
+                    Some(RetireReason::PayloadCorrupt) => continue,
+                    Some(RetireReason::Replaced) if !live_pack_verified => continue,
+                    Some(RetireReason::Replaced) | None => {}
                 }
                 let mut accepted = false;
                 index.update(sha, |entry| {
-                    if entry.retired.as_ref() == Some(&remote)
-                        || !entry.sized(remote.stored.raw_len, retired_packs)
-                    {
+                    if !entry.sized(remote.stored.raw_len, retired_packs) {
+                        return;
+                    }
+                    if live_pack_verified {
+                        if entry.is_retired_corrupt(&remote) {
+                            return;
+                        }
+                        entry.clear_replaced_retirement(&remote);
+                    } else if entry.is_retired_coord(&remote) {
                         return;
                     }
                     if entry.hinted.as_ref() == Some(&remote) {
@@ -1829,6 +1902,9 @@ impl Cas {
                     accepted = true;
                 });
                 if accepted {
+                    if live_pack_verified {
+                        retired.remove(&(sha, remote.clone()));
+                    }
                     discovered.push((Digest { sha, size: stored.raw_len }, remote.clone()));
                     self.uploads.confirm_output(&sha, &remote);
                 }
@@ -1872,7 +1948,7 @@ impl Cas {
                 return;
             }
             index.update(sha, |entry| {
-                if entry.retired.as_ref() == Some(&remote)
+                if entry.is_retired_coord(&remote)
                     || !entry.sized(remote.stored.raw_len, &retired_packs)
                 {
                     return;
@@ -1914,7 +1990,7 @@ impl Cas {
             retired.remove(&(sha, remote.clone()));
             retired_packs.remove(&remote.key);
             index.update(sha, |entry| {
-                if entry.retired.as_ref() == Some(&remote) {
+                if entry.is_retired_coord(&remote) {
                     entry.retired = None;
                 }
                 entry.size = remote.stored.raw_len;
@@ -1973,9 +2049,9 @@ impl Cas {
             if entry.hinted.as_ref() == Some(remote) {
                 entry.hinted = None;
             }
-            entry.retired = Some(remote.clone());
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
         }
-        self.retired.lock().unwrap().insert((*sha, remote.clone()), ());
+        self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
         // waiting / in-flight action admissions happen atomically under strict
         // `index` -> `retired` -> `progress` lock order (review 527 finding 3395, board 15996).
@@ -3726,7 +3802,7 @@ impl Cas {
 
     fn outputs_known_in(
         index: &Bounded<Sha, Entry>,
-        retired: &Bounded<(Sha, Remote), ()>,
+        retired: &Bounded<(Sha, Remote), RetireReason>,
         retired_packs: &Bounded<Arc<str>, ()>,
         replaced_packs: &ReplacedPacks,
         pending_reconcile: &HashSet<Arc<str>>,
@@ -3749,7 +3825,7 @@ impl Cas {
             }
             let (key, stored) = output.at.as_ref()?;
             let said = Remote { key: Arc::clone(key), stored: *stored };
-            let retired_hit = entry.is_some_and(|entry| entry.retired.as_ref() == Some(&said))
+            let retired_hit = entry.is_some_and(|entry| entry.is_retired_coord(&said))
                 || is_retired(&output.sha, &said);
             (stored.raw_len == output.size && !retired_hit).then_some((said.key, said.stored))
         };

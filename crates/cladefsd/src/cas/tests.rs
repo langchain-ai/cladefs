@@ -7046,6 +7046,73 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
         vec![digest(&blob_d)],
         "learn_pack must not restore a remote coordinate retired for payload corruption"
     );
+
+    // 9. Review 661 #4156: confirming a strict subset live table (`{A}` when `Exact` holds
+    //    `{A, B}`) must update `replaced_packs` and strip removed blob `B` from `index`.
+    let sub_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004156.pack"));
+    let blob_sub_a = noise(0x4156, 256);
+    let blob_sub_b = noise(0x4157, 256);
+    let rec_sub_a = format::Record::of(format::sha256(&blob_sub_a), &blob_sub_a, 0);
+    let rec_sub_b = format::Record::of(format::sha256(&blob_sub_b), &blob_sub_b, 0);
+    let sub_a_stored = rec_sub_a.stored_at(0);
+    let sub_b_stored = rec_sub_b.stored_at(rec_sub_a.encode().len() as u64);
+    let table_ab =
+        Table { entries: vec![(rec_sub_a.sha, sub_a_stored), (rec_sub_b.sha, sub_b_stored)] };
+    let table_a_only = Table { entries: vec![(rec_sub_a.sha, sub_a_stored)] };
+    let q_ab = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&sub_key, &table_ab, q_ab));
+    assert!(
+        node.cas
+            .find_missing(&[digest(&blob_sub_a), digest(&blob_sub_b)], false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let q_a_only = node.cas.quarantine_gen();
+    assert!(node.cas.confirm_reconciled_pack_if_current(&sub_key, &table_a_only, q_a_only));
+    assert!(
+        node.cas.find_missing(&[digest(&blob_sub_a)], false).await.unwrap().is_empty(),
+        "retained blob_sub_a must stay indexed"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_sub_b)], false).await.unwrap(),
+        vec![digest(&blob_sub_b)],
+        "removed blob_sub_b must be stripped when live table shrinks to subset A"
+    );
+
+    // 10. Review 661 #4157: index A, replace with B (marking A as `RetireReason::Replaced`), then
+    //     restore live pack A at its original coordinate -> A must become indexed & readable
+    //     again (whereas a `PayloadCorrupt` retirement in step 3 stays permanently blocked).
+    let rest_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004157.pack"));
+    let blob_orig = noise(0x4158, 256);
+    let blob_temp = noise(0x4159, 256);
+    let rec_orig = format::Record::of(format::sha256(&blob_orig), &blob_orig, 0);
+    let rec_temp = format::Record::of(format::sha256(&blob_temp), &blob_temp, 0);
+    let table_orig = Table { entries: vec![(rec_orig.sha, rec_orig.stored_at(0))] };
+    let table_temp = Table { entries: vec![(rec_temp.sha, rec_temp.stored_at(0))] };
+    let mut pack_orig = rec_orig.encode();
+    pack_orig.extend_from_slice(&table_orig.encode(pack_orig.len() as u64));
+    cluster.raw.put(&rest_key, pack_orig.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.learn_remote(
+        rec_orig.sha,
+        Remote { key: Arc::clone(&rest_key), stored: rec_orig.stored_at(0) },
+    );
+    let q_temp = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&rest_key, &table_temp, q_temp));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_orig)], false).await.unwrap(),
+        vec![digest(&blob_orig)],
+        "replaced blob_orig must be missing while pack holds temp"
+    );
+    let q_rest = node.cas.quarantine_gen();
+    assert!(node.cas.confirm_reconciled_pack_if_current(&rest_key, &table_orig, q_rest));
+    assert!(
+        node.cas.find_missing(&[digest(&blob_orig)], false).await.unwrap().is_empty(),
+        "restored live pack must supersede RetireReason::Replaced and re-index blob_orig"
+    );
+    assert_eq!(node.get(&blob_orig).await.as_deref(), Ok(&blob_orig[..]));
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
