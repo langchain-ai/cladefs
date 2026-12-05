@@ -1865,6 +1865,7 @@ mod tests {
         record_disk_lookahead_suppressed();
         record_disk_flush(block_device::FlushStats {
             flushes: 1,
+            journal_flushes: 0,
             sparse_chunks: 3,
             plan_sparse_ns: 10_000,
             plan_rest_ns: 20_000,

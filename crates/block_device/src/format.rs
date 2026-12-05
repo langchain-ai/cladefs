@@ -65,7 +65,10 @@ pub(crate) const MAX_JOURNAL_ENTRIES: usize = 64;
 /// The most contiguous chunk runs a single delta-journal entry may hold.
 pub(crate) const MAX_JOURNAL_RUNS_PER_ENTRY: usize = 16;
 
-/// The most blocks a single small delta-journal flush writes without checkpointing.
+/// The most blocks a single small delta-journal flush writes without checkpointing (64 KiB at
+/// 4 KiB blocks). Keeping this at 16 ensures small WAL flushes stay on the delta journal while
+/// larger coalesced batches go straight to the radix tree without 2x journal-then-checkpoint
+/// write amplification.
 pub(crate) const MAX_JOURNAL_BLOCKS_PER_ENTRY: u32 = 16;
 
 /// The most total blocks retained across all entries in the delta journal before checkpointing

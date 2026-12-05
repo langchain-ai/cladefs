@@ -110,6 +110,7 @@ struct Staged {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlushStats {
     pub flushes: u64,
+    pub journal_flushes: u64,
     pub sparse_chunks: u64,
     pub plan_sparse_ns: u64,
     pub plan_rest_ns: u64,
@@ -123,6 +124,7 @@ impl FlushStats {
     pub fn saturating_sub(self, earlier: Self) -> Self {
         Self {
             flushes: self.flushes.saturating_sub(earlier.flushes),
+            journal_flushes: self.journal_flushes.saturating_sub(earlier.journal_flushes),
             sparse_chunks: self.sparse_chunks.saturating_sub(earlier.sparse_chunks),
             plan_sparse_ns: self.plan_sparse_ns.saturating_sub(earlier.plan_sparse_ns),
             plan_rest_ns: self.plan_rest_ns.saturating_sub(earlier.plan_rest_ns),
@@ -1921,6 +1923,7 @@ impl BlockDevice {
             if let Some(jplan) = jplan? {
                 let plan_ns = t_plan.elapsed_ns();
                 inner.flush_stats.flushes += 1;
+                inner.flush_stats.journal_flushes += 1;
                 inner.flush_stats.plan_rest_ns += plan_ns;
                 self.commit_journal_root_async(inner, &jplan, version)
                     .await
@@ -3148,51 +3151,68 @@ mod tests {
 
     #[test]
     fn delta_journal_checkpoints_at_budget_and_on_discard_resize_stage() {
-        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let device = FakeDevice::new(4 << 20, BLOCK as u32).calm();
         let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
-        blocks.resize((BLOCK * 128) as u64).unwrap();
+        let total_cap = format::MAX_JOURNAL_TOTAL_BLOCKS as usize;
+        let per_entry_cap = format::MAX_JOURNAL_BLOCKS_PER_ENTRY as usize;
+        blocks.resize(((total_cap + 64) * BLOCK) as u64).unwrap();
         blocks.flush().unwrap();
 
-        // Fill distinct single-block journal entries until the total-block cap triggers a
-        // checkpoint into the radix tree.
-        for i in 0..(format::MAX_JOURNAL_TOTAL_BLOCKS as u64 + 4) {
-            blocks.write(i * BLOCK as u64, &vec![(i as u8).wrapping_add(1); BLOCK]).unwrap();
+        // A small write up to `MAX_JOURNAL_BLOCKS_PER_ENTRY` must stay on the v3 delta-journal
+        // path without triggering a radix-tree checkpoint and increment `journal_flushes`.
+        let batch_blocks = per_entry_cap;
+        let stats_before = blocks.flush_stats();
+        blocks.write(0, &vec![0x5Au8; batch_blocks * BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
+        assert_eq!(blocks.flush_stats().journal_flushes - stats_before.journal_flushes, 1);
+
+        // Fill distinct multi-block journal entries until the total-block cap triggers a
+        // checkpoint into the radix tree (before hitting MAX_JOURNAL_ENTRIES).
+        let mut cursor = batch_blocks;
+        while cursor <= total_cap + batch_blocks {
+            let tag = ((cursor / batch_blocks) as u8).wrapping_add(1);
+            blocks.write((cursor * BLOCK) as u64, &vec![tag; batch_blocks * BLOCK]).unwrap();
             blocks.flush().unwrap();
+            cursor += batch_blocks;
         }
         let journal_after_checkpoint = blocks.inner.lock_sync().pages.journal();
         assert!(
-            journal_after_checkpoint.len() <= 4,
+            journal_after_checkpoint.len() <= 2,
             "checkpoint must have folded earlier entries (got {})",
             journal_after_checkpoint.len()
         );
         assert!(blocks.inner.lock_sync().pages.root().top.is_some());
 
-        // Write a journal-only block in an all-hole region (chunk 120), then discard it:
+        // Write a journal-only block in an all-hole region, then discard it:
         // discard must clear the journaled data and trigger a checkpoint.
-        blocks.write(120 * BLOCK as u64, &vec![0xEE; BLOCK]).unwrap();
+        let hole_chunk = (total_cap + 48) as u64;
+        blocks.write(hole_chunk * BLOCK as u64, &vec![0xEE; BLOCK]).unwrap();
         blocks.flush().unwrap();
         assert!(!blocks.inner.lock_sync().pages.journal().is_empty());
-        blocks.discard(120 * BLOCK as u64, BLOCK as u64).unwrap();
+        blocks.discard(hole_chunk * BLOCK as u64, BLOCK as u64).unwrap();
         let mut z = vec![0xFFu8; BLOCK];
-        blocks.read(120 * BLOCK as u64, &mut z).unwrap();
+        blocks.read(hole_chunk * BLOCK as u64, &mut z).unwrap();
         assert_eq!(z, vec![0u8; BLOCK]);
         blocks.flush().unwrap();
         assert!(blocks.inner.lock_sync().pages.journal().is_empty());
 
         // Write a journal entry, then `stage()` + `abort_staged()` must preserve the committed
         // journal entry intact; a subsequent `stage()` + `flush()` folds it into the radix tree.
-        blocks.write(121 * BLOCK as u64, &vec![0xAB; BLOCK]).unwrap();
+        let c1 = hole_chunk + 1;
+        let c2 = hole_chunk + 2;
+        blocks.write(c1 * BLOCK as u64, &vec![0xAB; BLOCK]).unwrap();
         blocks.flush().unwrap();
         assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
-        blocks.write(122 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
+        blocks.write(c2 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
         blocks.stage().unwrap();
         blocks.abort_staged().unwrap();
         assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 1);
         let mut check121 = vec![0u8; BLOCK];
-        blocks.read(121 * BLOCK as u64, &mut check121).unwrap();
+        blocks.read(c1 * BLOCK as u64, &mut check121).unwrap();
         assert_eq!(check121, vec![0xAB; BLOCK]);
 
-        blocks.write(122 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
+        blocks.write(c2 * BLOCK as u64, &vec![0xCD; BLOCK]).unwrap();
         blocks.stage().unwrap();
         blocks.flush().unwrap();
         assert!(blocks.inner.lock_sync().pages.journal().is_empty());
@@ -3201,7 +3221,7 @@ mod tests {
             BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
         assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
         let mut check122 = vec![0u8; BLOCK];
-        reopened.read(122 * BLOCK as u64, &mut check122).unwrap();
+        reopened.read(c2 * BLOCK as u64, &mut check122).unwrap();
         assert_eq!(check122, vec![0xCD; BLOCK]);
     }
 
