@@ -3523,6 +3523,42 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
     listed
 }
 
+/// Returns the logical capacity (in bytes) of an already-open cell: for initialized `Kind::Disk`
+/// cells, the persisted `BlockDevice` image size rather than the CoW-padded `OpenCell` storage
+/// quota (`disk_cell_capacity`, board 15833 / board 15947); otherwise `open_cell.info()?.capacity`.
+async fn logical_capacity_of(open_cell: &Arc<OpenCell>) -> Result<u64, Errno> {
+    if open_cell.kind() == Some(Kind::Disk) {
+        let disk_size = read_disk_image_size(open_cell).await?;
+        if disk_size > 0 {
+            return Ok(disk_size);
+        }
+    }
+    Ok(open_cell.info()?.capacity)
+}
+
+/// Returns the logical capacity (in bytes) of the cell at `path` on `daemon`: for initialized
+/// `Kind::Disk` cells, the persisted `BlockDevice` image size rather than the CoW-padded
+/// `OpenCell` quota (board 15947).
+pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Result<u64, Errno> {
+    if let Some(open_cell) = open_by_connection(daemon, &path) {
+        let here = Here::of(daemon, open_cell, None);
+        let cap = logical_capacity_of(&here.held().open_cell).await;
+        return finish_here(here, cap).await;
+    }
+    let held = hold(daemon, &path).await?;
+    if let Some(open_cell) = held.instance() {
+        let here = Here::of(daemon, open_cell, Some(held));
+        let cap = logical_capacity_of(&here.held().open_cell).await;
+        return finish_here(here, cap).await;
+    }
+    if !local_cell::upload::blocking(|| exists(&path))? {
+        return Err(Errno::ENOENT);
+    }
+    let here = Here::open(daemon, &path, held).await?;
+    let cap = logical_capacity_of(&here.held().open_cell).await;
+    finish_here(here, cap).await
+}
+
 /// What the cell at `path` on `daemon` is, and holds.
 pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellState, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
