@@ -35,6 +35,8 @@ errnos! {
     EPERM = 1,
     /// No such file or directory.
     ENOENT = 2,
+    /// Interrupted system call.
+    EINTR = 4,
     /// I/O error.
     EIO = 5,
     /// Argument list too long: an extended attribute's value is larger than a filesystem keeps.
@@ -53,12 +55,16 @@ errnos! {
     EEXIST = 17,
     /// Cross-device link.
     EXDEV = 18,
+    /// No such device.
+    ENODEV = 19,
     /// Not a directory.
     ENOTDIR = 20,
     /// Is a directory.
     EISDIR = 21,
     /// Invalid argument.
     EINVAL = 22,
+    /// File table overflow: the host's descriptors run out.
+    ENFILE = 23,
     /// Too many open files.
     EMFILE = 24,
     /// File too large.
@@ -102,6 +108,8 @@ errnos! {
     ECONNABORTED = 103,
     /// Connection reset by peer.
     ECONNRESET = 104,
+    /// No buffer space available.
+    ENOBUFS = 105,
     /// Transport endpoint is not connected.
     ENOTCONN = 107,
     /// Connection timed out.

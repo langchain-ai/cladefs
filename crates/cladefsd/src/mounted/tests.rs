@@ -30,6 +30,8 @@ struct FakeState {
     sweeps: VecDeque<Result<usize, Errno>>,
     /// The sweeps asked.
     swept: usize,
+    /// Whether the daemon left devices it couldn't delete, which a sweep that succeeds deletes.
+    left: bool,
     /// The devices started: the next one's ID.
     started: u32,
     /// Whether a start waits until it is cancelled, as one whose kernel reads it as it adds it,
@@ -45,7 +47,9 @@ struct FakeState {
     detaching: usize,
     detaches: usize,
     /// What its detaches fail with next, in turn: then nothing.
-    detach_errors: VecDeque<Errno>,
+    detach_errors: VecDeque<Failing>,
+    /// The devices a detach began taking away: their reads failing.
+    stopping: BTreeSet<u32>,
     /// The devices attached; detached; and dropped attached, which a disk lost does.
     attached: BTreeSet<u32>,
     detached: BTreeSet<u32>,
@@ -80,6 +84,15 @@ impl Fake {
     }
 }
 
+/// How a [`Fake`]'s detach fails.
+#[derive(Clone, Copy)]
+enum Failing {
+    /// With nothing done.
+    Before(Errno),
+    /// Once it began taking the device away, its reads failing from then on.
+    After(Errno),
+}
+
 /// A [`Fake`] as a daemon's backend.
 struct FakeBackend(Arc<Fake>);
 
@@ -91,8 +104,14 @@ impl Backend for FakeBackend {
     fn sweep(&self) -> Result<usize, Errno> {
         self.0.with(|state| {
             state.swept += 1;
-            state.sweeps.pop_front().unwrap_or(Ok(0))
+            let swept = state.sweeps.pop_front().unwrap_or(Ok(0));
+            state.left &= swept.is_err();
+            swept
         })
+    }
+
+    fn left(&self) -> bool {
+        self.0.with(|state| state.left)
     }
 
     fn start(
@@ -138,7 +157,13 @@ impl Device for FakeDevice {
     }
 
     fn failed(&self) -> Option<Errno> {
-        self.fake.with(|state| state.failed.contains(&self.id).then_some(Errno::EIO))
+        self.fake.with(|state| {
+            match (state.failed.contains(&self.id), state.stopping.contains(&self.id)) {
+                (true, _) => Some(Errno::EIO),
+                (false, true) => Some(Errno::ENODEV),
+                (false, false) => None,
+            }
+        })
     }
 
     fn detach(&mut self, _force: bool) -> Result<(), Errno> {
@@ -147,8 +172,13 @@ impl Device for FakeDevice {
         self.fake.with(|state| {
             state.detaching -= 1;
             state.detaches += 1;
-            if let Some(errno) = state.detach_errors.pop_front() {
-                return Err(errno);
+            match state.detach_errors.pop_front() {
+                Some(Failing::Before(errno)) => return Err(errno),
+                Some(Failing::After(errno)) => {
+                    state.stopping.insert(self.id);
+                    return Err(errno);
+                }
+                None => {}
             }
             state.attached.remove(&self.id);
             state.sources.remove(&self.id);
@@ -320,8 +350,8 @@ fn a_mount_behind_an_unmount_mounts_where_it_is_found() {
         let daemon = Arc::clone(&daemon);
         async move { mount(&daemon, key).await.map_err(|err| err.errno) }
     });
-    // The unmount's hold of the slot, and the mount's wait for it.
-    wait_for("the mount waiting for the slot", || daemon.mounted.holders(key) == 2);
+    // The mount in the slot's queue, behind the unmount holding it (#3212).
+    wait_for("the mount waiting for the slot", || daemon.mounted.queued() == 1);
     fake.with(|state| state.hold_detaches = false);
     assert_eq!(daemon.block_on(unmounting).unwrap(), Ok(()));
     let disk = daemon.block_on(mounting).unwrap().unwrap();
@@ -344,7 +374,7 @@ fn a_failed_unmount_keeps_its_disk_for_the_next() {
     let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
     let disk = mounted(&daemon, key).unwrap();
 
-    fake.with(|state| state.detach_errors.push_back(Errno::EIO));
+    fake.with(|state| state.detach_errors.push_back(Failing::Before(Errno::EIO)));
     assert_eq!(unmounted(&daemon, key, true), Err(Errno::EIO));
     assert_eq!(list(&daemon), vec![disk]);
     fake.with(|state| assert_eq!(state.attached, BTreeSet::from([0])));
@@ -370,6 +400,103 @@ fn sweeping_is_tried_again_until_it_succeeds() {
         mounted(&daemon, key).unwrap();
         assert_eq!(fake.with(|state| state.swept), swept);
         assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    }
+}
+
+/// A daemon that left devices it couldn't delete sweeps again at its next mount, though it swept
+/// before, until a sweep succeeds (#3207).
+#[test]
+fn devices_the_daemon_left_are_swept_at_the_next_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    fake.with(|state| {
+        state.left = true;
+        state.sweeps.push_back(Err(Errno::EMFILE));
+    });
+    for swept in [2, 3, 3] {
+        mounted(&daemon, key).unwrap();
+        assert_eq!(fake.with(|state| state.swept), swept);
+        assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    }
+}
+
+/// A detach that fails once it began taking a disk's device away leaves the disk unlisted, never
+/// returned by a mount: the next mount detaches it, and mounts its version anew (#3203).
+#[test]
+fn a_partly_detached_disk_is_neither_listed_nor_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    fake.with(|state| state.detach_errors.push_back(Failing::After(Errno::EMFILE)));
+    assert_eq!(unmounted(&daemon, key, false), Err(Errno::EMFILE));
+    assert_eq!(list(&daemon), vec![]);
+    assert_eq!(count(&daemon), 1, "the disk kept, for its detach to be tried again");
+
+    let again = mounted(&daemon, key).unwrap();
+    assert_eq!(again.device, PathBuf::from("/dev/fake1"));
+    assert_eq!(list(&daemon), vec![again]);
+    fake.with(|state| {
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.attached, BTreeSet::from([1]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// The drain tries a detach failing for a moment (descriptors run out) again, and drains (#3204).
+#[test]
+fn the_drain_tries_a_detach_failing_for_a_moment_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    let failing = [Failing::Before(Errno::EMFILE), Failing::After(Errno::ENFILE)];
+    fake.with(|state| state.detach_errors.extend(failing));
+    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
+    assert_eq!(drained, Ok(()));
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.detaches, 3);
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// A disk whose detach fails otherwise is let go of by the drain, its device dropped, so that its
+/// version closes and the drain ends at once, saying so, rather than waiting for the version until
+/// its bound (#3204).
+#[test]
+fn the_drain_lets_go_of_a_disk_it_cannot_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    fake.with(|state| state.detach_errors.push_back(Failing::After(Errno::EIO)));
+    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
+    assert_eq!(drained, Err(crate::drain::Left { undetached: 1, ..Default::default() }));
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.detaches, 1);
+        assert_eq!(state.detached, BTreeSet::new());
+        assert_eq!(state.dropped_attached, BTreeSet::from([0]));
+    });
+}
+
+/// An image is a whole number of sectors, at least one, and no more than a disk of Linux's holds:
+/// `LLONG_MAX >> 9` sectors (#3141, #3211).
+#[test]
+fn an_image_is_whole_sectors_within_a_disk() {
+    assert_eq!(MAX_SIZE, (1 << 63) - SECTOR);
+    assert_eq!(sectors(MAX_SIZE), Ok((i64::MAX as u64) >> 9));
+    assert_eq!(sectors(SECTOR), Ok(1));
+    for size in [0, 1, SECTOR - 1, SECTOR + 1, MAX_SIZE + SECTOR, MAX_SIZE + 1, u64::MAX & !511] {
+        assert_eq!(sectors(size), Err(Errno::EINVAL), "{size}");
     }
 }
 

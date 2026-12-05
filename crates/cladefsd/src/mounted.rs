@@ -25,10 +25,13 @@
 //!   the daemon's runtime, whoever waits for it, so that no caller gone leaves a device half made:
 //!   the drain waits for those under way, each holding its slot ([`State`]), and stops a device
 //!   still starting ([`Starting`]). A detach that fails keeps its disk, for the next unmount or the
-//!   drain to try again; a device whose queue failed is no longer listed, and is detached and
-//!   mounted anew by the next mount of its version. Nothing is kept across restarts: a daemon
-//!   killed leaves its devices stopped, which the next one deletes before its first mount
-//!   ([`Backend::sweep`]), and at each mount after until that succeeds.
+//!   drain to try again; a device that serves no more (its queue failed, or a detach began taking
+//!   it away) is no longer listed, and is detached and mounted anew by the next mount of its
+//!   version. The drain tries a detach failing for a moment again, and lets go of a disk whose
+//!   detach fails otherwise ([`unmount_all`]), so that its version closes. Nothing is kept across
+//!   restarts: a daemon killed leaves its devices stopped, which the next one deletes before its
+//!   first mount ([`Backend::sweep`]), and at each mount after until that succeeds; what this
+//!   daemon couldn't delete itself, its sweeps delete ([`Backend::left`]).
 
 use crate::{Daemon, cells};
 use block_device::BlockDevice;
@@ -37,7 +40,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(all(test, not(madsim)))]
@@ -49,6 +52,21 @@ pub(crate) type Key = (CellId, u64);
 /// The bytes of a sector, which a block device's size is counted in: a mounted disk's image is a
 /// whole number of them.
 pub(crate) const SECTOR: u64 = 512;
+
+/// The most bytes a mounted disk's image holds: the last whole sector within Linux's largest disk,
+/// whose bytes a `loff_t` counts (`LLONG_MAX >> 9` sectors, hotbed review 507 #3211).
+pub(crate) const MAX_SIZE: u64 = (i64::MAX as u64) & !(SECTOR - 1);
+
+/// The sectors of an image of `size` bytes: `EINVAL` unless it is a whole number of them (an image
+/// ending within one would lose its end, its size said all the same, hotbed review 500 #3141), at
+/// least one, and no more than a disk of Linux's holds ([`MAX_SIZE`]).
+pub(crate) fn sectors(size: u64) -> Result<u64, Errno> {
+    match size {
+        0 => Err(Errno::EINVAL),
+        size if size > MAX_SIZE || !size.is_multiple_of(SECTOR) => Err(Errno::EINVAL),
+        size => Ok(size / SECTOR),
+    }
+}
 
 /// A mounted disk, as [`mount`] and [`list`] say it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,10 +110,15 @@ pub(crate) struct Served {
 pub(crate) trait Backend: Send + Sync + 'static {
     /// Whether the host serves any: `ENOTSUP` for every mount if not.
     fn available(&self) -> bool;
-    /// Deletes the devices daemons gone left: how many. `Err` if any it found couldn't be, or
-    /// couldn't be looked at, which the next mount tries again. Blocks: called on a blocking
-    /// thread.
+    /// Deletes the devices daemons gone left, and those this one couldn't delete as it gave them
+    /// up ([`Backend::left`]): how many. `Err` if any it found couldn't be, or couldn't be looked
+    /// at, which the next mount tries again. Blocks: called on a blocking thread.
     fn sweep(&self) -> Result<usize, Errno>;
+    /// Whether this daemon gave up devices it couldn't delete (a start whose undoing failed, a
+    /// disk let go of undetached), which its process alive hides from what [`Backend::sweep`]
+    /// finds of daemons gone: the next mount sweeps again, whether or not it swept before (hotbed
+    /// review 507 #3207).
+    fn left(&self) -> bool;
     /// Starts a device of `source`, once its block device is there. Blocks meanwhile, the kernel
     /// reading the device as it adds it (its partitions): called on a blocking thread. Its reads
     /// fail from when `starting` is cancelled ([`Starting::on_cancel`]), so that it returns then,
@@ -110,7 +133,8 @@ pub(crate) trait Device: Send + 'static {
     fn path(&self) -> PathBuf;
     /// What it served.
     fn served(&self) -> &Served;
-    /// Why it serves no more, if it doesn't: its queue failed, its block device's I/O failing.
+    /// Why it serves no more, if it doesn't, its block device's I/O failing: its queue failed, or
+    /// a detach began taking it away, whether or not it got to the end (hotbed review 507 #3203).
     fn failed(&self) -> Option<Errno>;
     /// Detaches it: its block device goes, and it reads its source no more. Refused, `EBUSY`,
     /// while something claims its block device (a filesystem mounted on it), unless `force`, which
@@ -134,6 +158,10 @@ impl Backend for Unavailable {
         Ok(0)
     }
 
+    fn left(&self) -> bool {
+        false
+    }
+
     fn start(&self, _: Arc<dyn Source>, _: &Starting) -> Result<Box<dyn Device>, Errno> {
         Err(Errno::ENOTSUP)
     }
@@ -142,7 +170,7 @@ impl Backend for Unavailable {
 /// The host's backend: Linux's ublk.
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn host_backend() -> Arc<dyn Backend> {
-    Arc::new(crate::ublk::Ublk)
+    Arc::new(crate::ublk::Ublk::default())
 }
 
 /// The host's backend: none, outside Linux and in the simulation.
@@ -196,6 +224,8 @@ pub(crate) struct State {
     /// each mount until they are, so that a moment of trouble leaves none for good (hotbed review
     /// 500 #3144).
     swept: tokio::sync::Mutex<bool>,
+    /// Mounts and unmounts waiting in a slot's queue for another to let go of it ([`State::hold`]).
+    queued: AtomicUsize,
 }
 
 /// A version's slot: its disk, mounted, while it is.
@@ -218,6 +248,7 @@ impl Default for State {
             slots: Mutex::default(),
             backend: Mutex::new(host_backend()),
             swept: tokio::sync::Mutex::new(false),
+            queued: AtomicUsize::new(0),
         }
     }
 }
@@ -235,11 +266,25 @@ impl State {
                     false => Arc::clone(slots.get(&key)?),
                 }
             };
-            let held = Arc::clone(&slot).lock_owned().await;
+            let held = self.lock(&slot).await;
             if self.is_slot(key, &slot) {
                 return Some((slot, held));
             }
         }
+    }
+
+    /// `slot`, held once its holder lets go of it: counted among [`State::queued`] while it waits
+    /// in its queue.
+    async fn lock(&self, slot: &Slot) -> Held {
+        let mut locking = std::pin::pin!(Arc::clone(slot).lock_owned());
+        if let std::task::Poll::Ready(held) = futures::poll!(locking.as_mut()) {
+            return held;
+        }
+        // Polled once and pending: in the slot's queue.
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        let held = locking.await;
+        self.queued.fetch_sub(1, Ordering::SeqCst);
+        held
     }
 
     /// Whether `slot` is `key`'s.
@@ -276,11 +321,10 @@ impl State {
         *self.backend.lock().unwrap_or_else(PoisonError::into_inner) = backend;
     }
 
-    /// How many hold `key`'s slot, or wait for it, or look at it.
+    /// How many mounts and unmounts wait in a slot's queue for another to let go of it.
     #[cfg(all(test, not(madsim)))]
-    fn holders(&self, key: Key) -> usize {
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.get(&key).map_or(0, |slot| Arc::strong_count(slot) - 1)
+    fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 }
 
@@ -334,7 +378,7 @@ async fn mount_held(
     disk: &mut Option<Disk>,
 ) -> Result<Mounted, cells::CellError> {
     // A disk whose device failed serves nothing: detached, and mounted anew (hotbed review 500
-    // #3139).
+    // #3139); so does one a detach began taking away, never returned (hotbed review 507 #3203).
     if let Some(errno) = disk.as_ref().and_then(|disk| disk.device.failed()) {
         log::warn!(
             "cladefsd: version {:x} of {}'s mounted disk failed ({errno}): mounting it anew",
@@ -417,17 +461,81 @@ pub(crate) fn list(daemon: &Daemon) -> Vec<Mounted> {
 }
 
 /// Unmounts every disk mounted on `daemon`, forced, as it drains: once those being mounted are.
-pub(crate) async fn unmount_all(daemon: &Arc<Daemon>) {
+/// A detach failing as the host gets over ([`passing`]) is tried again, until it detaches or the
+/// drain's bound ends it; one failing otherwise has its disk let go of ([`abandon`]), so that its
+/// version, which the drain closes next, is let go of too, rather than waited for until the bound
+/// (hotbed review 507 #3204). How many disks were let go of undetached.
+pub(crate) async fn unmount_all(daemon: &Arc<Daemon>) -> usize {
+    let mut abandoned = 0;
     for (key, _) in daemon.mounted.all() {
-        match unmount(daemon, key, true).await {
-            Ok(()) | Err(Errno::ENOENT) => {}
-            Err(errno) => log::error!(
-                "cladefsd: draining: unmounting version {:x} of {}: {errno}",
-                key.1,
-                key.0
-            ),
+        let mut pause = RETRY_FIRST;
+        loop {
+            match unmount(daemon, key, true).await {
+                Ok(()) | Err(Errno::ENOENT) => break,
+                Err(errno) if passing(errno) => {
+                    log::warn!(
+                        "cladefsd: draining: unmounting version {:x} of {}: {errno}: trying again \
+                         in {pause:?}",
+                        key.1,
+                        key.0
+                    );
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(RETRY_MOST);
+                }
+                Err(errno) => {
+                    log::error!(
+                        "cladefsd: draining: unmounting version {:x} of {}: {errno}: letting it go \
+                         undetached",
+                        key.1,
+                        key.0
+                    );
+                    abandoned += usize::from(abandon(daemon, key).await);
+                    break;
+                }
+            }
         }
     }
+    abandoned
+}
+
+/// How long the drain waits before trying a detach that failed as the host gets over again, at
+/// first; doubled each time after, up to [`RETRY_MOST`].
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
+const RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a detach failed with `errno` as the host gets over, its descriptors or memory run out
+/// for a moment, or interrupted: what trying again may get past.
+fn passing(errno: Errno) -> bool {
+    [Errno::EAGAIN, Errno::EINTR, Errno::EMFILE, Errno::ENFILE, Errno::ENOMEM, Errno::ENOBUFS]
+        .contains(&errno)
+}
+
+/// Lets go of the disk mounted at `key` on `daemon`, undetached: its device dropped, which lets go
+/// of what it reads, the version with it, and leaves its kernel's device to the backend's sweeps
+/// ([`Backend::left`]). Whether there was one.
+async fn abandon(daemon: &Arc<Daemon>, key: Key) -> bool {
+    let work = Arc::clone(daemon);
+    let cleanup = daemon.cleanup_work.track();
+    let abandoning = daemon.spawn(async move {
+        let _cleanup = cleanup;
+        let Some((slot, mut held)) = work.mounted.hold(key, false).await else { return false };
+        let disk = held.take();
+        let had = disk.is_some();
+        // A device's dropping blocks, as it tries to detach it once more.
+        let dropping = cells::blocking(move || {
+            drop(disk);
+            Ok(())
+        });
+        if let Err(errno) = dropping.await {
+            log::error!("cladefsd: letting a mounted disk go: {errno}");
+        }
+        work.mounted.forget(key, &slot, &held);
+        had
+    });
+    abandoning.await.unwrap_or_else(|err| {
+        log::error!("cladefsd: letting a mounted disk go: {err}");
+        false
+    })
 }
 
 /// How many disks are mounted on `daemon`, or being mounted or unmounted.
@@ -512,10 +620,11 @@ impl VersionImage {
 
 /// Deletes the devices daemons gone left ([`Backend::sweep`]) through `backend`, unless that was
 /// done on `daemon`: before its first mount, and at each mount after until it is (hotbed review
-/// 500 #3144). A mount goes on whether it was or not: a device left takes nothing from it.
+/// 500 #3144); and again whenever this daemon left any ([`Backend::left`]). A mount goes on
+/// whether it was or not: a device left takes nothing from it.
 async fn sweep(daemon: &Daemon, backend: &Arc<dyn Backend>) {
     let mut swept = daemon.mounted.swept.lock().await;
-    if *swept {
+    if *swept && !backend.left() {
         return;
     }
     let sweeping = Arc::clone(backend);
@@ -577,16 +686,16 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
     })
     .await;
     let (blocks, size) = blocks?;
-    // A block device is of whole sectors: an image ending within one would lose its end, its size
-    // said all the same (hotbed review 500 #3141).
-    if size == 0 || !size.is_multiple_of(SECTOR) {
+    // Refused before anything is started of it: a block device holds whole sectors, as many as
+    // Linux's disks may.
+    if let Err(errno) = sectors(size) {
         log::warn!(
             "cladefsd: mounting version {:x} of {}: its image's {size} bytes are no whole number \
-             of {SECTOR}-byte sectors",
+             of {SECTOR}-byte sectors, or past a disk's {MAX_SIZE}",
             key.1,
             key.0
         );
-        return Err(Errno::EINVAL.into());
+        return Err(errno.into());
     }
     let image: Arc<dyn Source> = Arc::new(VersionImage { blocks, version, size });
     let starting = Arc::new(Starting::default());
