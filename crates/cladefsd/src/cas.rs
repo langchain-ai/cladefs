@@ -431,7 +431,7 @@ impl Settings {
 }
 
 /// A blob's name, as the API says it: its SHA-256 and its length.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Digest {
     pub sha: Sha,
     pub size: u64,
@@ -615,6 +615,14 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         self.map.peek(key)
     }
 
+    fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.peek_mut(key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Changes what `key` holds by `change`, from what it held or its default, weighed again: the
     /// most recently used.
     fn update(&mut self, key: K, change: impl FnOnce(&mut V))
@@ -738,6 +746,8 @@ pub(crate) struct Cas {
     /// The blobs read from elsewhere being kept on this host's disk as a cache: each once at a
     /// time, however many ask (review 527 finding 3396).
     caching: Mutex<HashSet<Sha>>,
+    #[cfg(test)]
+    test_now_ms: AtomicU64,
     pub(crate) counts: Counts,
 }
 
@@ -849,6 +859,8 @@ impl Cas {
             evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
             announcing: Announcing::default(),
             caching: Mutex::default(),
+            #[cfg(test)]
+            test_now_ms: AtomicU64::new(0),
             counts: Counts::default(),
         });
         let recovered_packs = recovered.len();
@@ -1087,21 +1099,25 @@ impl Cas {
     /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
     /// (review 563 #3620).
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
-        self.refresher.note_bucket_digest(Digest { sha, size: remote.stored.raw_len });
-        let mut index = self.index.lock().unwrap();
-        self.retired.lock().unwrap().remove(&(sha, remote.clone()));
-        self.retired_packs.lock().unwrap().remove(&remote.key);
-        index.update(sha, |entry| {
-            if entry.retired.as_ref() == Some(&remote) {
-                entry.retired = None;
-            }
-            entry.size = remote.stored.raw_len;
-            if entry.hinted.as_ref() == Some(&remote) {
-                entry.hinted = None;
-            }
-            entry.remote = Some(remote.clone());
-        });
-        self.uploads.confirm_output(&sha, &remote);
+        let digest = Digest { sha, size: remote.stored.raw_len };
+        self.refresher.note_bucket_digest(digest);
+        {
+            let mut index = self.index.lock().unwrap();
+            self.retired.lock().unwrap().remove(&(sha, remote.clone()));
+            self.retired_packs.lock().unwrap().remove(&remote.key);
+            index.update(sha, |entry| {
+                if entry.retired.as_ref() == Some(&remote) {
+                    entry.retired = None;
+                }
+                entry.size = remote.stored.raw_len;
+                if entry.hinted.as_ref() == Some(&remote) {
+                    entry.hinted = None;
+                }
+                entry.remote = Some(remote.clone());
+            });
+            self.uploads.confirm_output(&sha, &remote);
+        }
+        self.refresher.capture_discovered(digest, &remote);
     }
 
     /// Attaches a manifest/pack-recovered bucket coordinate to any queued action waiting on `sha`
@@ -1262,6 +1278,13 @@ impl Cas {
     /// The bucket's time now, in milliseconds since the epoch, as far as it said; this host's
     /// before it said.
     fn bucket_now(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let override_ms = self.test_now_ms.load(Ordering::Acquire);
+            if override_ms != 0 {
+                return override_ms;
+            }
+        }
         use bucket_cell::bucket::Bucket as _;
         match self.bucket.now() {
             0 => std::time::SystemTime::now()
@@ -1371,11 +1394,20 @@ impl Cas {
             }
             let (kept, dirty) = {
                 let index = self.index.lock().unwrap();
-                let retired_packs = self.retired_packs.lock().unwrap();
                 let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size);
-                let own = entry.and_then(|entry| entry.local).is_some_and(|local| local.own);
-                let remote = entry.is_some_and(|entry| entry.live_remote(&retired_packs).is_some());
-                (own || remote, own && !remote)
+                let local_own_pack =
+                    entry.and_then(|entry| entry.local).filter(|local| local.own).map(|l| l.pack);
+                let remote = {
+                    let retired_packs = self.retired_packs.lock().unwrap();
+                    entry.is_some_and(|entry| entry.live_remote(&retired_packs).is_some())
+                };
+                // Deduplicate on `local.own` ONLY while that own pack is still dirty/pinned and
+                // scheduled to upload on `Flush`: an already-uploaded evictable `.up` pack whose
+                // bucket key was retired will not be re-uploaded and can be evicted (board 16053 /
+                // review 565 #3632). Lock order: `retired_packs` dropped before `store.packs`.
+                let own_dirty = !remote
+                    && local_own_pack.is_some_and(|pack| self.store.is_dirty_own_pack(pack));
+                (own_dirty || remote, own_dirty)
             };
             if kept {
                 bucket_cell::buggify::probe("cas_put_dedup");
@@ -2008,7 +2040,12 @@ impl Cas {
             for (sha, location) in answers {
                 // An answer of a blob not asked is none.
                 let Some(ats) = wanted.get(&sha) else { continue };
-                if let Some(remote) = &location.remote {
+                // Drop peer-returned coordinates already retired locally (either per-blob or via
+                // `retired_packs`) BEFORE both hint caching and returning `Located`, so
+                // unconfirmed `FindMissingBlobs` never suppresses a repair upload on a peer's
+                // stale pack coordinate (board 16054 / review 565 #3633).
+                let live_remote = location.remote.filter(|remote| !self.is_retired(&sha, remote));
+                if let Some(remote) = &live_remote {
                     self.learn_hint(sha, remote.clone());
                 }
                 for at in ats {
@@ -2017,7 +2054,7 @@ impl Cas {
                         ..Located::default()
                     });
                     known.data = known.data.take().or_else(|| location.data.clone());
-                    known.remote = known.remote.take().or_else(|| location.remote.clone());
+                    known.remote = known.remote.take().or_else(|| live_remote.clone());
                     add_holders(&mut known.holders, &location.holders);
                 }
             }

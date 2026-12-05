@@ -2439,6 +2439,331 @@ async fn many_manifests_do_not_starve_negative_lookups_or_unlisted_packs() {
     );
 }
 
+fn encode_single_blob_pack(raw: &[u8]) -> (Vec<u8>, Table) {
+    let sha = format::sha256(raw);
+    let record = format::Record::of(sha, raw, 0);
+    let stored = record.stored_at(0);
+    let mut bytes = record.encode();
+    let records_end = bytes.len() as u64;
+    let table = Table { entries: vec![(sha, stored)] };
+    bytes.extend_from_slice(&table.encode(records_end));
+    (bytes, table)
+}
+
+/// Board 16053 (review 565 #3632): after a writer flushes `A` and `B` in one pack and that bucket
+/// pack disappears (404 retiring the pack), the writer's local `.up` copy is evictable and will
+/// NOT be re-uploaded by `Flush`. A repair `PutBlob(B)` MUST NOT deduplicate on `local.own` — it
+/// must write a fresh pinned copy that `Flush` uploads so `B` survives local disk eviction!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_put_does_not_deduplicate_on_evictable_retired_own_pack() {
+    let cluster = Cluster::new();
+    let writer = cluster.node(
+        "writer",
+        Settings {
+            index_entries: 100,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    let a_blob = noise(261, 1024);
+    let b_blob = noise(262, 1024);
+    writer.put(&[&a_blob, &b_blob]).await;
+    writer.flush().await;
+    let packs = cluster.keys("_cas/packs/").await;
+    assert_eq!(packs.len(), 1);
+    let dead_pack = packs[0].clone();
+
+    // Delete the bucket pack and retire it on `writer` (as happens after a local read error on A
+    // falls through to the bucket and observes 404). `writer` still holds its evictable local
+    // `.up` pack with `entry.local.own == true` for `b_blob`.
+    cluster.raw.delete(&dead_pack).await.unwrap();
+    writer.cas.retire_pack(&Arc::from(dead_pack.as_str()));
+    assert!(writer.cas.is_pack_retired(&dead_pack));
+
+    // Repair `PutBlob(b_blob)` + `Flush` must write and upload a NEW pack (not deduplicate against
+    // the evictable `.up` copy).
+    writer.put(&[&b_blob]).await;
+    writer.flush().await;
+    assert_eq!(
+        cluster.keys("_cas/packs/").await.len(),
+        1,
+        "repair PutBlob + Flush must upload a fresh bucket pack for b_blob"
+    );
+
+    // Evict all local disk packs on `writer` and verify a cold reader retrieves `b_blob` from the
+    // bucket.
+    writer.cas.evict_soon(0);
+    assert!(eventually(|| writer.cas.store.bytes() == 0).await);
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&b_blob).await.as_deref(), Ok(&b_blob[..]));
+}
+
+/// Board 16054 (review 565 #3633): the public `FindMissingBlobs` RPC uses `confirm = false`. When
+/// reader 1 has retired a missing pack (via 404 on sibling `A`) and asks sibling `B`'s owner
+/// (reader 2, which still advertises the stale remote pack with no local copy/bytes), `Cas::locate`
+/// must filter out the locally retired remote coordinate so `FindMissingBlobs([B], false)` reports
+/// `B` missing and allows the client to upload a repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconfirmed_find_missing_ignores_peers_retired_pack_coordinate() {
+    let cluster = Cluster::new();
+    let cfg = Settings {
+        index_entries: 100,
+        memory_bytes: 0,
+        flush: NEVER,
+        manifest_every: NEVER,
+        ..settings()
+    };
+    let writer = cluster.node("writer", cfg.clone(), false);
+    let r1 = cluster.node("r1", cfg.clone(), true);
+    let r2 = cluster.node("r2", cfg, true);
+    cluster.members(&["r1", "r2"]);
+    let r2_addr = Cluster::address("r2");
+    let members = vec![Cluster::address("r1"), r2_addr.clone()];
+
+    // Pick `b_blob` owned by `r2` so `r1` queries `r2` during `Cas::locate`.
+    let a_blob = noise(270, 512);
+    let mut seed = 271u64;
+    let b_blob = loop {
+        let candidate = noise(seed, 512);
+        seed += 1;
+        if Cas::owner_of(&members, &format::sha256(&candidate)) == Some(r2_addr.as_str()) {
+            break candidate;
+        }
+    };
+    writer.put(&[&a_blob, &b_blob]).await;
+    writer.flush().await;
+    let packs = cluster.keys("_cas/packs/").await;
+    assert_eq!(packs.len(), 1);
+    let shared_pack = packs[0].clone();
+
+    // Both readers bootstrap and index `shared_pack` (remote-only, no local copies).
+    r1.cas.indexed().await;
+    r2.cas.indexed().await;
+    assert_eq!(r1.cas.find_missing(&[digest(&b_blob)], false).await.unwrap(), Vec::<Digest>::new());
+    assert_eq!(r2.cas.find_missing(&[digest(&b_blob)], false).await.unwrap(), Vec::<Digest>::new());
+
+    // Delete `shared_pack`; `r1` observes 404 on `a_blob` and retires `shared_pack`, while `r2`
+    // still holds the stale coordinate for `b_blob`.
+    cluster.raw.delete(&shared_pack).await.unwrap();
+    assert_eq!(r1.get(&a_blob).await, Err(tonic::Code::NotFound));
+    assert!(r1.cas.is_pack_retired(&shared_pack));
+
+    // Public RPC path (`confirm = false`) on `r1` must report `b_blob` missing even though owner
+    // `r2` still advertises the retired `shared_pack`.
+    assert_eq!(
+        r1.cas.find_missing(&[digest(&b_blob)], false).await.unwrap(),
+        vec![digest(&b_blob)],
+        "unconfirmed FindMissingBlobs must not trust a peer's locally-retired pack coordinate"
+    );
+}
+
+/// Board 16055 (review 565 #3634): a bootstrapped reader with evicted index entries that is
+/// disconnected for multiple days (> 2 days) must catch up all missed day prefixes for BOTH
+/// manifests and unlisted packs upon reconnecting so `BucketBloom` never hides durable blobs
+/// written during the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_after_multi_day_gap_catches_up_missed_days() {
+    let cluster = Cluster::new();
+    let day_ms: u64 = 86_400_000;
+    let day1_ms: u64 =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let d1_str = format::date(day1_ms);
+    let day2_str = format::date(day1_ms + day_ms);
+    let day5_ms = day1_ms + 4 * day_ms;
+
+    // Seed two Day 1 blobs so reader with `index_entries = 1` has evictions after bootstrap.
+    for (idx, seed) in [(1u64, 281u64), (2u64, 282u64)] {
+        let blob = noise(seed, 512);
+        let (pack_bytes, table) = encode_single_blob_pack(&blob);
+        let pack_key: Arc<str> = Arc::from(format!("_cas/packs/{d1_str}/{idx:032x}.pack"));
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        let idx_bytes = format::encode_manifest(&[format::Listed { key: pack_key, table }]);
+        let idx_key = format!("_cas/index/{d1_str}/{idx:016x}-0000000000000001.idx");
+        cluster.raw.put(&idx_key, idx_bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    assert!(reader.cas.index_has_evictions());
+
+    // Simulate a multi-day disconnect: another host writes a manifested blob AND an unlisted-pack
+    // blob on Day 2 (`day2_str`), then reader wakes up on Day 5 (3 days later — outside
+    // `[Day 5, Day 4]`!).
+    let day2_manifested = noise(283, 1024);
+    let (m_pack_bytes, m_table) = encode_single_blob_pack(&day2_manifested);
+    let m_pack_key: Arc<str> = Arc::from(format!("_cas/packs/{day2_str}/{:032x}.pack", 3u64));
+    cluster.raw.put(&m_pack_key, m_pack_bytes.into(), PutMode::Create).await.unwrap();
+    let m_idx_bytes =
+        format::encode_manifest(&[format::Listed { key: m_pack_key, table: m_table }]);
+    let m_idx_key = format!("_cas/index/{day2_str}/{:016x}-0000000000000001.idx", 3u64);
+    cluster.raw.put(&m_idx_key, m_idx_bytes.into(), PutMode::Create).await.unwrap();
+
+    let day2_unlisted = noise(284, 1024);
+    let (u_pack_bytes, _) = encode_single_blob_pack(&day2_unlisted);
+    let u_pack_key = format!("_cas/packs/{day2_str}/{:032x}.pack", 4u64);
+    cluster.raw.put(&u_pack_key, u_pack_bytes.into(), PutMode::Create).await.unwrap();
+
+    // Advance reader's clock to Day 5 and verify BOTH Day 2 blobs are discovered!
+    reader.cas.test_now_ms.store(day5_ms, Ordering::Release);
+    assert_eq!(
+        reader.get(&day2_manifested).await.as_deref(),
+        Ok(&day2_manifested[..]),
+        "manifested Day 2 blob must be caught up after multi-day disconnect"
+    );
+    assert_eq!(
+        reader.get(&day2_unlisted).await.as_deref(),
+        Ok(&day2_unlisted[..]),
+        "unlisted-pack Day 2 blob must be caught up after multi-day disconnect"
+    );
+}
+
+/// Board 16056 (review 565 #3635): when an absent digest hits a `BucketBloom` false positive on a
+/// bucket with 257 manifests (`> 256` default `max_manifests`), per-digest monotonic continuation
+/// preserves completed manifest coverage across retries so `FindMissingBlobs` proves absence on
+/// retry 2 instead of looping forever on `UNAVAILABLE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bloom_positive_miss_above_256_manifests_finishes_on_retry() {
+    let cluster = Cluster::new();
+    let day = "20261205";
+
+    // Exact counterexample from review 565 #3635: 257 manifests x 256 blobs each (payloads
+    // 0..65792u64 LE) makes absent payload 77836u64 LE a Bloom false positive.
+    for m in 0..257u64 {
+        let mut entries = Vec::with_capacity(256);
+        let mut offset = format::HEADER;
+        for j in 0..256u64 {
+            let val = m * 256 + j;
+            let sha = format::sha256(&val.to_le_bytes());
+            entries.push((
+                sha,
+                format::Stored {
+                    offset,
+                    len: 8,
+                    raw_len: 8,
+                    encoding: format::Encoding::Raw,
+                    crc: 0,
+                },
+            ));
+            offset += 8 + format::HEADER;
+        }
+        let pack_key: Arc<str> = Arc::from(format!("_cas/packs/{day}/{m:032x}.pack"));
+        let manifest_key = format!("_cas/index/{day}/{m:016x}-0000000000000001.idx");
+        let bytes =
+            format::encode_manifest(&[format::Listed { key: pack_key, table: Table { entries } }]);
+        cluster.raw.put(&manifest_key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    assert_eq!(reader.cas.counts.corrupt.load(Ordering::Relaxed), 0);
+    assert!(reader.cas.index_has_evictions());
+
+    let fp_payload = 77_836u64.to_le_bytes();
+    let fp_digest = digest(&fp_payload);
+    assert!(
+        reader.cas.refresher.might_be_in_bucket(&fp_digest),
+        "test precondition: payload 77836 must be Bloom-positive after 257x256 manifests"
+    );
+
+    // First attempt exhausts the 256-manifest budget (saving progress after manifest 255); second
+    // attempt reads only manifest 256, proves absence, and returns `[fp_digest]` cleanly!
+    let mut proved_missing = false;
+    for _ in 0..2 {
+        match reader.cas.find_missing(&[fp_digest], true).await {
+            Ok(missing) => {
+                assert_eq!(missing, vec![fp_digest]);
+                proved_missing = true;
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}"),
+        }
+    }
+    assert!(proved_missing, "Bloom-positive miss above 256 manifests must finish within 2 calls");
+}
+
+/// Board 16057 (review 565 #3636): with 257 unmanifested packs in one day (`> 256` default
+/// `max_packs`), an evicted blob residing only in the 257th sorted pack key must be recovered on
+/// retry via Phase 2's per-digest monotonic continuation instead of repeating the first 256 packs
+/// forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_pack_recovery_reaches_257th_unlisted_pack_on_retry() {
+    let cluster = Cluster::new();
+    let day = "20261205";
+
+    let mut target_blob = Vec::new();
+    for i in 0..257u64 {
+        let blob = noise(1000 + i, 64);
+        let (pack_bytes, _) = encode_single_blob_pack(&blob);
+        let pack_key = format!("_cas/packs/{day}/{i:032x}.pack");
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        if i == 256 {
+            target_blob = blob;
+        }
+    }
+    assert_eq!(cluster.keys("_cas/packs/").await.len(), 257);
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    assert_eq!(reader.cas.counts.corrupt.load(Ordering::Relaxed), 0);
+    assert!(reader.cas.index_has_evictions());
+
+    // Evict `target_blob` from `reader`'s 1-entry index.
+    reader.put(&[&noise(9999, 64)]).await;
+    assert!(reader.entry(&target_blob).is_none());
+
+    // First attempt scans packs 0..256 and saves Phase 2 continuation; second attempt resumes on
+    // page 3, reads pack 256 (the 257th key), and returns `target_blob`!
+    let mut recovered = None;
+    for _ in 0..2 {
+        match reader.get(&target_blob).await {
+            Ok(bytes) => {
+                recovered = Some(bytes);
+                break;
+            }
+            Err(code) => assert_eq!(code, tonic::Code::Unavailable),
+        }
+    }
+    assert_eq!(
+        recovered.as_deref(),
+        Some(&target_blob[..]),
+        "Phase 2 pack recovery must reach the 257th unlisted pack on retry"
+    );
+}
+
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
 /// from `GetBlob` and `FindMissingBlobs` rather than falsely reporting durable blobs missing,
 /// while preserving successful per-digest reads in the same batch.

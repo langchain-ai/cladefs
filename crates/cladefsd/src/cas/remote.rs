@@ -201,17 +201,71 @@ impl BucketBloom {
     }
 }
 
+/// Maximum number of unresolved digests whose multi-retry evicted-scan progress is tracked in
+/// [`Refresher::evicted_progress`] (boards 16056, 16057 / review 565 #3635, #3636).
+const EVICTED_PROGRESS_LIMIT: u64 = 1_024;
+
+/// Monotonic scan position within one phase (`manifests` or `packs`) in canonical order: day
+/// prefixes descending (newest day first), object keys ascending within each day (boards 16056,
+/// 16057 / review 565 #3635, #3636).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PhaseProgress {
+    NotStarted,
+    /// Every object strictly before `(day, after)` in canonical scan order has been checked.
+    At {
+        day: String,
+        after: Option<String>,
+    },
+    Complete,
+}
+
+impl Ord for PhaseProgress {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::NotStarted, Self::NotStarted) | (Self::Complete, Self::Complete) => {
+                Ordering::Equal
+            }
+            (Self::NotStarted, _) | (_, Self::Complete) => Ordering::Less,
+            (Self::Complete, _) | (_, Self::NotStarted) => Ordering::Greater,
+            (Self::At { day: d1, after: a1 }, Self::At { day: d2, after: a2 }) => {
+                // Newer days come EARLIER in canonical scan order (descending day order).
+                d2.cmp(d1).then_with(|| a1.cmp(a2))
+            }
+        }
+    }
+}
+
+impl PartialOrd for PhaseProgress {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScanProgress {
+    manifests: PhaseProgress,
+    packs: PhaseProgress,
+    /// Coordinate captured directly by `remote::learn` if a newly uploaded manifest/pack containing
+    /// this digest arrived between evicted-scan retries (even if `index_entries = 1` evicted it
+    /// during refresh).
+    discovered: Option<Remote>,
+}
+
 pub(crate) struct Refresher {
     state: Mutex<RefreshState>,
     kick: Notify,
     /// Serializes bounded on-demand coordinate recovery scans after index eviction so concurrent
     /// miss storms cannot launch unbounded parallel full-bucket scans (boards 15954, 15979).
     evicted_gate: Semaphore,
-    /// Resumable `(day_prefix, after_key)` Phase 1 manifest scan cursor preserved across
-    /// budget-exhausted `lookup_evicted` retries so busy days with more manifests than
-    /// `max_manifests` advance past the oldest pages instead of repeating them forever (review 563
-    /// #3625). Accessed only while holding `evicted_gate`.
-    evicted_cursor: Mutex<Option<(String, Option<String>)>>,
+    /// Per-digest monotonic `(manifests, packs)` scan continuation preserved across budget-exhausted
+    /// retries so Bloom-positive misses above `max_manifests` prove absence and Phase 2 pack
+    /// recovery reaches past the 256th unlisted pack (boards 16056, 16057 / review 565 #3635,
+    /// #3636). Leaf lock: never acquire `Cas::index`, `retired`, `retired_packs`, or `state` while
+    /// holding this mutex.
+    evicted_progress: Mutex<super::Bounded<Digest, ScanProgress>>,
+    /// Fast lock-free flag avoiding `evicted_progress` lock in `remote::learn` when empty.
+    has_evicted_progress: AtomicBool,
     /// Lock-free filter of every digest observed in the bucket; queried only once `bloom_complete`
     /// is true (review 564 #3629).
     bucket_bloom: BucketBloom,
@@ -224,7 +278,8 @@ impl Refresher {
             state: Mutex::default(),
             kick: Notify::new(),
             evicted_gate: Semaphore::new(1),
-            evicted_cursor: Mutex::default(),
+            evicted_progress: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
+            has_evicted_progress: AtomicBool::new(false),
             bucket_bloom: BucketBloom::new(),
             bloom_complete: AtomicBool::new(false),
         }
@@ -233,6 +288,20 @@ impl Refresher {
     /// Records `digest` in the bucket presence filter so evicted negative lookups never skip it.
     pub(crate) fn note_bucket_digest(&self, digest: Digest) {
         self.bucket_bloom.insert(digest);
+    }
+
+    /// If `digest` currently has an in-flight multi-retry evicted scan tracked in
+    /// `evicted_progress`, attaches newly discovered bucket coordinate `remote` directly so
+    /// concurrent refresh ingestion cannot evict it from a tiny `Cas::index` before the next retry
+    /// (boards 16056, 16057).
+    pub(crate) fn capture_discovered(&self, digest: Digest, remote: &Remote) {
+        if !self.has_evicted_progress.load(Ordering::Acquire) {
+            return;
+        }
+        let mut progress = self.evicted_progress.lock().unwrap();
+        if let Some(entry) = progress.peek_mut(&digest) {
+            entry.discovered = Some(remote.clone());
+        }
     }
 
     /// Marks the bucket presence filter complete once initial full-bucket `bootstrap` succeeds.
@@ -525,16 +594,23 @@ async fn read_bounded_within(
 /// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says.
 fn learn(cas: &Cas, key: &Arc<str>, table: Table) {
     for (sha, stored) in table.entries {
-        cas.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
-        cas.learn_remote(sha, Remote { key: Arc::clone(key), stored });
+        let digest = Digest { sha, size: stored.raw_len };
+        let remote = Remote { key: Arc::clone(key), stored };
+        cas.refresher.note_bucket_digest(digest);
+        cas.learn_remote(sha, remote.clone());
+        cas.refresher.capture_discovered(digest, &remote);
     }
 }
 
-/// What `cas` read of the bucket's index: the manifests, and the packs listed in one or read.
+/// What `cas` read of the bucket's index: the manifests, the packs listed in one or read, and the
+/// latest UTC `yyyymmdd` day up through which incremental refreshes have succeeded continuously
+/// (board 16055 / review 565 #3634).
 #[derive(Default)]
 struct Known {
     manifests: HashSet<String>,
     packs: HashSet<Arc<str>>,
+    manifests_covered_day: Option<String>,
+    packs_covered_day: Option<String>,
 }
 
 /// Reads the manifests under `prefix` not read yet, streaming incrementally up to
@@ -651,8 +727,11 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
 /// What the bucket holds of the CAS, as the daemon starts: every manifest, then the table of
 /// every pack none lists.
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
+    let started_day = format::date(cas.bucket_now());
     let manifests = read_manifests(cas, &cas.settings.manifests(), known).await?;
     let packs_read = read_unlisted_packs(cas, &cas.settings.packs(), known).await?;
+    known.manifests_covered_day = Some(started_day.clone());
+    known.packs_covered_day = Some(started_day);
     cas.refresher.mark_bloom_complete();
     bucket_cell::buggify::probe("cas_bucket_bootstrap");
     log::info!("cladefsd: CAS: read {manifests} index manifests and {packs_read} packs' tables");
@@ -667,6 +746,55 @@ fn recent_days(cas: &Cas) -> Vec<String> {
     if today == yesterday { vec![today] } else { vec![today, yesterday] }
 }
 
+/// Returns the day prefixes to poll under `root`: normally `[today, yesterday]`, or every existing
+/// day prefix `>= prev` (plus `today` and `yesterday`) when `covered_day` lags behind `yesterday`
+/// after a multi-day disconnect or idle period so `BucketBloom` never suppresses durable blobs
+/// written on missed days (board 16055 / review 565 #3634).
+async fn prefixes_to_poll(
+    cas: &Cas,
+    root: &str,
+    covered_day: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
+    let millis = cas.bucket_now();
+    let today = format::date(millis);
+    let yesterday = format::date(millis.saturating_sub(86_400_000));
+    let mut prefixes: Vec<String> =
+        recent_days(cas).into_iter().map(|day| format!("{root}{day}/")).collect();
+    if let Some(prev) = covered_day
+        && prev < yesterday.as_str()
+    {
+        let mut after: Option<String> = None;
+        loop {
+            let page = Page { after: after.as_deref(), max: 1_000 };
+            let listing = cas
+                .bucket
+                .list_delimited(root, page)
+                .await
+                .map_err(|err| format!("listing {root}: {err}"))?;
+            for prefix in listing.prefixes {
+                if let Some(day) = prefix.strip_prefix(root).and_then(|s| s.strip_suffix('/'))
+                    && day >= prev
+                    && !prefixes.contains(&prefix)
+                {
+                    prefixes.push(prefix);
+                }
+            }
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok((prefixes, today))
+}
+
+fn advance_covered_day(slot: &mut Option<String>, covered_through: String) {
+    *slot = Some(match slot.as_deref() {
+        Some(prev) if prev > covered_through.as_str() => prev.to_owned(),
+        _ => covered_through,
+    });
+}
+
 /// Whether `date` (`yyyymmdd`) falls inside the today/yesterday on-demand pack discovery window
 /// (review 517 finding 3322).
 pub(super) fn is_recent_day(cas: &Cas, date: &str) -> bool {
@@ -674,10 +802,22 @@ pub(super) fn is_recent_day(cas: &Cas, date: &str) -> bool {
 }
 
 async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let (prefixes, started_day) = match prefixes_to_poll(
+        cas,
+        &cas.settings.manifests(),
+        known.manifests_covered_day.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            log::warn!("cladefsd: CAS: listing manifest day prefixes: {err}");
+            return (0, Some(err));
+        }
+    };
     let mut learned = 0usize;
     let mut first_err = None;
-    for day in recent_days(cas) {
-        let prefix = format!("{}{day}/", cas.settings.manifests());
+    for prefix in prefixes {
         match read_manifests(cas, &prefix, known).await {
             Ok(n) => learned = learned.saturating_add(n),
             Err(err) => {
@@ -686,14 +826,29 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
             }
         }
     }
+    if first_err.is_none() {
+        advance_covered_day(&mut known.manifests_covered_day, started_day);
+    }
     (learned, first_err)
 }
 
 async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let (prefixes, started_day) = match prefixes_to_poll(
+        cas,
+        &cas.settings.packs(),
+        known.packs_covered_day.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            log::warn!("cladefsd: CAS: listing pack day prefixes: {err}");
+            return (0, Some(err));
+        }
+    };
     let mut learned = 0usize;
     let mut first_err = None;
-    for day in recent_days(cas) {
-        let prefix = format!("{}{day}/", cas.settings.packs());
+    for prefix in prefixes {
         match read_unlisted_packs(cas, &prefix, known).await {
             Ok(n) => learned = learned.saturating_add(n),
             Err(err) => {
@@ -701,6 +856,9 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
                 first_err.get_or_insert(err);
             }
         }
+    }
+    if first_err.is_none() {
+        advance_covered_day(&mut known.packs_covered_day, started_day);
     }
     (learned, first_err)
 }
@@ -833,8 +991,9 @@ pub(crate) async fn lookup_evicted_with_budget(
         !exclude.contains(&(*sha, remote.clone())) && !cas.is_retired(sha, remote)
     };
 
-    // Re-check the in-memory index after acquiring the gate in case an overlapping scan just
-    // warmed some or all of `wanted`.
+    // Re-check the in-memory index and any `remote::learn`-captured coordinates in
+    // `evicted_progress` after acquiring the gate in case an overlapping scan or refresh just
+    // discovered some or all of `wanted`.
     {
         let index = cas.index.lock().unwrap();
         for &digest in wanted {
@@ -848,15 +1007,55 @@ pub(crate) async fn lookup_evicted_with_budget(
             }
         }
     }
+    let progress_map: HashMap<Digest, ScanProgress> =
+        if cas.refresher.has_evicted_progress.load(Ordering::Acquire) {
+            let progress = cas.refresher.evicted_progress.lock().unwrap();
+            wanted
+                .iter()
+                .filter_map(|&digest| progress.peek(&digest).cloned().map(|p| (digest, p)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    for &digest in wanted {
+        if !found.contains_key(&digest)
+            && let Some(remote) = progress_map.get(&digest).and_then(|p| p.discovered.as_ref())
+            && acceptable(&digest.sha, remote)
+        {
+            found.insert(digest, remote.clone());
+        }
+    }
     if found.len() == wanted.len() {
+        if cas.refresher.has_evicted_progress.load(Ordering::Acquire) {
+            let mut progress = cas.refresher.evicted_progress.lock().unwrap();
+            for digest in found.keys() {
+                progress.remove(digest);
+            }
+            cas.refresher.has_evicted_progress.store(!progress.is_empty(), Ordering::Release);
+        }
         return (found, None);
     }
+
+    let p1_start = wanted
+        .iter()
+        .filter(|d| !found.contains_key(*d))
+        .map(|d| progress_map.get(d).map_or(PhaseProgress::NotStarted, |p| p.manifests.clone()))
+        .min()
+        .unwrap_or(PhaseProgress::Complete);
+    let p2_start = wanted
+        .iter()
+        .filter(|d| !found.contains_key(*d))
+        .map(|d| progress_map.get(d).map_or(PhaseProgress::NotStarted, |p| p.packs.clone()))
+        .min()
+        .unwrap_or(PhaseProgress::Complete);
 
     let started_scan = Instant::now();
     let scan_deadline = started_scan + budget.deadline;
     // Cap Phase 1 (manifests) to half the wall-clock budget whenever Phase 2 (unlisted packs) is
-    // enabled so a huge manifest corpus never starves Phase 2 pack recovery (review 564 #3629).
-    let phase1_deadline = match budget.max_packs > 0 {
+    // enabled and incomplete so a huge manifest corpus never starves Phase 2 pack recovery
+    // (review 564 #3629).
+    let run_phase2 = budget.max_packs > 0 && p2_start != PhaseProgress::Complete;
+    let phase1_deadline = match run_phase2 {
         true => started_scan + budget.deadline / 2,
         false => scan_deadline,
     };
@@ -867,6 +1066,8 @@ pub(crate) async fn lookup_evicted_with_budget(
     let mut packs_read = 0usize;
     let mut phase1_exhausted = false;
     let mut phase2_exhausted = false;
+    let mut p1_io_err = false;
+    let mut p2_io_err = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
 
@@ -880,6 +1081,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         scan_deadline: Instant,
         pages_used: &mut usize,
         budget_exhausted: &mut bool,
+        io_err: &mut bool,
         first_err: &mut Option<String>,
     ) -> Option<Listing> {
         if *pages_used >= budget.max_pages {
@@ -896,6 +1098,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         match tokio::time::timeout(left, cas.bucket.list_delimited(prefix, page)).await {
             Ok(Ok(listing)) => Some(listing),
             Ok(Err(err)) => {
+                *io_err = true;
                 first_err.get_or_insert_with(|| format!("listing {prefix}: {err}"));
                 None
             }
@@ -914,6 +1117,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         scan_deadline: Instant,
         pages_used: &mut usize,
         budget_exhausted: &mut bool,
+        io_err: &mut bool,
         first_err: &mut Option<String>,
     ) -> Vec<String> {
         let mut day_prefixes = Vec::new();
@@ -927,6 +1131,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 scan_deadline,
                 pages_used,
                 budget_exhausted,
+                io_err,
                 first_err,
             )
             .await
@@ -944,196 +1149,208 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
-    // Phase 1: stream manifests day-by-day (newest day first), page-by-page, resuming from any
-    // saved cursor on busy days so repeated retries advance through every page (review 563 #3625).
-    let saved_cursor = cas.refresher.evicted_cursor.lock().unwrap().clone();
-    let manifest_days = list_day_prefixes(
-        cas,
-        &cas.settings.manifests(),
-        budget,
-        phase1_deadline,
-        &mut phase1_pages,
-        &mut phase1_exhausted,
-        &mut first_err,
-    )
-    .await;
-
-    // Build ordered scan segments: `(day_prefix, start_after, stop_after_key)`.
-    let (started_from_cursor, segments): (bool, Vec<(String, Option<String>, Option<String>)>) =
-        match saved_cursor {
-            Some((resume_day, resume_after))
-                if manifest_days.iter().any(|day| day == &resume_day) =>
-            {
-                let pos = manifest_days.iter().position(|day| day == &resume_day).unwrap();
-                let mut segs = Vec::with_capacity(manifest_days.len() + 1);
-                segs.push((manifest_days[pos].clone(), resume_after.clone(), None));
-                for day in &manifest_days[pos + 1..] {
-                    segs.push((day.clone(), None, None));
-                }
-                // Wrap around to cover newer days and the earlier part of `resume_day` if budget
-                // permits; if budget exhausts before finishing the wrap, `phase1_exhausted` stays
-                // true so we never falsely report `NOT_FOUND`.
-                for day in &manifest_days[..pos] {
-                    segs.push((day.clone(), None, None));
-                }
-                if resume_after.is_some() {
-                    segs.push((manifest_days[pos].clone(), None, resume_after));
-                }
-                (true, segs)
-            }
-            _ => (false, manifest_days.into_iter().map(|day| (day, None, None)).collect()),
-        };
-
-    let mut next_cursor: Option<(String, Option<String>)> = None;
-
-    'manifest_days: for (day_prefix, mut after, stop_after) in segments {
-        if found.len() == wanted.len() || phase1_exhausted {
-            break;
+    // Builds forward-only canonical scan segments `(day_prefix, start_after)` starting from
+    // `start_pos` without wrapping around (boards 16056, 16057 / review 565 #3635, #3636).
+    fn forward_segments(
+        days_desc: Vec<String>,
+        start_pos: &PhaseProgress,
+    ) -> Vec<(String, Option<String>)> {
+        match start_pos {
+            PhaseProgress::NotStarted => days_desc.into_iter().map(|d| (d, None)).collect(),
+            PhaseProgress::Complete => Vec::new(),
+            PhaseProgress::At { day: start_day, after: start_after } => days_desc
+                .into_iter()
+                .filter_map(|day| match day.as_str().cmp(start_day.as_str()) {
+                    std::cmp::Ordering::Greater => None,
+                    std::cmp::Ordering::Equal => Some((day, start_after.clone())),
+                    std::cmp::Ordering::Less => Some((day, None)),
+                })
+                .collect(),
         }
-        loop {
-            if found.len() == wanted.len() || phase1_exhausted {
-                break 'manifest_days;
-            }
-            if manifests_read >= budget.max_manifests {
-                phase1_exhausted = true;
-                next_cursor = Some((day_prefix.clone(), after.clone()));
-                break 'manifest_days;
-            }
-            let Some(listing) = list_page(
-                cas,
-                &day_prefix,
-                after.as_deref(),
-                budget,
-                phase1_deadline,
-                &mut phase1_pages,
-                &mut phase1_exhausted,
-                &mut first_err,
-            )
-            .await
-            else {
-                if phase1_exhausted {
-                    next_cursor = Some((day_prefix.clone(), after.clone()));
-                }
-                break 'manifest_days;
-            };
-            let mut hit_stop = false;
-            let mut keys: Vec<String> = Vec::new();
-            for meta in listing.objects {
-                if let Some(stop) = &stop_after
-                    && meta.key.as_str() > stop.as_str()
-                {
-                    hit_stop = true;
+    }
+
+    // Phase 1: stream manifests forward from `p1_start` (days descending, keys ascending) so
+    // unresolved queries preserve completed coverage across retries without ever wrapping back
+    // over already-scanned manifests (board 16056 / review 565 #3635).
+    let mut p1_end = p1_start.clone();
+    if p1_start != PhaseProgress::Complete {
+        let manifest_days = list_day_prefixes(
+            cas,
+            &cas.settings.manifests(),
+            budget,
+            phase1_deadline,
+            &mut phase1_pages,
+            &mut phase1_exhausted,
+            &mut p1_io_err,
+            &mut first_err,
+        )
+        .await;
+
+        if !phase1_exhausted && !p1_io_err {
+            let segments = forward_segments(manifest_days, &p1_start);
+            'manifest_days: for (day_prefix, mut after) in segments {
+                if found.len() == wanted.len() || phase1_exhausted || p1_io_err {
                     break;
                 }
-                if meta.key.ends_with(".idx") {
-                    keys.push(meta.key);
-                }
-            }
-            let room = budget.max_manifests.saturating_sub(manifests_read);
-            let truncated = keys.len() > room;
-            if truncated {
-                // Keep ascending order when truncating mid-page so the saved cursor advances
-                // strictly past the exact last key read with zero skipped manifests (#3625).
-                keys.truncate(room);
-                phase1_exhausted = true;
-                next_cursor = Some((day_prefix.clone(), keys.last().cloned().or(after.clone())));
-            } else {
-                // Entire page fits in budget: check newest-first deterministically (#3608, #3627).
-                keys.reverse();
-            }
-            for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
-                if found.len() == wanted.len() {
-                    break 'manifest_days;
-                }
-                let left = remaining_until(phase1_deadline);
-                if left.is_zero() {
-                    phase1_exhausted = true;
-                    next_cursor.get_or_insert_with(|| (day_prefix.clone(), after.clone()));
-                    break 'manifest_days;
-                }
-                manifests_read += batch.len();
-                let mut reads = futures::stream::iter(batch.iter().cloned())
-                    .map(|key| async move {
-                        let res =
-                            read_bounded_within(cas, &key, format::MAX_MANIFEST_BYTES, left).await;
-                        (key, res)
-                    })
-                    .buffered(MANIFEST_READS_AT_ONCE);
-                while let Some((key, res)) = reads.next().await {
-                    match res {
-                        Ok(Some(bytes)) => {
-                            match format::decode_manifest(&bytes, &cas.settings.packs()) {
-                                Ok(entries) => {
-                                    for Listed { key: pack_key, table } in entries {
-                                        if seen_packs.len() < budget.max_seen_packs {
-                                            seen_packs.insert(Arc::clone(&pack_key));
-                                        }
-                                        for (sha, stored) in table.entries {
-                                            let digest = Digest { sha, size: stored.raw_len };
-                                            cas.refresher.note_bucket_digest(digest);
-                                            if wanted.contains(&digest)
-                                                && !found.contains_key(&digest)
-                                            {
-                                                let remote =
-                                                    Remote { key: Arc::clone(&pack_key), stored };
-                                                if acceptable(&sha, &remote) {
-                                                    found.insert(digest, remote);
+                loop {
+                    if found.len() == wanted.len() || phase1_exhausted || p1_io_err {
+                        break 'manifest_days;
+                    }
+                    if manifests_read >= budget.max_manifests {
+                        phase1_exhausted = true;
+                        p1_end = p1_end.max(PhaseProgress::At {
+                            day: day_prefix.clone(),
+                            after: after.clone(),
+                        });
+                        break 'manifest_days;
+                    }
+                    let Some(listing) = list_page(
+                        cas,
+                        &day_prefix,
+                        after.as_deref(),
+                        budget,
+                        phase1_deadline,
+                        &mut phase1_pages,
+                        &mut phase1_exhausted,
+                        &mut p1_io_err,
+                        &mut first_err,
+                    )
+                    .await
+                    else {
+                        if phase1_exhausted && !p1_io_err {
+                            p1_end = p1_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: after.clone(),
+                            });
+                        }
+                        break 'manifest_days;
+                    };
+                    let mut keys: Vec<String> = listing
+                        .objects
+                        .into_iter()
+                        .map(|meta| meta.key)
+                        .filter(|key| key.ends_with(".idx"))
+                        .collect();
+                    let room = budget.max_manifests.saturating_sub(manifests_read);
+                    let truncated = keys.len() > room;
+                    let truncated_last = if truncated {
+                        // Keep ascending order when truncating mid-page so continuation advances
+                        // strictly past the exact last key read with zero skipped manifests.
+                        keys.truncate(room);
+                        phase1_exhausted = true;
+                        keys.last().cloned()
+                    } else {
+                        // Entire page fits in budget: check newest-first deterministically
+                        // (#3608, #3627).
+                        keys.reverse();
+                        None
+                    };
+                    let mut page_io_err = false;
+                    for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
+                        if found.len() == wanted.len() {
+                            break 'manifest_days;
+                        }
+                        let left = remaining_until(phase1_deadline);
+                        if left.is_zero() {
+                            phase1_exhausted = true;
+                            p1_end = p1_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: after.clone(),
+                            });
+                            break 'manifest_days;
+                        }
+                        manifests_read += batch.len();
+                        let mut reads = futures::stream::iter(batch.iter().cloned())
+                            .map(|key| async move {
+                                let res = read_bounded_within(
+                                    cas,
+                                    &key,
+                                    format::MAX_MANIFEST_BYTES,
+                                    left,
+                                )
+                                .await;
+                                (key, res)
+                            })
+                            .buffered(MANIFEST_READS_AT_ONCE);
+                        while let Some((key, res)) = reads.next().await {
+                            match res {
+                                Ok(Some(bytes)) => {
+                                    match format::decode_manifest(&bytes, &cas.settings.packs()) {
+                                        Ok(entries) => {
+                                            for Listed { key: pack_key, table } in entries {
+                                                if seen_packs.len() < budget.max_seen_packs {
+                                                    seen_packs.insert(Arc::clone(&pack_key));
+                                                }
+                                                for (sha, stored) in table.entries {
+                                                    let digest =
+                                                        Digest { sha, size: stored.raw_len };
+                                                    cas.refresher.note_bucket_digest(digest);
+                                                    if wanted.contains(&digest)
+                                                        && !found.contains_key(&digest)
+                                                    {
+                                                        let remote = Remote {
+                                                            key: Arc::clone(&pack_key),
+                                                            stored,
+                                                        };
+                                                        if acceptable(&sha, &remote) {
+                                                            found.insert(digest, remote);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
+                                        Err(err) => {
+                                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                            log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                                        }
                                     }
                                 }
-                                Err(err) => {
+                                Ok(None) => {}
+                                Err(Unread::Corrupt(err)) => {
                                     cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                                    log::error!("cladefsd: CAS: {err}: skipped");
+                                }
+                                Err(Unread::Unavailable(err)) => {
+                                    page_io_err = true;
+                                    p1_io_err = true;
+                                    first_err.get_or_insert(err);
                                 }
                             }
                         }
-                        Ok(None) => {}
-                        Err(Unread::Corrupt(err)) => {
-                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                            log::error!("cladefsd: CAS: {err}: skipped");
+                    }
+                    if page_io_err || found.len() == wanted.len() {
+                        break 'manifest_days;
+                    }
+                    if truncated {
+                        p1_end = p1_end.max(PhaseProgress::At {
+                            day: day_prefix.clone(),
+                            after: truncated_last.or(after.clone()),
+                        });
+                        break 'manifest_days;
+                    }
+                    match listing.next {
+                        Some(next) => {
+                            p1_end = p1_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: Some(next.clone()),
+                            });
+                            after = Some(next);
                         }
-                        Err(Unread::Unavailable(err)) => {
-                            first_err.get_or_insert(err);
-                        }
+                        None => break,
                     }
                 }
             }
-            if hit_stop {
-                break;
-            }
-            match listing.next {
-                Some(next) if !phase1_exhausted => after = Some(next),
-                Some(next) => {
-                    phase1_exhausted = true;
-                    next_cursor.get_or_insert_with(|| (day_prefix.clone(), Some(next)));
-                    break 'manifest_days;
-                }
-                None => break,
+            if !phase1_exhausted && !p1_io_err && found.len() < wanted.len() {
+                p1_end = PhaseProgress::Complete;
             }
         }
     }
 
-    // Update resumable Phase 1 cursor: preserve progress when Phase 1 stopped mid-scan; clear once
-    // all wanted digests are found or the entire manifest corpus has been swept.
-    {
-        let mut cursor = cas.refresher.evicted_cursor.lock().unwrap();
-        if phase1_exhausted && found.len() < wanted.len() {
-            *cursor = next_cursor;
-        } else if started_from_cursor || !phase1_exhausted {
-            *cursor = None;
-        }
-    }
-
-    if found.len() == wanted.len() {
-        return (found, None);
-    }
-
-    // Phase 2: stream pack suffix tables not seen in Phase 1, newest day first, page-by-page,
-    // with an independent page and time allowance so Phase 1 hitting `max_manifests` never starves
-    // recovery of evicted blobs in unlisted packs (review 564 #3629).
-    if budget.max_packs > 0 && !remaining_until(scan_deadline).is_zero() {
+    // Phase 2: stream pack suffix tables not seen in Phase 1, forward from `p2_start` with an
+    // independent page, time, and continuation budget so retries advance past the 256th unlisted
+    // pack instead of repeating page 1 forever (board 16057 / review 565 #3636).
+    let mut p2_end = p2_start.clone();
+    if found.len() < wanted.len() && run_phase2 && !remaining_until(scan_deadline).is_zero() {
         let packs_root = cas.settings.packs();
         let pack_days = list_day_prefixes(
             cas,
@@ -1142,103 +1359,181 @@ pub(crate) async fn lookup_evicted_with_budget(
             scan_deadline,
             &mut phase2_pages,
             &mut phase2_exhausted,
+            &mut p2_io_err,
             &mut first_err,
         )
         .await;
 
-        'pack_days: for day_prefix in pack_days {
-            if found.len() == wanted.len() || phase2_exhausted {
-                break;
-            }
-            let mut after: Option<String> = None;
-            loop {
-                if found.len() == wanted.len() || phase2_exhausted {
-                    break 'pack_days;
+        if !phase2_exhausted && !p2_io_err {
+            let segments = forward_segments(pack_days, &p2_start);
+            'pack_days: for (day_prefix, mut after) in segments {
+                if found.len() == wanted.len() || phase2_exhausted || p2_io_err {
+                    break;
                 }
-                let Some(listing) = list_page(
-                    cas,
-                    &day_prefix,
-                    after.as_deref(),
-                    budget,
-                    scan_deadline,
-                    &mut phase2_pages,
-                    &mut phase2_exhausted,
-                    &mut first_err,
-                )
-                .await
-                else {
-                    break 'pack_days;
-                };
-                let mut unlisted: Vec<(Arc<str>, u64)> = listing
-                    .objects
-                    .into_iter()
-                    .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
-                    .filter(|meta| !seen_packs.contains(meta.key.as_str()))
-                    .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-                    .collect();
-                unlisted.reverse();
-                let room = budget.max_packs.saturating_sub(packs_read);
-                if unlisted.len() > room {
-                    unlisted.truncate(room);
-                    phase2_exhausted = true;
-                }
-                for batch in unlisted.chunks(READS_AT_ONCE) {
-                    if found.len() == wanted.len() {
+                loop {
+                    if found.len() == wanted.len() || phase2_exhausted || p2_io_err {
                         break 'pack_days;
                     }
-                    let left = remaining_until(scan_deadline);
-                    if left.is_zero() {
+                    if packs_read >= budget.max_packs {
                         phase2_exhausted = true;
+                        p2_end = p2_end.max(PhaseProgress::At {
+                            day: day_prefix.clone(),
+                            after: after.clone(),
+                        });
                         break 'pack_days;
                     }
-                    packs_read += batch.len();
-                    let mut reads = futures::stream::iter(batch.iter().cloned())
-                        .map(|(key, size)| async move {
-                            let table = read_table_within(cas, &key, size, left).await;
-                            (key, table)
-                        })
-                        .buffered(READS_AT_ONCE);
-                    while let Some((key, table)) = reads.next().await {
-                        match table {
-                            Ok(table) => {
-                                for (sha, stored) in table.entries {
-                                    let digest = Digest { sha, size: stored.raw_len };
-                                    cas.refresher.note_bucket_digest(digest);
-                                    if wanted.contains(&digest) && !found.contains_key(&digest) {
-                                        let remote = Remote { key: Arc::clone(&key), stored };
-                                        if acceptable(&sha, &remote) {
-                                            found.insert(digest, remote);
+                    let Some(listing) = list_page(
+                        cas,
+                        &day_prefix,
+                        after.as_deref(),
+                        budget,
+                        scan_deadline,
+                        &mut phase2_pages,
+                        &mut phase2_exhausted,
+                        &mut p2_io_err,
+                        &mut first_err,
+                    )
+                    .await
+                    else {
+                        if phase2_exhausted && !p2_io_err {
+                            p2_end = p2_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: after.clone(),
+                            });
+                        }
+                        break 'pack_days;
+                    };
+                    let mut unlisted: Vec<(Arc<str>, u64)> = listing
+                        .objects
+                        .into_iter()
+                        .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
+                        .filter(|meta| !seen_packs.contains(meta.key.as_str()))
+                        .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+                        .collect();
+                    let room = budget.max_packs.saturating_sub(packs_read);
+                    let truncated = unlisted.len() > room;
+                    let truncated_last = if truncated {
+                        // Keep ascending order when truncating mid-page so continuation advances
+                        // strictly past the exact last pack key scanned with zero skipped packs.
+                        unlisted.truncate(room);
+                        phase2_exhausted = true;
+                        unlisted.last().map(|(k, _)| k.to_string())
+                    } else {
+                        unlisted.reverse();
+                        None
+                    };
+                    let mut page_io_err = false;
+                    for batch in unlisted.chunks(READS_AT_ONCE) {
+                        if found.len() == wanted.len() {
+                            break 'pack_days;
+                        }
+                        let left = remaining_until(scan_deadline);
+                        if left.is_zero() {
+                            phase2_exhausted = true;
+                            p2_end = p2_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: after.clone(),
+                            });
+                            break 'pack_days;
+                        }
+                        packs_read += batch.len();
+                        let mut reads = futures::stream::iter(batch.iter().cloned())
+                            .map(|(key, size)| async move {
+                                let table = read_table_within(cas, &key, size, left).await;
+                                (key, table)
+                            })
+                            .buffered(READS_AT_ONCE);
+                        while let Some((key, table)) = reads.next().await {
+                            match table {
+                                Ok(table) => {
+                                    for (sha, stored) in table.entries {
+                                        let digest = Digest { sha, size: stored.raw_len };
+                                        cas.refresher.note_bucket_digest(digest);
+                                        if wanted.contains(&digest) && !found.contains_key(&digest)
+                                        {
+                                            let remote = Remote { key: Arc::clone(&key), stored };
+                                            if acceptable(&sha, &remote) {
+                                                found.insert(digest, remote);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Err(Unread::Corrupt(err)) => {
-                                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                                log::error!("cladefsd: CAS: {err}: skipped");
-                            }
-                            Err(Unread::Unavailable(err)) => {
-                                first_err.get_or_insert(err);
+                                Err(Unread::Corrupt(err)) => {
+                                    cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                    log::error!("cladefsd: CAS: {err}: skipped");
+                                }
+                                Err(Unread::Unavailable(err)) => {
+                                    page_io_err = true;
+                                    p2_io_err = true;
+                                    first_err.get_or_insert(err);
+                                }
                             }
                         }
                     }
-                }
-                match listing.next {
-                    Some(next) if !phase2_exhausted => after = Some(next),
-                    Some(_) => {
-                        phase2_exhausted = true;
+                    if page_io_err || found.len() == wanted.len() {
                         break 'pack_days;
                     }
-                    None => break,
+                    if truncated {
+                        p2_end = p2_end.max(PhaseProgress::At {
+                            day: day_prefix.clone(),
+                            after: truncated_last.or(after.clone()),
+                        });
+                        break 'pack_days;
+                    }
+                    match listing.next {
+                        Some(next) => {
+                            p2_end = p2_end.max(PhaseProgress::At {
+                                day: day_prefix.clone(),
+                                after: Some(next.clone()),
+                            });
+                            after = Some(next);
+                        }
+                        None => break,
+                    }
                 }
             }
+            if !phase2_exhausted && !p2_io_err && found.len() < wanted.len() {
+                p2_end = PhaseProgress::Complete;
+            }
         }
+    }
+
+    // Persist monotonic continuation for any digest whose scan did not finish both phases; clear
+    // digests that were found OR proved absent across both phases.
+    let mut any_incomplete = false;
+    {
+        let mut progress = cas.refresher.evicted_progress.lock().unwrap();
+        for digest in found.keys() {
+            progress.remove(digest);
+        }
+        for &digest in wanted {
+            if found.contains_key(&digest) {
+                continue;
+            }
+            let prev = progress_map.get(&digest);
+            let prev_m = prev.map_or(PhaseProgress::NotStarted, |p| p.manifests.clone());
+            let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
+            let next_m = if !p1_io_err { prev_m.max(p1_end.clone()) } else { prev_m };
+            let next_p = if !p2_io_err { prev_p.max(p2_end.clone()) } else { prev_p };
+            let done = next_m == PhaseProgress::Complete
+                && (budget.max_packs == 0 || next_p == PhaseProgress::Complete);
+            if done {
+                progress.remove(&digest);
+            } else {
+                any_incomplete = true;
+                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
+                progress
+                    .insert(digest, ScanProgress { manifests: next_m, packs: next_p, discovered });
+            }
+        }
+        cas.refresher.has_evicted_progress.store(!progress.is_empty(), Ordering::Release);
     }
 
     if found.len() == wanted.len() {
         return (found, None);
     }
 
-    if phase1_exhausted || phase2_exhausted {
+    if any_incomplete && (phase1_exhausted || phase2_exhausted) {
         first_err.get_or_insert_with(|| {
             format!(
                 "evicted coordinate scan exceeded budget ({} pages, \

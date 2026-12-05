@@ -725,6 +725,18 @@ impl Store {
         !pack.corrupt.lock().unwrap().contains(&(*sha, stored))
     }
 
+    /// Whether `id` is a live `Kind::Own` pack that has NOT yet been marked uploaded to the bucket
+    /// (i.e. pinned on disk and scheduled to upload on `Flush`; board 16053 / review 565 #3632).
+    /// An already-uploaded own pack sits on `evictable` and will not be re-uploaded by `Flush`, so
+    /// `Cas::put` must NOT deduplicate a repair write against it once its remote pack is retired.
+    pub(crate) fn is_dirty_own_pack(&self, id: PackId) -> bool {
+        let packs = self.packs.lock().unwrap();
+        packs
+            .by_id
+            .get(&id)
+            .is_some_and(|pack| pack.kind == Kind::Own && !pack.in_bucket.load(Ordering::Acquire))
+    }
+
     /// Scans live durable local packs' in-memory tables in ONE pass for all digests in `wanted`
     /// when the bounded digest index has evicted entries (boards 15954, 15979, review 562
     /// #3605/#3610, review 563 #3617, review 564 #3631). Skips uncommitted packs and corrupt
