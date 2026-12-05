@@ -132,8 +132,8 @@ fn crash(round: &Round<'_>, host: usize, after: Duration) {
     let down = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
     drop(madsim::task::spawn(async move {
         madsim::time::sleep(after).await;
-        node_local::kill(id).await;
-        if loses {
+        // Its disk lost only if down still: not if another's restart started it as it drained.
+        if node_local::kill(id).await && loses {
             log::info!("host {}: its disk lost, as it took a cell", host + 1);
             host_fs::lose(id);
         }

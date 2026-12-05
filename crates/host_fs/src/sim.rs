@@ -85,8 +85,15 @@ fn disk() -> Arc<Disk> {
 
 /// cladefs: loses simulated `node`'s disk, as a host replaced is, its disk wiped or swapped (board
 /// 14495): its next start finds an empty disk, nothing of what it held, synced or not. Call it once
-/// the node is killed, before it starts again.
+/// the node is killed, before it starts again: a node running, a restart having started it again
+/// since its kill, panics, as its disk taken from under it would give its daemon a disk made anew
+/// beneath what it counted of the old one (board 16186; `node_local::kill` says whether it is down
+/// still).
 pub fn lose(node: madsim::task::NodeId) {
+    assert!(
+        madsim::runtime::Handle::current().is_exit(node),
+        "losing the disk of node {node}, which runs: lose a node killed and down still"
+    );
     let host = (std::thread::current().id(), Some(node));
     DISKS.lock().unwrap().retain(|(of, _, _)| *of != host);
 }

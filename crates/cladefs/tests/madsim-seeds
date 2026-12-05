@@ -30,3 +30,6 @@
 1795627792743012262 board 12293: a host's crash tore its part cache's .disk-id, written unsynced, and its reboot refused the cache on the bytes (invalid utf-8), its daemon never booting: red at eebea4edf, fixed by board 12102 (Linux)
 4       board 14556: a handed-over ephemeral cell's directory removal failed at remove_dir after unlinking store.deleted; let_go skipped the empty directory and forgot the entry, refusing migration back with EEXIST
 156     board 16186: a migration target's direct write failed to cut its staged WAL back to its length (EIO), and the target refused every send after, the file's first data past a hole, so the migration was retried forever (host 1 never answered)
+63      board 16186: a host killed with its disk lost while another step's restart started it as the kill drained: the running daemon's disk replaced under it, a fork's new cell directory on the new disk given a kept version's footprint by its reused inode ("store named twice")
+11      board 16186: two restarts of one host at once: the later killed the incarnation the earlier started without closing its sockets, and the next boot's control API could not bind ("serving the control API: transport error")
+28      board 16186: as seed 11's, the peers' listener left bound by an incarnation a later restart killed ("serving peers: transport error", the process exiting)

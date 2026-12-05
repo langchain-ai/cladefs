@@ -656,7 +656,14 @@ impl Footprint {
     /// Names `file` `path`, which names nothing: counted once at a name.
     fn name(&self, opened: &mut Opened, path: &str, file: &Arc<FileLen>) {
         let replaced = opened.files.insert(path.to_owned(), file.clone());
-        debug_assert!(replaced.is_none(), "{path} named twice");
+        debug_assert!(
+            replaced.is_none(),
+            "{path} named twice in {:?} ({} openings, {} takings, forgotten: {})",
+            self.path,
+            opened.openings,
+            opened.takings,
+            opened.forgotten,
+        );
         file.renamed(self, 1, unframed_path(path));
     }
 

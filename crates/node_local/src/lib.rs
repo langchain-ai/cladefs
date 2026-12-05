@@ -168,13 +168,22 @@ pub fn dying() -> bool {
     false
 }
 
-/// Clears the simulated node's environment and advances its generation, as it starts: what a
-/// node's `init` calls first, so that a node madsim starts again itself, as one whose panic its
-/// `restart_on_panic` matches, starts afresh as a process does at its boot. One [`kill`] or
+/// Clears the simulated node's environment and sockets and advances its generation, as it starts:
+/// what a node's `init` calls first, so that a node madsim starts again itself, as one whose panic
+/// its `restart_on_panic` matches, starts afresh as a process does at its boot. One [`kill`] or
 /// [`restart`] killed was reset already.
+///
+/// cladefs: its sockets closed here, whoever started it: madsim's own restart (its
+/// `restart_on_panic` timer's) kills the incarnation it replaces without closing that one's
+/// sockets, as only its kill does, so that an incarnation another restart started meanwhile left
+/// its listeners bound, and the new one's binding the same addresses failed, its daemon exiting
+/// (board 16186, seeds 11 and 28: "serving the control API: transport error"). No socket of the
+/// node is this incarnation's yet: its `init` runs this first.
 #[cfg(madsim)]
 pub fn starting() {
-    reset((std::thread::current().id(), madsim::plugin::node()));
+    let node = madsim::plugin::node();
+    madsim::net::NetSim::current().reset_node(node);
+    reset((std::thread::current().id(), node));
 }
 
 /// Kills simulated `node` as a host's process dies: returns once its tasks are dropped, each seeing
@@ -182,11 +191,24 @@ pub fn starting() {
 /// for its start to find. madsim drops a killed node's tasks only as it next runs them, which the
 /// kill wakes, in its run queue's random order, moving its clock on 50 to 100 ns at each:
 /// [`DRAINED`] is their dropping's bound, says no more of it than madsim does (0.2.34).
+///
+/// cladefs: whether `node` is down still, as this kill left it: not if another's [`restart`], or
+/// madsim's own, started it again as its tasks drained, an incarnation of no kill of this one's,
+/// which it leaves as it is, resetting nothing of it. What a kill goes on to do to a host down
+/// (`host_fs::lose`, its disk replaced) waits for `true`: done to the incarnation started meanwhile,
+/// it took that one's disk from under it as it ran, and its generation bumped crashed its disk at
+/// its next call (board 16186, seed 63: a running daemon's cell directories on a disk made anew,
+/// whose inodes its footprints' ledger had counted already, "store named twice").
 #[cfg(madsim)]
-pub async fn kill(node: madsim::task::NodeId) {
-    madsim::runtime::Handle::current().kill(node);
+pub async fn kill(node: madsim::task::NodeId) -> bool {
+    let handle = madsim::runtime::Handle::current();
+    handle.kill(node);
     madsim::time::sleep(DRAINED).await;
+    if !handle.is_exit(node) {
+        return false;
+    }
     reset((std::thread::current().id(), node));
+    true
 }
 
 /// How long a killed node's tasks take to be dropped, at most ([`kill`]): ten million tasks' worth,
@@ -198,8 +220,18 @@ const DRAINED: std::time::Duration = std::time::Duration::from_secs(1);
 /// host's process restarts: no task of its start runs before its kill's are gone, nor sees the
 /// previous boot's environment or generation (board 5908: madsim's own restart drops the killed
 /// node's tasks as its start runs).
+///
+/// cladefs: killed again at once as it starts again, with nothing between: an incarnation another
+/// restart started while this one's kill drained (two of a workload's at once, or madsim's own after
+/// a panic) is killed by this start, its sockets closed and the generation advanced as it is, so
+/// that its tasks, dropped only as they next run, maybe after the new `init`'s first, find
+/// themselves gone ([`Incarnation`], board 16186).
 #[cfg(madsim)]
 pub async fn restart(node: madsim::task::NodeId) {
+    // Down still or started again meanwhile, it is killed again just below.
     kill(node).await;
-    madsim::runtime::Handle::current().restart(node);
+    let handle = madsim::runtime::Handle::current();
+    handle.kill(node);
+    reset((std::thread::current().id(), node));
+    handle.restart(node);
 }

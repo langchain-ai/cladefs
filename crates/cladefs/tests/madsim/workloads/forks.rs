@@ -593,9 +593,17 @@ impl Plan {
         };
         drop(madsim::task::spawn(async move {
             madsim::time::sleep(dies).await;
-            node_local::kill(id).await;
-            host_fs::lose(id);
-            log::info!("host {}: killed as it forked, its disk lost", target + 1);
+            // Its disk lost only if down still: another step's restart may have started it again as
+            // its tasks drained (board 16186, seed 63).
+            match node_local::kill(id).await {
+                true => {
+                    host_fs::lose(id);
+                    log::info!("host {}: killed as it forked, its disk lost", target + 1);
+                }
+                false => {
+                    log::info!("host {}: killed as it forked, started again since", target + 1)
+                }
+            }
             madsim::time::sleep(back).await;
             node_local::restart(id).await;
         }));

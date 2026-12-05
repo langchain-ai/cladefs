@@ -985,7 +985,8 @@ async fn shadowed(
     host_fs::copy_disk(world.host, shadow.id());
     let before = host_fs::walk_disk(shadow.id());
     let compared = compared_on(&shadow, &held, decided, &before, &world.root).await;
-    node_local::kill(shadow.id()).await;
+    // Nothing else starts the shadow again: down, as its kill leaves it.
+    assert!(node_local::kill(shadow.id()).await, "the shadow host started again as it was killed");
     host_fs::lose(shadow.id());
     crate::forget_daemon(shadow.id());
     compared

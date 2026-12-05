@@ -1827,9 +1827,10 @@ async fn attrition(profile: Profile) -> Result<(), String> {
                         });
                         log::info!("host {}: drained: {:?}", host + 1, drained.await);
                     }
-                    node_local::kill(nodes[host].id()).await;
-                    // cladefs: its disk lost, as the seed says, as a host replaced is.
-                    if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) {
+                    let down = node_local::kill(nodes[host].id()).await;
+                    // cladefs: its disk lost, as the seed says, as a host replaced is: if down
+                    // still, not started again as it drained by a family's restart.
+                    if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
                         log::info!("host {}: its disk lost", host + 1);
                         host_fs::lose(nodes[host].id());
                     }
