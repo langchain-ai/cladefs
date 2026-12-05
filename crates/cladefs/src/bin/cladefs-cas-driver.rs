@@ -51,8 +51,8 @@ mod linux_main {
         GetActionResultRequest, GetBlobRequest, PutActionResultRequest, PutBlobRequest,
     };
     use cladefs::cladefsd::control;
-    use cladefs::cladefsd::control::proto::ShrinkMemoryRequest;
     use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
+    use cladefs::cladefsd::control::proto::{GetStatsRequest, ShrinkMemoryRequest};
     use std::collections::HashSet;
     use std::fs::File;
     use std::future::poll_fn;
@@ -428,6 +428,9 @@ mod linux_main {
         spec: BlobSpec,
         put_on: [bool; 2],
         put_seq: [u64; 2],
+        /// Daemon `incarnation` observed before the put on each host; a subsequent `Flush` only
+        /// marks this blob durable if the same incarnation is still alive after `Flush` returns.
+        put_inc: [u64; 2],
         flushed: bool,
     }
 
@@ -438,6 +441,7 @@ mod linux_main {
         output_indices: Vec<usize>,
         put_on: [bool; 2],
         put_seq: [u64; 2],
+        put_inc: [u64; 2],
         flushed: bool,
     }
 
@@ -499,6 +503,7 @@ mod linux_main {
                 spec,
                 put_on: [is_empty, is_empty],
                 put_seq: [0, 0],
+                put_inc: [0, 0],
                 flushed: is_empty,
             });
             idx
@@ -546,24 +551,31 @@ mod linux_main {
             self.register_spec(spec)
         }
 
-        fn record_put_ok(&mut self, host: usize, idx: usize) {
+        fn record_put_ok(&mut self, host: usize, idx: usize, inc: u64) {
             self.host_put_seq[host] = self.host_put_seq[host].saturating_add(1);
             let seq = self.host_put_seq[host];
             let blob = &mut self.blobs[idx];
-            if !blob.put_on[host] {
+            if !blob.put_on[host] || (inc != 0 && blob.put_inc[host] != inc) {
                 blob.put_on[host] = true;
                 blob.put_seq[host] = seq;
+                blob.put_inc[host] = inc;
             }
         }
 
-        fn record_flush_ok(&mut self, host: usize, put_seq: u64, action_seq: u64) {
+        fn record_flush_ok(&mut self, host: usize, put_seq: u64, action_seq: u64, inc: u64) {
+            if inc == 0 {
+                return;
+            }
             for blob in &mut self.blobs {
-                if blob.put_on[host] && blob.put_seq[host] <= put_seq {
+                if blob.put_on[host] && blob.put_seq[host] <= put_seq && blob.put_inc[host] == inc {
                     blob.flushed = true;
                 }
             }
             for action in &mut self.actions {
-                if action.put_on[host] && action.put_seq[host] <= action_seq {
+                if action.put_on[host]
+                    && action.put_seq[host] <= action_seq
+                    && action.put_inc[host] == inc
+                {
                     action.flushed = true;
                 }
             }
@@ -596,15 +608,17 @@ mod linux_main {
         name: String,
         endpoint: String,
         peer_addr: String,
+        agent: Option<String>,
         channel: Arc<tokio::sync::Mutex<Option<Channel>>>,
     }
 
     impl HostTarget {
-        fn new(name: &str, raw_endpoint: &str, peer_addr: &str) -> Self {
+        fn new(name: &str, raw_endpoint: &str, peer_addr: &str, agent: Option<String>) -> Self {
             Self {
                 name: name.to_owned(),
                 endpoint: raw_endpoint.to_owned(),
                 peer_addr: peer_addr.to_owned(),
+                agent,
                 channel: Arc::new(tokio::sync::Mutex::new(None)),
             }
         }
@@ -654,6 +668,63 @@ mod linux_main {
         async fn control_client(&self) -> Result<CladefsdClient<Channel>> {
             let ch = self.channel().await?;
             Ok(CladefsdClient::new(ch).max_decoding_message_size(control::MAX_MESSAGE_BYTES))
+        }
+
+        async fn fetch_incarnation(&self) -> u64 {
+            // Query the host's kernel boot_id + cladefsd PID + process start time via chaos-agent
+            // so hard VM crashes/reboots (which preserve `/data/ephemeral`'s on-disk incarnation)
+            // always produce a distinct live-daemon token.
+            if let Some(agent_addr) = self.agent.as_deref() {
+                if let Ok(Ok(mut stream)) = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::net::TcpStream::connect(agent_addr),
+                )
+                .await
+                {
+                    let cmd = b"EXEC 500 cat /proc/sys/kernel/random/boot_id /run/cladefsd/cladefsd.pid && awk '{print $22}' /proc/$(cat /run/cladefsd/cladefsd.pid)/stat\n";
+                    if tokio::time::timeout(
+                        Duration::from_millis(500),
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, cmd),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                    {
+                        let mut buf = Vec::new();
+                        if tokio::time::timeout(
+                            Duration::from_millis(500),
+                            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        {
+                            let reply = String::from_utf8_lossy(&buf);
+                            if let Some((hdr, body)) = reply.split_once('\n')
+                                && hdr.starts_with("RC 0 ")
+                                && !body.trim().is_empty()
+                            {
+                                let digest = cas::sha256(body.trim().as_bytes());
+                                let token =
+                                    u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
+                                return token.max(1);
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            let Ok(mut ctrl) = self.control_client().await else {
+                return 0;
+            };
+            let req = GetStatsRequest {
+                wait_ms: 0,
+                leave_out_histograms: true,
+                leave_out_guests: true,
+                leave_out_vms: true,
+            };
+            match tokio::time::timeout(Duration::from_millis(800), ctrl.get_stats(req)).await {
+                Ok(Ok(resp)) => resp.into_inner().incarnation,
+                _ => 0,
+            }
         }
     }
 
@@ -856,8 +927,8 @@ mod linux_main {
             None => Rng::from_urandom(0xca5c_4a05).next_u64(),
         };
         let hosts = Arc::new([
-            HostTarget::new("host-a", &cfg.host_a, &cfg.peer_a),
-            HostTarget::new("host-b", &cfg.host_b, &cfg.peer_b),
+            HostTarget::new("host-a", &cfg.host_a, &cfg.peer_a, cfg.agents.first().cloned()),
+            HostTarget::new("host-b", &cfg.host_b, &cfg.peer_b, cfg.agents.get(1).cloned()),
         ]);
         let agents = Arc::new(cfg.agents.clone());
 
@@ -973,6 +1044,7 @@ mod linux_main {
                 .map(|(_, s)| PutBlobRequest { digest: Some(s.digest()), data: s.materialize() })
                 .collect(),
         };
+        let inc_before = hosts[host_idx].fetch_incarnation().await;
         let Ok(mut client) = hosts[host_idx].cas_client().await else {
             return;
         };
@@ -981,7 +1053,7 @@ mod linux_main {
             let mut guard = oracle.lock().unwrap();
             for ((idx, _), status) in specs.iter().zip(statuses.iter()) {
                 if status.code == 0 {
-                    guard.record_put_ok(host_idx, *idx);
+                    guard.record_put_ok(host_idx, *idx, inc_before);
                     metrics.batch_puts_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1038,6 +1110,7 @@ mod linux_main {
             let b = &guard.blobs[idx];
             (idx, b.spec.clone(), b.put_on[0] || b.put_on[1])
         };
+        let inc_before = hosts[host_idx].fetch_incarnation().await;
         let Ok(mut client) = hosts[host_idx].cas_client().await else {
             metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1045,7 +1118,7 @@ mod linux_main {
         let req = PutBlobRequest { digest: Some(spec.digest()), data: spec.materialize() };
         match tokio::time::timeout(RPC_TIMEOUT, client.put_blob(req)).await {
             Ok(Ok(_)) => {
-                oracle.lock().unwrap().record_put_ok(host_idx, idx);
+                oracle.lock().unwrap().record_put_ok(host_idx, idx, inc_before);
                 metrics.puts_ok.fetch_add(1, Ordering::Relaxed);
                 if already_put {
                     metrics.dup_puts_ok.fetch_add(1, Ordering::Relaxed);
@@ -1118,6 +1191,7 @@ mod linux_main {
         if items.is_empty() {
             return;
         }
+        let inc_before = hosts[host_idx].fetch_incarnation().await;
         let Ok(mut client) = hosts[host_idx].cas_client().await else {
             metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1148,7 +1222,7 @@ mod linux_main {
                 let mut guard = oracle.lock().unwrap();
                 for ((idx, spec), st) in items.iter().zip(statuses.iter()) {
                     if st.code == 0 {
-                        guard.record_put_ok(host_idx, *idx);
+                        guard.record_put_ok(host_idx, *idx, inc_before);
                         metrics.batch_puts_ok.fetch_add(1, Ordering::Relaxed);
                     } else {
                         let code = Code::from_i32(st.code);
@@ -1591,6 +1665,7 @@ mod linux_main {
             let Some((action_sha, result, out_indices, out_digests)) = picked else {
                 return;
             };
+            let inc_before = hosts[host_idx].fetch_incarnation().await;
             let Ok(mut client) = hosts[host_idx].cas_client().await else {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -1609,14 +1684,17 @@ mod linux_main {
                         let seq = guard.host_action_seq[host_idx];
                         let mut put_on = [false; 2];
                         let mut put_seq = [0u64; 2];
+                        let mut put_inc = [0u64; 2];
                         put_on[host_idx] = true;
                         put_seq[host_idx] = seq;
+                        put_inc[host_idx] = inc_before;
                         guard.actions.push(KnownAction {
                             action_sha,
                             result: result.clone(),
                             output_indices: out_indices,
                             put_on,
                             put_seq,
+                            put_inc,
                             flushed: false,
                         });
                     }
@@ -1771,7 +1849,8 @@ mod linux_main {
         };
         match tokio::time::timeout(FLUSH_TIMEOUT, client.flush(FlushRequest {})).await {
             Ok(Ok(_)) => {
-                oracle.lock().unwrap().record_flush_ok(host_idx, put_seq, action_seq);
+                let inc_after = hosts[host_idx].fetch_incarnation().await;
+                oracle.lock().unwrap().record_flush_ok(host_idx, put_seq, action_seq, inc_after);
                 metrics.flushes_ok.fetch_add(1, Ordering::Relaxed);
                 true
             }
