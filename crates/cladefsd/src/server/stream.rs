@@ -2541,33 +2541,116 @@ impl Connection {
     }
 
     #[cfg(target_os = "macos")]
-    fn flush_dax_disk(disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
-        Self::flush_dax_disk_with_capacity(disk, open_cell, None)
+    async fn flush_dax_disk(&self, disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
+        self.flush_dax_disk_with_capacity(disk, open_cell, None).await
     }
 
     #[cfg(target_os = "macos")]
-    fn flush_dax_disk_with_capacity(
+    async fn refresh_dax_disk_ranges(
+        &self,
+        disk: &DaxDisk,
+        open_cell: &OpenCell,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<(), Errno> {
+        let mut mappings = Vec::new();
+        for range in ranges {
+            let len = range.end.saturating_sub(range.start);
+            if len == 0 {
+                continue;
+            }
+            let runs = disk.blocks.runs(range.start, len).map_err(|err| {
+                log::error!(
+                    "cladefsd: listing live DAX disk runs at {:#x}..{:#x}: {err:#}",
+                    range.start,
+                    range.end
+                );
+                Errno::EIO
+            })?;
+            for (run, contents) in runs {
+                let run_len = run.end - run.start;
+                if run_len == 0 {
+                    continue;
+                }
+                let mapped = match contents {
+                    None | Some(block_device::Contents::Zeros) => {
+                        cladefs_core::MappingContents::Zeros
+                    }
+                    Some(block_device::Contents::Extent { extent, offset: at }) => {
+                        cladefs_core::MappingContents::Extent {
+                            extent: ExtentId::new(extent.cell, extent.sequence),
+                            offset: at,
+                        }
+                    }
+                };
+                mappings.push(WindowMapping {
+                    window_offset: run.start,
+                    len: run_len,
+                    contents: mapped,
+                });
+            }
+        }
+        if !mappings.is_empty() {
+            open_cell.map_many_keeping_private(&mappings).await?;
+            self.peer.acks.made_taking().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn flush_dax_disk_with_capacity(
+        &self,
         disk: &mut DaxDisk,
         open_cell: &OpenCell,
         capacity: Option<u64>,
     ) -> Result<(), Errno> {
         let freed_before = open_cell.window_freed_seq();
+        // Board 16110: hold a `PinnedRuns` lease across `flush()` so `BlockDevice` does not call
+        // `OpenCell::free` on compacted or checkpointed extents while `DaxWindow` still maps them.
+        // Calling `OpenCell::free` on a mapped extent invokes `Dax::map_zeros_over_extent`, which
+        // eagerly maps `zeros_phys` into `HvfSecondStage` over live unmodified (`Unit::Named`)
+        // blocks — causing silent all-zero guest reads (XFS `EUCLEAN`) with no subsequent fault to
+        // trigger `ensure_dax_disk_chunk`, as well as a concurrent-vCPU zero-page race window.
+        let pin = disk.blocks.pin_runs();
         let flushed = match capacity {
             Some(cap) => disk.blocks.flush_with_capacity(cap),
             None => disk.blocks.flush(),
         };
         if let Err(err) = flushed {
+            drop(pin);
             log::error!("cladefsd: flushing DAX disk: {err:#}");
             disk.failed = true;
             return Err(Errno::EIO);
         }
         disk.pending_discards.clear();
-        // If `BlockDevice::flush` freed a compacted extent that was mapped in `DaxWindow`,
-        // `OpenCell::free` replaced its entries with `Origin::Zeros` and unmapped `Unit::Named`
-        // from `HvfSecondStage`; clear `mapped_chunks` so the next fault refreshes live extents
-        // from `disk.blocks` via `map_many_keeping_private` (hotbed review 270 finding 1489).
-        if open_cell.window_freed_seq() != freed_before {
-            disk.mapped_chunks.clear();
+        let dying = disk.blocks.ready_dying_extents();
+        if !dying.is_empty() {
+            let ranges = open_cell.mapped_ranges_of_extents(&dying)?;
+            if !ranges.is_empty() {
+                self.refresh_dax_disk_ranges(disk, open_cell, &ranges).await?;
+            }
+            drop(pin);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            disk.blocks.reclaim_deferred_dying(&cancel);
+            // Defense in depth: every mapping of `dying` was remapped before `reclaim_deferred_dying`
+            // ran, so `OpenCell::free` should never hit a live window mapping. If it ever did,
+            // actively remap every mapped chunk immediately rather than merely clearing
+            // `mapped_chunks` (since `zeros_phys` would already be mapped in `HvfSecondStage`).
+            if open_cell.window_freed_seq() != freed_before {
+                log::error!(
+                    "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; refreshing all \
+                     mapped chunks"
+                );
+                const CHUNK: u64 = 2 << 20;
+                let chunk_ranges: Vec<std::ops::Range<u64>> = disk
+                    .mapped_chunks
+                    .iter()
+                    .filter_map(|(&chunk, &mapped_end)| {
+                        let start = chunk * CHUNK;
+                        (mapped_end > start).then_some(start..mapped_end)
+                    })
+                    .collect();
+                self.refresh_dax_disk_ranges(disk, open_cell, &chunk_ranges).await?;
+            }
         }
         Ok(())
     }
@@ -2620,11 +2703,12 @@ impl Connection {
                     disk.failed = true;
                     return Err(Errno::EIO);
                 }
-                Self::flush_dax_disk_with_capacity(
+                self.flush_dax_disk_with_capacity(
                     disk,
                     open_cell,
                     growth.as_ref().map(|_| target_cap),
-                )?;
+                )
+                .await?;
                 Ok(())
             }
             .await;
@@ -2656,7 +2740,7 @@ impl Connection {
             return Err(Errno::EIO);
         }
         self.pull_and_apply_dirty_disk(disk).await?;
-        Self::flush_dax_disk(disk, &open_cell)?;
+        self.flush_dax_disk(disk, &open_cell).await?;
         Ok(())
     }
 

@@ -668,3 +668,208 @@ fn stop_unblocks_vcpu_parked_in_stalled_dax_fault() {
     let _ = proxy.join();
     drop(daemon);
 }
+
+/// Board 16110: on Apple Silicon (16 KiB host pages, 4 KiB HVF stage-2 granule), privatizing a
+/// 4 KiB sub-page inside a 16 KiB `Unit::Named` run, re-arming it RO via `snapshot_dirty_disk`
+/// (`Unit::CleanPrivate`), remapping the surrounding 16 KiB host page with `Private::Keep` to a
+/// compacted arena offset, and re-dirtying `CleanPrivate -> Private` must keep every 4 KiB unit
+/// coherent to a real HVF vCPU.
+#[test]
+fn dax_window_4k_subpage_privatize_remap_and_snapshot_under_hvf() {
+    use crate::arch::aarch64::layout::PCI_MMIO64_ADDR;
+    use cladefs::pages::{ArenaId, PhysLocation};
+    use cladefs::{Access, Private, SecondStage as _};
+    use cladefs_core::dax::{Anew, Faults};
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::fd::OwnedFd;
+
+    struct WindowGuest {
+        vm: Arc<Shared>,
+        start: u64,
+    }
+
+    impl cladefs::GuestMemory for WindowGuest {
+        unsafe fn map(
+            &self,
+            offset: u64,
+            host: std::ptr::NonNull<u8>,
+            len: u64,
+            write: bool,
+        ) -> std::io::Result<()> {
+            // SAFETY: As `HvfSecondStage` promises; unmapped before the backing `HostRun` drops.
+            unsafe { self.vm.map_window(self.start + offset, host, len, write) }
+        }
+
+        fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            self.vm.unmap_window(self.start + offset, len)
+        }
+    }
+
+    struct NoopFaults;
+    impl Faults for NoopFaults {
+        fn size(&self) -> u64 {
+            1 << 20
+        }
+        fn fault_page(&self, _: u64) -> futures::future::BoxFuture<'_, cladefs::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn probe(&self, _: u64) -> futures::future::BoxFuture<'_, cladefs::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arena-subpage");
+    let mut rw =
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+    // Host page 0 (0x0000..0x4000): four distinct 4 KiB units [0xAA, 0xBB, 0xCC, 0xDD].
+    // Host page 1 (0x4000..0x8000): four distinct 4 KiB units [0x11, 0x22, 0x33, 0x44].
+    for byte in [0xAAu8, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44] {
+        rw.write_all(&[byte; 4096]).unwrap();
+    }
+    let ro = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let (vm, mut vcpus) = Vm::new(64 << 20, Platform::Bare, 1, Ram::Anonymous).expect("the VM");
+    let guest = Arc::new(WindowGuest { vm: vm.shared().clone(), start: PCI_MMIO64_ADDR });
+    let stage =
+        cladefs::HvfSecondStage::new(1 << 20, vec![(ArenaId::DEFAULT, OwnedFd::from(ro))], guest)
+            .expect("HvfSecondStage::new");
+    stage.copy_on_write(16).expect("copy_on_write");
+    let _serving = stage.serve(Arc::new(NoopFaults)).expect("serve");
+
+    // Map full 16 KiB host page 0 at window offset 0.
+    stage.map(0, PhysLocation { arena: ArenaId::DEFAULT, offset: 0 }, 0x4000);
+
+    // Guest script:
+    // Phase 1: read bytes at +0x0000, +0x1000, +0x2000, +0x3000 and report packed u32 to REPORT.
+    // Phase 2: write 0x77 to +0x1000 (traps RO -> host privatizes unit 1), then report +0x0000..+0x3000.
+    //          After reporting, host snapshots dirty disk (CleanPrivate) and remaps host page 0
+    //          with Private::Keep to arena offset 0x4000 ([0x11, 0x22, 0x33, 0x44]).
+    // Phase 3: read +0x0000..+0x3000 and report (must observe [0x11, 0x77, 0x33, 0x44]).
+    // Phase 4: write 0x99 to +0x1000 (traps CleanPrivate RO -> flips RW), read +0x0000..+0x3000
+    //          and report (must observe [0x11, 0x99, 0x33, 0x44]).
+    let mut ops =
+        dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
+    dynasm!(ops
+        ; .arch aarch64
+        // Precompute pointers to each 4 KiB unit within host page 0:
+        // x1 = +0x0000, x2 = +0x1000, x3 = +0x2000, x7 = +0x3000.
+        ; add x2, x1, #1, lsl #12
+        ; add x3, x1, #2, lsl #12
+        ; add x7, x1, #3, lsl #12
+        // Phase 1
+        ; ldrb w4, [x1]
+        ; ldrb w5, [x2]
+        ; orr w4, w4, w5, lsl #8
+        ; ldrb w5, [x3]
+        ; orr w4, w4, w5, lsl #16
+        ; ldrb w5, [x7]
+        ; orr w4, w4, w5, lsl #24
+        ; str w4, [x0]
+        // Phase 2: write 0x77 to unit 1 (+0x1000)
+        ; movz w6, #0x77
+        ; strb w6, [x2]
+        ; ldrb w4, [x1]
+        ; ldrb w5, [x2]
+        ; orr w4, w4, w5, lsl #8
+        ; ldrb w5, [x3]
+        ; orr w4, w4, w5, lsl #16
+        ; ldrb w5, [x7]
+        ; orr w4, w4, w5, lsl #24
+        ; str w4, [x0]
+        // Phase 3: read after snapshot_dirty_disk + Private::Keep remap
+        ; ldrb w4, [x1]
+        ; ldrb w5, [x2]
+        ; orr w4, w4, w5, lsl #8
+        ; ldrb w5, [x3]
+        ; orr w4, w4, w5, lsl #16
+        ; ldrb w5, [x7]
+        ; orr w4, w4, w5, lsl #24
+        ; str w4, [x0]
+        // Phase 4: re-dirty CleanPrivate unit 1 with 0x99
+        ; movz w6, #0x99
+        ; strb w6, [x2]
+        ; ldrb w4, [x1]
+        ; ldrb w5, [x2]
+        ; orr w4, w4, w5, lsl #8
+        ; ldrb w5, [x3]
+        ; orr w4, w4, w5, lsl #16
+        ; ldrb w5, [x7]
+        ; orr w4, w4, w5, lsl #24
+        ; str w4, [x0]
+        ; b 0
+    );
+    vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let vcpu = &mut vcpus[0];
+            vcpu.set_boot_cpu(&BootCpu { pc: RAM_ADDR, x: [REPORT, PCI_MMIO64_ADDR, 0, 0] })
+                .unwrap();
+
+            let next_report = |vcpu: &mut Vcpu, stage: &Arc<cladefs::HvfSecondStage>| -> [u8; 4] {
+                for _ in 0..50 {
+                    match vcpu.run_once().expect("vcpu run") {
+                        Exit::MmioWrite { addr, data } if addr == REPORT => {
+                            return data[..4].try_into().unwrap();
+                        }
+                        // Unregistered DAX window in standalone Bare VM: handle the stage-2 write
+                        // trap by invoking `stage.fault` and rewinding PC (since `data_abort`
+                        // advanced PC by 4 bytes).
+                        Exit::MmioWrite { addr, .. }
+                            if (PCI_MMIO64_ADDR..PCI_MMIO64_ADDR + (1 << 20)).contains(&addr) =>
+                        {
+                            let id = owned().unwrap();
+                            let pc = get_reg(id, HV_REG_PC).unwrap();
+                            set_regs(id, &[(HV_REG_PC, pc - 4)]).unwrap();
+                            stage.fault(addr - PCI_MMIO64_ADDR, Access::Write).unwrap();
+                        }
+                        Exit::Handled(_) | Exit::Interrupted => {}
+                        Exit::Done(reason) => panic!("unexpected Exit::Done({reason:?})"),
+                        _ => panic!("unexpected exit"),
+                    }
+                }
+                panic!("did not receive report");
+            };
+
+            // Phase 1: initial read from host page 0.
+            assert_eq!(next_report(vcpu, &stage), [0xAA, 0xBB, 0xCC, 0xDD]);
+            // Phase 2: after privatizing unit 1 (+0x1000) to 0x77.
+            assert_eq!(next_report(vcpu, &stage), [0xAA, 0x77, 0xCC, 0xDD]);
+
+            // Snapshot dirty disk (unit 1 -> CleanPrivate), verify snapshot bytes, then remap
+            // 0x0000..0x4000 with Private::Keep to arena offset 0x4000.
+            let (count, fd) = stage.snapshot_dirty_disk().unwrap();
+            assert_eq!(count, 1);
+            let mut snap = std::fs::File::from(fd.unwrap());
+            snap.seek(SeekFrom::Start(0)).unwrap();
+            let mut buf = Vec::new();
+            snap.read_to_end(&mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf[..8].try_into().unwrap()), 0x1000);
+            assert_eq!(buf[8], 0x77);
+            assert_eq!(buf[9], 0xBB);
+
+            stage
+                .try_remap(
+                    0,
+                    0x4000,
+                    Private::Keep,
+                    &[Anew::Map {
+                        offset: 0,
+                        phys: PhysLocation { arena: ArenaId::DEFAULT, offset: 0x4000 },
+                        len: 0x4000,
+                    }],
+                )
+                .unwrap();
+
+            // Phase 3: units 0, 2, 3 see remapped arena page 1; unit 1 keeps CleanPrivate 0x77.
+            assert_eq!(next_report(vcpu, &stage), [0x11, 0x77, 0x33, 0x44]);
+            // Phase 4: re-dirtying CleanPrivate unit 1 flips it RW and writes 0x99.
+            assert_eq!(next_report(vcpu, &stage), [0x11, 0x99, 0x33, 0x44]);
+        });
+    });
+
+    stage.release();
+    drop(vm);
+}

@@ -1179,6 +1179,33 @@ impl BlockDevice {
         Ok(Some((extents, epoch, lease)))
     }
 
+    /// Acquires a [`PinnedRuns`] lease without scanning runs, deferring reclamation of dying
+    /// extents (`maybe_free_dying*`) until the lease is dropped (board 16110).
+    pub fn pin_runs(self: &Arc<Self>) -> PinnedRuns {
+        let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+        PinnedRuns { blocks: Arc::clone(self) }
+    }
+
+    /// Returns a snapshot of `reclaim.dying` when the batch has reached the reclamation threshold
+    /// (ignoring `active_runs` so a caller holding a [`PinnedRuns`] lease can remap any mapped
+    /// window ranges of those extents before dropping the lease and calling
+    /// [`Self::reclaim_deferred_dying`]; board 16110). Returns an empty vector when below
+    /// threshold, failed, or backed by an attached `Window`.
+    pub fn ready_dying_extents(&self) -> Vec<ExtentId> {
+        if self.window.is_some() {
+            return Vec::new();
+        }
+        let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        if reclaim.failed
+            || reclaim.dying.is_empty()
+            || (!reclaim.list_present && reclaim.dying.len() < DYING_KEPT)
+        {
+            return Vec::new();
+        }
+        reclaim.dying.clone()
+    }
+
     /// Returns `true` when deferred dying extents are ready to reclaim off the demand critical
     /// path (`active_runs == 0` and dying count reached the free threshold; review 393 #2377).
     pub fn has_deferred_dying(&self) -> bool {
@@ -3915,5 +3942,51 @@ mod tests {
         reopened.read(0, &mut got).unwrap();
         assert_eq!(&got[..BLOCK], &vec![0x11; BLOCK][..]);
         assert_eq!(&got[BLOCK..], &vec![0u8; BLOCK * 2][..]);
+    }
+
+    /// Board 16110: `pin_runs` defers dying-extent reclamation across `flush()`,
+    /// `ready_dying_extents` exposes the queued dying batch once it reaches `DYING_KEPT`, and
+    /// dropping the pin followed by `reclaim_deferred_dying` frees every queued extent.
+    #[test]
+    fn pin_runs_defers_dying_and_reports_ready_dying_extents() {
+        let fake = FakeDevice::new(4096, BLOCK as u32)
+            .calm()
+            .with_storage_version(2)
+            .with_exact_orphan_scan();
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+        blocks.resize(BLOCK as u64 * 4).unwrap();
+
+        let pin = blocks.pin_runs();
+        for i in 0..(DYING_KEPT + 4) {
+            let byte = ((i % 250) + 1) as u8;
+            blocks.write(0, &vec![byte; BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+
+        let ready = blocks.ready_dying_extents();
+        assert!(
+            ready.len() >= DYING_KEPT,
+            "expected at least DYING_KEPT ({DYING_KEPT}) ready dying extents while pinned, got {}",
+            ready.len()
+        );
+        // Every queued dying extent must still be held on the device while pinned.
+        let held_before: BTreeSet<ExtentId> =
+            block_on(blocks.device.live_extents_since(0)).unwrap().unwrap().into_iter().collect();
+        for ext in &ready {
+            assert!(held_before.contains(ext), "pinned dying extent {ext:?} was freed early");
+        }
+
+        drop(pin);
+        let cancel = AtomicBool::new(false);
+        blocks.reclaim_deferred_dying(&cancel);
+        assert!(
+            blocks.ready_dying_extents().is_empty(),
+            "ready_dying_extents must be empty after reclaim_deferred_dying"
+        );
+        let held_after: BTreeSet<ExtentId> =
+            block_on(blocks.device.live_extents_since(0)).unwrap().unwrap().into_iter().collect();
+        for ext in &ready {
+            assert!(!held_after.contains(ext), "dying extent {ext:?} remained after reclaim");
+        }
     }
 }

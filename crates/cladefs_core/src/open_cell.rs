@@ -1433,10 +1433,19 @@ impl OpenCell {
     }
 
     /// Monotonic sequence bumped whenever [`OpenCell::free`] replaces a live `DaxWindow` mapping
-    /// with zeros (used by `F_DAX` + `F_DISK` to invalidate cached chunk mappings after
-    /// `BlockDevice` compaction frees a dead extent).
+    /// with zeros (used by `F_DAX` + `F_DISK` to detect unexpected frees of mapped extents).
     pub fn window_freed_seq(&self) -> u64 {
         self.window_freed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the sorted, coalesced DAX window byte ranges currently mapped to any extent in
+    /// `extents` (empty if no DAX window is attached; board 16110).
+    pub fn mapped_ranges_of_extents(
+        &self,
+        extents: &[ExtentId],
+    ) -> Result<Vec<std::ops::Range<u64>>> {
+        let dax = self.dax.lock(&self.halt)?;
+        Ok(dax.as_ref().map_or_else(Vec::new, |dax| dax.mapped_ranges_of_extents(extents)))
     }
 
     /// Commits what was written and freed, and `root` as the open cell's root if given, uploaded
