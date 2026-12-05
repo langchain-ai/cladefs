@@ -718,7 +718,7 @@ impl ObjectBucket {
 
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
     /// backend needs.
-    fn reached(reached: Reached) -> Self {
+    pub(crate) fn reached(reached: Reached) -> Self {
         let Reached {
             objects,
             no_retry,

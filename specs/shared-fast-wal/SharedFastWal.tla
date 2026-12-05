@@ -1,0 +1,258 @@
+-------------------------- MODULE SharedFastWal --------------------------
+(***************************************************************************)
+(* Copyright 2026 The cladefs Authors. All rights reserved.                *)
+(* Use of this source code is governed by a BSD-style license that can be  *)
+(* found in the LICENSE file.                                              *)
+(*                                                                         *)
+(* Host-shared multi-cell fast WAL group commit (`storage` v5, `bucket     *)
+(* layout` v38, `fast wal` v2): multiple independent cells on a compute    *)
+(* host multiplex commits into one appendable zonal stream                 *)
+(* `hosts/<h>/wal/<stream>/<seg>` while preserving independent per-cell    *)
+(* takeover fencing, per-cell cold heads, and all-cells-acked reclamation. *)
+(*                                                                         *)
+(* Protocol rules (`AllRules`), each tested by a mutation under            *)
+(* `specs/shared-fast-wal/mutations/`:                                     *)
+(* - sharedReclaimAllCells: a rolled shared segment is overwritten with a  *)
+(*   `rolled_tombstone` (`CFTT`) only once EVERY cell whose commits appear *)
+(*   in that segment has acknowledged them in its cold head (`head[c].up`).*)
+(* - sharedDegradeOnFence: if a taker fences host `h`'s active shared      *)
+(*   stream while `h` is still alive, surviving cells on `h` degrade to    *)
+(*   cold upload rather than silently appending to an unregistered stream  *)
+(*   epoch without updating their cold head (`NoSharedDegradeOnFence`).    *)
+(* - sharedFenceBeforeRecover: a taker fences the active shared segment    *)
+(*   (`CFWX`) before recovering commits for its cell.                      *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+CONSTANTS
+    Cells,          \* independent cells (e.g. {c1, c2})
+    Hosts,          \* compute hosts (e.g. {h1, h2})
+    MaxCommits,     \* max commits per cell
+    MaxSegs,        \* shared segments 0..MaxSegs per stream epoch
+    MaxStreams,     \* host stream epochs 1..MaxStreams
+    Rules           \* enabled protocol rules
+
+AllRules == {
+    "sharedReclaimAllCells",
+    "sharedDegradeOnFence",
+    "sharedFenceBeforeRecover"
+}
+
+ASSUME Rules \subseteq AllRules
+ASSUME MaxSegs >= 1
+ASSUME MaxStreams >= 2
+
+R(rule) == rule \in Rules
+
+Segs == 0..MaxSegs
+Streams == 1..MaxStreams
+CommitIds == 1..MaxCommits
+
+Range(s) == {s[i] : i \in DOMAIN s}
+IsPrefix(a, b) == Len(a) <= Len(b) /\ a = SubSeq(b, 1, Len(a))
+EndsWith(seq, k) == Len(seq) > 0 /\ seq[Len(seq)].kind = k
+IsRolled(seq) == EndsWith(seq, "rolled") \/ EndsWith(seq, "rolled_tombstone")
+IsFenced(seq) == EndsWith(seq, "fence")
+
+RECURSIVE FilterCell(_, _, _)
+FilterCell(seq, c, i) ==
+    IF i > Len(seq) THEN <<>>
+    ELSE IF seq[i].kind = "batch" THEN
+        (IF c \in DOMAIN seq[i].entries THEN seq[i].entries[c] ELSE <<>>)
+        \o FilterCell(seq, c, i + 1)
+    ELSE IF seq[i].kind = "fence" THEN <<>>
+    ELSE FilterCell(seq, c, i + 1)
+
+SegCommitsFor(seq, c) == FilterCell(seq, c, 1)
+
+VARIABLES
+    head,           \* [c \in Cells |-> [owner \in Hosts, up \in Seq, activeStream \in 0..MaxStreams, activeHost \in Hosts]]
+    sharedObj,      \* [h \in Hosts |-> [st \in Streams |-> [s \in Segs |-> Seq(Entry)]]]
+    hostStream,     \* [h \in Hosts |-> current stream epoch 1..MaxStreams]
+    hostSeg,        \* [h \in Hosts |-> current open seg 0..MaxSegs]
+    hostAlive,      \* [h \in Hosts |-> BOOLEAN]
+    cellLog,        \* [c \in Cells |-> Seq(CommitId) at current owner]
+    cellAcked,      \* [c \in Cells |-> set of durable CommitIds told to guest]
+    cellStream,     \* [c \in Cells |-> stream epoch on current owner (0 = degraded/cold-only)]
+    cellNext,       \* [c \in Cells |-> next commit id 0..MaxCommits]
+    multiBatched,   \* BOOLEAN: whether a multi-cell batch landed (for Reaches*)
+    reclaimedMulti  \* BOOLEAN: whether a rolled multi-cell segment was reclaimed (for Reaches*)
+
+vars == <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+
+RECURSIVE AllSharedCommits(_, _, _, _)
+AllSharedCommits(h, st, seg, c) ==
+    IF seg = 0 THEN SegCommitsFor(sharedObj[h][st][0], c)
+    ELSE AllSharedCommits(h, st, seg - 1, c) \o SegCommitsFor(sharedObj[h][st][seg], c)
+
+RECURSIVE AppendMissing(_, _)
+AppendMissing(base, extra) ==
+    IF extra = <<>> THEN base
+    ELSE IF Head(extra) \in Range(base) THEN AppendMissing(base, Tail(extra))
+    ELSE AppendMissing(Append(base, Head(extra)), Tail(extra))
+
+TypeOK ==
+    /\ \A c \in Cells : head[c].owner \in Hosts /\ head[c].activeHost \in Hosts
+    /\ \A h \in Hosts : hostStream[h] \in Streams /\ hostSeg[h] \in Segs /\ hostAlive[h] \in BOOLEAN
+    /\ \A c \in Cells : cellAcked[c] \subseteq CommitIds
+    /\ multiBatched \in BOOLEAN
+    /\ reclaimedMulti \in BOOLEAN
+
+FirstHost == CHOOSE h \in Hosts : TRUE
+
+Init ==
+    /\ head = [c \in Cells |-> [owner |-> FirstHost, up |-> <<>>, activeHost |-> FirstHost, activeStream |-> 1]]
+    /\ sharedObj = [h \in Hosts |-> [st \in Streams |-> [s \in Segs |-> <<>>]]]
+    /\ hostStream = [h \in Hosts |-> 1]
+    /\ hostSeg = [h \in Hosts |-> 0]
+    /\ hostAlive = [h \in Hosts |-> TRUE]
+    /\ cellLog = [c \in Cells |-> <<>>]
+    /\ cellAcked = [c \in Cells |-> {}]
+    /\ cellStream = [c \in Cells |-> 1]
+    /\ cellNext = [c \in Cells |-> 0]
+    /\ multiBatched = FALSE
+    /\ reclaimedMulti = FALSE
+
+\* Cell c commits locally into memory on its owning host.
+LocalCommit(c) ==
+    LET h == head[c].owner IN
+    /\ hostAlive[h]
+    /\ cellNext[c] < MaxCommits
+    /\ LET id == cellNext[c] + 1 IN
+       /\ cellNext' = [cellNext EXCEPT ![c] = id]
+       /\ cellLog' = [cellLog EXCEPT ![c] = Append(@, id)]
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellAcked, cellStream, multiBatched, reclaimedMulti>>
+
+\* Host h multiplexes unacked commits from a non-empty subset S of cells it owns into ONE shared
+\* append on `sharedObj[h][hostStream[h]][hostSeg[h]]`.
+SharedAppend(h) ==
+    LET st == hostStream[h]
+        seg == hostSeg[h]
+        obj == sharedObj[h][st][seg]
+        ready == {c \in Cells :
+            head[c].owner = h
+            /\ cellStream[c] = st
+            /\ Range(cellLog[c]) \ cellAcked[c] # {}}
+    IN
+    /\ hostAlive[h]
+    /\ ready # {}
+    /\ ~IsRolled(obj)
+    /\ IF IsFenced(obj) THEN
+           \* Segment was fenced by a taker of some cell: rotate stream epoch.
+           /\ st < MaxStreams
+           /\ hostStream' = [hostStream EXCEPT ![h] = st + 1]
+           /\ hostSeg' = [hostSeg EXCEPT ![h] = 0]
+           /\ cellStream' = [c \in Cells |->
+                IF head[c].owner = h /\ cellStream[c] = st THEN
+                    IF R("sharedDegradeOnFence") THEN 0 ELSE st + 1
+                ELSE cellStream[c]]
+           /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti>>
+       ELSE
+           \E S \in ((SUBSET ready) \ {{}}) :
+               LET entries == [c \in S |->
+                       LET unacked == {i \in 1..Len(cellLog[c]) : cellLog[c][i] \notin cellAcked[c]}
+                           first == CHOOSE i \in unacked : \A j \in unacked : i <= j
+                       IN SubSeq(cellLog[c], first, Len(cellLog[c]))]
+                   rec == [kind |-> "batch", entries |-> entries]
+               IN
+               /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = Append(@, rec)]
+               /\ cellAcked' = [c \in Cells |->
+                    IF c \in S THEN cellAcked[c] \cup Range(entries[c]) ELSE cellAcked[c]]
+               /\ multiBatched' = (multiBatched \/ Cardinality(S) >= 2)
+               /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, reclaimedMulti>>
+
+\* Host h rolls its active shared segment `seg -> seg + 1`.
+SharedRoll(h) ==
+    LET st == hostStream[h]
+        seg == hostSeg[h]
+        obj == sharedObj[h][st][seg]
+    IN
+    /\ hostAlive[h]
+    /\ seg < MaxSegs
+    /\ obj # <<>>
+    /\ ~IsRolled(obj)
+    /\ ~IsFenced(obj)
+    /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = Append(@, [kind |-> "rolled", entries |-> <<>>])]
+    /\ hostSeg' = [hostSeg EXCEPT ![h] = seg + 1]
+    /\ UNCHANGED <<head, hostStream, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+
+\* Cold regional uploader acknowledges cell c's commits into `head[c].up`.
+ColdAck(c) ==
+    LET h == head[c].owner IN
+    /\ hostAlive[h]
+    /\ Len(head[c].up) < Len(cellLog[c])
+    /\ head' = [head EXCEPT ![c].up = cellLog[c]]
+    /\ cellAcked' = [cellAcked EXCEPT ![c] = cellAcked[c] \cup Range(cellLog[c])]
+    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, multiBatched, reclaimedMulti>>
+
+\* Host h reclaims a rolled shared segment `seg` by overwriting with `rolled_tombstone` (`CFTT`).
+\* Under `sharedReclaimAllCells`, EVERY cell with commits in `obj` must have `head[c].up` cover
+\* them; without that rule, reclaiming once ANY one cell's cold head covers it loses the other cell!
+ReclaimSharedRolled(h, seg) ==
+    LET st == hostStream[h]
+        obj == sharedObj[h][st][seg]
+        cellsInSeg == {c \in Cells : SegCommitsFor(obj, c) # <<>>}
+        canReclaim ==
+            IF R("sharedReclaimAllCells")
+            THEN \A c \in cellsInSeg : Range(SegCommitsFor(obj, c)) \subseteq Range(head[c].up)
+            ELSE \E c \in cellsInSeg : Range(SegCommitsFor(obj, c)) \subseteq Range(head[c].up)
+    IN
+    /\ hostAlive[h]
+    /\ seg < hostSeg[h]
+    /\ EndsWith(obj, "rolled")
+    /\ cellsInSeg # {}
+    /\ canReclaim
+    /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = <<[kind |-> "rolled_tombstone", entries |-> <<>>]>>]
+    /\ reclaimedMulti' = (reclaimedMulti \/ Cardinality(cellsInSeg) >= 2)
+    /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched>>
+
+\* Compute host h crashes (loses volatile memory for all cells it owned).
+CrashHost(h) ==
+    /\ hostAlive[h]
+    /\ hostAlive' = [hostAlive EXCEPT ![h] = FALSE]
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+
+\* Taker `t` independently takes over cell `c` from `oldH`, fences `oldH`'s active shared stream
+\* at its tip (`CFWX`), replays ONLY `c`'s commits past `head[c].up`, flushes to `head[c].up`, and
+\* activates `c` on `t`'s own shared stream.
+TakeoverCell(c, t) ==
+    LET oldH == head[c].activeHost
+        oldSt == head[c].activeStream
+        tipSeg == CHOOSE s \in Segs :
+            /\ \A k \in 0..(s - 1) : IsRolled(sharedObj[oldH][oldSt][k])
+            /\ (s = MaxSegs \/ ~IsRolled(sharedObj[oldH][oldSt][s]))
+        tipObj == sharedObj[oldH][oldSt][tipSeg]
+        recovered == AllSharedCommits(oldH, oldSt, tipSeg, c)
+        newLog == AppendMissing(head[c].up, recovered)
+    IN
+    /\ t # head[c].owner
+    /\ hostAlive[t]
+    /\ sharedObj' =
+        IF R("sharedFenceBeforeRecover") /\ ~IsFenced(tipObj) /\ ~IsRolled(tipObj)
+        THEN [sharedObj EXCEPT ![oldH][oldSt][tipSeg] = Append(@, [kind |-> "fence", entries |-> <<>>])]
+        ELSE sharedObj
+    /\ head' = [head EXCEPT ![c] = [owner |-> t, up |-> newLog, activeHost |-> t, activeStream |-> hostStream[t]]]
+    /\ cellLog' = [cellLog EXCEPT ![c] = newLog]
+    /\ cellStream' = [cellStream EXCEPT ![c] = hostStream[t]]
+    /\ UNCHANGED <<hostStream, hostSeg, hostAlive, cellAcked, cellNext, multiBatched, reclaimedMulti>>
+
+Next ==
+    \/ \E c \in Cells : LocalCommit(c) \/ ColdAck(c)
+    \/ \E h \in Hosts : SharedAppend(h) \/ SharedRoll(h) \/ CrashHost(h)
+    \/ \E h \in Hosts, seg \in Segs : ReclaimSharedRolled(h, seg)
+    \/ \E c \in Cells, t \in Hosts : TakeoverCell(c, t)
+
+Spec == Init /\ [][Next]_vars
+
+\* Every durable commit acknowledged to any cell's guest survives in its current owner's log.
+DurableSurvives ==
+    \A c \in Cells : cellAcked[c] \subseteq Range(cellLog[c])
+
+\* Cold head is always a prefix of the current owner's log.
+HistoryIsPrefix ==
+    \A c \in Cells : IsPrefix(head[c].up, cellLog[c])
+
+\* Reachability negation used by mutations/ReachesSharedBatchAndReclaim.cfg.
+NoMultiCellBatchReclaimed == ~(multiBatched /\ reclaimedMulti)
+
+=============================================================================

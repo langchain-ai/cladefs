@@ -132,7 +132,10 @@ pub struct Child {
 /// once that incarnation is decommissioned; version 31..=35 heads decode with `promoting: None`.
 /// 37: [`crate::cell::Kind::Disk`] distinguishes `VIRTIO_EXTENT_F_DISK` block-device cells from
 /// Fxfs cells; version 31..=36 heads decode through frozen `KindV1` (rejecting `Kind::Disk`).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 37);
+/// 38: [`ActiveWal::shared`] records host-shared multi-cell fast WAL stream coordinates
+/// (`hosts/<incarnation>/wal/<stream_epoch>/<segment>`, `fast wal` v2) ungated at `storage` v5;
+/// version 35..=37 heads decode through frozen `v37::FastWal` (`shared: None`).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 38);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -142,6 +145,10 @@ pub const STORAGE_DISK_KIND: u32 = 3;
 
 /// Bucket `storage` ratchet version that ungates `block device` v3 (root-indexed delta journal).
 pub const STORAGE_BLOCK_DEVICE_JOURNAL: u32 = 4;
+
+/// Bucket `storage` ratchet version that ungates `bucket layout` v38 ([`ActiveWal::shared`]) and
+/// `fast wal` v2 (host-shared multi-cell fast WAL streams).
+pub const STORAGE_SHARED_FAST_WAL: u32 = 5;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -169,10 +176,15 @@ pub const FORMAT_STORAGE_V1: u32 = 35;
 /// Bucket layout format written when a bucket's `storage` ratchet is still at version 2 (doc-28).
 pub const FORMAT_STORAGE_V2: u32 = 36;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is at version 3 or 4 (doc-28).
+pub const FORMAT_STORAGE_V3: u32 = 37;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_DISK_KIND {
+    if storage >= STORAGE_SHARED_FAST_WAL {
         FORMAT.current
+    } else if storage >= STORAGE_DISK_KIND {
+        FORMAT_STORAGE_V3
     } else if storage >= STORAGE_PROMOTING_HEAD {
         FORMAT_STORAGE_V2
     } else {
@@ -213,6 +225,9 @@ const READS: &str = "reads/";
 /// cladefs: under a cell's prefix, fast WAL segments in an appendable zonal bucket ([`wal`],
 /// doc-29).
 const WAL: &str = "wal/";
+/// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
+/// ([`shared_wal`], `storage` v5).
+const HOSTS: &str = "hosts/";
 /// cladefs: the prefix of the blocks of object IDs taken ([`objectid_block`]).
 const OBJECTIDS: &str = "objectid/";
 /// cladefs: the bucket's identity object: its format and its number, written once by its formatting
@@ -291,6 +306,18 @@ pub fn wal_epoch_prefix(cell: CellId, epoch: u64) -> String {
 /// offset-checked appends until rolled or fenced.
 pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
     format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
+}
+
+/// cladefs: prefix of a host's shared multi-cell fast WAL stream (`hosts/<incarnation>/wal/<stream_epoch>/`,
+/// `storage` v5).
+pub fn shared_wal_prefix(host_incarnation: u64, stream_epoch: u64) -> String {
+    format!("{HOSTS}{}/{WAL}{}/", Padded(host_incarnation), Padded(stream_epoch))
+}
+
+/// cladefs: host-shared multi-cell fast WAL segment `segment` of host `host_incarnation` in stream
+/// epoch `stream_epoch`: `hosts/<incarnation>/wal/<stream_epoch>/<segment>` (`fast wal` v2).
+pub fn shared_wal(host_incarnation: u64, stream_epoch: u64, segment: u64) -> String {
+    format!("{}{}", shared_wal_prefix(host_incarnation, stream_epoch), Padded(segment))
 }
 
 /// cladefs: the block of object IDs `block` taken, by one allocator of one process's
@@ -1034,13 +1061,27 @@ pub struct Head {
     pub promoting: Option<u64>,
 }
 
-/// cladefs: the currently active fast WAL epoch and bucket URL recorded in [`Head::fast_wal`]
-/// (doc-29). Keeping `bucket` in the head lets a taker in another availability zone fence and
-/// recover the previous writer's zonal fast WAL before switching to its own local zonal bucket.
+/// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
+/// >= 5). When [`ActiveWal::shared`] is `Some`, this cell's commits for [`ActiveWal::epoch`] are
+/// multiplexed into `hosts/<host_incarnation>/wal/<stream_epoch>/<segment>` starting at
+/// `start_seg`, with each cell's inner payload still encrypted and authenticated under that cell's
+/// own DEK (`doc-16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub struct SharedWal {
+    pub host_incarnation: u64,
+    pub stream_epoch: u64,
+    pub start_seg: u64,
+}
+
+/// cladefs: the currently active fast WAL epoch, bucket URL, and optional host-shared stream
+/// coordinates recorded in [`Head::fast_wal`] (doc-29, `bucket layout` v38). Keeping `bucket` in
+/// the head lets a taker in another availability zone fence and recover the previous writer's
+/// zonal fast WAL before switching to its own local zonal bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct ActiveWal {
     pub epoch: u64,
     pub bucket: String,
+    pub shared: Option<SharedWal>,
 }
 
 /// cladefs: a cell's fast WAL configuration in [`Head::fast_wal`] (doc-29).
@@ -1250,7 +1291,7 @@ pub(crate) mod v32 {
 /// Frozen format 35 head type, kept for reading existing v35 heads and encoding heads on buckets
 /// whose `storage` ratchet is still at version 1 (doc-28, board 15005).
 pub(crate) mod v35 {
-    use super::{FastWal, Replication, Version};
+    use super::{Replication, Version, v37};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1273,7 +1314,7 @@ pub(crate) mod v35 {
         pub(crate) checkpoint: Option<(u64, u64)>,
         pub(crate) versions: Vec<Version>,
         pub(crate) replication: Option<Replication>,
-        pub(crate) fast_wal: Option<FastWal>,
+        pub(crate) fast_wal: Option<v37::FastWal>,
     }
 
     impl Head {
@@ -1296,7 +1337,7 @@ pub(crate) mod v35 {
                 checkpoint: self.checkpoint,
                 versions: self.versions,
                 replication: self.replication,
-                fast_wal: self.fast_wal,
+                fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: None,
             }
         }
@@ -1304,6 +1345,10 @@ pub(crate) mod v35 {
         pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
             let kind = match head.kind {
                 Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            let fast_wal = match &head.fast_wal {
+                Some(fw) => Some(v37::FastWal::try_from_current(fw)?),
                 None => None,
             };
             Some(Self {
@@ -1324,7 +1369,7 @@ pub(crate) mod v35 {
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
                 replication: head.replication.clone(),
-                fast_wal: head.fast_wal.clone(),
+                fast_wal,
             })
         }
     }
@@ -1333,7 +1378,7 @@ pub(crate) mod v35 {
 /// Frozen format 36 head type, kept for reading existing v36 heads and encoding heads on buckets
 /// whose `storage` ratchet is still at version 2 (doc-28, before `Kind::Disk` at storage v3).
 pub(crate) mod v36 {
-    use super::{FastWal, Replication, Version};
+    use super::{Replication, Version, v37};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1356,7 +1401,7 @@ pub(crate) mod v36 {
         pub(crate) checkpoint: Option<(u64, u64)>,
         pub(crate) versions: Vec<Version>,
         pub(crate) replication: Option<Replication>,
-        pub(crate) fast_wal: Option<FastWal>,
+        pub(crate) fast_wal: Option<v37::FastWal>,
         pub(crate) promoting: Option<u64>,
     }
 
@@ -1380,7 +1425,7 @@ pub(crate) mod v36 {
                 checkpoint: self.checkpoint,
                 versions: self.versions,
                 replication: self.replication,
-                fast_wal: self.fast_wal,
+                fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: self.promoting,
             }
         }
@@ -1388,6 +1433,10 @@ pub(crate) mod v36 {
         pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
             let kind = match head.kind {
                 Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            let fast_wal = match &head.fast_wal {
+                Some(fw) => Some(v37::FastWal::try_from_current(fw)?),
                 None => None,
             };
             Some(Self {
@@ -1408,7 +1457,131 @@ pub(crate) mod v36 {
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
                 replication: head.replication.clone(),
-                fast_wal: head.fast_wal.clone(),
+                fast_wal,
+                promoting: head.promoting,
+            })
+        }
+    }
+}
+
+/// Frozen format 37 head and fast-WAL types, kept for reading existing v35..=v37 heads and
+/// encoding heads on buckets whose `storage` ratchet is at version 3 or 4 (doc-28, before
+/// `ActiveWal::shared` at storage v5).
+pub(crate) mod v37 {
+    use super::{Fsync, Replication, Version};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct ActiveWal {
+        pub(crate) epoch: u64,
+        pub(crate) bucket: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct FastWal {
+        pub(crate) fsync: Fsync,
+        pub(crate) active: Option<ActiveWal>,
+    }
+
+    impl FastWal {
+        pub(crate) fn into_current(self) -> super::FastWal {
+            super::FastWal {
+                fsync: self.fsync,
+                active: self.active.map(|a| super::ActiveWal {
+                    epoch: a.epoch,
+                    bucket: a.bucket,
+                    shared: None,
+                }),
+            }
+        }
+
+        pub(crate) fn try_from_current(fw: &super::FastWal) -> Option<Self> {
+            let active = match &fw.active {
+                Some(a) => {
+                    if a.shared.is_some() {
+                        return None;
+                    }
+                    Some(ActiveWal { epoch: a.epoch, bucket: a.bucket.clone() })
+                }
+                None => None,
+            };
+            Some(Self { fsync: fw.fsync, active })
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Head {
+        pub(crate) format: u32,
+        pub(crate) owner: u64,
+        pub(crate) made: crate::record::Made,
+        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) keks: Vec<crate::keys::Kek>,
+        pub(crate) shredded: bool,
+        pub(crate) deks: Vec<crate::keys::Dek>,
+        pub(crate) inherited: Vec<crate::keys::InheritedDek>,
+        pub(crate) epoch: u64,
+        pub(crate) holder: u64,
+        pub(crate) token: u64,
+        pub(crate) end: u64,
+        pub(crate) swaps: u64,
+        pub(crate) runs: Vec<(u64, u64)>,
+        pub(crate) checkpoint: Option<(u64, u64)>,
+        pub(crate) versions: Vec<Version>,
+        pub(crate) replication: Option<Replication>,
+        pub(crate) fast_wal: Option<FastWal>,
+        pub(crate) promoting: Option<u64>,
+    }
+
+    impl Head {
+        pub(crate) fn into_current(self) -> super::Head {
+            super::Head {
+                format: self.format,
+                owner: self.owner,
+                made: self.made,
+                kind: self.kind,
+                keks: self.keks,
+                shredded: self.shredded,
+                deks: self.deks,
+                inherited: self.inherited,
+                epoch: self.epoch,
+                holder: self.holder,
+                token: self.token,
+                end: self.end,
+                swaps: self.swaps,
+                runs: self.runs,
+                checkpoint: self.checkpoint,
+                versions: self.versions,
+                replication: self.replication,
+                fast_wal: self.fast_wal.map(FastWal::into_current),
+                promoting: self.promoting,
+            }
+        }
+
+        pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
+            let fast_wal = match &head.fast_wal {
+                Some(fw) => Some(FastWal::try_from_current(fw)?),
+                None => None,
+            };
+            Some(Self {
+                format: super::FORMAT_STORAGE_V3,
+                owner: head.owner,
+                made: head.made,
+                kind: head.kind,
+                keks: head.keks.clone(),
+                shredded: head.shredded,
+                deks: head.deks.clone(),
+                inherited: head.inherited.clone(),
+                epoch: head.epoch,
+                holder: head.holder,
+                token: head.token,
+                end: head.end,
+                swaps: head.swaps,
+                runs: head.runs.clone(),
+                checkpoint: head.checkpoint,
+                versions: head.versions.clone(),
+                replication: head.replication.clone(),
+                fast_wal,
                 promoting: head.promoting,
             })
         }
@@ -1508,7 +1681,8 @@ impl Head {
             32..=34 => decode::<v32::Head>(bytes)?.into_current(),
             35 => decode::<v35::Head>(bytes)?.into_current(),
             36 => decode::<v36::Head>(bytes)?.into_current(),
-            37.. => decode(bytes)?,
+            37 => decode::<v37::Head>(bytes)?.into_current(),
+            38.. => decode(bytes)?,
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         };
         // Runs name every segment: the first from 0, each after the one before, within 0..end.
@@ -1559,17 +1733,50 @@ impl Head {
                 "{cell}'s head names the cell itself as its origin"
             )));
         }
+        // Validate v38 host-shared fast WAL coordinates at decode boundary: incarnation and
+        // stream_epoch are 1-based, and start_seg == u64::MAX would overflow during takeover walk.
+        if let Some(shared) =
+            head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
+            && (shared.host_incarnation == 0
+                || shared.stream_epoch == 0
+                || shared.start_seg == u64::MAX)
+        {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}'s head has invalid shared fast WAL coordinates {shared:?}"
+            )));
+        }
         Ok(head)
     }
 
     /// Encodes `self` for a bucket whose `storage` ratchet is at `storage` (doc-28, board 15005):
-    /// writes v37 when `storage >= STORAGE_DISK_KIND`, v36 when `storage >= STORAGE_PROMOTING_HEAD`
-    /// (refusing `Kind::Disk` with [`crate::Error::FormatGated`]), or v35 when `storage < 2`
-    /// (refusing `Kind::Disk` or `promoting`).
+    /// writes v38 when `storage >= STORAGE_SHARED_FAST_WAL`, v37 when `storage >=
+    /// STORAGE_DISK_KIND` (refusing `ActiveWal::shared`), v36 when `storage >=
+    /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
+    /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_DISK_KIND {
+        if storage >= STORAGE_SHARED_FAST_WAL {
             let head = Self { format: FORMAT.current, ..self.clone() };
             return Ok((FORMAT.current, encode(&head)));
+        }
+        if self
+            .fast_wal
+            .as_ref()
+            .and_then(|fw| fw.active.as_ref())
+            .is_some_and(|a| a.shared.is_some())
+        {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_SHARED_FAST_WAL,
+                gated: storage,
+            });
+        }
+        if storage >= STORAGE_DISK_KIND {
+            let head = v37::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_SHARED_FAST_WAL,
+                gated: storage,
+            })?;
+            return Ok((FORMAT_STORAGE_V3, encode(&head)));
         }
         if self.kind == Some(crate::cell::Kind::Disk) {
             return Err(crate::Error::FormatGated {

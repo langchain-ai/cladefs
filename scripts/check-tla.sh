@@ -50,14 +50,14 @@
 #
 # TLC runs on Java: $JAVA, or java if it runs, or Homebrew's openjdk. Its jar, the release pinned
 # below, is fetched once into ~/.cache/cladefs/tla and checked against its SHA-256. v1.8.0 is a
-# pre-release TLA+ re-cuts in place (2026-11-28's, pinned 2026-11-28), and 1.7.4, the last that
+# pre-release TLA+ re-cuts in place (2026-12-03's, pinned 2026-12-05), and 1.7.4, the last that
 # stays put, lacks -noGenerateSpecTE: a jar re-cut since fails the check until the pinned version
 # follows it.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 specs="$root/specs"
 tla_version=1.8.0
-tla_sha256=df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469
+tla_sha256=05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
 cache="$HOME/.cache/cladefs/tla"
 jar="$cache/tla2tools-$tla_version-${tla_sha256:0:12}.jar"
 

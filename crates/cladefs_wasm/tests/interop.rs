@@ -405,6 +405,7 @@ fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_devic
         active: Some(layout::ActiveWal {
             epoch: orig_epoch,
             bucket: "s3://zonal-wal-bucket".into(),
+            shared: None,
         }),
     });
     let (_, raw_wal_head) = head_val.encode_for_storage(4).unwrap();

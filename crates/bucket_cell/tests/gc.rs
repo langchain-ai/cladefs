@@ -1215,7 +1215,11 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         writer
             .activate_fast_wal(Some(layout::FastWal {
                 fsync: layout::Fsync::FastWal,
-                active: Some(layout::ActiveWal { epoch: writer.epoch(), bucket: fast_url.clone() }),
+                active: Some(layout::ActiveWal {
+                    epoch: writer.epoch(),
+                    bucket: fast_url.clone(),
+                    shared: None,
+                }),
             }))
             .await
             .unwrap();

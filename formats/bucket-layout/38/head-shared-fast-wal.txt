@@ -1,0 +1,49 @@
+Head {
+    format: 38,
+    owner: 153,
+    made: Root,
+    kind: Some(
+        Disk,
+    ),
+    keks: [],
+    shredded: false,
+    deks: [],
+    inherited: [],
+    epoch: 4,
+    holder: 85,
+    token: 5,
+    end: 2,
+    swaps: 6,
+    runs: [
+        (
+            0,
+            1,
+        ),
+        (
+            1,
+            4,
+        ),
+    ],
+    checkpoint: None,
+    versions: [],
+    replication: None,
+    fast_wal: Some(
+        FastWal {
+            fsync: FastWal,
+            active: Some(
+                ActiveWal {
+                    epoch: 4,
+                    bucket: "s3://cladefs-wal--use1-az4--x-s3",
+                    shared: Some(
+                        SharedWal {
+                            host_incarnation: 66,
+                            stream_epoch: 3,
+                            start_seg: 7,
+                        },
+                    ),
+                },
+            ),
+        },
+    ),
+    promoting: None,
+}

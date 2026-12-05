@@ -1210,7 +1210,7 @@ impl Holders {
 
 /// What an uploader's interval runs out on: a sleep of the host's runtime's, or, in the
 /// simulation, of its scheduler's, which says when each runs out (TASK-88).
-pub(crate) type Clock = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type Clock = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// cladefs: what an uploader runs a task of its own beside it on, its keeper of a replicated cell's
 /// configuration ([`Shared::keep`]): the host's runtime, or, in the simulation, its scheduler,
@@ -2960,16 +2960,34 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Some(None) => None,
             None => taken_head.fast_wal.as_ref().map(|fw| fw.fsync),
         };
+        // If we are about to fence a shared fast WAL stream belonging to THIS host's own
+        // `SharedFastWalHub` (e.g. closing and reopening a cell on the same daemon), advance the
+        // hub past that stream epoch BEFORE reading `hub.current_stream()` so the reopened cell
+        // does not record the very stream epoch `fence_and_recover` is about to fence.
+        if let Some(active) = old_active.as_ref()
+            && let Some(prev_shared) = active.shared
+            && let Some(cfg) = self.options.fast_wal_config.as_ref()
+            && let Some(hub) = cfg.shared.as_ref()
+            && prev_shared.host_incarnation == hub.host_incarnation()
+        {
+            hub.advance_past_fenced(prev_shared.stream_epoch);
+        }
         let target_fast_wal = match want_fast_wal {
             Some(fsync) => {
                 let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
                     Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
                 })?;
+                let shared = if writer.storage() >= bucket_cell::layout::STORAGE_SHARED_FAST_WAL {
+                    cfg.shared.as_ref().map(|hub| hub.current_stream())
+                } else {
+                    None
+                };
                 Some(bucket_cell::layout::FastWal {
                     fsync,
                     active: Some(bucket_cell::layout::ActiveWal {
                         epoch: writer.epoch(),
                         bucket: cfg.bucket_url.clone(),
+                        shared,
                     }),
                 })
             }
@@ -2992,27 +3010,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 target_fast_wal.clone(),
             )
             .await?;
-            let sweep_bucket = old_bucket.clone();
-            let sweep_keys = writer.keys().clone();
-            let head_epoch = writer.epoch();
-            let active_wal_epoch =
-                target_fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).map(|a| a.epoch);
-            (self.spawn)(
-                async move {
-                    if let Err(err) = crate::fast_wal::sweep_superseded(
-                        &sweep_bucket,
-                        cell,
-                        head_epoch,
-                        active_wal_epoch,
-                        &sweep_keys,
-                    )
-                    .await
-                    {
-                        log::warn!("cladefs: sweeping superseded fast WAL for {cell}: {err}");
+            if active.shared.is_none() {
+                let sweep_bucket = old_bucket.clone();
+                let sweep_keys = writer.keys().clone();
+                let head_epoch = writer.epoch();
+                let active_wal_epoch =
+                    target_fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).map(|a| a.epoch);
+                (self.spawn)(
+                    async move {
+                        if let Err(err) = crate::fast_wal::sweep_superseded(
+                            &sweep_bucket,
+                            cell,
+                            head_epoch,
+                            active_wal_epoch,
+                            &sweep_keys,
+                        )
+                        .await
+                        {
+                            log::warn!("cladefs: sweeping superseded fast WAL for {cell}: {err}");
+                        }
                     }
-                }
-                .boxed(),
-            );
+                    .boxed(),
+                );
+            }
         } else if taken_head.fast_wal != target_fast_wal {
             if target_fast_wal.is_some() && recovering.has_wal() {
                 return Err(Failure::msg(
@@ -3045,7 +3065,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
         self.took(&writer, placement, &head_now);
-        if target_fast_wal.is_some() {
+        if let Some(ref fw) = target_fast_wal {
             let cfg =
                 self.options.fast_wal_config.as_ref().expect("fast WAL config checked before take");
             let initial_epoch = writer.state().last_commit.map_or(0, epoch_of);
@@ -3057,40 +3077,89 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
             });
             let hot_budget = self.host.as_ref().map(|h| Arc::clone(&h.hot_budget));
-            let sink = crate::fast_wal::FastWalSink::new(
-                cfg.bucket_url.clone(),
-                initial_epoch,
-                self.changed.clone(),
-                urge_cold,
-                hot_budget,
-            );
-            self.cell().fast_wal_to(sink.clone());
-            assert!(
-                self.fast_wal_sink.set(sink.clone()).is_ok(),
-                "an uploader opens its cell once"
-            );
-            let fw_writer = crate::fast_wal::FastWalWriter::new(
-                writer.clone(),
-                cfg.bucket.clone(),
-                sink,
-                cfg.max_writer_appends,
-                cfg.max_segment_bytes,
-                self.clock.clone(),
-            );
-            let (done_tx, done_rx) = futures::channel::oneshot::channel();
-            *self.fast_wal_done.lock().unwrap() = Some(done_rx);
-            let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
-            (self.spawn)(
-                ChildGuard {
-                    future: async move {
-                        fw_writer.run().await;
-                        drop(done_tx);
+            if let Some(shared_coords) = fw.active.as_ref().and_then(|a| a.shared)
+                && let Some(hub) = cfg.shared.as_ref()
+            {
+                let sink = crate::fast_wal::FastWalSink::new_with_wake(
+                    cfg.bucket_url.clone(),
+                    initial_epoch,
+                    self.changed.clone(),
+                    urge_cold,
+                    hot_budget,
+                    hub.wake_handle(),
+                );
+                self.cell().fast_wal_to(sink.clone());
+                assert!(
+                    self.fast_wal_sink.set(sink.clone()).is_ok(),
+                    "an uploader opens its cell once"
+                );
+                let reg = hub.register_cell(
+                    cell,
+                    writer.epoch(),
+                    shared_coords.stream_epoch,
+                    writer.keys().clone(),
+                    sink.clone(),
+                    Arc::new(crate::fast_wal_shared::WriterLargeUploader(writer.clone())),
+                );
+                let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                *self.fast_wal_done.lock().unwrap() = Some(done_rx);
+                let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
+                let changed = self.changed.clone();
+                (self.spawn)(
+                    ChildGuard {
+                        future: async move {
+                            // Keep cell registered until `sink.stop()` fires on uploader shutdown.
+                            loop {
+                                let listener = changed.listen();
+                                if sink.state.lock().unwrap().stopped {
+                                    break;
+                                }
+                                listener.await;
+                            }
+                            drop(reg);
+                            drop(done_tx);
+                        }
+                        .boxed(),
+                        _running: child_token,
                     }
                     .boxed(),
-                    _running: child_token,
-                }
-                .boxed(),
-            );
+                );
+            } else {
+                let sink = crate::fast_wal::FastWalSink::new(
+                    cfg.bucket_url.clone(),
+                    initial_epoch,
+                    self.changed.clone(),
+                    urge_cold,
+                    hot_budget,
+                );
+                self.cell().fast_wal_to(sink.clone());
+                assert!(
+                    self.fast_wal_sink.set(sink.clone()).is_ok(),
+                    "an uploader opens its cell once"
+                );
+                let fw_writer = crate::fast_wal::FastWalWriter::new(
+                    writer.clone(),
+                    cfg.bucket.clone(),
+                    sink,
+                    cfg.max_writer_appends,
+                    cfg.max_segment_bytes,
+                    self.clock.clone(),
+                );
+                let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                *self.fast_wal_done.lock().unwrap() = Some(done_rx);
+                let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
+                (self.spawn)(
+                    ChildGuard {
+                        future: async move {
+                            fw_writer.run().await;
+                            drop(done_tx);
+                        }
+                        .boxed(),
+                        _running: child_token,
+                    }
+                    .boxed(),
+                );
+            }
         }
         Ok(Some(writer))
     }

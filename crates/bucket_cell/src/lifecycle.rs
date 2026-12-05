@@ -2457,7 +2457,7 @@ mod tests {
             let raw_v3 =
                 bucket::get(&*gated_bucket, &layout::head(gated_disk)).await.unwrap().unwrap();
             let fmt_v3 = u32::from_le_bytes(raw_v3.bytes[..4].try_into().unwrap());
-            assert_eq!(fmt_v3, layout::FORMAT.current, "storage=3 must write v37 Head");
+            assert_eq!(fmt_v3, layout::FORMAT_STORAGE_V3, "storage=3 must write v37 Head");
             let decoded_v3 = Head::decode(gated_disk, &raw_v3.bytes).unwrap();
             assert_eq!(decoded_v3.kind, Some(Kind::Disk));
             assert_eq!(decoded_v3.promoting, Some(0x778));

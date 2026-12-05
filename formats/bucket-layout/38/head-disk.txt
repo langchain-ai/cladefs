@@ -1,0 +1,23 @@
+Head {
+    format: 38,
+    owner: 119,
+    made: Root,
+    kind: Some(
+        Disk,
+    ),
+    keks: [],
+    shredded: false,
+    deks: [],
+    inherited: [],
+    epoch: 1,
+    holder: 257,
+    token: 3,
+    end: 0,
+    swaps: 0,
+    runs: [],
+    checkpoint: None,
+    versions: [],
+    replication: None,
+    fast_wal: None,
+    promoting: None,
+}

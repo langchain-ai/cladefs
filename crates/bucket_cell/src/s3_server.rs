@@ -314,6 +314,16 @@ impl S3Server {
         crate::object_bucket::reach(&url, self.options(), client).unwrap().objects
     }
 
+    /// Opens an [`crate::object_bucket::ObjectBucket`] pointed at `s3://cladefs/{prefix}` on this
+    /// in-memory S3 server, with full `AppendObject` (`x-amz-write-offset-bytes`) support.
+    pub fn bucket(&self, prefix: &str) -> Arc<crate::object_bucket::ObjectBucket> {
+        let url = format!("s3://{BUCKET}/{prefix}");
+        let client = &crate::client::Client::DEFAULT;
+        Arc::new(crate::object_bucket::ObjectBucket::reached(
+            crate::object_bucket::reach(&url, self.options(), client).unwrap(),
+        ))
+    }
+
     /// The options of an S3 backend onto its bucket, `s3://cladefs/...`.
     pub fn options(&self) -> Vec<(String, String)> {
         [

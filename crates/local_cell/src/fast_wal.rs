@@ -52,10 +52,17 @@ use std::time::{Duration, Instant};
 use storage_device::ExtentId;
 
 /// Frozen fast WAL segment and tombstone format family (doc-28, doc-29, board 12297):
-/// 1: 80-byte segment header (`CFWAL001`), authenticated `CFWR` writer records (`Batch`, `Rolled`),
-/// domain-separated `CFWF` taker fence records, and 36-byte authenticated tombstones (`CFTF`
-/// empty-segment fence, `CFTR` rolled-reclaimed with `max_commit_epoch`, `CFTS` superseded-sweep).
-pub const FORMAT: formats::Format = formats::Format::new("fast wal", 1, 1);
+/// 1: 80-byte per-cell segment header (`CFWAL001`), authenticated `CFWR` writer records (`Batch`,
+/// `Rolled`), domain-separated `CFWF` taker fence records, and 36-byte authenticated tombstones
+/// (`CFTF` empty-segment fence, `CFTR` rolled-reclaimed with `max_commit_epoch`, `CFTS`
+/// superseded-sweep).
+/// 2 (`storage` v5): 40-byte host-shared multi-cell segment header (`CFWAL002`), per-cell DEK
+/// encrypted `CFWB` multi-cell batch records, `CFWS` rollover, `CFWX` taker fence, and 24-byte
+/// `CFTX`/`CFTT` tombstones.
+pub const FORMAT: formats::Format = formats::Format::new("fast wal", 1, 2);
+
+/// Format version written in v1 per-cell `CFWAL001` headers and tombstones.
+const FORMAT_V1: u32 = 1;
 
 /// Magic bytes starting every fast WAL segment header.
 pub const HEADER_MAGIC: [u8; 8] = *b"CFWAL001";
@@ -123,7 +130,7 @@ pub const MIN_LINGER: Duration = Duration::from_micros(250);
 pub const MAX_LINGER: Duration = Duration::from_millis(2);
 
 /// Maximum size of a single decoded fast WAL record payload (256 MiB).
-const MAX_RECORD_PAYLOAD: usize = 256 << 20;
+pub(crate) const MAX_RECORD_PAYLOAD: usize = 256 << 20;
 
 /// Maximum size of a cold recovery segment before cutting a new segment during takeover flush.
 const RECOVERY_SEGMENT_BYTES: usize = 32 << 20;
@@ -175,6 +182,10 @@ pub struct FastWalConfig {
     pub max_writer_appends: u32,
     /// Maximum bytes per WAL segment before rolling (defaults to [`DEFAULT_MAX_SEGMENT_BYTES`]).
     pub max_segment_bytes: u64,
+    /// Optional host-shared multi-cell fast WAL hub (`storage` v5, `fast wal` v2). When set and
+    /// the cell's bucket ratchet is `storage >= 5`, commits multiplex through this hub instead of
+    /// writing a per-cell fast WAL stream.
+    pub shared: Option<Arc<crate::fast_wal_shared::SharedFastWalHub>>,
 }
 
 impl std::fmt::Debug for FastWalConfig {
@@ -183,6 +194,7 @@ impl std::fmt::Debug for FastWalConfig {
             .field("bucket_url", &self.bucket_url)
             .field("max_writer_appends", &self.max_writer_appends)
             .field("max_segment_bytes", &self.max_segment_bytes)
+            .field("shared", &self.shared.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -196,7 +208,14 @@ impl FastWalConfig {
             opener,
             max_writer_appends: DEFAULT_MAX_WRITER_APPENDS,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            shared: None,
         }
+    }
+
+    /// Attaches a host-shared multi-cell fast WAL hub (`storage` v5) to this configuration.
+    pub fn with_shared(mut self, shared: Arc<crate::fast_wal_shared::SharedFastWalHub>) -> Self {
+        self.shared = Some(shared);
+        self
     }
 }
 
@@ -235,7 +254,7 @@ impl StagedLargeData {
         }
     }
 
-    fn into_body(self) -> bucket_cell::writer::Body {
+    pub(crate) fn into_body(self) -> bucket_cell::writer::Body {
         match self {
             Self::Bytes(bytes) => bucket_cell::writer::Body::from(bytes),
             Self::Deferred(body) => body,
@@ -268,7 +287,7 @@ pub struct StagedCommit {
 }
 
 impl StagedCommit {
-    fn estimated_wal_bytes(&self) -> usize {
+    pub(crate) fn estimated_wal_bytes(&self) -> usize {
         let inline: usize = self.inline_extents.iter().map(|(_, b)| b.len() + 24).sum();
         let large = self.large_extents.len() * 32;
         let frees = self.frees.len() * 16;
@@ -283,7 +302,7 @@ impl StagedCommit {
         self.estimated_wal_bytes().saturating_add(large) as u64
     }
 
-    fn into_wire_commit(self) -> FastWalCommit {
+    pub(crate) fn into_wire_commit(self) -> FastWalCommit {
         FastWalCommit {
             epoch: self.epoch,
             tag: self.tag,
@@ -353,9 +372,9 @@ mod wire {
     #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
     use super::{
-        EMPTY_FENCE_MAGIC, FENCE_MAGIC, FORMAT, HEADER_LEN, HEADER_MAGIC, MAX_RECORD_PAYLOAD,
-        RECORD_MAGIC, ROLLED_TOMBSTONE_MAGIC, SWEPT_TOMBSTONE_MAGIC, TOMBSTONE_LEN, Tombstone,
-        WalHeader, WalRecord,
+        EMPTY_FENCE_MAGIC, FENCE_MAGIC, FORMAT, FORMAT_V1, HEADER_LEN, HEADER_MAGIC,
+        MAX_RECORD_PAYLOAD, RECORD_MAGIC, ROLLED_TOMBSTONE_MAGIC, SWEPT_TOMBSTONE_MAGIC,
+        TOMBSTONE_LEN, Tombstone, WalHeader, WalRecord,
     };
     use crate::untrusted::Cursor;
     use bincode::Options as _;
@@ -368,7 +387,7 @@ mod wire {
     pub(super) fn encode_header(header: &WalHeader) -> [u8; HEADER_LEN] {
         let mut out = Vec::with_capacity(HEADER_LEN);
         out.extend_from_slice(&HEADER_MAGIC);
-        out.extend_from_slice(&FORMAT.current.to_le_bytes());
+        out.extend_from_slice(&FORMAT_V1.to_le_bytes());
         out.extend_from_slice(&header.key_generation.to_le_bytes());
         out.extend_from_slice(&header.cell.tenant.to_le_bytes());
         out.extend_from_slice(&header.cell.id.to_le_bytes());
@@ -442,7 +461,7 @@ mod wire {
     ) -> Result<[u8; TOMBSTONE_LEN], Error> {
         let (_, key_id) = keys.try_encrypting()?;
         let (magic, value) = tombstone_parts(tombstone);
-        let version = FORMAT.current;
+        let version = FORMAT_V1;
         let aead =
             derive_tombstone_aead(cell, epoch, segment, keys, key_id.generation, magic, value)?;
         let aad = tombstone_aad(magic, version, key_id.generation, cell, epoch, segment, value);
@@ -480,6 +499,11 @@ mod wire {
         FORMAT
             .check(version)
             .map_err(|err| Error::Corrupt(format!("fast WAL tombstone: {err}")))?;
+        if version != FORMAT_V1 {
+            return Err(Error::Corrupt(format!(
+                "fast WAL v1 tombstone version {version}, expected {FORMAT_V1}"
+            )));
+        }
         let key_generation =
             cursor.u32().ok_or_else(|| Error::Corrupt("fast WAL tombstone key_gen".into()))?;
         let value =
@@ -688,6 +712,11 @@ mod wire {
         }
         let version = hdr.u32().ok_or_else(|| Error::Corrupt("fast WAL version".into()))?;
         FORMAT.check(version).map_err(|err| Error::Corrupt(format!("fast WAL header: {err}")))?;
+        if version != FORMAT_V1 {
+            return Err(Error::Corrupt(format!(
+                "fast WAL v1 header version {version}, expected {FORMAT_V1}"
+            )));
+        }
         let key_generation = hdr.u32().ok_or_else(|| Error::Corrupt("fast WAL key_gen".into()))?;
         let tenant = hdr.u64().ok_or_else(|| Error::Corrupt("fast WAL tenant".into()))?;
         let id = hdr.u64().ok_or_else(|| Error::Corrupt("fast WAL cell id".into()))?;
@@ -858,23 +887,24 @@ impl AdaptiveBatcher {
     }
 }
 
-struct SinkState {
-    queue: VecDeque<(StagedCommit, Holding)>,
-    queued_bytes: usize,
-    failed: Option<Failure>,
-    stopped: bool,
+pub(crate) struct SinkState {
+    pub(crate) queue: VecDeque<(StagedCommit, Holding)>,
+    pub(crate) queued_bytes: usize,
+    pub(crate) failed: Option<Failure>,
+    pub(crate) stopped: bool,
 }
 
 /// Shared handle connecting `LocalCell::flush_locked` (producer), `Uploader::fast_wal` (waiter),
-/// `Shared::acknowledge_pending` (head-ack notifier), and the background [`FastWalWriter`] task.
+/// `Shared::acknowledge_pending` (head-ack notifier), and the background [`FastWalWriter`] or
+/// host-shared [`crate::fast_wal_shared::SharedFastWalHub`] task.
 pub struct FastWalSink {
     bucket_url: String,
     durable: AtomicU64,
-    head_acked: AtomicU64,
+    pub(crate) head_acked: AtomicU64,
     degraded: AtomicBool,
-    state: Mutex<SinkState>,
-    /// Wakes the background fast WAL writer task.
-    wake_writer: tokio::sync::Notify,
+    pub(crate) state: Mutex<SinkState>,
+    /// Wakes the background fast WAL writer (per-cell or host-shared hub).
+    wake_writer: Arc<tokio::sync::Notify>,
     /// Shared with `upload::Shared::changed` so `Uploader::fast_wal` waiters wake immediately.
     changed: Arc<Event>,
     /// Urges the cold uploader when the fast bucket is degraded.
@@ -893,6 +923,24 @@ impl FastWalSink {
         urge_cold: Arc<dyn Fn() + Send + Sync>,
         hot_budget: Option<Arc<HotBudget>>,
     ) -> Arc<Self> {
+        Self::new_with_wake(
+            bucket_url,
+            initial_epoch,
+            changed,
+            urge_cold,
+            hot_budget,
+            Arc::new(tokio::sync::Notify::new()),
+        )
+    }
+
+    pub(crate) fn new_with_wake(
+        bucket_url: String,
+        initial_epoch: u64,
+        changed: Arc<Event>,
+        urge_cold: Arc<dyn Fn() + Send + Sync>,
+        hot_budget: Option<Arc<HotBudget>>,
+        wake_writer: Arc<tokio::sync::Notify>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             bucket_url,
             durable: AtomicU64::new(initial_epoch),
@@ -904,7 +952,7 @@ impl FastWalSink {
                 failed: None,
                 stopped: false,
             }),
-            wake_writer: tokio::sync::Notify::new(),
+            wake_writer,
             changed,
             urge_cold,
             hot_budget,
@@ -1016,12 +1064,12 @@ impl FastWalSink {
         self.changed.notify(usize::MAX);
     }
 
-    fn mark_durable(&self, epoch: u64) {
+    pub(crate) fn mark_durable(&self, epoch: u64) {
         self.durable.fetch_max(epoch, Ordering::AcqRel);
         self.changed.notify(usize::MAX);
     }
 
-    fn set_degraded(&self, degraded: bool) {
+    pub(crate) fn set_degraded(&self, degraded: bool) {
         let prev = self.degraded.swap(degraded, Ordering::AcqRel);
         if degraded && !prev {
             log::warn!(
@@ -1662,7 +1710,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
 
 /// Uploads `uploads`, large own-extents framed under their keys, to the cold bucket by `writer`,
 /// reading each lazily under `writer`'s upload [`Budget`] (board 14444).
-async fn put_large<C: Bucket>(
+pub(crate) async fn put_large<C: Bucket>(
     writer: &Arc<Writer<C>>,
     uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
 ) -> Result<(), Failure> {
@@ -1708,7 +1756,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     let mut last_uploaded_seg: Option<u64> = None;
     let mut last_seen_epoch = writer.state().last_commit.map_or(0, epoch_of);
     let mut recovered_count = 0usize;
-    let mut seg = 0u64;
+    let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
     // The segment and length at which a fence was last refused, and how many times in a row: a
     // refusal there with nobody appending meanwhile is a write in progress (S3's 409), which ends,
     // or the segment at its appends' limit, which lasts; refused `FENCE_REFUSALS` times, backing off
@@ -1719,7 +1767,10 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     }
 
     loop {
-        let key = layout::wal(cell, old_epoch, seg);
+        let key = match old_active.shared {
+            Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
+            None => layout::wal(cell, old_epoch, seg),
+        };
         // Check object existence and size BEFORE downloading so an oversized object cannot
         // exhaust daemon memory (Hotbed review 118), and charge the download to the host budget.
         let head_meta = bucket::head(&**fast_bucket, &key).await?;
@@ -1738,134 +1789,240 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 (bucket::get(&**fast_bucket, &key).await?, Some(slot))
             }
         };
-        let (seg_commits, done) = match obj_opt {
-            None if !rules().wal_fences => (Vec::new(), true),
-            None => {
-                // Segment does not exist yet: fence it at offset 0 with an authenticated 36-byte
-                // empty-segment fence tombstone (`CFTF`). If the old writer raced and created it,
-                // re-read this segment.
-                let tomb = wire::encode_tombstone(
-                    cell,
-                    old_epoch,
-                    seg,
-                    keys,
-                    Tombstone::EmptyFence { by_epoch: new_epoch },
-                )?;
-                match bucket::append(&**fast_bucket, &key, 0, Bytes::from(tomb.to_vec())).await? {
-                    Appended::Appended(_) => (Vec::new(), true),
-                    Appended::Precondition => continue,
-                }
-            }
-            Some(obj) if obj.bytes.len() == TOMBSTONE_LEN => {
-                // Authenticate every tombstone before acting on it (board 12299).
-                match wire::decode_tombstone(&obj.bytes, cell, old_epoch, seg, keys)? {
-                    Tombstone::EmptyFence { by_epoch } => {
-                        if by_epoch <= old_epoch {
-                            return Err(bucket_cell::Error::Corrupt(format!(
-                                "fast WAL empty fence tombstone on {key} has invalid epoch \
-                                 {by_epoch} (old={old_epoch}, new={new_epoch})"
-                            ))
-                            .into());
-                        }
-                        if by_epoch > new_epoch {
-                            // A strictly newer opener already took ownership of the cell and
-                            // fenced `old_epoch`'s WAL segment while we were racing to recover
-                            // (board 16016).
-                            return Err(bucket_cell::Error::Fenced.into());
-                        }
-                        (Vec::new(), true)
-                    }
-                    Tombstone::Rolled { max_commit_epoch } => {
-                        if max_commit_epoch > last_seen_epoch {
-                            return Err(bucket_cell::Error::Corrupt(format!(
-                                "fast WAL rolled tombstone on {key} covers commit epoch \
-                                 {max_commit_epoch}, past recovered epoch {last_seen_epoch}"
-                            ))
-                            .into());
-                        }
-                        if !rules().wal_fence_follows_roll {
-                            (Vec::new(), true)
-                        } else {
-                            seg += 1;
-                            continue;
-                        }
-                    }
-                    Tombstone::Swept { head_epoch } => {
-                        if head_epoch > new_epoch {
-                            // A strictly newer opener already recovered `old_epoch`, switched
-                            // `head.fast_wal.active` away from it, and swept this segment
-                            // (board 16016).
-                            return Err(bucket_cell::Error::Fenced.into());
-                        }
-                        return Err(bucket_cell::Error::Corrupt(format!(
-                            "fast WAL active segment {key} holds superseded sweep tombstone \
-                             (head_epoch={head_epoch})"
-                        ))
-                        .into());
+        let (seg_commits, done) = if let Some(shared) = old_active.shared {
+            use crate::fast_wal_shared::{SHARED_TOMBSTONE_LEN, SharedTombstone, wire as swire};
+            match obj_opt {
+                None if !rules().wal_fences => (Vec::new(), true),
+                None => {
+                    let tomb = swire::encode_shared_tombstone(SharedTombstone::EmptyFence {
+                        host_incarnation: shared.host_incarnation,
+                        by_epoch: new_epoch,
+                    });
+                    match bucket::append(&**fast_bucket, &key, 0, Bytes::from(tomb.to_vec()))
+                        .await?
+                    {
+                        Appended::Appended(_) => (Vec::new(), true),
+                        Appended::Precondition => continue,
                     }
                 }
+                Some(obj) if obj.bytes.len() == SHARED_TOMBSTONE_LEN => {
+                    match swire::decode_shared_tombstone(&obj.bytes, shared.host_incarnation, seg)?
+                    {
+                        SharedTombstone::EmptyFence { .. } => (Vec::new(), true),
+                        SharedTombstone::Rolled { .. } => {
+                            if !rules().wal_fence_follows_roll {
+                                (Vec::new(), true)
+                            } else {
+                                seg = seg.checked_add(1).ok_or_else(|| {
+                                    bucket_cell::Error::Corrupt(
+                                        "shared fast WAL segment counter overflow".into(),
+                                    )
+                                })?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Some(obj) => {
+                    let decoded = swire::decode_shared_segment(
+                        &obj.bytes,
+                        shared.host_incarnation,
+                        shared.stream_epoch,
+                        seg,
+                        cell,
+                        old_epoch,
+                        keys,
+                    )?;
+                    if decoded.ended_by_fence || !rules().wal_fences {
+                        (decoded.commits, true)
+                    } else if decoded.ended_by_roll {
+                        (decoded.commits, !rules().wal_fence_follows_roll)
+                    } else {
+                        let rec_offset = obj.bytes.len() as u64;
+                        let fence_bytes = swire::encode_shared_fence(
+                            &decoded.header,
+                            rec_offset,
+                            cell,
+                            new_epoch,
+                            keys,
+                        )?;
+                        match bucket::append(
+                            &**fast_bucket,
+                            &key,
+                            rec_offset,
+                            Bytes::from(fence_bytes),
+                        )
+                        .await?
+                        {
+                            Appended::Appended(_) => {
+                                bucket_cell::buggify::probe("fast_wal_fenced");
+                                (decoded.commits, true)
+                            }
+                            Appended::Precondition => {
+                                let times = match refused {
+                                    Some((at, end, times)) if (at, end) == (seg, rec_offset) => {
+                                        times + 1
+                                    }
+                                    _ => 1,
+                                };
+                                if times >= FENCE_REFUSALS {
+                                    return Err(Failure::msg(format!(
+                                        "shared fast WAL segment {key} refused a fence at its \
+                                         end, {rec_offset}, {times} times, nobody appending: its \
+                                         appends' limit reached, it can be fenced never"
+                                    )));
+                                }
+                                refused = Some((seg, rec_offset, times));
+                                fast_bucket.pause(times).await;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
-            Some(obj) => {
-                let (header, header_bytes, records) =
-                    wire::decode_segment(&obj.bytes, cell, old_epoch, seg, keys)?;
-                let mut seg_commits = Vec::new();
-                let mut ended_by_roll = false;
-                let mut ended_by_fence = false;
-                for (_, rec) in records {
-                    match rec {
-                        WalRecord::Batch(commits) => seg_commits.extend(commits),
-                        WalRecord::Rolled => ended_by_roll = true,
-                        WalRecord::Fence { by_epoch } => {
+        } else {
+            match obj_opt {
+                None if !rules().wal_fences => (Vec::new(), true),
+                None => {
+                    // Segment does not exist yet: fence it at offset 0 with an authenticated
+                    // 36-byte empty-segment fence tombstone (`CFTF`). If the old writer raced and
+                    // created it, re-read this segment.
+                    let tomb = wire::encode_tombstone(
+                        cell,
+                        old_epoch,
+                        seg,
+                        keys,
+                        Tombstone::EmptyFence { by_epoch: new_epoch },
+                    )?;
+                    match bucket::append(&**fast_bucket, &key, 0, Bytes::from(tomb.to_vec()))
+                        .await?
+                    {
+                        Appended::Appended(_) => (Vec::new(), true),
+                        Appended::Precondition => continue,
+                    }
+                }
+                Some(obj) if obj.bytes.len() == TOMBSTONE_LEN => {
+                    // Authenticate every tombstone before acting on it (board 12299).
+                    match wire::decode_tombstone(&obj.bytes, cell, old_epoch, seg, keys)? {
+                        Tombstone::EmptyFence { by_epoch } => {
                             if by_epoch <= old_epoch {
                                 return Err(bucket_cell::Error::Corrupt(format!(
-                                    "fast WAL fence record on {key} has invalid epoch \
+                                    "fast WAL empty fence tombstone on {key} has invalid epoch \
                                      {by_epoch} (old={old_epoch}, new={new_epoch})"
                                 ))
                                 .into());
                             }
                             if by_epoch > new_epoch {
+                                // A strictly newer opener already took ownership of the cell and
+                                // fenced `old_epoch`'s WAL segment while we were racing to recover
+                                // (board 16016).
                                 return Err(bucket_cell::Error::Fenced.into());
                             }
-                            ended_by_fence = true;
+                            (Vec::new(), true)
+                        }
+                        Tombstone::Rolled { max_commit_epoch } => {
+                            if max_commit_epoch > last_seen_epoch {
+                                return Err(bucket_cell::Error::Corrupt(format!(
+                                    "fast WAL rolled tombstone on {key} covers commit epoch \
+                                     {max_commit_epoch}, past recovered epoch {last_seen_epoch}"
+                                ))
+                                .into());
+                            }
+                            if !rules().wal_fence_follows_roll {
+                                (Vec::new(), true)
+                            } else {
+                                seg += 1;
+                                continue;
+                            }
+                        }
+                        Tombstone::Swept { head_epoch } => {
+                            if head_epoch > new_epoch {
+                                // A strictly newer opener already recovered `old_epoch`, switched
+                                // `head.fast_wal.active` away from it, and swept this segment
+                                // (board 16016).
+                                return Err(bucket_cell::Error::Fenced.into());
+                            }
+                            return Err(bucket_cell::Error::Corrupt(format!(
+                                "fast WAL active segment {key} holds superseded sweep tombstone \
+                                 (head_epoch={head_epoch})"
+                            ))
+                            .into());
                         }
                     }
                 }
-                if ended_by_fence || !rules().wal_fences {
-                    (seg_commits, true)
-                } else if ended_by_roll {
-                    (seg_commits, !rules().wal_fence_follows_roll)
-                } else {
-                    // Segment is still open: append domain-separated authenticated `CFWF` fence
-                    // record at exact end offset (zero nonce reuse with concurrent writer).
-                    let rec_offset = obj.bytes.len() as u64;
-                    let fence_bytes =
-                        wire::encode_fence(&header, &header_bytes, keys, rec_offset, new_epoch)?;
-                    match bucket::append(&**fast_bucket, &key, rec_offset, Bytes::from(fence_bytes))
-                        .await?
-                    {
-                        Appended::Appended(_) => {
-                            bucket_cell::buggify::probe("fast_wal_fenced");
-                            (seg_commits, true)
-                        }
-                        // Old writer appended another batch or `Rolled`, or a write of its is in
-                        // progress: re-read this segment.
-                        Appended::Precondition => {
-                            let times = match refused {
-                                Some((at, end, times)) if (at, end) == (seg, rec_offset) => {
-                                    times + 1
+                Some(obj) => {
+                    let (header, header_bytes, records) =
+                        wire::decode_segment(&obj.bytes, cell, old_epoch, seg, keys)?;
+                    let mut seg_commits = Vec::new();
+                    let mut ended_by_roll = false;
+                    let mut ended_by_fence = false;
+                    for (_, rec) in records {
+                        match rec {
+                            WalRecord::Batch(commits) => seg_commits.extend(commits),
+                            WalRecord::Rolled => ended_by_roll = true,
+                            WalRecord::Fence { by_epoch } => {
+                                if by_epoch <= old_epoch {
+                                    return Err(bucket_cell::Error::Corrupt(format!(
+                                        "fast WAL fence record on {key} has invalid epoch \
+                                         {by_epoch} (old={old_epoch}, new={new_epoch})"
+                                    ))
+                                    .into());
                                 }
-                                _ => 1,
-                            };
-                            if times >= FENCE_REFUSALS {
-                                return Err(Failure::msg(format!(
-                                    "fast WAL segment {key} refused a fence at its end, \
-                                     {rec_offset}, {times} times, nobody appending: its appends' \
-                                     limit reached, it can be fenced never"
-                                )));
+                                if by_epoch > new_epoch {
+                                    return Err(bucket_cell::Error::Fenced.into());
+                                }
+                                ended_by_fence = true;
                             }
-                            refused = Some((seg, rec_offset, times));
-                            fast_bucket.pause(times).await;
-                            continue;
+                        }
+                    }
+                    if ended_by_fence || !rules().wal_fences {
+                        (seg_commits, true)
+                    } else if ended_by_roll {
+                        (seg_commits, !rules().wal_fence_follows_roll)
+                    } else {
+                        // Segment is still open: append domain-separated authenticated `CFWF`
+                        // fence record at exact end offset (zero nonce reuse with concurrent
+                        // writer).
+                        let rec_offset = obj.bytes.len() as u64;
+                        let fence_bytes = wire::encode_fence(
+                            &header,
+                            &header_bytes,
+                            keys,
+                            rec_offset,
+                            new_epoch,
+                        )?;
+                        match bucket::append(
+                            &**fast_bucket,
+                            &key,
+                            rec_offset,
+                            Bytes::from(fence_bytes),
+                        )
+                        .await?
+                        {
+                            Appended::Appended(_) => {
+                                bucket_cell::buggify::probe("fast_wal_fenced");
+                                (seg_commits, true)
+                            }
+                            // Old writer appended another batch or `Rolled`, or a write of its is in
+                            // progress: re-read this segment.
+                            Appended::Precondition => {
+                                let times = match refused {
+                                    Some((at, end, times)) if (at, end) == (seg, rec_offset) => {
+                                        times + 1
+                                    }
+                                    _ => 1,
+                                };
+                                if times >= FENCE_REFUSALS {
+                                    return Err(Failure::msg(format!(
+                                        "fast WAL segment {key} refused a fence at its end, \
+                                         {rec_offset}, {times} times, nobody appending: its \
+                                         appends' limit reached, it can be fenced never"
+                                    )));
+                                }
+                                refused = Some((seg, rec_offset, times));
+                                fast_bucket.pause(times).await;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2142,7 +2299,8 @@ mod tests {
 
             // Writer 1 takes cell and activates fast WAL.
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -2236,7 +2394,11 @@ mod tests {
             // Writer 2 fences and recovers epoch 1 across seg 0 (Rolled) and seg 1 (open).
             let target = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let recovered =
                 fence_and_recover(&w2, &cold, &fast, &active1, target.clone()).await.unwrap();
@@ -2297,7 +2459,8 @@ mod tests {
                 let cell = layout::test_cell(12);
                 lifecycle::create(&*cold, cell, 1).await.unwrap();
                 let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-                let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+                let active1 =
+                    ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
                 let fast_wal =
                     |active| Some(FastWal { fsync: Fsync::FastWal, active: Some(active) });
                 w1.activate_fast_wal(fast_wal(active1.clone())).await.unwrap();
@@ -2338,7 +2501,8 @@ mod tests {
 
                 // Writer 2 takes the cell, fences and recovers segment 0, and sweeps it.
                 let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
-                let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() };
+                let active2 =
+                    ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into(), shared: None };
                 let recovered =
                     fence_and_recover(&w2, &cold, &fast, &active1, fast_wal(active2)).await;
                 assert_eq!(recovered.unwrap(), 1);
@@ -2457,7 +2621,8 @@ mod tests {
                 let cell = layout::test_cell(13);
                 lifecycle::create(&*cold, cell, 1).await.unwrap();
                 let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-                let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+                let active1 =
+                    ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
                 let fast_wal =
                     |active| Some(FastWal { fsync: Fsync::FastWal, active: Some(active) });
                 w1.activate_fast_wal(fast_wal(active1.clone())).await.unwrap();
@@ -2493,7 +2658,8 @@ mod tests {
 
                 let fast = Arc::new(Conflicting { inner, refusals: AtomicU64::new(refusals) });
                 let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
-                let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() };
+                let active2 =
+                    ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into(), shared: None };
                 fence_and_recover(&w2, &cold, &fast, &active1, fast_wal(active2)).await
             })
         }
@@ -2825,7 +2991,8 @@ mod tests {
             let fast = memory_bucket();
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -2865,7 +3032,11 @@ mod tests {
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let recovered = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap();
             assert_eq!(recovered, 1);
@@ -3049,7 +3220,8 @@ mod tests {
             let cell = layout::test_cell(17);
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -3101,7 +3273,11 @@ mod tests {
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let recovered = fence_and_recover(&w2, &cold, &inner, &active1, target).await.unwrap();
             // Nothing past commit 1 is durable, nor recovered, as commit 1 is neither.
@@ -3177,7 +3353,8 @@ mod tests {
             let cell = layout::test_cell(17);
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -3245,7 +3422,11 @@ mod tests {
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let rec_err = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap_err();
             assert!(
@@ -3267,7 +3448,8 @@ mod tests {
             let cell = layout::test_cell(18);
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -3278,7 +3460,11 @@ mod tests {
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let wal_key = layout::wal(cell, w1.epoch(), 0);
 
@@ -3338,7 +3524,8 @@ mod tests {
             lifecycle::create(cold.as_ref(), cell, 0).await.unwrap();
 
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 =
+                ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -3352,7 +3539,11 @@ mod tests {
 
             let target2 = Some(FastWal {
                 fsync: Fsync::FastWal,
-                active: Some(ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() }),
+                active: Some(ActiveWal {
+                    epoch: w2.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
             });
             let wal_key = layout::wal(cell, w1.epoch(), 0);
 
@@ -3932,6 +4123,49 @@ mod tests {
             .unwrap()
             .to_vec();
 
+            // v2 host-shared multi-cell fast WAL cases.
+            use crate::fast_wal_shared::{SharedTombstone, SharedWalHeader, wire as swire};
+            let shdr =
+                SharedWalHeader { host_incarnation: 0x42, stream_epoch: 1, segment: GOLDEN_SEG };
+            let shdr_bytes = swire::encode_shared_header(&shdr).to_vec();
+            let batch_commits = match golden_batch() {
+                WalRecord::Batch(c) => c,
+                _ => unreachable!(),
+            };
+            let sbatch = swire::encode_shared_batch(
+                &shdr,
+                0,
+                &[swire::SharedBatchInput {
+                    cell: GOLDEN_CELL,
+                    cell_epoch: GOLDEN_EPOCH,
+                    keys: &ring,
+                    salt: GOLDEN_SALT,
+                    commits: &batch_commits,
+                }],
+            )
+            .unwrap();
+            let srolled = swire::encode_shared_rolled(&shdr).unwrap();
+            let mut sseg_rolled = sbatch.clone();
+            sseg_rolled.extend_from_slice(&srolled);
+
+            let sfence_off = sbatch.len() as u64;
+            let sfence =
+                swire::encode_shared_fence(&shdr, sfence_off, GOLDEN_CELL, GOLDEN_EPOCH + 1, &ring)
+                    .unwrap();
+            let mut sseg_fenced = sbatch;
+            sseg_fenced.extend_from_slice(&sfence);
+
+            let stomb_empty = swire::encode_shared_tombstone(SharedTombstone::EmptyFence {
+                host_incarnation: shdr.host_incarnation,
+                by_epoch: GOLDEN_EPOCH + 1,
+            })
+            .to_vec();
+            let stomb_rolled = swire::encode_shared_tombstone(SharedTombstone::Rolled {
+                host_incarnation: shdr.host_incarnation,
+                segment: GOLDEN_SEG,
+            })
+            .to_vec();
+
             vec![
                 ("header", header_bytes.to_vec()),
                 ("segment-batch-rolled", seg_rolled),
@@ -3939,12 +4173,17 @@ mod tests {
                 ("tombstone-empty-fence", tomb_empty),
                 ("tombstone-rolled", tomb_rolled),
                 ("tombstone-swept", tomb_swept),
+                ("shared-header", shdr_bytes),
+                ("shared-segment-batch-rolled", sseg_rolled),
+                ("shared-segment-batch-fence", sseg_fenced),
+                ("shared-tombstone-empty-fence", stomb_empty),
+                ("shared-tombstone-rolled", stomb_rolled),
             ]
         }
 
         fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
             match version {
-                1 => Self::read_as(case, bytes),
+                1 | 2 => Self::read_as(case, bytes),
                 _ => Err(format!("no decoder of version {version}")),
             }
         }
@@ -3955,7 +4194,7 @@ mod tests {
 
         fn fingerprint(version: u32) -> Option<String> {
             match version {
-                1 => Some(
+                1 | 2 => Some(
                     [
                         format!("WalRecord = {}", WalRecord::fingerprint()),
                         format!("FastWalCommit = {}", FastWalCommit::fingerprint()),
@@ -3973,6 +4212,7 @@ mod tests {
         fn read_as(case: &str, bytes: &[u8]) -> Result<String, String> {
             let ring = golden_ring();
             let fmt = |res: Result<String, bucket_cell::Error>| res.map_err(|e| e.to_string());
+            use crate::fast_wal_shared::wire as swire;
             match case {
                 "header" => fmt(wire::decode_header(bytes, GOLDEN_CELL, GOLDEN_EPOCH, GOLDEN_SEG)
                     .map(|(h, _)| format!("{h:#?}"))),
@@ -3982,6 +4222,24 @@ mod tests {
                 }
                 "tombstone-empty-fence" | "tombstone-rolled" | "tombstone-swept" => {
                     fmt(wire::decode_tombstone(bytes, GOLDEN_CELL, GOLDEN_EPOCH, GOLDEN_SEG, &ring)
+                        .map(|t| format!("{t:#?}")))
+                }
+                "shared-header" => fmt(swire::decode_shared_header(bytes, 0x42, 1, GOLDEN_SEG)
+                    .map(|h| format!("{h:#?}"))),
+                "shared-segment-batch-rolled" | "shared-segment-batch-fence" => {
+                    fmt(swire::decode_shared_segment(
+                        bytes,
+                        0x42,
+                        1,
+                        GOLDEN_SEG,
+                        GOLDEN_CELL,
+                        GOLDEN_EPOCH,
+                        &ring,
+                    )
+                    .map(|d| format!("{d:#?}")))
+                }
+                "shared-tombstone-empty-fence" | "shared-tombstone-rolled" => {
+                    fmt(swire::decode_shared_tombstone(bytes, 0x42, GOLDEN_SEG)
                         .map(|t| format!("{t:#?}")))
                 }
                 _ => Err(format!("no case {case}")),
@@ -4011,7 +4269,7 @@ mod tests {
             let cell = layout::test_cell(21);
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal {
                 fsync: Fsync::FastWal,
                 active: Some(active1.clone()),
@@ -4086,7 +4344,7 @@ mod tests {
             assert!(writer.append_record(&tail_batch, epoch).await.unwrap());
 
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
-            let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() };
+            let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into(), shared: None };
             let target = Some(FastWal { fsync: Fsync::FastWal, active: Some(active2) });
             let recovered = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap();
             assert_eq!(recovered, 35);
@@ -4149,7 +4407,7 @@ mod tests {
                     .unwrap()
                     .uploading_within(upload_budget.clone()),
             );
-            let active = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            let active = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into(), shared: None };
             w1.activate_fast_wal(Some(FastWal { fsync: Fsync::FastWal, active: Some(active) }))
                 .await
                 .unwrap();

@@ -230,7 +230,22 @@ pub(super) async fn open_fast_wal(
         .await
         .map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?;
     let bucket = Arc::new(AnyBucket::new(bucket));
-    let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }));
+    let mut incarnation: u64 = rand::random();
+    if incarnation == 0 {
+        incarnation = 1;
+    }
+    let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
+    let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
+        incarnation,
+        url.clone(),
+        bucket.clone(),
+        local_cell::fast_wal::DEFAULT_MAX_WRITER_APPENDS,
+        local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
+        clock,
+    );
+    tokio::spawn(shared_driver.run());
+    let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
+        .with_shared(shared_hub);
     let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(slot.get_or_insert(Some((config, large_extent))).clone())
 }

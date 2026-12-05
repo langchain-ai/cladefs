@@ -216,7 +216,11 @@ fn head_fast_wal() -> Head {
         runs: vec![(0, 1), (1, 3)],
         fast_wal: Some(FastWal {
             fsync: Fsync::FastWal,
-            active: Some(ActiveWal { epoch: 3, bucket: "s3://cladefs-wal--use1-az4--x-s3".into() }),
+            active: Some(ActiveWal {
+                epoch: 3,
+                bucket: "s3://cladefs-wal--use1-az4--x-s3".into(),
+                shared: None,
+            }),
         }),
         ..Head::default()
     }
@@ -313,8 +317,95 @@ fn v36_heads_convert_and_disk_kind_is_gated_until_storage_v3() {
     }
 
     let (fmt3, bytes3) = disk_head.encode_for_storage(layout::STORAGE_DISK_KIND).unwrap();
-    assert_eq!(fmt3, FORMAT.current);
-    assert_eq!(Head::decode(CELL, &bytes3).unwrap(), disk_head);
+    assert_eq!(fmt3, layout::FORMAT_STORAGE_V3);
+    assert_eq!(
+        Head::decode(CELL, &bytes3).unwrap(),
+        Head { format: layout::FORMAT_STORAGE_V3, ..disk_head }
+    );
+}
+
+fn head_shared_fast_wal() -> Head {
+    Head {
+        format: FORMAT.current,
+        owner: 0x99,
+        made: Made::Root,
+        kind: Some(CellKind::Disk),
+        epoch: 4,
+        holder: 0x55,
+        token: 5,
+        end: 2,
+        swaps: 6,
+        runs: vec![(0, 1), (1, 4)],
+        fast_wal: Some(FastWal {
+            fsync: Fsync::FastWal,
+            active: Some(ActiveWal {
+                epoch: 4,
+                bucket: "s3://cladefs-wal--use1-az4--x-s3".into(),
+                shared: Some(layout::SharedWal {
+                    host_incarnation: 0x42,
+                    stream_epoch: 3,
+                    start_seg: 7,
+                }),
+            }),
+        }),
+        ..Head::default()
+    }
+}
+
+/// Checks format 37 heads convert cleanly into format 38 heads (`shared: None`), enforces
+/// `Head::encode_for_storage` gating for `ActiveWal::shared` until `storage` v5, and rejects
+/// illegal `SharedWal` coordinate combinations at decode.
+#[test]
+fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 37);
+    for (name, bytes) in cases {
+        if name.starts_with("head-") {
+            let decoded = Head::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 37, "{name}");
+            if let Some(active) = decoded.fast_wal.and_then(|fw| fw.active) {
+                assert_eq!(active.shared, None, "{name}");
+            }
+        }
+    }
+
+    let shared_head = head_shared_fast_wal();
+    // Tampering a v38 shared-WAL head's format version down to v37 must fail decode.
+    let mut forged = layout::encode(&Head { format: 37, ..shared_head.clone() });
+    forged[..4].copy_from_slice(&37u32.to_le_bytes());
+    assert!(matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))));
+
+    // storage 1..=4 refuse `ActiveWal::shared`; storage=5 writes v38 cleanly.
+    for gated in 1u32..layout::STORAGE_SHARED_FAST_WAL {
+        assert!(
+            matches!(
+                shared_head.encode_for_storage(gated),
+                Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_SHARED_FAST_WAL,
+                    gated: g,
+                }) if g == gated
+            ),
+            "storage={gated} must refuse ActiveWal::shared"
+        );
+    }
+    let (fmt5, bytes5) = shared_head.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL).unwrap();
+    assert_eq!(fmt5, FORMAT.current);
+    assert_eq!(Head::decode(CELL, &bytes5).unwrap(), shared_head);
+
+    // Illegal SharedWal coordinates must be rejected at decode.
+    for bad in [
+        layout::SharedWal { host_incarnation: 0, stream_epoch: 1, start_seg: 0 },
+        layout::SharedWal { host_incarnation: 1, stream_epoch: 0, start_seg: 0 },
+        layout::SharedWal { host_incarnation: 1, stream_epoch: 1, start_seg: u64::MAX },
+    ] {
+        let mut h = shared_head.clone();
+        h.fast_wal.as_mut().unwrap().active.as_mut().unwrap().shared = Some(bad);
+        let raw = layout::encode(&h);
+        assert!(
+            matches!(Head::decode(CELL, &raw), Err(crate::Error::Corrupt(_))),
+            "illegal shared WAL {bad:?} must be refused"
+        );
+    }
 }
 
 fn head_disk() -> Head {
@@ -491,6 +582,7 @@ impl formats::golden::Family for BucketLayout {
             ("head-forking", layout::encode(&head_forking())),
             ("head-clone", layout::encode(&head_clone())),
             ("head-fast-wal", layout::encode(&head_fast_wal())),
+            ("head-shared-fast-wal", layout::encode(&head_shared_fast_wal())),
             ("head-promoting", layout::encode(&head_promoting())),
             ("head-disk", layout::encode(&head_disk())),
             ("collector-lease", layout::encode(&collector_lease())),
@@ -588,20 +680,26 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(36)),
             },
-            37 => Self::read_as(case, bytes, Some(37)).map(|rendered| {
-                // `formats/bucket-layout/37/head-*.txt` was frozen when discriminant 0's Rust
-                // variant was named `Kind::Fxfs` (before renaming it to `Kind::RemovedFxfs`;
-                // bincode encodes discriminant 0 identically). Normalize only the `kind` field's
-                // rendered variant name when checking the immutable v37 `.txt` snapshots.
-                if case.starts_with("head-") {
-                    rendered.replace(
+            37 => match case {
+                "head-root" | "head-forking" | "head-clone" | "head-fast-wal"
+                | "head-promoting" | "head-disk" => {
+                    let head: layout::v37::Head =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if head.format != 37 {
+                        return Err(format!("expected format 37 head, got {}", head.format));
+                    }
+                    // `formats/bucket-layout/37/head-*.txt` was frozen when discriminant 0's Rust
+                    // variant was named `Kind::Fxfs` (before renaming it to `Kind::RemovedFxfs`;
+                    // bincode encodes discriminant 0 identically). Normalize only the `kind` field's
+                    // rendered variant name when checking the immutable v37 `.txt` snapshots.
+                    Ok(format!("{head:#?}").replace(
                         "    kind: Some(\n        RemovedFxfs,\n    ),\n",
                         "    kind: Some(\n        Fxfs,\n    ),\n",
-                    )
-                } else {
-                    rendered
+                    ))
                 }
-            }),
+                _ => Self::read_as(case, bytes, Some(37)),
+            },
+            38 => Self::read_as(case, bytes, Some(38)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -616,12 +714,13 @@ impl formats::golden::Family for BucketLayout {
             32..=34 => layout::v32::Head::fingerprint(),
             35 => layout::v35::Head::fingerprint(),
             36 => layout::v36::Head::fingerprint(),
-            37 => Head::fingerprint(),
+            37 => layout::v37::Head::fingerprint(),
+            38 => Head::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=37 => Mirror::fingerprint(),
+            34..=38 => Mirror::fingerprint(),
             _ => return None,
         };
         Some(
@@ -651,7 +750,12 @@ impl BucketLayout {
     fn read_as(case: &str, bytes: &[u8], version: Option<u32>) -> Result<String, String> {
         let fmt = |res: Result<String, crate::Error>| res.map_err(|err| err.to_string());
         match case {
-            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting"
+            "head-root"
+            | "head-forking"
+            | "head-clone"
+            | "head-fast-wal"
+            | "head-shared-fast-wal"
+            | "head-promoting"
             | "head-disk" => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             "collector-lease" => {
                 fmt(CollectorLease::decode(CELL, bytes).map(|lease| format!("{lease:#?}")))

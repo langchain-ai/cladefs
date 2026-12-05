@@ -5936,6 +5936,7 @@ mod tests {
                         active: Some(layout::ActiveWal {
                             epoch: writer.epoch(),
                             bucket: "fast://zone1".to_owned(),
+                            shared: None,
                         }),
                     }))
                     .await
@@ -6085,6 +6086,7 @@ mod tests {
                     active: Some(layout::ActiveWal {
                         epoch: writer.epoch(),
                         bucket: "fast://zone1".to_owned(),
+                        shared: None,
                     }),
                 }))
                 .await
@@ -6533,6 +6535,7 @@ mod tests {
                     active: Some(layout::ActiveWal {
                         epoch: writer_b2.epoch(),
                         bucket: "fast://shared".to_owned(),
+                        shared: None,
                     }),
                 }))
                 .await

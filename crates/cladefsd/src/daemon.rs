@@ -713,6 +713,12 @@ impl Daemon {
 #[cfg(not(madsim))]
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Some(Some((cfg, _))) =
+            self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+            && let Some(hub) = cfg.shared
+        {
+            hub.stop();
+        }
         // Shut down the consolidated runtime without blocking if the last `Arc<Daemon>` drops
         // inside another Tokio runtime (e.g. an embedded async caller or `#[tokio::test]`, board
         // 15907), avoiding Tokio's "Cannot drop a runtime in a context where blocking is not
