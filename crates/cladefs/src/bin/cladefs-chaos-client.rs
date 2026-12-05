@@ -4273,9 +4273,9 @@ mod linux_main {
             Err(e) => return transient_reply(format!("spawn vm-session: {e}")),
         };
         let deadline = Instant::now() + timeout;
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         // Exited already: nothing to kill; answered as a timeout.
@@ -4294,7 +4294,7 @@ mod linux_main {
                     return transient_reply(format!("vm-session try_wait: {e}"));
                 }
             }
-        }
+        };
         let mut out = String::new();
         if let Some(mut stdout) = child.stdout.take() {
             // Its output cut short: no reply line in it, answered as such below.
@@ -4312,7 +4312,13 @@ mod linux_main {
         if is_fatal_message(&out) {
             return fatal_reply("extent_corrupt", format!("vm-session fatal output: {out}"));
         }
-        transient_reply("vm-session exited without JSON reply")
+        // A panic (Rust's exit code 101) is the client's bug: fatal, never a pass. Killed by a
+        // signal (a SIGBUS once its daemon is gone, as chaos makes it) or exited otherwise
+        // without a reply: transient, its status named.
+        if status.code() == Some(101) {
+            return harness_panic(format!("vm-session panicked: {status}"));
+        }
+        transient_reply(format!("vm-session exited without JSON reply: {status}"))
     }
 
     async fn serve_memory_with_retry(
@@ -4437,8 +4443,8 @@ mod linux_main {
             spawn_vm_session_child(spec, Duration::from_secs(5))
         })
         .await
-        // A child's panic answered as a failed reply, naming it.
-        .unwrap_or_else(|e| transient_reply(format!("eager_seed join: {e}")));
+        // A panic of its blocking task: a fatal answer naming it (harness_panic).
+        .unwrap_or_else(|e| harness_panic(format!("eager_seed join: {e}")));
         // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&mem_sock);
         if res.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -4771,7 +4777,7 @@ mod linux_main {
                     spawn_vm_session_child(spec, Duration::from_secs(6))
                 })
                 .await
-                // A child's panic answered as a failed reply, naming it.
+                // A panic of its blocking task: a fatal answer naming it (harness_panic).
                 .unwrap_or_else(|e| harness_panic(format!("uffd child join: {e}")));
                 (req_meta, res)
             }));
@@ -4785,7 +4791,7 @@ mod linux_main {
                     spawn_vm_session_child(spec, Duration::from_secs(5))
                 })
                 .await
-                // A child's panic answered as a failed reply, naming it.
+                // A panic of its blocking task: a fatal answer naming it (harness_panic).
                 .unwrap_or_else(|e| harness_panic(format!("eager child join: {e}")))
             }));
         }
@@ -5021,9 +5027,9 @@ mod linux_main {
                                 spawn_vm_session_child(vspec, Duration::from_secs(5))
                             })
                             .await
-                            // A child's panic answered as a failed reply, naming it.
+                            // A panic of its blocking task: a fatal answer naming it (harness_panic).
                             .unwrap_or_else(|e| {
-                                transient_reply(format!("verify_post_resize join: {e}"))
+                                harness_panic(format!("verify_post_resize join: {e}"))
                             });
                             // Cleanup: a socket path gone already, or left in /tmp, harms no later
                             // run.

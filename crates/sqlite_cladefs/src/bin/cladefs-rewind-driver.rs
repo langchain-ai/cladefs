@@ -3376,14 +3376,11 @@ mod linux_main {
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
                 let mut buf = Vec::with_capacity(len);
                 let read = (&mut reader).take(len as u64).read_to_end(&mut buf);
-                // Its output is evidence (COMMIT_ACK records, cell IDs). Cut short, a failure
-                // stays one, with the whole lines that came; a success is unconfirmed, as a
-                // timeout's, those lines still counting.
+                // Its output is evidence (COMMIT_ACK records, cell IDs). Cut short, the rc (sent
+                // once the command exited) stands, with the whole lines that came: an ack lost
+                // only lowers what the oracle expects, and a success marker lost reads as none.
                 if !matches!(read, Ok(n) if n == len) {
-                    if rc != 0 {
-                        return AgentReply::Ok(rc, whole_lines(&buf));
-                    }
-                    return AgentReply::Timeout(whole_lines(&buf));
+                    return AgentReply::Ok(rc, whole_lines(&buf));
                 }
                 AgentReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned())
             }
