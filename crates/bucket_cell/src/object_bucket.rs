@@ -2120,6 +2120,10 @@ impl ObjectBucket {
                 None => backend.list_with_delimiter(path.as_ref()).await.map(|whole| (whole, None)),
             };
             let (listed, next) = timed.answered(listed, |_| 0)?;
+            // `Local` and `InMemory` order decoded logical keys across pages; cloud
+            // `PaginatedListStore` backends (S3/GCS/Azure) paginate in `object_store::path::Path`
+            // percent-encoded key order (identical to logical order for all cladefs layout keys
+            // `[A-Za-z0-9._/-]`; review 641 #4035).
             let mut prefixes: Vec<String> = (listed.common_prefixes.iter())
                 .map(|path| format!("{}/", self.key(path.as_ref())))
                 .collect();

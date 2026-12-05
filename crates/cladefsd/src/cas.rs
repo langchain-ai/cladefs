@@ -1424,10 +1424,21 @@ impl Cas {
         self.conflict_quarantined_packs.lock().unwrap().contains(pack_key)
     }
 
+    /// Snapshot of all pack keys currently in `conflict_quarantined_packs` so discovery retries
+    /// reconcile them independently of day digests or deleted manifests (review 641 #4033).
+    pub(crate) fn conflict_quarantined_snapshot(&self) -> Vec<Arc<str>> {
+        self.conflict_quarantined_packs.lock().unwrap().iter().cloned().collect()
+    }
+
     /// Releases `pack_key` from `pending_reconcile_packs` once its manifest is published or the
-    /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910).
+    /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910). Preserves
+    /// the exclusion if a concurrent manifest conflict quarantined `pack_key` so a recovered upload
+    /// can never clear an active conflict quarantine (review 641 #4032).
     pub(crate) fn clear_pending_reconcile(&self, pack_key: &str) {
-        self.pending_reconcile_packs.lock().unwrap().remove(pack_key);
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        if !self.conflict_quarantined_packs.lock().unwrap().contains(pack_key) {
+            pending.remove(pack_key);
+        }
     }
 
     /// Whether `pack_key` was retired as a missing (`404 NotFound`) bucket pack (review 563 #3623).
@@ -1818,7 +1829,12 @@ impl Cas {
         retire_remote_key: bool,
     ) {
         self.unverified_up.lock().unwrap().remove(key.as_ref());
-        self.pending_reconcile_packs.lock().unwrap().remove(key.as_ref());
+        {
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            if !self.conflict_quarantined_packs.lock().unwrap().contains(key.as_ref()) {
+                pending.remove(key.as_ref());
+            }
+        }
         if retire_remote_key {
             self.retire_pack(key);
         }

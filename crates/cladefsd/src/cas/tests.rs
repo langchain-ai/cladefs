@@ -6563,8 +6563,11 @@ async fn reconciled_up_lost_put_response_still_publishes_corrective_manifest() {
     );
 }
 
-/// Review 630 #3992: evicting `pack_key`'s fingerprint from the bounded `known.packs` LRU after a
-/// conflict + failed `HEAD` must NOT strand `pack_key` quarantined when manifest B retries.
+/// Review 630 #3992 & review 641 #4032/#4033/#4034: evicting `pack_key`'s fingerprint from the
+/// bounded `known.packs` LRU (cap 1,024) after a conflict + failed `HEAD` must NOT strand
+/// `pack_key` quarantined when manifest B retries or is deleted (even with an unchanged pack-day
+/// digest), and a concurrent `clear_pending_reconcile` from a recovered upload must not clear an
+/// active conflict quarantine or allow `confirm_remote` to reinstall stale coordinates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() {
     let cluster = Cluster::new();
@@ -6578,6 +6581,7 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
     pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
     let mut pack_b = rec_b.encode();
     pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_a.len(), pack_b.len(), "same-size replacement keeps pack-day digest identical");
 
     let today = format::date(cluster.raw.now());
     let key: Arc<str> =
@@ -6586,36 +6590,49 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
     let m_b = format!("_cas/index/{today}/0000000000000002-0000000000003992.idx");
     let m_evict = format!("_cas/index/{today}/0000000000000003-0000000000003992.idx");
 
-    cluster.raw.put(&key, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    cluster.raw.put(&key, pack_a.clone().into(), PutMode::Overwrite).await.unwrap();
     cluster
         .raw
         .put(
             &m_a,
-            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_a }])
-                .into(),
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key),
+                table: table_a.clone(),
+            }])
+            .into(),
             PutMode::Overwrite,
         )
         .await
         .unwrap();
 
+    // Set `index_entries = 1_024` so `Known::packs` actually has cap 1,024 (review 641 #4034).
     let node = cluster.node(
         "node",
-        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 1_024,
+            ..settings()
+        },
         false,
     );
     node.cas.indexed().await;
     assert!(node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap().is_empty());
 
-    // Replace `key` with `pack_b`, publish conflicting `m_b`, AND publish a third manifest naming
-    // 1,100 other packs (> `known.packs` cap of 1,024) in the same scan while `HEAD(key)` fails
-    // once.
-    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    // Replace `key` with same-length `pack_b`, publish conflicting `m_b`, AND publish a third
+    // manifest naming 1,100 other packs (> `known.packs` cap of 1,024) in the same scan while
+    // `HEAD(key)` fails twice (once in `read_manifests`, once in `reconcile_conflict_quarantined`).
+    cluster.raw.put(&key, pack_b.clone().into(), PutMode::Overwrite).await.unwrap();
     cluster
         .raw
         .put(
             &m_b,
-            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_b }])
-                .into(),
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key),
+                table: table_b.clone(),
+            }])
+            .into(),
             PutMode::Overwrite,
         )
         .await
@@ -6646,12 +6663,33 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
         .put(&m_evict, format::encode_manifest(&filler_listed).into(), PutMode::Overwrite)
         .await
         .unwrap();
-    cluster.objects.rule(Op::Head, &*key, 1, Act::Refuse);
+    cluster.objects.rule(Op::Head, &*key, 2, Act::Refuse);
 
     // First refresh: `m_b` hits conflict -> quarantines `key` -> `HEAD` fails; `m_evict` evicts
-    // `key`'s fingerprint from `known.packs`.
+    // `key`'s fingerprint from the 1,024-entry `known.packs` cache.
     assert!(node.cas.refresher.refresh_manifests().await.is_err());
     assert!(node.cas.is_conflict_quarantined(&key));
+    assert_eq!(
+        node.cas.refresher.known_counts().1,
+        1_024,
+        "known.packs must reach its 1,024-entry cap and evict key's fingerprint"
+    );
+
+    // Review 641 #4032: a concurrent recovered-upload `clear_pending_reconcile` must NOT clear
+    // `pending_reconcile_packs` or let `confirm_remote` reinstall stale `blob_a` while conflict
+    // quarantine is active.
+    node.cas.clear_pending_reconcile(&key);
+    assert!(
+        node.cas.is_pending_reconcile(&key),
+        "clear_pending_reconcile must preserve active conflict quarantine"
+    );
+    node.cas
+        .confirm_remote(rec_a.sha, Remote { key: Arc::clone(&key), stored: rec_a.stored_at(0) });
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "confirm_remote must not reinstall stale blob_a while conflict quarantine is active"
+    );
 
     // Second refresh (now `HEAD` succeeds): even though `known.packs` evicted `key`, `m_b` must
     // still reconcile `key` against the live bucket, clear quarantine, and make `blob_b` readable!
@@ -6666,6 +6704,71 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
         vec![digest(&blob_a)],
         "stale blob_a must stay rejected after reconciliation"
     );
+
+    // Review 641 #4033: if `m_b` is deleted before retry AND the pack-day digest is unchanged
+    // (same-length replacement), `refresh_packs()` must STILL reconcile the quarantined pack
+    // independently of day digests and directory listings.
+    let key2: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004033.pack"));
+    let m2_a = format!("_cas/index/{today}/0000000000000001-0000000000004033.idx");
+    let m2_b = format!("_cas/index/{today}/0000000000000002-0000000000004033.idx");
+    let cluster2 = Cluster::new();
+    cluster2.raw.put(&key2, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    cluster2
+        .raw
+        .put(
+            &m2_a,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key2), table: table_a }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let node2 = cluster2.node(
+        "node2",
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 1_024,
+            ..settings()
+        },
+        false,
+    );
+    node2.cas.indexed().await;
+    // Now overwrite `key2` with same-length `pack_b`, publish `m2_b` + 1,100 filler entries so
+    // `known.packs.evictions() > 0` activates the pack-day digest fast path while `HEAD(key2)`
+    // fails twice.
+    cluster2.raw.put(&key2, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    cluster2
+        .raw
+        .put(
+            &m2_b,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key2), table: table_b }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let m2_evict = format!("_cas/index/{today}/0000000000000003-0000000000004033.idx");
+    cluster2
+        .raw
+        .put(&m2_evict, format::encode_manifest(&filler_listed).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    cluster2.objects.rule(Op::Head, &*key2, 2, Act::Refuse);
+    assert!(node2.cas.refresher.refresh_manifests().await.is_err());
+    assert!(node2.cas.is_conflict_quarantined(&key2));
+
+    // Delete `m2_b` so manifest retry won't see `key2` again; pack-day digest is unchanged because
+    // `pack_a.len() == pack_b.len()`. `refresh_packs()` must still reconcile `key2`!
+    cluster2.raw.delete(&m2_b).await.unwrap();
+    node2.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        !node2.cas.is_conflict_quarantined(&key2) && !node2.cas.is_pending_reconcile(&key2),
+        "refresh_packs must reconcile conflict-quarantined pack despite unchanged day digest and deleted manifest"
+    );
+    assert_eq!(node2.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

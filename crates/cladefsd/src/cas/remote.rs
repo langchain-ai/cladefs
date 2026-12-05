@@ -1224,6 +1224,37 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     Ok(read_count)
 }
 
+/// Reconciles every pack currently in `cas.conflict_quarantined_packs` directly against the live
+/// bucket independently of day digests, directory listings, or whether the conflicting manifest
+/// was deleted before retry (board 16174, review 630 #3992, review 641 #4033).
+async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let keys = cas.conflict_quarantined_snapshot();
+    if keys.is_empty() {
+        return (0, None);
+    }
+    let mut learned = 0usize;
+    let mut first_err: Option<String> = None;
+    for key in keys {
+        match read_table_stable(cas, &key).await {
+            Ok(StableTable::Present { table: actual, .. }) => {
+                let actual_fp = table_fingerprint(&actual);
+                cas.replace_pack_entries(&key, &actual);
+                known.packs.insert(key, Some(actual_fp));
+                learned = learned.saturating_add(1);
+            }
+            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                cas.retire_pack(&key);
+                known.packs.insert(key, None);
+            }
+            Err(err) => {
+                log::warn!("cladefsd: CAS: reconciling quarantined {key}: {err}: will retry");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    (learned, first_err)
+}
+
 /// Reads the suffix tables of packs under day prefix `prefix` not yet in `known.packs`,
 /// paginating listings and streaming up to [`READS_AT_ONCE`] table reads in flight so decoded
 /// tables and full-directory listings are never accumulated in memory (review 517 finding 3311,
@@ -1253,41 +1284,17 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
         let mut unlisted: Vec<(Arc<str>, u64)> = Vec::new();
-        let mut quarantined_conflicts: Vec<Arc<str>> = Vec::new();
         for meta in listing.objects {
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta.key, meta.size);
                 let key = Arc::<str>::from(meta.key);
-                if cas.is_conflict_quarantined(&key) {
-                    // Reconcile conflict-quarantined packs directly even if the conflicting
-                    // manifest was deleted or `known.packs` evicted its fingerprint (board 16174,
-                    // review 630 #3992).
-                    quarantined_conflicts.push(key);
-                } else if cas.is_pending_reconcile(&key) {
-                    // Keep recovered `.up` packs out of authoritative discovery until
-                    // `write_manifests` publishes or resolves them (board 16140, review 620 #3910).
+                if cas.is_pending_reconcile(&key) {
+                    // Keep recovered `.up` and conflict-quarantined packs out of authoritative
+                    // discovery until `write_manifests` / `reconcile_conflict_quarantined`
+                    // resolves them (board 16140, review 620 #3910, review 641 #4033).
                     skipped_pending = true;
                 } else if known.packs.peek(&key).is_none() {
                     unlisted.push((key, meta.size));
-                }
-            }
-        }
-        for key in quarantined_conflicts {
-            match read_table_stable(cas, &key).await {
-                Ok(StableTable::Present { table: actual, .. }) => {
-                    let actual_fp = table_fingerprint(&actual);
-                    cas.replace_pack_entries(&key, &actual);
-                    known.packs.insert(key, Some(actual_fp));
-                    learned += 1;
-                }
-                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
-                    cas.retire_pack(&key);
-                    known.packs.insert(key, None);
-                }
-                Err(err) => {
-                    log::warn!("cladefsd: CAS: reconciling quarantined {key}: {err}: will retry");
-                    first_err.get_or_insert(err);
-                    skipped_pending = true;
                 }
             }
         }
@@ -1450,6 +1457,11 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
         let prefix = format!("{manifests_root}{day}/");
         manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
     }
+    let (reconciled_n, reconciled_err) = reconcile_conflict_quarantined(cas, known).await;
+    if let Some(err) = reconciled_err {
+        return Err(err);
+    }
+    let _ = reconciled_n;
     reconcile_unverified_up(cas).await?;
 
     // Phase 2: scan unlisted packs day-by-day and prune historical days once both manifests and
@@ -1577,14 +1589,22 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
             }
         }
     }
+    let (reconciled_n, reconciled_err) = reconcile_conflict_quarantined(cas, known).await;
+    learned = learned.saturating_add(reconciled_n);
+    if let Some(err) = reconciled_err {
+        first_err.get_or_insert(err);
+    }
     if first_err.is_none() {
         advance_covered_day(&mut known.manifests_covered_day, started_day);
         known.prune_covered(cas);
+    } else {
+        cas.refresher.record_known(known.manifests.len(), known.packs.len());
     }
     (learned, first_err)
 }
 
 async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let (mut learned, mut first_err) = reconcile_conflict_quarantined(cas, known).await;
     let (prefixes, started_day) = match prefixes_to_poll(
         cas,
         &cas.settings.packs(),
@@ -1595,11 +1615,9 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
         Ok(res) => res,
         Err(err) => {
             log::warn!("cladefsd: CAS: listing pack day prefixes: {err}");
-            return (0, Some(err));
+            return (learned, first_err.or(Some(err)));
         }
     };
-    let mut learned = 0usize;
-    let mut first_err = None;
     for prefix in prefixes {
         match read_unlisted_packs(cas, &prefix, known).await {
             Ok(n) => learned = learned.saturating_add(n),
