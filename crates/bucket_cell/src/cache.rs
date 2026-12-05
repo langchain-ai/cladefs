@@ -1563,10 +1563,13 @@ impl Shard {
         let (mut fits, mut evicted) = kept.make_room(self.capacity(), len);
         if fits {
             kept.take(len);
-            // Publish `disk.cache` before re-checking live capacity (Dekker exclusion with
-            // concurrent CAS admission; review 571 #3674).
+            // Publish `disk.cache` before re-checking both per-shard capacity AND aggregate
+            // `disk.cache` across sibling shards sharing the same `HostDisk` (Dekker exclusion
+            // with concurrent CAS and sibling-shard fills; review 571 #3674, review 578 #3721).
             std::sync::atomic::fence(Ordering::SeqCst);
-            if kept.bytes > self.capacity() {
+            if kept.bytes > self.capacity()
+                || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
+            {
                 kept.give(len);
                 fits = false;
             }
@@ -1671,7 +1674,9 @@ impl Shard {
             if fits {
                 kept.take(len);
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if kept.bytes > self.capacity() {
+                if kept.bytes > self.capacity()
+                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
+                {
                     kept.give(len);
                     fits = false;
                 }
@@ -1727,7 +1732,9 @@ impl Shard {
             if fits {
                 kept.take(len);
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if kept.bytes > self.capacity() {
+                if kept.bytes > self.capacity()
+                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
+                {
                     kept.give(len);
                     fits = false;
                 }

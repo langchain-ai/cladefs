@@ -3793,20 +3793,27 @@ async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
     assert_eq!(corrupt_err.kind(), std::io::ErrorKind::InvalidData, "{corrupt_err}");
 
     let valid_hash = format::hex(&format::sha256(b"memory:///test-bucket"));
-    std::fs::write(&origin_path, format!("bucket={valid_hash}\nprefix=\n")).unwrap();
-    let empty_prefix_err = cluster
-        .open_with_origin_and_limits(
-            &dir,
-            Arc::clone(&mesh),
-            v2_settings.clone(),
-            "memory:///test-bucket",
-            64 << 20,
-            ACTIONS_BYTES,
-            4 << 20,
-        )
-        .err()
-        .expect("empty prefix in .origin must be treated as corrupt (#3670)");
-    assert_eq!(empty_prefix_err.kind(), std::io::ErrorKind::InvalidData, "{empty_prefix_err}");
+    for bad_prefix in ["", "a//b/", "../escape/", "tenants/", "ephemeral_x/"] {
+        std::fs::write(&origin_path, format!("bucket={valid_hash}\nprefix={bad_prefix}\n"))
+            .unwrap();
+        let bad_prefix_err = cluster
+            .open_with_origin_and_limits(
+                &dir,
+                Arc::clone(&mesh),
+                v2_settings.clone(),
+                "memory:///test-bucket",
+                64 << 20,
+                ACTIONS_BYTES,
+                4 << 20,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("invalid prefix {bad_prefix:?} in .origin must fail closed"));
+        assert_eq!(
+            bad_prefix_err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "prefix={bad_prefix:?}: {bad_prefix_err}"
+        );
+    }
 
     {
         let oversized = std::fs::File::create(&origin_path).unwrap();
@@ -4211,7 +4218,41 @@ async fn shared_open_pack_trailer_cache_reservation_part_cache_coordination_and_
         0,
         "durable put must reclaim partial .copen pack (#3672)"
     );
+    // Review 578 #3718: reclaiming the partial cache pack must also physically unlink the evicted
+    // `.cache` file before the durable write so total on-disk CAS bytes stay within `220 KiB`!
+    assert!(
+        cap_node.cas.store.bytes() <= 220 << 10,
+        "evicted cache file must be unlinked physically before writing: {} > {}",
+        cap_node.cas.store.bytes(),
+        220 << 10
+    );
     cap_disk.govern(u64::MAX, 0, false);
+
+    // Review 578 #3717: even on an uncapped managed disk, durable standalone puts must count
+    // `cache_pinned` against `disk_bytes` (`256 KiB`) so a 180 KiB `.copen` + 120 KiB large put
+    // triggers cache reclaim and physical unlink instead of exceeding `disk_bytes`.
+    let cap_large = cluster.node(
+        "copen_cas_cap",
+        Settings {
+            disk_bytes: 256 << 10,
+            pack_bytes: 16 << 20,
+            large_blob_bytes: 64 << 10,
+            flush: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    assert_eq!(cap_large.get(&cached_blob).await.as_deref(), Ok(&cached_blob[..]));
+    assert!(eventually(|| cap_large.cas.counts.cached.load(Ordering::Relaxed) == 1).await);
+    assert!(cap_large.cas.store.cache_pinned() > 150 << 10);
+    let large_120k = noise(15_007, 120 << 10);
+    cap_large.cas.put(vec![(digest(&large_120k), large_120k.clone())]).await.remove(0).unwrap();
+    assert_eq!(cap_large.cas.store.cache_pinned(), 0, "large put must reclaim partial .copen");
+    assert!(
+        cap_large.cas.store.bytes() <= 256 << 10,
+        "large put must unlink evicted cache file to stay within disk_bytes: {}",
+        cap_large.cas.store.bytes()
+    );
 
     // 6. #3678: a damaged pack with one intact blob and one corrupt blob whose repack is blocked
     //    by ReadOnly and retried must increment `counts.corrupt` and flush lost-blob count ONCE,

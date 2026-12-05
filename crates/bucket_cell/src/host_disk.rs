@@ -146,6 +146,10 @@ pub struct Tally {
     reserve: Count,
     cells: Count,
     pledged: Count,
+    /// Coherent single-atomic aggregate of `bytes + reserve + RESERVE_PER_STORE * cells + pledged`
+    /// so concurrent disk-admission readers never observe a torn transfer between `pledged` and
+    /// `bytes` as a cell write lands (review 578 #3722).
+    charged: Count,
 }
 
 impl Tally {
@@ -158,6 +162,7 @@ impl Tally {
             reserve: Count::new(),
             cells: Count::new(),
             pledged: Count::new(),
+            charged: Count::new(),
         }
     }
 
@@ -201,11 +206,12 @@ impl Tally {
     /// What its cells are charged: what they take, reserve and hold admitted, which an admission
     /// weighs a write against, and the allowance, limits and shares they are held to.
     pub fn charged(&self) -> u64 {
-        self.bytes() + self.reserved() + self.pledged()
+        self.charged.get()
     }
 
     /// Counts `bytes` more, `unframed` if so.
     pub fn charge(&self, bytes: u64, unframed: bool) {
+        self.charged.add(bytes);
         self.bytes.add(bytes);
         if unframed {
             self.unframed.add(bytes);
@@ -218,6 +224,7 @@ impl Tally {
         if unframed {
             self.unframed.sub(bytes);
         }
+        self.charged.sub(bytes);
     }
 
     /// Counts `bytes` of those counted unframed, if `unframed`, or framed: counted either way.
@@ -239,24 +246,44 @@ impl Tally {
     /// Counts a cell's reserve as `now` where it was `was`.
     pub fn reserving(&self, was: u64, now: u64) {
         match now >= was {
-            true => self.reserve.add(now - was),
-            false => self.reserve.sub(was - now),
+            true => {
+                let delta = now - was;
+                self.charged.add(delta);
+                self.reserve.add(delta);
+            }
+            false => {
+                let delta = was - now;
+                self.reserve.sub(delta);
+                self.charged.sub(delta);
+            }
         }
     }
 
     /// Counts a cell opened, or closed, if not `open`.
     pub fn cell(&self, open: bool) {
         match open {
-            true => self.cells.add(1),
-            false => self.cells.sub(1),
+            true => {
+                self.charged.add(RESERVE_PER_STORE);
+                self.cells.add(1);
+            }
+            false => {
+                self.cells.sub(1);
+                self.charged.sub(RESERVE_PER_STORE);
+            }
         }
     }
 
     /// Counts `bytes` more pledged, or fewer, if not `more`.
     pub fn pledge(&self, bytes: u64, more: bool) {
         match more {
-            true => self.pledged.add(bytes),
-            false => self.pledged.sub(bytes),
+            true => {
+                self.charged.add(bytes);
+                self.pledged.add(bytes);
+            }
+            false => {
+                self.pledged.sub(bytes);
+                self.charged.sub(bytes);
+            }
         }
     }
 }
@@ -832,5 +859,27 @@ mod tests {
         assert_eq!(fs_disk.cached_sample(), None, "cold FS disk must not statvfs on scrape");
         let sampled = fs_disk.sample().unwrap();
         assert_eq!(fs_disk.cached_sample(), Some(sampled));
+    }
+
+    /// Review 578 #3722: `Tally::charged()` is a coherent single-atomic aggregate that never drops
+    /// below the live commitment while a cell write transfers from `pledged` to `bytes`.
+    #[test]
+    fn tally_charged_stays_coherent_across_pledge_to_bytes_transfer() {
+        let tally = Tally::new();
+        tally.cell(true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE);
+        tally.reserving(0, 8192);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192);
+        tally.pledge(65536, true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 65536);
+        // Landing transfer: charge written bytes BEFORE releasing pledge; charged never dips.
+        tally.charge(65536, true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 131072);
+        tally.pledge(65536, false);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 65536);
+        tally.discharge(65536, true);
+        tally.reserving(8192, 0);
+        tally.cell(false);
+        assert_eq!(tally.charged(), 0);
     }
 }

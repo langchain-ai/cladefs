@@ -66,15 +66,6 @@ enum Origin {
     Corrupt(String),
 }
 
-fn valid_cas_prefix(prefix: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
-    prefix.len() >= 2
-        && prefix.len() <= cladefs_config::CasConfig::MAX_PREFIX
-        && prefix.ends_with('/')
-        && !prefix.starts_with('/')
-        && prefix.bytes().all(allowed)
-}
-
 fn origin_marker(origin_bucket: &str, prefix: &str) -> (String, String) {
     let bucket_hash = format::hex(&format::sha256(origin_bucket.as_bytes()));
     let content = format!("bucket={bucket_hash}\nprefix={prefix}\n");
@@ -114,7 +105,7 @@ fn read_origin(dir: &Path) -> io::Result<Origin> {
             }
             bucket = Some(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("prefix=") {
-            if prefix.is_some() || !valid_cas_prefix(rest) {
+            if prefix.is_some() || cladefs_config::CasConfig::validate_prefix(rest).is_err() {
                 return Ok(Origin::Corrupt(format!("{}: malformed prefix line", path.display())));
             }
             prefix = Some(rest.to_owned());
@@ -775,6 +766,12 @@ impl Store {
         self.packs.lock().unwrap().cache_pinned
     }
 
+    /// Whether any sealed cache or uploaded packs are currently available for eviction (review 578
+    /// #3718).
+    pub(crate) fn has_evictable(&self) -> bool {
+        !self.packs.lock().unwrap().evictable.is_empty()
+    }
+
     /// Revalidates whether currently reserved non-evictable CAS bytes (including an already
     /// admitted `CacheReservation`) still fit within the managed disk's write policy, pressure
     /// state, `disk_bytes`, and live `spare_for_cas()` (review 570 #3660, review 571 #3677).
@@ -837,13 +834,20 @@ impl Store {
             && packs.open_own_entries.saturating_add(record_count) <= MAX_ENTRIES as usize;
         let trailer_bytes = if shares_open { 0 } else { format::TRAILER };
         let total = records_bytes.saturating_add(trailer_bytes);
-        let cas_reserved = packs.dirty.saturating_add(packs.pending_manifest).saturating_add(total);
+        // Include non-evictable `cache_pinned` bytes in the CAS `disk_bytes` check so durable
+        // puts that need space pinned by partial `.copen` packs trigger reclaim instead of
+        // exceeding `disk_bytes` (review 578 #3717).
+        let cas_reserved = packs.non_evictable().saturating_add(total);
         if cas_reserved > self.most {
             bucket_cell::buggify::probe("cas_disk_admit_exhausted");
             return Err(Status::resource_exhausted(format!(
-                "the host's disk holds {} bytes of packs not yet in the bucket and {} bytes \
-                 awaiting manifest publication, of {} it may",
-                packs.dirty, packs.pending_manifest, self.most
+                "the host's disk holds {} bytes of non-evictable CAS packs (dirty {}, pending \
+                 manifest {}, pinned cache {}), of {} it may",
+                packs.non_evictable(),
+                packs.dirty,
+                packs.pending_manifest,
+                packs.cache_pinned,
+                self.most
             )));
         }
         // Publish `cas_pinned` BEFORE reading `cells.charged()` / `cache` so concurrent cell and
@@ -888,14 +892,17 @@ impl Store {
         let total = records_bytes.saturating_add(trailer_bytes);
         let mut packs = self.packs.lock().unwrap();
         if enforce_cas_cap {
-            let cas_reserved =
-                packs.dirty.saturating_add(packs.pending_manifest).saturating_add(total);
+            let cas_reserved = packs.non_evictable().saturating_add(total);
             if cas_reserved > self.most {
                 bucket_cell::buggify::probe("cas_disk_admit_exhausted");
                 return Err(Status::resource_exhausted(format!(
-                    "the host's disk holds {} bytes of packs not yet in the bucket and {} bytes \
-                     awaiting manifest publication, of {} it may",
-                    packs.dirty, packs.pending_manifest, self.most
+                    "the host's disk holds {} bytes of non-evictable CAS packs (dirty {}, pending \
+                     manifest {}, pinned cache {}), of {} it may",
+                    packs.non_evictable(),
+                    packs.dirty,
+                    packs.pending_manifest,
+                    packs.cache_pinned,
+                    self.most
                 )));
             }
         }
@@ -1410,17 +1417,13 @@ impl Writer {
         )
     }
 
-    /// Appends `records`, blobs given with owned `reservation` transferred to the writer, to the
-    /// open pack, synced: where each is. Charges `retained_bytes` (covering both retained raw
-    /// caller buffers and queued record allocations so compressible payloads cannot bypass the
-    /// memory cap; board 15952, review 570 #3663). Returns `WouldBlock` if the writer's in-memory
-    /// backlog exceeds its configured byte cap.
-    pub(crate) async fn append(
+    /// Reserves `retained_bytes` of writer-backlog memory permits upfront so callers never wait on
+    /// the writer (including `reclaim_cache` or `append`) while holding uncharged payload buffers
+    /// (board 15952, review 570 #3663, review 578 #3716).
+    pub(crate) fn try_reserve_memory(
         &self,
-        records: Vec<Record>,
-        reservation: DirtyReservation,
         retained_bytes: u64,
-    ) -> io::Result<Vec<(PackId, Stored)>> {
+    ) -> io::Result<OwnedSemaphorePermit> {
         let needed_kib = bytes_to_kib(retained_bytes);
         if needed_kib > self.append_limit_kib {
             return Err(io::Error::new(
@@ -1428,9 +1431,19 @@ impl Writer {
                 "CAS writer backlog memory limit exceeded",
             ));
         }
-        let permit = self.append_kib.clone().try_acquire_many_owned(needed_kib).map_err(|_| {
+        self.append_kib.clone().try_acquire_many_owned(needed_kib).map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "CAS writer backlog memory limit exceeded")
-        })?;
+        })
+    }
+
+    /// Appends `records`, blobs given with owned `reservation` and pre-acquired memory `permit`
+    /// transferred to the writer, to the open pack, synced: where each is.
+    pub(crate) async fn append_with_permit(
+        &self,
+        records: Vec<Record>,
+        reservation: DirtyReservation,
+        permit: OwnedSemaphorePermit,
+    ) -> io::Result<Vec<(PackId, Stored)>> {
         let (answer, answered) = oneshot::channel();
         self.tx.send(Command::Append(records, reservation, permit, answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
@@ -1723,7 +1736,7 @@ fn append_own_chunk(
     if needs_trailer && queued_trailers < format::TRAILER {
         let extra = format::TRAILER.saturating_sub(queued_trailers);
         let mut packs = store.packs.lock().unwrap();
-        let cas_reserved = packs.dirty.saturating_add(packs.pending_manifest).saturating_add(extra);
+        let cas_reserved = packs.non_evictable().saturating_add(extra);
         if cas_reserved > store.most {
             bucket_cell::buggify::probe("cas_disk_admit_exhausted");
             return Err(io::Error::new(

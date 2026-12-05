@@ -790,9 +790,9 @@ pub(crate) fn on(daemon: &Daemon) -> Option<&Arc<Cas>> {
 }
 
 /// Builds the durable bucket provenance string hashed into `.origin`, binding local CAS packs to
-/// the formatted bucket's `(number, id)` identity (when formatted), configured URL, and configured
-/// S3 endpoint override so two buckets sharing a URL cannot adopt each other's packs (board 15950,
-/// review 571 #3669).
+/// the formatted bucket's `(number, id)` identity (when formatted), configured URL, and the opened
+/// bucket's effective custom endpoint so two buckets sharing a URL cannot adopt each other's packs
+/// (board 15950, review 571 #3669, review 578 #3719).
 pub(crate) async fn resolve_bucket_origin(
     bucket: &ObjectBucket,
     url: &str,
@@ -805,17 +805,6 @@ pub(crate) async fn resolve_bucket_origin(
         }
         None => format!("unformatted\nurl:{url}\nendpoint:{endpoint}"),
     })
-}
-
-fn configured_bucket_endpoint() -> String {
-    for var in ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"] {
-        if let Ok(val) = node_local::env::var(var)
-            && !val.is_empty()
-        {
-            return val;
-        }
-    }
-    String::new()
 }
 
 /// Starts `daemon`'s CAS as `config` says, if `[cas]` enables it: its packs on the managed disk
@@ -841,8 +830,7 @@ pub(crate) async fn start_on(
     let mesh = Arc::new(peer::DaemonMesh(Arc::downgrade(daemon)));
     let runtime = crate::run::Runtime::of(daemon);
     let bucket_url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host).unwrap_or_default();
-    let endpoint = configured_bucket_endpoint();
-    let origin_bucket = resolve_bucket_origin(&bucket, &bucket_url, &endpoint)
+    let origin_bucket = resolve_bucket_origin(&bucket, &bucket_url, bucket.origin_endpoint())
         .await
         .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
     let (cas, tasks) = local_cell::upload::blocking(|| {
@@ -1326,6 +1314,31 @@ impl Cas {
         self.evict_soon(self.settings.disk_bytes);
     }
 
+    /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
+    /// down to `cap.saturating_sub(needed)` so prospective durable writes have physical disk space
+    /// before writing or retrying admission (review 578 #3718).
+    async fn evict_for_write(self: &Arc<Self>, needed_bytes: u64) {
+        if !self.store.has_evictable() {
+            return;
+        }
+        let cap = self.settings.disk_bytes.min(self.store.disk().spare_for_cas());
+        let target = cap.saturating_sub(needed_bytes);
+        if self.store.bytes() <= target {
+            return;
+        }
+        let cas = Arc::clone(self);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.runtime.off_workers(move || {
+            let chosen = cas.store.select(target);
+            if !chosen.is_empty() {
+                cas.forget_local(&chosen);
+                cas.store.remove(chosen);
+            }
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.await;
+    }
+
     /// Gives back packs until all take `most` of the disk at most, oldest first, off the runtime's
     /// workers and with no lock held as their files are removed (review 501 finding 3146): one
     /// eviction at a time, which leaves the least asked of it meanwhile.
@@ -1556,7 +1569,8 @@ impl Cas {
         // Process `large` blobs FIRST and release their raw payload buffers before awaiting the
         // small-blob writer queue so mixed batches never hold uncharged multi-MiB large blobs on
         // the suspended future's stack (review 571 #3676).
-        for (at, digest, data) in large {
+        let mut large = std::collections::VecDeque::from(large);
+        while let Some((at, digest, data)) = large.pop_front() {
             if let Err(refused) = self.store.check_writable() {
                 answers[at] = Err(refused);
                 continue;
@@ -1564,10 +1578,40 @@ impl Cas {
             let record =
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &data, level));
             let packed = store::packed_bytes(std::slice::from_ref(&record));
+            let retained_large =
+                || {
+                    (data.capacity() as u64)
+                        .saturating_add(record.stored.capacity() as u64)
+                        .saturating_add(format::HEADER)
+                        .saturating_add(
+                            large.iter().fold(0u64, |acc, (_, _, d)| {
+                                acc.saturating_add(d.capacity() as u64)
+                            }),
+                        )
+                        .saturating_add(
+                            small.iter().fold(0u64, |acc, (_, _, d)| {
+                                acc.saturating_add(d.capacity() as u64)
+                            }),
+                        )
+                        .saturating_add(told.iter().fold(0u64, |acc, (_, loc)| {
+                            acc.saturating_add(loc.data.capacity() as u64)
+                        }))
+                };
             let reservation = match self.store.admit(packed) {
                 Ok(reservation) => reservation,
                 Err(_) if self.store.cache_pinned() > 0 => {
+                    // Charge EVERY buffer still retained on this future's stack before awaiting
+                    // `reclaim_cache` / `evict_for_write` so stalled writers cannot accumulate
+                    // uncharged put batches (review 578 #3716).
+                    let _mem_permit = match self.writer.try_reserve_memory(retained_large()) {
+                        Ok(permit) => permit,
+                        Err(err) => {
+                            answers[at] = Err(Status::resource_exhausted(err.to_string()));
+                            continue;
+                        }
+                    };
                     self.writer.reclaim_cache().await;
+                    self.evict_for_write(packed).await;
                     match self.store.admit(packed) {
                         Ok(reservation) => reservation,
                         Err(refused) => {
@@ -1581,6 +1625,20 @@ impl Cas {
                     continue;
                 }
             };
+            // Ensure sealed evictable cache packs are physically unlinked before writing `pack_of`
+            // while holding a bounded memory permit across the await (review 578 #3716, #3718).
+            let cap = self.settings.disk_bytes.min(self.store.disk().spare_for_cas());
+            if self.store.has_evictable() && self.store.bytes() > cap.saturating_sub(packed) {
+                let _mem_permit = match self.writer.try_reserve_memory(retained_large()) {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        drop(reservation);
+                        answers[at] = Err(Status::resource_exhausted(err.to_string()));
+                        continue;
+                    }
+                };
+                self.evict_for_write(packed).await;
+            }
             let written = local_cell::upload::blocking(|| {
                 self.store.pack_of(std::slice::from_ref(&record), reservation.total())
             });
@@ -1615,9 +1673,9 @@ impl Cas {
                             .collect::<Vec<_>>()
                     });
                     let records_bytes = store::records_disk_bytes(&records);
-                    // Charge EVERY buffer retained across `writer.append(...).await`: caller raw
-                    // `small` inputs, queued `Record` allocations, AND inline payloads already
-                    // copied into `told` (review 570 #3663, review 571 #3676).
+                    // Charge EVERY buffer retained across both `reclaim_cache().await` and
+                    // `writer.append_with_permit(...).await` BEFORE awaiting the writer (review
+                    // 570 #3663, review 571 #3676, review 578 #3716).
                     let raw_retained: u64 = small
                         .iter()
                         .fold(0u64, |acc, (_, _, data)| acc.saturating_add(data.capacity() as u64));
@@ -1631,44 +1689,58 @@ impl Cas {
                         .fold(0u64, |acc, (_, loc)| acc.saturating_add(loc.data.capacity() as u64));
                     let retained_bytes =
                         raw_retained.saturating_add(records_retained).saturating_add(told_retained);
-                    let admitted = match self.store.admit_for_open(
-                        records_bytes,
-                        records.len(),
-                        self.settings.pack_bytes,
-                    ) {
-                        Ok(reservation) => Ok(reservation),
-                        Err(_) if self.store.cache_pinned() > 0 => {
-                            // Reclaim space pinned by partial `.copen` cache packs before refusing
-                            // durable puts (review 571 #3672).
-                            self.writer.reclaim_cache().await;
-                            self.store.admit_for_open(
+                    match self.writer.try_reserve_memory(retained_bytes) {
+                        Err(err) => Err(Status::resource_exhausted(err.to_string())),
+                        Ok(mem_permit) => {
+                            let admitted = match self.store.admit_for_open(
                                 records_bytes,
                                 records.len(),
                                 self.settings.pack_bytes,
-                            )
-                        }
-                        Err(refused) => Err(refused),
-                    };
-                    match admitted {
-                        Err(refused) => Err(refused),
-                        Ok(reservation) => {
-                            // `reservation` moves into `Command::Append` so canceling this future
-                            // or failing in the writer releases disk admission automatically
-                            // (review 570 #3664).
-                            self.writer.append(records, reservation, retained_bytes).await.map_err(
-                                |err| {
-                                    if err.kind() == std::io::ErrorKind::WouldBlock {
-                                        Status::resource_exhausted(err.to_string())
-                                    } else {
-                                        log::error!(
-                                            "cladefsd: CAS: keeping blobs on the host's disk: {err}"
-                                        );
-                                        Status::unavailable(format!(
-                                            "keeping blobs on the host's disk: {err}"
-                                        ))
-                                    }
-                                },
-                            )
+                            ) {
+                                Ok(reservation) => Ok(reservation),
+                                Err(_) if self.store.cache_pinned() > 0 => {
+                                    // Reclaim space pinned by partial `.copen` cache packs and
+                                    // physically unlink evicted cache files before retrying
+                                    // admission (review 571 #3672, review 578 #3718).
+                                    self.writer.reclaim_cache().await;
+                                    self.evict_for_write(
+                                        records_bytes.saturating_add(format::TRAILER),
+                                    )
+                                    .await;
+                                    self.store.admit_for_open(
+                                        records_bytes,
+                                        records.len(),
+                                        self.settings.pack_bytes,
+                                    )
+                                }
+                                Err(refused) => Err(refused),
+                            };
+                            match admitted {
+                                Err(refused) => Err(refused),
+                                Ok(reservation) => {
+                                    self.evict_for_write(reservation.total()).await;
+                                    // `reservation` and `mem_permit` move into `Command::Append` so
+                                    // canceling this future or failing in the writer releases both
+                                    // disk and memory reservations automatically (review 570 #3664,
+                                    // review 578 #3716).
+                                    self.writer
+                                        .append_with_permit(records, reservation, mem_permit)
+                                        .await
+                                        .map_err(|err| {
+                                            if err.kind() == std::io::ErrorKind::WouldBlock {
+                                                Status::resource_exhausted(err.to_string())
+                                            } else {
+                                                log::error!(
+                                                    "cladefsd: CAS: keeping blobs on the host's \
+                                                     disk: {err}"
+                                                );
+                                                Status::unavailable(format!(
+                                                    "keeping blobs on the host's disk: {err}"
+                                                ))
+                                            }
+                                        })
+                                }
+                            }
                         }
                     }
                 }
