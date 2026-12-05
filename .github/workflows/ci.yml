@@ -116,6 +116,11 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: clang elfutils sqlite3 fuse3 libseccomp-dev ${{ matrix.packages }}
+      # The workspace's ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads from
+      # 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
+      - name: e2fsprogs, new enough for disk imports
+        if: matrix.parts == 'workspace'
+        uses: ./.github/actions/e2fsprogs
       - name: Rust, as rust-toolchain.toml pins it
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8

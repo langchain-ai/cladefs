@@ -306,7 +306,8 @@ class AptInstall(unittest.TestCase):
             self.assertNotRegex(text, r"\bapt (install|update)\b", path)
             if "actions/apt-install" in text:
                 users.append(path.relative_to(github).as_posix())
-        self.assertEqual(users, ["actions/guest-host/action.yml", "workflows/ci.yml",
+        self.assertEqual(users, ["actions/e2fsprogs/action.yml",
+                                 "actions/guest-host/action.yml", "workflows/ci.yml",
                                  "workflows/hunt.yml", "workflows/nightly.yml",
                                  "workflows/release.yml"])
 
