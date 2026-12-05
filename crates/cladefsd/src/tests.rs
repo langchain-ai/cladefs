@@ -37,7 +37,7 @@ async fn read_back<B: bucket_cell::Bucket>(
 
 /// Makes this process a host of the multi-node system, as the daemon's must be: its cells
 /// in a bucket in its memory, as of placement 1; its log on standard error.
-fn host() {
+pub(crate) fn host() {
     let _ = crate::logging::to_stderr();
     // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
     // environment yet.

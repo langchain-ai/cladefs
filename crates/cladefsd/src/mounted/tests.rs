@@ -1,0 +1,481 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Mounted disks' lifecycle (hotbed review 500 #3186): versions of real disk cells mounted on a
+//! daemon whose kernel devices are a test's ([`Fake`]), so that what the daemon decides as disks
+//! are mounted, unmounted, fail, and drain runs on any host, the interleavings that matter forced
+//! one by one. The kernel's side, ublk's, is `crates/cladefs/tests/mounted.rs`'s, root's.
+
+use super::*;
+use crate::drain::drain_daemon;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::Condvar;
+use std::time::{Duration, Instant};
+
+/// How long a test waits for what it waits for at most: past it, it failed.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A backend's kernel, as a test drives it: what it was asked, what it does next, and its devices.
+#[derive(Default)]
+struct Fake {
+    state: Mutex<FakeState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FakeState {
+    /// What its sweeps answer next, in turn: then `Ok(0)`.
+    sweeps: VecDeque<Result<usize, Errno>>,
+    /// The sweeps asked.
+    swept: usize,
+    /// The devices started: the next one's ID.
+    started: u32,
+    /// Whether a start waits until it is cancelled, as one whose kernel reads it as it adds it,
+    /// those reads waiting for object storage out of reach.
+    stall_starts: bool,
+    /// Starts under way.
+    starting: usize,
+    /// The devices whose start was cancelled.
+    cancelled: BTreeSet<u32>,
+    /// Whether a detach waits until it no longer is.
+    hold_detaches: bool,
+    /// Detaches under way, and the detaches asked.
+    detaching: usize,
+    detaches: usize,
+    /// What its detaches fail with next, in turn: then nothing.
+    detach_errors: VecDeque<Errno>,
+    /// The devices attached; detached; and dropped attached, which a disk lost does.
+    attached: BTreeSet<u32>,
+    detached: BTreeSet<u32>,
+    dropped_attached: BTreeSet<u32>,
+    /// The devices whose queue failed.
+    failed: BTreeSet<u32>,
+    /// What each device attached reads.
+    sources: BTreeMap<u32, Arc<dyn Source>>,
+}
+
+impl Fake {
+    /// `f`'s of its state, changed.
+    fn with<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> R {
+        let changed = f(&mut self.state.lock().unwrap());
+        self.changed.notify_all();
+        changed
+    }
+
+    /// Waits until `until` says so of its state.
+    fn wait(&self, until: impl Fn(&FakeState) -> bool) {
+        let state = self.state.lock().unwrap();
+        drop(self.changed.wait_while(state, |state| !until(state)).unwrap());
+    }
+
+    /// Waits until `until` says so of its state, `what`: for no longer than [`PATIENCE`].
+    fn wait_until(&self, what: &str, until: impl Fn(&FakeState) -> bool) {
+        let state = self.state.lock().unwrap();
+        let (state, waited) =
+            self.changed.wait_timeout_while(state, PATIENCE, |state| !until(state)).unwrap();
+        drop(state);
+        assert!(!waited.timed_out(), "{what}: not within {PATIENCE:?}");
+    }
+}
+
+/// A [`Fake`] as a daemon's backend.
+struct FakeBackend(Arc<Fake>);
+
+impl Backend for FakeBackend {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn sweep(&self) -> Result<usize, Errno> {
+        self.0.with(|state| {
+            state.swept += 1;
+            state.sweeps.pop_front().unwrap_or(Ok(0))
+        })
+    }
+
+    fn start(
+        &self,
+        source: Arc<dyn Source>,
+        starting: &Starting,
+    ) -> Result<Box<dyn Device>, Errno> {
+        let id = self.0.with(|state| {
+            state.starting += 1;
+            state.started += 1;
+            state.started - 1
+        });
+        let fake = Arc::clone(&self.0);
+        starting.on_cancel(Box::new(move || {
+            fake.with(|state| state.cancelled.insert(id));
+        }));
+        self.0.wait(|state| !state.stall_starts || state.cancelled.contains(&id));
+        self.0.with(|state| {
+            state.starting -= 1;
+            state.attached.insert(id);
+            state.sources.insert(id, Arc::clone(&source));
+        });
+        let fake = Arc::clone(&self.0);
+        Ok(Box::new(FakeDevice { id, fake, served: Served::default(), _source: source }))
+    }
+}
+
+/// A [`Fake`]'s device.
+struct FakeDevice {
+    id: u32,
+    fake: Arc<Fake>,
+    served: Served,
+    _source: Arc<dyn Source>,
+}
+
+impl Device for FakeDevice {
+    fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/dev/fake{}", self.id))
+    }
+
+    fn served(&self) -> &Served {
+        &self.served
+    }
+
+    fn failed(&self) -> Option<Errno> {
+        self.fake.with(|state| state.failed.contains(&self.id).then_some(Errno::EIO))
+    }
+
+    fn detach(&mut self, _force: bool) -> Result<(), Errno> {
+        self.fake.with(|state| state.detaching += 1);
+        self.fake.wait(|state| !state.hold_detaches);
+        self.fake.with(|state| {
+            state.detaching -= 1;
+            state.detaches += 1;
+            if let Some(errno) = state.detach_errors.pop_front() {
+                return Err(errno);
+            }
+            state.attached.remove(&self.id);
+            state.sources.remove(&self.id);
+            state.detached.insert(self.id);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for FakeDevice {
+    fn drop(&mut self) {
+        self.fake.with(|state| {
+            if state.attached.remove(&self.id) {
+                state.sources.remove(&self.id);
+                state.dropped_attached.insert(self.id);
+            }
+        });
+    }
+}
+
+/// A daemon of its own, its disks in `dir`, its bucket in memory, its devices `Fake`'s.
+fn daemon(dir: &Path) -> (Arc<Daemon>, Arc<Fake>) {
+    crate::tests::host();
+    let disks = dir.join("disks");
+    std::fs::create_dir(&disks).unwrap();
+    let daemon = Daemon::new();
+    daemon.configure_disks(&[disks]).unwrap();
+    let fake = Arc::new(Fake::default());
+    daemon.mounted.use_backend(Arc::new(FakeBackend(Arc::clone(&fake))));
+    (daemon, fake)
+}
+
+/// The image the disks of the tests hold: `len` bytes of `seed` and their offsets, at 0 and at
+/// 512 KiB, the rest holes.
+fn pattern(seed: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|at| seed ^ (at % 251) as u8).collect()
+}
+
+/// A version of a disk cell made on `daemon`'s host in `dir`, uploaded, whose image is `size`
+/// bytes: [`pattern`]'s at 0 and at 512 KiB, if within. The version, and the cell's path.
+fn disk_version(daemon: &Arc<Daemon>, dir: &Path, size: u64) -> (Key, PathBuf) {
+    let path = dir.join("disk");
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let opening = cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone());
+    let made = daemon.block_on(async {
+        let cell = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path,
+            (16 << 20, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping,
+        )
+        .await
+        .unwrap();
+        let open = Arc::new(cladefs_core::OpenCell::open_with(&path, opening).await.unwrap());
+        let writing = Arc::clone(&open);
+        tokio::task::spawn_blocking(move || {
+            let device = cladefs_fs::OpenCellDevice::new(writing, None).unwrap();
+            let options = block_device::Options {
+                max_extent_blocks: cladefs_fs::import::disk::DISK_MAX_EXTENT_BLOCKS,
+            };
+            let blocks =
+                BlockDevice::open(storage_device::DeviceHolder::new(device), options).unwrap();
+            blocks.resize(size).unwrap();
+            for (at, seed) in [(0, 1), (512 << 10, 2)] {
+                if at < size {
+                    let len = (64 << 10).min(size - at) as usize;
+                    blocks.write(at, &pattern(seed, len)).unwrap();
+                }
+            }
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let version = open.make_version(None).await.unwrap();
+        open.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(open).await;
+        (cell, version)
+    });
+    (made, path)
+}
+
+/// `daemon`'s mount of `key`, as it answers.
+fn mounted(daemon: &Arc<Daemon>, key: Key) -> Result<Mounted, Errno> {
+    daemon.block_on(mount(daemon, key)).map_err(|err| err.errno)
+}
+
+/// `daemon`'s unmount of `key`, `force` or not, as it answers.
+fn unmounted(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<(), Errno> {
+    daemon.block_on(unmount(daemon, key, force))
+}
+
+/// Waits until `until` is true, for no longer than [`PATIENCE`].
+fn wait_for(what: &str, until: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !until() {
+        assert!(Instant::now() < deadline, "{what}: not within {PATIENCE:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A version mounts once, on the device it then names again, which reads the version's image:
+/// its data, its holes as zeros, at any sector; unmounted, its device is detached, and nothing is
+/// left of it. Version 0, none, is refused, mounted or unmounted (#3143); a version not mounted
+/// is not there to unmount.
+#[test]
+fn a_mounted_disk_reads_its_version_until_unmounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    assert_eq!(mounted(&daemon, (key.0, 0)), Err(Errno::EINVAL));
+    assert_eq!(unmounted(&daemon, (key.0, 0), false), Err(Errno::EINVAL));
+    assert_eq!(unmounted(&daemon, key, false), Err(Errno::ENOENT));
+
+    let disk = mounted(&daemon, key).unwrap();
+    let expected = Mounted {
+        key,
+        device: PathBuf::from("/dev/fake0"),
+        size: 1 << 20,
+        reads: 0,
+        bytes_read: 0,
+        errors: 0,
+    };
+    assert_eq!(disk, expected);
+    assert_eq!(mounted(&daemon, key), Ok(expected.clone()), "mounted again: the same device");
+    assert_eq!(list(&daemon), vec![expected]);
+
+    let source = fake.with(|state| Arc::clone(&state.sources[&0]));
+    let read = |offset: u64, len: u32| daemon.block_on(Arc::clone(&source).read(offset, len));
+    let first = pattern(1, 64 << 10);
+    let second = pattern(2, 64 << 10);
+    assert_eq!(read(0, 4096), Ok(first[..4096].to_vec()));
+    assert_eq!(read(512, 1024), Ok(first[512..1536].to_vec()), "within a block");
+    assert_eq!(read(60 << 10, 8192), Ok([&first[60 << 10..], &[0; 4096][..]].concat()));
+    assert_eq!(read(200 << 10, 8192), Ok(vec![0; 8192]), "a hole");
+    assert_eq!(read((512 << 10) - 512, 1024), Ok([&[0; 512][..], &second[..512]].concat()));
+    assert_eq!(read((1 << 20) - 512, 512), Ok(vec![0; 512]), "its last sector");
+    assert_eq!(read(u64::MAX - 511, 512), Err(Errno::EINVAL), "past a u64");
+    drop(source);
+
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    assert_eq!(list(&daemon), vec![]);
+    assert_eq!(count(&daemon), 0);
+    assert_eq!(unmounted(&daemon, key, false), Err(Errno::ENOENT));
+    fake.with(|state| {
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.attached, BTreeSet::new());
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// A mount that waits for its version's slot behind an unmount mounts in the slot the version has
+/// then, never in the one the unmount forgot: its device is listed, and stays attached once the
+/// mount returns it (#3132).
+#[test]
+fn a_mount_behind_an_unmount_mounts_where_it_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    fake.with(|state| state.hold_detaches = true);
+    let unmounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { unmount(&daemon, key, false).await }
+    });
+    fake.wait_until("the unmount detaching", |state| state.detaching == 1);
+    let mounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
+    });
+    // The unmount's hold of the slot, and the mount's wait for it.
+    wait_for("the mount waiting for the slot", || daemon.mounted.holders(key) == 2);
+    fake.with(|state| state.hold_detaches = false);
+    assert_eq!(daemon.block_on(unmounting).unwrap(), Ok(()));
+    let disk = daemon.block_on(mounting).unwrap().unwrap();
+    assert_eq!(disk.device, PathBuf::from("/dev/fake1"));
+
+    assert_eq!(list(&daemon), vec![disk]);
+    fake.with(|state| {
+        assert_eq!(state.attached, BTreeSet::from([1]));
+        assert_eq!(state.dropped_attached, BTreeSet::new(), "a device lost as it was mounted");
+    });
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+}
+
+/// An unmount whose detach fails says so, and keeps the disk mounted, listed, for the next unmount
+/// to detach (#3136).
+#[test]
+fn a_failed_unmount_keeps_its_disk_for_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    let disk = mounted(&daemon, key).unwrap();
+
+    fake.with(|state| state.detach_errors.push_back(Errno::EIO));
+    assert_eq!(unmounted(&daemon, key, true), Err(Errno::EIO));
+    assert_eq!(list(&daemon), vec![disk]);
+    fake.with(|state| assert_eq!(state.attached, BTreeSet::from([0])));
+
+    assert_eq!(unmounted(&daemon, key, true), Ok(()));
+    assert_eq!(list(&daemon), vec![]);
+    fake.with(|state| {
+        assert_eq!(state.detaches, 2);
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// The devices daemons gone left are swept before the first mount, and at each mount after until
+/// a sweep succeeds, a mount going on meanwhile; then never again (#3144).
+#[test]
+fn sweeping_is_tried_again_until_it_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    fake.with(|state| state.sweeps.extend([Err(Errno::EMFILE), Ok(2)]));
+    for swept in [1, 2, 2] {
+        mounted(&daemon, key).unwrap();
+        assert_eq!(fake.with(|state| state.swept), swept);
+        assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    }
+}
+
+/// A drain begun as a disk's device starts, its kernel's reads of it stalled, stops the start, so
+/// that the mount returns (`EBUSY`) and the drain detaches the device, within its bound (#3137).
+#[test]
+fn the_drain_stops_a_mount_still_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    fake.with(|state| state.stall_starts = true);
+    let mounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
+    });
+    fake.wait_until("the device starting", |state| state.starting == 1);
+
+    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
+    assert_eq!(drained, Ok(()));
+    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.cancelled, BTreeSet::from([0]));
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// A disk whose device failed is listed no more, and is detached and mounted anew, on a device of
+/// its own, by the next mount of its version (#3139).
+#[test]
+fn a_failed_device_is_mounted_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    let disk = mounted(&daemon, key).unwrap();
+    assert_eq!(list(&daemon), vec![disk]);
+
+    fake.with(|state| state.failed.insert(0));
+    assert_eq!(list(&daemon), vec![]);
+    let again = mounted(&daemon, key).unwrap();
+    assert_eq!(again.device, PathBuf::from("/dev/fake1"));
+    assert_eq!(list(&daemon), vec![again]);
+    fake.with(|state| {
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.attached, BTreeSet::from([1]));
+    });
+}
+
+/// An image whose end is within a sector, which a block device can't hold, is refused before
+/// anything is started of it (#3141).
+#[test]
+fn an_image_of_part_of_a_sector_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), (1 << 20) + 1000);
+    assert_eq!(mounted(&daemon, key), Err(Errno::EINVAL));
+    assert_eq!(fake.with(|state| state.started), 0);
+    assert_eq!(count(&daemon), 0);
+}
+
+/// A version dropped since it was last mounted, still kept open here, mounts no more: `ENOENT`, as
+/// for any version its cell's head doesn't name (#3145).
+#[test]
+fn a_dropped_version_mounts_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _fake) = daemon(dir.path());
+    let (key, path) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let opening = cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping);
+    daemon.block_on(async {
+        let open = Arc::new(cladefs_core::OpenCell::open_with(&path, opening).await.unwrap());
+        open.drop_versions(&BTreeSet::from([key.1])).await.unwrap();
+        open.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(open).await;
+    });
+    assert_eq!(mounted(&daemon, key), Err(Errno::ENOENT));
+    assert_eq!(count(&daemon), 0);
+}
+
+/// A fork of a mounted version that fails by its cell (its host's disk full) returns its error at
+/// once: the version stays open for the disk, rather than its closing waiting for the disk's
+/// unmount, which the drain, waiting for the fork's call, never comes to (#3138).
+#[test]
+fn a_failed_fork_of_a_mounted_version_holds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    fail::cfg("cladefsd::fork_kept", "return").unwrap();
+    let to = dir.path().join("fork");
+    let forked = daemon.block_on(async {
+        tokio::time::timeout(PATIENCE, cells::fork_of_version(&daemon, key.0, key.1, to, None))
+            .await
+    });
+    fail::remove("cladefsd::fork_kept");
+    let forked = forked.expect("the failed fork returned");
+    assert_eq!(forked.map_err(|err| err.errno), Err(Errno::ENOSPC));
+    let disk = list(&daemon);
+    assert_eq!(disk.len(), 1, "{disk:?}");
+
+    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
+    assert_eq!(drained, Ok(()));
+    fake.with(|state| assert_eq!(state.detached, BTreeSet::from([0])));
+}

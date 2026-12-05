@@ -16,26 +16,39 @@
 //!   its own. What isn't on the host comes from its part cache, its peers and the bucket, as a
 //!   fork's reads do, under the daemon's governors. A request's runs are read at once, and the
 //!   device's requests (`ublk::DEPTH`) too, holding no thread.
+//! - **Devices** are the kernel's, behind [`Backend`]: Linux's ublk (`crate::ublk`), or none
+//!   (outside Linux, and in the simulation: `ENOTSUP`), or a test's, so that what this module
+//!   decides runs in tests on any host (hotbed review 500 #3186).
 //! - **Lifecycle.** One device a version, mounted once ([`mount`] again returns it), until
-//!   [`unmount`], which refuses while its block device is open but forced, or the daemon's drain
-//!   ([`unmount_all`]). A mount or unmount runs to its end on the daemon's runtime, whoever waits
-//!   for it, so that no caller gone leaves a device half made: the drain waits for those under
-//!   way, each holding its slot ([`State`]). Nothing is kept across restarts: a daemon killed
-//!   leaves its devices stopped, which the next one deletes before its first mount
-//!   (`ublk::sweep`).
+//!   [`unmount`], which refuses while something claims its block device (a filesystem mounted on
+//!   it) but forced, or the daemon's drain ([`unmount_all`]). A mount or unmount runs to its end on
+//!   the daemon's runtime, whoever waits for it, so that no caller gone leaves a device half made:
+//!   the drain waits for those under way, each holding its slot ([`State`]), and stops a device
+//!   still starting ([`Starting`]). A detach that fails keeps its disk, for the next unmount or the
+//!   drain to try again; a device whose queue failed is no longer listed, and is detached and
+//!   mounted anew by the next mount of its version. Nothing is kept across restarts: a daemon
+//!   killed leaves its devices stopped, which the next one deletes before its first mount
+//!   ([`Backend::sweep`]), and at each mount after until that succeeds.
 
-#[cfg(all(target_os = "linux", not(madsim)))]
-use crate::ublk;
 use crate::{Daemon, cells};
-#[cfg(all(target_os = "linux", not(madsim)))]
 use block_device::BlockDevice;
 use cladefs_core::{CellId, Errno};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[cfg(all(test, not(madsim)))]
+mod tests;
 
 /// A version, by its cell and its number: what names a mounted disk.
 pub(crate) type Key = (CellId, u64);
+
+/// The bytes of a sector, which a block device's size is counted in: a mounted disk's image is a
+/// whole number of them.
+pub(crate) const SECTOR: u64 = 512;
 
 /// A mounted disk, as [`mount`] and [`list`] say it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,49 +64,197 @@ pub(crate) struct Mounted {
     pub errors: u64,
 }
 
-/// A daemon's mounted disks: each version's slot, held as it is mounted or unmounted, and what is
-/// mounted in it.
+/// What a mounted disk's device reads: a version's disk image, of [`Source::size`] bytes, a whole
+/// number of sectors ([`SECTOR`]).
+pub(crate) trait Source: Send + Sync + 'static {
+    /// Its bytes.
+    fn size(&self) -> u64;
+    /// The `len` bytes at `offset`, within its size, read: exactly `len` of them.
+    fn read(
+        self: Arc<Self>,
+        offset: u64,
+        len: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>>;
+}
+
+/// What a device served since it was started.
 #[derive(Default)]
+pub(crate) struct Served {
+    /// Read requests answered with their data.
+    pub reads: AtomicU64,
+    /// Their bytes.
+    pub bytes: AtomicU64,
+    /// Requests failed: reads, and requests other than reads.
+    pub errors: AtomicU64,
+}
+
+/// The host kernel's side of mounted disks: what serves a [`Source`] as a block device.
+pub(crate) trait Backend: Send + Sync + 'static {
+    /// Whether the host serves any: `ENOTSUP` for every mount if not.
+    fn available(&self) -> bool;
+    /// Deletes the devices daemons gone left: how many. `Err` if any it found couldn't be, or
+    /// couldn't be looked at, which the next mount tries again. Blocks: called on a blocking
+    /// thread.
+    fn sweep(&self) -> Result<usize, Errno>;
+    /// Starts a device of `source`, once its block device is there. Blocks meanwhile, the kernel
+    /// reading the device as it adds it (its partitions): called on a blocking thread. Its reads
+    /// fail from when `starting` is cancelled ([`Starting::on_cancel`]), so that it returns then,
+    /// whatever they waited for.
+    fn start(&self, source: Arc<dyn Source>, starting: &Starting)
+    -> Result<Box<dyn Device>, Errno>;
+}
+
+/// A device a [`Backend`] started, until detached ([`Device::detach`]).
+pub(crate) trait Device: Send + 'static {
+    /// Its block device's path.
+    fn path(&self) -> PathBuf;
+    /// What it served.
+    fn served(&self) -> &Served;
+    /// Why it serves no more, if it doesn't: its queue failed, its block device's I/O failing.
+    fn failed(&self) -> Option<Errno>;
+    /// Detaches it: its block device goes, and it reads its source no more. Refused, `EBUSY`,
+    /// while something claims its block device (a filesystem mounted on it), unless `force`, which
+    /// fails the I/O of whatever has it from then on; what merely has it open is not asked (its
+    /// I/O fails from then on too). Never waits for what has it open. `Err` with what it did kept,
+    /// to try again from there. Blocks: called on a blocking thread.
+    fn detach(&mut self, force: bool) -> Result<(), Errno>;
+}
+
+/// No host kernel's devices, outside Linux and in the simulation.
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+struct Unavailable;
+
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+impl Backend for Unavailable {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn sweep(&self) -> Result<usize, Errno> {
+        Ok(0)
+    }
+
+    fn start(&self, _: Arc<dyn Source>, _: &Starting) -> Result<Box<dyn Device>, Errno> {
+        Err(Errno::ENOTSUP)
+    }
+}
+
+/// The host's backend: Linux's ublk.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn host_backend() -> Arc<dyn Backend> {
+    Arc::new(crate::ublk::Ublk)
+}
+
+/// The host's backend: none, outside Linux and in the simulation.
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+fn host_backend() -> Arc<dyn Backend> {
+    Arc::new(Unavailable)
+}
+
+/// A device starting ([`Backend::start`]), which the daemon's drain stops: what the backend says
+/// how to stop it with ([`Starting::on_cancel`]), and whether it was (hotbed review 500 #3137).
+#[derive(Default)]
+pub(crate) struct Starting(Mutex<Stopping>);
+
+#[derive(Default)]
+struct Stopping {
+    cancelled: bool,
+    stop: Option<Box<dyn Fn() + Send>>,
+}
+
+impl Starting {
+    /// Has `stop` called when the start is cancelled: at once, if it was.
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", not(madsim)))),
+        allow(dead_code, reason = "no device starts outside Linux, nor in the simulation")
+    )]
+    pub(crate) fn on_cancel(&self, stop: Box<dyn Fn() + Send>) {
+        let mut stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if stopping.cancelled {
+            stop();
+        }
+        stopping.stop = Some(stop);
+    }
+
+    /// Cancels the start: its device's reads fail from now on.
+    fn cancel(&self) {
+        let mut stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        stopping.cancelled = true;
+        if let Some(stop) = &stopping.stop {
+            stop();
+        }
+    }
+}
+
+/// A daemon's mounted disks: each version's slot, held as it is mounted or unmounted, and what is
+/// mounted in it; the backend serving them; and whether what daemons gone left was deleted.
 pub(crate) struct State {
-    slots: std::sync::Mutex<BTreeMap<Key, Slot>>,
-    /// Whether the devices daemons killed left were deleted (`ublk::sweep`), once.
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    swept: tokio::sync::OnceCell<()>,
+    slots: Mutex<BTreeMap<Key, Slot>>,
+    /// The host's ([`host_backend`]), or a test's.
+    backend: Mutex<Arc<dyn Backend>>,
+    /// Whether the devices daemons killed left were deleted ([`Backend::sweep`]): tried again at
+    /// each mount until they are, so that a moment of trouble leaves none for good (hotbed review
+    /// 500 #3144).
+    swept: tokio::sync::Mutex<bool>,
 }
 
 /// A version's slot: its disk, mounted, while it is.
 type Slot = Arc<tokio::sync::Mutex<Option<Disk>>>;
 
-/// A disk mounted: its device and what it reads.
-#[cfg_attr(
-    not(all(target_os = "linux", not(madsim))),
-    allow(dead_code, reason = "no disk is mounted outside Linux, nor in the simulation")
-)]
+/// A slot held ([`State::hold`]).
+type Held = tokio::sync::OwnedMutexGuard<Option<Disk>>;
+
+/// A disk mounted: its device, its bytes, and what it reads, the version pinned, let go of once
+/// the disk is detached and its device too lets it go.
 struct Disk {
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    device: ublk::Device,
+    device: Box<dyn Device>,
     size: u64,
+    _image: Arc<dyn Source>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::default(),
+            backend: Mutex::new(host_backend()),
+            swept: tokio::sync::Mutex::new(false),
+        }
+    }
 }
 
 impl State {
-    /// `key`'s slot, made if it has none.
-    fn slot(&self, key: Key) -> Slot {
-        let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(slots.entry(key).or_default())
+    /// `key`'s slot, held: made if `make` and it has none, else `None` if it has none. A slot
+    /// forgotten as it was waited for is the key's no more: the key's is waited for again, so that
+    /// nothing is mounted in a slot no one finds (hotbed review 500 #3132).
+    async fn hold(&self, key: Key, make: bool) -> Option<(Slot, Held)> {
+        loop {
+            let slot = {
+                let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                match make {
+                    true => Arc::clone(slots.entry(key).or_default()),
+                    false => Arc::clone(slots.get(&key)?),
+                }
+            };
+            let held = Arc::clone(&slot).lock_owned().await;
+            if self.is_slot(key, &slot) {
+                return Some((slot, held));
+            }
+        }
     }
 
-    /// `key`'s slot, if it has one.
-    fn existing(&self, key: Key) -> Option<Slot> {
-        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.get(&key).cloned()
+    /// Whether `slot` is `key`'s.
+    fn is_slot(&self, key: Key, slot: &Slot) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.get(&key).is_some_and(|kept| Arc::ptr_eq(kept, slot))
     }
 
-    /// Forgets `key`'s slot, `slot`, unless something was mounted in it since, or it was replaced.
-    fn forget(&self, key: Key, slot: &Slot, emptied: &Option<Disk>) {
-        if emptied.is_some() {
+    /// Forgets `key`'s slot, `slot`, held, unless something is mounted in it: those waiting for it
+    /// find it forgotten once they hold it ([`State::hold`]).
+    fn forget(&self, key: Key, slot: &Slot, held: &Option<Disk>) {
+        if held.is_some() {
             return;
         }
-        let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if slots.get(&key).is_some_and(|kept| Arc::ptr_eq(kept, slot)) {
             slots.remove(&key);
         }
@@ -101,50 +262,62 @@ impl State {
 
     /// The slots, with their keys.
     fn all(&self) -> Vec<(Key, Slot)> {
-        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.iter().map(|(key, slot)| (*key, Arc::clone(slot))).collect()
+    }
+
+    fn backend(&self) -> Arc<dyn Backend> {
+        Arc::clone(&self.backend.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Serves mounted disks with `backend`, a test's, from now on.
+    #[cfg(all(test, not(madsim)))]
+    fn use_backend(&self, backend: Arc<dyn Backend>) {
+        *self.backend.lock().unwrap_or_else(PoisonError::into_inner) = backend;
+    }
+
+    /// How many hold `key`'s slot, or wait for it, or look at it.
+    #[cfg(all(test, not(madsim)))]
+    fn holders(&self, key: Key) -> usize {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.get(&key).map_or(0, |slot| Arc::strong_count(slot) - 1)
     }
 }
 
 impl Disk {
     /// What it is, mounted at `key`.
     fn mounted(&self, key: Key) -> Mounted {
-        #[cfg(all(target_os = "linux", not(madsim)))]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            let served = self.device.served();
-            Mounted {
-                key,
-                device: ublk::block_path(self.device.id()),
-                size: self.size,
-                reads: served.reads.load(Relaxed),
-                bytes_read: served.bytes.load(Relaxed),
-                errors: served.errors.load(Relaxed),
-            }
+        use std::sync::atomic::Ordering::Relaxed;
+        let served = self.device.served();
+        Mounted {
+            key,
+            device: self.device.path(),
+            size: self.size,
+            reads: served.reads.load(Relaxed),
+            bytes_read: served.bytes.load(Relaxed),
+            errors: served.errors.load(Relaxed),
         }
-        #[cfg(not(all(target_os = "linux", not(madsim))))]
-        {
-            let _ = key;
-            unreachable!("no disk is mounted outside Linux: {}", self.size)
-        }
+    }
+}
+
+/// Whether `key` names a version: version 0 is none, `EINVAL`.
+fn named(key: Key) -> Result<(), Errno> {
+    match key.1 {
+        0 => Err(Errno::EINVAL),
+        _ => Ok(()),
     }
 }
 
 /// Mounts the version `key` on `daemon`, as the module says: its block device once it is there,
 /// or the one it was mounted on already.
 pub(crate) async fn mount(daemon: &Arc<Daemon>, key: Key) -> Result<Mounted, cells::CellError> {
+    named(key)?;
     let work = Arc::clone(daemon);
     let cleanup = daemon.cleanup_work.track();
     let mounting = daemon.spawn(async move {
         let _cleanup = cleanup;
-        let slot = work.mounted.slot(key);
-        let mut disk = slot.lock().await;
-        let mounted = match disk.as_ref().map(|mounted| mounted.mounted(key)) {
-            Some(mounted) => Ok(mounted),
-            // Its drain detaches what is mounted, and mounts nothing more.
-            None if crate::drain::draining(&work) => Err(Errno::EBUSY.into()),
-            None => mount_now(&work, key).await.map(|mounted| disk.insert(mounted).mounted(key)),
-        };
+        let (slot, mut disk) = work.mounted.hold(key, true).await.expect("a slot made");
+        let mounted = mount_held(&work, key, &mut disk).await;
         work.mounted.forget(key, &slot, &disk);
         mounted
     });
@@ -154,25 +327,48 @@ pub(crate) async fn mount(daemon: &Arc<Daemon>, key: Key) -> Result<Mounted, cel
     })
 }
 
-/// Unmounts the version `key`'s disk on `daemon`: `EBUSY` while its block device is open, unless
-/// `force`; `ENOENT` if it isn't mounted.
+/// Mounts the version `key` on `daemon` in `disk`, its slot, held.
+async fn mount_held(
+    daemon: &Arc<Daemon>,
+    key: Key,
+    disk: &mut Option<Disk>,
+) -> Result<Mounted, cells::CellError> {
+    // A disk whose device failed serves nothing: detached, and mounted anew (hotbed review 500
+    // #3139).
+    if let Some(errno) = disk.as_ref().and_then(|disk| disk.device.failed()) {
+        log::warn!(
+            "cladefsd: version {:x} of {}'s mounted disk failed ({errno}): mounting it anew",
+            key.1,
+            key.0
+        );
+        detach(disk, true).await?;
+    }
+    if let Some(mounted) = disk.as_ref() {
+        return Ok(mounted.mounted(key));
+    }
+    // Its drain detaches what is mounted, and mounts nothing more.
+    if crate::drain::draining(daemon) {
+        return Err(Errno::EBUSY.into());
+    }
+    let mounted = disk.insert(mount_now(daemon, key).await?).mounted(key);
+    // A drain begun as it started stopped it (`Starting`), and detaches it with the rest.
+    match crate::drain::draining(daemon) {
+        true => Err(Errno::EBUSY.into()),
+        false => Ok(mounted),
+    }
+}
+
+/// Unmounts the version `key`'s disk on `daemon`: `EBUSY` while something claims its block device,
+/// unless `force`; `ENOENT` if it isn't mounted; and what else its detach failed with, its disk
+/// kept, mounted still, for an unmount to try again (hotbed review 500 #3136).
 pub(crate) async fn unmount(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<(), Errno> {
+    named(key)?;
     let work = Arc::clone(daemon);
     let cleanup = daemon.cleanup_work.track();
     let unmounting = daemon.spawn(async move {
         let _cleanup = cleanup;
-        let slot = work.mounted.existing(key).ok_or(Errno::ENOENT)?;
-        let mut disk = slot.lock().await;
-        let unmounted = match disk.take() {
-            None => Err(Errno::ENOENT),
-            Some(mounted) => match unmount_now(mounted, force).await {
-                Ok(()) => Ok(()),
-                Err((errno, kept)) => {
-                    *disk = kept;
-                    Err(errno)
-                }
-            },
-        };
+        let (slot, mut disk) = work.mounted.hold(key, false).await.ok_or(Errno::ENOENT)?;
+        let unmounted = detach(&mut disk, force).await;
         work.mounted.forget(key, &slot, &disk);
         unmounted
     });
@@ -182,11 +378,42 @@ pub(crate) async fn unmount(daemon: &Arc<Daemon>, key: Key, force: bool) -> Resu
     })
 }
 
-/// The disks mounted on `daemon`, in order: not those being mounted or unmounted now.
+/// Detaches the disk of `held`, its slot ([`Device::detach`]): let go of once it is; kept, and
+/// why returned, if it isn't. `ENOENT` if nothing is mounted there.
+async fn detach(held: &mut Option<Disk>, force: bool) -> Result<(), Errno> {
+    let Some(mut disk) = held.take() else { return Err(Errno::ENOENT) };
+    let path = disk.device.path();
+    let detached = cells::blocking(move || {
+        let detached = disk.device.detach(force);
+        Ok((disk, detached))
+    })
+    .await;
+    match detached {
+        Ok((_, Ok(()))) => {
+            log::info!("cladefsd: {} unmounted", path.display());
+            Ok(())
+        }
+        Ok((disk, Err(errno))) => {
+            log::warn!("cladefsd: unmounting {}: {errno}", path.display());
+            *held = Some(disk);
+            Err(errno)
+        }
+        // Its work lost with the runtime: the disk went with it, its device detached, forced, as
+        // it dropped.
+        Err(errno) => Err(errno),
+    }
+}
+
+/// The disks mounted on `daemon`, in order: not those being mounted or unmounted now, nor those
+/// whose device failed, which serve nothing (hotbed review 500 #3139).
 pub(crate) fn list(daemon: &Daemon) -> Vec<Mounted> {
     let all = daemon.mounted.all().into_iter();
-    all.filter_map(|(key, slot)| slot.try_lock().ok()?.as_ref().map(|disk| disk.mounted(key)))
-        .collect()
+    all.filter_map(|(key, slot)| {
+        let disk = slot.try_lock().ok()?;
+        let disk = disk.as_ref().filter(|disk| disk.device.failed().is_none())?;
+        Some(disk.mounted(key))
+    })
+    .collect()
 }
 
 /// Unmounts every disk mounted on `daemon`, forced, as it drains: once those being mounted are.
@@ -209,7 +436,6 @@ pub(crate) fn count(daemon: &Daemon) -> usize {
 }
 
 /// A version's disk image, read through its kept cell: what a mounted disk's device reads.
-#[cfg(all(target_os = "linux", not(madsim)))]
 struct VersionImage {
     /// Its block device, over the version's cell, read-only: dropped before the version.
     blocks: Arc<BlockDevice>,
@@ -217,8 +443,7 @@ struct VersionImage {
     size: u64,
 }
 
-#[cfg(all(target_os = "linux", not(madsim)))]
-impl ublk::Source for VersionImage {
+impl Source for VersionImage {
     fn size(&self) -> u64 {
         self.size
     }
@@ -227,12 +452,11 @@ impl ublk::Source for VersionImage {
         self: Arc<Self>,
         offset: u64,
         len: u32,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>> {
         Box::pin(async move { self.read_at(offset, len).await })
     }
 }
 
-#[cfg(all(target_os = "linux", not(madsim)))]
 impl VersionImage {
     /// The `len` bytes at `offset`: the whole blocks around them read, each run of them from its
     /// extent, all at once, holes and what is past the image's end as zeros.
@@ -240,7 +464,8 @@ impl VersionImage {
         use block_device::Contents;
         let block = self.blocks.block_size();
         let end = offset.checked_add(u64::from(len)).ok_or(Errno::EINVAL)?;
-        let (first, last) = (offset / block * block, end.div_ceil(block) * block);
+        let first = offset / block * block;
+        let last = end.div_ceil(block).checked_mul(block).ok_or(Errno::EINVAL)?;
         let (runs, _, _lease) =
             self.blocks.runs_async_pinned(first, last - first).await.map_err(|err| {
                 log::warn!("cladefsd: a mounted disk's runs at {first}: {err:#}");
@@ -285,22 +510,36 @@ impl VersionImage {
     }
 }
 
+/// Deletes the devices daemons gone left ([`Backend::sweep`]) through `backend`, unless that was
+/// done on `daemon`: before its first mount, and at each mount after until it is (hotbed review
+/// 500 #3144). A mount goes on whether it was or not: a device left takes nothing from it.
+async fn sweep(daemon: &Daemon, backend: &Arc<dyn Backend>) {
+    let mut swept = daemon.mounted.swept.lock().await;
+    if *swept {
+        return;
+    }
+    let sweeping = Arc::clone(backend);
+    match cells::blocking(move || sweeping.sweep()).await {
+        Ok(0) => *swept = true,
+        Ok(deleted) => {
+            log::warn!("cladefsd: deleted {deleted} mounted disks' devices left by daemons gone");
+            *swept = true;
+        }
+        Err(errno) => log::warn!(
+            "cladefsd: deleting mounted disks' devices left by daemons gone: {errno}: tried again \
+             at the next mount"
+        ),
+    }
+}
+
 /// Mounts the version `key` on `daemon` now, its slot held.
-#[cfg(all(target_os = "linux", not(madsim)))]
 async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellError> {
-    if !ublk::available() {
-        log::warn!("cladefsd: mounting a disk: {} not there: the host has no ublk", ublk::CONTROL);
+    let backend = daemon.mounted.backend();
+    if !backend.available() {
+        log::warn!("cladefsd: mounting a disk: the host serves no block devices (no ublk)");
         return Err(Errno::ENOTSUP.into());
     }
-    let swept = daemon.mounted.swept.get_or_init(|| async {
-        match cells::blocking(ublk::sweep).await {
-            Ok(0) => {}
-            Ok(swept) => log::warn!("cladefsd: deleted {swept} ublk devices left by daemons gone"),
-            // The mount says what is wrong, if anything is.
-            Err(errno) => log::warn!("cladefsd: deleting ublk devices left: {errno}"),
-        }
-    });
-    swept.await;
+    sweep(daemon, &backend).await;
     let version = cells::pin_version(daemon, key).await?;
     let open_cell = Arc::clone(version.open_cell());
     if open_cell.kind() != Some(local_cell::Kind::Disk) {
@@ -338,52 +577,39 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
     })
     .await;
     let (blocks, size) = blocks?;
-    let image: Arc<dyn ublk::Source> = Arc::new(VersionImage { blocks, version, size });
-    let runtime = tokio::runtime::Handle::current();
-    let device = cells::blocking(move || ublk::Device::start(image, runtime)).await?;
+    // A block device is of whole sectors: an image ending within one would lose its end, its size
+    // said all the same (hotbed review 500 #3141).
+    if size == 0 || !size.is_multiple_of(SECTOR) {
+        log::warn!(
+            "cladefsd: mounting version {:x} of {}: its image's {size} bytes are no whole number \
+             of {SECTOR}-byte sectors",
+            key.1,
+            key.0
+        );
+        return Err(Errno::EINVAL.into());
+    }
+    let image: Arc<dyn Source> = Arc::new(VersionImage { blocks, version, size });
+    let starting = Arc::new(Starting::default());
+    let start = cells::blocking({
+        let (image, starting) = (Arc::clone(&image), Arc::clone(&starting));
+        move || backend.start(image, &starting)
+    });
+    tokio::pin!(start);
+    // A drain begun meanwhile stops it: its reads fail, so that the kernel's reading of it as it
+    // adds it ends, whatever they waited for (object storage out of reach), and the drain, which
+    // waits for this mount, goes on (hotbed review 500 #3137).
+    let device = tokio::select! {
+        started = &mut start => started,
+        () = crate::drain::started(daemon) => {
+            starting.cancel();
+            start.await
+        }
+    }?;
     log::info!(
         "cladefsd: version {:x} of {} mounted on {} ({size} bytes)",
         key.1,
         key.0,
-        ublk::block_path(device.id()).display()
+        device.path().display()
     );
-    Ok(Disk { device, size })
-}
-
-/// Unmounts `disk` now, its slot held: or, refused, why, and the disk back.
-#[cfg(all(target_os = "linux", not(madsim)))]
-async fn unmount_now(disk: Disk, force: bool) -> Result<(), (Errno, Option<Disk>)> {
-    let Disk { device, size } = disk;
-    let (device, busy) = cells::blocking(move || {
-        let busy = device.busy();
-        Ok((device, busy))
-    })
-    .await
-    .map_err(|errno| (errno, None))?;
-    match busy {
-        Ok(true) if !force => return Err((Errno::EBUSY, Some(Disk { device, size }))),
-        // Refused, the disk stays as it was.
-        Err(errno) if !force => return Err((errno, Some(Disk { device, size }))),
-        _ => {}
-    }
-    let id = device.id();
-    let stopped = cells::blocking(move || {
-        device.stop();
-        Ok::<_, Errno>(())
-    })
-    .await;
-    log::info!("cladefsd: ublk device {id} unmounted");
-    stopped.map_err(|errno| (errno, None))
-}
-
-/// Outside Linux, and in the simulation, no disk is mounted: there is no ublk.
-#[cfg(not(all(target_os = "linux", not(madsim))))]
-async fn mount_now(_: &Arc<Daemon>, _: Key) -> Result<Disk, cells::CellError> {
-    Err(Errno::ENOTSUP.into())
-}
-
-/// Outside Linux, and in the simulation, no disk is mounted to unmount.
-#[cfg(not(all(target_os = "linux", not(madsim))))]
-async fn unmount_now(disk: Disk, _: bool) -> Result<(), (Errno, Option<Disk>)> {
-    Err((Errno::ENOENT, Some(disk)))
+    Ok(Disk { device, size, _image: image })
 }

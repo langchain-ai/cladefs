@@ -353,8 +353,11 @@ service Cladefsd {
   // across restarts of the daemon: the caller mounts again.
   rpc MountDisk(MountDiskRequest) returns (MountDiskResponse);
   // Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-  // FAILED_PRECONDITION (EBUSY) while the block device is open, as mounted, unless `force`, which
-  // fails its I/O from then on; NOT_FOUND (ENOENT) if the version isn't mounted.
+  // FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
+  // it, or anything else that opened it exclusively), unless `force`; what merely has it open is
+  // not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
+  // for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
+  // for version 0. A detach that fails returns its error, the disk mounted still, to try again.
   rpc UnmountDisk(UnmountDiskRequest) returns (UnmountDiskResponse);
   // Lists the mounted disks (MountDisk), and what each has served.
   rpc ListMountedDisks(ListMountedDisksRequest) returns (ListMountedDisksResponse);
@@ -386,7 +389,7 @@ message UnmountDiskRequest {
   uint64 cell = 2;
   // The version mounted.
   uint64 version = 3;
-  // Detaches it even while its block device is open, failing the I/O of whatever has it open.
+  // Detaches it even while something claims its block device (a filesystem mounted on it).
   bool force = 4;
 }
 

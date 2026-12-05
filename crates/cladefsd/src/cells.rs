@@ -640,28 +640,44 @@ async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: Weak<HeldCel
             Some(left) => tokio::time::sleep(left).await,
             None => {
                 let Ok(hold) = hold_to_fork(&daemon, &key).await else { return };
-                if forked(&daemon, &key, &kept).is_some_and(|last| last.elapsed() >= LINGER) {
-                    // Register cleanup before removing the kept entry so `drain_daemon` cannot
-                    // return while `close_kept` is still discarding the version directory (board
-                    // 14867, hotbed review 266 #1453).
-                    let _cleanup = daemon.cleanup_work.track();
-                    return close_kept(&daemon, hold.take_kept()).await;
+                // Register cleanup before removing the kept entry so `drain_daemon` cannot
+                // return while `close_kept` is still discarding the version directory (board
+                // 14867, hotbed review 266 #1453).
+                let cleanup = daemon.cleanup_work.track();
+                let idle = take_unpinned(&hold, &kept, |kept| kept.forked.elapsed() >= LINGER);
+                if idle.is_some() {
+                    let _cleanup = cleanup;
+                    return close_kept(&daemon, idle).await;
                 }
             }
         }
     }
 }
 
-/// cladefs: closes `kept`, kept open at `key`, if it is kept still, one of its forks having failed.
+/// cladefs: closes `kept`, kept open at `key`, if it is kept still, one of its forks having failed;
+/// unless a mounted disk pins it, which reads it still: closing it would wait for the disk's
+/// unmount, and the failed fork's call with it, which a drain waits for before it unmounts the
+/// disk (hotbed review 500 #3138).
 async fn let_go_failed(daemon: &Daemon, key: &Path, kept: Weak<HeldCell>) {
     if forked(daemon, key, &kept).is_none() {
         return;
     }
     let Ok(hold) = hold_to_fork(daemon, key).await else { return };
-    if forked(daemon, key, &kept).is_some() {
-        let _cleanup = daemon.cleanup_work.track();
-        close_kept(daemon, hold.take_kept()).await;
-    }
+    let _cleanup = daemon.cleanup_work.track();
+    close_kept(daemon, take_unpinned(&hold, &kept, |_| true)).await;
+}
+
+/// cladefs: takes `open`, kept open at `hold`'s key, to close it, if it is kept still, no mounted
+/// disk pins it ([`Kept::pins`]), and `idle` says so of it: all of it looked at as it is taken, so
+/// that no pin comes between (hotbed review 500 #3138).
+fn take_unpinned(
+    hold: &Hold,
+    open: &Weak<HeldCell>,
+    idle: impl FnOnce(&Kept) -> bool,
+) -> Option<Kept> {
+    hold.take_kept_if(|kept| {
+        std::ptr::eq(Arc::as_ptr(&kept.held), open.as_ptr()) && kept.pins == 0 && idle(kept)
+    })
 }
 
 /// `open_cell`'s capacity, and the bytes it holds.
@@ -1950,6 +1966,11 @@ async fn opened_version(
         return Ok((dir, None));
     }
     let held = hold_to_fork_within(daemon, &dir, VERSION_WAIT).await?;
+    // Kept open by a fork that held it before: closing it (`close_kept_for_caller`, below) would
+    // wait for its holders, a mounted disk's pin among them (hotbed review 500 #3138).
+    if kept(daemon, &key).is_some() {
+        return Ok((dir, None));
+    }
     let pending_discard = daemon
         .pending_version_discards
         .lock()
@@ -2229,7 +2250,6 @@ pub(super) async fn warm_version(
 /// cladefs: a version kept open for a mounted disk (board 15893, `crate::mounted`): the version's
 /// kept cell ([`kept_version`]), pinned, so that its lingering never closes it while the disk is
 /// mounted ([`Kept::pins`]), and let go of as this drops, its lingering counted from then.
-#[cfg(all(target_os = "linux", not(madsim)))]
 pub(super) struct PinnedVersion {
     daemon: Arc<Daemon>,
     key: PathBuf,
@@ -2238,7 +2258,6 @@ pub(super) struct PinnedVersion {
     pinned: bool,
 }
 
-#[cfg(all(target_os = "linux", not(madsim)))]
 impl PinnedVersion {
     /// The version's cell, open.
     pub(super) fn open_cell(&self) -> &Arc<OpenCell> {
@@ -2246,7 +2265,6 @@ impl PinnedVersion {
     }
 }
 
-#[cfg(all(target_os = "linux", not(madsim)))]
 impl Drop for PinnedVersion {
     fn drop(&mut self) {
         let Some(held) = self.held.take() else { return };
@@ -2267,26 +2285,70 @@ impl Drop for PinnedVersion {
 
 /// cladefs: the version `version` of `cell` kept open here for a mounted disk, pinned
 /// ([`PinnedVersion`]): opened as a fork of it opens it, shared with its forks.
-#[cfg(all(target_os = "linux", not(madsim)))]
+///
+/// - **Pinned, or opened again.** Its kept cell let go of between its opening and its pinning (its
+///   lingering, a fork of it failing) closes once its holders let it go, this one among them: so
+///   it is let go of, and the version opened again, a few times at most (hotbed review 500
+///   #3138), rather than held unpinned, which would hold that close until the disk's unmount.
+/// - **Named still.** A version kept open, or whose directory is made here, is opened without a
+///   look at its cell's head ([`opened_version`]'s fast paths), which a fork checks again at its
+///   own steps: a mounted disk has none, so the head is read once it is pinned, and a version it
+///   no longer names (dropped since) refused, `ENOENT` (hotbed review 500 #3145).
 pub(super) async fn pin_version(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
 ) -> Result<PinnedVersion, CellError> {
+    const TRIES: usize = 3;
     let capacity = OpenCell::BLOCK_SIZE as u64;
-    let (dir, held, _) = kept_version_detailed(daemon, (cell, version), capacity, None).await?;
-    let key = cell_dir_key(&dir);
-    let is_held = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), Arc::as_ptr(&held));
-    let pinned = daemon
-        .table
-        .kept(&key, |kept| {
-            let pinned = is_held(kept);
-            if pinned {
-                kept.pins += 1;
-            }
-            pinned
-        })
-        .unwrap_or(false);
-    Ok(PinnedVersion { daemon: Arc::clone(daemon), key, held: Some(held), pinned })
+    for tried in 1..=TRIES {
+        let (dir, held, _) = kept_version_detailed(daemon, (cell, version), capacity, None).await?;
+        let key = cell_dir_key(&dir);
+        let is_held = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), Arc::as_ptr(&held));
+        let pinned = daemon
+            .table
+            .kept(&key, |kept| {
+                let pinned = is_held(kept);
+                if pinned {
+                    kept.pins += 1;
+                }
+                pinned
+            })
+            .unwrap_or(false);
+        let version_pinned =
+            PinnedVersion { daemon: Arc::clone(daemon), key, held: Some(held), pinned };
+        if !pinned {
+            log::info!(
+                "cladefsd: version {version:x} of {cell} let go of as it was pinned (try {tried})"
+            );
+            continue;
+        }
+        named_in_head(daemon, cell, version).await?;
+        return Ok(version_pinned);
+    }
+    Err(CellError {
+        errno: Errno::EBUSY,
+        reason: Some(format!("version {version:x} of {cell} let go of as often as it was pinned")),
+    })
+}
+
+/// cladefs: whether `cell`'s head, in the bucket, names its version `version`: `ENOENT` if not, or
+/// if it has none.
+async fn named_in_head(daemon: &Arc<Daemon>, cell: CellId, version: u64) -> Result<(), CellError> {
+    let bucket = daemon_bucket_on(daemon)?;
+    let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+        .await
+        .ok_or(Errno::ECONNABORTED)?;
+    let object = found.map_err(|err| {
+        log::warn!("cladefsd: reading head of {cell}: {err}");
+        let failure = local_cell::upload::Failure::Bucket(err);
+        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+        CellError { errno, reason: Some(failure.to_string()) }
+    })?;
+    if object.is_some_and(|object| object.version(version).is_some()) {
+        return Ok(());
+    }
+    log::warn!("cladefsd: version {version:x} of {cell}: its head names it no longer");
+    Err(Errno::ENOENT.into())
 }
 
 /// Schedules Stage 2 hydration on `kept` and releases it via [`release_held_behind`] (never raw
@@ -2535,6 +2597,8 @@ async fn fork_kept(
                 }
             }
         }
+        // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
+        fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         // A new cell of `tenant`'s, or of the kept cell's tenant's (TASK-364).
         let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
         // cladefs: awaited, its disk work off the runtime's threads (TASK-685.3).

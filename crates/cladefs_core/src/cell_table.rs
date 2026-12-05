@@ -924,16 +924,25 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
 
     /// Takes the cell kept open at its key, if one is, to close it.
     pub fn take_kept(&self) -> Option<P> {
+        self.take_kept_if(|_| true)
+    }
+
+    /// cladefs: takes the cell kept open at its key, if one is and `take` says to of it, to close
+    /// it: `take` asked under the table's lock, so that nothing changes what it looked at before it
+    /// is taken (a mounted disk's pin of it, hotbed review 500 #3138).
+    pub fn take_kept_if(&self, take: impl FnOnce(&mut P) -> bool) -> Option<P> {
         let mut inner = self.table.inner.lock().unwrap();
-        match inner.entries.get_mut(&self.key) {
-            Some(Entry::Daemon(open)) => match std::mem::replace(open, Open::Nothing) {
-                Open::Kept(kept) => Some(kept),
-                other => {
-                    *open = other;
-                    None
-                }
-            },
-            _ => None,
+        let Some(Entry::Daemon(open)) = inner.entries.get_mut(&self.key) else { return None };
+        let Open::Kept(kept) = open else { return None };
+        if !take(kept) {
+            return None;
+        }
+        match std::mem::replace(open, Open::Nothing) {
+            Open::Kept(kept) => Some(kept),
+            other => {
+                *open = other;
+                None
+            }
         }
     }
 }

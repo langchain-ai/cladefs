@@ -1650,9 +1650,7 @@ impl Cladefsd for Control {
     ) -> Result<Response<MountDiskResponse>, Status> {
         let MountDiskRequest { tenant, cell, version } = request.into_inner();
         let of = cell_id(tenant, cell)?;
-        if version == 0 {
-            return Err(status(Errno::EINVAL));
-        }
+        // Version 0, none, refused there (`EINVAL`), as UnmountDisk's.
         let mounted = match crate::mounted::mount(&self.daemon, (of, version)).await {
             Ok(mounted) => mounted,
             Err(err) => return Err(self.status_for_cell(of, err).await),

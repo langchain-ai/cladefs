@@ -60,8 +60,16 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mountpoint -q /dev || mount -t devtmpfs dev /dev
 export TMPDIR=/var/tmp HOME=/root RUST_BACKTRACE=1
-/mounted --ignored --test-threads 1
-echo "mounted disks' tests: exit $?"
+# Each test in a process of its own, as nextest runs them: a test sets the process's environment
+# for the daemons it starts, which another test's daemon, its threads alive still, would read
+# (hotbed review 500 #3142).
+status=0
+tests=$(/mounted --list --ignored | sed -n 's/: test$//p')
+[ -n "$tests" ] || status=1
+for test in $tests; do
+    /mounted --ignored --exact "$test" || status=1
+done
+echo "mounted disks' tests: exit $status"
 echo b > /proc/sysrq-trigger
 EOF
 sudo chmod 0755 "$work/root/init"

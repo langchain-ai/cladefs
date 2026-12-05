@@ -132,8 +132,8 @@ fn shared_bucket(dir: &Path) {
     let bucket = dir.join("bucket");
     std::fs::create_dir(&bucket).unwrap();
     let master_key: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
+    // SAFETY: each test runs in a process of its own (nextest, scripts/test-mounted-disks-guest.sh),
+    // whose other threads don't read the environment yet.
     unsafe {
         std::env::remove_var("CLADEFS_KMS");
         std::env::set_var("CLADEFS_MASTER_KEY", &master_key);
@@ -144,8 +144,9 @@ fn shared_bucket(dir: &Path) {
 
 /// A version imported on one host mounts on another, whose disks hold nothing of it: its device
 /// read-only, the EROFS on it read back whole, its parts fetched from the bucket as they are read
-/// and not before; mounted again, the same device; refused while mounted, unmounted once not,
-/// leaving nothing of ublk's open. What isn't a version, or is mounted not, is refused.
+/// and not before; mounted again, the same device; refused while a filesystem is mounted on it,
+/// unmounted once not, though something has it open still, leaving nothing of ublk's open. What
+/// isn't a version, or is mounted not, is refused.
 #[test]
 #[ignore = "root's: serves a ublk device and mounts an EROFS on it (scripts/test-mounted-disks.sh)"]
 fn a_version_mounts_read_only_and_reads_lazily() {
@@ -225,7 +226,11 @@ fn a_version_mounts_read_only_and_reads_lazily() {
     let busy = unmount_disk(&mut daemon, version, false).unwrap_err();
     assert_eq!(failure(busy), (tonic::Code::FailedPrecondition, Errno::EBUSY));
     run("umount", &[mnt.to_str().unwrap()]);
+    // What merely has the block device open claims it not: the unmount detaches it, not waiting
+    // for it to be closed (hotbed review 500 #3133).
+    let reader = std::fs::File::open(&device).unwrap();
     unmount_disk(&mut daemon, version, false).unwrap();
+    drop(reader);
     assert!(!device.exists(), "{} there still", device.display());
     assert!(!Path::new(&format!("/dev/ublkc{id}")).exists(), "its character device there still");
     let listed =
@@ -236,9 +241,9 @@ fn a_version_mounts_read_only_and_reads_lazily() {
     assert_eq!(failure(refused), (tonic::Code::NotFound, Errno::ENOENT));
 }
 
-/// A daemon drains with a disk mounted and an EROFS mounted on it: its device detached, the drain
-/// done within its bound all the same, nothing of ublk's left open; the device deleted once the
-/// filesystem mounted on it is unmounted.
+/// A daemon drains with a disk mounted and an EROFS mounted on it: its device detached and deleted,
+/// the drain done within its bound all the same, nothing of ublk's left open, nothing waiting for
+/// the filesystem mounted on it (hotbed review 500 #3135).
 #[test]
 #[ignore = "root's: serves a ublk device and mounts an EROFS on it (scripts/test-mounted-disks.sh)"]
 fn the_drain_detaches_mounted_disks() {
@@ -260,15 +265,7 @@ fn the_drain_detaches_mounted_disks() {
     assert_eq!(drained, Ok(()));
     let id = mounted.device.trim_start_matches("/dev/ublkb");
     assert!(!Path::new(&format!("/sys/block/ublkb{id}")).exists(), "its disk there still");
-    // Its deletion waits for the filesystem mounted on it, on a thread of its own.
+    assert!(!Path::new(&format!("/dev/ublkc{id}")).exists(), "its character device there still");
+    assert_eq!(ublk_held(), (vec![], vec![]));
     run("umount", &[mnt.to_str().unwrap()]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while Path::new(&format!("/dev/ublkc{id}")).exists() || ublk_held() != (vec![], vec![]) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "not deleted once unmounted: {:?} of ublk's held",
-            ublk_held()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }
