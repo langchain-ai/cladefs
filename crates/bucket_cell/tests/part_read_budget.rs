@@ -408,6 +408,141 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 default_mem_max_alloc as f64 / (1024.0 * 1024.0),
             );
         }
+
+        // 4b. Board 15886 (review 493 #3099): cold bucket reads with fresh default 64 MiB
+        // `Memory::default()` (where `take_spare_buf` returns `None`) and an empty `PartCache`.
+        // Warm only part 0, then read 8 distinct 1 MiB parts directly from the bucket via the
+        // zero-copy `read_chunks` / `read_into` paths: total heap allocations must stay within
+        // `delivered + stored_total + delivered / 8` (<= ~13 MiB for 50%-compressed Zstd, well
+        // below the 17 MiB default-memory ceiling) and run CRC32 exactly once per part.
+        for mode in [
+            "cold-default-single-chunks",
+            "cold-default-multipart-chunks",
+            "cold-default-read-into",
+        ] {
+            let cold_dir = tempfile::tempdir().unwrap();
+            let cold_cache = Arc::new(Cache::open(cold_dir.path(), 64 * PART).unwrap());
+            let cold_mem = Arc::new(Memory::default());
+            let _cold_hold = cold_mem.keys().hold(ring.clone());
+            let cold_fetcher = Fetcher::new(
+                bucket.clone(),
+                Budget::new(limits),
+                cold_mem,
+                Some(cold_cache.clone()),
+            );
+            // Warm only part 0 so the object tail is cached; parts WARMUP..(WARMUP + PARTS)
+            // remain absent from both `PartMemory` and `PartCache`.
+            rt.block_on(async {
+                let got =
+                    cold_fetcher.read_chunks(ext, loc, 0, PART, Priority::Demand).await.unwrap();
+                assert_eq!(got, &expected[..PART as usize]);
+            });
+            let mut reusable = vec![0u8; PART as usize];
+            let gets_before = bucket.stats().requests(Request::GetRange);
+            let crc_before = extent_frame::crc_checks();
+            let start_off = (WARMUP as u64) * PART;
+            let ((), alloc_cold) = measure_allocs(|| {
+                rt.block_on(async {
+                    match mode {
+                        "cold-default-single-chunks" => {
+                            for p in WARMUP..(WARMUP + PARTS) {
+                                let off = (p as u64) * PART;
+                                let got = cold_fetcher
+                                    .read_chunks(ext, loc, off, PART, Priority::Demand)
+                                    .await
+                                    .unwrap();
+                                assert_eq!(
+                                    got,
+                                    &expected[off as usize..off as usize + PART as usize]
+                                );
+                            }
+                        }
+                        "cold-default-multipart-chunks" => {
+                            let got = cold_fetcher
+                                .read_chunks(ext, loc, start_off, delivered, Priority::Demand)
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                got,
+                                &expected[start_off as usize..(start_off + delivered) as usize]
+                            );
+                        }
+                        "cold-default-read-into" => {
+                            for p in WARMUP..(WARMUP + PARTS) {
+                                let off = (p as u64) * PART;
+                                let n = cold_fetcher
+                                    .read_into(ext, loc, off, PART, Priority::Demand, &mut reusable)
+                                    .await
+                                    .unwrap();
+                                assert_eq!(n, PART as usize);
+                                assert_eq!(
+                                    &reusable[..n],
+                                    &expected[off as usize..off as usize + PART as usize]
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            });
+            let crc_cold = extent_frame::crc_checks() - crc_before;
+            let gets_cold = bucket.stats().requests(Request::GetRange) - gets_before;
+            assert_eq!(
+                gets_cold, PARTS as u64,
+                "{label} {mode} must fetch all {PARTS} cold parts from bucket, got {gets_cold}"
+            );
+            assert_eq!(
+                crc_cold, PARTS as u64,
+                "{label} {mode} must run CRC32 exactly once per part, got {crc_cold}"
+            );
+            assert!(
+                alloc_cold <= bucket_max_alloc,
+                "{label} {mode} allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
+                alloc_cold as f64 / (1024.0 * 1024.0),
+                delivered as f64 / (1024.0 * 1024.0),
+                bucket_max_alloc as f64 / (1024.0 * 1024.0),
+            );
+            assert!(
+                alloc_cold <= default_mem_max_alloc,
+                "{label} {mode} allocated {:.2} MiB for {:.2} MiB delivered (default-memory ceiling {:.2} MiB)",
+                alloc_cold as f64 / (1024.0 * 1024.0),
+                delivered as f64 / (1024.0 * 1024.0),
+                default_mem_max_alloc as f64 / (1024.0 * 1024.0),
+            );
+
+            // Re-reading the same 8 parts now resident in `PartMemory` via `read_chunks` must
+            // incur 0 bucket GETs, 0 CRC checks, and virtually zero heap allocation (no 1 MiB
+            // output buffer copies).
+            let gets_before = bucket.stats().requests(Request::GetRange);
+            let crc_before = extent_frame::crc_checks();
+            let ((), alloc_hot) = measure_allocs(|| {
+                rt.block_on(async {
+                    let got = cold_fetcher
+                        .read_chunks(ext, loc, start_off, delivered, Priority::Demand)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        got,
+                        &expected[start_off as usize..(start_off + delivered) as usize]
+                    );
+                });
+            });
+            assert_eq!(
+                bucket.stats().requests(Request::GetRange) - gets_before,
+                0,
+                "{label} {mode} hot PartMemory read_chunks must make 0 bucket GETs"
+            );
+            assert_eq!(
+                extent_frame::crc_checks() - crc_before,
+                0,
+                "{label} {mode} hot PartMemory read_chunks must run 0 CRC checks"
+            );
+            assert!(
+                alloc_hot < 64 * 1024,
+                "{label} {mode} hot PartMemory read_chunks allocated {} bytes (expected < 64 KiB)",
+                alloc_hot
+            );
+        }
     }
 
     // 5. Review 492 #3098: unaligned 1 MiB direct-I/O bounce buffers (`1 MiB + DIRECT_BLOCK`)

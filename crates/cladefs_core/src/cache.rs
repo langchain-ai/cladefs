@@ -1807,8 +1807,9 @@ impl StoredExtent {
 enum Found {
     /// Read from a cell of the host's.
     Read,
-    /// In object storage, which the fetch fetches: their bytes, as many as there are.
-    Fetch(BoxFuture<'static, std::result::Result<Vec<u8>, anyhow::Error>>),
+    /// In object storage, which the fetch fetches: zero-copy part slices, as many bytes as there
+    /// are (board 15886).
+    Fetch(BoxFuture<'static, std::result::Result<bucket_cell::fetch::ReadChunks, anyhow::Error>>),
 }
 
 impl StoredExtent {
@@ -1850,8 +1851,8 @@ impl Contents for StoredExtent {
         Box::pin(async move {
             if let Found::Fetch(fetched) = self.look(offset, buf)? {
                 let data = fetched.await?;
-                buf[..data.len()].copy_from_slice(&data);
-                buf[data.len()..].fill(0);
+                let copied = data.copy_into(buf);
+                buf[copied..].fill(0);
             }
             Ok(())
         })
@@ -1877,8 +1878,12 @@ impl Contents for StoredExtent {
                 Found::Fetch(fetched) => {
                     drop(buffer);
                     let data = fetched.await?;
-                    slab.write(0, &data)?;
-                    slab.zero(data.len() as u64)?;
+                    let mut pos = 0u64;
+                    for slice in data.slices() {
+                        slab.write(pos, slice)?;
+                        pos += slice.len() as u64;
+                    }
+                    slab.zero(pos)?;
                 }
             }
             Ok(())
@@ -1923,13 +1928,18 @@ impl Contents for StoredExtent {
             for (local, fetcher) in self.holders.open() {
                 let Some(fetcher) = fetcher else { continue };
                 if let Ok(Some(local_cell::Place::Bucket(location))) = local.place(id) {
-                    let Some(data) = fetcher.read_local_cached(id, location, offset, len).await?
+                    let Some(data) =
+                        fetcher.read_local_cached_chunks(id, location, offset, len).await?
                     else {
                         return Ok(false);
                     };
                     stats::add(Counter::PageInBytes, data.len() as u64);
-                    slab.write(0, &data)?;
-                    slab.zero(data.len() as u64)?;
+                    let mut pos = 0u64;
+                    for slice in data.slices() {
+                        slab.write(pos, slice)?;
+                        pos += slice.len() as u64;
+                    }
+                    slab.zero(pos)?;
                     return Ok(true);
                 }
             }
@@ -1967,7 +1977,7 @@ pub async fn fetched(
     location: extent_frame::segment::Location,
     offset: u64,
     len: u64,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<bucket_cell::fetch::ReadChunks> {
     let again = || {
         let local = local.upgrade().ok_or_else(|| {
             anyhow::Error::new(NoExtent(id)).context("its cell closed as it was fetched")
@@ -1975,14 +1985,14 @@ pub async fn fetched(
         let mut here = vec![0; len as usize];
         read_local(&local, id, offset, &mut here).map(|()| here)
     };
-    match fetcher.read_following(id, location, (offset, len), again).await? {
+    match fetcher.read_following_chunks(id, location, (offset, len), again).await? {
         Followed::Fetched(data) => {
             stats::add(Counter::FetchedBytes, data.len() as u64);
             Ok(data)
         }
         Followed::Here(here) => {
             stats::add(Counter::PageInBytes, here.len() as u64);
-            Ok(here)
+            Ok(bucket_cell::fetch::ReadChunks::from_vec(here))
         }
     }
 }

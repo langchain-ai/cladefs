@@ -1315,11 +1315,12 @@ impl OpenCell {
                     Ok(here)
                 };
                 let fetcher = self.fetcher();
-                let followed = fetcher.read_following(extent, location, (offset, len), again);
+                let followed =
+                    fetcher.read_following_chunks(extent, location, (offset, len), again);
                 match followed.await.map_err(fetch_errno)? {
                     crate::bucket::Followed::Fetched(fetched) => {
-                        data[..fetched.len()].copy_from_slice(&fetched);
-                        data[fetched.len()..].fill(0);
+                        let copied = fetched.copy_into(data);
+                        data[copied..].fill(0);
                     }
                     crate::bucket::Followed::Here(here) => data.copy_from_slice(&here),
                 }

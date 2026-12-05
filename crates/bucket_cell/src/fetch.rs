@@ -267,6 +267,166 @@ pub struct ReadBytes {
     pub source: Option<Source>,
 }
 
+/// Zero-copy view of a byte subrange within a cached [`PartBytes`] buffer (board 15886).
+#[derive(Clone)]
+pub struct PartSlice {
+    bytes: PartBytes,
+    range: Range<usize>,
+}
+
+impl PartSlice {
+    fn new(bytes: PartBytes, range: Range<usize>) -> Self {
+        assert!(
+            range.start <= range.end && range.end <= bytes.len(),
+            "PartSlice range {range:?} out of bounds for {} bytes",
+            bytes.len()
+        );
+        Self { bytes, range }
+    }
+}
+
+impl std::ops::Deref for PartSlice {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.range.clone()]
+    }
+}
+
+impl AsRef<[u8]> for PartSlice {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl std::fmt::Debug for PartSlice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartSlice").field("len", &self.len()).finish()
+    }
+}
+
+/// Zero-copy sequence of unpacked part slices returned by [`Fetcher::read_chunks`],
+/// [`Fetcher::read_sourced_chunks`], and [`Fetcher::read_local_cached_chunks`] (board 15886).
+///
+/// Holding [`PartSlice`] handles directly avoids allocating and copying a separate `Vec<u8>`
+/// per read, keeping cold Zstd bucket reads under default 64 MiB `Memory` well within the
+/// 2 MiB/MiB allocation budget while still allowing `PartMemory::take_spare_buf` to reclaim
+/// buffers once callers drop the returned handle.
+#[derive(Clone, Default)]
+pub struct ReadChunks {
+    slices: Vec<PartSlice>,
+    len: usize,
+}
+
+impl ReadChunks {
+    fn from_slices(slices: Vec<PartSlice>, len: usize) -> Self {
+        Self { slices, len }
+    }
+
+    /// Wraps an already-owned `Vec<u8>` without copying or reallocating its buffer.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        if len == 0 {
+            return Self::default();
+        }
+        let held = bytes.capacity() as u64;
+        let part = PartBytes::from_owned(Arc::new(bytes), held);
+        Self { slices: vec![PartSlice::new(part, 0..len)], len }
+    }
+
+    /// Total number of bytes across all slices.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether these chunks contain zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Ordered zero-copy byte slices covering this read.
+    pub fn slices(&self) -> &[PartSlice] {
+        &self.slices
+    }
+
+    /// Copies up to `dst.len()` bytes from these slices into `dst`, returning the number of bytes
+    /// copied.
+    pub fn copy_into(&self, dst: &mut [u8]) -> usize {
+        let mut pos = 0usize;
+        for slice in &self.slices {
+            let avail = dst.len().saturating_sub(pos);
+            if avail == 0 {
+                break;
+            }
+            let n = slice.len().min(avail);
+            dst[pos..pos + n].copy_from_slice(&slice[..n]);
+            pos += n;
+        }
+        pos
+    }
+
+    /// Materializes the slices into a single contiguous `Vec<u8>`.
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for slice in &self.slices {
+            out.extend_from_slice(slice);
+        }
+        out
+    }
+
+    /// Compares the byte sequence against `other` without allocating.
+    pub fn equals_slice(&self, other: &[u8]) -> bool {
+        if self.len != other.len() {
+            return false;
+        }
+        let mut pos = 0usize;
+        for slice in &self.slices {
+            let n = slice.len();
+            if &**slice != &other[pos..pos + n] {
+                return false;
+            }
+            pos += n;
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for ReadChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadChunks")
+            .field("len", &self.len)
+            .field("slices", &self.slices.len())
+            .finish()
+    }
+}
+
+impl PartialEq<[u8]> for ReadChunks {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.equals_slice(other)
+    }
+}
+
+impl PartialEq<&[u8]> for ReadChunks {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.equals_slice(other)
+    }
+}
+
+impl PartialEq<Vec<u8>> for ReadChunks {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.equals_slice(other)
+    }
+}
+
+/// Result of [`Fetcher::read_sourced_chunks`]: zero-copy unpacked [`ReadChunks`] together with
+/// `Source::Bucket` miss bytes and farthest [`Source`] (board 15562, board 15886).
+#[derive(Clone, Debug)]
+pub struct ReadSourcedChunks {
+    pub chunks: ReadChunks,
+    pub bucket_bytes: u64,
+    pub source: Option<Source>,
+}
+
 /// The bytes of `extent`, at `location` in `bucket`, read once, by a fetcher of its own that keeps
 /// nothing and bounds no GET: a ranged read of its object's tail, and of each part it is in,
 /// checked and decompressed. A host reads through its [`Fetcher`], which keeps the parts it
@@ -1511,6 +1671,7 @@ impl Recent {
 }
 
 /// What a read of a range of an object's data found in it.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
     Bytes(Vec<u8>),
@@ -1518,7 +1679,7 @@ enum Found {
 }
 
 enum FoundSourced {
-    Bytes(ReadBytes),
+    Chunks(ReadSourcedChunks),
     Gone,
 }
 
@@ -1682,7 +1843,36 @@ impl<B: Bucket> Fetcher<B> {
         len: u64,
         priority: Priority,
     ) -> Result<Vec<u8>, Error> {
-        Ok(self.read_sourced(extent, location, offset, len, priority).await?.bytes)
+        Ok(self.read_sourced_chunks(extent, location, offset, len, priority).await?.chunks.to_vec())
+    }
+
+    /// Zero-copy counterpart to [`Fetcher::read`] returning [`ReadChunks`] backed directly by
+    /// cached [`PartBytes`] buffers (board 15886).
+    pub async fn read_chunks(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+        priority: Priority,
+    ) -> Result<ReadChunks, Error> {
+        Ok(self.read_sourced_chunks(extent, location, offset, len, priority).await?.chunks)
+    }
+
+    /// Reads up to `len.min(dst.len() as u64)` bytes directly into `dst` without allocating an
+    /// intermediate output `Vec<u8>`, returning the number of bytes written (board 15886).
+    pub async fn read_into(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+        priority: Priority,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        let bounded = len.min(dst.len() as u64);
+        let chunks = self.read_chunks(extent, location, offset, bounded, priority).await?;
+        Ok(chunks.copy_into(dst))
     }
 
     /// Like [`Fetcher::read`], also returning how many uncompressed bytes of constituent parts
@@ -1696,13 +1886,31 @@ impl<B: Bucket> Fetcher<B> {
         len: u64,
         priority: Priority,
     ) -> Result<ReadBytes, Error> {
+        let read = self.read_sourced_chunks(extent, location, offset, len, priority).await?;
+        Ok(ReadBytes {
+            bytes: read.chunks.to_vec(),
+            bucket_bytes: read.bucket_bytes,
+            source: read.source,
+        })
+    }
+
+    /// Zero-copy counterpart to [`Fetcher::read_sourced`] returning [`ReadSourcedChunks`]
+    /// backed directly by cached [`PartBytes`] buffers (board 15562, board 15886).
+    pub async fn read_sourced_chunks(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+        priority: Priority,
+    ) -> Result<ReadSourcedChunks, Error> {
         let range = offset..offset.saturating_add(len);
         self.located(extent, location, range, priority, |key, tail, range| async move {
             if priority == Priority::Demand && !range.is_empty() {
                 self.read_ahead(&key, range.start / PART, (range.end - 1) / PART);
             }
-            Ok(match self.data_sourced(&key, &tail, range, priority).await? {
-                FoundSourced::Bytes(read) => Some(read),
+            Ok(match self.data_sourced_chunks(&key, &tail, range, priority).await? {
+                FoundSourced::Chunks(read) => Some(read),
                 FoundSourced::Gone => None,
             })
         })
@@ -1720,6 +1928,21 @@ impl<B: Bucket> Fetcher<B> {
         offset: u64,
         len: u64,
     ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .read_local_cached_chunks(extent, location, offset, len)
+            .await?
+            .map(|chunks| chunks.to_vec()))
+    }
+
+    /// Zero-copy counterpart to [`Fetcher::read_local_cached`] returning [`ReadChunks`] backed
+    /// directly by cached [`PartBytes`] buffers (board 15816, board 15886).
+    pub async fn read_local_cached_chunks(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ReadChunks>, Error> {
         let key = &location.key;
         let tail = {
             let mut tails = self.shared.memory.tails.lock().unwrap();
@@ -1754,7 +1977,10 @@ impl<B: Bucket> Fetcher<B> {
         let forget_gen = self.shared.memory.recent.forget_gen();
         let opened = tail.opened(&self.shared.memory.keys, key)?;
         let numbers = tail.parts().frame.parts_of(start..end);
-        let mut bytes = Vec::with_capacity((end - start) as usize);
+        let mut slices = Vec::with_capacity(
+            usize::try_from(numbers.end.saturating_sub(numbers.start)).unwrap_or(0),
+        );
+        let mut written = 0u64;
         enum LocalPart {
             Memory(Fetched),
             DiskUnpacked(PartBytes),
@@ -1923,12 +2149,15 @@ impl<B: Bucket> Fetcher<B> {
                     plain
                 }
             };
-            let at_pos = start + bytes.len() as u64;
+            let at_pos = start + written;
             let from = ((at_pos % PART) as usize).min(plain.len());
             let to = (from + (end - at_pos) as usize).min(plain.len());
-            bytes.extend_from_slice(&plain[from..to]);
+            if from < to {
+                slices.push(PartSlice::new(plain, from..to));
+                written += (to - from) as u64;
+            }
         }
-        Ok(Some(bytes))
+        Ok(Some(ReadChunks::from_slices(slices, written as usize)))
     }
 
     /// cladefs: whether it keeps the parts it fetches in a cache, which [`Fetcher::fetch_ahead`]
@@ -2287,14 +2516,18 @@ impl<B: Bucket> Fetcher<B> {
         };
         let Some(block) = table.block(extent) else { return Ok(None) };
         let range = block.offset..block.offset + u64::from(block.len);
-        match self.data(key, &tail, range, Priority::Demand).await? {
-            Found::Bytes(bytes) => table.find(&bytes, block, extent),
-            Found::Gone => Err(Error::Lost(key.to_owned())),
+        match self.data_sourced_chunks(key, &tail, range, Priority::Demand).await? {
+            FoundSourced::Chunks(read) => match read.chunks.slices() {
+                [single] => table.find(single, block, extent),
+                _ => table.find(&read.chunks.to_vec(), block, extent),
+            },
+            FoundSourced::Gone => Err(Error::Lost(key.to_owned())),
         }
     }
 
     /// The bytes `range` of the data of the object at `key`, whose tail is `tail`: read by the
     /// parts that hold them.
+    #[cfg(test)]
     async fn data(
         &self,
         key: &str,
@@ -2302,13 +2535,13 @@ impl<B: Bucket> Fetcher<B> {
         range: Range<u64>,
         priority: Priority,
     ) -> Result<Found, Error> {
-        Ok(match self.data_sourced(key, tail, range, priority).await? {
-            FoundSourced::Bytes(read) => Found::Bytes(read.bytes),
+        Ok(match self.data_sourced_chunks(key, tail, range, priority).await? {
+            FoundSourced::Chunks(read) => Found::Bytes(read.chunks.to_vec()),
             FoundSourced::Gone => Found::Gone,
         })
     }
 
-    async fn data_sourced(
+    async fn data_sourced_chunks(
         &self,
         key: &str,
         tail: &Arc<Tail>,
@@ -2325,7 +2558,10 @@ impl<B: Bucket> Fetcher<B> {
         let parts = numbers.clone().map(|part| self.part_counted(key, part, tail, priority));
         let parts = futures::future::try_join_all(parts).await?;
         let Range { start, end } = range;
-        let mut bytes = Vec::with_capacity((end - start) as usize);
+        let mut slices = Vec::with_capacity(
+            usize::try_from(numbers.end.saturating_sub(numbers.start)).unwrap_or(0),
+        );
+        let mut written = 0u64;
         let mut bucket_bytes = 0u64;
         let mut farthest: Option<Source> = None;
         for (number, (part, is_leader)) in numbers.zip(parts) {
@@ -2390,12 +2626,19 @@ impl<B: Bucket> Fetcher<B> {
             if source == Source::Bucket && is_leader {
                 bucket_bytes = bucket_bytes.saturating_add(opened_part.len());
             }
-            let at = start + bytes.len() as u64;
+            let at = start + written;
             let from = ((at % PART) as usize).min(part.len());
             let to = (from + (end - at) as usize).min(part.len());
-            bytes.extend_from_slice(&part[from..to]);
+            if from < to {
+                slices.push(PartSlice::new(part, from..to));
+                written += (to - from) as u64;
+            }
         }
-        Ok(FoundSourced::Bytes(ReadBytes { bytes, bucket_bytes, source: farthest }))
+        Ok(FoundSourced::Chunks(ReadSourcedChunks {
+            chunks: ReadChunks::from_slices(slices, written as usize),
+            bucket_bytes,
+            source: farthest,
+        }))
     }
 
     /// Reads ahead of a read of parts `first..=last` of the object at `key`: the part after them,

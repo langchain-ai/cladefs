@@ -1453,10 +1453,10 @@ pub fn upload_memory() -> UploadMemory {
     upload_memory_on(crate::Host::process())
 }
 
-/// cladefs: what [`HostFetcher::read_following`] read: fetched bytes, or what the cell holds, found
-/// again, the extent relocated into it.
-pub enum Followed<T> {
-    Fetched(Vec<u8>),
+/// cladefs: what [`HostFetcher::read_following`] / [`HostFetcher::read_following_chunks`] read:
+/// fetched bytes, or what the cell holds, found again, the extent relocated into it.
+pub enum Followed<T, F = Vec<u8>> {
+    Fetched(F),
     Here(T),
 }
 
@@ -1546,6 +1546,19 @@ impl HostFetcher {
         offset: u64,
         len: u64,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Failure>> + Send + use<> {
+        let chunks = self.read_chunks(extent, location, offset, len);
+        async move { Ok(chunks.await?.to_vec()) }
+    }
+
+    /// Zero-copy counterpart to [`HostFetcher::read`] returning [`fetch::ReadChunks`] backed
+    /// directly by cached [`fetch::PartBytes`] buffers (board 15886).
+    pub fn read_chunks(
+        &self,
+        extent: ExtentId,
+        location: Location,
+        offset: u64,
+        len: u64,
+    ) -> impl std::future::Future<Output = Result<fetch::ReadChunks, Failure>> + Send + use<> {
         let parts = self.parts.clone();
         let hydrator = self.hydrator.clone();
         // cladefs: for the guest request current, if any, there too: what the object store's
@@ -1553,14 +1566,15 @@ impl HostFetcher {
         // bucket requests' spans, gathering where it went (TASK-672.2).
         let parent = bucket_cell::trace::Parent::current();
         let reading = parent.around(async move {
-            let read = parts.read_sourced(extent, &location, offset, len, Priority::Demand).await?;
+            let read =
+                parts.read_sourced_chunks(extent, &location, offset, len, Priority::Demand).await?;
             if read.bucket_bytes > 0
                 && let Some((hydrator, origin, own_cell)) = hydrator
                 && own_cell != Some(extent.cell)
             {
                 hydrator.record_bucket_miss(origin, &location.key, read.bucket_bytes);
             }
-            Ok(read.bytes)
+            Ok(read.chunks)
         });
         let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
         // cladefs: `unconstrained` prevents tokio's thread-local coop budget from livelocking
@@ -1579,10 +1593,28 @@ impl HostFetcher {
         offset: u64,
         len: u64,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, Failure>> + Send + use<> {
+        let chunks = self.read_local_cached_chunks(extent, location, offset, len);
+        async move { Ok(chunks.await?.map(|chunks| chunks.to_vec())) }
+    }
+
+    /// Zero-copy counterpart to [`HostFetcher::read_local_cached`] returning
+    /// [`fetch::ReadChunks`] backed directly by cached [`fetch::PartBytes`] buffers
+    /// (board 15816, board 15886).
+    pub fn read_local_cached_chunks(
+        &self,
+        extent: ExtentId,
+        location: Location,
+        offset: u64,
+        len: u64,
+    ) -> impl std::future::Future<Output = Result<Option<fetch::ReadChunks>, Failure>> + Send + use<>
+    {
         let parts = self.parts.clone();
         let parent = bucket_cell::trace::Parent::current();
         let reading = parent.around(async move {
-            parts.read_local_cached(extent, &location, offset, len).await.map_err(Failure::from)
+            parts
+                .read_local_cached_chunks(extent, &location, offset, len)
+                .await
+                .map_err(Failure::from)
         });
         let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
         async move { unconstrained(read).await.map_err(|err| Failure::local(err, "fetching"))? }
@@ -1600,14 +1632,29 @@ impl HostFetcher {
     pub async fn read_following<T>(
         &self,
         extent: ExtentId,
+        location: Location,
+        range: (u64, u64),
+        again: impl FnMut() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Followed<T>> {
+        match self.read_following_chunks(extent, location, range, again).await? {
+            Followed::Fetched(chunks) => Ok(Followed::Fetched(chunks.to_vec())),
+            Followed::Here(here) => Ok(Followed::Here(here)),
+        }
+    }
+
+    /// Zero-copy counterpart to [`HostFetcher::read_following`] returning [`fetch::ReadChunks`]
+    /// on bucket hits (board 15886).
+    pub async fn read_following_chunks<T>(
+        &self,
+        extent: ExtentId,
         mut location: Location,
         (offset, len): (u64, u64),
         mut again: impl FnMut() -> anyhow::Result<T>,
-    ) -> anyhow::Result<Followed<T>> {
+    ) -> anyhow::Result<Followed<T, fetch::ReadChunks>> {
         let mut lost = String::new();
         for _ in 0..RELOCATED_MOST {
-            lost = match self.read(extent, location.clone(), offset, len).await {
-                Ok(bytes) => return Ok(Followed::Fetched(bytes)),
+            lost = match self.read_chunks(extent, location.clone(), offset, len).await {
+                Ok(chunks) => return Ok(Followed::Fetched(chunks)),
                 Err(Failure::Bucket(bucket_cell::Error::Lost(lost))) => lost,
                 Err(failure) => return Err(failure.into()),
             };
