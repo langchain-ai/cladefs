@@ -130,7 +130,12 @@ cladefs_rust_test(
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
-    target_compatible_with = _COMPAT,
+    # Native Linux unit tests (real host sockets/threads); madsim simulation runs in
+    # //crates/cladefs:madsim_test (board 15965).
+    target_compatible_with = select({
+        "//tools/bazel:linux_native": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     timeout = "long",
     deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],
 )

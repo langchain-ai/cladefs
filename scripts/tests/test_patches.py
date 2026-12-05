@@ -240,6 +240,7 @@ RUNNERS = {
     "scripts/loom-mutants.sh": "crates/c/loom-mutants",
     "crates/cladefs/mutants.sh": "crates/cladefs/mutants",
     "crates/bucket_cell/mutants.sh": "crates/bucket_cell/mutants",
+    "crates/extent_frame/mutants.sh": "crates/extent_frame/mutants",
 }
 
 

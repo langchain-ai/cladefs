@@ -274,21 +274,26 @@ impl Applied {
         if let Some(peers) = update.log.peers_for(my_bucket)
             && peers.generation > seen_gen
         {
-            if cladefs_core::bucket::peers_on(&daemon.host).is_some() {
+            if cladefs_core::bucket::peers_on(&daemon.host).is_some()
+                && crate::peers::site_on(daemon).is_empty()
+            {
                 match crate::peers::set_generation_on(
                     daemon,
                     my_bucket,
                     peers.generation,
                     peers.addresses.clone(),
                 ) {
-                    Ok(true) => {
+                    Ok(crate::peers::ApplyGeneration::Applied) => {
                         log::info!(
                             "cladefsd: updated peers for bucket {my_bucket} to generation {} ({} addresses)",
                             peers.generation,
                             peers.addresses.len()
                         );
                     }
-                    Ok(false) => {}
+                    Ok(
+                        crate::peers::ApplyGeneration::Stale
+                        | crate::peers::ApplyGeneration::Scoped,
+                    ) => {}
                     Err(errno) => {
                         log::warn!(
                             "cladefsd: ignoring peers generation {} for bucket {my_bucket}: {errno:?}",
@@ -806,11 +811,55 @@ mod tests {
             // A stale racing provisional bucket 0 update must not overwrite formatted bucket 1.
             assert_eq!(
                 crate::peers::set_generation_on(&daemon, 0, 99, vec!["127.0.0.1:9999".into()]),
-                Ok(false)
+                Ok(crate::peers::ApplyGeneration::Stale)
             );
             assert_eq!(
                 peers.addresses(),
                 vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9010".to_owned()]
+            );
+        });
+    }
+
+    /// Site-scoped daemons (`[peers].site` non-empty) must never pull flat bucket-wide
+    /// `PeersUpdated` addresses from the global `events` log (regression for multi-DC buckets
+    /// where home Tailscale peers were leaked onto cloud nodes via `events`).
+    #[test]
+    fn site_scoped_daemon_ignores_bucket_global_events_peers() {
+        let daemon = Daemon::new();
+        let _ = daemon.peer_site.set("vultr-cdg".to_owned());
+        daemon.block_on(async {
+            let routed = Arc::new(
+                ObjectBucket::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    "events-site-scoped-peers",
+                )
+                .unrouted(),
+            );
+            let home = routed.own();
+            bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+            let peers =
+                cladefs_core::bucket::peers::Peers::new("10.1.0.19:9185", |_| Arc::new(DummyLink));
+            cladefs_core::bucket::ask_peers_on(&daemon.host, routed.clone(), peers.clone())
+                .unwrap();
+
+            bucket_cell::events::publish(
+                &*home,
+                bucket_cell::events::Publish::PeersUpdated {
+                    bucket: 1,
+                    addresses: vec!["100.73.156.10:9185".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut runner = EventsRunner::new();
+            runner.tick(&daemon, &routed).await;
+            assert_eq!(
+                peers.addresses(),
+                vec!["10.1.0.19:9185".to_owned()],
+                "site-scoped daemon must ignore flat bucket-global PeersUpdated events"
             );
         });
     }

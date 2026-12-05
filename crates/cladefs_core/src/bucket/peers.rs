@@ -92,17 +92,47 @@ pub fn admits(
     (ours, our_url): (Option<Region>, &str),
     (theirs, their_url): (Option<Region>, &str),
 ) -> Result<(), String> {
+    admits_site((ours, our_url, ""), (theirs, their_url, ""))
+}
+
+/// cladefs: whether a host of region `ours`, bucket `our_url`, and peer site `our_site` serves a
+/// peer asking from `(theirs, their_url, their_site)`: same region/bucket ([`admits`]) AND same
+/// peer site (`[peers].site`). Peers never serve across cloud regions or across peer sites.
+pub fn admits_site(
+    (ours, our_url, our_site): (Option<Region>, &str, &str),
+    (theirs, their_url, their_site): (Option<Region>, &str, &str),
+) -> Result<(), String> {
     match (ours, theirs) {
-        (Some(ours), Some(theirs)) if ours == theirs => Ok(()),
+        (Some(ours), Some(theirs)) if ours == theirs => {}
         // This host's region and bucket never said: no peer's to learn (board 8437).
-        (Some(_), Some(theirs)) => Err(format!(
-            "asked from bucket {} of root {:x}, another region than this host's: peers never \
-             serve across regions",
-            theirs.home, theirs.root
-        )),
-        _ if their_url == our_url => Ok(()),
-        _ => Err("asked of a bucket not this host's".to_owned()),
+        (Some(_), Some(theirs)) => {
+            return Err(format!(
+                "asked from bucket {} of root {:x}, another region than this host's: peers never \
+                 serve across regions",
+                theirs.home, theirs.root
+            ));
+        }
+        _ if their_url == our_url => {}
+        _ => return Err("asked of a bucket not this host's".to_owned()),
     }
+    if our_site != their_site {
+        // Never echo unbounded or non-ASCII peer input in refusals (review 517 finding 3321), and
+        // never reveal this host's own site (board 8437).
+        let valid = their_site.len() <= 64
+            && their_site
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            return Err(
+                "asked from an invalid peer site label: peers never serve across sites".to_owned()
+            );
+        }
+        return Err(format!(
+            "asked from site {their_site:?}, another site than this host's: peers never serve \
+             across sites"
+        ));
+    }
+    Ok(())
 }
 
 /// What a host's asking of its peers did, since its start.
@@ -137,8 +167,17 @@ type Connect = Box<dyn Fn(&str) -> Arc<dyn Link> + Send + Sync>;
 pub struct Peers {
     me: String,
     connect: Connect,
-    others: RwLock<Vec<Arc<Member>>>,
+    others: RwLock<PeerRing>,
     counters: Arc<Counters>,
+}
+
+/// The current peer membership snapshot and its monotonic generation, incremented on every
+/// [`Peers::set`] call so stale async RPC failures cannot mark a replacement member foreign
+/// (review 517 finding 3318).
+#[derive(Default)]
+struct PeerRing {
+    members: Vec<Arc<Member>>,
+    generation: u64,
 }
 
 /// Another host: how it is reached, and how it fares.
@@ -178,11 +217,13 @@ impl Peers {
     }
 
     /// Has `addresses` be the hosts sharing the bucket, this one's among them or not: those it had
-    /// already kept as they were, down or not, their links too; the others reached anew.
-    pub fn set(&self, addresses: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut others = self.others.write().unwrap();
+    /// already kept as they were, down or not, their links too; the others reached anew. Returns
+    /// the new monotonic ring generation.
+    pub fn set(&self, addresses: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
+        let mut ring = self.others.write().unwrap();
+        ring.generation = ring.generation.saturating_add(1);
         let mut had: HashMap<String, Arc<Member>> =
-            others.drain(..).map(|member| (member.health.address.clone(), member)).collect();
+            ring.members.drain(..).map(|member| (member.health.address.clone(), member)).collect();
         let mut addresses: Vec<String> =
             addresses.into_iter().map(|address| address.as_ref().to_owned()).collect();
         addresses.sort();
@@ -196,16 +237,60 @@ impl Peers {
                 let health = Health { address, down_until, foreign, counters };
                 Arc::new(Member { link, health: Arc::new(health) })
             });
-            others.push(member);
+            ring.members.push(member);
         }
+        ring.generation
     }
 
     /// The hosts sharing the bucket, this one's address first.
     pub fn addresses(&self) -> Vec<String> {
-        let others = self.others.read().unwrap();
+        let ring = self.others.read().unwrap();
         std::iter::once(self.me.clone())
-            .chain(others.iter().map(|member| member.health.address.clone()))
+            .chain(ring.members.iter().map(|member| member.health.address.clone()))
             .collect()
+    }
+
+    /// The hosts sharing the bucket that have not been marked foreign (another region or site),
+    /// this one's address first.
+    pub fn active_addresses(&self) -> Vec<String> {
+        self.active_snapshot().0
+    }
+
+    /// Active (non-foreign) peer addresses (this host first) paired with the ring's current
+    /// generation token for stale-RPC-safe foreign marking.
+    pub fn active_snapshot(&self) -> (Vec<String>, u64) {
+        let ring = self.others.read().unwrap();
+        let addresses = std::iter::once(self.me.clone())
+            .chain(
+                ring.members
+                    .iter()
+                    .filter(|member| !member.health.is_foreign())
+                    .map(|member| member.health.address.clone()),
+            )
+            .collect();
+        (addresses, ring.generation)
+    }
+
+    /// Marks the peer at `address` as foreign (another cloud region or peer site) so neither
+    /// part fetches nor CAS calls ask it again until `set` replaces the peer list.
+    pub fn mark_foreign(&self, address: &str, why: &str) {
+        let ring = self.others.read().unwrap();
+        if let Some(member) = ring.members.iter().find(|member| member.health.address == address) {
+            member.health.foreign(why);
+        }
+    }
+
+    /// Marks `address` foreign only if the peer ring is still at `generation`, preventing a late
+    /// failure from an older membership from poisoning a replacement member at the same address
+    /// (review 517 finding 3318).
+    pub fn mark_foreign_if(&self, generation: u64, address: &str, why: &str) {
+        let ring = self.others.read().unwrap();
+        if ring.generation != generation {
+            return;
+        }
+        if let Some(member) = ring.members.iter().find(|member| member.health.address == address) {
+            member.health.foreign(why);
+        }
     }
 
     /// What its asking did, since its start.
@@ -227,13 +312,13 @@ impl peer::Peers for Peers {
         if !peer::served(key) {
             return None;
         }
-        let others = self.others.read().unwrap();
+        let ring = self.others.read().unwrap();
         // A peer of another region owns nothing: its parts' owners are this region's alone.
-        let ours = others.iter().filter(|member| !member.health.is_foreign());
+        let ours = ring.members.iter().filter(|member| !member.health.is_foreign());
         let addresses = std::iter::once(self.me.as_str())
             .chain(ours.map(|member| member.health.address.as_str()));
         let owner = owner_of(addresses, key, part)?;
-        let member = others.iter().find(|member| member.health.address == owner)?;
+        let member = ring.members.iter().find(|member| member.health.address == owner)?;
         member.health.up_at(Instant::now()).then(|| member.clone() as Arc<dyn Peer>)
     }
 }

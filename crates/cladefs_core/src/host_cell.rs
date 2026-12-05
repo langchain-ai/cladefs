@@ -1529,7 +1529,9 @@ pub fn made_version_on(
 ) {
     let mut made = host.host_cells().versions_made.lock().unwrap();
     made.retain(|&(of, id), _| of != cell || named.contains(&id));
-    made.insert((cell, version), path.to_owned());
+    if named.contains(&version) {
+        made.insert((cell, version), path.to_owned());
+    }
 }
 
 /// cladefs: the versions `ids` of `cell` were dropped on `host`.
@@ -1539,6 +1541,18 @@ pub fn dropped_versions_on(host: &crate::Host, cell: CellId, ids: &BTreeSet<u64>
         .lock()
         .unwrap()
         .retain(|&(of, id), _| of != cell || !ids.contains(&id));
+}
+
+/// Relocates any existing `versions_made` records for `cell` whose recorded source path is
+/// `from` to `to` without recreating removed entries or pruning newer versions (board 15967,
+/// review 515 #3300).
+pub fn move_version_source_on(host: &crate::Host, cell: CellId, from: &Path, to: &Path) {
+    let mut made = host.host_cells().versions_made.lock().unwrap();
+    for (&(of, _), path) in made.iter_mut() {
+        if of == cell && path == from {
+            *path = to.to_owned();
+        }
+    }
 }
 
 /// cladefs: how many versions it says this process made, which the tests bound.
@@ -3401,5 +3415,41 @@ mod tests {
         live_cell.close().await;
 
         tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
+    }
+
+    /// Board 15967 (review 515 #3300): `move_version_source_on` relocates existing staged version
+    /// source records to the published cell path without resurrecting a version dropped concurrently
+    /// or pruning a newer version recorded at the final path.
+    #[test]
+    fn move_version_source_relocates_without_resurrecting_or_pruning() {
+        let host = crate::Host::new();
+        let cell = CellId { tenant: 1, id: 7 };
+        let other = CellId { tenant: 1, id: 8 };
+        let staging = Path::new("/tmp/staging-import");
+        let final_path = Path::new("/tmp/cells/final");
+
+        // 1. Normal import: staged version 1 relocates to `final_path`.
+        made_version_on(&host, cell, 1, staging, &BTreeSet::from([1]));
+        made_version_on(&host, other, 1, staging, &BTreeSet::from([1]));
+        // A newer version 2 already recorded at `final_path` must not be pruned.
+        made_version_on(&host, cell, 2, final_path, &BTreeSet::from([1, 2]));
+        move_version_source_on(&host, cell, staging, final_path);
+        assert_eq!(version_made_of_on(&host, cell, 1).as_deref(), Some(final_path));
+        assert_eq!(version_made_of_on(&host, cell, 2).as_deref(), Some(final_path));
+        assert_eq!(
+            version_made_of_on(&host, other, 1).as_deref(),
+            Some(staging),
+            "other cell's record must stay untouched"
+        );
+
+        // 2. Dropped version 3 must not be resurrected by relocation.
+        made_version_on(&host, cell, 3, staging, &BTreeSet::from([1, 2, 3]));
+        dropped_versions_on(&host, cell, &BTreeSet::from([3]));
+        move_version_source_on(&host, cell, staging, final_path);
+        assert!(
+            version_made_of_on(&host, cell, 3).is_none(),
+            "relocation must not resurrect dropped version"
+        );
+        assert_eq!(version_made_of_on(&host, cell, 2).as_deref(), Some(final_path));
     }
 }

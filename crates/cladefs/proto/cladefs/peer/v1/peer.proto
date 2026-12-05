@@ -163,6 +163,9 @@ message MigratePrepareRequest {
   // Deprecated: peer live migration serves ephemeral cells only. Bucket-backed requests are
   // refused (FAILED_PRECONDITION); move bucket-backed cells through the bucket instead.
   bool bucket_backed = 13 [deprecated = true];
+  // The source host's peer site (`[peers].site`): live migration is strictly intra-site, refused
+  // (FAILED_PRECONDITION) if different from this host's. Empty for the default unscoped site.
+  string site = 14;
 }
 
 // A migration prepared.
@@ -172,6 +175,9 @@ message MigratePrepareResponse {
   // This host's token for its take of the migration, new to it, which the hand-over must name
   // (specs/ephemeral, boundToPrepare).
   uint64 token = 2;
+  // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
+  // target enforced intra-site admission even during rolling upgrades against older daemons.
+  string site = 3;
 }
 
 // A range of a file.
@@ -280,6 +286,9 @@ message GetPartRequest {
   // the owner so cold peer hydration never consumes foreground Demand budget or evicts PartMemory;
   // review 372 #2215).
   bool ahead = 10;
+  // The asker's peer site (`[peers].site`): peers never serve across sites (FAILED_PRECONDITION).
+  // Empty for the default unscoped site.
+  string site = 11;
 }
 
 // A part's stored bytes, as asked for.
@@ -300,6 +309,9 @@ message CasAsker {
   fixed64 root = 3;
   // The address the asker serves its peers at (`HOST:PORT`): where the blobs it announces are.
   string address = 4;
+  // The asker's peer site (`[peers].site`): peers never serve across sites (FAILED_PRECONDITION).
+  // Empty for the default unscoped site.
+  string site = 5;
 }
 
 // Where in the bucket a blob is: a range of a pack of the CAS prefix, its bytes stored as the
@@ -367,6 +379,9 @@ message CasLocateRequest {
 message CasLocateResponse {
   // Each of those asked it knows of.
   repeated CasLocation locations = 1;
+  // This responder's peer site (`[peers].site`), echoed so site-scoped clients can verify a peer's
+  // site before transferring blob or action payloads even during rolling upgrades.
+  string site = 2;
 }
 
 // Blobs a host holds, told to their owner.

@@ -22,8 +22,28 @@ use tonic::Status;
 /// The peer service's messages.
 pub(crate) use crate::peers::proto;
 
-/// How long a call of a peer's takes at most: a read of 48 MiB of blobs among them.
-const DEADLINE: Duration = Duration::from_secs(30);
+/// How long a small intra-DC metadata/action CAS RPC (`CasLocate`, `CasGetAction`,
+/// `CasPutAction`) waits at most before failing fast.
+const METADATA_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long `CasAnnounce` (carries up to 8 MiB of small blobs inline on `PutBlob`) waits at most.
+const ANNOUNCE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long `CasRead` (carries up to 48 MiB of blobs) waits at most.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Why a CAS RPC to a peer failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallError {
+    /// Network, timeout, or transient peer error: trip the circuit breaker with backoff.
+    Transient(String),
+    /// Peer belongs to another cloud region, bucket, or peer site: exclude as foreign until
+    /// `SetPeers` changes the peer list.
+    Foreign(String),
+    /// Same-site peer has `[cas]` disabled: cool down CAS calls without marking it foreign for
+    /// `GetPart`.
+    Disabled(String),
+}
 
 /// The most bytes of small blobs one announcement carries.
 const ANNOUNCE_BYTES: usize = 8 << 20;
@@ -118,46 +138,62 @@ fn digests(asked: &[Vec<u8>]) -> Result<Vec<Sha>, Status> {
 /// by other CASes of its process, or as a hostile peer would.
 #[async_trait::async_trait]
 pub(crate) trait Mesh: Send + Sync {
-    /// This host's peer address and the hosts sharing the bucket now, its own among them: none if
-    /// it asks no peers.
+    /// This host's peer address and the active same-site hosts sharing the bucket now, its own
+    /// among them: none if it asks no peers.
     fn members(&self) -> Option<(String, Vec<String>)>;
 
+    /// Same as [`Mesh::members`], paired with a monotonic ring generation so stale RPC failures
+    /// cannot mark a replacement member foreign (review 517 finding 3318).
+    fn members_with_gen(&self) -> Option<(String, Vec<String>, u64)> {
+        self.members().map(|(me, addresses)| (me, addresses, 0))
+    }
+
+    /// This host's peer site label (`""` for the default unscoped site).
+    fn site(&self) -> String {
+        String::new()
+    }
+
     /// Who this host is, as its calls say it.
-    fn asker(&self) -> Result<proto::CasAsker, String>;
+    fn asker(&self) -> Result<proto::CasAsker, CallError>;
+
+    /// Marks `address` foreign on the underlying peer ring only if the ring is still at
+    /// `generation`, so stale async failures cannot poison a replacement member (review 517
+    /// finding 3318).
+    fn mark_foreign(&self, _generation: u64, _address: &str, _why: &str) {}
 
     async fn read(
         &self,
         address: &str,
         request: proto::CasReadRequest,
-    ) -> Result<proto::CasReadResponse, String>;
+    ) -> Result<proto::CasReadResponse, CallError>;
 
     async fn locate(
         &self,
         address: &str,
         request: proto::CasLocateRequest,
-    ) -> Result<proto::CasLocateResponse, String>;
+    ) -> Result<proto::CasLocateResponse, CallError>;
 
     async fn announce(
         &self,
         address: &str,
         request: proto::CasAnnounceRequest,
-    ) -> Result<(), String>;
+    ) -> Result<(), CallError>;
 
     async fn get_action(
         &self,
         address: &str,
         request: proto::CasGetActionRequest,
-    ) -> Result<proto::CasGetActionResponse, String>;
+    ) -> Result<proto::CasGetActionResponse, CallError>;
 
     async fn put_action(
         &self,
         address: &str,
         request: proto::CasPutActionRequest,
-    ) -> Result<(), String>;
+    ) -> Result<(), CallError>;
 }
 
 /// The daemon's peers, as its CAS asks them: on its pooled, mutually authenticated channels
-/// (`crate::peers`), each call answered within [`DEADLINE`].
+/// (`crate::peers`), each call answered within its operation deadline.
 pub(crate) struct DaemonMesh(pub Weak<Daemon>);
 
 impl DaemonMesh {
@@ -165,86 +201,131 @@ impl DaemonMesh {
     fn client(
         &self,
         address: &str,
-    ) -> Result<(crate::peers::Client, crate::peers::PeerChannel), String> {
-        let daemon = self.0.upgrade().ok_or("the daemon is gone")?;
-        crate::peers::client_on(&daemon, address)
+    ) -> Result<(crate::peers::Client, crate::peers::PeerChannel), CallError> {
+        let daemon = self
+            .0
+            .upgrade()
+            .ok_or_else(|| CallError::Transient("the daemon is gone".to_owned()))?;
+        crate::peers::client_on(&daemon, address).map_err(CallError::Transient)
     }
 }
 
-/// `call`'s answer within [`DEADLINE`], as a peer's failure says it.
+/// `call`'s answer within `deadline`, classified for circuit breaking and foreign-peer exclusion.
 async fn answered<T>(
+    deadline: Duration,
     call: impl Future<Output = Result<tonic::Response<T>, Status>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(DEADLINE, call).await {
+) -> Result<T, CallError> {
+    match tokio::time::timeout(deadline, call).await {
         Ok(Ok(response)) => Ok(response.into_inner()),
-        Ok(Err(status)) => Err(format!("{:?}: {}", status.code(), status.message())),
-        Err(_) => Err(format!("no answer within {DEADLINE:?}")),
+        Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
+            let msg = status.message().to_owned();
+            if msg.contains("keeps no blobs") {
+                Err(CallError::Disabled(msg))
+            } else if msg.contains("shares its bucket with") {
+                // Transient rolling-SetPeers membership skew on CasAnnounce: retry after backoff
+                // rather than permanently marking the peer foreign.
+                Err(CallError::Transient(msg))
+            } else {
+                Err(CallError::Foreign(msg))
+            }
+        }
+        Ok(Err(status)) => {
+            Err(CallError::Transient(format!("{:?}: {}", status.code(), status.message())))
+        }
+        Err(_) => Err(CallError::Transient(format!("no answer within {deadline:?}"))),
     }
 }
 
 #[async_trait::async_trait]
 impl Mesh for DaemonMesh {
     fn members(&self) -> Option<(String, Vec<String>)> {
-        let daemon = self.0.upgrade()?;
-        let peers = cladefs_core::bucket::peers_on(&daemon.host)?;
-        Some((peers.me().to_owned(), peers.addresses()))
+        let (me, addresses, _) = self.members_with_gen()?;
+        Some((me, addresses))
     }
 
-    fn asker(&self) -> Result<proto::CasAsker, String> {
-        let daemon = self.0.upgrade().ok_or("the daemon is gone")?;
-        let (bucket, region) = daemon.peer_region.get().cloned().ok_or("serving no peers")?;
-        let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or("asking no peers")?;
+    fn members_with_gen(&self) -> Option<(String, Vec<String>, u64)> {
+        let daemon = self.0.upgrade()?;
+        let peers = cladefs_core::bucket::peers_on(&daemon.host)?;
+        let (addresses, generation) = peers.active_snapshot();
+        Some((peers.me().to_owned(), addresses, generation))
+    }
+
+    fn site(&self) -> String {
+        self.0.upgrade().map(|daemon| crate::peers::site_on(&daemon).to_owned()).unwrap_or_default()
+    }
+
+    fn asker(&self) -> Result<proto::CasAsker, CallError> {
+        let daemon = self
+            .0
+            .upgrade()
+            .ok_or_else(|| CallError::Transient("the daemon is gone".to_owned()))?;
+        let (bucket, region) = daemon
+            .peer_region
+            .get()
+            .cloned()
+            .ok_or_else(|| CallError::Transient("serving no peers".to_owned()))?;
+        let peers = cladefs_core::bucket::peers_on(&daemon.host)
+            .ok_or_else(|| CallError::Transient("asking no peers".to_owned()))?;
         Ok(proto::CasAsker {
             bucket,
             home: region.map_or(0, |region| u32::from(region.home)),
             root: region.map_or(0, |region| region.root),
             address: peers.me().to_owned(),
+            site: crate::peers::site_on(&daemon).to_owned(),
         })
+    }
+
+    fn mark_foreign(&self, generation: u64, address: &str, why: &str) {
+        if let Some(daemon) = self.0.upgrade()
+            && let Some(peers) = cladefs_core::bucket::peers_on(&daemon.host)
+        {
+            peers.mark_foreign_if(generation, address, why);
+        }
     }
 
     async fn read(
         &self,
         address: &str,
         request: proto::CasReadRequest,
-    ) -> Result<proto::CasReadResponse, String> {
+    ) -> Result<proto::CasReadResponse, CallError> {
         let (mut client, _channel) = self.client(address)?;
-        answered(client.cas_read(request)).await
+        answered(READ_DEADLINE, client.cas_read(request)).await
     }
 
     async fn locate(
         &self,
         address: &str,
         request: proto::CasLocateRequest,
-    ) -> Result<proto::CasLocateResponse, String> {
+    ) -> Result<proto::CasLocateResponse, CallError> {
         let (mut client, _channel) = self.client(address)?;
-        answered(client.cas_locate(request)).await
+        answered(METADATA_DEADLINE, client.cas_locate(request)).await
     }
 
     async fn announce(
         &self,
         address: &str,
         request: proto::CasAnnounceRequest,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         let (mut client, _channel) = self.client(address)?;
-        answered(client.cas_announce(request)).await.map(drop)
+        answered(ANNOUNCE_DEADLINE, client.cas_announce(request)).await.map(drop)
     }
 
     async fn get_action(
         &self,
         address: &str,
         request: proto::CasGetActionRequest,
-    ) -> Result<proto::CasGetActionResponse, String> {
+    ) -> Result<proto::CasGetActionResponse, CallError> {
         let (mut client, _channel) = self.client(address)?;
-        answered(client.cas_get_action(request)).await
+        answered(METADATA_DEADLINE, client.cas_get_action(request)).await
     }
 
     async fn put_action(
         &self,
         address: &str,
         request: proto::CasPutActionRequest,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         let (mut client, _channel) = self.client(address)?;
-        answered(client.cas_put_action(request)).await.map(drop)
+        answered(METADATA_DEADLINE, client.cas_put_action(request)).await.map(drop)
     }
 }
 
@@ -253,7 +334,7 @@ pub(crate) async fn read(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
-) -> Result<Vec<(Sha, Arc<[u8]>)>, String> {
+) -> Result<Vec<(Sha, Arc<[u8]>)>, CallError> {
     let request = proto::CasReadRequest {
         asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
@@ -261,7 +342,8 @@ pub(crate) async fn read(
     let answer = cas.mesh.read(address, request).await?;
     let mut given = Vec::with_capacity(answer.blobs.len());
     for blob in answer.blobs {
-        let sha = sha_of(&blob.digest).map_err(|status| status.message().to_owned())?;
+        let sha = sha_of(&blob.digest)
+            .map_err(|status| CallError::Transient(status.message().to_owned()))?;
         given.push((sha, blob.data.into()));
     }
     Ok(given)
@@ -274,20 +356,31 @@ pub(crate) async fn locate(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
-) -> Result<Vec<(Sha, Located)>, String> {
+) -> Result<Vec<(Sha, Located)>, CallError> {
+    let asker = cas.mesh.asker()?;
+    let expected_site = asker.site.clone();
     let request = proto::CasLocateRequest {
-        asker: Some(cas.mesh.asker()?),
+        asker: Some(asker),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
     let answer = cas.mesh.locate(address, request).await?;
+    // A site-scoped daemon requires the responder to echo the same site (catching older daemons
+    // that ignore `CasAsker.site` as well as cross-site peers; review 517 finding 3317).
+    if !expected_site.is_empty() && answer.site != expected_site {
+        return Err(CallError::Foreign(
+            "peer did not confirm matching peer site on CasLocate (older daemon or foreign site)"
+                .to_owned(),
+        ));
+    }
     let known: Vec<String> = cas.peers().map(|(_, addresses)| addresses).unwrap_or_default();
     let mut located = Vec::with_capacity(answer.locations.len());
     for location in answer.locations {
-        let invalid = |status: Status| format!("its answer: {}", status.message());
+        let invalid =
+            |status: Status| CallError::Transient(format!("its answer: {}", status.message()));
         let sha = sha_of(&location.digest).map_err(invalid)?;
         let remote = location.pack.as_ref().map(|pack| remote_of(cas, location.size, pack));
         let remote = remote.transpose().map_err(invalid)?;
-        // Peers this host doesn't share the bucket with are none it asks.
+        // Peers this host doesn't share the bucket and site with are none it asks.
         let holders = location
             .peers
             .into_iter()
@@ -305,7 +398,7 @@ pub(crate) async fn announce(
     cas: &Cas,
     address: &str,
     locations: Vec<proto::CasLocation>,
-) -> Result<(), String> {
+) -> Result<(), CallError> {
     let asker = cas.mesh.asker()?;
     let mut left = locations.into_iter().peekable();
     while left.peek().is_some() {
@@ -332,14 +425,15 @@ pub(crate) async fn get_action(
     cas: &Cas,
     address: &str,
     action: &Sha,
-) -> Result<Option<ActionResult>, String> {
+) -> Result<Option<ActionResult>, CallError> {
     let request =
         proto::CasGetActionRequest { asker: Some(cas.mesh.asker()?), action: action.to_vec() };
     let answer = cas.mesh.get_action(address, request).await?;
     if !answer.found {
         return Ok(None);
     }
-    let invalid = |status: Status| format!("its answer: {}", status.message());
+    let invalid =
+        |status: Status| CallError::Transient(format!("its answer: {}", status.message()));
     let outputs: Result<Vec<Output>, Status> =
         answer.outputs.iter().map(|output| output_of(cas, output)).collect();
     Ok(Some(ActionResult { result: answer.result, outputs: outputs.map_err(invalid)? }))
@@ -351,7 +445,7 @@ pub(crate) async fn put_action(
     address: &str,
     action: &Sha,
     kept: &ActionResult,
-) -> Result<(), String> {
+) -> Result<(), CallError> {
     let request = proto::CasPutActionRequest {
         asker: Some(cas.mesh.asker()?),
         action: action.to_vec(),
@@ -415,7 +509,7 @@ pub(crate) fn serve_locate(
             data: data.map(|data| data.to_vec()).unwrap_or_default(),
         });
     }
-    Ok(proto::CasLocateResponse { locations })
+    Ok(proto::CasLocateResponse { locations, site: cas.mesh.site() })
 }
 
 /// Serves a peer's `CasAnnounce`: each blob noted as held by the asker, where in the bucket it

@@ -410,7 +410,27 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
             Ok(Checked::Whole(bytes)) => {
                 let bytes = bucket_cell::Bytes::from(bytes);
                 match put_pack(&cas, &key, &bytes).await {
-                    Put::Uploaded => return (seq, Some(pack)),
+                    Put::Uploaded => {
+                        // If a recovered/delayed pack's creation date falls outside the
+                        // today/yesterday on-demand pack discovery window, publish a current-day
+                        // manifest BEFORE marking the pack `.up` on disk so a restart before the
+                        // manifest lands re-advertises it on recovery (review 517 #3322, review
+                        // 526 #3386).
+                        if !super::remote::is_recent_day(&cas, pack.date()) {
+                            let listed =
+                                [Listed { key: Arc::from(key.as_str()), table: pack.table() }];
+                            if let Err(why) = super::remote::write_manifest(&cas, &listed).await {
+                                let failures = failed(
+                                    format!("advertising old-dated pack in manifest: {why}"),
+                                    &key,
+                                );
+                                cas.bucket.pause(failures).await;
+                                continue;
+                            }
+                            cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return (seq, Some(pack));
+                    }
                     Put::Taken => {
                         log::error!(
                             "cladefsd: CAS: {key}: another object is there: its blobs uploaded \

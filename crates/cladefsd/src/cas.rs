@@ -64,9 +64,230 @@ pub mod proto {
     pub use cladefs_proto::cas_v1::*;
 }
 
-/// How long a peer that failed a CAS call is asked nothing: as long as a part's peer
-/// (`cladefs_core::bucket::peers::DOWN`).
-const DOWN: Duration = cladefs_core::bucket::peers::DOWN;
+/// Initial circuit-open backoff when a same-site peer fails a CAS RPC; doubles on consecutive
+/// failures up to [`CIRCUIT_MAX`].
+const CIRCUIT_BASE: Duration = Duration::from_secs(5);
+
+/// Maximum circuit-open backoff for a failing same-site peer (`cladefs_core::bucket::peers::DOWN`).
+const CIRCUIT_MAX: Duration = cladefs_core::bucket::peers::DOWN;
+
+/// Cooldown for a same-site peer whose `[cas]` is disabled.
+const CIRCUIT_DISABLED: Duration = Duration::from_secs(60);
+
+/// Per-peer circuit breaker state (Closed -> Open -> Half-Open single probe -> Closed/Open),
+/// versioned by a per-entry `member_id` (unique across remove/re-add) and monotonic `epoch` so
+/// stale RPC completions cannot reset a newer Open/Half-Open circuit or poison a replacement peer,
+/// while topology refreshes for unchanged members never strand an in-flight probe (review 517
+/// #3318, review 526 #3382, #3384, #3391).
+#[derive(Clone, Debug, Default)]
+struct CircuitState {
+    member_id: u64,
+    epoch: u64,
+    verified_site: bool,
+    failures: u32,
+    open_until: Option<Instant>,
+    probing: bool,
+    foreign: bool,
+}
+
+#[derive(Default)]
+struct CircuitsInner {
+    /// Highest `Peers` ring generation installed via `prune`; admissions sampled from an older
+    /// generation are rejected before creating ghost circuit state (review 526 #3391).
+    installed_peer_gen: u64,
+    next_member_id: u64,
+    next_state_epoch: u64,
+    states: HashMap<String, CircuitState>,
+}
+
+/// Cancellation-safe RAII guard for a CAS peer call admitted by [`PeerCircuits`].
+struct CircuitGuard {
+    circuits: Arc<Mutex<CircuitsInner>>,
+    address: String,
+    member_id: u64,
+    peer_gen: u64,
+    state_epoch: u64,
+    verified_site: bool,
+    probing: bool,
+    settled: bool,
+}
+
+impl CircuitGuard {
+    fn is_site_verified(&self) -> bool {
+        self.verified_site
+    }
+
+    fn mark_site_verified(&mut self) {
+        self.verified_site = true;
+        let mut inner = self.circuits.lock().unwrap();
+        if let Some(state) = inner.states.get_mut(&self.address)
+            && state.member_id == self.member_id
+            && state.epoch == self.state_epoch
+        {
+            state.verified_site = true;
+        }
+    }
+
+    fn succeeded(mut self) {
+        self.settled = true;
+        let mut inner = self.circuits.lock().unwrap();
+        let Some(state) = inner.states.get(&self.address) else {
+            return;
+        };
+        if state.member_id != self.member_id || state.epoch != self.state_epoch {
+            // A newer transition (Open, Half-Open probe, Foreign, or peer removal) superseded it.
+            return;
+        }
+        let next_epoch = if self.probing {
+            inner.next_state_epoch = inner.next_state_epoch.saturating_add(1);
+            inner.next_state_epoch
+        } else {
+            state.epoch
+        };
+        let state = inner.states.get_mut(&self.address).unwrap();
+        state.epoch = next_epoch;
+        state.failures = 0;
+        state.open_until = None;
+        state.probing = false;
+        if self.verified_site {
+            state.verified_site = true;
+        }
+    }
+
+    fn failed(mut self, cas: &Cas, err: peer::CallError) {
+        self.settled = true;
+        let now = Instant::now();
+        let mut inner = self.circuits.lock().unwrap();
+        let matches = inner
+            .states
+            .get(&self.address)
+            .is_some_and(|st| st.member_id == self.member_id && st.epoch == self.state_epoch);
+        if !matches {
+            // Superseded by a newer transition or prune: ignore stale failure.
+            return;
+        }
+        inner.next_state_epoch = inner.next_state_epoch.saturating_add(1);
+        let new_epoch = inner.next_state_epoch;
+        let state = inner.states.get_mut(&self.address).unwrap();
+        state.epoch = new_epoch;
+        state.probing = false;
+        // Clear cached site verification on any failure so a restarted/replaced daemon at the same
+        // address is re-verified before receiving payloads (review 526 finding 3384).
+        state.verified_site = false;
+        match err {
+            peer::CallError::Foreign(why) => {
+                let newly_foreign = !state.foreign;
+                state.foreign = true;
+                state.open_until = None;
+                drop(inner);
+                if newly_foreign {
+                    log::warn!("cladefsd: CAS: peer {}: {why}: excluded as foreign", self.address);
+                }
+                cas.mark_peer_foreign(self.peer_gen, &self.address, &why);
+            }
+            peer::CallError::Disabled(why) => {
+                let was_open = state.open_until.is_some();
+                state.failures = state.failures.saturating_add(1);
+                state.open_until = Some(now + CIRCUIT_DISABLED);
+                drop(inner);
+                if !was_open {
+                    log::warn!(
+                        "cladefsd: CAS: peer {}: {why}: asked nothing for {CIRCUIT_DISABLED:?}",
+                        self.address
+                    );
+                }
+            }
+            peer::CallError::Transient(why) => {
+                let was_open = state.open_until.is_some();
+                state.failures = state.failures.saturating_add(1);
+                let shift = state.failures.saturating_sub(1).min(4);
+                let backoff = CIRCUIT_BASE.saturating_mul(1u32 << shift).min(CIRCUIT_MAX);
+                state.open_until = Some(now + backoff);
+                drop(inner);
+                if !was_open {
+                    log::warn!(
+                        "cladefsd: CAS: peer {}: {why}: circuit open for {backoff:?}",
+                        self.address
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CircuitGuard {
+    fn drop(&mut self) {
+        if !self.settled && self.probing {
+            let mut inner = self.circuits.lock().unwrap();
+            if let Some(state) = inner.states.get_mut(&self.address)
+                && state.member_id == self.member_id
+                && state.epoch == self.state_epoch
+            {
+                state.probing = false;
+            }
+        }
+    }
+}
+
+/// Per-peer circuit breakers for CAS RPCs, admitting a single half-open probe after backoff
+/// expiry while fast-failing concurrent callers in 0 ms.
+#[derive(Default)]
+struct PeerCircuits {
+    inner: Arc<Mutex<CircuitsInner>>,
+}
+
+impl PeerCircuits {
+    fn acquire_at(&self, address: &str, peer_gen: u64, now: Instant) -> Option<CircuitGuard> {
+        let mut inner = self.inner.lock().unwrap();
+        if peer_gen < inner.installed_peer_gen {
+            return None;
+        }
+        if !inner.states.contains_key(address) {
+            inner.next_member_id = inner.next_member_id.saturating_add(1);
+            let member_id = inner.next_member_id;
+            inner
+                .states
+                .insert(address.to_owned(), CircuitState { member_id, ..CircuitState::default() });
+        }
+        let state = inner.states.get_mut(address).unwrap();
+        if state.foreign {
+            return None;
+        }
+        let (probing, member_id, state_epoch, verified_site) = match state.open_until {
+            Some(until) if now < until => return None,
+            Some(_) if state.probing => return None,
+            Some(_) => {
+                state.probing = true;
+                (true, state.member_id, state.epoch, state.verified_site)
+            }
+            None => (false, state.member_id, state.epoch, state.verified_site),
+        };
+        Some(CircuitGuard {
+            circuits: Arc::clone(&self.inner),
+            address: address.to_owned(),
+            member_id,
+            peer_gen,
+            state_epoch,
+            verified_site,
+            probing,
+            settled: false,
+        })
+    }
+
+    fn prune(&self, active: &[String], peer_gen: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if peer_gen > inner.installed_peer_gen {
+            inner.installed_peer_gen = peer_gen;
+        }
+        inner.states.retain(|address, _| active.contains(address));
+        // Retained members keep their `member_id` and `epoch` so an active half-open probe is
+        // never stranded (review 526 #3382), while clearing `verified_site` forces re-verification
+        // if an address was reassigned across topology updates (review 526 #3384).
+        for state in inner.states.values_mut() {
+            state.verified_site = false;
+        }
+    }
+}
 
 /// The most digests one call of the control API names (FindMissingBlobs, BatchGetBlobs), and blobs
 /// one BatchPutBlobs carries.
@@ -318,6 +539,9 @@ pub(crate) struct Counts {
     pub packs_uploaded: AtomicU64,
     pub bytes_uploaded: AtomicU64,
     pub announces_failed: AtomicU64,
+    pub peer_fast_fails: AtomicU64,
+    pub index_refreshes: AtomicU64,
+    pub packs_discovered: AtomicU64,
     pub actions_published: AtomicU64,
     pub actions_given_up: AtomicU64,
     pub manifests_written: AtomicU64,
@@ -356,8 +580,10 @@ pub(crate) struct Cas {
     index: Mutex<Bounded<Sha, Entry>>,
     memory: Mutex<Bounded<Sha, Arc<[u8]>>>,
     actions: Mutex<Bounded<Sha, Arc<ActionResult>>>,
-    /// The peers that failed a call, and until when they are asked nothing.
-    down: Mutex<HashMap<String, Instant>>,
+    /// Per-peer circuit breakers (Closed / Open with backoff / Half-Open single probe / Foreign).
+    circuits: PeerCircuits,
+    /// Coalesced on-demand R2 index/pack refresher for cross-DC sharing.
+    refresher: remote::Refresher,
     /// Whether what the bucket holds of the CAS was read, as the daemon started
     /// ([`remote::keep_up`]).
     indexed: tokio::sync::watch::Sender<bool>,
@@ -465,7 +691,8 @@ impl Cas {
                 let outputs = (action.outputs.len() as u64).saturating_mul(128);
                 (action.result.len() as u64).saturating_add(outputs).saturating_add(ACTION_WEIGHT)
             })),
-            down: Mutex::default(),
+            circuits: PeerCircuits::default(),
+            refresher: remote::Refresher::new(),
             indexed: tokio::sync::watch::channel(false).0,
             evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
             announcing: Announcing::default(),
@@ -494,10 +721,21 @@ impl Cas {
         self.runtime.spawn(future);
     }
 
-    /// This host's peer address and the hosts sharing the bucket now, its own first; none if it
-    /// asks no peers.
+    /// This host's peer address and the active same-site hosts sharing the bucket now, its own
+    /// first; none if it asks no peers.
     fn peers(&self) -> Option<(String, Vec<String>)> {
         self.mesh.members()
+    }
+
+    /// Prunes circuit breaker state for peers removed by `SetPeers` / `SetScopedPeers` at ring
+    /// generation `peer_gen`.
+    pub(crate) fn prune_peers(&self, active: &[String], peer_gen: u64) {
+        self.circuits.prune(active, peer_gen);
+    }
+
+    /// Marks `address` foreign on the peer ring only if still at `generation`.
+    fn mark_peer_foreign(&self, generation: u64, address: &str, why: &str) {
+        self.mesh.mark_foreign(generation, address, why);
     }
 
     /// The owner of the blob (or action) whose SHA-256 is `sha` among `addresses`: by rendezvous
@@ -520,36 +758,38 @@ impl Cas {
         (owner != me).then(|| owner.to_owned())
     }
 
-    /// Whether the peer at `address` may be asked: one of the hosts sharing the bucket now, not
-    /// this one, and not down since it last failed. Every call of a peer's asks first, so that no
-    /// host removed, nor one a peer or this host's index names alone, is asked (review 501 finding
-    /// 3165).
-    fn up(&self, address: &str) -> bool {
-        let member = self.peers().is_some_and(|(me, addresses)| {
-            address != me && addresses.iter().any(|known| known == address)
-        });
+    /// Admits a CAS call to `address` if it is an active member of this host's peer ring (and not
+    /// this host; review 501 finding 3165) and its circuit breaker is closed or ready for a single
+    /// half-open probe. Returns `None` (counting a fast-fail) when an active member's circuit is
+    /// open, foreign, or already being probed.
+    fn admit_peer(&self, address: &str) -> Option<CircuitGuard> {
+        let (me, addresses, peer_gen) = self.mesh.members_with_gen()?;
+        let member = address != me && addresses.iter().any(|known| known == address);
         if !member {
-            return false;
+            return None;
         }
-        let mut down = self.down.lock().unwrap();
-        match down.get(address) {
-            Some(until) if Instant::now() < *until => false,
-            Some(_) => {
-                down.remove(address);
-                true
-            }
-            None => true,
+        let guard = self.circuits.acquire_at(address, peer_gen, Instant::now());
+        if guard.is_none() {
+            self.counts.peer_fast_fails.fetch_add(1, Ordering::Relaxed);
         }
+        guard
     }
 
-    /// The peer at `address` failed, as `why` says: asked nothing for [`DOWN`].
-    fn failed(&self, address: &str, why: &str) {
-        let mut down = self.down.lock().unwrap();
-        if down.insert(address.to_owned(), Instant::now() + DOWN).is_none() {
-            log::warn!("cladefsd: CAS: peer {address}: {why}: asked nothing for {DOWN:?}");
+    /// On a site-scoped daemon (`[peers].site` non-empty), confirms via a zero-payload
+    /// `CasLocate(&[])` that `address` echoes the same site before transferring inline blob bytes
+    /// or action results (review 517 finding 3317). Cached per peer once verified.
+    async fn ensure_peer_site(
+        &self,
+        address: &str,
+        guard: &mut CircuitGuard,
+    ) -> Result<(), peer::CallError> {
+        if guard.is_site_verified() || self.mesh.site().is_empty() {
+            return Ok(());
         }
+        peer::locate(self, address, &[]).await?;
+        guard.mark_site_verified();
+        Ok(())
     }
-
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
     /// bucket at its key. Nothing if the pack was given back meanwhile.
     fn learn_pack(&self, pack: &store::Pack) {
@@ -911,24 +1151,40 @@ impl Cas {
             }
         }
         let told = by_owner.into_iter().map(|(owner, located)| async move {
-            let failed = match self.up(owner) {
-                false => Err("down".to_owned()),
-                true => {
-                    let locations = located.iter().map(|(_, location)| location.clone()).collect();
-                    peer::announce(self, owner, locations).await
-                }
-            };
-            if let Err(err) = failed {
-                self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
-                if err != "down" {
-                    self.failed(owner, &err);
-                }
+            let remember_failed = |located: Vec<(Sha, peer::proto::CasLocation)>| {
                 let mut again = self.announcing.failed.lock().unwrap();
                 for (sha, mut location) in located {
                     // Its bytes not kept: its owner told where it is, and by whom.
                     location.data = Vec::new();
                     location.has_data = false;
                     again.insert(sha, location);
+                }
+            };
+            let Some(mut guard) = self.admit_peer(owner) else {
+                self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                remember_failed(located);
+                return;
+            };
+            let has_inline = located.iter().any(|(_, loc)| loc.has_data);
+            if has_inline && let Err(err) = self.ensure_peer_site(owner, &mut guard).await {
+                self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                let foreign = matches!(err, peer::CallError::Foreign(_));
+                guard.failed(self, err);
+                if !foreign {
+                    remember_failed(located);
+                }
+                return;
+            }
+            let locations = located.iter().map(|(_, location)| location.clone()).collect();
+            match peer::announce(self, owner, locations).await {
+                Ok(()) => guard.succeeded(),
+                Err(err) => {
+                    self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                    let foreign = matches!(err, peer::CallError::Foreign(_));
+                    guard.failed(self, err);
+                    if !foreign {
+                        remember_failed(located);
+                    }
                 }
             }
         });
@@ -988,8 +1244,9 @@ impl Cas {
         for digest in wanted {
             found.push(self.here(digest).await);
         }
-        // The hinted peer, if one of the hosts sharing the bucket, and not this one.
-        if !hint.is_empty() && self.up(hint) && found.iter().any(Option::is_none) {
+        // The hinted peer, if one of the active same-site hosts sharing the bucket, and not this
+        // one (`read_from` enforces membership and circuit breaking via `admit_peer`).
+        if !hint.is_empty() && found.iter().any(Option::is_none) {
             self.read_from(hint, wanted, &mut found).await;
         }
         // What each blob's owner knows of it, or this host's index.
@@ -1013,35 +1270,142 @@ impl Cas {
                 holders.entry(holder).or_default().push(*at);
             }
         }
-        // The peers holding them, those of the hosts sharing the bucket now alone.
-        for (holder, ats) in holders {
-            let ats: Vec<usize> = ats.into_iter().filter(|at| found[*at].is_none()).collect();
-            if ats.is_empty() || !self.up(&holder) {
-                continue;
+        // The same-site peers holding them, queried concurrently via `FuturesUnordered`: track
+        // remaining candidate holders per digest so exhausted digests and already-found digests
+        // stop waiting immediately without stalling on redundant holders (review 517 #3319,
+        // review 526 #3390).
+        if !holders.is_empty() {
+            let mut remaining: HashMap<usize, usize> = HashMap::new();
+            let mut in_flight = futures::stream::FuturesUnordered::new();
+            for (holder, ats) in holders {
+                let ats: Vec<usize> = ats.into_iter().filter(|at| found[*at].is_none()).collect();
+                if ats.is_empty() {
+                    continue;
+                }
+                for &at in &ats {
+                    *remaining.entry(at).or_default() += 1;
+                }
+                let asked: Vec<Digest> = ats.iter().map(|at| wanted[*at]).collect();
+                let cas = Arc::clone(self);
+                in_flight.push(async move {
+                    let got = cas.fetch_from(&holder, &asked).await;
+                    ats.into_iter().zip(got).collect::<Vec<_>>()
+                });
             }
-            let asked: Vec<Digest> = ats.iter().map(|at| wanted[*at]).collect();
-            let mut got = vec![None; asked.len()];
-            self.read_from(&holder, &asked, &mut got).await;
-            for (at, blob) in ats.into_iter().zip(got) {
-                if blob.is_some() {
-                    found[at] = blob;
+            while let Some(batch) = in_flight.next().await {
+                for (at, blob) in batch {
+                    if found[at].is_none()
+                        && let Some(blob) = blob
+                    {
+                        self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
+                        self.cache(&wanted[at], &blob);
+                        found[at] = Some(blob);
+                        remaining.remove(&at);
+                    } else if let Some(left) = remaining.get_mut(&at) {
+                        *left = left.saturating_sub(1);
+                        if *left == 0 {
+                            remaining.remove(&at);
+                        }
+                    }
+                }
+                if remaining.is_empty() {
+                    break;
                 }
             }
         }
         // The bucket, once this host knows what it holds.
+        // 1. Try any coordinates already known (from owner hints or local index) first so normal
+        //    reads do 0 R2 LIST calls, and any stale/deleted/out-of-range peer hint is retired
+        //    before discovery (review 517 #3320, review 526 #3392).
+        // 2. If any blob is still unresolved, run a coalesced, linearizable on-demand R2
+        //    `_cas/index/` refresh and retry authoritative reads even after a partial scan failure
+        //    so newly learned blobs still succeed (review 526 #3387); if still unresolved, scan
+        //    unlisted `_cas/packs/` suffix tables and retry once more.
+        // 3. Propagate any bucket/discovery error only to blobs that remain unresolved as
+        //    UNAVAILABLE rather than NOT_FOUND (review 517 #3312).
+        let mut unavailable: HashMap<usize, String> = HashMap::new();
+        let mut discovery_err: Option<String> = None;
         if found.iter().any(Option::is_none) {
             self.indexed().await;
+            let initial_reads: Vec<(usize, Remote)> = (0..wanted.len())
+                .filter(|at| found[*at].is_none())
+                .filter_map(|at| {
+                    let remote = remotes.remove(&at).or_else(|| {
+                        let index = self.index.lock().unwrap();
+                        index.peek(&wanted[at].sha).and_then(|entry| entry.in_bucket().cloned())
+                    })?;
+                    Some((at, remote))
+                })
+                .collect();
+            self.read_bucket_batch(wanted, initial_reads, &mut found, &mut unavailable).await;
+            let needs_discovery =
+                |found: &[Option<Arc<[u8]>>], unavailable: &HashMap<usize, String>| {
+                    (0..wanted.len())
+                        .any(|at| found[at].is_none() && !unavailable.contains_key(&at))
+                };
+            if needs_discovery(&found, &unavailable) {
+                if let Err(err) = self.refresher.refresh_manifests().await {
+                    discovery_err.get_or_insert(err);
+                }
+                let reads = self.authoritative_reads(wanted, &found, &unavailable);
+                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+            }
+            if discovery_err.is_none() && needs_discovery(&found, &unavailable) {
+                if let Err(err) = self.refresher.refresh_packs().await {
+                    discovery_err.get_or_insert(err);
+                }
+                let reads = self.authoritative_reads(wanted, &found, &unavailable);
+                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+            }
         }
-        let reads: Vec<(usize, Remote)> = (0..wanted.len())
-            .filter(|at| found[*at].is_none())
+        found
+            .into_iter()
+            .zip(wanted)
+            .enumerate()
+            .map(|(at, (blob, digest))| {
+                blob.ok_or_else(|| {
+                    let sha = format::hex(&digest.sha);
+                    match unavailable.remove(&at).or_else(|| discovery_err.clone()) {
+                        Some(why) => Status::unavailable(format!("{sha}: the bucket: {why}")),
+                        None => {
+                            self.counts.missing.fetch_add(1, Ordering::Relaxed);
+                            Status::not_found(format!("{sha}: no host has it, nor the bucket"))
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Collects authoritative (`entry.remote`) bucket coordinates for still-unresolved blobs.
+    fn authoritative_reads(
+        &self,
+        wanted: &[Digest],
+        found: &[Option<Arc<[u8]>>],
+        unavailable: &HashMap<usize, String>,
+    ) -> Vec<(usize, Remote)> {
+        let index = self.index.lock().unwrap();
+        (0..wanted.len())
+            .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
             .filter_map(|at| {
-                let remote = remotes.remove(&at).or_else(|| {
-                    let index = self.index.lock().unwrap();
-                    index.peek(&wanted[at].sha).and_then(|entry| entry.in_bucket().cloned())
-                })?;
+                let remote = index.peek(&wanted[at].sha).and_then(|entry| entry.remote.clone())?;
                 Some((at, remote))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Reads `reads` from the bucket up to 32 at a time, caching successful blobs and recording
+    /// per-digest bucket outages in `unavailable`.
+    async fn read_bucket_batch(
+        self: &Arc<Self>,
+        wanted: &[Digest],
+        reads: Vec<(usize, Remote)>,
+        found: &mut [Option<Arc<[u8]>>],
+        unavailable: &mut HashMap<usize, String>,
+    ) {
+        if reads.is_empty() {
+            return;
+        }
         // Made first, then polled 32 at once: a stream mapping a closure that borrows is no
         // future a `Send` service's can hold (rust-lang/rust#102211).
         let mut reading = Vec::with_capacity(reads.len());
@@ -1057,30 +1421,50 @@ impl Cas {
         }
         let read: Vec<(usize, Result<Option<Arc<[u8]>>, String>)> =
             futures::stream::iter(reading).buffer_unordered(32).collect().await;
-        let mut unavailable: HashMap<usize, String> = HashMap::new();
         for (at, blob) in read {
             match blob {
-                Ok(blob) => found[at] = blob,
+                Ok(Some(blob)) => found[at] = Some(blob),
+                Ok(None) => {}
                 Err(why) => drop(unavailable.insert(at, why)),
             }
         }
-        found
-            .into_iter()
-            .zip(wanted)
-            .enumerate()
-            .map(|(at, (blob, digest))| {
-                blob.ok_or_else(|| {
-                    let sha = format::hex(&digest.sha);
-                    match unavailable.remove(&at) {
-                        Some(why) => Status::unavailable(format!("{sha}: the bucket: {why}")),
-                        None => {
-                            self.counts.missing.fetch_add(1, Ordering::Relaxed);
-                            Status::not_found(format!("{sha}: no host has it, nor the bucket"))
-                        }
+    }
+
+    /// Fetches `wanted` from `address`, checking digests without caching (callers deduplicate and
+    /// cache the winning reply once; review 517 finding 3319).
+    async fn fetch_from(&self, address: &str, wanted: &[Digest]) -> Vec<Option<Arc<[u8]>>> {
+        let mut got = vec![None; wanted.len()];
+        let Some(mut guard) = self.admit_peer(address) else {
+            return got;
+        };
+        if let Err(err) = self.ensure_peer_site(address, &mut guard).await {
+            guard.failed(self, err);
+            return got;
+        }
+        let mut asking: BTreeMap<Sha, Vec<usize>> = BTreeMap::new();
+        for at in 0..wanted.len() {
+            asking.entry(wanted[at].sha).or_default().push(at);
+        }
+        let shas: Vec<Sha> = asking.keys().copied().collect();
+        for chunk in shas.chunks(MOST_PEER_DIGESTS) {
+            let given = match peer::read(self, address, chunk).await {
+                Ok(given) => given,
+                Err(err) => {
+                    guard.failed(self, err);
+                    return got;
+                }
+            };
+            for (sha, blob) in given {
+                for at in asking.get(&sha).into_iter().flatten() {
+                    let digest = &wanted[*at];
+                    if got[*at].is_none() && check_found(digest, &blob) {
+                        got[*at] = Some(Arc::clone(&blob));
                     }
-                })
-            })
-            .collect()
+                }
+            }
+        }
+        guard.succeeded();
+        got
     }
 
     /// Reads those of `wanted` not `found` yet from the peer at `address`, each checked, then kept
@@ -1092,31 +1476,17 @@ impl Cas {
         wanted: &[Digest],
         found: &mut [Option<Arc<[u8]>>],
     ) {
-        if !self.up(address) {
+        let missing: Vec<usize> = (0..wanted.len()).filter(|at| found[*at].is_none()).collect();
+        if missing.is_empty() {
             return;
         }
-        let mut asking: BTreeMap<Sha, Vec<usize>> = BTreeMap::new();
-        for at in (0..wanted.len()).filter(|at| found[*at].is_none()) {
-            asking.entry(wanted[at].sha).or_default().push(at);
-        }
-        let shas: Vec<Sha> = asking.keys().copied().collect();
-        for chunk in shas.chunks(MOST_PEER_DIGESTS) {
-            let given = match peer::read(self, address, chunk).await {
-                Ok(given) => given,
-                Err(err) => {
-                    self.failed(address, &err);
-                    return;
-                }
-            };
-            for (sha, blob) in given {
-                for at in asking.get(&sha).into_iter().flatten() {
-                    let digest = &wanted[*at];
-                    if found[*at].is_none() && check_found(digest, &blob) {
-                        self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
-                        self.cache(digest, &blob);
-                        found[*at] = Some(Arc::clone(&blob));
-                    }
-                }
+        let asked: Vec<Digest> = missing.iter().map(|at| wanted[*at]).collect();
+        let got = self.fetch_from(address, &asked).await;
+        for (at, blob) in missing.into_iter().zip(got) {
+            if let Some(blob) = blob {
+                self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
+                self.cache(&wanted[at], &blob);
+                found[at] = Some(blob);
             }
         }
     }
@@ -1157,20 +1527,28 @@ impl Cas {
             }
         }
         let asked = by_owner.into_iter().map(|(owner, wanted)| async move {
-            if !self.up(&owner) {
+            let Some(mut guard) = self.admit_peer(&owner) else {
+                return (wanted, Vec::new());
+            };
+            if let Err(err) = self.ensure_peer_site(&owner, &mut guard).await {
+                guard.failed(self, err);
                 return (wanted, Vec::new());
             }
             let shas: Vec<Sha> = wanted.keys().copied().collect();
             let mut answers = Vec::new();
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
                 match peer::locate(self, &owner, chunk).await {
-                    Ok(found) => answers.extend(found),
+                    Ok(found) => {
+                        guard.mark_site_verified();
+                        answers.extend(found);
+                    }
                     Err(err) => {
-                        self.failed(&owner, &err);
-                        break;
+                        guard.failed(self, err);
+                        return (wanted, answers);
                     }
                 }
             }
+            guard.succeeded();
             (wanted, answers)
         });
         for (wanted, answers) in futures::future::join_all(asked).await {
@@ -1234,8 +1612,13 @@ impl Cas {
     /// Those of `wanted` no host has, nor the bucket, as far as this host and their owners know.
     /// If `confirm`, one held by peers alone, as far as this host knows, counts only if one of
     /// them says it holds it still (review 501 finding 3175): a host gone since it said so holds
-    /// nothing.
-    pub(crate) async fn find_missing(&self, wanted: &[Digest], confirm: bool) -> Vec<Digest> {
+    /// nothing. Returns `UNAVAILABLE` if on-demand bucket discovery fails or times out so durable
+    /// blobs are not falsely reported missing (review 517 finding 3312).
+    pub(crate) async fn find_missing(
+        &self,
+        wanted: &[Digest],
+        confirm: bool,
+    ) -> Result<Vec<Digest>, Status> {
         let known = |index: &mut Bounded<Sha, Entry>, digest: &Digest| {
             index.get(&digest.sha).is_some_and(|entry| {
                 entry.size == digest.size
@@ -1280,7 +1663,20 @@ impl Cas {
             missing.sort_unstable();
             missing.dedup();
         }
-        missing.into_iter().map(|at| wanted[at]).collect()
+        let mut missing: Vec<Digest> = missing.into_iter().map(|at| wanted[at]).collect();
+        if !missing.is_empty() {
+            let refresh_err = self.refresher.refresh_manifests().await.err();
+            {
+                let mut index = self.index.lock().unwrap();
+                missing.retain(|digest| !known(&mut index, digest));
+            }
+            if !missing.is_empty()
+                && let Some(why) = refresh_err
+            {
+                return Err(Status::unavailable(format!("the bucket: {why}")));
+            }
+        }
+        Ok(missing)
     }
 
     /// Of `held`, blobs and the peers said to hold them, those one of them says it holds now, as
@@ -1295,7 +1691,11 @@ impl Cas {
         }
         let asked = by_holder.into_iter().map(|(holder, shas)| async move {
             let mut held = HashSet::new();
-            if !self.up(&holder) {
+            let Some(mut guard) = self.admit_peer(&holder) else {
+                return held;
+            };
+            if let Err(err) = self.ensure_peer_site(&holder, &mut guard).await {
+                guard.failed(self, err);
                 return held;
             }
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
@@ -1313,11 +1713,12 @@ impl Cas {
                         }
                     }
                     Err(err) => {
-                        self.failed(&holder, &err);
-                        break;
+                        guard.failed(self, err);
+                        return held;
                     }
                 }
             }
+            guard.succeeded();
             held
         });
         futures::future::join_all(asked).await.into_iter().flatten().collect()
@@ -1326,7 +1727,7 @@ impl Cas {
     /// The outputs `outputs` an action's result names, each with where in the bucket it is if
     /// known: FAILED_PRECONDITION if one is found nowhere.
     async fn resolve(&self, outputs: &[Digest]) -> Result<Vec<Output>, Status> {
-        let missing = self.find_missing(outputs, true).await;
+        let missing = self.find_missing(outputs, true).await?;
         if let Some(first) = missing.first() {
             return Err(Status::failed_precondition(format!(
                 "{} of its outputs found nowhere, {} among them: put them first",
@@ -1362,10 +1763,15 @@ impl Cas {
         let kept = Arc::new(ActionResult { result, outputs });
         self.actions.lock().unwrap().insert(action, Arc::clone(&kept));
         if let Some(owner) = self.other_owner(&action)
-            && self.up(&owner)
-            && let Err(err) = peer::put_action(self, &owner, &action, &kept).await
+            && let Some(mut guard) = self.admit_peer(&owner)
         {
-            self.failed(&owner, &err);
+            match self.ensure_peer_site(&owner, &mut guard).await {
+                Ok(()) => match peer::put_action(self, &owner, &action, &kept).await {
+                    Ok(()) => guard.succeeded(),
+                    Err(err) => guard.failed(self, err),
+                },
+                Err(err) => guard.failed(self, err),
+            }
         }
         self.uploads.publish(action, kept);
         Ok(())
@@ -1408,11 +1814,17 @@ impl Cas {
         let mut from_bucket = false;
         if found.is_none()
             && let Some(owner) = self.other_owner(&action)
-            && self.up(&owner)
+            && let Some(mut guard) = self.admit_peer(&owner)
         {
-            match peer::get_action(self, &owner, &action).await {
-                Ok(kept) => found = kept.map(Arc::new),
-                Err(err) => self.failed(&owner, &err),
+            match self.ensure_peer_site(&owner, &mut guard).await {
+                Ok(()) => match peer::get_action(self, &owner, &action).await {
+                    Ok(kept) => {
+                        guard.succeeded();
+                        found = kept.map(Arc::new);
+                    }
+                    Err(err) => guard.failed(self, err),
+                },
+                Err(err) => guard.failed(self, err),
             }
         }
         if found.is_none() {
@@ -1426,7 +1838,7 @@ impl Cas {
             .iter()
             .map(|output| Digest { sha: output.sha, size: output.size })
             .collect();
-        if !self.find_missing(&outputs, true).await.is_empty() {
+        if !self.find_missing(&outputs, true).await?.is_empty() {
             return Ok(None);
         }
         self.actions.lock().unwrap().insert(action, Arc::clone(&found));
@@ -1458,7 +1870,8 @@ impl Cas {
         format!(
             "cas: puts={} put-bytes={} kept-already={} from-memory={} from-disk={} from-peers={} \
              from-bucket={} missing={} corrupt={} packs-uploaded={} bytes-uploaded={} \
-             announces-failed={} actions-published={} actions-given-up={} manifests={} \
+             announces-failed={} peer-fast-fails={} index-refreshes={} packs-discovered={} \
+             actions-published={} actions-given-up={} manifests={} \
              disk-bytes={} disk-dirty={} memory-bytes={}",
             count(&counts.puts),
             count(&counts.put_bytes),
@@ -1472,6 +1885,9 @@ impl Cas {
             count(&counts.packs_uploaded),
             count(&counts.bytes_uploaded),
             count(&counts.announces_failed),
+            count(&counts.peer_fast_fails),
+            count(&counts.index_refreshes),
+            count(&counts.packs_discovered),
             count(&counts.actions_published),
             count(&counts.actions_given_up),
             count(&counts.manifests_written),

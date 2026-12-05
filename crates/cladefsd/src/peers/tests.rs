@@ -58,24 +58,49 @@ fn serving(bucket: &Arc<RoutedBucket>, dir: &std::path::Path) -> String {
     serving_in(bucket, dir, None)
 }
 
-/// [`serving`], of `region` (TASK-633.4).
-fn serving_in(bucket: &Arc<RoutedBucket>, dir: &std::path::Path, region: Option<Region>) -> String {
+/// [`serving`], of `region` and `site` (TASK-633.4).
+fn serving_in_site(
+    bucket: &Arc<RoutedBucket>,
+    dir: &std::path::Path,
+    region: Option<Region>,
+    site: &str,
+) -> String {
     let cache = Arc::new(Cache::open(dir, u64::MAX).unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let serving = cladefs_core::bucket::serving_peers(bucket.clone(), cache).unwrap();
-    let server =
-        Server { daemon: Daemon::process().clone(), bucket: URL.to_owned(), region, serving };
+    let server = Server {
+        daemon: Daemon::process().clone(),
+        bucket: URL.to_owned(),
+        region,
+        site: site.to_owned(),
+        serving,
+    };
     // On a runtime of its own, as the daemon serves its peers (`super::super::run::service`).
     let serving = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     std::thread::spawn(move || serving.block_on(serve(listener, server, None)));
     address
 }
 
+/// [`serving`], of `region` (TASK-633.4).
+fn serving_in(bucket: &Arc<RoutedBucket>, dir: &std::path::Path, region: Option<Region>) -> String {
+    serving_in_site(bucket, dir, region, "")
+}
+
 /// Asks the peer at `address`, as the host whose bucket is at `url`, of no region, for `asked`.
 fn ask(address: &str, url: &str, asked: Asked) -> Result<Option<Vec<u8>>, Refusal> {
     ask_as(address, (url, None), asked)
+}
+
+/// [`ask`], as a host of `region` and `site`.
+fn ask_as_site(
+    address: &str,
+    (url, region, site): (&str, Option<Region>, &str),
+    asked: Asked,
+) -> Result<Option<Vec<u8>>, Refusal> {
+    let runtime = cladefs_core::bucket::bucket_runtime().unwrap();
+    runtime.block_on(link(Daemon::process(), address, (url, region, site)).get(asked))
 }
 
 /// [`ask`], as a host of `region` (TASK-633.4).
@@ -84,8 +109,7 @@ fn ask_as(
     (url, region): (&str, Option<Region>),
     asked: Asked,
 ) -> Result<Option<Vec<u8>>, Refusal> {
-    let runtime = cladefs_core::bucket::bucket_runtime().unwrap();
-    runtime.block_on(link(Daemon::process(), address, (url, region)).get(asked))
+    ask_as_site(address, (url, region, ""), asked)
 }
 
 /// Part `part` of the object at `location`'s key in `bucket`, asked for by its key and number, and
@@ -182,7 +206,15 @@ fn homes_past_a_u16_are_refused() {
         let channel = channel_on_with_prune(Daemon::process(), &address, false).unwrap();
         let mut client = client(&channel);
         let Asked { key, part, ahead } = asked.clone();
-        let request = GetPartRequest { bucket: URL.to_owned(), key, part, home, root, ahead };
+        let request = GetPartRequest {
+            bucket: URL.to_owned(),
+            key,
+            part,
+            home,
+            root,
+            ahead,
+            site: String::new(),
+        };
         runtime.block_on(client.get_part(request)).map(drop).map_err(|status| status.code())
     };
     let past = u32::from(u16::MAX) + 1;
@@ -253,8 +285,13 @@ fn counted_peer(dir: &std::path::Path, bucket: Arc<RoutedBucket>) -> Served {
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let serving = cladefs_core::bucket::serving_peers(bucket, cache).unwrap();
-    let server =
-        Server { daemon: Daemon::process().clone(), bucket: URL.to_owned(), region: None, serving };
+    let server = Server {
+        daemon: Daemon::process().clone(),
+        bucket: URL.to_owned(),
+        region: None,
+        site: String::new(),
+        serving,
+    };
     let accepted = Arc::<AtomicUsize>::default();
     let accepting = accepted.clone();
     // On a runtime of its own, as the daemon serves its peers (`super::super::run::service`), as
@@ -383,6 +420,7 @@ fn peers_are_served_after_accepts_fail() {
             daemon: Daemon::process().clone(),
             bucket: URL.to_owned(),
             region: None,
+            site: String::new(),
             serving,
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -672,7 +710,7 @@ fn a_parts_bucket_requests_for_a_peer_are_on_its_trace() {
     let asking = bucket_cell::trace::Span::start("a fetcher's read");
     let trace = asking.context().unwrap().span().span_context().trace_id();
     let runtime = cladefs_core::bucket::bucket_runtime().unwrap();
-    let link = link(Daemon::process(), &address, (URL, None));
+    let link = link(Daemon::process(), &address, (URL, None, ""));
     assert_eq!(runtime.block_on(asking.around(link.get(asked))), Ok(Some(bytes)));
     drop(asking);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -710,7 +748,7 @@ fn concurrent_peer_and_migration_clients_exceeding_connection_limit_share_one_co
     let count = PEER_CONNECTIONS_MOST + 8;
     let clients: Vec<_> =
         (0..count).map(|_| super::client_on(&daemon, &served.address).unwrap()).collect();
-    let part_link = link(&daemon, &served.address, (URL, None));
+    let part_link = link(&daemon, &served.address, (URL, None, ""));
     runtime.block_on(within(async {
         let mut handles = Vec::with_capacity(count);
         for (mut client, _channel) in clients {
@@ -765,18 +803,18 @@ fn set_generation_ignores_stale_peer_list() {
 
     assert_eq!(
         super::set_generation_on(&daemon, 1, 2, vec!["127.0.0.1:9002".into()]),
-        Ok(true),
+        Ok(super::ApplyGeneration::Applied),
         "generation 2 should apply"
     );
     assert_eq!(
         super::set_generation_on(&daemon, 1, 1, vec!["127.0.0.1:9001".into()]),
-        Ok(false),
+        Ok(super::ApplyGeneration::Stale),
         "stale generation 1 must be ignored"
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9002".to_owned()]);
     assert_eq!(
         super::set_generation_on(&daemon, 1, 3, vec!["127.0.0.1:9003".into()]),
-        Ok(true),
+        Ok(super::ApplyGeneration::Applied),
         "newer generation 3 should apply"
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9003".to_owned()]);
@@ -923,8 +961,13 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
     let (part2, bytes2) = asked(&bucket, &location, 2);
     let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
-    let server =
-        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let server = Server {
+        daemon: Arc::clone(&daemon),
+        bucket: URL.to_owned(),
+        region: None,
+        site: String::new(),
+        serving,
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -1124,8 +1167,13 @@ fn fatal_accept_error_returns_immediately_with_active_rpc() {
     let (part1, _) = asked(&bucket, &location, 1);
     let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
-    let server =
-        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let server = Server {
+        daemon: Arc::clone(&daemon),
+        bucket: URL.to_owned(),
+        region: None,
+        site: String::new(),
+        serving,
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -1201,8 +1249,13 @@ fn drain_completes_within_grace_when_peer_stalls_after_goaway() {
     let (_store, bucket, _location) = holding_gated(&noise(layout::PART));
     let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX).unwrap());
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache).unwrap();
-    let server =
-        Server { daemon: Arc::clone(&daemon), bucket: URL.to_owned(), region: None, serving };
+    let server = Server {
+        daemon: Arc::clone(&daemon),
+        bucket: URL.to_owned(),
+        region: None,
+        site: String::new(),
+        serving,
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -1242,4 +1295,120 @@ fn drain_completes_within_grace_when_peer_stalls_after_goaway() {
         .unwrap()
         .expect("serve_on should return Ok(()) on bounded drain exit");
     drop(stalled_socket);
+}
+
+/// Peers of another site sharing the same bucket are refused as foreign, without leaking the
+/// server's own site name.
+#[test]
+fn peers_of_another_site_are_refused_as_foreign() {
+    let (bucket, location) = holding(&noise(layout::PART));
+    let dir = tempfile::tempdir().unwrap();
+    let east = Region { home: 2, root: 7 };
+    let address = serving_in_site(&bucket, dir.path(), Some(east), "home-lan");
+    let (asked, bytes) = asked(&bucket, &location, 0);
+    assert_eq!(
+        ask_as_site(&address, (URL, Some(east), "home-lan"), asked.clone()),
+        Ok(Some(bytes))
+    );
+    let refused = ask_as_site(&address, (URL, Some(east), "vultr-cdg"), asked.clone());
+    match refused {
+        Err(Refusal::Foreign(msg)) => {
+            assert!(msg.contains("vultr-cdg"), "{msg}");
+            assert!(!msg.contains("home-lan"), "server site must not leak: {msg}");
+        }
+        other => panic!("expected Foreign refusal, got {other:?}"),
+    }
+    let unscoped = ask_as_site(&address, (URL, Some(east), ""), asked);
+    assert!(matches!(unscoped, Err(Refusal::Foreign(_))), "{unscoped:?}");
+}
+
+/// Topology-aware `SetPeers` filters endpoints to this daemon's site, validates malformed sites
+/// and mixed legacy/structured requests, and switches peer governance to `Scoped` so legacy
+/// unscoped bucket `events` updates cannot clobber site-scoped peers.
+#[test]
+fn scoped_set_peers_filters_by_site_and_blocks_legacy_events_clobber() {
+    use crate::control::proto::PeerEndpoint;
+
+    struct NoopLink;
+    impl Link for NoopLink {
+        fn get(&self, _asked: Asked) -> BoxFuture<'static, Result<Option<Vec<u8>>, Refusal>> {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+    }
+
+    let daemon = Daemon::new();
+    let _ = daemon.peer_site.set("vultr-cdg".to_owned());
+    let bucket =
+        Arc::new(RoutedBucket::unrouted(Arc::new(bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "peers-site-test",
+        ))));
+    let peers = cladefs_core::bucket::peers::Peers::new("10.1.0.19:9185", |_| Arc::new(NoopLink));
+    cladefs_core::bucket::ask_peers_on(&daemon.host, bucket, peers.clone()).unwrap();
+
+    // Mixed legacy `addresses` + structured `peers` is refused.
+    assert_eq!(
+        super::resolve_set_peers(
+            &daemon,
+            vec!["10.1.0.20:9185".into()],
+            vec![PeerEndpoint { address: "10.1.0.20:9185".into(), site: "vultr-cdg".into() }],
+            true,
+        ),
+        Err(cladefs_core::Errno::EINVAL)
+    );
+    // Invalid site characters or length > 64 are refused.
+    assert_eq!(
+        super::resolve_set_peers(
+            &daemon,
+            Vec::new(),
+            vec![PeerEndpoint { address: "10.1.0.20:9185".into(), site: "bad/site".into() }],
+            true,
+        ),
+        Err(cladefs_core::Errno::EINVAL)
+    );
+    assert_eq!(
+        super::resolve_set_peers(
+            &daemon,
+            Vec::new(),
+            vec![PeerEndpoint { address: "10.1.0.20:9185".into(), site: "a".repeat(65) }],
+            true,
+        ),
+        Err(cladefs_core::Errno::EINVAL)
+    );
+
+    // Fleet-wide broadcast filters strictly to `"vultr-cdg"` and does not publish to global events.
+    let (filtered, publish) = super::resolve_set_peers(
+        &daemon,
+        Vec::new(),
+        vec![
+            PeerEndpoint { address: "100.73.156.10:9185".into(), site: "home-lan".into() },
+            PeerEndpoint { address: "100.73.156.11:9185".into(), site: "home-lan".into() },
+            PeerEndpoint { address: "10.1.0.19:9185".into(), site: "vultr-cdg".into() },
+            PeerEndpoint { address: "10.1.0.20:9185".into(), site: "vultr-cdg".into() },
+        ],
+        true,
+    )
+    .unwrap();
+    assert!(!publish, "site-scoped SetPeers must not overwrite global unscoped events");
+    assert_eq!(filtered, vec!["10.1.0.19:9185".to_owned(), "10.1.0.20:9185".to_owned()]);
+    super::set_local_on(&daemon, filtered).unwrap();
+    assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned(), "10.1.0.20:9185".to_owned()]);
+
+    // Legacy unscoped `events` update must be ignored once scoped peers are installed.
+    assert!(super::is_scoped_governed(&daemon));
+    assert_eq!(
+        super::set_generation_on(&daemon, 1, 99, vec!["100.73.156.10:9185".into()]),
+        Ok(super::ApplyGeneration::Scoped)
+    );
+    assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned(), "10.1.0.20:9185".to_owned()]);
+
+    // Dedicated `SetScopedPeers` resolution filters cleanly and clears when empty.
+    let cleared = super::resolve_scoped_peers(&daemon, Vec::new()).unwrap();
+    assert!(cleared.is_empty());
+    super::set_local_on(&daemon, cleared).unwrap();
+    assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned()]);
+
+    // Overlong site validation diagnostic must not echo unbounded input (review 517 #3321).
+    let overlong_err = super::check_site(&"z".repeat(4096)).unwrap_err();
+    assert!(overlong_err.len() < 128, "error echoed unbounded site: {overlong_err}");
 }

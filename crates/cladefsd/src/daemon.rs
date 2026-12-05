@@ -148,16 +148,22 @@ pub struct Daemon {
     /// Shared HTTP/2 peer gRPC channel pool across GetPart and migration (board
     /// 11713, board 11659).
     pub(super) peer_channels: OnceLock<peers::Channels>,
-    /// Highest `PeersUpdated` `(bucket_number, generation)` installed locally on this daemon,
-    /// serialized with peer list updates so a racing `SetPeers` RPC cannot overwrite a newer
-    /// polled generation, and scoped to bucket identity so provisional bucket `0` generations
-    /// never mask formatted non-zero bucket updates (hotbed review 140 #520, board 15442).
-    pub(super) peers_generation: Mutex<Option<(u32, u64)>>,
+    /// Highest `PeersUpdated` `(bucket_number, generation)` installed locally on this daemon (or
+    /// `Scoped` once topology-scoped peers are installed so legacy unscoped bucket `events` never
+    /// overwrite them), serialized with peer list updates so a racing `SetPeers` RPC cannot
+    /// overwrite a newer polled generation (hotbed review 140 #520, board 15442).
+    pub(super) peers_generation: Mutex<peers::PeerGeneration>,
+    /// Serializes `SetPeers` and `SetScopedPeers` RPCs so a rejected legacy flat update can never
+    /// race past a concurrent `SetScopedPeers` transition and write bucket-global `events`
+    /// (review 526 finding 3383).
+    pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
     /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
     /// (`peers::prepare_on`): what its CAS's calls of peers say of it (board 15894).
     pub(super) peer_region: OnceLock<(String, Option<cladefs_core::bucket::peers::Region>)>,
+    /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
+    pub(super) peer_site: OnceLock<String>,
     /// cladefs: its content-addressed blob store and action cache, if `[cas]` enables it
     /// (`crate::cas`, board 15894).
     pub(super) cas: OnceLock<Arc<crate::cas::Cas>>,
@@ -251,9 +257,11 @@ impl Daemon {
             peer_tls_dir: OnceLock::new(),
             peer_credentials: Mutex::new(None),
             peer_channels: OnceLock::new(),
-            peers_generation: Mutex::new(None),
+            peers_generation: Mutex::new(peers::PeerGeneration::default()),
+            peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
             peer_region: OnceLock::new(),
+            peer_site: OnceLock::new(),
             cas: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),

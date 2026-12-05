@@ -252,7 +252,7 @@ fn a_peer_that_fails_is_asked_nothing_for_a_while() {
     assert_eq!(counts, Counts { asked: 1, given: 0, given_bytes: 0, missing: 0, failed: 1 });
     assert_eq!(gets(&bucket), 1 + PARTS, "its tail, and each part, from the bucket");
 
-    let member = hosts[0].peers.others.read().unwrap()[0].clone();
+    let member = hosts[0].peers.others.read().unwrap().members[0].clone();
     assert!(!member.health.up_at(Instant::now()));
     assert!(member.health.up_at(Instant::now() + DOWN));
 }
@@ -272,7 +272,7 @@ fn a_peer_of_another_region_is_never_asked_again() {
     assert!(read_all(&hosts[0], &location) == data);
     assert!(read_all(&hosts[0], &location) == data);
     assert_eq!(other.calls.load(Ordering::Relaxed), 1, "asked again after it refused");
-    let member = hosts[0].peers.others.read().unwrap()[0].clone();
+    let member = hosts[0].peers.others.read().unwrap().members[0].clone();
     assert!(member.health.is_foreign());
     assert!(member.health.up_at(Instant::now() + DOWN), "foreign is not down for a while");
     for part in 0..PARTS as u64 {
@@ -358,7 +358,7 @@ fn peers_set_again_stay_as_they_were() {
     });
     let peers = Peers::new(addresses[0], move |_| link.clone());
     peers.set(addresses);
-    let member = || peers.others.read().unwrap()[0].clone();
+    let member = || peers.others.read().unwrap().members[0].clone();
     member().health.down("a test");
     peers.set(addresses.iter().rev());
     assert!(!member().health.up_at(Instant::now()), "up again, set again");
@@ -382,4 +382,55 @@ fn hosts_ask_peers_only_for_framed_objects_they_dont_own() {
     assert_eq!(peers.addresses(), [me]);
     assert!(!bucket_cell::peer::served(&layout::head(test_cell(1))), "a head served");
     assert!(bucket_cell::peer::served(&segment));
+}
+
+/// Peers sharing a bucket across different sites never admit each other, and foreign peers are
+/// excluded from `active_addresses()` as well as `owner()`.
+#[test]
+fn peers_serve_their_site_alone_and_exclude_foreign_from_active_ring() {
+    let east = Region { home: 2, root: 7 };
+    assert_eq!(
+        admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "home-lan")),
+        Ok(())
+    );
+    let refused =
+        admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "vultr-cdg"))
+            .unwrap_err();
+    assert!(refused.contains("vultr-cdg"), "{refused}");
+    assert!(!refused.contains("home-lan"), "server site must not be echoed: {refused}");
+    assert!(admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "")).is_err());
+    assert!(admits_site((Some(east), "s3://b", ""), (Some(east), "s3://b", "vultr-cdg")).is_err());
+    // Overlong or non-ASCII site labels are refused with a small fixed diagnostic (review 517 #3321).
+    let huge = "x".repeat(4096);
+    let overlong =
+        admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", &huge)).unwrap_err();
+    assert!(overlong.len() < 128, "refusal must not echo unbounded site label: {overlong}");
+
+    let addresses = ["10.0.0.1:9185", "10.0.0.2:9185", "10.0.0.3:9185"];
+    let link: Arc<dyn Link> = Arc::new(InProcess {
+        serving: Arc::new(Fetcher::new(
+            holding(&[]).0,
+            Budget::new(Limits::UNBOUNDED),
+            Memory::new(),
+            None,
+        )),
+        calls: AtomicU64::new(0),
+        failing: AtomicBool::new(false),
+        missing: AtomicBool::new(false),
+        corrupt: AtomicBool::new(false),
+        foreign: AtomicBool::new(false),
+    });
+    let peers = Peers::new(addresses[0], move |_| link.clone());
+    peers.set(addresses);
+    let (snap, gen1) = peers.active_snapshot();
+    assert_eq!(snap, addresses);
+    peers.mark_foreign_if(gen1, addresses[2], "another site");
+    assert_eq!(peers.active_addresses(), ["10.0.0.1:9185", "10.0.0.2:9185"]);
+    // Removing and re-adding resets foreign status and advances generation so stale mark_foreign_if
+    // calls from `gen1` cannot poison the replacement member (review 517 #3318).
+    peers.set([addresses[0], addresses[1]]);
+    peers.set(addresses);
+    assert_eq!(peers.active_addresses(), addresses);
+    peers.mark_foreign_if(gen1, addresses[2], "stale foreign failure");
+    assert_eq!(peers.active_addresses(), addresses);
 }

@@ -139,6 +139,11 @@ impl Pack {
         self.kind
     }
 
+    /// Its UTC creation date (`yyyymmdd`).
+    pub(crate) fn date(&self) -> &str {
+        &self.date
+    }
+
     /// Its key in the bucket.
     pub(crate) fn key(&self, settings: &Settings) -> String {
         format!("{}{}/{:032x}.pack", settings.packs(), self.date, self.id)

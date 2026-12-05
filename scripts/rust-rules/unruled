@@ -38,3 +38,4 @@ mirrors-move-no-references: a step replaced by its result's value (no references
 evictions-reap-every-evicting-part: a check taken out whole (an eviction's token matched before it reaps a part): which parts an eviction owns is the cache's (TASK-560)
 quarantines-wait-for-every-vm-process: a filter taken out whole (the peers a run was staged to): whom a run waits for is the quarantine's (board 6208)
 windows-listed-once-a-map: a set replaced by a list, a window entered a map: the window set's own choice (TASK-602)
+table-block-searches-branch-first: a binary-search key tuple reversed from sequence-first (ExtentId) to branch-first: semantic sort-order bug covered by unit test (TASK-481, board 2304)

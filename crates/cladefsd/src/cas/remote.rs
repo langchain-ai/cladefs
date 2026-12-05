@@ -23,19 +23,219 @@ use super::{Cas, Digest, Remote};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
 use futures::StreamExt as _;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, watch};
 use tonic::Status;
 
 /// How long a read of the bucket a caller waits for takes at most.
 const DEADLINE: Duration = Duration::from_secs(30);
 
-/// How many packs' tables, or manifests, are read at once.
+/// How many packs' tables are read at once.
 const READS_AT_ONCE: usize = 16;
+
+/// How many index manifests (each up to [`format::MAX_MANIFEST_BYTES`], 10 MiB) are downloaded in
+/// flight at once so streaming discovery bounds peak memory (review 517 finding 3311).
+const MANIFEST_READS_AT_ONCE: usize = 4;
 
 /// The suffix of a pack read first for its table: most packs' whole.
 const FIRST_SUFFIX: u64 = 64 << 10;
+
+/// Cooldown after an empty on-demand manifest refresh, bounding R2 `LIST` rate under continuous
+/// miss storms while keeping post-`Flush` reads linearizable (review 517 findings 3313, 3314).
+const MANIFEST_EMPTY_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Cooldown after an empty on-demand unlisted-pack scan.
+const PACK_EMPTY_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Maximum time a caller waits for a coalesced on-demand R2 refresh before failing `UNAVAILABLE`
+/// (review 517 finding 3312).
+const REFRESH_WAIT: Duration = Duration::from_secs(10);
+
+/// Per-generation completion channel so each waiter reads the exact outcome of its own scan
+/// without reacquiring [`Refresher::state`] while holding a `watch::Ref` (eliminating AB-BA lock
+/// inversion and error-history eviction; review 526 findings 3381, 3388).
+type DoneTx = watch::Sender<Option<Result<(), String>>>;
+type DoneRx = watch::Receiver<Option<Result<(), String>>>;
+
+#[derive(Default)]
+struct RefreshSlot {
+    /// Currently running scan's start instant (strictly before R2 `LIST`) and completion channel.
+    running: Option<(Instant, DoneTx)>,
+    /// Queued next scan's completion channel (will start strictly after every waiter that joined it).
+    queued: Option<DoneTx>,
+    /// Earliest instant a new scan may start after an empty scan.
+    empty_until: Option<Instant>,
+}
+
+impl RefreshSlot {
+    fn schedule(&mut self, arrived: Instant) -> (DoneRx, bool) {
+        if let Some((started, tx)) = &self.running
+            && *started >= arrived
+        {
+            return (tx.subscribe(), false);
+        }
+        if let Some(tx) = &self.queued {
+            return (tx.subscribe(), false);
+        }
+        let (tx, rx) = watch::channel(None);
+        self.queued = Some(tx);
+        (rx, true)
+    }
+
+    fn take_if_ready(&mut self, now: Instant) -> Result<bool, Instant> {
+        if self.queued.is_none() {
+            return Ok(false);
+        }
+        if let Some(until) = self.empty_until
+            && now < until
+        {
+            return Err(until);
+        }
+        let tx = self.queued.take().unwrap();
+        self.running = Some((now, tx));
+        Ok(true)
+    }
+
+    fn finish(
+        &mut self,
+        learned: usize,
+        err: Option<String>,
+        cooldown: Duration,
+    ) -> Option<DoneTx> {
+        let tx = self.running.take().map(|(_, tx)| tx);
+        if err.is_some() || learned > 0 {
+            self.empty_until = None;
+        } else {
+            self.empty_until = Some(Instant::now() + cooldown);
+        }
+        tx
+    }
+}
+
+#[derive(Default)]
+struct RefreshState {
+    manifests: RefreshSlot,
+    packs: RefreshSlot,
+    /// Alternates priority between manifest and pack scans so continuous manifest discoveries
+    /// cannot starve a queued pack scan (review 526 finding 3389).
+    prefer_packs: bool,
+}
+
+enum NextWork {
+    RunManifests,
+    RunPacks,
+    WaitUntil(Instant),
+    Idle,
+}
+
+/// Coalesced, rate-limited, linearizable single-flight coordinator between
+/// `GetBlob`/`FindMissingBlobs` misses and [`keep_up`]'s R2 index reader (board 15899, review 517
+/// findings 3312–3314, review 526 findings 3381, 3388, 3389).
+///
+/// Every caller joins either an in-flight scan that started at or after its arrival or a queued
+/// scan scheduled after any active empty-scan cooldown, guaranteeing:
+/// - linearizable post-`Flush` reads (no stale negative returned inside a cooldown),
+/// - strict rate limiting under continuous miss storms (all overlapping misses share one queued
+///   scan after the cooldown expires),
+/// - round-robin fairness between manifest and pack scans, and
+/// - deadlock-free, lossless per-generation error propagation when R2 is unreachable or times out.
+pub(crate) struct Refresher {
+    state: Mutex<RefreshState>,
+    kick: Notify,
+}
+
+impl Refresher {
+    pub(crate) fn new() -> Self {
+        Self { state: Mutex::default(), kick: Notify::new() }
+    }
+
+    /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +
+    /// yesterday). Returns `Err` if R2 listing/reading failed or timed out.
+    pub(crate) async fn refresh_manifests(&self) -> Result<(), String> {
+        self.request(false).await
+    }
+
+    /// Requests a linearizable on-demand scan of unseen `_cas/packs/` suffix tables (today +
+    /// yesterday), discovering packs uploaded after `flush_ms` before their host writes a manifest.
+    pub(crate) async fn refresh_packs(&self) -> Result<(), String> {
+        self.request(true).await
+    }
+
+    async fn request(&self, packs: bool) -> Result<(), String> {
+        let arrived = Instant::now();
+        let mut rx = {
+            let mut state = self.state.lock().unwrap();
+            let slot = if packs { &mut state.packs } else { &mut state.manifests };
+            let (rx, notify) = slot.schedule(arrived);
+            if notify {
+                self.kick.notify_one();
+            }
+            rx
+        };
+        match tokio::time::timeout(REFRESH_WAIT, rx.wait_for(Option::is_some)).await {
+            Ok(Ok(done)) => done.as_ref().expect("wait_for guarantees Some").clone(),
+            Ok(Err(_)) => Err("CAS index reader stopped".to_owned()),
+            Err(_) => Err(format!("refreshing the bucket index timed out after {REFRESH_WAIT:?}")),
+        }
+    }
+
+    fn next_work(&self, now: Instant) -> NextWork {
+        let mut state = self.state.lock().unwrap();
+        let mut wait_until: Option<Instant> = None;
+        let order = if state.prefer_packs { [true, false] } else { [false, true] };
+        for packs in order {
+            let slot = if packs { &mut state.packs } else { &mut state.manifests };
+            match slot.take_if_ready(now) {
+                Ok(true) => {
+                    state.prefer_packs = !packs;
+                    return if packs { NextWork::RunPacks } else { NextWork::RunManifests };
+                }
+                Ok(false) => {}
+                Err(until) => {
+                    wait_until = Some(match wait_until {
+                        Some(earlier) => earlier.min(until),
+                        None => until,
+                    });
+                }
+            }
+        }
+        match wait_until {
+            Some(until) => NextWork::WaitUntil(until),
+            None => NextWork::Idle,
+        }
+    }
+
+    fn finish_manifests(&self, learned: usize, err: Option<String>, cooldown: Duration) {
+        let result = match &err {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        };
+        let tx = {
+            let mut state = self.state.lock().unwrap();
+            state.manifests.finish(learned, err, cooldown)
+        };
+        // Publish outside `self.state` so no watch lock is ever taken while holding `self.state`.
+        if let Some(tx) = tx {
+            tx.send_replace(Some(result));
+        }
+    }
+
+    fn finish_packs(&self, learned: usize, err: Option<String>, cooldown: Duration) {
+        let result = match &err {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        };
+        let tx = {
+            let mut state = self.state.lock().unwrap();
+            state.packs.finish(learned, err, cooldown)
+        };
+        if let Some(tx) = tx {
+            tx.send_replace(Some(result));
+        }
+    }
+}
 
 /// The blob `digest` from the bucket at `remote`, checked: none if it isn't there, or isn't the
 /// blob (counted as corrupt, and said), that place then forgotten (review 501 finding 3162); the
@@ -67,7 +267,37 @@ pub(crate) async fn read(
             return Ok(None);
         }
         Ok(Err(err)) => {
-            return Err(format!("reading {} of {}: {err}", format::hex(&digest.sha), remote.key));
+            // Distinguish an out-of-range peer hint (HTTP 416 / range past EOF) or vanished pack
+            // from a real bucket outage so invalid hints are retired and fall through to discovery
+            // (review 526 finding 3392).
+            match tokio::time::timeout(DEADLINE, cas.bucket.head(&remote.key)).await {
+                Ok(Err(Error::NotFound)) => {
+                    log::warn!(
+                        "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
+                        remote.key
+                    );
+                    cas.retire(&digest.sha, remote);
+                    return Ok(None);
+                }
+                Ok(Ok(meta)) if end > meta.size => {
+                    log::warn!(
+                        "cladefsd: CAS: {} range {}..{} past pack size {}: forgotten",
+                        remote.key,
+                        stored.offset,
+                        end,
+                        meta.size
+                    );
+                    cas.retire(&digest.sha, remote);
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(format!(
+                        "reading {} of {}: {err}",
+                        format::hex(&digest.sha),
+                        remote.key
+                    ));
+                }
+            }
         }
         Err(_) => return Err(format!("reading {}: no answer within {DEADLINE:?}", remote.key)),
     };
@@ -160,34 +390,9 @@ struct Known {
     packs: HashSet<Arc<str>>,
 }
 
-/// Reads the manifest at `key`, noting what it lists; skipped (and said) if corrupt.
-async fn read_manifest(cas: &Cas, key: &str, known: &mut Known) -> Result<(), String> {
-    let read = match read_bounded(cas, key, format::MAX_MANIFEST_BYTES).await {
-        Ok(read) => read.map(|bytes| {
-            format::decode_manifest(&bytes, &cas.settings.packs()).map_err(|err| err.to_string())
-        }),
-        Err(Unread::Corrupt(why)) => Some(Err(why)),
-        Err(Unread::Unavailable(why)) => return Err(why),
-    };
-    known.manifests.insert(key.to_owned());
-    // Deleted since it was listed: what it listed is read as packs are.
-    let Some(read) = read else { return Ok(()) };
-    match read {
-        Ok(listed) => {
-            for Listed { key, table } in listed {
-                learn(cas, &key, table);
-                known.packs.insert(key);
-            }
-        }
-        Err(err) => {
-            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-            log::error!("cladefsd: CAS: {key}: {err}: skipped");
-        }
-    }
-    Ok(())
-}
-
-/// Reads the manifests under `prefix` not read yet.
+/// Reads the manifests under `prefix` not read yet, streaming incrementally up to
+/// [`MANIFEST_READS_AT_ONCE`] in flight so decoded manifest bodies are dropped immediately instead
+/// of retained until the whole batch completes (review 501 finding 3157, review 517 finding 3311).
 async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let listed = bucket_cell::bucket::list(&*cas.bucket, prefix)
         .await
@@ -197,60 +402,164 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
         .map(|meta| meta.key)
         .filter(|key| key.ends_with(".idx") && !known.manifests.contains(key))
         .collect();
-    for key in &new {
-        read_manifest(cas, key, known).await?;
+    if new.is_empty() {
+        return Ok(0);
     }
-    Ok(new.len())
+    let mut reads = futures::stream::iter(new)
+        .map(|key| async move {
+            let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
+            (key, res)
+        })
+        .buffer_unordered(MANIFEST_READS_AT_ONCE);
+    let mut read_count = 0usize;
+    let mut first_err: Option<String> = None;
+    while let Some((key, res)) = reads.next().await {
+        match res {
+            Ok(Some(bytes)) => {
+                known.manifests.insert(key.clone());
+                match format::decode_manifest(&bytes, &cas.settings.packs()) {
+                    Ok(listed) => {
+                        for Listed { key, table } in listed {
+                            learn(cas, &key, table);
+                            known.packs.insert(key);
+                        }
+                        read_count += 1;
+                    }
+                    Err(err) => {
+                        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                        log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                    }
+                }
+            }
+            Ok(None) => {
+                // Deleted since it was listed: what it listed is read as packs are.
+                known.manifests.insert(key);
+            }
+            Err(Unread::Corrupt(err)) => {
+                known.manifests.insert(key);
+                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                log::error!("cladefsd: CAS: {err}: skipped");
+            }
+            Err(Unread::Unavailable(err)) => {
+                // Not known: read again on the next poll or bootstrap retry.
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(read_count)
+}
+
+/// Reads the suffix tables of packs under `prefix` not yet in `known.packs`, streaming
+/// incrementally up to [`READS_AT_ONCE`] in flight (review 517 finding 3311).
+async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
+    let packs_root = cas.settings.packs();
+    let listed = bucket_cell::bucket::list(&*cas.bucket, prefix)
+        .await
+        .map_err(|err| format!("listing {prefix}: {err}"))?;
+    let unlisted: Vec<(Arc<str>, u64)> = listed
+        .into_iter()
+        .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
+        .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+        .filter(|(key, _)| !known.packs.contains(key))
+        .collect();
+    if unlisted.is_empty() {
+        return Ok(0);
+    }
+    let mut reads = futures::stream::iter(unlisted)
+        .map(|(key, size)| async move {
+            let table = read_table(cas, &key, size).await;
+            (key, table)
+        })
+        .buffer_unordered(READS_AT_ONCE);
+    let mut learned = 0usize;
+    let mut first_err: Option<String> = None;
+    while let Some((key, table)) = reads.next().await {
+        match table {
+            Ok(table) => {
+                learn(cas, &key, table);
+                known.packs.insert(key);
+                learned += 1;
+            }
+            Err(Unread::Corrupt(err)) => {
+                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                log::error!("cladefsd: CAS: {err}: its blobs not found through it");
+                known.packs.insert(key);
+            }
+            // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
+            Err(Unread::Unavailable(err)) => {
+                log::warn!("cladefsd: CAS: {err}: will retry");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(learned)
 }
 
 /// What the bucket holds of the CAS, as the daemon starts: every manifest, then the table of
 /// every pack none lists.
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     let manifests = read_manifests(cas, &cas.settings.manifests(), known).await?;
-    let packs = cas.settings.packs();
-    let listed = bucket_cell::bucket::list(&*cas.bucket, &packs)
-        .await
-        .map_err(|err| format!("listing {packs}: {err}"))?;
-    let unlisted: Vec<(Arc<str>, u64)> = listed
-        .into_iter()
-        .filter(|meta| format::is_pack_key(&meta.key, &packs))
-        .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-        .filter(|(key, _)| !known.packs.contains(key))
-        .collect();
-    let tables = futures::stream::iter(unlisted)
-        .map(|(key, size)| async move {
-            let table = read_table(cas, &key, size).await;
-            (key, table)
-        })
-        .buffer_unordered(READS_AT_ONCE);
-    let read: Vec<(Arc<str>, Result<Table, Unread>)> = tables.collect().await;
-    let mut packs_read = 0usize;
-    let mut unavailable = None;
-    for (key, table) in read {
-        match table {
-            Ok(table) => learn(cas, &key, table),
-            Err(Unread::Corrupt(err)) => {
-                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-            }
-            // Not known: read again as the bootstrap is tried again.
-            Err(Unread::Unavailable(err)) => {
-                unavailable.get_or_insert(err);
-                continue;
-            }
-        }
-        packs_read += 1;
-        known.packs.insert(key);
-    }
-    if let Some(err) = unavailable {
-        return Err(err);
-    }
+    let packs_read = read_unlisted_packs(cas, &cas.settings.packs(), known).await?;
     log::info!("cladefsd: CAS: read {manifests} index manifests and {packs_read} packs' tables");
     Ok(())
 }
 
+/// Today and yesterday UTC `yyyymmdd` prefixes (deduplicated).
+fn recent_days(cas: &Cas) -> Vec<String> {
+    let millis = cas.bucket_now();
+    let today = format::date(millis);
+    let yesterday = format::date(millis.saturating_sub(86_400_000));
+    if today == yesterday { vec![today] } else { vec![today, yesterday] }
+}
+
+/// Whether `date` (`yyyymmdd`) falls inside the today/yesterday on-demand pack discovery window
+/// (review 517 finding 3322).
+pub(super) fn is_recent_day(cas: &Cas, date: &str) -> bool {
+    recent_days(cas).iter().any(|day| day == date)
+}
+
+async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let mut learned = 0usize;
+    let mut first_err = None;
+    for day in recent_days(cas) {
+        let prefix = format!("{}{day}/", cas.settings.manifests());
+        match read_manifests(cas, &prefix, known).await {
+            Ok(n) => learned = learned.saturating_add(n),
+            Err(err) => {
+                log::warn!("cladefsd: CAS: reading new index manifests: {err}");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    (learned, first_err)
+}
+
+async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let mut learned = 0usize;
+    let mut first_err = None;
+    for day in recent_days(cas) {
+        let prefix = format!("{}{day}/", cas.settings.packs());
+        match read_unlisted_packs(cas, &prefix, known).await {
+            Ok(n) => learned = learned.saturating_add(n),
+            Err(err) => {
+                log::warn!("cladefsd: CAS: scanning unlisted packs: {err}");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    (learned, first_err)
+}
+
 /// Keeps `cas`'s index up with the bucket: everything as it starts, tried again until it is read;
-/// then, every `[cas].manifest_secs`, the manifests of today and yesterday not read yet.
+/// then, every `[cas].manifest_secs` (and on-demand via [`Refresher`] when `GetBlob` or
+/// `FindMissingBlobs` misses), the manifests and unlisted packs of today and yesterday not read
+/// yet.
 pub(crate) async fn keep_up(cas: Arc<Cas>) {
     let mut known = Known::default();
     let mut failures = 0u32;
@@ -260,13 +569,45 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
         cas.bucket.pause(failures).await;
     }
     cas.indexed.send_replace(true);
+    let manifest_cooldown = MANIFEST_EMPTY_COOLDOWN.min(cas.settings.manifest_every);
+    let pack_cooldown = PACK_EMPTY_COOLDOWN.min(cas.settings.manifest_every);
+    let mut periodic_due = Instant::now() + cas.settings.manifest_every;
     loop {
-        tokio::time::sleep(cas.settings.manifest_every).await;
-        let millis = cas.bucket_now();
-        for day in [millis, millis.saturating_sub(86_400_000)] {
-            let prefix = format!("{}{}/", cas.settings.manifests(), format::date(day));
-            if let Err(err) = read_manifests(&cas, &prefix, &mut known).await {
-                log::warn!("cladefsd: CAS: reading new index manifests: {err}");
+        match cas.refresher.next_work(Instant::now()) {
+            NextWork::RunManifests => {
+                cas.counts.index_refreshes.fetch_add(1, Ordering::Relaxed);
+                let (learned, err) = poll_recent_manifests(&cas, &mut known).await;
+                cas.refresher.finish_manifests(learned, err, manifest_cooldown);
+            }
+            NextWork::RunPacks => {
+                let (learned, err) = poll_recent_packs(&cas, &mut known).await;
+                if learned > 0 {
+                    cas.counts.packs_discovered.fetch_add(learned as u64, Ordering::Relaxed);
+                }
+                cas.refresher.finish_packs(learned, err, pack_cooldown);
+            }
+            NextWork::WaitUntil(until) => {
+                let wake_at = until.min(periodic_due);
+                let sleep_for = wake_at.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    () = tokio::time::sleep(sleep_for) => {
+                        if Instant::now() >= periodic_due {
+                            let _ = poll_recent_manifests(&cas, &mut known).await;
+                            periodic_due = Instant::now() + cas.settings.manifest_every;
+                        }
+                    }
+                    () = cas.refresher.kick.notified() => {}
+                }
+            }
+            NextWork::Idle => {
+                let sleep_for = periodic_due.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    () = tokio::time::sleep(sleep_for) => {
+                        let _ = poll_recent_manifests(&cas, &mut known).await;
+                        periodic_due = Instant::now() + cas.settings.manifest_every;
+                    }
+                    () = cas.refresher.kick.notified() => {}
+                }
             }
         }
     }

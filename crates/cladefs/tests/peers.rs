@@ -160,6 +160,8 @@ fn settled(file: &Path) {
 /// first served, each a count and their stored bytes.
 struct Ran {
     gets: [u64; 2],
+    data_gets: [u64; 2],
+    tail_gets: [u64; 2],
     from_bucket: [(u64, u64); 2],
     from_peer: [(u64, u64); 2],
     given: (u64, u64),
@@ -233,6 +235,12 @@ fn run(peered: bool) -> Ran {
     settled(&first.stats);
     let hosts = [&second, &first];
     let gets = hosts.map(|daemon| stat(&daemon.stats, "object-store", "get-range"));
+    let data_gets = hosts.map(|daemon| {
+        metric(&daemon.metrics, r#"cladefsd_fetch_bucket_gets_total{kind="part"}"#)
+            + metric(&daemon.metrics, r#"cladefsd_fetch_bucket_gets_total{kind="coalesced"}"#)
+    });
+    let tail_gets = hosts
+        .map(|daemon| metric(&daemon.metrics, r#"cladefsd_fetch_bucket_gets_total{kind="tail"}"#));
     let found = |source: &str| {
         hosts.map(|daemon| {
             let (count, bytes) = (
@@ -266,7 +274,7 @@ fn run(peered: bool) -> Ran {
             (given, served)
         }
     };
-    Ran { gets, from_bucket, from_peer, given, served }
+    Ran { gets, data_gets, tail_gets, from_bucket, from_peer, given, served }
 }
 
 /// The second host fetches from the bucket only the parts it owns: the first gives it the rest,
@@ -285,21 +293,35 @@ fn a_copy_read_on_another_host_comes_from_its_peer() {
     let (bucket, bucket_bytes) = peered.from_bucket[0];
     assert_eq!(alone.from_bucket[0], (bucket + given, bucket_bytes + given_bytes));
     assert_eq!(peered.from_bucket[1], alone.from_bucket[1], "the first host fetched to serve");
-    let (alone, first_alone, second, first) =
+    let (alone_gets, first_alone, second, first) =
         (alone.gets[0], alone.gets[1], peered.gets[0], peered.gets[1]);
+    let (data_second, tail_second, tail_alone) =
+        (peered.data_gets[0], peered.tail_gets[0], alone.tail_gets[0]);
     // With read-ahead range GET coalescing (board 15655), multiple contiguous parts share a single
-    // range GET, so `alone` can be smaller than `given` (individual parts); verify `second` issues
-    // at most one range GET per bucket-fetched part and fetches strictly fewer parts than alone
-    // (board 15682).
+    // range GET, so `alone_gets` can be smaller than `given` (individual parts); compare data GET
+    // kinds (`part` + `coalesced`) directly against bucket-fetched data parts, and check cold tail
+    // metadata GETs separately so isolated local-owned parts cannot trip a data-only bound
+    // (board 15682, board 15915, review 515 #3303).
     assert!(
-        second <= bucket,
-        "the second host's range GETs ({second}) must not exceed its bucket-fetched parts ({bucket}, alone GETs {alone}, given {given})"
+        data_second <= bucket,
+        "the second host's data range GETs ({data_second}) must not exceed its bucket-fetched \
+         parts ({bucket}, total GETs {second}, tail GETs {tail_second}, alone GETs {alone_gets}, \
+         given {given})"
+    );
+    assert!(
+        tail_second <= tail_alone,
+        "peered host must not issue more tail GETs ({tail_second}) than alone ({tail_alone})"
+    );
+    assert!(
+        second <= bucket + tail_second,
+        "the second host's total range GETs ({second}) must not exceed bucket parts ({bucket}) \
+         plus tail GETs ({tail_second})"
     );
     assert_eq!(first, first_alone, "the first host fetched what it served");
     println!(
-        "{EXTENTS} MiB read on a second host: {alone} ranged GETs alone, {second} with peers, \
-         {given} parts given by the first host ({given_bytes} bytes), which made {first} ranged \
-         GETs either way"
+        "{EXTENTS} MiB read on a second host: {alone_gets} ranged GETs alone, {second} with peers \
+         ({data_second} data + {tail_second} tail), {given} parts given by the first host \
+         ({given_bytes} bytes), which made {first} ranged GETs either way"
     );
 }
 
@@ -324,6 +346,7 @@ fn peers_are_set_at_runtime() {
                         .iter()
                         .map(|address| (*address).to_owned())
                         .collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })
@@ -338,6 +361,7 @@ fn peers_are_set_at_runtime() {
                         .iter()
                         .map(|address| (*address).to_owned())
                         .collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })
@@ -351,6 +375,7 @@ fn peers_are_set_at_runtime() {
             client
                 .set_peers(SetPeersRequest {
                     addresses: (&[&me]).iter().map(|address| (*address).to_owned()).collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })
