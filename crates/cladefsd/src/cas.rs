@@ -327,6 +327,9 @@ pub(crate) struct Settings {
     pub index_entries: u64,
     pub manifest_every: Duration,
     pub level: i32,
+    /// How long an action result waits for its outputs to be in the bucket before it is given up:
+    /// not `[cas]`'s to say, 10 minutes, but a test's.
+    pub action_patience: Duration,
 }
 
 impl Settings {
@@ -349,6 +352,7 @@ impl Settings {
             index_entries: cas.index_entries.unwrap_or(1 << 20),
             manifest_every: Duration::from_secs(cas.manifest_secs.unwrap_or(30)),
             level: config.bucket.zstd_level.unwrap_or(extent_frame::DEFAULT_ZSTD_LEVEL),
+            action_patience: Duration::from_secs(600),
         }
     }
 
@@ -394,6 +398,17 @@ impl Digest {
     pub(crate) fn proto(self) -> proto::Digest {
         proto::Digest { sha256: self.sha.to_vec(), size: self.size }
     }
+
+    /// The digest of `output`, an action's.
+    pub(crate) fn of_output(output: &Output) -> Self {
+        Self { sha: output.sha, size: output.size }
+    }
+
+    /// Whether it is the empty blob's: every host has it, its bytes none, and no place holds it,
+    /// in no pack to read, nor any peer's to say where (review 509 finding 3222).
+    pub(crate) fn intrinsic(&self) -> bool {
+        self.size == 0 && self.sha == format::sha256(&[])
+    }
 }
 
 /// The SHA-256 `bytes` are: INVALID_ARGUMENT unless 32 bytes.
@@ -435,10 +450,26 @@ pub(crate) struct Entry {
     pub hinted: Option<Remote>,
     /// The peers that said they hold it, most recent first: as its owner, told by them.
     pub holders: Vec<Arc<str>>,
+    /// The last place in the bucket a read found it isn't at, or isn't it: noted again by no word
+    /// of a peer's, nor of a manifest's or an action's wrapper, but a read's alone (review 509
+    /// finding 3224).
+    pub retired: Option<Remote>,
 }
 
 /// The most peers an owner keeps as holding a blob.
 const MOST_HOLDERS: usize = 4;
+
+/// Adds `more` to `holders`, each once, [`MOST_HOLDERS`] in all at most (review 509 finding 3237).
+fn add_holders(holders: &mut Vec<Arc<str>>, more: &[Arc<str>]) {
+    for holder in more {
+        if holders.len() >= MOST_HOLDERS {
+            return;
+        }
+        if !holders.contains(holder) {
+            holders.push(Arc::clone(holder));
+        }
+    }
+}
 
 impl Entry {
     /// Whether it is anywhere, as far as this host knows.
@@ -461,11 +492,27 @@ impl Entry {
         self.holders.truncate(MOST_HOLDERS);
     }
 
-    /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where.
+    /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where, or a
+    /// read found it isn't there.
     fn hint(&mut self, remote: Remote) {
-        if self.remote.is_none() {
+        if self.remote.is_none() && self.retired.as_ref() != Some(&remote) {
             self.hinted = Some(remote);
         }
+    }
+
+    /// Whether a word that it is `size` bytes long fits what this host knows of it: once its place
+    /// on this host's disk or in the bucket says how long it is, no other length is taken (review
+    /// 509 finding 3225). Otherwise taken, and what was said of another length forgotten.
+    fn sized(&mut self, size: u64) -> bool {
+        if self.local.is_some() || self.remote.is_some() {
+            return self.size == size;
+        }
+        if self.size != size {
+            self.size = size;
+            self.hinted = None;
+            self.holders.clear();
+        }
+        true
     }
 }
 
@@ -545,6 +592,8 @@ pub(crate) struct Counts {
     pub actions_published: AtomicU64,
     pub actions_given_up: AtomicU64,
     pub manifests_written: AtomicU64,
+    /// Blobs read from elsewhere, kept on this host's disk as a cache.
+    pub cached: AtomicU64,
 }
 
 /// The CAS's eviction of packs off its disk, one at a time ([`Cas::evict_soon`]).
@@ -827,9 +876,28 @@ impl Cas {
         });
     }
 
-    /// Notes that the blob `sha` is in the bucket at `remote`, as the bucket says.
+    /// Notes that the blob `sha` is in the bucket at `remote`, as the bucket says: a manifest, a
+    /// pack's table, an action's wrapper. Not a place a read found it isn't at since (review 509
+    /// finding 3224), nor one of a length other than what this host knows (finding 3225).
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
         self.index.lock().unwrap().update(sha, |entry| {
+            if entry.retired.as_ref() == Some(&remote) || !entry.sized(remote.stored.raw_len) {
+                return;
+            }
+            if entry.hinted.as_ref() == Some(&remote) {
+                entry.hinted = None;
+            }
+            entry.remote = Some(remote);
+        });
+    }
+
+    /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
+    /// this host's upload of it, says.
+    pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
+        self.index.lock().unwrap().update(sha, |entry| {
+            if entry.retired.as_ref() == Some(&remote) {
+                entry.retired = None;
+            }
             entry.size = remote.stored.raw_len;
             if entry.hinted.as_ref() == Some(&remote) {
                 entry.hinted = None;
@@ -841,13 +909,15 @@ impl Cas {
     /// Notes that a peer says the blob `sha` is in the bucket at `remote`.
     fn learn_hint(&self, sha: Sha, remote: Remote) {
         self.index.lock().unwrap().update(sha, |entry| {
-            entry.size = remote.stored.raw_len;
-            entry.hint(remote);
+            if entry.sized(remote.stored.raw_len) {
+                entry.hint(remote);
+            }
         });
     }
 
     /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
-    /// (review 501 finding 3162).
+    /// (review 501 finding 3162); noted so, so that no word but a read's says it is again
+    /// (review 509 finding 3224).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut index = self.index.lock().unwrap();
         let Some(entry) = index.map.peek_mut(sha) else { return };
@@ -857,6 +927,7 @@ impl Cas {
         if entry.hinted.as_ref() == Some(remote) {
             entry.hinted = None;
         }
+        entry.retired = Some(remote.clone());
     }
 
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
@@ -1007,13 +1078,23 @@ impl Cas {
             }
             // Given back since.
             Ok(None) => None,
-            Err(err) => {
+            Err(store::Unread::Corrupt(err)) => {
                 self.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                 log::error!(
                     "cladefsd: CAS: {} on this host's disk: {err}",
                     format::hex(&digest.sha)
                 );
                 self.forget_placed(&digest.sha, local.pack);
+                None
+            }
+            // The disk, or the process, failing a moment: its place kept, read again as the blob
+            // is next asked for (review 509 finding 3236).
+            Err(store::Unread::Failed(err)) => {
+                log::warn!(
+                    "cladefsd: CAS: reading {} on this host's disk: {err}: read again as it is \
+                     next asked for",
+                    format::hex(&digest.sha)
+                );
                 None
             }
         }
@@ -1242,7 +1323,11 @@ impl Cas {
     ) -> Vec<Result<Arc<[u8]>, Status>> {
         let mut found: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(wanted.len());
         for digest in wanted {
-            found.push(self.here(digest).await);
+            let blob = match digest.intrinsic() {
+                true => Some(Arc::from(Vec::new())),
+                false => self.here(digest).await,
+            };
+            found.push(blob);
         }
         // The hinted peer, if one of the active same-site hosts sharing the bucket, and not this
         // one (`read_from` enforces membership and circuit breaking via `admit_peer`).
@@ -1491,21 +1576,24 @@ impl Cas {
         }
     }
 
-    /// Keeps a blob read from elsewhere: in memory, and on this host's disk as a cache.
-    fn cache(self: &Arc<Self>, digest: &Digest, blob: &Arc<[u8]>) {
+    /// Keeps a blob read from elsewhere, checked: in memory, and on this host's disk as a cache.
+    fn cache(&self, digest: &Digest, blob: &Arc<[u8]>) {
         self.remember(digest.sha, blob);
         let local = self.index.lock().unwrap().peek(&digest.sha).is_some_and(|e| e.local.is_some());
         if local {
             return;
         }
-        let cas = Arc::clone(self);
+        let Some(cas) = self.me.upgrade() else { return };
         let (digest, blob) = (*digest, Arc::clone(blob));
         self.spawn(async move {
             let level = cas.settings.level;
             let record =
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &blob, level));
             match cas.writer.cache(record).await {
-                Ok((pack, stored)) => cas.place(digest.sha, digest.size, pack, stored, false),
+                Ok((pack, stored)) => {
+                    cas.place(digest.sha, digest.size, pack, stored, false);
+                    cas.counts.cached.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(err) => log::warn!("cladefsd: CAS: caching a blob on the host's disk: {err}"),
             }
         });
@@ -1565,7 +1653,7 @@ impl Cas {
                     });
                     known.data = known.data.take().or_else(|| location.data.clone());
                     known.remote = known.remote.take().or_else(|| location.remote.clone());
-                    known.holders.extend(location.holders.iter().cloned());
+                    add_holders(&mut known.holders, &location.holders);
                 }
             }
         }
@@ -1609,24 +1697,29 @@ impl Cas {
         futures::stream::iter(reading).buffer_unordered(HINTS_AT_ONCE).collect::<Vec<()>>().await;
     }
 
-    /// Those of `wanted` no host has, nor the bucket, as far as this host and their owners know.
-    /// If `confirm`, one held by peers alone, as far as this host knows, counts only if one of
-    /// them says it holds it still (review 501 finding 3175): a host gone since it said so holds
-    /// nothing. Returns `UNAVAILABLE` if on-demand bucket discovery fails or times out so durable
-    /// blobs are not falsely reported missing (review 517 finding 3312).
+    /// Those of `wanted` no host has, nor the bucket, as far as this host and their owners know;
+    /// never the empty blob, which every host has. If `confirm`, what a peer says alone counts
+    /// only once checked (review 509 finding 3224): bytes it gave, against their digest, then kept
+    /// here; a place in the bucket it named, read there; and a blob held by peers alone, as far as
+    /// this host knows, only if one of them says it holds it still (review 501 finding 3175): a
+    /// host gone since it said so holds nothing. Each blob looked at once, however many times it
+    /// is wanted (review 509 finding 3232). Returns `UNAVAILABLE` if on-demand bucket discovery
+    /// fails or times out so durable blobs are not falsely reported missing (review 517 finding
+    /// 3312).
     pub(crate) async fn find_missing(
         &self,
         wanted: &[Digest],
         confirm: bool,
     ) -> Result<Vec<Digest>, Status> {
         let known = |index: &mut Bounded<Sha, Entry>, digest: &Digest| {
-            index.get(&digest.sha).is_some_and(|entry| {
-                entry.size == digest.size
-                    && match confirm {
-                        false => entry.anywhere(),
-                        true => entry.local.is_some() || entry.in_bucket().is_some(),
-                    }
-            })
+            digest.intrinsic()
+                || index.get(&digest.sha).is_some_and(|entry| {
+                    entry.size == digest.size
+                        && match confirm {
+                            false => entry.anywhere(),
+                            true => entry.local.is_some() || entry.remote.is_some(),
+                        }
+                })
         };
         if !wanted.iter().all(|digest| known(&mut self.index.lock().unwrap(), digest)) {
             self.indexed().await;
@@ -1636,32 +1729,64 @@ impl Cas {
             (0..wanted.len()).filter(|at| !known(&mut index, &wanted[*at])).collect()
         };
         let located = self.locate(unknown.iter().map(|at| wanted[*at].sha).collect()).await;
-        let mut held_alone: Vec<(Sha, Vec<Arc<str>>)> = Vec::new();
         let mut missing: Vec<usize> = Vec::new();
+        // What a peer says alone of each blob, to check: where it says it is, who holds it, and
+        // where it is wanted.
+        let mut checks: HashMap<Sha, (Option<Remote>, Vec<Arc<str>>, Vec<usize>)> = HashMap::new();
         for (at, location) in unknown.into_iter().zip(located) {
-            let Some(location) = location.filter(|location| location.size == wanted[at].size)
-            else {
+            let digest = wanted[at];
+            let Some(location) = location.filter(|location| location.size == digest.size) else {
                 missing.push(at);
                 continue;
             };
-            if location.remote.is_some() || location.data.is_some() {
+            if !confirm {
+                let anywhere = location.remote.is_some()
+                    || location.data.is_some()
+                    || !location.holders.is_empty();
+                if !anywhere {
+                    missing.push(at);
+                }
                 continue;
             }
-            if location.holders.is_empty() {
-                missing.push(at);
-            } else if confirm {
-                held_alone.push((wanted[at].sha, location.holders));
+            if let Some(blob) = location.data.filter(|blob| check_found(&digest, blob)) {
+                self.cache(&digest, &blob);
+                continue;
             }
+            let check = checks
+                .entry(digest.sha)
+                .or_insert_with(|| (location.remote, location.holders, Vec::new()));
+            check.2.push(at);
         }
-        if !held_alone.is_empty() {
-            let confirmed = self.confirm_held(&held_alone).await;
-            let positions = (0..wanted.len()).filter(|at| {
-                held_alone.iter().any(|(sha, _)| *sha == wanted[*at].sha)
-                    && !confirmed.contains(&wanted[*at].sha)
-            });
-            missing.extend(positions);
+        if !checks.is_empty() {
+            let mut reading = Vec::new();
+            for (sha, (remote, _, ats)) in &checks {
+                let Some(remote) = remote.clone() else { continue };
+                let digest = Digest { sha: *sha, size: wanted[ats[0]].size };
+                reading.push(async move {
+                    let read = remote::read(self, &digest, &remote).await;
+                    matches!(read, Ok(Some(_))).then_some(digest.sha)
+                });
+            }
+            let read: HashSet<Sha> = futures::stream::iter(reading)
+                .buffer_unordered(HINTS_AT_ONCE)
+                .filter_map(|read| async move { read })
+                .collect()
+                .await;
+            let held_alone: Vec<(Sha, Vec<Arc<str>>)> = checks
+                .iter()
+                .filter(|(sha, (_, holders, _))| !read.contains(*sha) && !holders.is_empty())
+                .map(|(sha, (_, holders, _))| (*sha, holders.clone()))
+                .collect();
+            let confirmed = match held_alone.is_empty() {
+                true => HashSet::new(),
+                false => self.confirm_held(&held_alone).await,
+            };
+            for (sha, (_, _, ats)) in checks {
+                if !read.contains(&sha) && !confirmed.contains(&sha) {
+                    missing.extend(ats);
+                }
+            }
             missing.sort_unstable();
-            missing.dedup();
         }
         let mut missing: Vec<Digest> = missing.into_iter().map(|at| wanted[at]).collect();
         if !missing.is_empty() {
@@ -1701,10 +1826,11 @@ impl Cas {
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
                 match peer::locate(self, &holder, chunk).await {
                     Ok(answers) => {
+                        // Answers of blobs asked alone (`peer::locate`).
                         for (sha, location) in answers {
                             let holds = location.data.is_some()
                                 || location.holders.iter().any(|named| *named == holder);
-                            if holds && chunk.contains(&sha) {
+                            if holds {
                                 held.insert(sha);
                             }
                         }
@@ -1735,19 +1861,32 @@ impl Cas {
                 format::hex(&first.sha)
             )));
         }
-        Ok(self.outputs(outputs))
+        let unplaced: Vec<Output> = outputs
+            .iter()
+            .map(|digest| Output { sha: digest.sha, size: digest.size, at: None })
+            .collect();
+        Ok(self.outputs_known(&unplaced))
     }
 
-    /// `outputs`, each with where in the bucket it is, as the bucket says.
-    fn outputs(&self, outputs: &[Digest]) -> Vec<Output> {
+    /// `outputs`, each with where in the bucket it is, as the bucket says: where this host's index
+    /// says now, of the output's length (review 509 finding 3225); or, the index saying nowhere,
+    /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221).
+    fn outputs_known(&self, outputs: &[Output]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
-        let at = |digest: &Digest| {
-            let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size)?;
-            entry.remote.clone().map(|remote| (remote.key, remote.stored))
+        let at = |output: &Output| {
+            let entry = index.peek(&output.sha);
+            let remote = entry.and_then(|entry| entry.remote.as_ref());
+            if let Some(remote) = remote.filter(|remote| remote.stored.raw_len == output.size) {
+                return Some((Arc::clone(&remote.key), remote.stored));
+            }
+            let (key, stored) = output.at.as_ref()?;
+            let said = Remote { key: Arc::clone(key), stored: *stored };
+            let retired = entry.is_some_and(|entry| entry.retired.as_ref() == Some(&said));
+            (stored.raw_len == output.size && !retired).then_some((said.key, said.stored))
         };
         outputs
             .iter()
-            .map(|digest| Output { sha: digest.sha, size: digest.size, at: at(digest) })
+            .map(|output| Output { sha: output.sha, size: output.size, at: at(output) })
             .collect()
     }
 
@@ -1849,18 +1988,24 @@ impl Cas {
     /// bucket (or, a result whose outputs never reach it, given up): UNAVAILABLE if a pack fails to
     /// close, FAILED_PRECONDITION if a result outstanding was given up.
     pub(crate) async fn flush(self: &Arc<Self>) -> Result<(), Status> {
+        // Begun before the blobs given before it are sealed, so that it is told every outcome
+        // of theirs, and of the results kept before it, as it comes (review 509 finding 3217).
+        let flush = self.uploads.flush();
         self.writer.seal().await.map_err(|err| {
             Status::unavailable(format!("closing the blobs given on the host's disk: {err}"))
         })?;
-        self.uploads.flushed().await
+        flush.wait().await
     }
 
-    /// The daemon drains: everything flushed, within what is left of the drain's bound.
-    pub(crate) async fn drain(self: &Arc<Self>) {
-        match self.flush().await {
+    /// The daemon drains: everything flushed, within what is left of the drain's bound; the
+    /// flush's failure the drain's (review 509 finding 3219).
+    pub(crate) async fn drain(self: &Arc<Self>) -> Result<(), Status> {
+        let flushed = self.flush().await;
+        match &flushed {
             Ok(()) => log::info!("cladefsd: CAS drained: every blob given is in the bucket"),
             Err(status) => log::error!("cladefsd: CAS drained: {}", status.message()),
         }
+        flushed
     }
 
     /// Its line in the daemon's stats file.
@@ -1872,7 +2017,7 @@ impl Cas {
              from-bucket={} missing={} corrupt={} packs-uploaded={} bytes-uploaded={} \
              announces-failed={} peer-fast-fails={} index-refreshes={} packs-discovered={} \
              actions-published={} actions-given-up={} manifests={} \
-             disk-bytes={} disk-dirty={} memory-bytes={}",
+             cached={} disk-bytes={} disk-dirty={} memory-bytes={}",
             count(&counts.puts),
             count(&counts.put_bytes),
             count(&counts.kept_already),
@@ -1891,6 +2036,7 @@ impl Cas {
             count(&counts.actions_published),
             count(&counts.actions_given_up),
             count(&counts.manifests_written),
+            count(&counts.cached),
             self.store.bytes(),
             self.store.dirty(),
             self.memory_bytes(),

@@ -6,14 +6,17 @@
 //! each tried again until the bucket has it; then its blobs noted there, their owners told, and
 //! the pack listed in the next index manifest. And the action results kept, each written to the
 //! bucket once every output it names is there (so that none in the bucket names a blob the bucket
-//! lacks), with where each output is: given up past [`ACTION_PATIENCE`].
+//! lacks), with where each output is: given up past `[cas]`'s patience
+//! ([`super::Settings::action_patience`]).
 //!
-//! What was handed to it is numbered, packs and results apart, so that [`Uploads::flushed`] waits
-//! for everything handed to it before it was called and nothing after. A pack's bytes are read
-//! back from the host's disk and checked, every blob of them, before they are uploaded; a pack
-//! whose blobs are not all whole, or whose key another object holds, goes to the bucket as another
-//! pack of those that are. An action result's write that fails is tried again until it lands, or a
-//! later result of its action goes in its place.
+//! What was handed to it is numbered, packs and results apart, so that a [`Flush`] waits for
+//! everything handed to it before it began and nothing after, and is told, as each comes, every
+//! outcome of those that failed it: blobs dropped as their pack was found damaged on the host's
+//! disk, results given up (review 509 findings 3217, 3218). A pack's bytes are read back from the
+//! host's disk and checked, every blob of them, before they are uploaded; a pack whose blobs are
+//! not all whole, or whose key another object holds, goes to the bucket as another pack of those
+//! that are. An action result's write that fails is tried again until it lands, or a later result
+//! of its action goes in its place, done as that one is.
 
 use super::format::{self, ActionResult, Listed, Record, Sha, Table};
 use super::store::Pack;
@@ -21,7 +24,7 @@ use super::{Cas, Digest, Remote, peer};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,15 +34,9 @@ use tonic::Status;
 /// How many packs are uploaded at once.
 const AT_ONCE: usize = 4;
 
-/// How long an action result waits for its outputs to be in the bucket before it is given up.
-const ACTION_PATIENCE: Duration = Duration::from_secs(600);
-
 /// How often the action results waiting are looked at, and their outputs' owners asked; and how
 /// soon a manifest that failed to be written is tried again.
 const ACTIONS_EVERY: Duration = Duration::from_secs(1);
-
-/// The most action results given up a flush may say, the latest.
-const FAILED_KEPT: usize = 4096;
 
 /// How many bytes of a pack in the bucket are read at once, to compare with the one this host
 /// uploads under its key.
@@ -56,6 +53,37 @@ struct Waiting {
     /// How many times writing it failed in a row, and when it is tried again.
     failures: u32,
     retry: Option<Instant>,
+    /// The earlier results of its action whose place it took: done as it is, its outcome theirs
+    /// (review 509 finding 3235), so that a flush waiting for one waits for a write of the action.
+    covers: Vec<u64>,
+}
+
+/// What a flush lost of one kind: how many, and why the first was.
+#[derive(Default)]
+struct Lost {
+    count: u64,
+    first: Option<String>,
+}
+
+impl Lost {
+    fn add(&mut self, count: u64, why: &str) {
+        self.count = self.count.saturating_add(count);
+        self.first.get_or_insert_with(|| why.to_owned());
+    }
+}
+
+/// A flush under way ([`Flush`]): what it waits for, and what of that failed, noted as each
+/// outcome comes rather than looked up after (review 509 findings 3215, 3217).
+struct Flushing {
+    id: u64,
+    /// The last pack it waits for, once the blobs given before it are sealed; every pack until.
+    packs: Option<u64>,
+    /// The last action result it waits for: those handed before it began.
+    actions: u64,
+    /// Blobs given, dropped as their packs were found damaged on the host's disk.
+    blobs: Lost,
+    /// Action results given up, their outputs never in the bucket.
+    results: Lost,
 }
 
 /// What was handed to the uploader, and how far it got.
@@ -66,26 +94,39 @@ struct Progress {
     actions: u64,
     actions_left: BTreeSet<u64>,
     waiting: VecDeque<Waiting>,
-    /// The action results given up, by number, and why: what a flush waiting for one says
-    /// (review 501 finding 3155). The latest [`FAILED_KEPT`].
-    failed: BTreeMap<u64, String>,
+    flushing: Vec<Flushing>,
+    flushes: u64,
     listed: Vec<Listed>,
     manifests_asked: u64,
 }
 
 impl Progress {
-    /// Action result `seq` is done with: in the bucket, given up (`failed` says why), or
-    /// superseded by a later one of its action.
-    fn action_done(&mut self, seq: u64, failed: Option<String>) -> u64 {
-        self.waiting.retain(|waiting| waiting.seq != seq);
-        self.actions_left.remove(&seq);
-        if let Some(why) = failed {
-            self.failed.insert(seq, why);
-            while self.failed.len() > FAILED_KEPT {
-                self.failed.pop_first();
+    /// Pack `seq` is done with: in the bucket, but for `lost`'s count of its blobs, dropped as
+    /// damaged, and why; told every flush waiting for it.
+    fn pack_done(&mut self, seq: u64, lost: Option<(u64, &str)>) {
+        self.packs_left.remove(&seq);
+        let Some((count, why)) = lost else { return };
+        for flushing in &mut self.flushing {
+            if flushing.packs.is_none_or(|last| seq <= last) {
+                flushing.blobs.add(count, why);
             }
         }
-        done_through(self.actions, &self.actions_left)
+    }
+
+    /// Action result `seq` is done with, and every earlier one of its action whose place it took:
+    /// in the bucket, or given up (`failed` says why), told every flush waiting for one of them.
+    fn action_done(&mut self, seq: u64, failed: Option<&str>) {
+        let at = self.waiting.iter().position(|waiting| waiting.seq == seq);
+        let covers = at.and_then(|at| self.waiting.remove(at)).map(|done| done.covers);
+        for seq in std::iter::once(seq).chain(covers.into_iter().flatten()) {
+            self.actions_left.remove(&seq);
+            let Some(why) = failed else { continue };
+            for flushing in &mut self.flushing {
+                if seq <= flushing.actions {
+                    flushing.results.add(1, why);
+                }
+            }
+        }
     }
 }
 
@@ -110,6 +151,15 @@ fn done_through(handed: u64, left: &BTreeSet<u64>) -> u64 {
     left.first().map_or(handed, |first| first.saturating_sub(1))
 }
 
+/// Raises `mark` to `to`, never lowers it.
+fn raise(mark: &watch::Sender<u64>, to: u64) {
+    mark.send_if_modified(|done| {
+        let raised = to > *done;
+        *done = (*done).max(to);
+        raised
+    });
+}
+
 impl Uploads {
     pub(crate) fn new() -> (Self, Uploading) {
         let (handing, handed) = mpsc::unbounded_channel();
@@ -124,6 +174,14 @@ impl Uploads {
         (uploads, Uploading(handed))
     }
 
+    /// Says how far packs and results are done, as `progress`, whose lock its caller holds, says:
+    /// so that two outcomes are said in their order, never a later one's before an earlier one's
+    /// (review 509 finding 3216).
+    fn mark(&self, progress: &Progress) {
+        raise(&self.uploaded, done_through(progress.packs, &progress.packs_left));
+        raise(&self.published, done_through(progress.actions, &progress.actions_left));
+    }
+
     /// Hands it `pack`, closed, to upload.
     pub(crate) fn sealed(&self, pack: Arc<Pack>) {
         let mut progress = self.progress.lock().unwrap();
@@ -135,22 +193,23 @@ impl Uploads {
     }
 
     /// Hands it the result of `action`, to write to the bucket once its outputs are there: in
-    /// place of one of the action handed before and not being written, and after one being written
-    /// (review 501 finding 3154), so that the last handed is the one the bucket keeps.
+    /// place of those of the action handed before and not being written, done as it is (review
+    /// 509 finding 3235), and after one being written (review 501 finding 3154), so that the last
+    /// handed is the one the bucket keeps.
     pub(crate) fn publish(&self, action: Sha, kept: Arc<ActionResult>) {
         let mut progress = self.progress.lock().unwrap();
         progress.actions = progress.actions.saturating_add(1);
         let seq = progress.actions;
         progress.actions_left.insert(seq);
-        let superseded: Vec<u64> = progress
-            .waiting
-            .iter()
-            .filter(|waiting| waiting.action == action && !waiting.writing)
-            .map(|waiting| waiting.seq)
-            .collect();
-        for older in superseded {
-            progress.action_done(older, None);
-        }
+        let mut covers = Vec::new();
+        progress.waiting.retain_mut(|waiting| {
+            let replaced = waiting.action == action && !waiting.writing;
+            if replaced {
+                covers.push(waiting.seq);
+                covers.append(&mut waiting.covers);
+            }
+            !replaced
+        });
         progress.waiting.push_back(Waiting {
             seq,
             action,
@@ -159,70 +218,64 @@ impl Uploads {
             writing: false,
             failures: 0,
             retry: None,
+            covers,
         });
-        let through = done_through(progress.actions, &progress.actions_left);
         drop(progress);
-        self.published.send_replace(through);
         self.kicked.notify_one();
     }
 
-    /// Returns once everything handed to it before is done: every pack uploaded, every action
-    /// result written (or given up), and a manifest of the packs written. FAILED_PRECONDITION if an
-    /// action result outstanding as it was called was given up, its outputs never in the bucket.
-    pub(crate) async fn flushed(&self) -> Result<(), Status> {
-        let packs = self.progress.lock().unwrap().packs;
-        // The sender lives as long as the CAS.
-        let _ = self.uploaded.subscribe().wait_for(|done| *done >= packs).await;
-        let (actions, from) = (self.progress.lock().unwrap().actions, *self.published.borrow());
-        self.kicked.notify_one();
-        let _ = self.published.subscribe().wait_for(|done| *done >= actions).await;
-        let failed: Vec<String> = {
-            let progress = self.progress.lock().unwrap();
-            let range = from.saturating_add(1)..=actions;
-            progress.failed.range(range).map(|(_, why)| why.clone()).collect()
-        };
-        let asked = {
-            let mut progress = self.progress.lock().unwrap();
-            progress.manifests_asked = progress.manifests_asked.saturating_add(1);
-            progress.manifests_asked
-        };
-        self.kicked.notify_one();
-        let _ = self.manifests.subscribe().wait_for(|done| *done >= asked).await;
-        match failed.first() {
-            None => Ok(()),
-            Some(first) => Err(Status::failed_precondition(format!(
-                "{} action results not in the bucket: {first}",
-                failed.len()
-            ))),
-        }
-    }
-
-    /// Pack `seq` is in the bucket, or no blob of it is left to be.
-    fn pack_done(&self, seq: u64) {
+    /// A flush beginning: of every action result handed before now, and of the packs of the blobs
+    /// given before now, once they are sealed ([`Flush::wait`]).
+    pub(crate) fn flush(&self) -> Flush<'_> {
         let mut progress = self.progress.lock().unwrap();
-        progress.packs_left.remove(&seq);
-        let through = done_through(progress.packs, &progress.packs_left);
-        self.uploaded.send_replace(through);
+        progress.flushes = progress.flushes.saturating_add(1);
+        let id = progress.flushes;
+        let actions = progress.actions;
+        progress.flushing.push(Flushing {
+            id,
+            packs: None,
+            actions,
+            blobs: Lost::default(),
+            results: Lost::default(),
+        });
+        Flush { uploads: self, id, actions }
+    }
+
+    /// Pack `seq` is in the bucket, or no blob of it is left to be, as [`Progress::pack_done`]
+    /// says.
+    fn pack_done(&self, seq: u64, lost: Option<(u64, &str)>) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.pack_done(seq, lost);
+        self.mark(&progress);
     }
 
     /// Action result `seq` is done with, as [`Progress::action_done`] says.
-    fn action_done(&self, seq: u64, failed: Option<String>) {
-        let through = self.progress.lock().unwrap().action_done(seq, failed);
-        self.published.send_replace(through);
+    fn action_done(&self, seq: u64, failed: Option<&str>) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.action_done(seq, failed);
+        self.mark(&progress);
     }
 
     /// Writing action result `seq` failed, as `why` says: tried again later, unless a later one of
-    /// its action was handed meanwhile, which goes in its place.
+    /// its action was handed meanwhile, which goes in its place, done as that one is.
     fn action_failed(&self, seq: u64, why: &str) {
         let mut progress = self.progress.lock().unwrap();
         let Some(at) = progress.waiting.iter().position(|waiting| waiting.seq == seq) else {
             return;
         };
         let action = progress.waiting[at].action;
-        if progress.waiting.iter().any(|waiting| waiting.action == action && waiting.seq > seq) {
-            let through = progress.action_done(seq, None);
-            drop(progress);
-            self.published.send_replace(through);
+        let later = progress
+            .waiting
+            .iter()
+            .filter(|waiting| waiting.action == action && waiting.seq > seq)
+            .map(|waiting| waiting.seq)
+            .max();
+        if let Some(later) = later {
+            let Some(mut failed) = progress.waiting.remove(at) else { return };
+            if let Some(taking) = progress.waiting.iter_mut().find(|waiting| waiting.seq == later) {
+                taking.covers.push(failed.seq);
+                taking.covers.append(&mut failed.covers);
+            }
             return;
         }
         let waiting = &mut progress.waiting[at];
@@ -236,6 +289,76 @@ impl Uploads {
                 format::hex(&action),
                 waiting.failures
             );
+        }
+    }
+}
+
+/// A flush under way, noted in the uploader's progress from before the blobs given before it are
+/// sealed until it returns, so that every outcome it waits for is told it as it comes; forgotten
+/// as it is dropped, returned or not.
+pub(crate) struct Flush<'a> {
+    uploads: &'a Uploads,
+    id: u64,
+    actions: u64,
+}
+
+impl Flush<'_> {
+    /// Returns once everything handed to the uploader before the flush began is done, the blobs
+    /// given before it sealed now: every pack uploaded, every action result written (or given up),
+    /// and a manifest of the packs written. DATA_LOSS if blobs of a pack were dropped, damaged on
+    /// the host's disk (review 509 finding 3218); FAILED_PRECONDITION if an action result
+    /// outstanding as it began was given up, its outputs never in the bucket.
+    pub(crate) async fn wait(self) -> Result<(), Status> {
+        let uploads = self.uploads;
+        let packs = {
+            let mut progress = uploads.progress.lock().unwrap();
+            let packs = progress.packs;
+            if let Some(flushing) = progress.flushing.iter_mut().find(|f| f.id == self.id) {
+                flushing.packs = Some(packs);
+            }
+            packs
+        };
+        // The senders live as long as the CAS.
+        let _ = uploads.uploaded.subscribe().wait_for(|done| *done >= packs).await;
+        uploads.kicked.notify_one();
+        let _ = uploads.published.subscribe().wait_for(|done| *done >= self.actions).await;
+        let asked = {
+            let mut progress = uploads.progress.lock().unwrap();
+            progress.manifests_asked = progress.manifests_asked.saturating_add(1);
+            progress.manifests_asked
+        };
+        uploads.kicked.notify_one();
+        let _ = uploads.manifests.subscribe().wait_for(|done| *done >= asked).await;
+        let (blobs, results) = {
+            let mut progress = uploads.progress.lock().unwrap();
+            match progress.flushing.iter_mut().find(|f| f.id == self.id) {
+                Some(flushing) => {
+                    (std::mem::take(&mut flushing.blobs), std::mem::take(&mut flushing.results))
+                }
+                None => (Lost::default(), Lost::default()),
+            }
+        };
+        if let Some(first) = blobs.first {
+            return Err(Status::data_loss(format!(
+                "{} blobs given lost, damaged on the host's disk before they reached the bucket: \
+                 put them again: {first}",
+                blobs.count
+            )));
+        }
+        if let Some(first) = results.first {
+            return Err(Status::failed_precondition(format!(
+                "{} action results not in the bucket: {first}",
+                results.count
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Flush<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut progress) = self.uploads.progress.lock() {
+            progress.flushing.retain(|flushing| flushing.id != self.id);
         }
     }
 }
@@ -259,8 +382,8 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                 Some(pack) => queue.push_back(pack),
                 None => handed_open = false,
             },
-            Some((seq, pack)) = uploading.next(), if !uploading.is_empty() => {
-                uploaded(&cas, seq, pack);
+            Some(done) = uploading.next(), if !uploading.is_empty() => {
+                uploaded(&cas, done);
                 check_actions(&cas, false).await;
             }
             _ = actions.tick() => {
@@ -392,9 +515,19 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
     Ok(pack)
 }
 
+/// What became of a pack's upload.
+struct Uploaded {
+    seq: u64,
+    /// The pack uploaded: another made of its blobs if it couldn't be as it was; none if none of
+    /// its blobs was whole.
+    pack: Option<Arc<Pack>>,
+    /// How many of its blobs were dropped, damaged on the host's disk, and why.
+    lost: Option<(u64, String)>,
+}
+
 /// Uploads pack `seq`, tried again until the bucket has it: the pack uploaded, which is another
 /// made of its blobs if it couldn't be as it was, or none if none of its blobs was whole.
-async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Arc<Pack>>) {
+async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
     let mut failures = 0u32;
     let mut failed = |why: String, key: &str| {
         failures = failures.saturating_add(1);
@@ -403,6 +536,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
         }
         failures
     };
+    let mut lost: Option<(u64, String)> = None;
     loop {
         let key = pack.key(&cas.settings);
         let checked = local_cell::upload::blocking(|| check(&cas, &pack));
@@ -429,7 +563,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
                             }
                             cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
                         }
-                        return (seq, Some(pack));
+                        return Uploaded { seq, pack: Some(pack), lost };
                     }
                     Put::Taken => {
                         log::error!(
@@ -447,11 +581,17 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
             }
             Ok(Checked::Damaged(whole, damaged)) => {
                 cas.counts.corrupt.fetch_add(damaged as u64, Ordering::Relaxed);
-                log::error!(
-                    "cladefsd: CAS: {key}: {damaged} of its blobs not as given on the host's disk: \
-                     its {} others uploaded in another pack",
+                let why = format!(
+                    "{key}: {damaged} of its blobs not as given on the host's disk: its {} others \
+                     uploaded in another pack",
                     whole.len()
                 );
+                log::error!("cladefsd: CAS: {why}");
+                // Every flush waiting for the pack told (review 509 finding 3218).
+                if damaged > 0 {
+                    let (count, _) = lost.get_or_insert_with(|| (0, why));
+                    *count = count.saturating_add(damaged as u64);
+                }
                 whole
             }
             Err(err) => {
@@ -462,7 +602,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
         };
         match local_cell::upload::blocking(|| repack(&cas, &pack, &records)) {
             Ok(Some(again)) => pack = again,
-            Ok(None) => return (seq, None),
+            Ok(None) => return Uploaded { seq, pack: None, lost },
             Err(err) => {
                 let failures = failed(format!("making its blobs another pack: {err}"), &key);
                 cas.bucket.pause(failures).await;
@@ -471,9 +611,10 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> (u64, Option<Ar
     }
 }
 
-/// Pack `seq` is in the bucket, `pack` if any is left of it: noted so, on the host's disk and in
-/// the index; its blobs' owners told where they are; listed for the next manifest.
-fn uploaded(cas: &Arc<Cas>, seq: u64, pack: Option<Arc<Pack>>) {
+/// A pack is in the bucket, as `done` says, if any is left of it: noted so, on the host's disk and
+/// in the index; its blobs' owners told where they are; listed for the next manifest.
+fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
+    let Uploaded { seq, pack, lost } = done;
     if let Some(pack) = pack {
         let key: Arc<str> = pack.key(&cas.settings).into();
         if let Err(err) = local_cell::upload::blocking(|| cas.store.uploaded(&pack)) {
@@ -492,7 +633,7 @@ fn uploaded(cas: &Arc<Cas>, seq: u64, pack: Option<Arc<Pack>>) {
                 let digest = Digest { sha: *sha, size: stored.raw_len };
                 told.push((*sha, peer::location(&digest, Some(&remote), None)));
             }
-            cas.learn_remote(*sha, remote);
+            cas.confirm_remote(*sha, remote);
         }
         cas.uploads.progress.lock().unwrap().listed.push(Listed { key, table });
         if !told.is_empty() {
@@ -500,14 +641,16 @@ fn uploaded(cas: &Arc<Cas>, seq: u64, pack: Option<Arc<Pack>>) {
             cas.spawn(async move { telling.announce(told).await });
         }
     }
-    cas.uploads.pack_done(seq);
+    cas.uploads.pack_done(seq, lost.as_ref().map(|(count, why)| (*count, why.as_str())));
     cas.evict_soon(cas.settings.disk_bytes);
 }
 
 /// Looks at the action results waiting: each whose outputs are all in the bucket, as the bucket
-/// says, written there (one of an action at a time); each waiting past [`ACTION_PATIENCE`] given
-/// up. If `ask`, their outputs' owners are asked where those not known to be in the bucket are,
-/// and where a peer says one is is read, and checked, before it counts (review 501 finding 3152).
+/// says now (review 509 finding 3221), written there (one of an action at a time); each waiting
+/// past `[cas]`'s patience given up. If `ask`, their outputs' owners are asked where those not
+/// known to be in the bucket are, and where a peer says one is is read, and checked, before it
+/// counts (review 501 finding 3152). The empty blob is in no pack, and needs none (review 509
+/// finding 3222).
 async fn check_actions(cas: &Arc<Cas>, ask: bool) {
     let now = Instant::now();
     let waiting: Vec<(u64, Sha, Arc<ActionResult>, Instant)> = {
@@ -529,16 +672,14 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
     if waiting.is_empty() {
         return;
     }
+    let unplaced = |outputs: &[format::Output]| -> Vec<Digest> {
+        let digests = outputs.iter().filter(|output| output.at.is_none()).map(Digest::of_output);
+        digests.filter(|digest| !digest.intrinsic()).collect()
+    };
     if ask {
         let unknown: Vec<Digest> = waiting
             .iter()
-            .flat_map(|(_, _, kept, _)| kept.outputs.iter())
-            .filter(|output| output.at.is_none())
-            .map(|output| Digest { sha: output.sha, size: output.size })
-            .filter(|digest| {
-                let index = cas.index.lock().unwrap();
-                index.peek(&digest.sha).is_none_or(|entry| entry.remote.is_none())
-            })
+            .flat_map(|(_, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
             .collect();
         if !unknown.is_empty() {
             // What their owners say is noted in the index as hints (`Cas::locate`), then read.
@@ -547,24 +688,13 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
         }
     }
     for (seq, action, kept, since) in waiting {
-        let digests: Vec<Digest> = kept
-            .outputs
-            .iter()
-            .map(|output| Digest { sha: output.sha, size: output.size })
-            .collect();
-        let known = cas.outputs(&digests);
-        let outputs: Vec<format::Output> = kept
-            .outputs
-            .iter()
-            .zip(known)
-            .map(|(kept, known)| if kept.at.is_some() { kept.clone() } else { known })
-            .collect();
-        if outputs.iter().all(|output| output.at.is_some()) {
+        let outputs = cas.outputs_known(&kept.outputs);
+        if unplaced(&outputs).is_empty() {
             {
                 let mut progress = cas.uploads.progress.lock().unwrap();
                 match progress.waiting.iter_mut().find(|waiting| waiting.seq == seq) {
                     Some(waiting) => waiting.writing = true,
-                    // Superseded meanwhile.
+                    // Its place taken meanwhile.
                     None => continue,
                 }
             }
@@ -579,16 +709,16 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
                     Err(err) => writing.uploads.action_failed(seq, &err),
                 }
             });
-        } else if since.elapsed() > ACTION_PATIENCE {
+        } else if since.elapsed() > cas.settings.action_patience {
             cas.counts.actions_given_up.fetch_add(1, Ordering::Relaxed);
             let why = format!(
                 "the result of {}: its outputs not in the bucket after {:?}: kept by its owner \
                  alone",
                 format::hex(&action),
-                ACTION_PATIENCE
+                cas.settings.action_patience
             );
             log::warn!("cladefsd: CAS: {why}");
-            cas.uploads.action_done(seq, Some(why));
+            cas.uploads.action_done(seq, Some(why.as_str()));
         }
     }
 }
@@ -627,10 +757,6 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         }
         cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
     }
-    cas.uploads.manifests.send_if_modified(|done| {
-        let raised = asked > *done;
-        *done = (*done).max(asked);
-        raised
-    });
+    raise(&cas.uploads.manifests, asked);
     true
 }

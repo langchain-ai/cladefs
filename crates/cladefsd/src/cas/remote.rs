@@ -237,10 +237,12 @@ impl Refresher {
     }
 }
 
-/// The blob `digest` from the bucket at `remote`, checked: none if it isn't there, or isn't the
-/// blob (counted as corrupt, and said), that place then forgotten (review 501 finding 3162); the
-/// place noted as the bucket's own say-so once the blob read there is checked. An error if the
-/// bucket doesn't answer, which says nothing of what it holds.
+/// The blob `digest` from the bucket at `remote`, checked: none if it isn't there (its pack gone,
+/// or shorter than its range: review 509 finding 3223), or isn't the blob (counted as corrupt, and
+/// said), that place then forgotten (review 501 finding 3162); the place noted as the bucket's own
+/// say-so once the blob read there is checked. An error if the bucket doesn't answer, which says
+/// nothing of what it holds. The empty blob is read of no pack, nor any place of it noted (review
+/// 509 finding 3222): every host has it.
 pub(crate) async fn read(
     cas: &Cas,
     digest: &Digest,
@@ -250,15 +252,12 @@ pub(crate) async fn read(
     if stored.raw_len != digest.size {
         return Ok(None);
     }
+    if stored.len == 0 {
+        return Ok(stored.unpack(&digest.sha, &[]).ok().map(Arc::from));
+    }
     let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
-    // An empty blob stores no bytes: none read, as no backend reads an empty range.
-    let read = match stored.len {
-        0 => Ok(Ok(Vec::new())),
-        _ => {
-            let range = ByteRange::Bounded(stored.offset..end);
-            tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await
-        }
-    };
+    let range = ByteRange::Bounded(stored.offset..end);
+    let read = tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await;
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
@@ -269,7 +268,7 @@ pub(crate) async fn read(
         Ok(Err(err)) => {
             // Distinguish an out-of-range peer hint (HTTP 416 / range past EOF) or vanished pack
             // from a real bucket outage so invalid hints are retired and fall through to discovery
-            // (review 526 finding 3392).
+            // (review 526 finding 3392, review 509 finding 3223).
             match tokio::time::timeout(DEADLINE, cas.bucket.head(&remote.key)).await {
                 Ok(Err(Error::NotFound)) => {
                     log::warn!(
@@ -309,7 +308,7 @@ pub(crate) async fn read(
     match unpacked {
         Ok(blob) => {
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            cas.learn_remote(digest.sha, remote.clone());
+            cas.confirm_remote(digest.sha, remote.clone());
             Ok(Some(blob.into()))
         }
         Err(err) => {
@@ -333,8 +332,13 @@ enum Unread {
     Unavailable(String),
 }
 
-/// The table of the pack at `key`, of `size` bytes, read from its suffix: checked.
+/// The table of the pack at `key`, of `size` bytes, read from its suffix: checked. One too short
+/// for a trailer is none, read of nothing (review 509 finding 3229): a backend refuses a range of
+/// no bytes as it fails out of reach.
 async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, Unread> {
+    if size < format::TRAILER {
+        return Err(Unread::Corrupt(format!("{key}: {size} bytes, short of a pack's trailer")));
+    }
     let suffix = |len: u64| async move {
         let read = cas.bucket.get_range(key, ByteRange::Suffix(len)).await;
         read.map_err(|err| Unread::Unavailable(format!("reading the end of {key}: {err}")))

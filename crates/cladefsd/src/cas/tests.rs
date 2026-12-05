@@ -5,8 +5,8 @@
 //! The CAS of hosts sharing a bucket, in one process (review 501): each host a [`Cas`] of its own
 //! directory, their peers' calls answered by each other's handlers ([`Mesh`]), their bucket one in
 //! memory that fails as a test says ([`Objects`]); on Linux, their disk failing as
-//! `fault_injection` says. Each test reproduces a finding of review 501 and failed before its fix;
-//! and every test checks that no task of a CAS ended, as a panic in one does ([`Node`]'s drop).
+//! `fault_injection` says. Each test reproduces a finding of review 501 or 509 and failed before its
+//! fix; and every test checks that no task of a CAS ended, as a panic in one does ([`Node`]'s drop).
 
 #![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
@@ -17,8 +17,8 @@ use bucket_cell::bucket::{Bucket as _, PutMode};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::path::PathBuf;
 use tokio::task::JoinHandle;
@@ -43,6 +43,7 @@ fn settings() -> Settings {
         index_entries: 1 << 20,
         manifest_every: Duration::from_secs(1),
         level: 3,
+        action_patience: Duration::from_secs(600),
     }
 }
 
@@ -192,6 +193,10 @@ impl ObjectStore for Objects {
         if !options.head && matches!(self.act(Op::Get, location), Some(Act::Fail)) {
             return Err(Self::failure());
         }
+        // A range of no bytes refused, as S3 refuses it (416), and as a bucket out of reach fails.
+        if matches!(options.range, Some(GetRange::Suffix(0))) {
+            return Err(Self::failure());
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -245,6 +250,8 @@ struct Shared {
     calls: Mutex<Vec<(String, &'static str)>>,
     /// The hosts no call reaches, as a crashed host's.
     unreachable: Mutex<HashSet<String>>,
+    /// What every `CasLocate` is answered, if anything: a hostile peer's answer.
+    locate_answer: Mutex<Option<peer_proto::CasLocateResponse>>,
 }
 
 /// A host's peers, as its CAS asks them: the other hosts' handlers called directly.
@@ -303,6 +310,9 @@ impl Mesh for FakeMesh {
         address: &str,
         request: peer_proto::CasLocateRequest,
     ) -> Result<peer_proto::CasLocateResponse, CallError> {
+        if let Some(answer) = self.shared.locate_answer.lock().unwrap().clone() {
+            return Ok(answer);
+        }
         peer::serve_locate(&*self.to(address, "locate")?, request).map_err(said)
     }
 
@@ -528,6 +538,37 @@ fn owned(len: usize, members: &[&str], owner: &str, then: Option<(&[&str], &str)
     unreachable!()
 }
 
+/// A peer's call's asker, host `name`.
+fn asker(name: &str) -> Option<peer_proto::CasAsker> {
+    Some(peer_proto::CasAsker { address: Cluster::address(name), ..Default::default() })
+}
+
+/// A place in the bucket of a blob of `len` bytes, raw, where no pack is.
+fn lie(len: u64) -> Remote {
+    let crc = format::crc(&[]);
+    Remote {
+        key: "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack".into(),
+        stored: Stored::checked(64, len, len, format::Encoding::Raw, crc).unwrap(),
+    }
+}
+
+/// An action whose owner among `members` is `owner`.
+fn action_owned(members: &[&str], owner: &str) -> Sha {
+    let addresses: Vec<String> = members.iter().map(|name| Cluster::address(name)).collect();
+    (0u32..)
+        .map(|at| format::sha256(&at.to_le_bytes()))
+        .find(|action| Cas::owner_of(&addresses, action) == Some(Cluster::address(owner).as_str()))
+        .unwrap()
+}
+
+/// A gate to hold the bucket's next put under `under` with, and what says it is held.
+fn hold(cluster: &Cluster, under: &str) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>) {
+    let (gate, held) =
+        (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(tokio::sync::Notify::new()));
+    cluster.objects.rule(Op::Put, under, 1, Act::Hold(Arc::clone(&gate), Arc::clone(&held)));
+    (gate, held)
+}
+
 /// Finding 3146: packs given back past `[cas].disk_bytes` are given back off the runtime's workers
 /// (a debug build panicked as the first was, on the uploader's task), and the store's count of
 /// them falls to within it.
@@ -650,7 +691,7 @@ async fn batch_puts_take_as_many_blobs_as_a_call_names() {
 async fn locate_answers_fit_a_message() {
     use prost::Message as _;
     let cluster = Cluster::new();
-    cluster.members(&["a"]);
+    cluster.members(&["a", "b"]);
     let node = cluster.node("a", Settings { memory_bytes: 1 << 30, ..settings() }, true);
     let blobs: Vec<Vec<u8>> = (0..1500).map(|seed| noise(seed, 60 << 10)).collect();
     for batch in blobs.chunks(500) {
@@ -658,7 +699,7 @@ async fn locate_answers_fit_a_message() {
         node.put(&batch).await;
     }
     let request = peer_proto::CasLocateRequest {
-        asker: None,
+        asker: asker("b"),
         digests: blobs.iter().map(|blob| format::sha256(blob).to_vec()).collect(),
     };
     let answer = peer::serve_locate(&node.cas, request).unwrap();
@@ -774,16 +815,15 @@ async fn results_whose_outputs_left_with_their_writer_are_none() {
 async fn a_peers_word_writes_no_result_to_the_bucket() {
     let cluster = Cluster::new();
     cluster.members(&["a", "b"]);
-    let a = cluster.node("a", settings(), true);
-    let _b = cluster.node("b", settings(), true);
-    let output = noise(9, 1000);
-    let lie = Remote {
-        key: "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack".into(),
-        stored: Stored::checked(64, 1000, 1000, format::Encoding::Raw, 0).unwrap(),
-    };
+    let unpushed = Settings { push_below_bytes: 0, ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed, true);
+    // B holds the output, and says it is where no pack is.
+    let output = owned(1000, &["a", "b"], "a", None);
+    b.put(&[&output]).await;
     let request = peer_proto::CasAnnounceRequest {
-        asker: Some(peer_proto::CasAsker { address: Cluster::address("b"), ..Default::default() }),
-        locations: vec![peer::location(&digest(&output), Some(&lie), None)],
+        asker: asker("b"),
+        locations: vec![peer::location(&digest(&output), Some(&lie(1000)), None)],
     };
     peer::serve_announce(&a.cas, request).unwrap();
     let action = format::sha256(b"an action");
@@ -851,7 +891,9 @@ async fn flushes_wait_for_results_the_bucket_refuses() {
 }
 
 /// Finding 3151: blobs changed on the host's disk after they were given never reach the bucket:
-/// the pack's other blobs do, in another, and every pack in the bucket is whole.
+/// the pack's other blobs do, in another, and every pack in the bucket is whole. Review 509
+/// findings 3218, 3219: the flush, the daemon's drain's, fails, its blobs not all in the bucket;
+/// the next flush is of what was given since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blobs_flipped_on_the_disk_never_reach_the_bucket() {
     use std::os::unix::fs::FileExt as _;
@@ -866,11 +908,13 @@ async fn blobs_flipped_on_the_disk_never_reach_the_bucket() {
         std::fs::OpenOptions::new().write(true).open(node.dir.join("cas").join(open)).unwrap();
     file.write_all_at(&[0xff ^ noise(1, 5000)[100]], local.stored.offset + 100).unwrap();
     file.sync_all().unwrap();
-    node.flush().await;
+    let failed = node.cas.drain().await.unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::DataLoss, "{failed:?}");
     let packed = cluster.packed().await;
     let shas: Vec<Sha> = packed.into_values().flatten().collect();
     assert_eq!(shas, vec![format::sha256(&kept)]);
     assert!(node.cas.counts.corrupt.load(Ordering::Relaxed) >= 1);
+    node.flush().await;
 }
 
 /// Finding 3174: a pack's key held by another object of its size is never taken for it, nor
@@ -1059,13 +1103,366 @@ async fn places_noted_are_of_packs_held() {
     for blob in &blobs {
         assert_eq!(b.get(blob).await.as_deref(), Ok(&blob[..]));
     }
-    // Every place noted of a pack held, once what was being given back is forgotten.
-    let stale = || {
-        let index = b.cas.index.lock().unwrap();
-        let places = blobs.iter().filter_map(|blob| index.peek(&format::sha256(blob))?.local);
-        places.filter(|local| !b.cas.store.holds(local.pack)).count()
+    // Every blob read placed on the disk as a cache (or its pack found given back first), and
+    // every giving back done, before the index is looked at (review 509 finding 3233).
+    let cached = || b.cas.counts.cached.load(Ordering::Relaxed);
+    assert!(eventually(|| cached() == blobs.len() as u64).await, "{} cached", cached());
+    assert!(eventually(|| !b.cas.evicting.running.load(Ordering::SeqCst)).await, "never done");
+    let index = b.cas.index.lock().unwrap();
+    let places: Vec<Local> =
+        blobs.iter().filter_map(|blob| index.peek(&format::sha256(blob))?.local).collect();
+    let stale = places.iter().filter(|local| !b.cas.store.holds(local.pack)).count();
+    assert_eq!(stale, 0, "{stale} of {} places of packs given back", places.len());
+}
+
+/// Review 509 finding 3215: a flush once a result was given up, nothing of it outstanding,
+/// returns, as the next does: none of it panics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushes_after_a_result_given_up_return() {
+    let cluster = Cluster::new();
+    let impatient = Settings { action_patience: Duration::from_millis(200), ..settings() };
+    let node = cluster.node("a", impatient, false);
+    let output = noise(1, 1000);
+    node.put(&[&output]).await;
+    let action = format::sha256(b"an action");
+    node.cas.put_action(action, b"a result".to_vec(), &[digest(&output)]).await.unwrap();
+    let given_up = || node.cas.counts.actions_given_up.load(Ordering::Relaxed);
+    assert!(eventually(|| given_up() == 1).await, "never given up");
+    node.flush().await;
+    node.flush().await;
+}
+
+/// Review 509 finding 3216: results written at once, their writes answering in any order, never
+/// leave a flush waiting for one written already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushes_return_however_results_land() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", settings(), false);
+    let output = noise(1, 1000);
+    node.put(&[&output]).await;
+    node.flush().await;
+    for round in 0..50u32 {
+        for at in 0..32u32 {
+            let action = format::sha256(&[round.to_le_bytes(), at.to_le_bytes()].concat());
+            node.cas.put_action(action, Vec::new(), &[digest(&output)]).await.unwrap();
+        }
+        tokio::time::timeout(PATIENCE, node.flush()).await.expect("a flush left waiting");
+    }
+    assert_eq!(cluster.keys("_cas/ac/").await.len(), 50 * 32);
+}
+
+/// Review 509 finding 3217: a result outstanding as a flush began, given up while the flush waits
+/// for a pack, fails the flush, though a later result is written meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_given_up_during_a_flush_fail_it() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let unpushed =
+        Settings { push_below_bytes: 0, action_patience: Duration::from_millis(500), ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed, true);
+    // An output B alone holds, never in the bucket; and one A gives the bucket.
+    let held = owned(1000, &["a", "b"], "a", None);
+    b.put(&[&held]).await;
+    let given = noise(2, 1000);
+    a.put(&[&given]).await;
+    a.cas.put_action(format::sha256(b"first"), Vec::new(), &[digest(&held)]).await.unwrap();
+    let (gate, put) = hold(&cluster, "_cas/packs/");
+    let cas = Arc::clone(&a.cas);
+    let flushing = tokio::spawn(async move { cas.flush().await });
+    put.notified().await;
+    let given_up = || a.cas.counts.actions_given_up.load(Ordering::Relaxed);
+    assert!(eventually(|| given_up() == 1).await, "never given up");
+    a.cas.put_action(format::sha256(b"second"), Vec::new(), &[digest(&given)]).await.unwrap();
+    gate.add_permits(1);
+    let failed = flushing.await.unwrap().unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
+}
+
+/// Review 509 finding 3235: a result in place of one a flush waits for holds the flush until it
+/// is written, or given up, which fails the flush: the first was never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_in_place_of_others_hold_the_flush() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let unpushed =
+        Settings { push_below_bytes: 0, action_patience: Duration::from_secs(1), ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed, true);
+    let (first, second) =
+        (owned(1000, &["a", "b"], "a", None), owned(1001, &["a", "b"], "a", None));
+    b.put(&[&first, &second]).await;
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"first".to_vec(), &[digest(&first)]).await.unwrap();
+    let flush = a.cas.uploads.flush();
+    a.cas.put_action(action, b"second".to_vec(), &[digest(&second)]).await.unwrap();
+    let failed = tokio::time::timeout(PATIENCE, flush.wait()).await.unwrap().unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
+    assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
+/// Review 509 finding 3221: an output's place a read found gone after its result was kept is in
+/// no result written: the result waits, and is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn places_found_gone_are_in_no_result_written() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", settings(), false);
+    let gone = noise(1, 1000);
+    writer.put(&[&gone]).await;
+    writer.flush().await;
+    cluster.members(&["a", "b"]);
+    let unpushed =
+        Settings { push_below_bytes: 0, action_patience: Duration::from_secs(3), ..settings() };
+    let a = cluster.node("a", unpushed.clone(), true);
+    let b = cluster.node("b", unpushed, true);
+    let later = owned(1000, &["a", "b"], "a", None);
+    b.put(&[&later]).await;
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[digest(&gone), digest(&later)]).await.unwrap();
+    let keys = cluster.keys("_cas/packs/").await;
+    let [key] = &keys[..] else { panic!("{keys:?}") };
+    cluster.raw.delete(key).await.unwrap();
+    assert_eq!(a.get(&gone).await, Err(tonic::Code::NotFound));
+    b.flush().await;
+    let failed = a.cas.flush().await.unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
+    assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
+/// Review 509 finding 3222: the empty blob, every host's, is in no pack: a peer's place for it is
+/// in no result written, and a cold host reads it, and the result, of nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_empty_blob_is_in_no_pack() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    let empty = digest(&[]);
+    let request = peer_proto::CasAnnounceRequest {
+        asker: asker("b"),
+        locations: vec![peer::location(&empty, Some(&lie(0)), None)],
     };
-    assert!(eventually(|| stale() == 0).await, "{} places of packs given back", stale());
+    peer::serve_announce(&a.cas, request).unwrap();
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[empty]).await.unwrap();
+    a.flush().await;
+    let bytes = cluster.object(&a.cas.settings.action_key(&action)).await;
+    let kept = ActionResult::decode(&bytes, "_cas/packs/").unwrap();
+    assert_eq!(kept.outputs, vec![Output { sha: empty.sha, size: 0, at: None }]);
+    assert!(a.entry(&[]).is_none_or(|entry| entry.remote.is_none()));
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&[]).await, Ok(Vec::new()));
+    assert!(cold.cas.find_missing(&[empty], true).await.unwrap().is_empty());
+    assert!(cold.cas.get_action(action).await.unwrap().is_some());
+}
+
+/// Review 509 finding 3223: a pack the bucket holds cut short of a blob is no place of it once
+/// read: FindMissingBlobs says it is missing, a put keeps it again, and a fresh host reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_cut_short_are_forgotten() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", settings(), false);
+    let blob = noise(1, 5000);
+    writer.put(&[&blob]).await;
+    writer.flush().await;
+    let cold = cluster.node("cold", settings(), false);
+    assert!(cold.cas.find_missing(&[digest(&blob)], false).await.unwrap().is_empty());
+    let keys = cluster.keys("_cas/packs/").await;
+    let [key] = &keys[..] else { panic!("{keys:?}") };
+    let bytes = cluster.object(key).await;
+    cluster.raw.put(key, bytes[..10].to_vec().into(), PutMode::Overwrite).await.unwrap();
+    assert_eq!(cold.get(&blob).await, Err(tonic::Code::NotFound));
+    assert_eq!(cold.cas.find_missing(&[digest(&blob)], false).await.unwrap(), vec![digest(&blob)]);
+    cold.put(&[&blob]).await;
+    assert_eq!(cold.cas.counts.kept_already.load(Ordering::Relaxed), 0);
+    cold.flush().await;
+    let fresh = cluster.node("fresh", settings(), false);
+    assert_eq!(fresh.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Review 509 finding 3224: a result its owner holds naming an output by a peer's word alone, a
+/// place no pack holds, is no result: read there, the place forgotten, and not noted again as the
+/// result is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_on_a_peers_word_alone_are_none() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    let output = noise(9, 1000);
+    let action = action_owned(&["a", "b"], "a");
+    let request = peer_proto::CasPutActionRequest {
+        asker: asker("b"),
+        action: action.to_vec(),
+        result: b"a result".to_vec(),
+        outputs: vec![peer_proto::CasOutput {
+            digest: format::sha256(&output).to_vec(),
+            size: 1000,
+            pack: Some(peer::pack_location(&lie(1000))),
+        }],
+    };
+    peer::serve_put_action(&a.cas, request).unwrap();
+    assert!(a.cas.get_action(action).await.unwrap().is_none());
+    let entry = a.entry(&output).unwrap();
+    assert!(entry.hinted.is_none() && entry.remote.is_none(), "{entry:?}");
+    assert!(a.cas.get_action(action).await.unwrap().is_none());
+    assert!(a.entry(&output).unwrap().hinted.is_none(), "noted again");
+}
+
+/// Review 509 finding 3225: a peer's word of another length of a blob this host holds is no word
+/// of it: the blob is found, of its length, and a result naming it written with its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lengths_a_peer_misstates_are_refused() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    let blob = noise(3, 1000);
+    a.put(&[&blob]).await;
+    let misstated = Digest { sha: format::sha256(&blob), size: 999 };
+    let request = peer_proto::CasAnnounceRequest {
+        asker: asker("b"),
+        locations: vec![peer::location(&misstated, None, None)],
+    };
+    peer::serve_announce(&a.cas, request).unwrap();
+    assert_eq!(a.entry(&blob).unwrap().size, 1000);
+    assert!(a.cas.find_missing(&[digest(&blob)], false).await.unwrap().is_empty());
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[digest(&blob)]).await.unwrap();
+    a.flush().await;
+    let bytes = cluster.object(&a.cas.settings.action_key(&action)).await;
+    let kept = ActionResult::decode(&bytes, "_cas/packs/").unwrap();
+    let placed = kept.outputs[0].at.as_ref().map(|(_, stored)| stored.raw_len);
+    assert_eq!(placed, Some(1000));
+}
+
+/// Review 509 finding 3229: an empty object where a pack would be, whose end a backend refuses to
+/// read, keeps no host from reading the bucket's index as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_pack_objects_are_passed_over() {
+    let cluster = Cluster::new();
+    let key = "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack";
+    cluster.raw.put(key, Vec::<u8>::new().into(), PutMode::Create).await.unwrap();
+    let cold = cluster.node("cold", settings(), false);
+    let mut indexed = cold.cas.indexed.subscribe();
+    let read = tokio::time::timeout(Duration::from_secs(10), indexed.wait_for(|read| *read)).await;
+    assert!(read.is_ok_and(|read| read.is_ok()), "the bucket's index never read");
+    assert_eq!(cold.cas.counts.corrupt.load(Ordering::Relaxed), 1);
+}
+
+/// Review 509 finding 3230: a host removed from the peers is served none of the CAS's calls,
+/// though its credentials still let it in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_peers_are_served_nothing() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let blob = noise(1, 1000);
+    a.put(&[&blob]).await;
+    let action = format::sha256(b"an action");
+    a.cas.put_action(action, b"a result".to_vec(), &[digest(&blob)]).await.unwrap();
+    cluster.members(&["a"]);
+    let sha = format::sha256(&blob).to_vec();
+    let refused = [
+        peer::serve_read(
+            &a.cas,
+            peer_proto::CasReadRequest { asker: asker("b"), digests: vec![sha.clone()] },
+        )
+        .await
+        .map(drop),
+        peer::serve_locate(
+            &a.cas,
+            peer_proto::CasLocateRequest { asker: asker("b"), digests: vec![sha] },
+        )
+        .map(drop),
+        peer::serve_get_action(
+            &a.cas,
+            peer_proto::CasGetActionRequest { asker: asker("b"), action: action.to_vec() },
+        )
+        .map(drop),
+        peer::serve_put_action(
+            &a.cas,
+            peer_proto::CasPutActionRequest {
+                asker: asker("b"),
+                action: action.to_vec(),
+                result: b"another".to_vec(),
+                outputs: Vec::new(),
+            },
+        )
+        .map(drop),
+        peer::serve_announce(
+            &a.cas,
+            peer_proto::CasAnnounceRequest { asker: asker("b"), locations: Vec::new() },
+        )
+        .map(drop),
+    ];
+    for (at, refused) in refused.into_iter().enumerate() {
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition, "call {at}");
+    }
+    assert_eq!(a.cas.held_action(&action).unwrap().result, b"a result");
+}
+
+/// Review 509 finding 3232: confirming the outputs of a result as large as one may be, held by
+/// peers alone, takes a look at each, not at every pair of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirming_many_outputs_is_linear() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b"]);
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    let wanted: Vec<Digest> = (0..format::MAX_OUTPUTS as u32)
+        .map(|at| Digest { sha: format::sha256(&at.to_le_bytes()), size: 1 })
+        .collect();
+    for chunk in wanted.chunks(MOST_PEER_DIGESTS) {
+        let locations = chunk.iter().map(|digest| peer::location(digest, None, None)).collect();
+        let request = peer_proto::CasAnnounceRequest { asker: asker("b"), locations };
+        peer::serve_announce(&a.cas, request).unwrap();
+    }
+    let began = Instant::now();
+    let missing = a.cas.find_missing(&wanted, true).await.unwrap();
+    let took = began.elapsed();
+    assert_eq!(missing.len(), wanted.len());
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Review 509 finding 3237: an owner's answer naming a blob over and over, and its holders over
+/// and over, is one place of it, of each holder once, wherever it is wanted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_answers_are_one() {
+    let cluster = Cluster::new();
+    cluster.members(&["a", "b", "c"]);
+    let a = cluster.node("a", settings(), true);
+    let blob = owned(10, &["a", "b", "c"], "b", None);
+    let sha = format::sha256(&blob);
+    let (b, c) = (Cluster::address("b"), Cluster::address("c"));
+    let peers: Vec<String> = [b.clone(), c.clone(), "nobody:7000".to_owned()]
+        .iter()
+        .cycle()
+        .take(300)
+        .cloned()
+        .collect();
+    let location = peer_proto::CasLocation {
+        digest: sha.to_vec(),
+        size: 10,
+        peers,
+        pack: None,
+        data: Vec::new(),
+        has_data: false,
+    };
+    let other =
+        peer_proto::CasLocation { digest: format::sha256(b"another").to_vec(), ..location.clone() };
+    let mut locations = vec![location; 1000];
+    locations.push(other);
+    *cluster.shared.locate_answer.lock().unwrap() =
+        Some(peer_proto::CasLocateResponse { locations, site: String::new() });
+    let holders = vec![Arc::<str>::from(b.as_str()), Arc::from(c.as_str())];
+    let answers = peer::locate(&a.cas, &b, &[sha]).await.unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].1.holders, holders);
+    let located = a.cas.locate(vec![sha; 3]).await;
+    for location in located {
+        assert_eq!(location.unwrap().holders, holders);
+    }
 }
 
 /// Verifies `PeerCircuits` transitions: Closed -> Open (exponential backoff) -> Half-Open
@@ -1365,6 +1762,82 @@ mod disk {
             node.cas.evict_soon(node.cas.settings.disk_bytes);
             assert!(eventually(|| node.cas.store.bytes() <= 1 << 20).await);
             assert!(node.files().len() < 8);
+        });
+    }
+
+    /// Review 509 finding 3228: packs that fail to close hold no descriptor each: however many,
+    /// the CAS holds a few; closed once the disk answers, every blob is in the bucket.
+    #[test]
+    fn packs_that_fail_to_close_hold_no_descriptors() {
+        let renaming = failing(renames());
+        let (injector, runtime) = rig(&[&renaming]);
+        runtime.block_on(async {
+            let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+            let cluster = Cluster::new();
+            let node = cluster.node("a", settings(), false);
+            let before = descriptors();
+            let window = injector.fault(renaming.clone());
+            let blobs: Vec<Vec<u8>> = (0..64).map(|seed| noise(seed, 1000)).collect();
+            for blob in &blobs {
+                node.put(&[blob]).await;
+                let failed = node.cas.flush().await.unwrap_err();
+                assert_eq!(failed.code(), tonic::Code::Unavailable, "{failed:?}");
+            }
+            let held = descriptors();
+            assert!(held <= before + 16, "{held} descriptors held, {before} before");
+            assert!(window.end().total() > 0);
+            node.flush().await;
+            let cold = cluster.node("cold", settings(), false);
+            for blob in &blobs {
+                assert_eq!(cold.get(blob).await.as_deref(), Ok(&blob[..]));
+            }
+        });
+    }
+
+    /// Review 509 finding 3226: a pack given back while its renaming as uploaded fails is renamed
+    /// no more: nothing is left to rename, its file gone.
+    #[test]
+    fn packs_given_back_are_renamed_no_more() {
+        let renaming = failing(renames());
+        let (injector, runtime) = rig(&[&renaming]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let node = cluster.node("a", Settings { disk_bytes: 1000, ..settings() }, false);
+            node.put(&[&noise(1, 1000)]).await;
+            let (gate, held) = hold(&cluster, "_cas/packs/");
+            let cas = Arc::clone(&node.cas);
+            let flushing = tokio::spawn(async move { cas.flush().await });
+            held.notified().await;
+            let window = injector.fault(renaming.clone());
+            gate.add_permits(1);
+            flushing.await.unwrap().unwrap();
+            assert!(eventually(|| node.files().is_empty()).await, "{:?}", node.files());
+            assert!(window.end().total() > 0);
+            assert!(
+                eventually(|| !node.cas.store.rename_uploaded()).await,
+                "a pack given back renamed again for ever"
+            );
+        });
+    }
+
+    /// Review 509 finding 3236: a blob read from the host's disk while the process is out of
+    /// descriptors is read once it has them again: its place there kept.
+    #[test]
+    fn blobs_read_out_of_descriptors_are_read_again() {
+        let opening = Rule::new([(Call::any(libc::SYS_openat), vec![libc::EMFILE])]);
+        let (injector, runtime) = rig(&[&opening]);
+        runtime.block_on(async {
+            let cluster = Cluster::new();
+            let node = cluster.node("a", Settings { memory_bytes: 0, ..settings() }, false);
+            let blob = noise(1, 1000);
+            node.put(&[&blob]).await;
+            let (cas, wanted) = (Arc::clone(&node.cas), [digest(&blob)]);
+            let window = injector.fault(opening.clone());
+            let read = tokio::spawn(async move { cas.get(&wanted, "").await.remove(0).is_ok() });
+            let read = read.await.unwrap();
+            assert!(window.end().total() > 0);
+            assert!(!read, "read with no descriptors");
+            assert_eq!(node.get(&blob).await.as_deref(), Ok(&blob[..]));
         });
     }
 }

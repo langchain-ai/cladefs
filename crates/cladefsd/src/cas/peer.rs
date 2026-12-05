@@ -5,7 +5,8 @@
 //! cladefs: the CAS's calls between the hosts sharing the bucket (board 15894; `CasRead`,
 //! `CasLocate`, `CasAnnounce`, `CasGetAction` and `CasPutAction` of `cladefs.peer.v1.Peer`), on
 //! the daemon's pooled, mutually authenticated peer channels (`crate::peers`): made here, and
-//! served here once `crate::peers` admitted their asker (its region, its address).
+//! served here once `crate::peers` admitted their asker (its region, its address), and once it is
+//! one of the hosts sharing the bucket now ([`admitted`]), whichever call it makes.
 //!
 //! What a peer says is untrusted, as every peer's is (AGENTS.md, Trust boundaries): each digest
 //! checked to be a SHA-256's 32 bytes, each blob given checked against its digest by whoever uses
@@ -13,8 +14,9 @@
 //! hold, before any of it is noted.
 
 use super::format::{self, ActionResult, Encoding, Output, Sha, Stored};
-use super::{Cas, Digest, Located, MOST_BYTES, MOST_PEER_DIGESTS, Remote, sha_of};
+use super::{Cas, Digest, Located, MOST_BYTES, MOST_PEER_DIGESTS, Remote, add_holders, sha_of};
 use crate::Daemon;
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tonic::Status;
@@ -349,9 +351,10 @@ pub(crate) async fn read(
     Ok(given)
 }
 
-/// What the host at `address` knows of where each of `shas` is: each it knows of. Where in the
-/// bucket it says one is is its say-so, a hint, until read; its holders are those of the hosts
-/// sharing the bucket now alone.
+/// What the host at `address` knows of where each of `shas` is: each it knows of, once, of those
+/// asked alone (review 509 finding 3237). Where in the bucket it says one is is its say-so, a hint,
+/// until read; its holders are those of the hosts sharing the bucket now alone, each once, a few
+/// at most.
 pub(crate) async fn locate(
     cas: &Cas,
     address: &str,
@@ -372,21 +375,27 @@ pub(crate) async fn locate(
                 .to_owned(),
         ));
     }
-    let known: Vec<String> = cas.peers().map(|(_, addresses)| addresses).unwrap_or_default();
-    let mut located = Vec::with_capacity(answer.locations.len());
+    let known: Vec<Arc<str>> = cas
+        .peers()
+        .map(|(_, addresses)| addresses.into_iter().map(Arc::from).collect())
+        .unwrap_or_default();
+    let mut unanswered: HashSet<&Sha> = shas.iter().collect();
+    let mut located = Vec::with_capacity(answer.locations.len().min(shas.len()));
     for location in answer.locations {
         let invalid =
             |status: Status| CallError::Transient(format!("its answer: {}", status.message()));
         let sha = sha_of(&location.digest).map_err(invalid)?;
+        if !unanswered.remove(&sha) {
+            continue;
+        }
         let remote = location.pack.as_ref().map(|pack| remote_of(cas, location.size, pack));
         let remote = remote.transpose().map_err(invalid)?;
         // Peers this host doesn't share the bucket and site with are none it asks.
-        let holders = location
-            .peers
-            .into_iter()
-            .filter(|holder| known.contains(holder))
-            .map(Arc::<str>::from)
-            .collect();
+        let mut holders = Vec::new();
+        for holder in location.peers {
+            let Some(known) = known.iter().find(|known| ***known == *holder) else { continue };
+            add_holders(&mut holders, std::slice::from_ref(known));
+        }
         let data = location.has_data.then(|| Arc::<[u8]>::from(location.data));
         located.push((sha, Located { size: location.size, data, remote, holders }));
     }
@@ -455,12 +464,30 @@ pub(crate) async fn put_action(
     cas.mesh.put_action(address, request).await
 }
 
+/// The address of `asker`, a peer's call's, if it is one of the hosts sharing the bucket now, and
+/// not this one: FAILED_PRECONDITION otherwise, whatever call it makes (review 501 finding 3165,
+/// review 509 finding 3230). A host removed from the peers is served nothing, though its
+/// credentials still let it in.
+fn admitted(cas: &Cas, asker: Option<&proto::CasAsker>) -> Result<Arc<str>, Status> {
+    let address = asker.map_or("", |asker| asker.address.as_str());
+    let member = cas.peers().is_some_and(|(me, addresses)| {
+        address != me && addresses.iter().any(|known| known == address)
+    });
+    if !member {
+        return Err(Status::failed_precondition(format!(
+            "{address:?} is none of the hosts this one shares its bucket with"
+        )));
+    }
+    Ok(address.into())
+}
+
 /// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at
 /// most.
 pub(crate) async fn serve_read(
     cas: &Arc<Cas>,
     request: proto::CasReadRequest,
 ) -> Result<proto::CasReadResponse, Status> {
+    admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
     let mut blobs = Vec::new();
     let mut bytes = 0u64;
@@ -482,6 +509,7 @@ pub(crate) fn serve_locate(
     cas: &Cas,
     request: proto::CasLocateRequest,
 ) -> Result<proto::CasLocateResponse, Status> {
+    admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
     let me = cas.peers().map(|(me, _)| me);
     let mut locations = Vec::new();
@@ -518,17 +546,8 @@ pub(crate) fn serve_announce(
     cas: &Cas,
     request: proto::CasAnnounceRequest,
 ) -> Result<proto::CasAnnounceResponse, Status> {
-    let holder: Arc<str> = request.asker.map(|asker| asker.address).unwrap_or_default().into();
-    // A holder this host would never ask is none it notes (review 501 finding 3165): one of the
-    // hosts sharing the bucket now, and not this one.
-    let member = cas.peers().is_some_and(|(me, addresses)| {
-        *holder != *me && addresses.iter().any(|address| **address == *holder)
-    });
-    if !member {
-        return Err(Status::failed_precondition(format!(
-            "{holder:?} is none of the hosts this one shares its bucket with"
-        )));
-    }
+    // A holder this host would never ask is none it notes (review 501 finding 3165).
+    let holder = admitted(cas, request.asker.as_ref())?;
     if request.locations.len() > MOST_PEER_DIGESTS {
         return Err(Status::invalid_argument(format!(
             "{} locations, past {MOST_PEER_DIGESTS}",
@@ -560,15 +579,21 @@ pub(crate) fn serve_announce(
         noted.push((sha, location.size, remote, data));
     }
     for (sha, size, remote, data) in noted {
+        let mut taken = false;
         cas.index.lock().unwrap().update(sha, |entry| {
-            entry.size = size;
+            // A length other than the one this host knows is no word of the blob (review 509
+            // finding 3225).
+            if !entry.sized(size) {
+                return;
+            }
+            taken = true;
             entry.held_by(Arc::clone(&holder));
             // The asker's say-so: read and checked before anything relies on it but a read.
             if let Some(remote) = remote {
                 entry.hint(remote);
             }
         });
-        if let Some(data) = data {
+        if let Some(data) = data.filter(|_| taken) {
             cas.remember(sha, &data);
         }
     }
@@ -580,6 +605,7 @@ pub(crate) fn serve_get_action(
     cas: &Cas,
     request: proto::CasGetActionRequest,
 ) -> Result<proto::CasGetActionResponse, Status> {
+    admitted(cas, request.asker.as_ref())?;
     let action = sha_of(&request.action)?;
     Ok(match cas.held_action(&action) {
         Some(kept) => proto::CasGetActionResponse {
@@ -596,6 +622,7 @@ pub(crate) fn serve_put_action(
     cas: &Cas,
     request: proto::CasPutActionRequest,
 ) -> Result<proto::CasPutActionResponse, Status> {
+    admitted(cas, request.asker.as_ref())?;
     let action = sha_of(&request.action)?;
     if request.result.len() as u64 > format::MAX_RESULT {
         return Err(Status::invalid_argument(format!(

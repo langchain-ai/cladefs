@@ -97,8 +97,9 @@ type CasClient interface {
 	// Returns once every blob this host was given before the call, and every action result whose
 	// outputs those are, is in the bucket: packs closed and uploaded now, not at their interval.
 	// UNAVAILABLE if a pack of them fails to close on the host's disk (tried again, and by the next
-	// flush); FAILED_PRECONDITION if an action result kept before the call was given up, its outputs
-	// never in the bucket. A bucket out of reach is waited for.
+	// flush); DATA_LOSS if blobs of them were found damaged on the host's disk before they reached the
+	// bucket, and dropped: put them again; FAILED_PRECONDITION if an action result kept before the call
+	// was given up, its outputs never in the bucket. A bucket out of reach is waited for.
 	Flush(ctx context.Context, in *FlushRequest, opts ...grpc.CallOption) (*FlushResponse, error)
 }
 
@@ -221,8 +222,9 @@ type CasServer interface {
 	// Returns once every blob this host was given before the call, and every action result whose
 	// outputs those are, is in the bucket: packs closed and uploaded now, not at their interval.
 	// UNAVAILABLE if a pack of them fails to close on the host's disk (tried again, and by the next
-	// flush); FAILED_PRECONDITION if an action result kept before the call was given up, its outputs
-	// never in the bucket. A bucket out of reach is waited for.
+	// flush); DATA_LOSS if blobs of them were found damaged on the host's disk before they reached the
+	// bucket, and dropped: put them again; FAILED_PRECONDITION if an action result kept before the call
+	// was given up, its outputs never in the bucket. A bucket out of reach is waited for.
 	Flush(context.Context, *FlushRequest) (*FlushResponse, error)
 	mustEmbedUnimplementedCasServer()
 }

@@ -328,8 +328,9 @@ pub(crate) fn scan(bytes: &[u8]) -> (Vec<(Sha, Stored)>, u64) {
 /// [`scan`] of a pack of `size` bytes read through `read` (the `len` bytes at an offset, fewer
 /// past its end), a record at a time: what it holds at once is a record's, [`MAX_BLOB`] at most,
 /// whatever the file's length (review 501 finding 3156); and [`MAX_ENTRIES`] records at most, as
-/// many as its table may name. An error of `read`'s is returned as it is: a disk failing is no
-/// torn record, which the pack would be cut at.
+/// many as its table may name; and as many as leave room for their table within the largest pack,
+/// [`MAX_PACK`], which is as large as one is uploaded (review 509 finding 3227). An error of
+/// `read`'s is returned as it is: a disk failing is no torn record, which the pack would be cut at.
 pub(crate) fn scan_with<E>(
     size: u64,
     mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
@@ -339,7 +340,14 @@ pub(crate) fn scan_with<E>(
     while (found.len() as u64) < MAX_ENTRIES {
         let Some(header_end) = at.checked_add(HEADER).filter(|end| *end <= size) else { break };
         let Some(header) = parse_header(&read(at, HEADER as usize)?) else { break };
-        let Some(end) = header_end.checked_add(header.len).filter(|end| *end <= size) else {
+        let closed = |end: u64| {
+            let entries = u64::try_from(found.len()).ok()?.checked_add(1)?;
+            end.checked_add(entries.checked_mul(ENTRY)?)?.checked_add(TRAILER)
+        };
+        let Some(end) = header_end
+            .checked_add(header.len)
+            .filter(|end| *end <= size && closed(*end).is_some_and(|closed| closed <= MAX_PACK))
+        else {
             break;
         };
         let Ok(len) = usize::try_from(header.len) else { break };
@@ -460,7 +468,10 @@ fn encode_entries(entries: &[(Sha, Stored)]) -> Vec<u8> {
     out
 }
 
-/// `count` entries from `bytes`, each within a pack's records, which end at `records_end`.
+/// `count` entries from `bytes`, each within a pack's records, which end at `records_end`, and
+/// after the one before, a record's header between: in their records' order, none overlapping
+/// another, so that all their stored bytes together are no more than the pack's (review 509
+/// finding 3234).
 fn decode_entries(
     bytes: &[u8],
     count: u64,
@@ -469,6 +480,8 @@ fn decode_entries(
     let mut cursor = Cursor::new(bytes);
     let short = || corrupt("table", "short");
     let mut entries = Vec::with_capacity(usize::try_from(count.min(MAX_ENTRIES)).unwrap_or(0));
+    // Where the next entry's stored bytes may start at the earliest.
+    let mut next = HEADER;
     for _ in 0..count {
         let sha = cursor.array::<SHA_LEN>().ok_or_else(short)?;
         let offset = cursor.u64().ok_or_else(short)?;
@@ -489,6 +502,10 @@ fn decode_entries(
         if offset < HEADER || end > records_end {
             return Err(corrupt("table", format!("{offset}..{end} not within its records")));
         }
+        if offset < next {
+            return Err(corrupt("table", format!("{offset}..{end} over the record before it")));
+        }
+        next = end.checked_add(HEADER).ok_or_else(|| corrupt("table", "past a u64"))?;
         entries.push((sha, Stored { offset, len, raw_len, encoding, crc: entry_crc }));
     }
     if !cursor.is_empty() {
@@ -523,6 +540,10 @@ fn parse_trailer(trailer: &[u8], size: u64) -> Result<(u64, u64, u32), Corrupt> 
     }
     if entries > MAX_ENTRIES {
         return Err(corrupt("pack", format!("{entries} entries")));
+    }
+    // No pack is larger, nor uploaded if it were (review 509 finding 3227).
+    if size > MAX_PACK {
+        return Err(corrupt("pack", format!("{size} bytes, past the largest pack")));
     }
     let end = entries
         .checked_mul(ENTRY)

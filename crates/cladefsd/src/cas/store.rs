@@ -67,6 +67,15 @@ fn extension(kind: Kind, state: State) -> &'static str {
     }
 }
 
+/// What a pack's file is called, if it is still there.
+#[derive(Clone, Copy, Debug)]
+struct Named {
+    /// The state its name says.
+    state: State,
+    /// Whether it was removed: for good, renamed no more (review 509 finding 3226).
+    removed: bool,
+}
+
 /// A pack on the host's disk. It holds no descriptor of its file: each read opens it
 /// ([`Pack::open`]), so that the descriptors the CAS holds are its writer's few, however many packs
 /// it keeps (review 501 finding 3168).
@@ -75,8 +84,8 @@ pub(crate) struct Pack {
     date: String,
     kind: Kind,
     dir: PathBuf,
-    /// The state its file's name says, changed as it is renamed, under this lock.
-    named: Mutex<State>,
+    /// What its file is called, changed as it is renamed or removed, under this lock alone.
+    named: Mutex<Named>,
     /// Whether it is in the bucket: so as its upload answers, its file renamed so after
     /// ([`Store::uploaded`]).
     in_bucket: AtomicBool,
@@ -95,29 +104,58 @@ impl Pack {
         format!("{}-{:032x}.{}", self.date, self.id, extension(self.kind, state))
     }
 
-    /// Its file's path now.
+    /// Its file's path now, or last.
     fn path(&self) -> PathBuf {
-        self.dir.join(self.name(*self.named.lock().unwrap()))
+        self.dir.join(self.name(self.named.lock().unwrap().state))
+    }
+
+    /// The state its file's name says.
+    fn state(&self) -> State {
+        self.named.lock().unwrap().state
     }
 
     /// Renames its file to `to`'s name, if not so already: its name's state changed only once it
     /// is (review 501 finding 3169), under its lock, so that [`Pack::open`] meets one or the
-    /// other.
+    /// other. Its file removed, nothing (review 509 finding 3226): there is none to rename.
     fn rename(&self, to: State) -> io::Result<()> {
         let mut named = self.named.lock().unwrap();
-        if *named != to {
-            host_fs::rename(self.dir.join(self.name(*named)), self.dir.join(self.name(to)))?;
-            *named = to;
+        if !named.removed && named.state != to {
+            host_fs::rename(self.dir.join(self.name(named.state)), self.dir.join(self.name(to)))?;
+            named.state = to;
         }
         Ok(())
     }
 
+    /// Removes its file, under its name's lock, so that no renaming goes between its name read
+    /// and its removal (review 509 finding 3226): removed, it is so for good, renamed no more. A
+    /// file found gone is so.
+    fn unlink(&self) -> io::Result<()> {
+        let mut named = self.named.lock().unwrap();
+        if named.removed {
+            return Ok(());
+        }
+        let path = self.dir.join(self.name(named.state));
+        match host_fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                log::warn!("cladefsd: CAS: removing {}: gone already", path.display());
+            }
+            Err(err) => return Err(err),
+        }
+        named.removed = true;
+        Ok(())
+    }
+
     /// Its file, opened (to write too, if `write`), bypassing the host's page cache; renamed as it
-    /// was opened, opened again by its new name.
+    /// was opened, opened again by its new name. NOT_FOUND once removed.
     fn open(&self, write: bool) -> io::Result<host_fs::File> {
         let mut tries = 0;
         loop {
-            let path = self.path();
+            let named = *self.named.lock().unwrap();
+            if named.removed {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "removed"));
+            }
+            let path = self.dir.join(self.name(named.state));
             match host_fs::OpenOptions::new().read(true).write(write).open(&path) {
                 Ok(file) => {
                     direct::bypass(&file, &path)?;
@@ -158,7 +196,7 @@ impl Pack {
     pub(crate) fn waits_for_upload(&self) -> bool {
         self.kind == Kind::Own
             && !self.in_bucket.load(Ordering::Acquire)
-            && *self.named.lock().unwrap() == State::Sealed
+            && self.state() == State::Sealed
     }
 
     /// Its blobs, as its table says.
@@ -179,6 +217,25 @@ impl Pack {
     /// The bytes of the blobs given it.
     pub(crate) fn admitted(&self) -> u64 {
         self.admitted.load(Ordering::Relaxed)
+    }
+}
+
+/// Why a blob was not read from the host's disk ([`Store::read`]).
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// What the disk holds is not the blob: its place there is none.
+    Corrupt(String),
+    /// The disk, or the process, failed the read: out of descriptors, or memory, or the disk a
+    /// moment out of reach; read again later, its place kept (review 509 finding 3236).
+    Failed(io::Error),
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupt(why) => write!(f, "{why}"),
+            Self::Failed(err) => write!(f, "{err}"),
+        }
     }
 }
 
@@ -285,7 +342,7 @@ impl Store {
             date: date.to_owned(),
             kind,
             dir: self.dir.clone(),
-            named: Mutex::new(state),
+            named: Mutex::new(Named { state, removed: false }),
             in_bucket: AtomicBool::new(state == State::Uploaded),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
@@ -425,7 +482,7 @@ impl Store {
             date: format::date(millis),
             kind,
             dir: self.dir.clone(),
-            named: Mutex::new(State::Open),
+            named: Mutex::new(Named { state: State::Open, removed: false }),
             in_bucket: AtomicBool::new(false),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
@@ -467,7 +524,7 @@ impl Store {
         tail: &mut direct::Tail,
         end: u64,
     ) -> io::Result<()> {
-        if *pack.named.lock().unwrap() == State::Open {
+        if pack.state() == State::Open {
             file.set_len(end)?;
             self.resized(pack, end);
             let table = pack.table().encode(end);
@@ -520,9 +577,8 @@ impl Store {
         packs.by_id.remove(&pack.id);
         packs.bytes = packs.bytes.saturating_sub(pack.size());
         drop(packs);
-        let path = pack.path();
-        if let Err(err) = host_fs::remove_file(&path) {
-            log::warn!("cladefsd: CAS: removing {}: {err}", path.display());
+        if let Err(err) = pack.unlink() {
+            log::warn!("cladefsd: CAS: removing {}: {err}", pack.path().display());
         }
     }
 
@@ -567,7 +623,8 @@ impl Store {
         })
     }
 
-    /// Renames again the files of packs uploaded whose renaming failed: whether any is left.
+    /// Renames again the files of packs uploaded whose renaming failed: whether any is left. One
+    /// given back meanwhile is renamed no more (review 509 finding 3226).
     pub(crate) fn rename_uploaded(&self) -> bool {
         let misnamed = std::mem::take(&mut self.packs.lock().unwrap().misnamed);
         if misnamed.is_empty() {
@@ -592,24 +649,32 @@ impl Store {
         id: PackId,
         sha: &Sha,
         stored: &Stored,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Vec<u8>>, Unread> {
         let Some(pack) = self.packs.lock().unwrap().by_id.get(&id).cloned() else {
             return Ok(None);
         };
-        let len = usize::try_from(stored.len).map_err(io::Error::other)?;
-        let unpacked = local_cell::upload::blocking(|| {
+        let len =
+            usize::try_from(stored.len).map_err(|err| Unread::Failed(io::Error::other(err)))?;
+        local_cell::upload::blocking(|| {
             let file = match pack.open(false) {
                 Ok(file) => file,
                 // Given back since.
                 Err(err) if err.kind() == io::ErrorKind::NotFound && !self.holds(id) => {
                     return Ok(None);
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(Unread::Failed(err)),
             };
-            direct::read_at_with(&file, stored.offset, len, |bytes| stored.unpack(sha, bytes))
-                .map(Some)
-        })?;
-        unpacked.map(|blob| blob.map_err(io::Error::other)).transpose()
+            match direct::read_at_with(&file, stored.offset, len, |bytes| stored.unpack(sha, bytes))
+            {
+                Ok(Ok(blob)) => Ok(Some(blob)),
+                Ok(Err(corrupt)) => Err(Unread::Corrupt(corrupt.to_string())),
+                // Its file shorter than its table says: what it held is gone.
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    Err(Unread::Corrupt(err.to_string()))
+                }
+                Err(err) => Err(Unread::Failed(err)),
+            }
+        })
     }
 
     /// `pack`'s file's bytes, whole: what is uploaded.
@@ -642,22 +707,19 @@ impl Store {
         chosen
     }
 
-    /// Removes the files of `chosen` ([`Store::select`]'s), with no lock held: each counted no
-    /// more once its file is gone; one whose removal failed put back, given back first, to be
-    /// tried again as the next eviction goes.
+    /// Removes the files of `chosen` ([`Store::select`]'s), with no lock of the store's held (each
+    /// pack's name's alone, [`Pack::unlink`]): each counted no more once its file is gone; one
+    /// whose removal failed put back, given back first, to be tried again as the next eviction
+    /// goes.
     pub(crate) fn remove(&self, chosen: Vec<Arc<Pack>>) {
         for pack in chosen {
-            let path = pack.path();
-            match host_fs::remove_file(&path) {
+            match pack.unlink() {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    log::warn!("cladefsd: CAS: giving back {}: gone already", path.display());
-                }
                 Err(err) => {
                     if !pack.unremoved.swap(true, Ordering::Relaxed) {
                         log::warn!(
                             "cladefsd: CAS: giving back {}: {err}: kept, counted, and tried again",
-                            path.display()
+                            pack.path().display()
                         );
                     }
                     let mut packs = self.packs.lock().unwrap();
@@ -770,12 +832,21 @@ impl Open {
     }
 }
 
+/// A pack of blobs given this host that failed to close, as the writer keeps it to close again:
+/// no descriptor of its file held (review 509 finding 3228), however many fail, its file opened
+/// again as it is tried again.
+struct Unsealed {
+    pack: Arc<Pack>,
+    /// Where its records end.
+    end: u64,
+}
+
 /// What the writer task holds: its open packs, its own and its cache's, and those of its own that
 /// failed to close, tried again every [`RETRY`].
 struct Packing {
     own: Option<Open>,
     cache: Option<Open>,
-    unsealed: Vec<Open>,
+    unsealed: Vec<Unsealed>,
     retry: Option<Instant>,
 }
 
@@ -871,9 +942,9 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 seal(&cas, &mut packing, Kind::Own);
                 let sealed = match packing.unsealed.first() {
                     None => Ok(()),
-                    Some(open) => retried.and(Err(io::Error::other(format!(
+                    Some(unsealed) => retried.and(Err(io::Error::other(format!(
                         "closing {}: failed, tried again every {RETRY:?}",
-                        open.pack.path().display()
+                        unsealed.pack.path().display()
                     )))),
                 };
                 // Its asker gone, nothing waits for the answer.
@@ -997,23 +1068,32 @@ fn append(
 /// 3149); a cache's is dropped.
 fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
     let Some(current) = packing.slot(kind).take() else { return };
-    if let Err((current, err)) = close(cas, current) {
+    if let Err((unsealed, err)) = close(cas, current) {
         log::error!(
             "cladefsd: CAS: closing {}: {err}: tried again every {RETRY:?}",
-            current.pack.path().display()
+            unsealed.pack.path().display()
         );
-        packing.unsealed.push(current);
+        packing.unsealed.push(unsealed);
         packing.retry = Some(Instant::now() + RETRY);
     }
 }
 
-/// Closes again the packs that failed to close: the first error of one that fails again.
+/// Closes again the packs that failed to close, each its file opened again for it: the first
+/// error of one that fails again.
 fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
     let mut failed = None;
-    for current in std::mem::take(&mut packing.unsealed) {
-        if let Err((current, err)) = close(cas, current) {
+    for Unsealed { pack, end } in std::mem::take(&mut packing.unsealed) {
+        let reopened = local_cell::upload::blocking(|| pack.open(true));
+        let closed = match reopened {
+            Ok(file) => {
+                let tail = direct::Tail::default();
+                close(cas, Open { pack, file, tail, end, since: Instant::now() })
+            }
+            Err(err) => Err((Unsealed { pack, end }, err)),
+        };
+        if let Err((unsealed, err)) = closed {
             failed.get_or_insert(err);
-            packing.unsealed.push(current);
+            packing.unsealed.push(unsealed);
         }
     }
     packing.retry = (!packing.unsealed.is_empty()).then(|| Instant::now() + RETRY);
@@ -1021,8 +1101,9 @@ fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
 }
 
 /// Closes `current`: dropped if it holds nothing, or a cache's that fails to close; sent to be
-/// uploaded once closed if its blobs are given this host. Given back if one of those fails.
-fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Open, io::Error)> {
+/// uploaded once closed if its blobs are given this host. Given back, its file let go of, if one
+/// of those fails.
+fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)> {
     let store = &cas.store;
     if current.end == 0 && current.pack.entries.lock().unwrap().is_empty() {
         let Open { pack, file, .. } = current;
@@ -1050,7 +1131,11 @@ fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Open, io::Error)> {
             cas.forget_local(&[pack]);
             Ok(())
         }
-        (Err(err), Kind::Own) => Err((current, err)),
+        (Err(err), Kind::Own) => {
+            let Open { pack, file, end, .. } = current;
+            drop(file);
+            Err((Unsealed { pack, end }, err))
+        }
     }
 }
 
