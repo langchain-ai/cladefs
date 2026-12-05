@@ -85,7 +85,7 @@ pub(super) fn serve_default_guarded(
 ) {
     let _serving = crate::Serving::begin(daemon);
     let serving = Arc::clone(daemon);
-    serve_as_guarded_with_lock(daemon, listener, None, stop, accepting, move || {
+    serve_as_guarded_with_lock(daemon, listener, None::<()>, stop, accepting, move || {
         default_tenant_on(&serving)
     });
 }
@@ -142,6 +142,21 @@ pub(super) fn serve_tenant_guarded(
     serve_as_guarded(daemon, listener, stop, accepting, move || Ok(tenant.clone()));
 }
 
+/// Serves `tenant`'s VM socket on `daemon` while keeping `lock` alive strictly until after
+/// `listener` is closed and before `accepting` wakes `drain_daemon` (board 15892).
+pub(super) fn serve_tenant_owned<L>(
+    daemon: &Arc<Daemon>,
+    listener: UnixListener,
+    lock: L,
+    tenant: Arc<Tenant>,
+    stop: Arc<StopAccepting>,
+    accepting: crate::drain::Doing,
+) {
+    serve_as_guarded_with_lock(daemon, listener, Some(lock), stop, accepting, move || {
+        Ok(tenant.clone())
+    });
+}
+
 /// Serves the VM processes of `tenant` that connect to `listener` on the process's default daemon
 /// ([`serve_tenant_guarded`]).
 #[cfg(not(madsim))]
@@ -195,13 +210,13 @@ fn serve_as_guarded(
     accepting_work: crate::drain::Doing,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
-    serve_as_guarded_with_lock(daemon, listener, None, stop, accepting_work, tenant);
+    serve_as_guarded_with_lock::<()>(daemon, listener, None, stop, accepting_work, tenant);
 }
 
-fn serve_as_guarded_with_lock(
+fn serve_as_guarded_with_lock<L>(
     daemon: &Arc<Daemon>,
     listener: UnixListener,
-    lock: Option<std::fs::File>,
+    lock: Option<L>,
     stop: Arc<StopAccepting>,
     accepting_work: crate::drain::Doing,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,

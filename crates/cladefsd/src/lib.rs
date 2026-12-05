@@ -232,9 +232,8 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 }
 
 /// A daemon-owned Unix socket listener paired with its exclusive `.{name}.lock` file lock
-/// (board 5227 / TASK-727, review 494 #3100/#3101, review 495 #3112/#3113/#3114). Field order
-/// guarantees `listener` is closed before `_lock` releases `flock`.
-#[cfg(not(madsim))]
+/// (board 5227 / TASK-727, review 494 #3100/#3101, review 495 #3112/#3113/#3114, board 15892).
+/// Field order guarantees `listener` is closed before `_lock` releases `flock`.
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
     pub _lock: std::fs::File,
@@ -264,16 +263,28 @@ pub(crate) struct OwnedListener {
 ///   symlinks) is left completely untouched and fails with `AlreadyExists`.
 #[cfg(not(madsim))]
 pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
+    bind_daemon_socket_given(socket, 0o600, None, None)
+}
+
+/// Binds a daemon-owned socket at `socket` with explicit `mode`, `uid`, and `gid`, enforcing the
+/// same exclusive `.{name}.lock` + pinned socket inode ownership check as [`bind_daemon_socket`]
+/// so tenant grant sockets cannot displace another live daemon's socket or unlink unowned paths
+/// (board 15892).
+pub(crate) fn bind_daemon_socket_given(
+    socket: impl AsRef<Path>,
+    mode: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> std::io::Result<OwnedListener> {
     let socket = socket.as_ref();
     let (lock, pin_path) = lock_daemon_socket(socket)?;
-    let listener = bind_given_inner(socket, 0o600, None, None, Some(&pin_path))?;
+    let listener = bind_given_inner(socket, mode, uid, gid, Some(&pin_path))?;
     Ok(OwnedListener { listener, _lock: lock })
 }
 
 /// Acquires an exclusive non-blocking `flock` on the owner-only `0700` directory `.{name}.lock`
 /// beside `socket` (retrying on `EINTR`), returning `AlreadyExists` if another live owner already
 /// holds it, together with the path of the inode-pinning hard link `.{name}.lock/pin`.
-#[cfg(not(madsim))]
 fn lock_daemon_socket(socket: &Path) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};

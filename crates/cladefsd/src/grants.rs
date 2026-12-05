@@ -10,12 +10,46 @@
 use crate::Daemon;
 #[cfg(test)]
 use crate::server::key_in_dir;
-use crate::server::{StopAccepting, Tenant, serve_tenant_guarded, stop_listener};
+use crate::server::{StopAccepting, Tenant, serve_tenant_owned, stop_listener};
 use cladefs_core::Errno;
 use std::collections::HashMap;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+const GRANT_SPAWNING: u8 = 0;
+const GRANT_LIVE: u8 = 1;
+const GRANT_REVOKED: u8 = 2;
+
+/// Exclusive `.{name}.lock` holder for a granted tenant socket (board 15892).
+///
+/// On drop (strictly after `listener` is closed by `serve_tenant_owned`), unlinks `path` iff
+/// spawn failed or the grant was explicitly revoked (NEVER on daemon drain), explicitly closes
+/// `lock` to release `flock(LOCK_EX)`, and then signals `released` so `revoke()` returns only
+/// once an immediate re-grant can safely re-acquire `.lock`.
+struct GrantSocketLock {
+    path: PathBuf,
+    lifecycle: Arc<AtomicU8>,
+    lock: Option<std::fs::File>,
+    released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for GrantSocketLock {
+    fn drop(&mut self) {
+        if self.lifecycle.load(Ordering::Acquire) != GRANT_LIVE
+            && let Err(err) = std::fs::remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("cladefsd: removing {}: {err}", self.path.display());
+        }
+        // Release `flock(LOCK_EX)` BEFORE waking `revoke()` so an immediate re-grant never races.
+        drop(self.lock.take());
+        let (done, cvar) = &*self.released;
+        *done.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
 
 /// The tenants granted, by ID, and the directory their sockets are in.
 pub(super) struct Grants {
@@ -31,6 +65,12 @@ struct Granted {
     /// Stops the accept thread on revoke without retaining a duplicate `UnixListener` descriptor
     /// that would keep the socket connectable after `drain_daemon` on macOS (review 362 #2129).
     stop: Arc<StopAccepting>,
+    /// Coordinates locked socket unlinking on revoke vs preserving pinned sockets on drain
+    /// (board 15892).
+    lifecycle: Arc<AtomicU8>,
+    /// Signaled after the accept thread closes `listener`, unlinks `socket` under `.lock`, and
+    /// releases `flock(LOCK_EX)` so `revoke` never races an immediate re-grant.
+    released: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Grants {
@@ -92,23 +132,35 @@ impl Grants {
         };
         let stop = StopAccepting::new().map_err(errno)?;
         let socket = self.sockets.join(socket_name(id));
-        remove_stale(&socket)?;
-        // Its mode and owner from the moment it is there, not the umask's until given (TASK-159).
-        let listener = crate::bind_given(&socket, MODE, Some(uid), Some(gid)).map_err(errno)?;
+        // Exclusive `.{name}.lock` + pinned socket inode ownership check prevents a second daemon
+        // sharing `self.sockets` from displacing a live tenant socket or unlinking unowned paths,
+        // while still cleanly replacing a dead daemon's pinned socket (TASK-159, board 15892).
+        let owned =
+            crate::bind_daemon_socket_given(&socket, MODE, Some(uid), Some(gid)).map_err(errno)?;
+        let lifecycle = Arc::new(AtomicU8::new(GRANT_SPAWNING));
+        let released = Arc::new((Mutex::new(false), Condvar::new()));
+        let socket_lock = GrantSocketLock {
+            path: socket.clone(),
+            lifecycle: Arc::clone(&lifecycle),
+            lock: Some(owned._lock),
+            released: Arc::clone(&released),
+        };
+        let listener = owned.listener;
         let daemon = Arc::clone(&self.daemon);
-        let (serving, stopping) = (tenant.clone(), Arc::clone(&stop));
+        let (serving, stopping, thread_lifecycle) =
+            (tenant.clone(), Arc::clone(&stop), Arc::clone(&lifecycle));
         // cladefs: outside the simulation: a tenant's VM socket (doc-24).
-        let served = crate::run::thread("cladefsd tenant", move || {
-            serve_tenant_guarded(&daemon, listener, serving, stopping, accepting_work)
+        crate::run::thread("cladefsd tenant", move || {
+            let _ = thread_lifecycle.compare_exchange(
+                GRANT_SPAWNING,
+                GRANT_LIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            serve_tenant_owned(&daemon, listener, socket_lock, serving, stopping, accepting_work)
         })
-        .map_err(errno);
-        if let Err(errno) = served {
-            // Failing already: what is left of the socket, gone if it can go; the error is the
-            // caller's.
-            let _ = std::fs::remove_file(&socket);
-            return Err(errno);
-        }
-        let grant = Granted { tenant, socket: socket.clone(), stop };
+        .map_err(errno)?;
+        let grant = Granted { tenant, socket: socket.clone(), stop, lifecycle, released };
         granted.insert(id, grant);
         Ok(socket)
     }
@@ -148,17 +200,19 @@ impl Grants {
         tenant_of(&one) == tenant_of(&other)
     }
 
-    /// Revokes the grant of the tenant of the ID `id` (`ENOENT` if it has none): its socket goes,
-    /// and takes no more connections. The tenant goes once its VM processes connected do.
+    /// Revokes the grant of the tenant of the ID `id` (`ENOENT` if it has none): its socket goes
+    /// (unlinked under its exclusive `.lock` by the accept thread before releasing `flock`), and
+    /// takes no more connections. The tenant goes once its VM processes connected do.
     pub fn revoke(&self, id: u64) -> Result<(), Errno> {
         let mut granted = self.granted.lock().unwrap();
         let grant = granted.remove(&id).ok_or(Errno::ENOENT)?;
-        if let Err(err) = std::fs::remove_file(&grant.socket) {
-            log::warn!("cladefsd: removing {}: {err}", grant.socket.display());
-        }
+        grant.lifecycle.store(GRANT_REVOKED, Ordering::Release);
         drop(granted);
-        // Its thread stops accepting, closes the sole listener descriptor, and returns.
+        // Its thread stops accepting, closes the sole listener descriptor, unlinks the socket
+        // while still holding `.lock`, and releases `flock` before waking `released` (board 15892).
         stop_listener(&self.daemon, &grant.stop);
+        let (done, cvar) = &*grant.released;
+        let _guard = cvar.wait_while(done.lock().unwrap(), |finished| !*finished).unwrap();
         Ok(())
     }
 }
@@ -198,22 +252,19 @@ fn give(socket: &Path, uid: u32, gid: u32) -> Result<(), Errno> {
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(MODE)).map_err(errno)
 }
 
-/// Removes the socket at `socket` that a daemon before this one left, whose grants went with it:
-/// `EEXIST` if something else is there.
-fn remove_stale(socket: &Path) -> Result<(), Errno> {
-    match std::fs::symlink_metadata(socket) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::fs::remove_file(socket).map_err(errno)
-        }
-        Ok(_) => Err(Errno::EEXIST),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(errno(err)),
-    }
-}
-
-/// The errno of `err`, or `EIO`.
+/// The errno of `err`, mapping synthetic `io::ErrorKind` values (from `bind_daemon_socket_given`
+/// lock/pin rejections) accurately instead of collapsing them to `EIO` (board 15892).
 fn errno(err: std::io::Error) -> Errno {
-    err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
+    if let Some(raw) = err.raw_os_error() {
+        return Errno::from_raw(raw);
+    }
+    match err.kind() {
+        std::io::ErrorKind::AlreadyExists => Errno::EEXIST,
+        std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+        std::io::ErrorKind::NotFound => Errno::ENOENT,
+        std::io::ErrorKind::InvalidInput => Errno::EINVAL,
+        _ => Errno::EIO,
+    }
 }
 
 #[cfg(test)]
@@ -288,5 +339,66 @@ mod tests {
         );
         assert_eq!(grants.grant_many(10, &[tenant_dir], (None, None)), Err(Errno::ECONNABORTED));
         drop(grants);
+    }
+
+    /// Board 15892: a second daemon sharing a tenant-socket directory must NOT displace a live
+    /// tenant socket (fails with `EEXIST` while leaving the live listener connectable) and must
+    /// refuse unowned foreign sockets, while still replacing a dead daemon's pinned socket and
+    /// supporting immediate revoke + re-grant on the same daemon.
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn grant_enforces_exclusive_socket_liveness_and_reclaims_dead_pinned_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socks = dir.path().join("socks");
+        let tdir = dir.path().join("t11");
+        std::fs::create_dir_all(&socks).unwrap();
+        std::fs::create_dir_all(&tdir).unwrap();
+
+        let d1 = Daemon::new();
+        let g1 = Grants::new(Arc::clone(&d1), socks.clone());
+        let sock = g1.grant_many(11, std::slice::from_ref(&tdir), (None, None)).unwrap();
+
+        // Second daemon sharing `socks` must fail `EEXIST` without displacing `d1`'s live socket.
+        let d2 = Daemon::new();
+        let g2 = Grants::new(Arc::clone(&d2), socks.clone());
+        assert_eq!(
+            g2.grant_many(11, std::slice::from_ref(&tdir), (None, None)),
+            Err(Errno::EEXIST),
+            "second daemon must not displace a live tenant socket"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_ok(),
+            "first daemon's live tenant socket must remain connectable after second daemon fails"
+        );
+
+        // Unowned foreign socket (no `.lock/pin` ownership) must fail `EEXIST` and stay untouched.
+        let foreign_path = socks.join(socket_name(12));
+        let _foreign = std::os::unix::net::UnixListener::bind(&foreign_path).unwrap();
+        assert_eq!(
+            g1.grant_many(12, std::slice::from_ref(&tdir), (None, None)),
+            Err(Errno::EEXIST),
+            "unowned foreign socket must not be unlinked"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&foreign_path).is_ok(),
+            "unowned foreign socket must remain connectable"
+        );
+
+        // Drain `d1` (leaves the pinned socket on disk, simulating a daemon exit/restart without
+        // explicit revoke): `d2` now acquires `.lock`, sees matching `.lock/pin`, and reclaims it!
+        d1.drain(std::time::Duration::from_secs(5)).await.unwrap();
+        let reclaimed = g2.grant_many(11, std::slice::from_ref(&tdir), (None, None)).unwrap();
+        assert_eq!(reclaimed, sock);
+        assert!(
+            std::os::unix::net::UnixStream::connect(&reclaimed).is_ok(),
+            "reclaimed tenant socket must accept connections"
+        );
+
+        // Explicit revoke followed immediately by re-grant on `d2` succeeds cleanly.
+        g2.revoke(11).unwrap();
+        assert!(!reclaimed.exists(), "revoke must unlink the tenant socket");
+        let regranted = g2.grant_many(11, std::slice::from_ref(&tdir), (None, None)).unwrap();
+        assert!(std::os::unix::net::UnixStream::connect(&regranted).is_ok());
+        g2.revoke(11).unwrap();
     }
 }
