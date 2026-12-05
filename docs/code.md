@@ -80,23 +80,9 @@ board 10598).
   applies changesets (whiteouts, opaque directories), files keeping their
   owners, permissions, times and extended attributes. `cladefsctl import` makes
   a base cell of one, for VMs to boot forks of.
-- `crates/cladefs_fuse`, a crate of its own (board 14536), mounts a `Filesystem`
-  on the host with FUSE (TASK-222): a server of
-  the protocol, a request's bytes in and its reply's out, on every host, and on
-  Linux a mount through `/dev/fuse`, by mount(2) as root or `fusermount3`
-  otherwise. cladefsd, built with its `mount` feature (on unless a build says
-  otherwise; without it the daemon links none of the crate and refuses a mount
-  asked for, saying so) and with `CLADEFSD_MOUNT`
-  naming a MOUNTPOINT and `CLADEFSD_MOUNT_STORES` a DIR, is one mount for any
-  number of cells (TASK-302, TASK-475.2): its Mount service, on the daemon's
-  control socket (`proto/cladefs/mount/v1/mount.proto`; `cladefsctl mount
-  attach`, `create`, `detach`, `list`), takes a tenant's cell of the bucket
-  (TASK-364), its head with it, into `DIR/TENANT/CELL`, an Fxfs cell shown
-  at `MOUNTPOINT/TENANT/CELL` (doc-20), and
-  detaches the cell once the kernel lets go of it, written back; the daemon's
-  drain closes the mount. A cell is so held by one process, whether VMs or the
-  mount serve it. macOS has no open-source FUSE, so no mounts
-  there.
+- The host's FUSE mount of Fxfs cells (`crates/cladefs_fuse`, `CLADEFSD_MOUNT`,
+  its Mount service) went with Fxfs (`hotbed question 673`). Disk cells are
+  files of a FUSE mount now: `crates/cladefsd/src/fuse.rs` (board 16153).
 - `memory.rs` holds `VolatileSlice` and `VolatileSliceMut`, memory cladefs only
   copies into and out of, as a guest may change it concurrently.
 - `error.rs` holds `Errno`, Linux's errno values on every host, mapped from

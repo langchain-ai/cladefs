@@ -474,13 +474,11 @@ is listed in `crates/cladefs/src/cladefsd/metrics.rs`'s module doc):
 
 | Family | What |
 |---|---|
-| `cladefsd_grpc_server_calls_total`, `cladefsd_grpc_server_errors_total`, `cladefsd_grpc_server_duration_seconds` (histogram) | gRPC calls served, by `service` (`cladefs.cladefsd.v1.Cladefsd`, the control API; `cladefs.mount.v1.Mount`; `cladefs.peer.v1.Peer`) and `method`, each of the .protos' and `unknown`: their count, those failed (a status other than OK, or their stream cut), and how long each took to its answer's end, a stream's whole life. Refusals while the daemon drains count, `UNAVAILABLE`. |
+| `cladefsd_grpc_server_calls_total`, `cladefsd_grpc_server_errors_total`, `cladefsd_grpc_server_duration_seconds` (histogram) | gRPC calls served, by `service` (`cladefs.cladefsd.v1.Cladefsd`, the control API; `cladefs.peer.v1.Peer`) and `method`, each of the .protos' and `unknown`: their count, those failed (a status other than OK, or their stream cut), and how long each took to its answer's end, a stream's whole life. Refusals while the daemon drains count, `UNAVAILABLE`. |
 | `cladefsd_grpc_client_calls_total`, `cladefsd_grpc_client_errors_total`, `cladefsd_grpc_client_duration_seconds` | The calls the daemon made of its peers (parts, migrations), alike. |
 | `cladefsd_migrations{state}` | Live migrations under way: from this host `preparing` and `moving`, to it `taking`. |
 | `cladefsd_migrations_total{outcome}` | Migrations from this host `prepared`, `aborted` (their prepare failed), `accepted`, `refused`, and `given_up` by their targets. |
 | `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | Their rounds, bytes sent from this host and taken by it, and migrations to it given up (aborted, or idle `CLADEFSD_MIGRATION_IDLE`). |
-| `cladefsd_mount_cells{state}` | The FUSE mount's cells, `attached` and `detaching`. |
-| `cladefsd_mount_requests_total`, `cladefsd_mount_request_errors_total`, `cladefsd_mount_attaches_total`, `cladefsd_mount_detaches_total` | Its requests, those answered with an error (but `ENOENT` and `ENOSYS`, a name not there and an operation it has not, which the kernel asks every filesystem), its attaches and detaches. |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes` | The cells' page cache: held, dirty, being written back, dirty of files whose write-back fails, its size, and the dirty bytes past which writers wait. |
 | `cladefsd_page_cache_flush_stalls_total`, `cladefsd_page_cache_flush_stalled_seconds_total`, `cladefsd_page_cache_flusher_died` | Writers held back at that bound and how long, together: the disk not keeping up; 1 once its flusher died. |
 | `cladefsd_memory_full`, `cladefsd_memory_pressure`, `cladefsd_memory_thrashing`, `cladefsd_memory_full_entered_total`, `cladefsd_memory_refaults_total`, `cladefsd_memory_refaults_per_second`, `cladefsd_memory_floor_bytes`, `cladefsd_memory_target_bytes`, `cladefsd_memory_psi_some_avg10_bps`, `cladefsd_memory_psi_full_avg10_bps`, `cladefsd_memory_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `cladefsd_vm_reclaim_attempts_total`, `cladefsd_vm_reclaim_errors_total` | 1 while the host's memory is full (the daemon makes no cell, `CreateCell` failing `ENOMEM`), 1 while under memory pressure, 1 while actively refault-thrashing; full-entry and part-refault counters; 1-second refault rate; the protected floor and headroom-adjusted target; memory PSI averages in basis points; cold DAX bytes harvested via `cachestat(2)` after MGLRU swap-out; and proactive VM `memory.reclaim` reclaimed bytes, attempts, and errors. All gauges and counters are also returned by gRPC `GetStats`. |
@@ -734,9 +732,9 @@ What it sets, and why:
 - systemd's sandboxing (`NoNewPrivileges`, `ProtectSystem=strict` with its state and runtime
   directories writable, `ProtectHome`, `PrivateTmp`, `RestrictAddressFamilies`, ...), and no
   system call filter or AppArmor profile: one missing a call the daemon makes on a rare path kills
-  it, and every VM with it (hotbed question 510). A host whose daemon mounts FUSE
-  (`[mount].path`) as a user other than root drops `NoNewPrivileges`, which takes away
-  fusermount3's setuid.
+  it, and every VM with it (hotbed question 510). A host whose daemon mounts its FUSE
+  disk files (`[fuse].mountpoint`) as a user other than root drops `NoNewPrivileges`, which takes
+  away fusermount3's setuid, and allows `user_allow_other` in `/etc/fuse.conf`.
 
 ## Alerts
 

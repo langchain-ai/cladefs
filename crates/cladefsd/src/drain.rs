@@ -15,15 +15,14 @@
 //! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
 //!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
-//!    calls (`UNAVAILABLE`); and
-//!    every VM process's connection is closed, its VM told its daemon went, as at any daemon's
+//!    calls (`UNAVAILABLE`); its FUSE disk files' images are committed and let go of, their
+//!    requests failing from then on, their mount detached, lazily if something has it open
+//!    (`crate::fuse`, board 16153); and every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
 //!    closed, as a connection whose VM process goes closes it.
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
-//!    ([`Work`]); closes its FUSE mount of cells, if it has one, unmounted lazily, its cells
-//!    written back and their cells closed once nothing uses it ([`super::mount::close`],
-//!    TASK-475.2); detaches its mounted disks (`super::mounted`, board 15893), letting go of those
+//!    ([`Work`]); detaches its mounted disks (`super::mounted`, board 15893), letting go of those
 //!    whose detach fails but for a moment; closes the versions it keeps open for forks; and waits
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
@@ -102,6 +101,9 @@ pub struct Left {
     pub undetached: usize,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) still active or failed to stop.
     pub exports: usize,
+    /// cladefs: FUSE disk files whose images failed to commit as the drain closed them (board
+    /// 16153).
+    pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
     /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
@@ -122,6 +124,7 @@ impl std::fmt::Display for Left {
             mounted,
             undetached,
             exports,
+            fuse,
             uploaders,
             cas,
         } = self;
@@ -147,6 +150,9 @@ impl std::fmt::Display for Left {
         }
         if *exports > 0 {
             write!(f, ", and {exports} remote exports")?;
+        }
+        if *fuse > 0 {
+            write!(f, ", and {fuse} FUSE disk files not committed")?;
         }
         if *cas {
             write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
@@ -185,6 +191,12 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     )
     .await
     .unwrap_or_else(|_| crate::export::count(daemon));
+    // cladefs: its FUSE disk files' images committed and let go of, their cells closing, before
+    // the embedded cells they are are waited for (board 16153).
+    #[cfg(not(madsim))]
+    let fuse_failed = crate::fuse::stop(daemon).await;
+    #[cfg(madsim)]
+    let fuse_failed = 0;
     daemon.closing_connections.send_replace(true);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
@@ -216,7 +228,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let drained = drained.await;
     let exports_left = exports_failed.max(crate::export::count(daemon));
     match drained {
-        Ok((true, 0)) if !health && !cas_failed && exports_left == 0 => Ok(()),
+        Ok((true, 0)) if !health && !cas_failed && exports_left == 0 && fuse_failed == 0 => Ok(()),
         _ => Err(Left {
             health,
             accepting: daemon.accepting_work.count(),
@@ -234,6 +246,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             mounted: crate::mounted::count(daemon),
             undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),
             exports: exports_left,
+            fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             cas: cas_failed,
         }),

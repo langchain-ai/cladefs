@@ -205,6 +205,9 @@ pub struct EmbeddedCell {
     hold: Mutex<Option<Hold>>,
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
     going: AtomicBool,
+    /// Whether a writer of its disk image holds its size, refusing the control API's resizes
+    /// (`EBUSY`): a FUSE disk file open (`crate::fuse`), whose image a resize would leave behind.
+    capacity_held: AtomicBool,
     /// It, as work the daemon's drain waits for, until its cell is closed (`drain::Work`).
     doing: Option<crate::drain::Doing>,
 }
@@ -234,6 +237,12 @@ impl EmbeddedCell {
     /// cells.
     pub fn cached_device(self: &Arc<Self>) -> anyhow::Result<cladefs_fs::OpenCellDevice> {
         cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
+    }
+
+    /// Refuses the control API's resizes of its cell from now on (`EBUSY`), as a writer of its
+    /// disk image that sizes the image itself has it.
+    pub(crate) fn hold_capacity(&self) {
+        self.capacity_held.store(true, Ordering::Release);
     }
 
     /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
@@ -271,6 +280,9 @@ impl CellWriter for EmbeddedCell {
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
         Box::pin(async move {
+            if self.capacity_held.load(Ordering::Acquire) {
+                return Err(Errno::EBUSY);
+            }
             let open_cell = self.open_cell.get().ok_or(Errno::EBADF)?;
             open_cell.set_capacity(capacity).await
         })
@@ -493,6 +505,7 @@ pub(crate) async fn embed_with_hold(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
+        capacity_held: AtomicBool::new(false),
         doing: Some(doing),
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
@@ -517,6 +530,7 @@ async fn embed(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
+        capacity_held: AtomicBool::new(false),
         doing: Some(doing),
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;

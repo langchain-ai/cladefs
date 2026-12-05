@@ -33,7 +33,7 @@ host's roots, or the PEM file `SSL_CERT_FILE` names (a private CA's).
 
 ### Trace context of gRPC calls
 
-The gRPC calls the daemon serves, of the control API, its Mount service and the peer service,
+The gRPC calls the daemon serves, of the control API and the peer service,
 and those it makes of its peers, carry W3C trace context (`traceparent`, `tracestate`; board
 8569), when `CLADEFSD_TRACES=otlp`. A call served is a span named as OpenTelemetry
 names gRPC's, `PACKAGE.SERVICE/METHOD` (`cladefs.cladefsd.v1.Cladefsd/CreateCell`), of kind

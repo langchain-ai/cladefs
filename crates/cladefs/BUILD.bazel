@@ -301,6 +301,7 @@ _INTEGRATION_TESTS = {
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "mounted": {"linux": True, "common": True, "bins": [], "data": []},
+    "fuse": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_9p": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_nfs": {"linux": True, "common": True, "bins": [], "data": []},
     "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},

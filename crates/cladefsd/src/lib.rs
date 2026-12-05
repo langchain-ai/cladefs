@@ -118,6 +118,9 @@ pub mod drain;
 pub mod embedded;
 pub mod events;
 mod export;
+// cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
+#[cfg(not(madsim))]
+mod fuse;
 pub mod governor;
 mod grants;
 mod grpc;

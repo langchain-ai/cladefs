@@ -140,6 +140,7 @@ impl Grants {
                 return Err(Errno::EEXIST);
             }
             give(&grant.socket, uid, gid)?;
+            self.daemon.grant_owners.lock().unwrap().insert(id, (uid, gid));
             return Ok(grant.socket.clone());
         }
         let tenant = match crate::memory::alive_on(&self.daemon, id, &canon) {
@@ -180,6 +181,7 @@ impl Grants {
         .map_err(errno)?;
         let grant = Granted { tenant, socket: socket.clone(), stop, lock_state, listener_closed };
         granted.insert(id, grant);
+        self.daemon.grant_owners.lock().unwrap().insert(id, (uid, gid));
         Ok(socket)
     }
 
@@ -251,6 +253,7 @@ impl Grants {
             // The daemon already drained and released `flock(LOCK_EX)`; do not unlink a socket
             // that a restarted daemon may already have reclaimed.
             granted.remove(&id);
+            self.daemon.grant_owners.lock().unwrap().remove(&id);
             return Ok(());
         };
         // Signal the accept thread only on the first teardown so repeated cleanup retries never
@@ -277,6 +280,7 @@ impl Grants {
         remove_dir_if_present(&lock_dir).map_err(errno)?;
         drop(grant.lock_state.lock().unwrap().lock.take());
         granted.remove(&id);
+        self.daemon.grant_owners.lock().unwrap().remove(&id);
         bucket_cell::buggify::probe("grant_revoke_cleaned");
         Ok(())
     }

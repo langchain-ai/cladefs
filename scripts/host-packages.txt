@@ -30,6 +30,6 @@ coccinelle
 # mkfs.erofs, which makes the EROFS image a mounted disk's test mounts (crates/cladefs/tests/mounted.rs,
 # board 15893).
 erofs-utils
-# fusermount3, which mounts FUSE filesystems for users other than root, as cladefsd's mount of
-# cells does (TASK-222, TASK-475.2).
+# fusermount3, which mounts FUSE filesystems for users other than root, as cladefsd's FUSE disk
+# files do when it doesn't run as root (crates/cladefsd/src/fuse.rs, board 16153).
 fuse3

@@ -126,3 +126,8 @@ lease_secs = 600
 # max_delete_bytes = "500GiB"
 # max_requests_per_second = 500.0
 # max_refused_passes = 3
+
+# Every disk cell of the daemon's disks as MOUNTPOINT/TENANT/CELL/volume.img (Linux; board 16153).
+# [fuse]
+# mountpoint = "/run/cladefs/disks"
+# fsync = "local"      # or "uploaded", for a host whose disk doesn't outlive it

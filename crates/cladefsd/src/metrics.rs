@@ -145,10 +145,6 @@
 //!   `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`,
 //!   `cladefsd_migration_taken_bytes_total` and `cladefsd_migrations_taken_given_up_total`, their
 //!   rounds, the bytes sent and taken, and those to it given up (`super::migration`).
-//! - `cladefsd_mount_cells{state}`, the FUSE mount's cells `attached` and `detaching`;
-//!   `cladefsd_mount_requests_total`, `cladefsd_mount_request_errors_total` (errors but ENOENT
-//!   and ENOSYS), `cladefsd_mount_attaches_total` and `cladefsd_mount_detaches_total`
-//!   (`super::mount`).
 //! - `cladefsd_page_cache_bytes`, `cladefsd_page_cache_dirty_bytes`,
 //!   `cladefsd_page_cache_writeback_bytes`, `cladefsd_page_cache_stuck_bytes`,
 //!   `cladefsd_page_cache_limit_bytes` and `cladefsd_page_cache_dirty_limit_bytes`: the cells'

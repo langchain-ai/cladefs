@@ -155,6 +155,9 @@ pub struct Config {
     /// workers.
     #[serde(default)]
     pub serve_nfs: ServeNfsConfig,
+    /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
+    #[serde(default)]
+    pub fuse: FuseConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -749,6 +752,44 @@ impl Serve9pConfig {
     }
 }
 
+/// `[fuse]` section: every `Kind::Disk` cell of the daemon's disks as a regular file,
+/// `<mountpoint>/<TENANT>/<CELL>/volume.img`, beside its `cell.json`, in one FUSE mount (Linux;
+/// `cladefsd::fuse`, board 16153).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuseConfig {
+    /// The directory the daemon mounts its FUSE filesystem on, absolute: none if unset.
+    #[serde(default)]
+    pub mountpoint: Option<PathBuf>,
+    /// What `fsync(2)` and `fdatasync(2)` of a `volume.img` wait for: the commit `local` (the
+    /// default), or `uploaded`, in the bucket.
+    #[serde(default)]
+    pub fsync: FuseSync,
+}
+
+/// A commit's level a FUSE disk file's `fsync(2)` waits for (`[fuse].fsync`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuseSync {
+    /// Synced to the host's disk: what a VM's flush waits for.
+    #[default]
+    Local,
+    /// In the bucket: for a host whose disk doesn't outlive it, as a container's.
+    Uploaded,
+}
+
+impl FuseConfig {
+    /// Validates `[fuse]`: its mountpoint, if any, absolute.
+    pub fn validate(&self) -> Result<(), String> {
+        match &self.mountpoint {
+            Some(mountpoint) if !mountpoint.is_absolute() => {
+                Err(format!("fuse.mountpoint must be absolute, got {}", mountpoint.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `[serve_nfs]` section: remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1141,6 +1182,7 @@ impl Config {
         self.cas.validate()?;
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
+        self.fuse.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }

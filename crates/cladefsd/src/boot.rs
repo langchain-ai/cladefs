@@ -213,6 +213,18 @@ pub(super) async fn boot_embedded(
 
     crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
+    // cladefs: its disk cells' files (board 16153), its disks open, before VM processes connect;
+    // a daemon that can't mount them, asked to, refuses to start.
+    #[cfg(not(madsim))]
+    if let Some(mountpoint) = config.fuse.mountpoint.clone() {
+        let (mounting, fuse) = (Arc::clone(daemon), config.fuse.clone());
+        crate::cells::blocking(move || mounting.mount_fuse(&fuse))
+            .await
+            .with_context(|| format!("mounting disk cells' files on {}", mountpoint.display()))?;
+    }
+    #[cfg(madsim)]
+    anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
+
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
     let socket: Option<std::path::PathBuf> = socket.and(None);

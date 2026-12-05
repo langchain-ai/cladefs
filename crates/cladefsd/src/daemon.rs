@@ -194,6 +194,12 @@ pub struct Daemon {
     pub(super) mounted: crate::mounted::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
+    /// cladefs: whom each granted tenant's socket is given to, its uid and gid (`grants`): whom
+    /// its directory of the FUSE mount is given to as well (`crate::fuse`, board 16153).
+    pub(super) grant_owners: Mutex<std::collections::BTreeMap<u64, (u32, u32)>>,
+    /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
+    #[cfg(not(madsim))]
+    pub(super) fuse: crate::fuse::State,
     /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
     /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
     /// without killing its VM process.
@@ -287,6 +293,9 @@ impl Daemon {
             promotions: promote::State::new(),
             mounted: crate::mounted::State::default(),
             exports: crate::export::State::default(),
+            grant_owners: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(not(madsim))]
+            fuse: crate::fuse::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
             stats_reports: Mutex::new(Vec::new()),
@@ -335,7 +344,7 @@ impl Daemon {
     }
 
     /// The daemon's consolidated Tokio runtime (outside `madsim`), shared by VM socket I/O,
-    /// control gRPC, peer gRPC, the memory governor, and FUSE-mounted Fxfs cells.
+    /// control gRPC, peer gRPC, the memory governor, and its FUSE mount's disk files.
     #[cfg(not(madsim))]
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
         self.runtime.get_or_init(|| {
