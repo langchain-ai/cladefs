@@ -208,20 +208,25 @@ impl BucketBloom {
 const EVICTED_PROGRESS_LIMIT: u64 = (super::MOST_DIGESTS as u64) * 2;
 
 /// Monotonic scan position within one phase (`manifests` or `packs`) in canonical order: day
-/// prefixes descending (newest day first), opaque page index ascending within each day, and last
-/// cleanly scanned object key ascending within that page (boards 16056, 16057 / review 565 #3635,
-/// #3636, review 567 #3643).
+/// prefixes descending (newest day first), highest covered object key ascending, opaque page
+/// index ascending within that lineage, and last cleanly scanned object key ascending within the
+/// current page (boards 16056, 16057 / review 565 #3635, #3636, review 567 #3643, review 568
+/// #3650).
 ///
 /// `page_token` is ALWAYS `None` (page 0) or an exact opaque [`Listing::next`] cursor returned by
-/// `ObjectBucket::list_delimited` — never an object key and never ordered lexically.
-#[derive(Clone, Debug)]
+/// `ObjectBucket::list_delimited` — never an object key. Combining multiple digests only advances
+/// digests whose prior cursor matches the selected scan start cursor identically (including
+/// `covered_key` and `page_token`), so independent listings across a mutable day can never credit
+/// one digest with another listing's page boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PhaseProgress {
     NotStarted,
-    /// Every object before `(day, page_index, after_key)` in canonical scan order has been
-    /// checked. Resuming lists `day` with `Page { after: page_token }` and skips objects with
+    /// Every object before `(day, covered_key, page_index, after_key)` in this listing lineage has
+    /// been checked. Resuming lists `day` with `Page { after: page_token }` and skips objects with
     /// `key <= after_key` client-side.
     At {
         day: String,
+        covered_key: Option<String>,
         page_index: u64,
         page_token: Option<String>,
         after_key: Option<String>,
@@ -239,25 +244,34 @@ impl Ord for PhaseProgress {
             (Self::NotStarted, _) | (_, Self::Complete) => Ordering::Less,
             (Self::Complete, _) | (_, Self::NotStarted) => Ordering::Greater,
             (
-                Self::At { day: d1, page_index: p1, after_key: k1, .. },
-                Self::At { day: d2, page_index: p2, after_key: k2, .. },
+                Self::At {
+                    day: d1,
+                    covered_key: c1,
+                    page_index: p1,
+                    page_token: t1,
+                    after_key: k1,
+                },
+                Self::At {
+                    day: d2,
+                    covered_key: c2,
+                    page_index: p2,
+                    page_token: t2,
+                    after_key: k2,
+                },
             ) => {
                 // Newer days come EARLIER in canonical scan order (descending day order).
-                // Within a day, `page_index` increases per opaque `Listing::next`, and `after_key`
-                // increases across completed ascending batches within that page.
-                d2.cmp(d1).then_with(|| p1.cmp(p2)).then_with(|| k1.cmp(k2))
+                // Within a day, order by highest covered object key, then page_index, then
+                // intra-page after_key, breaking ties on page_token so `Ord` is a strict total
+                // order consistent with derived `Eq` (review 568 #3650).
+                d2.cmp(d1)
+                    .then_with(|| c1.cmp(c2))
+                    .then_with(|| p1.cmp(p2))
+                    .then_with(|| k1.cmp(k2))
+                    .then_with(|| t1.cmp(t2))
             }
         }
     }
 }
-
-impl PartialEq for PhaseProgress {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for PhaseProgress {}
 
 impl PartialOrd for PhaseProgress {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -1225,26 +1239,37 @@ pub(crate) async fn lookup_evicted_with_budget(
     }
 
     // Builds forward-only canonical scan segments
-    // `(day_prefix, start_page_index, start_page_token, start_after_key)` starting from
-    // `start_pos` without wrapping around (boards 16056, 16057 / review 565 #3635, #3636,
-    // review 567 #3643).
+    // `(day_prefix, start_covered_key, start_page_index, start_page_token, start_after_key)`
+    // starting from `start_pos` without wrapping around (boards 16056, 16057 / review 565 #3635,
+    // #3636, review 567 #3643, review 568 #3650).
+    #[allow(clippy::type_complexity)]
     fn forward_segments(
         days_desc: Vec<String>,
         start_pos: &PhaseProgress,
-    ) -> Vec<(String, u64, Option<String>, Option<String>)> {
+    ) -> Vec<(String, Option<String>, u64, Option<String>, Option<String>)> {
         match start_pos {
             PhaseProgress::NotStarted => {
-                days_desc.into_iter().map(|d| (d, 0, None, None)).collect()
+                days_desc.into_iter().map(|d| (d, None, 0, None, None)).collect()
             }
             PhaseProgress::Complete => Vec::new(),
-            PhaseProgress::At { day: start_day, page_index, page_token, after_key } => days_desc
+            PhaseProgress::At {
+                day: start_day,
+                covered_key,
+                page_index,
+                page_token,
+                after_key,
+            } => days_desc
                 .into_iter()
                 .filter_map(|day| match day.as_str().cmp(start_day.as_str()) {
                     std::cmp::Ordering::Greater => None,
-                    std::cmp::Ordering::Equal => {
-                        Some((day, *page_index, page_token.clone(), after_key.clone()))
-                    }
-                    std::cmp::Ordering::Less => Some((day, 0, None, None)),
+                    std::cmp::Ordering::Equal => Some((
+                        day,
+                        covered_key.clone(),
+                        *page_index,
+                        page_token.clone(),
+                        after_key.clone(),
+                    )),
+                    std::cmp::Ordering::Less => Some((day, None, 0, None, None)),
                 })
                 .collect(),
         }
@@ -1253,7 +1278,8 @@ pub(crate) async fn lookup_evicted_with_budget(
     // Phase 1: stream manifests forward from `p1_start` (days descending, opaque page tokens
     // forwarded verbatim to `list_delimited`, keys ascending across multi-batch pages with
     // client-side `after_key` filtering so slow/truncated pages always resume using the exact
-    // opaque page token; board 16056 / review 565 #3635, review 566 #3640, review 567 #3643).
+    // opaque page token; board 16056 / review 565 #3635, review 566 #3640, review 567 #3643,
+    // review 568 #3650).
     let mut p1_end = p1_start.clone().unwrap_or(PhaseProgress::Complete);
     if let Some(p1_from) = p1_start.as_ref() {
         let manifest_days = list_day_prefixes(
@@ -1272,7 +1298,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             let segments = forward_segments(manifest_days, p1_from);
             'manifest_days: for (
                 day_idx,
-                (day_prefix, mut page_index, mut page_token, mut after_key),
+                (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
             ) in segments.into_iter().enumerate()
             {
                 if found.len() == wanted.len() || phase1_exhausted || p1_io_err {
@@ -1282,6 +1308,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                     // Every earlier day in `segments` completed cleanly.
                     p1_end = p1_end.max(PhaseProgress::At {
                         day: day_prefix.clone(),
+                        covered_key: covered_key.clone(),
                         page_index,
                         page_token: page_token.clone(),
                         after_key: after_key.clone(),
@@ -1295,6 +1322,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         phase1_exhausted = true;
                         p1_end = p1_end.max(PhaseProgress::At {
                             day: day_prefix.clone(),
+                            covered_key: covered_key.clone(),
                             page_index,
                             page_token: page_token.clone(),
                             after_key: after_key.clone(),
@@ -1317,6 +1345,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         if phase1_exhausted && !p1_io_err {
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1324,6 +1353,8 @@ pub(crate) async fn lookup_evicted_with_budget(
                         }
                         break 'manifest_days;
                     };
+                    let last_listed_key =
+                        listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
                     let mut keys: Vec<String> = listing
                         .objects
                         .into_iter()
@@ -1361,6 +1392,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             phase1_exhausted = true;
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1436,8 +1468,10 @@ pub(crate) async fn lookup_evicted_with_budget(
                         }
                         if !reversed_single_batch && let Some(last_key) = batch.last() {
                             after_key = Some(last_key.clone());
+                            covered_key = covered_key.max(after_key.clone());
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1447,6 +1481,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                     if found.len() == wanted.len() || truncated {
                         break 'manifest_days;
                     }
+                    covered_key = covered_key.max(last_listed_key);
                     match listing.next {
                         Some(next) => {
                             page_index = page_index.saturating_add(1);
@@ -1454,6 +1489,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             after_key = None;
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: None,
@@ -1472,7 +1508,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     // Phase 2: stream pack suffix tables not seen in Phase 1, forward from `p2_start` with an
     // independent page, time, and opaque-token continuation budget so slow pages and >256 unlisted
     // packs always make forward progress across retries (board 16057 / review 565 #3636, review
-    // 566 #3640, review 567 #3643).
+    // 566 #3640, review 567 #3643, review 568 #3650).
     let mut p2_end = p2_start.clone().unwrap_or(PhaseProgress::Complete);
     if found.len() < wanted.len()
         && run_phase2
@@ -1496,7 +1532,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             let segments = forward_segments(pack_days, p2_from);
             'pack_days: for (
                 day_idx,
-                (day_prefix, mut page_index, mut page_token, mut after_key),
+                (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
             ) in segments.into_iter().enumerate()
             {
                 if found.len() == wanted.len() || phase2_exhausted || p2_io_err {
@@ -1505,6 +1541,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 if day_idx > 0 {
                     p2_end = p2_end.max(PhaseProgress::At {
                         day: day_prefix.clone(),
+                        covered_key: covered_key.clone(),
                         page_index,
                         page_token: page_token.clone(),
                         after_key: after_key.clone(),
@@ -1518,6 +1555,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         phase2_exhausted = true;
                         p2_end = p2_end.max(PhaseProgress::At {
                             day: day_prefix.clone(),
+                            covered_key: covered_key.clone(),
                             page_index,
                             page_token: page_token.clone(),
                             after_key: after_key.clone(),
@@ -1540,6 +1578,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                         if phase2_exhausted && !p2_io_err {
                             p2_end = p2_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1547,6 +1586,8 @@ pub(crate) async fn lookup_evicted_with_budget(
                         }
                         break 'pack_days;
                     };
+                    let last_listed_key =
+                        listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
                     let mut unlisted: Vec<(Arc<str>, u64)> = listing
                         .objects
                         .into_iter()
@@ -1581,6 +1622,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             phase2_exhausted = true;
                             p2_end = p2_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1631,8 +1673,10 @@ pub(crate) async fn lookup_evicted_with_budget(
                         }
                         if !reversed_single_batch && let Some((last_key, _)) = batch.last() {
                             after_key = Some(last_key.to_string());
+                            covered_key = covered_key.max(after_key.clone());
                             p2_end = p2_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
@@ -1642,6 +1686,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                     if found.len() == wanted.len() || truncated {
                         break 'pack_days;
                     }
+                    covered_key = covered_key.max(last_listed_key);
                     match listing.next {
                         Some(next) => {
                             page_index = page_index.saturating_add(1);
@@ -1649,6 +1694,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             after_key = None;
                             p2_end = p2_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
+                                covered_key: covered_key.clone(),
                                 page_index,
                                 page_token: page_token.clone(),
                                 after_key: None,
@@ -1681,10 +1727,11 @@ pub(crate) async fn lookup_evicted_with_budget(
     }
 
     // Persist monotonic continuation for any digest whose scan did not finish both phases; clear
-    // digests proved absent across both phases. Only digests whose prior cursor is at or ahead of
-    // `p1_start`/`p2_start` advance (guaranteeing zero gaps when a frontier cohort advances ahead
-    // of an earlier cohort; review 566 #3637, #3640). If the overall call will still return an
-    // error (`UNAVAILABLE`), retain `found` coordinates in `evicted_progress` so retries of a
+    // digests proved absent across both phases. Advance ONLY digests whose prior cursor matches
+    // the exact selected `p1_start`/`p2_start` cursor (including `covered_key` and `page_token`),
+    // so independent listings across a mutable day can never skip keys by sharing an equal page
+    // number (review 566 #3637, #3640, review 568 #3650). If the overall call will still return
+    // an error (`UNAVAILABLE`), retain `found` coordinates in `evicted_progress` so retries of a
     // multi-digest batch never lose partial hits when `index_entries < wanted.len()` (review 567
     // #3644).
     let mut any_incomplete = false;
@@ -1698,15 +1745,11 @@ pub(crate) async fn lookup_evicted_with_budget(
             let prev_m = prev.map_or(PhaseProgress::NotStarted, |p| p.manifests.clone());
             let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
             let next_m = match &p1_start {
-                Some(start) if prev_m != PhaseProgress::Complete && prev_m >= *start => {
-                    prev_m.max(p1_end.clone())
-                }
+                Some(start) if prev_m == *start => p1_end.clone(),
                 _ => prev_m,
             };
             let next_p = match &p2_start {
-                Some(start) if prev_p != PhaseProgress::Complete && prev_p >= *start => {
-                    prev_p.max(p2_end.clone())
-                }
+                Some(start) if prev_p == *start => p2_end.clone(),
                 _ => prev_p,
             };
             let done = next_m == PhaseProgress::Complete

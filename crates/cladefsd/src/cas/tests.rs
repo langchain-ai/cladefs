@@ -3351,6 +3351,110 @@ async fn find_missing_preserves_partial_hits_and_ignores_rejected_refresh_metada
     );
 }
 
+/// Review 568 #3650: two digests that independently hit the same `page_index` boundary on a
+/// mutable day (after earlier keys were inserted between their scans) have different `covered_key`
+/// and `page_token` cursors. A combined retry must advance ONLY the digest whose cursor was
+/// actually scanned, never falsely crediting the lagging digest with the ahead token and marking a
+/// durable blob missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_scan_equal_page_numbers_on_mutable_day_never_skip_blobs() {
+    let cluster = Cluster::new();
+    let day = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+
+    // Seed 260 packs starting at key index 32..292, leaving room for 32 earlier packs (0..32).
+    // `target_b` lives in pack index 282 (the 250th initial pack: covered by scan A's first 256
+    // packs 32..288, NOT covered by scan B's first 256 packs 0..256 after inserting 32 packs!).
+    let target_b = noise(8001, 64);
+    let absent_a = noise(8002, 64);
+    let target_b_key = format!("_cas/packs/{day}/{:032x}.pack", 282u64);
+    for i in 32..292u64 {
+        let blob = if i == 282 { target_b.clone() } else { noise(8100 + i, 64) };
+        let (bytes, _) = encode_single_blob_pack(&blob);
+        let key = format!("_cas/packs/{day}/{:032x}.pack", i);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(8999, 64)]).await;
+
+    let empty_exclude = HashSet::new();
+    let budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 16,
+        max_manifests: 16,
+        max_packs: 256,
+        max_seen_packs: 64,
+    };
+
+    // 1. Scan for `absent_a` alone: scans packs 32..288 (2 pages of 128 -> page_index = 2,
+    //    covered_key = pack 287).
+    let d_a = digest(&absent_a);
+    let d_b = digest(&target_b);
+    let (found_a1, err_a1) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([d_a]),
+        &empty_exclude,
+        budget,
+    )
+    .await;
+    assert!(found_a1.is_empty());
+    assert!(err_a1.is_some(), "scan A must exhaust max_packs=256 at page 2");
+
+    // 2. Insert 32 new packs earlier in key order (0..32) so page 2 shifts back to pack 255!
+    for i in 0..32u64 {
+        let (bytes, _) = encode_single_blob_pack(&noise(8500 + i, 64));
+        let key = format!("_cas/packs/{day}/{:032x}.pack", i);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    // 3. Independently scan for `target_b` alone: scans packs 0..256 (2 pages of 128 -> ALSO
+    //    page_index = 2, but covered_key = pack 255, still BEFORE pack 282!).
+    let (found_b1, err_b1) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([d_b]),
+        &empty_exclude,
+        budget,
+    )
+    .await;
+    assert!(found_b1.is_empty(), "pack 282 is beyond the first 256 packs after 32 earlier inserts");
+    assert!(err_b1.is_some(), "scan B must exhaust max_packs=256 at page 2");
+
+    // 4. Combined retry for `[d_a, d_b]`: must NEVER skip packs 256..288 for `d_b` or falsely
+    //    report `d_b` missing; within bounded retries it must return `d_b` at `target_b_key`!
+    let both = HashSet::from([d_a, d_b]);
+    let mut resolved = None;
+    for _ in 0..5 {
+        let (found, err) =
+            remote::lookup_evicted_with_budget(&reader.cas, &both, &empty_exclude, budget).await;
+        if err.is_none() {
+            resolved = Some(found);
+            break;
+        }
+    }
+    let found = resolved.expect("combined retry must converge within 5 calls");
+    assert_eq!(
+        found.get(&d_b).map(|r| r.key.as_ref()),
+        Some(target_b_key.as_str()),
+        "durable blob in pack 282 must be found despite equal page_index across mutable day (#3650)"
+    );
+    assert!(!found.contains_key(&d_a), "absent digest A must be proved absent");
+}
+
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
 /// from `GetBlob` and `FindMissingBlobs` rather than falsely reporting durable blobs missing,
 /// while preserving successful per-digest reads in the same batch.
