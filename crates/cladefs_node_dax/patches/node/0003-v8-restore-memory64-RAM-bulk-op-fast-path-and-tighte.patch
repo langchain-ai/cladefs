@@ -10,11 +10,11 @@ Subject: [PATCH] v8: restore memory64 RAM bulk-op fast path and tighten DAX
 Restore Turboshaft wasm_bulkmem_inlining (memory.copy <= 112B, memory.fill <= 144B) and ARM64 MOPS on memory64 via a MemSize RAM fast-path branch that falls back to wasm_memory_copy/wasm_memory_fill for DAX/OOB ranges. Encode memory->is_shared in size_and_flags bit 1, tighten x64/arm64 WasmOutOfLineDaxCheck (fewer saved regs, combined ram_limit/dax_total_size checks, x64 cmpb on reads, arm64 plain Ldrb on unshared memories).
 ---
  .../backend/arm64/code-generator-arm64.cc     | 129 +++++----
- .../backend/x64/code-generator-x64.cc         |  68 +++--
+ .../backend/x64/code-generator-x64.cc         |  68 ++---
  deps/v8/src/wasm/baseline/liftoff-compiler.cc |   4 +-
- .../v8/src/wasm/turboshaft-graph-interface.cc | 245 ++++++++++++------
+ .../v8/src/wasm/turboshaft-graph-interface.cc | 252 ++++++++++++------
  deps/v8/src/wasm/wasm-external-refs.cc        |   2 +-
- 5 files changed, 257 insertions(+), 191 deletions(-)
+ 5 files changed, 261 insertions(+), 194 deletions(-)
 
 diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
 index 513935bf..10f7e592 100644
@@ -291,7 +291,7 @@ index 8ce52f87..d55de233 100644
            zone_, decoder->position(), regs_to_save,
            __ cache_state()->cached_instance_data, safepoint_info,
 diff --git a/deps/v8/src/wasm/turboshaft-graph-interface.cc b/deps/v8/src/wasm/turboshaft-graph-interface.cc
-index bf788565..890379aa 100644
+index bf788565..6dd13b99 100644
 --- a/deps/v8/src/wasm/turboshaft-graph-interface.cc
 +++ b/deps/v8/src/wasm/turboshaft-graph-interface.cc
 @@ -4178,39 +4178,51 @@ class TurboshaftGraphBuildingInterface
@@ -618,7 +618,29 @@ index bf788565..890379aa 100644
    }
  
    void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
-@@ -7707,8 +7782,8 @@ class TurboshaftGraphBuildingInterface
+@@ -5999,7 +6074,8 @@ class TurboshaftGraphBuildingInterface
+         // Since memory size caching is particularly important for asm.js,
+         // which never uses growable or shared memories, this limitation is
+         // considered acceptable for now.
+-        memory_size_cached_ = !mem.is_shared || !memory_can_grow_;
++        memory_size_cached_ =
++            !mem.is_shared || (!memory_can_grow_ && !mem.is_memory64());
+         // Trap handler enabled memories never move.
+         // Memories that can't grow have no reason to move.
+         // Shared memories can only be grown in-place.
+@@ -6053,9 +6129,9 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> LoadMemSize() {
+       DCHECK(has_memory_);
+       LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
+-      if (memory_is_shared_ && memory_can_grow_) {
++      if (memory_is_shared_ && (memory_can_grow_ || memory_is_memory64_)) {
+         // Memory size loads should not be load-eliminated as the memory size
+-        // can be modified by another thread.
++        // can be modified by another thread (grow or shared DAX attach/detach).
+         kind = kind.NotLoadEliminable();
+       }
+       if (!memory_can_grow_ && !memory_is_memory64_) kind = kind.Immutable();
+@@ -7707,8 +7783,8 @@ class TurboshaftGraphBuildingInterface
                  : compiler::turboshaft::SelectOp::Implementation::kBranch);
        }
        uint32_t size_and_flags =

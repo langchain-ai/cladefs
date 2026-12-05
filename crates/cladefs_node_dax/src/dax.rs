@@ -257,14 +257,13 @@ impl V8CustomStage {
         }
     }
 
-    fn all_mapped(&self, disk_off: u64, len: u64) -> bool {
+    fn mapped_mask(&self, disk_off: u64, count_hp: usize) -> Vec<bool> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.released {
-            return false;
+            return vec![false; count_hp];
         }
         let first_hp = disk_off / self.host_ps;
-        let hp_count = len / self.host_ps;
-        (first_hp..first_hp + hp_count).all(|hp| state.mapped_hps.contains_key(&hp))
+        (0..count_hp).map(|i| state.mapped_hps.contains_key(&(first_hp + i as u64))).collect()
     }
 
     fn mapped_phys(&self, disk_off: u64) -> Option<PhysLocation> {
@@ -316,26 +315,11 @@ impl V8CustomStage {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).committing = active;
     }
 
-    fn add_quiescing_hps(&self, hps: &BTreeSet<u64>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.quiescing_hps.extend(hps.iter().copied());
-    }
-
     fn remove_quiescing_hps(&self, hps: &BTreeSet<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for hp_idx in hps {
             state.quiescing_hps.remove(hp_idx);
         }
-    }
-
-    fn evicted_private_hps_snapshot(&self) -> Vec<u64> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .evicted_private_hps
-            .iter()
-            .copied()
-            .collect()
     }
 
     fn evicted_private_hps_len(&self) -> u64 {
@@ -732,7 +716,6 @@ pub struct AttachConfig {
     pub total_bytes: u64,
     pub disk_size: u64,
     pub read_only: bool,
-    pub is_shared: bool,
     pub private_budget_bytes: u64,
     /// Optional explicit dirty-list capacity override (defaults to `max(window_pages * 2, 1024)`).
     pub dirty_cap: Option<u32>,
@@ -752,7 +735,6 @@ pub struct DaxAttachment {
     window_len: u64,
     host_ps: u64,
     read_only: bool,
-    is_shared: bool,
     private_budget_pages: u64,
     state_table: Box<[AtomicU8]>,
     dirty_list: Box<[AtomicU32]>,
@@ -903,7 +885,6 @@ impl DaxAttachment {
             window_len: cfg.window_len,
             host_ps,
             read_only: cfg.read_only,
-            is_shared: cfg.is_shared,
             private_budget_pages: cfg.private_budget_bytes / DAX_PAGE_SIZE,
             state_table,
             dirty_list,
@@ -1092,6 +1073,18 @@ impl DaxAttachment {
             let arena_hps = match self.populate_chunk(&mut inner, chunk_start, chunk_end) {
                 Ok(hps) => hps,
                 Err(err) => {
+                    if attempt == 0 && (chunk_start < hp_start || chunk_end > hp_end) {
+                        // A speculative prefetch range failed (e.g. warming a later extent):
+                        // reset prefetch state and retry strictly the demanded host page before
+                        // giving up.
+                        log::warn!(
+                            "cladefs_node_dax: speculative fault chunk {chunk_start:#x}..{chunk_end:#x} \
+                             failed at disk_off={disk_off:#x}; retrying demanded page {hp_start:#x}..{hp_end:#x}: {err:#}"
+                        );
+                        inner.prefetch_bytes = FAULT_CHUNK_BYTES.max(host_ps);
+                        inner.last_fault_end = 0;
+                        continue;
+                    }
                     log::error!(
                         "cladefs_node_dax: fault at disk_off={disk_off:#x} chunk={chunk_start:#x}..{chunk_end:#x}: {err:#}"
                     );
@@ -1424,24 +1417,26 @@ impl DaxAttachment {
                 )
             })?;
             let mut total_arena_4k = 0u64;
+            let sub_pages = host_ps / DAX_PAGE_SIZE;
             for (m, first_hp, count_hp) in &ext_batch {
-                if !stage.all_mapped(m.window_offset, m.len) {
-                    let mut hp = m.window_offset;
-                    while hp < m.window_offset + m.len {
-                        if !stage.all_mapped(hp, host_ps) {
+                let mut mask = stage.mapped_mask(m.window_offset, *count_hp);
+                if mask.iter().any(|&mapped| !mapped) {
+                    for (i, &mapped) in mask.iter().enumerate() {
+                        if !mapped {
+                            let hp = m.window_offset + (i as u64) * host_ps;
                             client.fault_in(hp).map_err(|errno| {
                                 anyhow::anyhow!("external fault_in({hp:#x}): {errno}")
                             })?;
                         }
-                        hp += host_ps;
                     }
+                    mask = stage.mapped_mask(m.window_offset, *count_hp);
                 }
-                if stage.all_mapped(m.window_offset, m.len) {
-                    for i in 0..*count_hp {
+                for (i, mapped) in mask.into_iter().enumerate() {
+                    if mapped {
                         handled[*first_hp + i] = true;
                         arena_mapped[*first_hp + i] = true;
+                        total_arena_4k += sub_pages;
                     }
-                    total_arena_4k += m.len / DAX_PAGE_SIZE;
                 }
             }
             if total_arena_4k > 0 {
@@ -1693,24 +1688,15 @@ impl DaxAttachment {
     }
 
     /// Re-arms dirty pages via `rearm_fn`, snapshots them into owned buffers, writes them to
-    /// `BlockDevice`, and flushes the cell. Delegates to
-    /// [`Self::commit_with_snapshot_and_quiesce`].
+    /// `BlockDevice`, and flushes the cell. Restricted to single-threaded unit tests where no
+    /// concurrent Wasm writer can race the snapshot copy.
+    #[cfg(test)]
     pub fn commit_with_rearm<F>(&self, rearm_fn: F) -> Result<u64>
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
-        self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ())
-    }
-
-    /// Re-arms dirty pages with write-freeze callbacks, delegating to
-    /// [`Self::commit_with_snapshot_and_quiesce`] with a no-op quiesce hook (suitable for
-    /// single-threaded tests).
-    pub fn commit_with_snapshot<B, E>(&self, begin_commit_fn: B, end_commit_fn: E) -> Result<u64>
-    where
-        B: FnOnce(&mut [u32]) -> usize,
-        E: FnOnce(),
-    {
-        self.commit_with_snapshot_and_quiesce(begin_commit_fn, end_commit_fn, || ())
+        // SAFETY: Test-only single-threaded caller; no concurrent Wasm writers run during commit.
+        unsafe { self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ()) }
     }
 
     /// Re-arms dirty pages via `begin_commit_fn` (wrapping `node_wasm_dax_begin_commit`, which
@@ -1726,8 +1712,14 @@ impl DaxAttachment {
     /// the snapshotted batch in `pending_commit_runs` so retrying `commit` never loses
     /// already-rearmed dirty pages.
     ///
+    /// # Safety
+    /// On shared `memory64` attachments, `begin_commit_fn` MUST freeze all concurrent Wasm writes
+    /// to the DAX window (and drain any in-flight Wasm writers) before returning, keeping them
+    /// paused until `end_commit_fn` is invoked (as `node_wasm_dax_begin_commit` /
+    /// `node_wasm_dax_end_commit` guarantee).
+    ///
     /// Returns the number of 4 KiB dirty pages committed.
-    pub fn commit_with_snapshot_and_quiesce<B, E, Q>(
+    pub unsafe fn commit_with_snapshot_and_quiesce<B, E, Q>(
         &self,
         begin_commit_fn: B,
         end_commit_fn: E,
@@ -1852,45 +1844,28 @@ impl DaxAttachment {
 
         let (runs, unique_pages) = coalesce_dirty_runs(&mut dirty_pfns, pfn_base, inner.disk_size);
 
-        // Snapshot dirty runs into owned byte buffers while shared-memory clean->dirty promotions
-        // are paused by `begin_commit_fn`, and retain them in `inner.pending_commit_runs` until
-        // `BlockDevice::flush()` succeeds.
-        for run in runs {
-            let ptr = self.window_ptr(run.start)?;
-            let len = (run.end - run.start) as usize;
-            let mut bytes = Vec::with_capacity(len);
-            if !self.is_shared {
-                // SAFETY: Unshared `memory64` has no concurrent Wasm threads; every page in `run`
-                // is mapped readable inside `base_ptr`'s reservation and protected from external
-                // `STAGE_UNMAP(Keep)` by `private_hps`.
+        // Snapshot dirty runs into owned byte buffers while shared-memory writers are paused by
+        // `begin_commit_fn` and while holding the leaf `stage.state` lock (no IPC) so an external
+        // `STAGE_UNMAP(Keep)` receiver cannot execute `force_cow_break` (`AtomicU64::fetch_or(0)`)
+        // concurrently with `copy_nonoverlapping`. Retain buffers in `inner.pending_commit_runs`
+        // until `BlockDevice::flush()` succeeds.
+        {
+            let _stage_guard =
+                self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
+            for run in runs {
+                let ptr = self.window_ptr(run.start)?;
+                let len = (run.end - run.start) as usize;
+                let mut bytes = Vec::with_capacity(len);
+                // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation,
+                // protected from external `STAGE_UNMAP(Keep)` / `force_cow_break` by `_stage_guard`
+                // and `private_hps`, and has no concurrent Wasm writers (unshared memory is
+                // single-threaded; shared memory is frozen by `begin_commit_fn` per `# Safety`).
                 unsafe {
                     ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), len);
                     bytes.set_len(len);
                 }
-            } else {
-                // SAFETY: Every page in `run` is mapped readable inside `base_ptr`'s reservation
-                // and protected from external `STAGE_UNMAP(Keep)` by `private_hps`. Using relaxed
-                // atomic word/byte loads avoids Rust `&[u8]` data-race UB even if
-                // `commit_with_rearm` is called without a shared-memory write freeze.
-                unsafe {
-                    let dst = bytes.as_mut_ptr();
-                    if (ptr as usize).is_multiple_of(8) && len.is_multiple_of(8) {
-                        let words = len / 8;
-                        let src = ptr.cast::<AtomicU64>();
-                        for i in 0..words {
-                            let val = (*src.add(i)).load(Ordering::Relaxed).to_ne_bytes();
-                            ptr::copy_nonoverlapping(val.as_ptr(), dst.add(i * 8), 8);
-                        }
-                    } else {
-                        let src = ptr.cast::<AtomicU8>();
-                        for i in 0..len {
-                            *dst.add(i) = (*src.add(i)).load(Ordering::Relaxed);
-                        }
-                    }
-                    bytes.set_len(len);
-                }
+                inner.pending_commit_runs.push((run, bytes));
             }
-            inner.pending_commit_runs.push((run, bytes));
         }
 
         // Snapshot copy is complete; immediately resume any paused shared-memory writers BEFORE
@@ -1984,8 +1959,13 @@ impl DaxAttachment {
                 inner.pending_commit_runs.iter().any(|(r, _)| r.start < hp + host_ps && r.end > hp)
             };
 
-            if let Some(stage) = self.custom_stage.get() {
-                let mut evicted = stage.evicted_private_hps_snapshot();
+            // Hold the leaf `stage.state` lock while clearing `state_table` `1 -> 0` and inserting
+            // candidates into `state.quiescing_hps` so `STAGE_UNMAP(Keep)` can never observe
+            // `state == 0` and install `PROT_NONE` before `quiesce_fn()` drains in-flight readers.
+            let mut stage_state =
+                self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(state) = stage_state.as_mut() {
+                let mut evicted: Vec<u64> = state.evicted_private_hps.iter().copied().collect();
                 evicted.sort_unstable();
                 for hp_idx in evicted {
                     if planned_4k >= limit {
@@ -2047,9 +2027,9 @@ impl DaxAttachment {
                 hp += host_ps;
             }
             if !chosen.is_empty()
-                && let Some(stage) = self.custom_stage.get()
+                && let Some(state) = stage_state.as_mut()
             {
-                stage.add_quiescing_hps(&chosen);
+                state.quiescing_hps.extend(chosen.iter().copied());
             }
             chosen
         };
@@ -2191,6 +2171,12 @@ impl DaxAttachment {
             let mut full_hps = BTreeSet::new();
             let mut partial_zero_pages = Vec::new();
 
+            // Hold the leaf `stage.state` lock (after `discard` IPC has completed) while clearing
+            // `state_table` to 0 and inserting `full_hps` into `state.quiescing_hps` so
+            // `STAGE_UNMAP(Keep)` cannot install `PROT_NONE` before `quiesce_fn()` finishes.
+            let mut stage_state =
+                self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
+
             // 1. Handle partial leading host page (if `off` is not host-page-aligned).
             let head_end = aligned_start.min(end);
             if off < head_end {
@@ -2240,9 +2226,9 @@ impl DaxAttachment {
             }
 
             if !full_hps.is_empty()
-                && let Some(stage) = self.custom_stage.get()
+                && let Some(state) = stage_state.as_mut()
             {
-                stage.add_quiescing_hps(&full_hps);
+                state.quiescing_hps.extend(full_hps.iter().copied());
             }
             (full_hps, partial_zero_pages)
         };
@@ -2804,7 +2790,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: Some(4),
                 },
@@ -2823,7 +2808,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3063,7 +3047,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3150,7 +3133,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3232,7 +3214,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: false,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3299,7 +3280,6 @@ mod tests {
                     total_bytes: total_bytes as u64,
                     disk_size,
                     read_only: false,
-                    is_shared: true,
                     private_budget_bytes: 0,
                     dirty_cap: None,
                 },
@@ -3342,8 +3322,7 @@ mod tests {
             "adaptive sequential prefetch over 1.6 MiB should take <= 6 faults, got {faults_used}"
         );
 
-        // Write a non-trivial 8-byte pattern under `is_shared: true` (AtomicU64 snapshot path) and
-        // verify exact persistence after commit + reopen.
+        // Write a non-trivial pattern and verify exact persistence after commit + reopen.
         att.fault_write_for_test(0);
         att.fault_write_for_test(DAX_PAGE_SIZE);
         // SAFETY: Pages 0 and 1 are mapped RW and marked dirty.

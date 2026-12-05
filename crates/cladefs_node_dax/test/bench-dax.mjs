@@ -36,8 +36,21 @@ import {
   stopDaemon,
 } from '../index.mjs';
 
-const args = new Set(process.argv.slice(2));
-const jsonOut = args.has('--json');
+const argv = process.argv.slice(2);
+const jsonOut = argv.includes('--json');
+let mode = 'both';
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--mode' && argv[i + 1]) {
+    mode = argv[++i];
+  } else if (argv[i].startsWith('--mode=')) {
+    mode = argv[i].slice('--mode='.length);
+  }
+}
+if (!['both', 'v8', 'disk'].includes(mode)) {
+  throw new Error(`invalid --mode ${mode} (expected both|v8|disk)`);
+}
+const runV8 = mode === 'both' || mode === 'v8';
+const runDisk = mode === 'both' || mode === 'disk';
 
 // --- Minimal memory64 Wasm module builder ---
 
@@ -542,50 +555,54 @@ async function main() {
   const report = {
     platform: `${process.platform}/${process.arch}`,
     hostPageSize: hostPageSize(),
-    v8Unshared: runV8Microbench(false),
-    v8Shared: runV8Microbench(true),
   };
+  if (runV8) {
+    report.v8Unshared = runV8Microbench(false);
+    report.v8Shared = runV8Microbench(true);
+  }
 
-  const workDir = mkdtempSync(join(tmpdir(), 'cladefs-dax-bench-'));
-  try {
-    startDaemon({
-      dir: workDir,
-      memoryBytes: 512 * 1024 * 1024,
-      diskHeadroomBytes: 1 * 1024 * 1024,
-    });
-    const sockPath = join(workDir, 'cladefsd.sock');
-    serveVmSocket(sockPath);
+  if (runDisk) {
+    const workDir = mkdtempSync(join(tmpdir(), 'cladefs-dax-bench-'));
+    try {
+      startDaemon({
+        dir: workDir,
+        memoryBytes: 512 * 1024 * 1024,
+        diskHeadroomBytes: 1 * 1024 * 1024,
+      });
+      const sockPath = join(workDir, 'cladefsd.sock');
+      serveVmSocket(sockPath);
 
-    // Seed a 32 MiB disk with 16 MiB of aligned data (8 x 2 MiB extents) and mint v1
-    const baseDisk = CladefsDaxDisk.create({
-      diskSize: 32 * 1024 * 1024,
-      capacity: 64 * 1024 * 1024,
-      windowLen: 128 * 1024 * 1024,
-      physBase: DAX_DEFAULT_BASE,
-    });
-    const chunk = Buffer.alloc(2 * 1024 * 1024);
-    for (let off = 0; off < 16 * 1024 * 1024; off += chunk.length) {
-      for (let p = 0; p < chunk.length; p += DAX_PAGE_SIZE) {
-        chunk.writeBigUInt64LE(0xda7a_0000_0000_0000n + BigInt(off + p), p);
+      // Seed a 32 MiB disk with 16 MiB of aligned data (8 x 2 MiB extents) and mint v1
+      const baseDisk = CladefsDaxDisk.create({
+        diskSize: 32 * 1024 * 1024,
+        capacity: 64 * 1024 * 1024,
+        windowLen: 128 * 1024 * 1024,
+        physBase: DAX_DEFAULT_BASE,
+      });
+      const chunk = Buffer.alloc(2 * 1024 * 1024);
+      for (let off = 0; off < 16 * 1024 * 1024; off += chunk.length) {
+        for (let p = 0; p < chunk.length; p += DAX_PAGE_SIZE) {
+          chunk.writeBigUInt64LE(0xda7a_0000_0000_0000n + BigInt(off + p), p);
+        }
+        baseDisk.write(off, chunk);
       }
-      baseDisk.write(off, chunk);
+      baseDisk.commit();
+      const v1 = baseDisk.makeVersion();
+      baseDisk.close();
+
+      const totalPages = (DAX_DEFAULT_BASE + 128 * 1024 * 1024) / 65536;
+      const ramPages = (16 * 1024 * 1024) / 65536;
+      const wasmMod = new WebAssembly.Module(buildBenchModule(ramPages, totalPages, false));
+
+      report.diskEmbedded = runDiskBench('embedded', v1, null, wasmMod);
+      connectDaemon({ socket: sockPath });
+      report.diskExternal = runDiskBench('external', v1, sockPath, wasmMod);
+      disconnectDaemon();
+
+      stopDaemon();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
     }
-    baseDisk.commit();
-    const v1 = baseDisk.makeVersion();
-    baseDisk.close();
-
-    const totalPages = (DAX_DEFAULT_BASE + 128 * 1024 * 1024) / 65536;
-    const ramPages = (16 * 1024 * 1024) / 65536;
-    const wasmMod = new WebAssembly.Module(buildBenchModule(ramPages, totalPages, false));
-
-    report.diskEmbedded = runDiskBench('embedded', v1, null, wasmMod);
-    connectDaemon({ socket: sockPath });
-    report.diskExternal = runDiskBench('external', v1, sockPath, wasmMod);
-    disconnectDaemon();
-
-    stopDaemon();
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
   }
 
   if (jsonOut) {
@@ -594,18 +611,21 @@ async function main() {
   }
 
   console.log(`=== DAX Benchmark (${report.platform}, hostPageSize=${report.hostPageSize}) ===\n`);
-  for (const [label, v] of [
-    ['V8 memory64 (unshared)', report.v8Unshared],
-    ['V8 memory64 (shared)', report.v8Shared],
-  ]) {
-    console.log(`-- ${label} --`);
-    for (const [k, m] of Object.entries(v)) {
-      const rate = m.mopsPerSec ? `  (${m.mopsPerSec.toFixed(1)} M ops/s)` : '';
-      console.log(`  ${k.padEnd(28)} ${m.nsPerOp.toFixed(2).padStart(8)} ns/op  [med ${m.medMs.toFixed(2)} ms]${rate}`);
+  if (runV8) {
+    for (const [label, v] of [
+      ['V8 memory64 (unshared)', report.v8Unshared],
+      ['V8 memory64 (shared)', report.v8Shared],
+    ]) {
+      console.log(`-- ${label} --`);
+      for (const [k, m] of Object.entries(v)) {
+        const rate = m.mopsPerSec ? `  (${m.mopsPerSec.toFixed(1)} M ops/s)` : '';
+        console.log(`  ${k.padEnd(28)} ${m.nsPerOp.toFixed(2).padStart(8)} ns/op  [med ${m.medMs.toFixed(2)} ms]${rate}`);
+      }
+      console.log('');
     }
-    console.log('');
   }
-  for (const d of [report.diskEmbedded, report.diskExternal]) {
+  if (runDisk) {
+    for (const d of [report.diskEmbedded, report.diskExternal]) {
     console.log(`-- CladefsDaxDisk (${d.mode}) --`);
     const r = d.results;
     console.log(
@@ -633,6 +653,7 @@ async function main() {
       `  unmap (1M full / 4K partial) full=${r.unmap_1m_full.medMs.toFixed(3)} ms, partial=${r.unmap_4k_partial.medMs.toFixed(3)} ms`
     );
     console.log('');
+    }
   }
 }
 

@@ -88,10 +88,12 @@ impl DiskHandle {
         ensure!(!self.closed, "disk handle is closed");
         if let Some(attached) = self.attachment.as_ref() {
             let mem = attached.get_memory_value(env)?;
-            attached.dax.commit_with_snapshot_and_quiesce(
-                |out_pfns| {
-                    // SAFETY: `env.0` and `mem` are valid; `out_pfns` has capacity `out_pfns.len()`.
-                    unsafe {
+            // SAFETY: On shared memories, `node_wasm_dax_begin_commit` freezes clean->dirty
+            // promotions and quiesces all peer isolates until `node_wasm_dax_end_commit` runs.
+            unsafe {
+                attached.dax.commit_with_snapshot_and_quiesce(
+                    |out_pfns| {
+                        // SAFETY: `env.0` and `mem` are valid; `out_pfns` has capacity `out_pfns.len()`.
                         node_wasm_dax_begin_commit(
                             env.0,
                             mem,
@@ -102,24 +104,20 @@ impl DiskHandle {
                             },
                             out_pfns.len(),
                         )
-                    }
-                },
-                || {
-                    // SAFETY: Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
-                    unsafe {
+                    },
+                    || {
+                        // SAFETY: Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
                         node_wasm_dax_end_commit(env.0, mem);
-                    }
-                },
-                || {
-                    if attached.is_shared {
-                        // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                        // `PROT_NONE` during budget-driven reclaim.
-                        unsafe {
+                    },
+                    || {
+                        if attached.is_shared {
+                            // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                            // `PROT_NONE` during budget-driven reclaim.
                             node_wasm_dax_quiesce(env.0, mem);
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         } else {
             let backend = self.backend.as_ref().context("disk handle is closed")?;
             backend.blocks().flush().context("flushing unattached BlockDevice")?;
@@ -690,7 +688,6 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
                     total_bytes,
                     disk_size,
                     read_only: handle.read_only,
-                    is_shared: span.is_shared,
                     private_budget_bytes,
                     dirty_cap,
                 },
