@@ -69,11 +69,13 @@ a key rotation changes, and is written only by those, with the condition every h
 | `keks`, `shredded`, `deks`, `inherited` | yes | |
 | `epoch`, `holder`, `token` | yes | |
 | `promoting` | yes | cut over by a CAS (rare) |
-| `replication` | yes | the writer changes it by a CAS (member replacement, rare; doc-21) |
+| `swaps` | yes | kept: S3's ETag is the bytes' MD5, and record writes can repeat bytes (`transfer_promotion` A→B→A, a promotion resetting the token to 0) |
 | `runs` | yes | **closed epochs only**: each epoch before the current one and where it ended |
 | `opened` | new | the last epoch that finished its take; the current epoch's once it has (below) |
 
-Gone from it: `end`, `swaps`, `checkpoint`, `versions`, `fast_wal`.
+Gone from it: `end`, `checkpoint`, `versions`, `fast_wal`, and `replication` (doc-21 was removed,
+bf443870d9; a 38-or-older head naming it still decodes and is refused at take, as `head.rs` does
+now).
 
 ### Per-epoch state: `<C>state/<epoch>.<n>`
 
@@ -84,16 +86,22 @@ Written by the writer of `epoch` alone, `n` from 0 up, each a create (written on
 - `checkpoint`: the newest checkpoint named;
 - `versions`: the cell's versions (cuts are already in segment footers, `footer.contents.versions`;
   drops and shares are new states);
+- `dropped`: the versions dropped whose cutting segments the state's `end` does not cover yet, so
+  that a taker counting those segments past `end` does not bring them back from their footers;
 - `fast_wal`: the active fast WAL (doc-29).
 
 A state is written only after everything it names is acknowledged, and counts by the rule: once a
-GET of the record after it names its epoch. It is written lazily: on a version drop or share, a
-checkpoint, a fast WAL switch, a clean close, and every few hundred segments so a take's LIST stays
-short. Never per commit.
+GET of the record after it names its epoch. **States are serialised**, each built on the one before
+(`n` + 1, under the writer's state lock), so that a drop, a checkpoint and a fast WAL switch
+written at once cannot lose a change already counted. It is written lazily: on a version drop or
+share, a checkpoint, a fast WAL switch, a clean close, and every few hundred segments so a take's
+walk stays short. Never per commit.
 
 ## Operations
 
-**Acknowledge** (`Writer::acknowledge`): segments 0..s of the epoch returned, then one GET of the
+**Acknowledge** (`Writer::acknowledge`): segments 0..s of the epoch returned, s ending a commit
+(acksBetweenCommits), **the prefix fixed before the GET is sent** (a segment joining it after would
+be acknowledged without a GET after its write), then one GET of the
 record. Names E: s and everything before it are uploaded; the cell directory lets them go. Names
 anything else: `Fenced`, `EROFS`, the VM stopped, as today. One GET covers every segment that
 returned before it was sent, so acknowledgements group as swaps do now, with no spacing and no
@@ -103,9 +111,11 @@ lock: a GET may be in flight while segments upload.
 
 1. CAS the record: `epoch` E+1, `holder`, `token`; `opened` unchanged (F, the last epoch that
    opened: E, or earlier if E's take never finished). Refused as now (`Stale`, deleted, shredded).
-2. Find where F ends: its newest state (LIST `state/F.`), then LIST its segments past that state's
-   `end`. The contiguous prefix is the cell's; a gap ends it (a segment after a gap was never
-   acknowledged: its GET needed the gap's segment returned first).
+2. Find where F ends: its newest state (LIST `state/F.`), then its segments past that state's `end`,
+   by GETs of the keys in order (they are known: `<F>.<segment>`) until the first missing, or by a
+   LIST when the tail is long. The contiguous prefix is the cell's, cut back to the last segment
+   ending a commit (acksBetweenCommits: a commit begun is never acknowledged); a gap ends it (a
+   segment after a gap was never acknowledged: its GET needed the gap's segment returned first).
 3. Recover from the newest checkpoint as today (`recovery.rs`), then the footers after it.
 4. Create `state/E+1.0`: the carried versions, checkpoint and fast WAL, and F's end.
 5. CAS the record: `opened` = E+1, `runs` += (F, F's end). This is the take's commit point: it fails
@@ -113,7 +123,14 @@ lock: a GET may be in flight while segments upload.
    acknowledges nothing before it.
 
 Two CASes, a create and one or two LISTs per take, against one CAS today. Takes are rare
-(opening, crash, migration).
+(opening, crash, migration). **A first take with nothing to carry** (a fork or a cell just made:
+`opened` none, no epoch before) is one CAS that opens at once, with no walk and no state until the
+writer's first: forks' opening stays at today's two round trips
+(`cladefs_core/src/bucket/lifecycle.rs`).
+
+**The writer has a taken, not yet opened phase.** Steps 2-5 are the Writer's, not one call of
+`head::take`: a fast WAL takeover (`fast_wal::fence_and_recover`) fences and flushes between 3 and
+4, and nothing is acknowledged until 5.
 
 **Why `opened`:** a taker that crashes between 1 and 5 opened nothing and acknowledged nothing. The
 next taker starts again from F, which the record still names, and may see more of F's late
@@ -123,8 +140,11 @@ epoch by the record's `opened`, never by the newest state it lists. Without that
 a crashed taker could be mistaken for the cell's (the counterexample is in Collector, below).
 
 **Versions:** made when the segment whose footer cuts them is acknowledged, as now; listed by the
-next state. `make_version` returns once a state naming it counts, so readers that read states alone
-find every version they were told of. Drops and shares: a state, counted by the GET.
+next state, which the writer writes once it acknowledges a cutting segment. `make_version` returns
+as now (its commit durable as the cell's level says); a fork of a version waits for the version to
+be uploaded today, and now for a counted state naming it. Drops and shares: a state, counted by the
+GET. Since states are written lazily, `MAX_VERSIONS` (every acknowledgement rewrote every version,
+TASK-570) can rise.
 
 **Fast WAL** (doc-29). Two fences, each where it fits:
 
@@ -178,9 +198,10 @@ now with "named by the head". The configuration stays on the record.
 **Deletion and shredding:** a CAS of the record to `Head::FINAL` or `shredded`, as now. A writer's
 next GET fails it.
 
-**Promotion:** the staged record (`promoting`) and its cutover (`token` from `u64::MAX`) are CASes of
-the record; the checkpoint and segments named at cutover are a state written before it
-(`Writer::acknowledge_with_checkpoint`).
+**Promotion:** the staged record (`promoting`) and its cutover (`token` from 0, its sentinel since
+v36) are CASes of the record; the checkpoint and segments named at cutover are a state written
+before it. Promotion becomes a take whose open CAS waits for the upload: `acknowledge_with_checkpoint`
+merges into the open step, and the `end == 0` tests of an unmade promotion become `opened` none.
 
 ## Readers
 
@@ -202,8 +223,12 @@ Today it keeps what the head reaches, and of the head's epoch anything at or pas
   past its end is garbage, as now.
 - **The current epoch, opened:** its newest state's reach; anything of the epoch past the state's
   `end` is kept (it may be acknowledged since), as now.
-- **The current epoch, not opened** (a take mid-way): F (the record's `opened`) is not closed yet.
-  Keep everything of F past its newest state's end, and everything of the epochs after F.
+- **The current epoch, not opened** (a take mid-way, `epoch != opened`): **delete nothing of the
+  cell.** F's states are not to be trusted then: a state of F landing after the taker's walk (a
+  drop, a checkpoint, never counted) is newer than what the taker carries, and the record does not
+  change when it lands, so a re-read cannot catch it. A state of epoch X is trusted only when a
+  read of the record after it shows `epoch == opened == X`. (Keeping the union of F's states would
+  do too; skipping is simpler, and takes are short.)
 - **Re-read the record after the states.** A pass reads the record, LISTs and reads the states,
   then reads the record again and gives up on the cell if it changed. Without it: the pass reads
   record E, a take lands, then a late state of E (a drop not acknowledged) lands, the pass reads it
@@ -255,9 +280,16 @@ specs/bucket (Bucket.tla) is rewritten for the rule, in place, under 10 min a mo
 - invariants: `NoAckedLost`, `KeysWrittenOnce`, `NothingNeededGone`, and a new `RecordsCurrent`
   (every counted state is its epoch's while the record names it);
 - new rules each with a `Reaches*.cfg` and a failing `No*.cfg`: `ackReread` (acknowledge without
-  the GET: NoAckedLost), `openCas` (take without `opened`: the counterexample above),
-  `collectorReread` (NothingNeededGone), `contiguousPrefix` (a take naming a segment past a gap).
-- specs/fast-wal: activation by a state counted by a GET in place of the head CAS.
+  the GET: NoAckedLost), `prefixBeforeGet` (a segment joining the prefix after the GET was sent:
+  NoAckedLost), `openCas` (take without `opened`: the counterexample above), `collectorReread`
+  (NothingNeededGone), `collectorSkipsTakes` (a pass trusting F's newest state mid-take:
+  NothingNeededGone), `contiguousPrefix` (a take naming a segment past a gap), `statesInOrder`
+  (states built from a stale base: VersionsStay), `droppedNamed` (a taker bringing back a version
+  dropped while its segment waited: VersionsStay);
+- the collector's pass fencing split from its deletes, with a `NoPassFencing` mutation (board 16169);
+- specs/fast-wal: activation by a state counted by a GET in place of the head CAS;
+  specs/shared-fast-wal: the cells' cold heads become records and states, re-activation after a
+  stream fence a state per cell.
 
 ## Order of work
 
