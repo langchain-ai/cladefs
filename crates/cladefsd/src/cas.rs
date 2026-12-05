@@ -1437,12 +1437,43 @@ impl Cas {
         self.uploads.retire_pack(pack_key);
     }
 
+    /// Quarantines `pack_key` immediately when a manifest table-fingerprint conflict is observed
+    /// (BEFORE awaiting live bucket verification): adds `pack_key` to `pending_reconcile_packs`,
+    /// strips cached `entry.remote` and `entry.hinted` coordinates pointing at `pack_key` (without
+    /// permanently inserting them into `retired`), and strips queued/waiting action outputs
+    /// referencing `pack_key` under strict `index -> retired_packs -> replaced_packs ->
+    /// pending_reconcile_packs -> progress` lock order so a transient `HEAD` failure during
+    /// conflict resolution cannot let `PutBlob` deduplicate against stale indexed entries
+    /// (board 16174, review 626 #3957).
+    pub(crate) fn quarantine_pack(&self, pack_key: &Arc<str>) {
+        let mut index = self.index.lock().unwrap();
+        let _retired_packs = self.retired_packs.lock().unwrap();
+        let _replaced_packs = self.replaced_packs.lock().unwrap();
+        self.pending_reconcile_packs.lock().unwrap().insert(Arc::clone(pack_key));
+        let affected: Vec<Sha> = index
+            .map
+            .iter_lru()
+            .filter_map(|(&sha, entry)| {
+                let has_remote = entry.remote.as_ref().is_some_and(|r| r.key == *pack_key);
+                let has_hint = entry.hinted.as_ref().is_some_and(|r| r.key == *pack_key);
+                (has_remote || has_hint).then_some(sha)
+            })
+            .collect();
+        for sha in affected {
+            let Some(entry) = index.map.peek_mut(&sha) else { continue };
+            entry.remote.take_if(|r| r.key == *pack_key);
+            entry.hinted.take_if(|r| r.key == *pack_key);
+        }
+        self.uploads.retire_pack(pack_key);
+    }
+
     /// Invalidates cached remote or hinted coordinates pointing at `pack_key` whose `(sha, stored)`
     /// does not appear in `replacement`, records the replacement's allowed coordinate set (or a
     /// compact `RejectAll` marker when `replacement` exceeds the exact-entry budget) in
     /// `replaced_packs` so cleared hints or evicted digests from stale manifests/action wrappers
     /// can never be re-learned, and keeps `pack_key` unblacklisted so `replacement` stays
-    /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922).
+    /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922, board
+    /// 16175 / review 626 #3958).
     pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
         let installed_exact = {
             let mut index = self.index.lock().unwrap();
@@ -1470,13 +1501,22 @@ impl Cas {
                 if let Some(old) =
                     entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
-                    retired.insert((sha, old.clone()), ());
-                    entry.retired = Some(old);
+                    // Only permanently retire `(sha, old)` when `installed_exact` proved it absent
+                    // from `replacement`. Under `RejectAll`, `replaced_packs` already blocks all
+                    // unverified metadata for `pack_key`, whereas inserting into `retired` would
+                    // hide a valid blob retained at the same coordinate during `lookup_evicted`
+                    // Phase 2 live suffix reads (board 16175, review 626 #3958).
+                    if installed_exact {
+                        retired.insert((sha, old.clone()), ());
+                        entry.retired = Some(old);
+                    }
                 }
                 if let Some(old_hint) =
                     entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
-                    retired.insert((sha, old_hint), ());
+                    if installed_exact {
+                        retired.insert((sha, old_hint), ());
+                    }
                 }
             }
             self.uploads.retire_pack(pack_key);

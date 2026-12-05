@@ -845,24 +845,73 @@ impl ObjectBucket {
         }
     }
 
-    /// The key at `location`, under its prefix.
-    fn key<'a>(&self, location: &'a str) -> &'a str {
-        match self.prefix.is_empty() {
-            true => location,
-            false => location
-                .strip_prefix(&self.prefix)
-                .map_or(location, |key| key.trim_start_matches('/')),
-        }
+    /// Decodes percent-escaped `object_store::path::Path` segments back into raw `Bucket` keys so
+    /// keys containing characters escaped by `Path::from` (such as `#` -> `%23` or `%` -> `%25`)
+    /// round-trip across `put` -> `list`/`list_delimited` -> `get`/`head`/`list_delimited` without
+    /// double-encoding (board 16138).
+    fn key(&self, location: &str) -> String {
+        let stripped = if self.prefix.is_empty() {
+            location
+        } else {
+            let encoded_prefix = Path::from(self.prefix.as_str());
+            let prefix_str = encoded_prefix.as_ref();
+            if location == prefix_str {
+                ""
+            } else {
+                location
+                    .strip_prefix(prefix_str)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(location)
+            }
+        };
+        decode_object_path(stripped)
     }
 
     fn meta(&self, meta: ObjectMeta) -> Meta {
         Meta {
-            key: self.key(meta.location.as_ref()).to_owned(),
+            key: self.key(meta.location.as_ref()),
             version: Version { e_tag: meta.e_tag, version: meta.version },
             size: meta.size,
             modified: meta.last_modified.timestamp_millis().max(0) as u64,
         }
     }
+}
+
+/// Decodes `%XX` percent-escapes emitted by `object_store::path::Path::from` back into raw
+/// `Bucket` key strings (leaving `%2F`/`%2f` intact so an encoded slash cannot split a segment;
+/// board 16138).
+fn decode_object_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded != b'/' {
+                out.push(decoded);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// The object store at `url`, as [`ObjectBucket::from_url`] reaches it, and the prefix the URL
@@ -1336,7 +1385,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         None => (backend, no_retry, pages, appends),
     };
-    let prefix = path.as_ref().to_owned();
+    let prefix = decode_object_path(path.as_ref());
     Ok(Reached {
         objects,
         no_retry,
@@ -2138,7 +2187,7 @@ impl ObjectBucket {
                         seen += 1;
                         let key = self.key(meta.location.as_ref());
                         if key.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/'))
-                            && matches(key)
+                            && matches(&key)
                         {
                             found = true;
                             break;
@@ -6498,5 +6547,82 @@ pub(crate) mod tests {
             az_fabric_url.origin_endpoint
         );
         assert_ne!(az_fabric_url.origin_endpoint, az_acct_a.origin_endpoint);
+    }
+
+    /// Board 16138: `ObjectBucket` must decode `object_store::path::Path` percent-escapes back
+    /// into raw `Bucket` keys so keys containing `#` or `%23` round-trip through `put` ->
+    /// `list`/`list_delimited` -> `get`/`head`/`list_delimited` without double-encoding, both
+    /// unprefixed and under a bucket prefix, on both `InMemory` and paginated `Local`.
+    #[test]
+    fn escaped_keys_round_trip_through_object_bucket_list_and_get() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for prefix in ["", "pref#1"] {
+                // 1. InMemory backend (unpaged `list_with_delimiter`).
+                let mem = ObjectBucket::new(Arc::new(InMemory::new()), prefix);
+                mem.put("a#b", b"hash-root".as_slice().into(), PutMode::Create).await.unwrap();
+                mem.put("dir#1/obj#2", b"hash-nested".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+                mem.put("lit%23x", b"literal-pct".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+
+                let root = mem.list_delimited("", Page::FIRST).await.unwrap();
+                assert!(
+                    root.objects.iter().any(|m| m.key == "a#b"),
+                    "prefix={prefix:?}: expected a#b in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.objects.iter().any(|m| m.key == "lit%23x"),
+                    "prefix={prefix:?}: expected lit%23x in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.prefixes.iter().any(|p| p == "dir#1/"),
+                    "prefix={prefix:?}: expected dir#1/ in {:?}",
+                    root.prefixes
+                );
+                assert_eq!(mem.get("a#b").await.unwrap().bytes, b"hash-root");
+                assert_eq!(mem.get("lit%23x").await.unwrap().bytes, b"literal-pct");
+
+                let sub = mem.list_delimited("dir#1/", Page::FIRST).await.unwrap();
+                assert_eq!(sub.objects.len(), 1);
+                assert_eq!(sub.objects[0].key, "dir#1/obj#2");
+                assert_eq!(mem.get(&sub.objects[0].key).await.unwrap().bytes, b"hash-nested");
+                assert_eq!(mem.head(&sub.objects[0].key).await.unwrap().key, "dir#1/obj#2");
+
+                // 2. Paginated `Local` backend (`Local::list_paginated`).
+                let dir = tempfile::tempdir().unwrap();
+                let local = Arc::new(crate::local::Local::new(dir.path()).unwrap());
+                let fs_bucket = ObjectBucket::paged(
+                    local.clone() as Arc<dyn ObjectStore>,
+                    Some(local as Arc<dyn PaginatedListStore>),
+                    prefix,
+                );
+                fs_bucket.put("a#b", b"fs-root".as_slice().into(), PutMode::Create).await.unwrap();
+                fs_bucket
+                    .put("dir#1/obj#2", b"fs-nested".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+                let root = fs_bucket.list_delimited("", Page::FIRST).await.unwrap();
+                assert!(
+                    root.objects.iter().any(|m| m.key == "a#b"),
+                    "local prefix={prefix:?}: expected a#b in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.prefixes.iter().any(|p| p == "dir#1/"),
+                    "local prefix={prefix:?}: expected dir#1/ in {:?}",
+                    root.prefixes
+                );
+                assert_eq!(fs_bucket.get("a#b").await.unwrap().bytes, b"fs-root");
+                let sub = fs_bucket.list_delimited("dir#1/", Page::FIRST).await.unwrap();
+                assert_eq!(sub.objects.len(), 1);
+                assert_eq!(sub.objects[0].key, "dir#1/obj#2");
+                assert_eq!(fs_bucket.get(&sub.objects[0].key).await.unwrap().bytes, b"fs-nested");
+            }
+        });
     }
 }

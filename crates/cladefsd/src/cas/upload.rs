@@ -106,8 +106,11 @@ enum PendingSource {
     LocalUpload,
     /// Legacy `.up` pack reconciled at startup: bound to the `(size, table_fp)` verified during
     /// reconciliation so `write_manifests` detects if the bucket object changed during an index
-    /// outage before publishing or confirming coordinates.
-    ReconciledUp { size: u64, table_fp: [u8; 32], corrupt_local: bool },
+    /// outage before publishing or confirming coordinates. `manifest_published` tracks whether a
+    /// manifest for this key has already been published (and therefore any subsequent replacement
+    /// MUST publish a corrective replacement manifest before `Flush` completes; board 16173,
+    /// review 626 #3956).
+    ReconciledUp { size: u64, table_fp: [u8; 32], corrupt_local: bool, manifest_published: bool },
 }
 
 /// An uploaded pack whose durable index manifest has not yet been published in the bucket
@@ -654,7 +657,12 @@ impl Uploads {
                 progress.listed.push(PendingManifest {
                     key,
                     pack,
-                    source: PendingSource::ReconciledUp { size, table_fp, corrupt_local },
+                    source: PendingSource::ReconciledUp {
+                        size,
+                        table_fp,
+                        corrupt_local,
+                        manifest_published: false,
+                    },
                     entry_count,
                 });
             }
@@ -1399,9 +1407,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let mut published_items: Vec<PendingManifest> = Vec::with_capacity(chunk.len());
         let mut encoded_entries = 0u64;
         let mut chunk_iter = chunk.into_iter();
-        while let Some(item) = chunk_iter.next() {
+        while let Some(mut item) = chunk_iter.next() {
             let table = match item.source {
-                PendingSource::ReconciledUp { size, table_fp, .. } => {
+                PendingSource::ReconciledUp { size, table_fp, manifest_published, .. } => {
                     match super::remote::read_reconciled_table(cas, &item.key, size, table_fp).await
                     {
                         Ok(super::remote::ReconciledTable::Matched(table)) => table,
@@ -1415,7 +1423,8 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                             continue;
                         }
                         Ok(super::remote::ReconciledTable::Replaced {
-                            table: replacement, ..
+                            size: rep_size,
+                            table: replacement,
                         }) => {
                             cas.replace_pack_entries(&item.key, &replacement);
                             local_cell::upload::blocking(|| {
@@ -1423,7 +1432,22 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                                 cas.store.discard(&item.pack);
                                 cas.forget_local_pack(&item.pack);
                             });
-                            continue;
+                            if !manifest_published {
+                                continue;
+                            }
+                            // A stale manifest for `item.key` was ALREADY published earlier (and
+                            // we are retrying after a transient post-PUT verification or
+                            // corrective-PUT failure): do NOT drop the item without publishing a
+                            // corrective manifest for the current replacement table before `Flush`
+                            // completes (board 16173, review 626 #3956).
+                            let rep_fp = super::remote::table_fingerprint(&replacement);
+                            item.source = PendingSource::ReconciledUp {
+                                size: rep_size,
+                                table_fp: rep_fp,
+                                corrupt_local: true,
+                                manifest_published: true,
+                            };
+                            replacement
                         }
                         Err(err) => {
                             log::warn!(
@@ -1499,8 +1523,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                 }
             }
         }
-        while let Some((item, listed)) = reconciled_to_confirm.pop_front() {
-            let PendingSource::ReconciledUp { size, table_fp, corrupt_local } = item.source else {
+        while let Some((mut item, listed)) = reconciled_to_confirm.pop_front() {
+            let PendingSource::ReconciledUp { size, table_fp, corrupt_local, .. } = item.source
+            else {
                 unreachable!();
             };
             let pack = Arc::clone(&item.pack);
@@ -1543,10 +1568,10 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                     // Publish a follow-up manifest with the replacement table so cold readers
                     // whose `known.packs` observed the earlier manifest still learn the
                     // replacement and invalidate stale entries. If this corrective PUT fails
-                    // transiently, re-queue a lightweight `ReconciledUp` item targeting the
-                    // replacement's `(rep_size, rep_fp)` and return `false` so `Flush` waits until
-                    // the replacement manifest is durable (board 16140, review 622 #3920, review
-                    // 623 #3927).
+                    // transiently, re-queue a lightweight `ReconciledUp` item with
+                    // `manifest_published: true` targeting `(rep_size, rep_fp)` and return `false`
+                    // so `Flush` waits until the replacement manifest is durable (board 16140,
+                    // review 622 #3920, review 623 #3927, board 16173 / review 626 #3956).
                     let follow_up = [Listed { key: Arc::clone(&key), table: replacement }];
                     if let Err(err) = super::remote::write_manifest(cas, &follow_up).await {
                         log::warn!(
@@ -1561,12 +1586,22 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                                 size: rep_size,
                                 table_fp: rep_fp,
                                 corrupt_local: true,
+                                manifest_published: true,
                             },
                         };
                         let mut progress = cas.uploads.progress.lock().unwrap();
                         let later = std::mem::take(&mut progress.listed);
                         progress.listed.push(retry_item);
-                        progress.listed.extend(reconciled_to_confirm.into_iter().map(|(it, _)| it));
+                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
+                            |(mut it, _)| {
+                                if let PendingSource::ReconciledUp { manifest_published, .. } =
+                                    &mut it.source
+                                {
+                                    *manifest_published = true;
+                                }
+                                it
+                            },
+                        ));
                         progress.listed.extend(left);
                         progress.listed.extend(later);
                         return false;
@@ -1585,10 +1620,21 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         "cladefsd: CAS: post-manifest verification for {key} failed: {err}: \
                          tried again"
                     );
+                    if let PendingSource::ReconciledUp { manifest_published, .. } = &mut item.source
+                    {
+                        *manifest_published = true;
+                    }
                     let mut progress = cas.uploads.progress.lock().unwrap();
                     let later = std::mem::take(&mut progress.listed);
                     progress.listed.push(item);
-                    progress.listed.extend(reconciled_to_confirm.into_iter().map(|(it, _)| it));
+                    progress.listed.extend(reconciled_to_confirm.into_iter().map(|(mut it, _)| {
+                        if let PendingSource::ReconciledUp { manifest_published, .. } =
+                            &mut it.source
+                        {
+                            *manifest_published = true;
+                        }
+                        it
+                    }));
                     progress.listed.extend(left);
                     progress.listed.extend(later);
                     return false;

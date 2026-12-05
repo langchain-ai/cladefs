@@ -1157,8 +1157,12 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                         // Two manifests disagree on `pack_key`'s table (e.g. a
                                         // retried older manifest GET arriving after a newer
                                         // replacement manifest, or same-millisecond random suffix):
-                                        // resolve against the live bucket object rather than
-                                        // guessing order (board 16140, review 623 #3928).
+                                        // quarantine `pack_key` immediately BEFORE awaiting the
+                                        // live bucket read so a transient `HEAD` failure cannot
+                                        // let `PutBlob` deduplicate against stale indexed entries
+                                        // (board 16140, review 623 #3928, board 16174 / review
+                                        // 626 #3957).
+                                        cas.quarantine_pack(&pack_key);
                                         match read_table_stable(cas, &pack_key).await {
                                             Ok(StableTable::Present { table: actual, .. }) => {
                                                 let actual_fp = table_fingerprint(&actual);

@@ -2494,7 +2494,17 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<(), Errno> {
-        let (units, file) = self.request_disk_dirty().await?;
+        let (units, file) = match self.request_disk_dirty().await {
+            Ok(reply) => reply,
+            Err(errno) => {
+                // If the VMM failed or sent a malformed `DISK_DIRTY_ACK` (e.g. missing transfer
+                // fd; board 16156), abort staged writes and latch `disk.failed` so no later commit
+                // can succeed on stale dirty state.
+                disk.blocks.abort();
+                disk.failed = true;
+                return Err(errno);
+            }
+        };
         let unit = cladefs_core::dax::map_unit();
         finish_dirty_disk_transfer(&disk.blocks, &mut disk.failed, disk.size, unit, units, file)
     }

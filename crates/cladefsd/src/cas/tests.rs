@@ -90,6 +90,7 @@ struct Rule {
 enum Op {
     Put,
     Get,
+    Head,
     List,
 }
 
@@ -198,16 +199,15 @@ impl ObjectStore for Objects {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !options.head {
-            match self.act(Op::Get, location) {
-                Some(Act::Fail) => return Err(Self::failure()),
-                Some(Act::Refuse) => return Err(Self::refusal()),
-                Some(Act::Hold(gate, held)) => {
-                    held.notify_one();
-                    gate.acquire().await.unwrap().forget();
-                }
-                _ => {}
+        let op = if options.head { Op::Head } else { Op::Get };
+        match self.act(op, location) {
+            Some(Act::Fail) => return Err(Self::failure()),
+            Some(Act::Refuse) => return Err(Self::refusal()),
+            Some(Act::Hold(gate, held)) => {
+                held.notify_one();
+                gate.acquire().await.unwrap().forget();
             }
+            _ => {}
         }
         // A range of no bytes refused, as S3 refuses it (416), and as a bucket out of reach fails.
         if matches!(options.range, Some(GetRange::Suffix(0))) {
@@ -6171,12 +6171,22 @@ async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and
     let huge_key: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000003922.pack"));
     cluster.raw.put(&huge_key, huge_pack_bytes.into(), PutMode::Overwrite).await.unwrap();
-    writer2.cas.replace_pack_entries(&huge_key, &huge_table);
+    // Board 16175 (review 626 #3958): pre-index BOTH `valid_huge_blob` (retained at the exact
+    // same coordinate in the large replacement pack) AND a stale blob `evicted_sha` before
+    // `replace_pack_entries` falls back to `RejectAll`. `replace_pack_entries` must strip both
+    // from `index` without inserting into `self.retired`, so `valid_huge_blob` stays readable via
+    // `GetBlob` (`lookup_evicted` Phase 2 direct suffix scan) while stale `evicted_sha` is
+    // rejected.
     let evicted_stale = Remote {
         key: Arc::clone(&huge_key),
         stored: Stored { offset: 0, len: 32, raw_len: 32, encoding: format::Encoding::Raw, crc: 0 },
     };
     let evicted_sha = [0xffu8; 32];
+    writer2
+        .cas
+        .learn_remote(rec_valid.sha, Remote { key: Arc::clone(&huge_key), stored: valid_stored });
+    writer2.cas.learn_remote(evicted_sha, evicted_stale.clone());
+    writer2.cas.replace_pack_entries(&huge_key, &huge_table);
     assert!(
         writer2.cas.is_retired(&evicted_sha, &evicted_stale),
         "large (>65,536 entry) replacement pack must retain RejectAll record instead of evicting"
@@ -6196,7 +6206,7 @@ async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and
     assert_eq!(
         writer2.get(&valid_huge_blob).await.as_deref(),
         Ok(&valid_huge_blob[..]),
-        "valid blob in >65,536-entry RejectAll replacement pack must stay readable via GetBlob"
+        "valid blob in >65,536-entry RejectAll replacement pack must stay readable via GetBlob even when previously indexed"
     );
 
     // #3930: on a fresh node after restart (with no process-local `replaced_packs` record),
@@ -6305,6 +6315,167 @@ async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and
         );
         assert_eq!(reader.get(&new_blob).await.as_deref(), Ok(&new_blob[..]));
     }
+}
+
+/// Board 16173 (review 626 #3956): if a reconciled `.up` manifest PUT succeeds, its post-PUT
+/// verification `HEAD` fails transiently (re-queueing with `manifest_published = true`), and the
+/// retry observes that the bucket pack was replaced, `write_manifests` must still publish a
+/// corrective manifest for the replacement table before `Flush` completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_up_post_put_verification_retry_publishes_corrective_manifest() {
+    let blob_a = noise(1160, 2048);
+    let blob_b = noise(1161, 2048);
+
+    let cluster = Cluster::new();
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key = cluster.keys("_cas/packs/").await.pop().unwrap();
+    let orig_len = cluster.object(&key).await.len();
+    drop(writer1);
+
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+        }
+    }
+
+    // Hold the initial `_cas/index/` PUT for `pack_a` so we can inject a transient post-PUT `HEAD`
+    // failure and overwrite `key` with `pack_b` while the stale manifest PUT is in flight.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::Hold(Arc::clone(&gate), Arc::clone(&held)),
+    );
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    writer2.cas.indexed().await;
+    tokio::time::timeout(PATIENCE, held.notified())
+        .await
+        .expect("initial reconciled manifest write must reach _cas/index/ PUT");
+
+    // Overwrite `key` with same-length `pack_b` AND fail the next `HEAD` on `key` once so
+    // post-PUT verification re-queues `item` with `manifest_published = true`.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_b.len(), orig_len);
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    cluster.objects.rule(Op::Head, &key, 1, Act::Refuse);
+
+    // Release the held stale manifest PUT and await `flush()`: the post-PUT `HEAD` fails once,
+    // re-queues the item with `manifest_published = true`, and the retry must publish a corrective
+    // manifest for `pack_b` before `flush()` returns.
+    gate.add_permits(1);
+    writer2.flush().await;
+
+    let manifests = cluster.keys("_cas/index/").await;
+    assert!(
+        manifests.len() >= 2,
+        "expected both stale and corrective manifests to be durable, got {manifests:?}"
+    );
+    let cold = cluster.node("cold", Settings { memory_bytes: 0, ..settings() }, false);
+    cold.cas.indexed().await;
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(
+        cold.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "cold reader must not trust stale blob_a after corrective replacement manifest"
+    );
+}
+
+/// Board 16174 (review 626 #3957): when `read_manifests` observes two manifests disagreeing on a
+/// pack's table fingerprint and the live `HEAD` fails transiently, it must quarantine `pack_key`
+/// immediately so a repair `PutBlob` cannot deduplicate against stale entries from manifest A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_manifest_with_failing_head_quarantines_pack_before_put() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1162, 2048);
+    let blob_b = noise(1163, 2048);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let mut pack_a = rec_a.encode();
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+    let mut pack_b = rec_b.encode();
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+
+    let today = format::date(cluster.raw.now());
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016174.pack"));
+    let m_a = format!("_cas/index/{today}/0000000000000001-0000000000016174.idx");
+    let m_b = format!("_cas/index/{today}/0000000000000002-0000000000016174.idx");
+    cluster.raw.put(&key, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_a,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_a }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+    // Warm node indexes manifest A (`blob_a` at `key`).
+    let node = cluster.node(
+        "node",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    node.cas.indexed().await;
+    assert!(node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap().is_empty());
+
+    // Replace `key` with `pack_b`, publish conflicting manifest B, and make `HEAD(key)` fail once
+    // during conflict reconciliation.
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_b,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_b }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    cluster.objects.rule(Op::Head, &*key, 1, Act::Refuse);
+
+    // Refresh sees manifest B's conflict, fails on `HEAD`, and must have quarantined `key` before
+    // returning the error so `blob_a` is no longer deduplicated.
+    assert!(node.cas.refresher.refresh_manifests().await.is_err());
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "conflicting pack must be quarantined immediately even when live HEAD fails"
+    );
+
+    // Repair PutBlob(blob_a) + Flush must write a fresh pack rather than deduplicating against
+    // stale manifest A.
+    node.put(&[&blob_a]).await;
+    node.flush().await;
+
+    let cold = cluster.node("cold", Settings { memory_bytes: 0, ..settings() }, false);
+    cold.cas.indexed().await;
+    assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

@@ -553,3 +553,230 @@ fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_devic
     );
     assert!(block_on(bucket_cell::head::get(&*bucket, bad_cell)).unwrap().is_none());
 }
+
+/// Board 16166: `make_version` and `share_version` must never swallow a fenced or ambiguous head
+/// swap; they must return the error and latch `is_fenced()` / `is_failed()` just like
+/// `seal_and_upload`.
+#[test]
+fn make_version_and_share_version_fail_and_latch_on_fenced_head_swap() {
+    use bucket_cell::bucket::{
+        ByteRange, Error as BucketError, Listing, Meta, Object, Page, Refusal, Version,
+    };
+    use bytes::Bytes;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    struct FaultyHeadBucket {
+        inner: Arc<Direct>,
+        head_key: String,
+        head_put_faults: Mutex<VecDeque<Option<BucketError>>>,
+    }
+
+    impl FaultyHeadBucket {
+        fn new(inner: Arc<Direct>, cell: CellId) -> Self {
+            Self {
+                inner,
+                head_key: layout::head(cell),
+                head_put_faults: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn enqueue(&self, faults: impl IntoIterator<Item = Option<BucketError>>) {
+            self.head_put_faults.lock().unwrap().extend(faults);
+        }
+    }
+
+    impl Bucket for FaultyHeadBucket {
+        fn get(&self, key: &str) -> impl Future<Output = Result<Object, BucketError>> + Send {
+            self.inner.get(key)
+        }
+        fn get_range(
+            &self,
+            key: &str,
+            range: ByteRange,
+        ) -> impl Future<Output = Result<Vec<u8>, BucketError>> + Send {
+            self.inner.get_range(key, range)
+        }
+        fn head(&self, key: &str) -> impl Future<Output = Result<Meta, BucketError>> + Send {
+            self.inner.head(key)
+        }
+        fn list(
+            &self,
+            prefix: &str,
+        ) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
+            self.inner.list(prefix)
+        }
+        fn list_delimited(
+            &self,
+            prefix: &str,
+            page: Page<'_>,
+        ) -> impl Future<Output = Result<Listing, BucketError>> + Send {
+            self.inner.list_delimited(prefix, page)
+        }
+        fn put(
+            &self,
+            key: &str,
+            bytes: Bytes,
+            mode: PutMode,
+        ) -> impl Future<Output = Result<Version, BucketError>> + Send {
+            let fault = if key == self.head_key {
+                self.head_put_faults.lock().unwrap().pop_front().flatten()
+            } else {
+                None
+            };
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            async move {
+                if let Some(err) = fault {
+                    return Err(err);
+                }
+                inner.put(&key, bytes, mode).await
+            }
+        }
+        fn delete(&self, key: &str) -> impl Future<Output = Result<(), BucketError>> + Send {
+            self.inner.delete(key)
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    // 1. Real two-writer fencing directly on `share_version` (writer1's head is stolen between
+    //    `make_version` and `share_version`).
+    let (bucket, _) = init_bucket();
+    let gw_kms =
+        GatewayBucketKms::new(bucket.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let cell = CellId { tenant: 42, id: (1u64 << 48) | 16166 };
+
+    let writer1 = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        Kind::Disk,
+        64 * 1024,
+        10,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        writer1.write(0, &vec![0x55u8; 4096]).await.unwrap();
+        writer1.flush().await.unwrap();
+    });
+    let v1 = block_on(writer1.make_version(None)).unwrap();
+    assert!(!writer1.device().is_fenced());
+    assert!(!writer1.device().is_failed());
+
+    let _writer2 = block_on(CladefsCell::open_writable(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        Kind::Disk,
+        20,
+        2,
+    ))
+    .unwrap();
+    let share_err = block_on(writer1.share_version(v1.raw_id_u64(), true)).unwrap_err();
+    assert_eq!(
+        share_err.to_string(),
+        bucket_cell::Error::Fenced.to_string(),
+        "expected Fenced, got {share_err:?}"
+    );
+    assert!(writer1.device().is_fenced(), "fenced share_version must latch is_fenced()");
+
+    // 2. Specifically exercise `make_version`'s SECOND `head::swap` (checkpoint advance after
+    //    `seal_and_upload` succeeds): fencing there must return `Error::Fenced` and latch
+    //    `is_fenced()` instead of silently swallowing the error.
+    let cell2 = CellId { tenant: 42, id: (1u64 << 48) | 16167 };
+    let faulty = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell2));
+    let faulty_kms =
+        GatewayBucketKms::new(faulty.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_ckpt_fenced = block_on(CladefsCell::create_and_open(
+        faulty.clone(),
+        &faulty_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell2,
+        Kind::Disk,
+        64 * 1024,
+        30,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_ckpt_fenced.write(0, &vec![0x66u8; 4096]).await.unwrap();
+        w_ckpt_fenced.flush().await.unwrap();
+    });
+    // First head put (seal_and_upload) succeeds; second head put (checkpoint advance) fails with
+    // Precondition -> Error::Fenced.
+    faulty.enqueue([None, Some(BucketError::Precondition)]);
+    let err = block_on(w_ckpt_fenced.make_version(None)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        bucket_cell::Error::Fenced.to_string(),
+        "expected Fenced, got {err:?}"
+    );
+    assert!(
+        w_ckpt_fenced.device().is_fenced(),
+        "fenced checkpoint head::swap in make_version must latch is_fenced()"
+    );
+
+    // 3. Non-Fenced error on `make_version`'s checkpoint `head::swap` AND on `share_version`'s
+    //    `head::swap` must fail and latch `is_failed()`.
+    let cell3 = CellId { tenant: 42, id: (1u64 << 48) | 16168 };
+    let faulty3 = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell3));
+    let faulty3_kms =
+        GatewayBucketKms::new(faulty3.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_ckpt_failed = block_on(CladefsCell::create_and_open(
+        faulty3.clone(),
+        &faulty3_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell3,
+        Kind::Disk,
+        64 * 1024,
+        40,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_ckpt_failed.write(0, &vec![0x77u8; 4096]).await.unwrap();
+        w_ckpt_failed.flush().await.unwrap();
+    });
+    faulty3.enqueue([None, Some(BucketError::Refused(Refusal::Denied))]);
+    assert!(block_on(w_ckpt_failed.make_version(None)).is_err());
+    assert!(
+        w_ckpt_failed.device().is_failed(),
+        "non-Fenced checkpoint head::swap error in make_version must latch is_failed()"
+    );
+
+    let cell4 = CellId { tenant: 42, id: (1u64 << 48) | 16169 };
+    let faulty4 = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell4));
+    let faulty4_kms =
+        GatewayBucketKms::new(faulty4.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_share_failed = block_on(CladefsCell::create_and_open(
+        faulty4.clone(),
+        &faulty4_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell4,
+        Kind::Disk,
+        64 * 1024,
+        50,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_share_failed.write(0, &vec![0x88u8; 4096]).await.unwrap();
+        w_share_failed.flush().await.unwrap();
+    });
+    let v4 = block_on(w_share_failed.make_version(None)).unwrap();
+    faulty4.enqueue([Some(BucketError::Refused(Refusal::Denied))]);
+    assert!(block_on(w_share_failed.share_version(v4.raw_id_u64(), true)).is_err());
+    assert!(
+        w_share_failed.device().is_failed(),
+        "non-Fenced head::swap error in share_version must latch is_failed()"
+    );
+}

@@ -926,16 +926,30 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         }
 
         // Advance `head.checkpoint` strictly monotonically if still holding the head (review 514
-        // #3276).
+        // #3276). Never swallow a fenced or ambiguous head swap: fail and latch `fenced`/`failed`
+        // just like `seal_and_upload` (board 16166).
         let mut writer_guard = self.writer.lock().await;
+        if self.is_fenced() {
+            return Err(Error::Fenced);
+        }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
         if let Some(writer) = writer_guard.as_mut()
             && writer.held.head.checkpoint.is_none_or(|(prev_seg, _)| prev_seg < footer.segment)
         {
             let mut next_head = writer.held.head.clone();
             next_head.checkpoint = Some((footer.segment, footer.epoch));
-            if let Ok(swapped) = head::swap(&*self.bucket, self.cell, &writer.held, next_head).await
-            {
-                writer.held = swapped;
+            match head::swap(&*self.bucket, self.cell, &writer.held, next_head).await {
+                Ok(swapped) => writer.held = swapped,
+                Err(Error::Fenced) => {
+                    self.fenced.store(true, Ordering::Release);
+                    return Err(Error::Fenced);
+                }
+                Err(err) => {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(err);
+                }
             }
         }
 
@@ -956,7 +970,16 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         if self.is_fenced() {
             return Err(Error::Fenced);
         }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
         let mut writer_guard = self.writer.lock().await;
+        if self.is_fenced() {
+            return Err(Error::Fenced);
+        }
+        if self.is_failed() {
+            return Err(Error::Read("device failed after ambiguous commit".into()));
+        }
         let writer =
             writer_guard.as_mut().ok_or_else(|| Error::Read("cell has no active writer".into()))?;
         if writer.held.head.version(version_id).is_none() {
@@ -972,7 +995,10 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 self.fenced.store(true, Ordering::Release);
                 Err(Error::Fenced)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.failed.store(true, Ordering::Release);
+                Err(err)
+            }
         }
     }
 }
