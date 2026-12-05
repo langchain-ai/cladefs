@@ -436,12 +436,14 @@ async fn linux_api_validation_mtls_and_drain() {
         );
     }
 
+    // Verify `cell_capacity` returns the exact 256 GiB logical BlockDevice size (not a smaller
+    // guess and not the 9x CoW quota): 256 GiB - 2 MiB must be rejected naming exact `disk_256g`.
     client
         .create_machine(proto::CreateMachineRequest {
             name: "cow-256g-too-small".into(),
             spec: Some(proto::MachineSpec {
                 root: Some(proto::Cell { tenant: imported_256g.tenant, cell: imported_256g.cell }),
-                root_dax_window_bytes: 128 << 30,
+                root_dax_window_bytes: disk_256g - (2 << 20),
                 ..boot("vmlinux")
             }),
         })
@@ -452,10 +454,8 @@ async fn linux_api_validation_mtls_and_drain() {
         .await
         .unwrap_err();
     assert_eq!(too_small_err.code(), Code::InvalidArgument, "{too_small_err}");
-    assert!(
-        too_small_err.message().contains("smaller than root cell capacity"),
-        "{too_small_err}"
-    );
+    let want_msg = format!("smaller than root cell capacity ({disk_256g})");
+    assert!(too_small_err.message().contains(&want_msg), "want {want_msg:?} in {too_small_err}");
 
     // 5. Linux does not expose a shared wildcard default-tenant VM socket (each VM receives a
     // cell-scoped socket), and shutdown still drains embedded cladefsd even if machined's Unix

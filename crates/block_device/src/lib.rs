@@ -29,3 +29,10 @@ mod window;
 
 pub use block_device::{BlockDevice, Failed, FlushStats, Options, PinnedRuns};
 pub use window::{Contents, Extents, Run, Window};
+
+/// Decodes the persisted logical size (in bytes) from a committed `BlockDevice` root buffer,
+/// returning `Ok(None)` when `bytes` is empty (uninitialized image) or does not hold a `CLADEBLK`
+/// root (board 15947).
+pub fn root_image_size(bytes: &[u8]) -> Result<Option<u64>, anyhow::Error> {
+    format::Root::image_size(bytes)
+}

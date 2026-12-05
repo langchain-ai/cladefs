@@ -21,7 +21,7 @@ mod common;
 
 use cladefsd::control::proto::{
     CellKind, CreateCellRequest, ForkCellRequest, ImportFilesystem, ImportImageRequest,
-    ServeMemoryRequest,
+    ResizeCellRequest, ServeMemoryRequest, StatCellRequest,
 };
 use machined::client::{MachinedClient, connect_unix};
 use machined::proto;
@@ -613,6 +613,111 @@ sleep 60
         .unwrap();
     client
         .delete_machine(proto::DeleteMachineRequest { name: "fc-eph".into(), force: true })
+        .await
+        .unwrap();
+
+    // Board 15947: fork a 256 GiB Kind::Disk cell (whose OpenCell quota expands past 512 GiB via
+    // `disk_cell_capacity`), boot it with an inferred DAX window (`root_dax_window_bytes: 0`),
+    // stop/delete the VM, and boot the same cell a second time with an inferred DAX window.
+    let disk_256g: u64 = 256 << 30;
+    let reboot_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: imported.tenant,
+            cell: imported.cell,
+            version: imported.version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    cfs.resize_cell(ResizeCellRequest {
+        tenant: reboot_fork.tenant,
+        cell: reboot_fork.cell,
+        capacity: disk_256g,
+    })
+    .await
+    .unwrap();
+    let stat_256g = cfs
+        .stat_cell(StatCellRequest { tenant: reboot_fork.tenant, cell: reboot_fork.cell })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        stat_256g.capacity > (512 << 30),
+        "expected CoW-padded OpenCell quota > 512 GiB for 256 GiB disk, got {}",
+        stat_256g.capacity
+    );
+
+    let boot1_b64 = b64_encode(b"#!/bin/sh\necho persisted-256g > /reboot_marker\nsync\necho BOOT1_OK\nsleep 60\n");
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "fc-256g-boot1".into(),
+            spec: Some(proto::MachineSpec {
+                vcpus: 1,
+                memory_bytes: 256 << 20,
+                boot: Some(proto::Boot {
+                    kernel: "vmlinux".into(),
+                    initramfs: initramfs
+                        .as_ref()
+                        .map(|_| "initramfs.cpio".into())
+                        .unwrap_or_default(),
+                    command_line: format!(
+                        r#"init=/bin/sh -- -c "echo {boot1_b64} | base64 -d | sh""#
+                    ),
+                }),
+                root: Some(proto::Cell { tenant: reboot_fork.tenant, cell: reboot_fork.cell }),
+                root_dax_window_bytes: 0,
+                balloon: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    client
+        .start_machine(proto::StartMachineRequest { name: "fc-256g-boot1".into() })
+        .await
+        .unwrap();
+    let _ = console_has(&mut client, "fc-256g-boot1", "BOOT1_OK").await;
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-256g-boot1".into(), force: true })
+        .await
+        .unwrap();
+
+    let boot2_b64 =
+        b64_encode(b"#!/bin/sh\necho BOOT2_OK=$(cat /reboot_marker)\nsleep 60\n");
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "fc-256g-boot2".into(),
+            spec: Some(proto::MachineSpec {
+                vcpus: 1,
+                memory_bytes: 256 << 20,
+                boot: Some(proto::Boot {
+                    kernel: "vmlinux".into(),
+                    initramfs: initramfs
+                        .as_ref()
+                        .map(|_| "initramfs.cpio".into())
+                        .unwrap_or_default(),
+                    command_line: format!(
+                        r#"init=/bin/sh -- -c "echo {boot2_b64} | base64 -d | sh""#
+                    ),
+                }),
+                root: Some(proto::Cell { tenant: reboot_fork.tenant, cell: reboot_fork.cell }),
+                root_dax_window_bytes: 0,
+                balloon: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    client
+        .start_machine(proto::StartMachineRequest { name: "fc-256g-boot2".into() })
+        .await
+        .unwrap();
+    let boot2_console =
+        console_has(&mut client, "fc-256g-boot2", "BOOT2_OK=persisted-256g").await;
+    assert!(boot2_console.contains("BOOT2_OK=persisted-256g"), "{boot2_console}");
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-256g-boot2".into(), force: true })
         .await
         .unwrap();
 
