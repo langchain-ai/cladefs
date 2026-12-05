@@ -1,0 +1,644 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sat, 5 Dec 2026 04:15:00 +0000
+Subject: [PATCH] v8: restore memory64 RAM bulk-op fast path and tighten DAX
+ OOL checks
+
+Restore Turboshaft wasm_bulkmem_inlining (memory.copy <= 112B, memory.fill <= 144B) and ARM64 MOPS on memory64 via a MemSize RAM fast-path branch that falls back to wasm_memory_copy/wasm_memory_fill for DAX/OOB ranges. Encode memory->is_shared in size_and_flags bit 1, tighten x64/arm64 WasmOutOfLineDaxCheck (fewer saved regs, combined ram_limit/dax_total_size checks, x64 cmpb on reads, arm64 plain Ldrb on unshared memories).
+---
+ .../backend/arm64/code-generator-arm64.cc     | 129 +++++----
+ .../backend/x64/code-generator-x64.cc         |  68 +++--
+ deps/v8/src/wasm/baseline/liftoff-compiler.cc |   4 +-
+ .../v8/src/wasm/turboshaft-graph-interface.cc | 245 ++++++++++++------
+ deps/v8/src/wasm/wasm-external-refs.cc        |   2 +-
+ 5 files changed, 257 insertions(+), 191 deletions(-)
+
+diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+index 513935bf..10f7e592 100644
+--- a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
++++ b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+@@ -567,76 +567,75 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+     uint32_t mem_index = i.InputUint32(2);
+     uint64_t offset = static_cast<uint64_t>(i.InputInt64(3));
+     uint32_t size_and_flags = i.InputUint32(4);
+-    uint32_t access_size = size_and_flags >> 1;
++    uint32_t access_size = size_and_flags >> 2;
++    bool is_shared = (size_and_flags & 2u) != 0;
+     bool is_write = (size_and_flags & 1u) != 0;
+ 
+-    Label slow_call, trap_oob;
++    Label slow_call;
+     if (mem_index == 0) {
+-      __ Push(x0, x1, x2, x3);
+-      if (index != x1) __ Mov(x1, index);
+-      // x0 = WasmTrustedInstanceData from current Wasm frame.
+-      __ Ldr(x0, MemOperand(fp, WasmFrameConstants::kWasmInstanceDataOffset));
+-      // x2 = dax_total_size. If 0, DAX is disabled -> trap OOB immediately.
+-      __ Ldr(x2,
+-             FieldMemOperand(x0, WasmTrustedInstanceData::kDaxTotalSizeOffset));
+-      __ Cbz(x2, &trap_oob);
+-      // eff_addr = index + offset (unsigned overflow -> slow_call -> OOB).
+-      if (offset != 0) {
+-        __ Mov(x3, offset);
+-        __ Adds(x1, x1, x3);
+-        __ B(cs, &slow_call);
+-      }
+-      // x3 = ram_limit (memory0_size).
+-      __ Ldr(x3,
+-             FieldMemOperand(x0, WasmTrustedInstanceData::kMemory0SizeOffset));
+-      // Must not straddle ram_limit.
+-      __ Cmp(x1, x3);
+-      __ B(lo, &slow_call);
+-      // Must fit within dax_total_size.
+-      __ Subs(x2, x2, access_size);
+-      __ B(lo, &slow_call);
+-      __ Cmp(x1, x2);
+-      __ B(hi, &slow_call);
+-      // Must not straddle a 4 KiB page boundary.
+-      if (access_size > 1) {
+-        __ And(x2, x1, 4095);
+-        __ Cmp(x2, 4096 - access_size);
++      DCHECK_GE(access_size, 1u);
++      __ Push(x0, x1);
++      {
++        UseScratchRegisterScope temps(gen_->masm());
++        Register tmp = temps.AcquireX();
++        if (index != x1) __ Mov(x1, index);
++        // eff_addr = index + offset (unsigned overflow -> slow_call -> OOB).
++        if (offset != 0) {
++          __ Mov(tmp, offset);
++          __ Adds(x1, x1, tmp);
++          __ B(cs, &slow_call);
++        }
++        // x0 = WasmTrustedInstanceData from current Wasm frame.
++        __ Ldr(x0, MemOperand(fp, WasmFrameConstants::kWasmInstanceDataOffset));
++        // tmp = dax_total_size. If 0 (DAX disabled), subtracting access_size
++        // (>= 1) borrows and falls through to slow_call -> kDaxFastOob -> trap.
++        __ Ldr(tmp, FieldMemOperand(
++                        x0, WasmTrustedInstanceData::kDaxTotalSizeOffset));
++        __ Subs(tmp, tmp, access_size);
++        __ B(lo, &slow_call);
++        __ Cmp(x1, tmp);
+         __ B(hi, &slow_call);
++        // rel = eff_addr - ram_limit. Borrow means eff_addr < ram_limit.
++        __ Ldr(tmp,
++               FieldMemOperand(x0, WasmTrustedInstanceData::kMemory0SizeOffset));
++        __ Subs(x1, x1, tmp);
++        __ B(lo, &slow_call);
++        // Must not straddle a 4 KiB page boundary. Since ram_limit is 4 KiB
++        // aligned, (rel & 4095) == (eff_addr & 4095).
++        if (access_size > 1) {
++          __ And(tmp, x1, 4095);
++          __ Cmp(tmp, 4096 - access_size);
++          __ B(hi, &slow_call);
++        }
++        // pfn = rel >> 12.
++        __ Lsr(x1, x1, 12);
++        __ Ldr(tmp, FieldMemOperand(
++                        x0, WasmTrustedInstanceData::kDaxStateTableOffset));
++        if (is_shared) {
++          // Acquire-load on shared memories so arm64 never speculatively reads
++          // page bytes before a concurrent fault handler's release store to
++          // state_table becomes visible.
++          __ Add(tmp, tmp, x1);
++          __ Ldarb(w1, tmp);
++        } else {
++          __ Ldrb(w1, MemOperand(tmp, x1));
++        }
++        if (is_write) {
++          __ Ldr(tmp.W(),
++                 FieldMemOperand(
++                     x0, WasmTrustedInstanceData::kDaxWriteMinStateOffset));
++          __ Cmp(w1, tmp.W());
++        } else {
++          __ Cmp(w1, 1);
++        }
++        __ B(lo, &slow_call);
++        // Fast inline DAX hot hit!
++        __ Pop(x1, x0);
++        __ B(exit());
++
++        __ Bind(&slow_call);
++        __ Pop(x1, x0);
+       }
+-      // pfn = (eff_addr - ram_limit) >> 12.
+-      __ Sub(x1, x1, x3);
+-      __ Lsr(x1, x1, 12);
+-      // state = acquire-load(dax_state_table[pfn]) so arm64 never speculatively
+-      // reads page bytes before a concurrent fault handler's release store to
+-      // state_table becomes visible.
+-      __ Ldr(
+-          x2,
+-          FieldMemOperand(x0, WasmTrustedInstanceData::kDaxStateTableOffset));
+-      __ Add(x2, x2, x1);
+-      __ Ldarb(w3, x2);
+-      if (is_write) {
+-        __ Ldr(w2, FieldMemOperand(
+-                       x0, WasmTrustedInstanceData::kDaxWriteMinStateOffset));
+-        __ Cmp(w3, w2);
+-      } else {
+-        __ Cmp(w3, 1);
+-      }
+-      __ B(lo, &slow_call);
+-      // Fast inline DAX hot hit!
+-      __ Pop(x3, x2, x1, x0);
+-      __ B(exit());
+-
+-      __ Bind(&trap_oob);
+-      __ Pop(x3, x2, x1, x0);
+-      gen_->AssembleSourcePosition(instr_);
+-      __ Call(static_cast<Address>(TrapId::kTrapMemOutOfBounds),
+-              RelocInfo::WASM_STUB_CALL);
+-      ReferenceMap* trap_rmap = gen_->zone()->New<ReferenceMap>(gen_->zone());
+-      gen_->RecordSafepoint(trap_rmap);
+-      __ AssertUnreachable(AbortReason::kUnexpectedReturnFromWasmTrap);
+-
+-      __ Bind(&slow_call);
+-      __ Pop(x3, x2, x1, x0);
+     }
+ 
+     // Slow fault path: preserve all allocatable GP + 128-bit SIMD registers,
+diff --git a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+index dbb5aba4..cb8088a4 100644
+--- a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
++++ b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+@@ -676,80 +676,70 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+     uint32_t mem_index = i.InputUint32(2);
+     uint64_t offset = static_cast<uint64_t>(i.InputInt64(3));
+     uint32_t size_and_flags = i.InputUint32(4);
+-    uint32_t access_size = size_and_flags >> 1;
++    uint32_t access_size = size_and_flags >> 2;
+     bool is_write = (size_and_flags & 1u) != 0;
+ 
+-    Label slow_call, trap_oob;
++    Label slow_call;
+     if (mem_index == 0) {
++      DCHECK_GE(access_size, 1u);
+       __ pushq(rax);
+       __ pushq(rcx);
+       __ pushq(rdx);
+-      __ pushq(rdi);
+       if (index != rcx) __ movq(rcx, index);
+-      // rax = WasmTrustedInstanceData from current Wasm frame.
+-      __ movq(rax, Operand(rbp, WasmFrameConstants::kWasmInstanceDataOffset));
+-      // rdx = dax_total_size. If 0, DAX is disabled -> trap OOB immediately.
+-      __ movq(rdx,
+-              FieldOperand(rax, WasmTrustedInstanceData::kDaxTotalSizeOffset));
+-      __ testq(rdx, rdx);
+-      __ j(zero, &trap_oob);
+       // eff_addr = rcx + offset (check unsigned overflow).
+       if (offset != 0) {
+-        __ movq(rdi, Immediate64(static_cast<int64_t>(offset)));
+-        __ addq(rcx, rdi);
++        if (offset <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
++          __ addq(rcx, Immediate(static_cast<int32_t>(offset)));
++        } else {
++          __ movq(rdx, Immediate64(static_cast<int64_t>(offset)));
++          __ addq(rcx, rdx);
++        }
+         __ j(carry, &slow_call);
+       }
+-      // rdi = ram_limit (memory0_size).
+-      __ movq(rdi,
+-              FieldOperand(rax, WasmTrustedInstanceData::kMemory0SizeOffset));
+-      __ cmpq(rcx, rdi);
+-      __ j(below, &slow_call);
++      // rax = WasmTrustedInstanceData from current Wasm frame.
++      __ movq(rax, Operand(rbp, WasmFrameConstants::kWasmInstanceDataOffset));
++      // rdx = dax_total_size. If 0 (DAX disabled), subtracting access_size (>= 1)
++      // sets carry and routes through slow_call -> kDaxFastOob -> OOB trap.
++      __ movq(rdx,
++              FieldOperand(rax, WasmTrustedInstanceData::kDaxTotalSizeOffset));
+       __ subq(rdx, Immediate(static_cast<int32_t>(access_size)));
+       __ j(carry, &slow_call);
+       __ cmpq(rcx, rdx);
+       __ j(above, &slow_call);
++      // rel = eff_addr - ram_limit. Borrow means eff_addr < ram_limit (straddles
++      // ram_limit -> slow_call).
++      __ subq(rcx,
++              FieldOperand(rax, WasmTrustedInstanceData::kMemory0SizeOffset));
++      __ j(carry, &slow_call);
++      // Must not straddle a 4 KiB page boundary. Since ram_limit is 4 KiB-aligned,
++      // (rel & 4095) == (eff_addr & 4095).
+       if (access_size > 1) {
+-        __ movq(rdx, rcx);
+-        __ andq(rdx, Immediate(4095));
+-        __ cmpq(rdx, Immediate(static_cast<int32_t>(4096 - access_size)));
++        __ movl(rdx, rcx);
++        __ andl(rdx, Immediate(4095));
++        __ cmpl(rdx, Immediate(static_cast<int32_t>(4096 - access_size)));
+         __ j(above, &slow_call);
+       }
+-      // pfn = (eff_addr - ram_limit) >> 12.
+-      __ subq(rcx, rdi);
++      // pfn = rel >> 12.
+       __ shrq(rcx, Immediate(12));
+       __ movq(rdx,
+               FieldOperand(rax, WasmTrustedInstanceData::kDaxStateTableOffset));
+-      __ movzxbl(rdi, Operand(rdx, rcx, times_1, 0));
+       if (is_write) {
++        __ movzxbl(rcx, Operand(rdx, rcx, times_1, 0));
+         __ cmpl(
+-            rdi,
++            rcx,
+             FieldOperand(rax,
+                          WasmTrustedInstanceData::kDaxWriteMinStateOffset));
+       } else {
+-        __ cmpl(rdi, Immediate(1));
++        __ cmpb(Operand(rdx, rcx, times_1, 0), Immediate(1));
+       }
+       __ j(below, &slow_call);
+       // Fast inline DAX hot hit!
+-      __ popq(rdi);
+       __ popq(rdx);
+       __ popq(rcx);
+       __ popq(rax);
+       __ jmp(exit());
+ 
+-      __ bind(&trap_oob);
+-      __ popq(rdi);
+-      __ popq(rdx);
+-      __ popq(rcx);
+-      __ popq(rax);
+-      gen_->AssembleSourcePosition(instr_);
+-      __ near_call(static_cast<Address>(TrapId::kTrapMemOutOfBounds),
+-                   RelocInfo::WASM_STUB_CALL);
+-      ReferenceMap* trap_rmap = gen_->zone()->New<ReferenceMap>(gen_->zone());
+-      gen_->RecordSafepoint(trap_rmap);
+-      __ AssertUnreachable(AbortReason::kUnexpectedReturnFromWasmTrap);
+-
+       __ bind(&slow_call);
+-      __ popq(rdi);
+       __ popq(rdx);
+       __ popq(rcx);
+       __ popq(rax);
+diff --git a/deps/v8/src/wasm/baseline/liftoff-compiler.cc b/deps/v8/src/wasm/baseline/liftoff-compiler.cc
+index 8ce52f87..d55de233 100644
+--- a/deps/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/deps/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -3823,7 +3823,9 @@ class LiftoffCompiler {
+       if (__ cache_state()->cached_instance_data != no_reg) {
+         regs_to_save.clear(__ cache_state()->cached_instance_data);
+       }
+-      uint32_t size_and_flags = (access_size << 1) | (is_write ? 1u : 0u);
++      uint32_t size_and_flags = (access_size << 2) |
++                                (memory->is_shared ? 2u : 0u) |
++                                (is_write ? 1u : 0u);
+       out_of_line_code_.push_back(OutOfLineCode::DaxCheck(
+           zone_, decoder->position(), regs_to_save,
+           __ cache_state()->cached_instance_data, safepoint_info,
+diff --git a/deps/v8/src/wasm/turboshaft-graph-interface.cc b/deps/v8/src/wasm/turboshaft-graph-interface.cc
+index bf788565..890379aa 100644
+--- a/deps/v8/src/wasm/turboshaft-graph-interface.cc
++++ b/deps/v8/src/wasm/turboshaft-graph-interface.cc
+@@ -4178,39 +4178,51 @@ class TurboshaftGraphBuildingInterface
+     }
+   }
+ 
+-  void MemCopyBoundsCheck(const WasmMemory* dst_memory,
+-                          const WasmMemory* src_memory, V<WordPtr> dst_offset,
+-                          V<WordPtr> src_offset, V<WordPtr> size_op) {
++  V<Word32> MemCopyInBounds(const WasmMemory* dst_memory,
++                            const WasmMemory* src_memory, V<WordPtr> dst_offset,
++                            V<WordPtr> src_offset, V<WordPtr> size_op) {
+     if (dst_memory->index == src_memory->index) {
+       // Bounds check the read and write from the same memory.
+       V<WordPtr> mem_size = MemSize(src_memory->index);
+       V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
+-      __ TrapIfNot(__ Word32BitwiseAnd(
+-                       __ Word32BitwiseAnd(
+-                           __ UintPtrLessThanOrEqual(src_offset, offset_limit),
+-                           __ UintPtrLessThanOrEqual(dst_offset, offset_limit)),
+-                       __ UintPtrLessThanOrEqual(size_op, mem_size)),
+-                   TrapId::kTrapMemOutOfBounds);
+-    } else {
+-      // Insert bounds checks for src and dst memories.
+-      auto BoundsCheck = [this](const WasmMemory* memory, V<WordPtr> offset,
+-                                V<WordPtr> size_op) {
+-        V<WordPtr> mem_size = MemSize(memory->index);
+-        V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
+-        __ TrapIfNot(__ Word32BitwiseAnd(
+-                         __ UintPtrLessThanOrEqual(size_op, mem_size),
+-                         __ UintPtrLessThanOrEqual(offset, offset_limit)),
+-                     TrapId::kTrapMemOutOfBounds);
+-      };
+-      BoundsCheck(src_memory, src_offset, size_op);
+-      BoundsCheck(dst_memory, dst_offset, size_op);
+-    }
++      return __ Word32BitwiseAnd(
++          __ Word32BitwiseAnd(
++              __ UintPtrLessThanOrEqual(src_offset, offset_limit),
++              __ UintPtrLessThanOrEqual(dst_offset, offset_limit)),
++          __ UintPtrLessThanOrEqual(size_op, mem_size));
++    }
++    auto InBounds = [this](const WasmMemory* memory, V<WordPtr> offset,
++                           V<WordPtr> size_op) -> V<Word32> {
++      V<WordPtr> mem_size = MemSize(memory->index);
++      V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
++      return __ Word32BitwiseAnd(
++          __ UintPtrLessThanOrEqual(size_op, mem_size),
++          __ UintPtrLessThanOrEqual(offset, offset_limit));
++    };
++    return __ Word32BitwiseAnd(InBounds(src_memory, src_offset, size_op),
++                               InBounds(dst_memory, dst_offset, size_op));
++  }
++
++  void MemCopyBoundsCheck(const WasmMemory* dst_memory,
++                          const WasmMemory* src_memory, V<WordPtr> dst_offset,
++                          V<WordPtr> src_offset, V<WordPtr> size_op) {
++    __ TrapIfNot(
++        MemCopyInBounds(dst_memory, src_memory, dst_offset, src_offset, size_op),
++        TrapId::kTrapMemOutOfBounds);
+   }
+ 
+   void InlineMemCopy(const WasmMemory* dst_memory, const WasmMemory* src_memory,
+                      V<WordPtr> dst_offset, V<WordPtr> src_offset,
+                      V<WordPtr> size_op, int32_t bytes_to_copy) {
+     MemCopyBoundsCheck(dst_memory, src_memory, dst_offset, src_offset, size_op);
++    InlineMemCopyUnchecked(dst_memory, src_memory, dst_offset, src_offset,
++                           bytes_to_copy);
++  }
++
++  void InlineMemCopyUnchecked(const WasmMemory* dst_memory,
++                              const WasmMemory* src_memory,
++                              V<WordPtr> dst_offset, V<WordPtr> src_offset,
++                              int32_t bytes_to_copy) {
+     // We've performed the bounds check above.
+     constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
+ 
+@@ -4289,22 +4301,56 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> size_op =
+         MemoryAddressToUintPtrOrOOBTrap(min_address_type, size.op);
+ 
++    auto EmitSlowCopy = [&]() {
++      auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
++                     .Params(MachineType::Pointer(), MachineType::Uint32(),
++                             MachineType::Uint32(), MachineType::UintPtr(),
++                             MachineType::UintPtr(), MachineType::UintPtr());
++      // TODO(14616): Fix sharedness.
++      V<Word32> result =
++          CallC(&sig, ExternalReference::wasm_memory_copy(),
++                {__ BitcastHeapObjectToWordPtr(trusted_instance_data(false)),
++                 __ Word32Constant(imm.memory_dst.index),
++                 __ Word32Constant(imm.memory_src.index), dst_offset,
++                 src_offset, size_op});
++      __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
++      IF (UNLIKELY(__ Word32Equal(result, 2))) {
++        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(
++            decoder, {});
++      }
++    };
++    const bool any_memory64 =
++        dst_memory->is_memory64() || src_memory->is_memory64();
++
+     // If we're copying a small, constant, number of bytes then perform the
+     // copy inline instead of making a call. Only do this when unaligned
+     // accesses are supported and only when we have 64-bit support, otherwise
+-    // the register pressure will likely be too high.
++    // the register pressure will likely be too high. For memory64 (which may
++    // have a DAX window beyond MemSize == ram_limit), check MemSize first and
++    // fall back to wasm_memory_copy when outside the RAM prefix.
+ #ifdef V8_TARGET_ARCH_64_BIT
+     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
+     if ((v8_flags.wasm_bulkmem_inlining) &&
+-        !dst_memory->is_memory64() && !src_memory->is_memory64() &&
+         !__ generating_unreachable_operations()) {
+       static constexpr uint32_t kMaxInlineBytes = 112;
+       if (SupportedOperations::HasFullUnalignedSupport()) {
+         auto const_size =
+             __ output_graph().Get(size.op).template TryCast<ConstantOp>();
+         if (const_size && const_size->integral() <= kMaxInlineBytes) {
+-          InlineMemCopy(dst_memory, src_memory, dst_offset, src_offset, size_op,
+-                        static_cast<int32_t>(const_size->integral()));
++          int32_t bytes = static_cast<int32_t>(const_size->integral());
++          if (!any_memory64) {
++            InlineMemCopy(dst_memory, src_memory, dst_offset, src_offset,
++                          size_op, bytes);
++          } else {
++            V<Word32> in_ram = MemCopyInBounds(dst_memory, src_memory,
++                                               dst_offset, src_offset, size_op);
++            IF (LIKELY(in_ram)) {
++              InlineMemCopyUnchecked(dst_memory, src_memory, dst_offset,
++                                     src_offset, bytes);
++            } ELSE {
++              EmitSlowCopy();
++            }
++          }
+           return;
+         }
+       }
+@@ -4312,53 +4358,59 @@ class TurboshaftGraphBuildingInterface
+ #endif  // V8_TARGET_ARCH_64_BIT
+ 
+ #if V8_TARGET_ARCH_ARM64
+-    if (CpuFeatures::IsSupported(MOPS) && !dst_memory->is_memory64() &&
+-        !src_memory->is_memory64()) {
+-      MemCopyBoundsCheck(dst_memory, src_memory, dst_offset, src_offset,
+-                         size_op);
+-      // Calculate the effective addresses of src and dst.
+-      V<WordPtr> src_mem_start = MemStart(src_memory->index);
+-      V<WordPtr> dst_mem_start = MemStart(dst_memory->index);
+-      V<WordPtr> src_base = __ WordPtrAdd(src_mem_start, src_offset);
+-      V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
+-      __ MemoryCopy(dst_base, src_base, size_op);
++    if (CpuFeatures::IsSupported(MOPS)) {
++      if (!any_memory64) {
++        MemCopyBoundsCheck(dst_memory, src_memory, dst_offset, src_offset,
++                           size_op);
++        V<WordPtr> src_mem_start = MemStart(src_memory->index);
++        V<WordPtr> dst_mem_start = MemStart(dst_memory->index);
++        V<WordPtr> src_base = __ WordPtrAdd(src_mem_start, src_offset);
++        V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
++        __ MemoryCopy(dst_base, src_base, size_op);
++      } else {
++        V<Word32> in_ram = MemCopyInBounds(dst_memory, src_memory, dst_offset,
++                                           src_offset, size_op);
++        IF (LIKELY(in_ram)) {
++          V<WordPtr> src_mem_start = MemStart(src_memory->index);
++          V<WordPtr> dst_mem_start = MemStart(dst_memory->index);
++          V<WordPtr> src_base = __ WordPtrAdd(src_mem_start, src_offset);
++          V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
++          __ MemoryCopy(dst_base, src_base, size_op);
++        } ELSE {
++          EmitSlowCopy();
++        }
++      }
+       return;
+     }
+ #endif  // V8_TARGET_ARCH_ARM64
+ 
+-    auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
+-                   .Params(MachineType::Pointer(), MachineType::Uint32(),
+-                           MachineType::Uint32(), MachineType::UintPtr(),
+-                           MachineType::UintPtr(), MachineType::UintPtr());
+-    // TODO(14616): Fix sharedness.
+-    V<Word32> result =
+-        CallC(&sig, ExternalReference::wasm_memory_copy(),
+-              {__ BitcastHeapObjectToWordPtr(trusted_instance_data(false)),
+-               __ Word32Constant(imm.memory_dst.index),
+-               __ Word32Constant(imm.memory_src.index), dst_offset, src_offset,
+-               size_op});
+-    __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
+-    IF (UNLIKELY(__ Word32Equal(result, 2))) {
+-      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
+-                                                                       {});
+-    }
++    EmitSlowCopy();
+   }
+ 
+-  void MemFillBoundsCheck(const WasmMemory* memory, V<WordPtr> offset,
+-                          V<WordPtr> size_op) {
++  V<Word32> MemFillInBounds(const WasmMemory* memory, V<WordPtr> offset,
++                            V<WordPtr> size_op) {
+     // Bounds check the write to memory.
+     V<WordPtr> mem_size = MemSize(memory->index);
+     V<WordPtr> offset_limit = __ WordPtrSub(mem_size, size_op);
+-    __ TrapIfNot(
+-        __ Word32BitwiseAnd(__ UintPtrLessThanOrEqual(offset, offset_limit),
+-                            __ UintPtrLessThanOrEqual(size_op, mem_size)),
+-        TrapId::kTrapMemOutOfBounds);
++    return __ Word32BitwiseAnd(__ UintPtrLessThanOrEqual(offset, offset_limit),
++                               __ UintPtrLessThanOrEqual(size_op, mem_size));
++  }
++
++  void MemFillBoundsCheck(const WasmMemory* memory, V<WordPtr> offset,
++                          V<WordPtr> size_op) {
++    __ TrapIfNot(MemFillInBounds(memory, offset, size_op),
++                 TrapId::kTrapMemOutOfBounds);
+   }
+ 
+   void InlineMemFill(const WasmMemory* memory, V<WordPtr> offset,
+                      const V<Word32> value, V<WordPtr> size_op,
+                      int32_t bytes_to_copy) {
+     MemFillBoundsCheck(memory, offset, size_op);
++    InlineMemFillUnchecked(memory, offset, value, bytes_to_copy);
++  }
++
++  void InlineMemFillUnchecked(const WasmMemory* memory, V<WordPtr> offset,
++                              const V<Word32> value, int32_t bytes_to_copy) {
+     // We've performed the bounds check above.
+     constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
+ 
+@@ -4420,48 +4472,71 @@ class TurboshaftGraphBuildingInterface
+         MemoryAddressToUintPtrOrOOBTrap(address_type, dst.op);
+     V<WordPtr> size_op = MemoryAddressToUintPtrOrOOBTrap(address_type, size.op);
+ 
++    auto EmitSlowFill = [&]() {
++      auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
++                     .Params(MachineType::Pointer(), MachineType::Uint32(),
++                             MachineType::UintPtr(), MachineType::Uint8(),
++                             MachineType::UintPtr());
++      // TODO(14616): Fix sharedness.
++      V<Word32> result =
++          CallC(&sig, ExternalReference::wasm_memory_fill(),
++                {__ BitcastHeapObjectToWordPtr(trusted_instance_data(false)),
++                 __ Word32Constant(imm.index), dst_offset, value.op, size_op});
++
++      __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
++      IF (UNLIKELY(__ Word32Equal(result, 2))) {
++        CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(
++            decoder, {});
++      }
++    };
++
+     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
+-    if ((v8_flags.wasm_bulkmem_inlining) && !imm.memory->is_memory64() &&
++    if ((v8_flags.wasm_bulkmem_inlining) &&
+         !__ generating_unreachable_operations()) {
+       static constexpr uint32_t kMaxInlineBytes = 144;
+       if (SupportedOperations::HasFullUnalignedSupport()) {
+         auto const_size =
+             __ output_graph().Get(size.op).template TryCast<ConstantOp>();
+         if (const_size && const_size->integral() <= kMaxInlineBytes) {
+-          InlineMemFill(imm.memory, dst_offset, value.op, size_op,
+-                        static_cast<int32_t>(const_size->integral()));
++          int32_t bytes = static_cast<int32_t>(const_size->integral());
++          if (!imm.memory->is_memory64()) {
++            InlineMemFill(imm.memory, dst_offset, value.op, size_op, bytes);
++          } else {
++            V<Word32> in_ram = MemFillInBounds(imm.memory, dst_offset, size_op);
++            IF (LIKELY(in_ram)) {
++              InlineMemFillUnchecked(imm.memory, dst_offset, value.op, bytes);
++            } ELSE {
++              EmitSlowFill();
++            }
++          }
+           return;
+         }
+       }
+     }
+ 
+ #if V8_TARGET_ARCH_ARM64
+-    if (CpuFeatures::IsSupported(MOPS) && !imm.memory->is_memory64()) {
++    if (CpuFeatures::IsSupported(MOPS)) {
+       const WasmMemory* memory = imm.memory;
+-      MemFillBoundsCheck(memory, dst_offset, size_op);
+-      // Calculate the effective address of dst.
+-      V<WordPtr> dst_mem_start = MemStart(memory->index);
+-      V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
+-      __ MemoryFill(dst_base, value.op, size_op);
++      if (!memory->is_memory64()) {
++        MemFillBoundsCheck(memory, dst_offset, size_op);
++        V<WordPtr> dst_mem_start = MemStart(memory->index);
++        V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
++        __ MemoryFill(dst_base, value.op, size_op);
++      } else {
++        V<Word32> in_ram = MemFillInBounds(memory, dst_offset, size_op);
++        IF (LIKELY(in_ram)) {
++          V<WordPtr> dst_mem_start = MemStart(memory->index);
++          V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
++          __ MemoryFill(dst_base, value.op, size_op);
++        } ELSE {
++          EmitSlowFill();
++        }
++      }
+       return;
+     }
+ #endif  // V8_TARGET_ARCH_ARM64
+ 
+-    auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
+-                   .Params(MachineType::Pointer(), MachineType::Uint32(),
+-                           MachineType::UintPtr(), MachineType::Uint8(),
+-                           MachineType::UintPtr());
+-    // TODO(14616): Fix sharedness.
+-    V<Word32> result =
+-        CallC(&sig, ExternalReference::wasm_memory_fill(),
+-              {__ BitcastHeapObjectToWordPtr(trusted_instance_data(false)),
+-               __ Word32Constant(imm.index), dst_offset, value.op, size_op});
+-
+-    __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
+-    IF (UNLIKELY(__ Word32Equal(result, 2))) {
+-      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
+-                                                                       {});
+-    }
++    EmitSlowFill();
+   }
+ 
+   void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
+@@ -7707,8 +7782,8 @@ class TurboshaftGraphBuildingInterface
+                 : compiler::turboshaft::SelectOp::Implementation::kBranch);
+       }
+       uint32_t size_and_flags =
+-          (static_cast<uint32_t>(repr.SizeInBytes()) << 1) |
+-          (is_write ? 1u : 0u);
++          (static_cast<uint32_t>(repr.SizeInBytes()) << 2) |
++          (memory->is_shared ? 2u : 0u) | (is_write ? 1u : 0u);
+       __ WasmDaxBoundsCheck(converted_index, effective_size, memory->index,
+                             offset, size_and_flags);
+       return {converted_index,
+diff --git a/deps/v8/src/wasm/wasm-external-refs.cc b/deps/v8/src/wasm/wasm-external-refs.cc
+index 6036493d..e9de5519 100644
+--- a/deps/v8/src/wasm/wasm-external-refs.cc
++++ b/deps/v8/src/wasm/wasm-external-refs.cc
+@@ -828,7 +828,7 @@ int32_t dax_check_wrapper(Address trusted_data_addr, uint32_t mem_index,
+                              static_cast<uint64_t>(offset), &eff_addr)) {
+     return kDaxFastOob;
+   }
+-  uint32_t access_size = size_and_flags >> 1;
++  uint32_t access_size = size_and_flags >> 2;
+   bool is_write = (size_and_flags & 1u) != 0;
+   int32_t rc = CheckDaxRangeFast(dax, eff_addr, access_size, is_write);
+   if (rc == kDaxFastNeedJs) {
