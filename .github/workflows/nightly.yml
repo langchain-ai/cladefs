@@ -153,7 +153,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
+      # With vendor/firecracker: crates/cladefs builds its seccompiler, a path dependency.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
@@ -185,7 +188,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
+      # With vendor/firecracker: crates/cladefs builds its seccompiler, a path dependency.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
