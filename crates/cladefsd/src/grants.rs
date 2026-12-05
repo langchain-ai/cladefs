@@ -22,14 +22,17 @@ const GRANT_SPAWNING: u8 = 0;
 const GRANT_LIVE: u8 = 1;
 const GRANT_REVOKED: u8 = 2;
 
-/// Exclusive `.{name}.lock` holder for a granted tenant socket (board 15892).
+/// Exclusive `.{name}.lock` holder for a granted tenant socket (board 15892, review 566 #3642).
 ///
-/// On drop (strictly after `listener` is closed by `serve_tenant_owned`), unlinks `path` iff
-/// spawn failed or the grant was explicitly revoked (NEVER on daemon drain), explicitly closes
-/// `lock` to release `flock(LOCK_EX)`, and then signals `released` so `revoke()` returns only
-/// once an immediate re-grant can safely re-acquire `.lock`.
+/// On drop (strictly after `listener` is closed by `serve_tenant_owned`), when spawn failed or
+/// the grant was explicitly revoked (NEVER on daemon drain), removes `path`, `pin_path`, AND
+/// `lock_dir` while holding `flock(LOCK_EX)` so revocation retains zero inodes, then explicitly
+/// closes `lock` and wakes `released` so `revoke()` returns only once an immediate re-grant can
+/// safely re-acquire `.lock`.
 struct GrantSocketLock {
     path: PathBuf,
+    lock_dir: PathBuf,
+    pin_path: PathBuf,
     lifecycle: Arc<AtomicU8>,
     lock: Option<std::fs::File>,
     released: Arc<(Mutex<bool>, Condvar)>,
@@ -37,11 +40,22 @@ struct GrantSocketLock {
 
 impl Drop for GrantSocketLock {
     fn drop(&mut self) {
-        if self.lifecycle.load(Ordering::Acquire) != GRANT_LIVE
-            && let Err(err) = std::fs::remove_file(&self.path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("cladefsd: removing {}: {err}", self.path.display());
+        if self.lifecycle.load(Ordering::Acquire) != GRANT_LIVE {
+            if let Err(err) = std::fs::remove_file(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("cladefsd: removing {}: {err}", self.path.display());
+            }
+            if let Err(err) = std::fs::remove_file(&self.pin_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("cladefsd: removing {}: {err}", self.pin_path.display());
+            }
+            if let Err(err) = std::fs::remove_dir(&self.lock_dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("cladefsd: removing {}: {err}", self.lock_dir.display());
+            }
         }
         // Release `flock(LOCK_EX)` BEFORE waking `revoke()` so an immediate re-grant never races.
         drop(self.lock.take());
@@ -141,8 +155,10 @@ impl Grants {
         let released = Arc::new((Mutex::new(false), Condvar::new()));
         let socket_lock = GrantSocketLock {
             path: socket.clone(),
+            lock_dir: owned.lock_dir,
+            pin_path: owned.pin_path,
             lifecycle: Arc::clone(&lifecycle),
-            lock: Some(owned._lock),
+            lock: Some(owned.lock),
             released: Arc::clone(&released),
         };
         let listener = owned.listener;
@@ -394,11 +410,41 @@ mod tests {
             "reclaimed tenant socket must accept connections"
         );
 
-        // Explicit revoke followed immediately by re-grant on `d2` succeeds cleanly.
+        // Explicit revoke followed immediately by re-grant on `d2` succeeds cleanly AND leaves
+        // zero leftover `.lock` / `pin` inodes in `socks` once revoked (review 566 #3642).
         g2.revoke(11).unwrap();
         assert!(!reclaimed.exists(), "revoke must unlink the tenant socket");
         let regranted = g2.grant_many(11, std::slice::from_ref(&tdir), (None, None)).unwrap();
         assert!(std::os::unix::net::UnixStream::connect(&regranted).is_ok());
         g2.revoke(11).unwrap();
+        drop(_foreign);
+        std::fs::remove_file(&foreign_path).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&socks).unwrap().count(),
+            0,
+            "revoking grants must reclaim all sidecar .lock directories and pin inodes"
+        );
+
+        // Review 566 #3641: upgrading past a dead pre-lock legacy tenant socket (left behind when
+        // an older daemon drained/exited without creating `.lock/pin`) must succeed cleanly while
+        // still refusing a regular file at the socket path.
+        let legacy_path = socks.join(socket_name(13));
+        {
+            let _legacy_listener = std::os::unix::net::UnixListener::bind(&legacy_path).unwrap();
+        } // Listener closed -> ECONNREFUSED, socket file left on disk with no `.lock`.
+        assert!(legacy_path.exists());
+        let upgraded = g2.grant_many(13, std::slice::from_ref(&tdir), (None, None)).unwrap();
+        assert_eq!(upgraded, legacy_path);
+        assert!(std::os::unix::net::UnixStream::connect(&upgraded).is_ok());
+        g2.revoke(13).unwrap();
+        assert_eq!(std::fs::read_dir(&socks).unwrap().count(), 0);
+
+        let reg_path = socks.join(socket_name(14));
+        std::fs::write(&reg_path, b"not a socket").unwrap();
+        assert_eq!(
+            g2.grant_many(14, std::slice::from_ref(&tdir), (None, None)),
+            Err(Errno::EEXIST)
+        );
+        assert_eq!(std::fs::read(&reg_path).unwrap(), b"not a socket");
     }
 }

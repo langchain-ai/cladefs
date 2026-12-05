@@ -197,8 +197,16 @@ impl ObjectStore for Objects {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !options.head && matches!(self.act(Op::Get, location), Some(Act::Fail)) {
-            return Err(Self::failure());
+        if !options.head {
+            match self.act(Op::Get, location) {
+                Some(Act::Fail) => return Err(Self::failure()),
+                Some(Act::Refuse) => return Err(Self::refusal()),
+                Some(Act::Hold(gate, held)) => {
+                    held.notify_one();
+                    gate.acquire().await.unwrap().forget();
+                }
+                _ => {}
+            }
         }
         // A range of no bytes refused, as S3 refuses it (416), and as a bucket out of reach fails.
         if matches!(options.range, Some(GetRange::Suffix(0))) {
@@ -2571,6 +2579,7 @@ async fn reconnect_after_multi_day_gap_catches_up_missed_days() {
     let day1_ms: u64 =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
             as u64;
+    let d0_str = format::date(day1_ms - day_ms);
     let d1_str = format::date(day1_ms);
     let day2_str = format::date(day1_ms + day_ms);
     let day5_ms = day1_ms + 4 * day_ms;
@@ -2617,7 +2626,17 @@ async fn reconnect_after_multi_day_gap_catches_up_missed_days() {
     let u_pack_key = format!("_cas/packs/{day2_str}/{:032x}.pack", 4u64);
     cluster.raw.put(&u_pack_key, u_pack_bytes.into(), PutMode::Create).await.unwrap();
 
-    // Advance reader's clock to Day 5 and verify BOTH Day 2 blobs are discovered!
+    // Review 566 #3638: also upload a LATE previous-day (`d0_str`, Day 0) unlisted pack AFTER
+    // Day 1 bootstrap completed (modeling a writer uploading a Sunday-dated pack on Monday after
+    // Monday's refresh, without writing a manifest because `is_recent_day(Monday, Sunday)` is
+    // true). On Day 5, catch-up must include `d0_str` too!
+    let day0_late_unlisted = noise(285, 1024);
+    let (d0_pack_bytes, _) = encode_single_blob_pack(&day0_late_unlisted);
+    let d0_pack_key = format!("_cas/packs/{d0_str}/{:032x}.pack", 5u64);
+    cluster.raw.put(&d0_pack_key, d0_pack_bytes.into(), PutMode::Create).await.unwrap();
+
+    // Advance reader's clock to Day 5 and verify ALL missed blobs (Day 0 late, Day 2 manifested,
+    // Day 2 unlisted) are discovered!
     reader.cas.test_now_ms.store(day5_ms, Ordering::Release);
     assert_eq!(
         reader.get(&day2_manifested).await.as_deref(),
@@ -2628,6 +2647,11 @@ async fn reconnect_after_multi_day_gap_catches_up_missed_days() {
         reader.get(&day2_unlisted).await.as_deref(),
         Ok(&day2_unlisted[..]),
         "unlisted-pack Day 2 blob must be caught up after multi-day disconnect"
+    );
+    assert_eq!(
+        reader.get(&day0_late_unlisted).await.as_deref(),
+        Ok(&day0_late_unlisted[..]),
+        "late previous-day unlisted pack uploaded after Day 1 bootstrap must be caught up (#3638)"
     );
 }
 
@@ -2761,6 +2785,196 @@ async fn evicted_pack_recovery_reaches_257th_unlisted_pack_on_retry() {
         recovered.as_deref(),
         Some(&target_blob[..]),
         "Phase 2 pack recovery must reach the 257th unlisted pack on retry"
+    );
+
+    // Review 566 #3637: a legal batch of 1,025 digests all residing in the 257th unlisted pack
+    // (exceeding the old 1,024-entry progress cap) must NOT restart from pack 0 on retry — it
+    // advances through pack 256 and resolves every digest within 2 attempts!
+    let mut big_records = Vec::with_capacity(1_025);
+    let mut big_digests = Vec::with_capacity(1_025);
+    let mut big_pack_bytes = Vec::new();
+    let mut big_entries = Vec::with_capacity(1_025);
+    for k in 0..1_025u64 {
+        let payload = format!("batch-1025-item-{k:04}").into_bytes();
+        let d = digest(&payload);
+        let rec = format::Record::of(d.sha, &payload, 0);
+        let stored = rec.stored_at(big_pack_bytes.len() as u64);
+        big_pack_bytes.extend_from_slice(&rec.encode());
+        big_entries.push((d.sha, stored));
+        big_records.push(payload);
+        big_digests.push(d);
+    }
+    let big_records_end = big_pack_bytes.len() as u64;
+    let big_table = Table { entries: big_entries };
+    big_pack_bytes.extend_from_slice(&big_table.encode(big_records_end));
+    let big_pack_key = format!("_cas/packs/{day}/{:032x}.pack", 257u64);
+    cluster.raw.put(&big_pack_key, big_pack_bytes.into(), PutMode::Create).await.unwrap();
+
+    let reader_big = cluster.node(
+        "reader_big",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader_big.cas.indexed().await;
+    reader_big.put(&[&noise(9998, 64)]).await;
+    let mut batch_found = false;
+    for _ in 0..2 {
+        match reader_big.cas.find_missing(&big_digests, true).await {
+            Ok(missing) => {
+                assert!(missing.is_empty(), "all 1,025 digests must be found: {missing:?}");
+                batch_found = true;
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}"),
+        }
+    }
+    assert!(batch_found, "1,025-digest batch in 258th unlisted pack must complete within 2 calls");
+}
+
+/// Review 566 #3639 & #3640:
+/// - Pre-registering `wanted` in `evicted_progress` before Phase 1/2 means a concurrent
+///   `remote::learn` behind the scan cursor during the FIRST scan still delivers the coordinate
+///   to the caller even when `index_entries = 1` evicts it before the scan completes.
+/// - On a slow multi-batch page where batch 1 completes cleanly and batch 2 hits the scan
+///   deadline (`Unread::TimedOut`), batch 1's continuation is preserved so retry 2 resumes at
+///   batch 2 and recovers the blob in the last pack on the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_scan_captures_concurrent_discovery_and_advances_across_slow_page_batches() {
+    let cluster = Cluster::new();
+    let day = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+
+    // 1. Slow multi-batch page (#3640): 33 unlisted packs (3 batches: 1..=16, 17..=32, 33) in one
+    //    128-key page. Hold pack #17 (first pack of batch 2) past the short 120ms deadline so
+    //    batch 1 completes cleanly and batch 2 times out (`Unread::TimedOut`) before batch 3
+    //    starts. Retry 2 (unblocked) must resume strictly after pack #16 (skipping batch 1) and
+    //    reach batch 3 to find `last_blob` in pack #33!
+    let mut last_blob = Vec::new();
+    for i in 0..33u64 {
+        let blob = noise(3000 + i, 64);
+        let (pack_bytes, _) = encode_single_blob_pack(&blob);
+        let pack_key = format!("_cas/packs/{day}/{:032x}.pack", i + 1);
+        cluster.raw.put(&pack_key, pack_bytes.into(), PutMode::Create).await.unwrap();
+        if i == 32 {
+            last_blob = blob;
+        }
+    }
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(3999, 64)]).await;
+    assert!(reader.entry(&last_blob).is_none());
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let pack16_key = format!("_cas/packs/{day}/{:032x}.pack", 17u64);
+    cluster.objects.rule(Op::Get, &pack16_key, 1, Act::Hold(Arc::clone(&gate), Arc::clone(&held)));
+    let wanted = HashSet::from([digest(&last_blob)]);
+    let empty_exclude = HashSet::new();
+    let slow_budget = remote::EvictedBudget {
+        deadline: Duration::from_millis(120),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 16,
+        max_packs: 128,
+        max_seen_packs: 128,
+    };
+    let (found1, err1) =
+        remote::lookup_evicted_with_budget(&reader.cas, &wanted, &empty_exclude, slow_budget).await;
+    assert!(found1.is_empty());
+    assert!(err1.is_some(), "timed-out batch 2 must return budget error");
+    // Release the held background get future cleanly.
+    gate.add_permits(1);
+
+    // Retry 2: install a Fail rule on pack #1 (in batch 1!) to PROVE retry 2 resumed after batch
+    // 1 and never re-read batch 1, then verify `last_blob` in pack #31 is found!
+    let pack1_key = format!("_cas/packs/{day}/{:032x}.pack", 1u64);
+    cluster.objects.rule(Op::Get, &pack1_key, 4, Act::Refuse);
+    let fast_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 16,
+        max_packs: 128,
+        max_seen_packs: 128,
+    };
+    let (found2, err2) =
+        remote::lookup_evicted_with_budget(&reader.cas, &wanted, &empty_exclude, fast_budget).await;
+    assert!(err2.is_none(), "retry 2 must skip batch 1 and succeed: {err2:?}");
+    assert!(
+        found2.contains_key(&digest(&last_blob)),
+        "retry 2 must resume at batch 2 and find pack #31"
+    );
+    cluster.objects.clear();
+
+    // 2. Concurrent discovery behind the cursor during the FIRST scan (#3639):
+    //    Pause `lookup_evicted` on pack #17 while `refresh_packs()` learns a brand-new pack at key
+    //    `0000...0000.pack` (strictly BEFORE pack #17!) containing `late_blob` + a second blob
+    //    that evicts `late_blob` from `reader`'s 1-entry index. Even though the scan cursor is
+    //    already past `0000...0000.pack`, pre-registration captures `late_blob` on the first scan!
+    let late_blob = noise(4001, 64);
+    let evictor_blob = noise(4002, 64);
+    let late_digest = digest(&late_blob);
+    let gate2 = Arc::new(tokio::sync::Semaphore::new(0));
+    let held2 = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Get,
+        &pack16_key,
+        1,
+        Act::Hold(Arc::clone(&gate2), Arc::clone(&held2)),
+    );
+    let cas_scan = Arc::clone(&reader.cas);
+    let scan_task = tokio::spawn(async move {
+        let w = HashSet::from([late_digest]);
+        let ex = HashSet::new();
+        remote::lookup_evicted_with_budget(&cas_scan, &w, &ex, fast_budget).await
+    });
+    tokio::time::timeout(PATIENCE, held2.notified()).await.unwrap();
+
+    // Now publish `0000...0000.pack` containing `[late_blob, evictor_blob]` behind the cursor and
+    // run `refresh_packs()` so `remote::learn` ingests both (evicting `late_blob` from the 1-entry
+    // index!) while `scan_task` is paused at pack #17.
+    let mut behind_bytes = Vec::new();
+    let rec1 = format::Record::of(late_digest.sha, &late_blob, 0);
+    let s1 = rec1.stored_at(0);
+    behind_bytes.extend_from_slice(&rec1.encode());
+    let rec2 = format::Record::of(format::sha256(&evictor_blob), &evictor_blob, 0);
+    let s2 = rec2.stored_at(behind_bytes.len() as u64);
+    behind_bytes.extend_from_slice(&rec2.encode());
+    let behind_end = behind_bytes.len() as u64;
+    let behind_table = Table { entries: vec![(late_digest.sha, s1), (rec2.sha, s2)] };
+    behind_bytes.extend_from_slice(&behind_table.encode(behind_end));
+    let behind_key = format!("_cas/packs/{day}/{:032x}.pack", 0u64);
+    cluster.raw.put(&behind_key, behind_bytes.into(), PutMode::Create).await.unwrap();
+    reader.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        reader.entry(&late_blob).is_none(),
+        "evictor_blob in the same pack must evict late_blob from 1-entry index"
+    );
+
+    gate2.add_permits(1);
+    let (found_conc, err_conc) = tokio::time::timeout(PATIENCE, scan_task).await.unwrap().unwrap();
+    assert!(err_conc.is_none(), "concurrent discovery capture must succeed: {err_conc:?}");
+    assert!(
+        found_conc.contains_key(&late_digest),
+        "first scan must harvest concurrently discovered coordinate behind its cursor (#3639)"
     );
 }
 
