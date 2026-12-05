@@ -439,6 +439,8 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         Error::Formatted(_) => Some(Errno::EEXIST),
         Error::NotRoot(_) => Some(Errno::EINVAL),
         Error::NoNumbers => Some(Errno::ENOSPC),
+        // cladefs: a bucket to add whose gates are ahead of the root's (board 16149).
+        Error::AheadOfRoot { .. } => Some(Errno::EINVAL),
         // cladefs: a bucket no registry records, or one other than the registry says (TASK-633.3).
         Error::NoBucket(_) => Some(Errno::ENOENT),
         Error::Mismatched { .. } => Some(Errno::ESTALE),

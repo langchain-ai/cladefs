@@ -698,6 +698,12 @@ impl Daemon {
         crate::storage::use_bucket_on(self, bucket);
     }
 
+    /// Its home bucket, once its boot opened it (`madsim`'s checks of what a boot left there).
+    #[cfg(any(test, madsim))]
+    pub fn home_bucket(&self) -> Option<Arc<RoutedBucket>> {
+        self.bucket.get().cloned()
+    }
+
     /// Opens and append-probes `daemon`'s fast WAL bucket from a TOML `[fast_wal]` section.
     pub async fn open_fast_wal(
         &self,

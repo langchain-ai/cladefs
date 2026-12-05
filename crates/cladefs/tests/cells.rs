@@ -119,7 +119,7 @@ fn read(client: &CellClient, extent: ExtentId, len: usize) -> Vec<u8> {
 /// A prefix of this test's own in the S3 bucket `CLADEFS_S3_URL` names, and its URL: an empty
 /// bucket, as the file twins' tempdirs are, which a new deployment formats at the current gates.
 /// The bucket runs share holds other tests' objects, and a non-empty bucket without `formats` is
-/// a pre-ratchet one, pinned to the oldest storage gate (bucket_cell::gates::load_for_host), whose
+/// a pre-ratchet one, pinned to the oldest storage gate (bucket_cell::gates::format_for_host), whose
 /// disk cells are refused (board 16092). Each such URL is appended to the file
 /// `CLADEFS_S3_URLS` names, if it names one, for scripts/test-rustfs.sh's collector to visit.
 fn s3_url() -> String {

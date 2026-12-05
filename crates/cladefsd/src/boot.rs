@@ -239,62 +239,54 @@ pub(super) async fn boot_embedded(
     Ok(())
 }
 
-/// Loads and validates the home bucket's `formats` ratchet (doc-28) and returns its `buckets`
-/// registry entry (if formatted and recorded) so boot can enforce its pinned KMS (board 15645).
+/// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
+/// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) so
+/// boot can enforce its pinned KMS (board 15645).
 async fn load_home_bucket_metadata(
     daemon: &Arc<Daemon>,
 ) -> anyhow::Result<Option<bucket_cell::identity::Entry>> {
     let home_bucket = crate::storage::daemon_bucket_on(daemon)
         .map_err(|errno| anyhow::anyhow!("opening home bucket for format gates: {errno}"))?;
-    let has_formats = match bucket_cell::gates::load_for_host(
+    let found = bucket_cell::gates::format_for_host(
         &*home_bucket.own(),
         daemon.host.bucket_host().ratchet(),
     )
     .await
-    {
-        Ok(Some(gates)) => {
-            // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
-            // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
-            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
-                bucket_ratchet.load(gates)?;
-            }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
-                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
-            }
-            log::info!(
-                "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
-                gates.storage,
-                gates.removed_fxfs
-            );
-            true
-        }
-        Ok(None) => {
-            let gates = daemon.host.bucket_host().ratchet().snapshot();
-            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
-                bucket_ratchet.load(gates)?;
-            }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
-                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
-            }
-            if gates.storage < formats::gates::CURRENT_STORAGE {
-                log::warn!(
-                    "cladefsd: home bucket has no `formats` object; pinning format gates to \
-                     pre-ratchet defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` \
-                     once all nodes are upgraded",
-                    gates.storage,
-                    gates.removed_fxfs
-                );
-            }
-            false
-        }
-        Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
-    };
+    .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+    let gates = daemon.host.bucket_host().ratchet().snapshot();
+    // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
+    // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
+    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
+    if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
+        bucket_ratchet.load(gates)?;
+    }
+    if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
+        cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+    }
+    if found.is_some() {
+        log::info!(
+            "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
+            gates.storage,
+            gates.removed_fxfs
+        );
+    } else {
+        log::warn!(
+            "cladefsd: home bucket has no `formats` object; pinning format gates to pre-ratchet \
+             defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` once all nodes are \
+             upgraded",
+            gates.storage,
+            gates.removed_fxfs
+        );
+    }
+    let has_formats = found.is_some();
 
     // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
     // review 424 #2634): once an identity object exists, require a matching registry entry (both
-    // number and random ID) rather than silently treating incomplete metadata as unformatted.
+    // number and random ID) rather than silently treating incomplete metadata as unformatted. This
+    // build's formatting writes the registry before the identity (`identity::format`, board
+    // 16149), so neither a crash nor a host formatting beside this boot leaves a root's identity
+    // without its registry: only a formatting by an older build cut short does, which
+    // `cladefsctl format-bucket` finishes with the KMS pin its operator gives it.
     let identity = bucket_cell::identity::get(&*home_bucket.own())
         .await
         .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
@@ -307,7 +299,8 @@ async fn load_home_bucket_metadata(
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
-                 refusing to boot with incomplete cluster metadata",
+                 refusing to boot with incomplete cluster metadata; run `cladefsctl format-bucket` \
+                 to finish its formatting",
                 identity.number,
                 identity.id
             )

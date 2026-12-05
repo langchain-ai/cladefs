@@ -22,6 +22,44 @@ async fn has_objects(bucket: &impl Bucket) -> Result<bool, Error> {
     Ok(!listed.objects.is_empty() || !listed.prefixes.is_empty())
 }
 
+/// What a bucket's [`layout::FORMATS`] says, as a host finds it.
+enum Found {
+    /// Its gates.
+    Gates(Gates),
+    /// None, in a bucket holding objects: one a build from before the ratchet wrote, which wrote
+    /// no `formats`.
+    PreRatchet,
+    /// None, in an empty bucket.
+    Empty,
+}
+
+/// The most [`found`]'s BUGGIFY site holds its listing back.
+#[cfg(feature = "full")]
+const FOUND_HOLD: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What `bucket`'s [`layout::FORMATS`] says. This build writes `formats` before any other object
+/// of a bucket (a daemon's boot, [`ensure_formatted`], [`spread`]), so an object listed beside no
+/// `formats` is a pre-ratchet build's, unless it is a formatting's that landed between the read
+/// and the listing: `formats` is read again once the listing shows objects, so that one host
+/// formatting a bucket never makes another booting beside it take the bucket for pre-ratchet
+/// (board 16149).
+async fn found(bucket: &impl Bucket) -> Result<Found, Error> {
+    if let Some(gates) = get(bucket).await? {
+        return Ok(Found::Gates(gates));
+    }
+    // cladefs: BUGGIFY (board 16149): the listing made long after the read, as a slow network or a
+    // paused process makes it, so that another host's formatting, and its first objects, land
+    // between them.
+    #[cfg(feature = "full")]
+    if crate::buggify!(0.3) {
+        crate::buggify::hold(FOUND_HOLD).await;
+    }
+    if !has_objects(bucket).await? {
+        return Ok(Found::Empty);
+    }
+    Ok(get(bucket).await?.map_or(Found::PreRatchet, Found::Gates))
+}
+
 fn pre_ratchet_gates() -> Gates {
     Gates {
         storage: formats::gates::OLDEST_STORAGE,
@@ -48,22 +86,25 @@ async fn get_versioned(bucket: &impl Bucket) -> Result<Option<(Gates, Version)>,
 /// silently ratchet an existing bucket forward without operator action (board 15127, review 243
 /// finding 1267). Validates and returns the resulting [`Gates`].
 pub async fn ensure_formatted(bucket: &impl Bucket) -> Result<Gates, Error> {
-    if let Some(found) = get(bucket).await? {
-        found.validate()?;
-        return Ok(found);
-    }
-    if has_objects(bucket).await? {
-        return Ok(pre_ratchet_gates());
-    }
-    let initial = Gates::current();
-    match bucket::create(bucket, layout::FORMATS, initial.encode()).await? {
-        Created::Created(_) => Ok(initial),
-        Created::Exists(object) => {
-            let found = Gates::decode(&object.bytes)?;
-            found.validate()?;
-            Ok(found)
+    Ok(formatted(bucket).await?.unwrap_or_else(pre_ratchet_gates))
+}
+
+/// [`ensure_formatted`]: the gates `bucket`'s `formats` holds, made if it was empty, validated;
+/// `None` if it is a pre-ratchet bucket, whose `formats` it leaves unwritten.
+async fn formatted(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
+    let gates = match found(bucket).await? {
+        Found::Gates(gates) => gates,
+        Found::PreRatchet => return Ok(None),
+        Found::Empty => {
+            let initial = Gates::current();
+            match bucket::create(bucket, layout::FORMATS, initial.encode()).await? {
+                Created::Created(_) => initial,
+                Created::Exists(object) => Gates::decode(&object.bytes)?,
+            }
         }
-    }
+    };
+    gates.validate()?;
+    Ok(Some(gates))
 }
 
 /// Monotonically copies `gates` to `bucket`'s root unless `bucket` already holds versions at or
@@ -113,8 +154,12 @@ pub async fn ratchet(
                 }
             }
             None => {
-                let base =
-                    if has_objects(bucket).await? { pre_ratchet_gates() } else { Gates::current() };
+                let base = match found(bucket).await? {
+                    // Another's, first: ratcheted from it.
+                    Found::Gates(_) => continue,
+                    Found::PreRatchet => pre_ratchet_gates(),
+                    Found::Empty => Gates::current(),
+                };
                 let (next, _) = base.ratchet(storage, removed_fxfs)?;
                 match bucket::create(bucket, layout::FORMATS, next.encode()).await? {
                     Created::Created(_) => return Ok((next, true)),
@@ -125,8 +170,8 @@ pub async fn ratchet(
     }
 }
 
-/// Loads [`layout::FORMATS`] from the host's home `bucket` at startup and installs it into
-/// `ratchet`.
+/// Loads [`layout::FORMATS`] from `bucket` and installs it into `ratchet`, for a tool that reads
+/// a bucket without formatting it (the collector, a standalone shred).
 ///
 /// - If `formats` exists: validates it against this build (failing hard if either knob was
 ///   ratcheted past what this build supports) and loads it into `ratchet`.
@@ -138,14 +183,32 @@ pub async fn load_for_host(
     bucket: &impl Bucket,
     ratchet: &Ratchet,
 ) -> Result<Option<Gates>, Error> {
-    if let Some(gates) = get(bucket).await? {
-        ratchet.load(gates)?;
-        return Ok(Some(gates));
+    match found(bucket).await? {
+        Found::Gates(gates) => {
+            ratchet.load(gates)?;
+            Ok(Some(gates))
+        }
+        Found::PreRatchet => {
+            ratchet.load(pre_ratchet_gates())?;
+            Ok(None)
+        }
+        Found::Empty => Ok(None),
     }
-    if has_objects(bucket).await? {
-        ratchet.load(pre_ratchet_gates())?;
-    }
-    Ok(None)
+}
+
+/// Formats a daemon's home `bucket`'s [`layout::FORMATS`] at its boot, as [`ensure_formatted`]
+/// does, before the daemon writes anything else to it, and installs it into `ratchet`: its gates,
+/// or `None` for a pre-ratchet bucket, `ratchet` pinned to the oldest. A daemon booting on an empty
+/// bucket that left it unformatted would make it non-empty with its first object of any other
+/// kind, and every host booting after it, and every formatting, would take it for pre-ratchet,
+/// refusing disk cells for good (board 16149).
+pub async fn format_for_host(
+    bucket: &impl Bucket,
+    ratchet: &Ratchet,
+) -> Result<Option<Gates>, Error> {
+    let gates = formatted(bucket).await?;
+    ratchet.load(gates.unwrap_or_else(pre_ratchet_gates))?;
+    Ok(gates)
 }
 
 /// Single-shot version of [`load_for_host`] for reaching another bucket in a multi-bucket
@@ -157,21 +220,9 @@ pub(crate) async fn load_once_for_host(
     bucket: &impl Bucket,
     ratchet: &Ratchet,
 ) -> Result<Option<Gates>, Error> {
-    match bucket.get(layout::FORMATS).await {
-        Ok(object) => {
-            let gates = Gates::decode(&object.bytes)?;
-            ratchet.load(gates)?;
-            Ok(Some(gates))
-        }
-        Err(bucket::Error::NotFound) => {
-            ratchet.load(pre_ratchet_gates())?;
-            Ok(None)
-        }
-        Err(bucket::Error::Refused(refusal)) => {
-            Err(bucket::Refused { key: layout::FORMATS.to_owned(), refusal }.into())
-        }
-        Err(err) => Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
-    }
+    let gates = get_once(bucket).await?;
+    ratchet.load(gates.unwrap_or_else(pre_ratchet_gates))?;
+    Ok(gates)
 }
 
 /// Single-shot version of [`load_for_host`] for URL-opened buckets (`host_cell::bucket_on`,
@@ -183,36 +234,43 @@ pub async fn load_once_or_empty(
     bucket: &impl Bucket,
     ratchet: &Ratchet,
 ) -> Result<Option<Gates>, Error> {
-    match bucket.get(layout::FORMATS).await {
-        Ok(object) => {
-            let gates = Gates::decode(&object.bytes)?;
-            ratchet.load(gates)?;
-            Ok(Some(gates))
-        }
-        Err(bucket::Error::NotFound) => {
-            let mut after: Option<String> = None;
-            loop {
-                let page = bucket::Page { after: after.as_deref(), max: 1 };
-                match bucket.list_delimited("", page).await {
-                    Ok(listed) => {
-                        if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
-                            ratchet.load(pre_ratchet_gates())?;
-                            return Ok(None);
-                        }
-                        match listed.next {
-                            Some(next) => after = Some(next),
-                            None => return Ok(None),
-                        }
-                    }
-                    Err(bucket::Error::Refused(refusal)) => {
-                        return Err(bucket::Refused { key: String::new(), refusal }.into());
-                    }
-                    Err(err) => {
-                        return Err(Error::Read(format!("listing bucket for format gates: {err}")));
-                    }
+    if let Some(gates) = get_once(bucket).await? {
+        ratchet.load(gates)?;
+        return Ok(Some(gates));
+    }
+    let mut after: Option<String> = None;
+    loop {
+        let page = bucket::Page { after: after.as_deref(), max: 1 };
+        match bucket.list_delimited("", page).await {
+            Ok(listed) => {
+                if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
+                    // A formatting's, perhaps, landed since `formats` was read, as `found` reads
+                    // it again (board 16149).
+                    let gates = get_once(bucket).await?;
+                    ratchet.load(gates.unwrap_or_else(pre_ratchet_gates))?;
+                    return Ok(gates);
+                }
+                match listed.next {
+                    Some(next) => after = Some(next),
+                    None => return Ok(None),
                 }
             }
+            Err(bucket::Error::Refused(refusal)) => {
+                return Err(bucket::Refused { key: String::new(), refusal }.into());
+            }
+            Err(err) => {
+                return Err(Error::Read(format!("listing bucket for format gates: {err}")));
+            }
         }
+    }
+}
+
+/// `bucket`'s [`layout::FORMATS`], asked for once, decoded: `None` if it has none.
+#[cfg(feature = "full")]
+async fn get_once(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
+    match bucket.get(layout::FORMATS).await {
+        Ok(object) => Ok(Some(Gates::decode(&object.bytes)?)),
+        Err(bucket::Error::NotFound) => Ok(None),
         Err(bucket::Error::Refused(refusal)) => {
             Err(bucket::Refused { key: layout::FORMATS.to_owned(), refusal }.into())
         }

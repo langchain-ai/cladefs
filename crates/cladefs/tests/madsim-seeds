@@ -33,3 +33,7 @@
 63      board 16186: a host killed with its disk lost while another step's restart started it as the kill drained: the running daemon's disk replaced under it, a fork's new cell directory on the new disk given a kept version's footprint by its reused inode ("store named twice")
 11      board 16186: two restarts of one host at once: the later killed the incarnation the earlier started without closing its sockets, and the next boot's control API could not bind ("serving the control API: transport error")
 28      board 16186: as seed 11's, the peers' listener left bound by an incarnation a later restart killed ("serving peers: transport error", the process exiting)
+105     board 16149: a host booted while another's allocator formatted the bucket, its registry's create retried after a 503: it found the identity without the registry and refused to boot for good (the identity was written first)
+111     board 16149: a host booted after others had written their first objects to the unformatted bucket took it for pre-ratchet, pinned its gates to storage 1 and refused disk cells (ENOTSUP), its writers opening no cell
+177     board 16149: board 16149's pre-ratchet pin, disk cells refused (ENOTSUP) and a zombie round's cell left unopened (ENOENT)
+8       board 16149: identity::format's BUGGIFY hold between registry and identity put a host's boot inside the window; with the identity written first (main's order) it refused to boot (identity without registry)

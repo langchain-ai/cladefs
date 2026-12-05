@@ -581,6 +581,16 @@ pub enum Error {
     /// cladefs: every bucket number is given ([`identity::add`]).
     #[error("every bucket number is given")]
     NoNumbers,
+    /// cladefs: a bucket to add whose format gates are ahead of the root's ([`identity::add`],
+    /// board 16149): a daemon of a newer build booted on it before its addition, writing its own.
+    #[error(
+        "the bucket's format gates (storage {}, fxfs {}) are ahead of the root bucket's (storage \
+         {}, fxfs {}): a daemon of a newer build used it before its addition; raise the root's \
+         with `cladefsctl ratchet ROOT_URL` once every host runs that build, or add a bucket no \
+         daemon used",
+        ours.storage, ours.removed_fxfs, root.storage, root.removed_fxfs
+    )]
+    AheadOfRoot { ours: formats::Gates, root: formats::Gates },
     /// cladefs: no registry of buckets this host reads records the bucket of this number
     /// (TASK-633.3).
     #[error("no bucket {0} is recorded")]
