@@ -2638,6 +2638,24 @@ mod linux_main {
         stream.flush()
     }
 
+    /// The lines of `output` that came whole: a last one cut short (an ack cut to fewer digits)
+    /// left out.
+    fn whole_lines(output: &[u8]) -> String {
+        let whole = output.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+        String::from_utf8_lossy(&output[..whole]).into_owned()
+    }
+
+    /// The next line of `reader`, its end of line included: one cut short by the end of the
+    /// stream is an error, as is the end itself.
+    fn read_whole_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(line)
+    }
+
     fn read_http_req(
         reader: &mut BufReader<TcpStream>,
     ) -> std::io::Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
@@ -2658,12 +2676,10 @@ mod linux_main {
         let mut content_len: usize = 0;
         let mut chunked = false;
         let mut expect_continue = false;
+        // A request cut short or framed wrong is no request: never one stored half.
+        let framing = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
         loop {
-            let mut line = String::new();
-            let r = reader.read_line(&mut line)?;
-            if r == 0 {
-                break;
-            }
+            let line = read_whole_line(reader)?;
             let trim = line.trim_end_matches(&['\r', '\n'][..]);
             if trim.is_empty() {
                 break;
@@ -2672,7 +2688,7 @@ mod linux_main {
                 let kl = k.trim().to_ascii_lowercase();
                 let vt = v.trim().to_owned();
                 if kl == "content-length" {
-                    content_len = vt.parse().unwrap_or(0);
+                    content_len = vt.parse().map_err(|_| framing("content-length"))?;
                 } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
                     chunked = true;
                 } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
@@ -2689,21 +2705,13 @@ mod linux_main {
         }
         let mut body = Vec::new();
         if chunked {
-            // A body cut short or framed wrong is no request: never one stored half.
-            let framing = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
             loop {
-                let mut sz_line = String::new();
-                if reader.read_line(&mut sz_line)? == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
+                let sz_line = read_whole_line(reader)?;
                 let hex = sz_line.trim().split(';').next().unwrap_or("");
                 let len = usize::from_str_radix(hex, 16).map_err(|_| framing("chunk size"))?;
                 if len == 0 {
                     loop {
-                        let mut trailer = String::new();
-                        if reader.read_line(&mut trailer)? == 0 {
-                            break;
-                        }
+                        let trailer = read_whole_line(reader)?;
                         let trim = trailer.trim_end_matches(&['\r', '\n'][..]);
                         if trim.is_empty() {
                             break;
@@ -3366,21 +3374,26 @@ mod linux_main {
             ["RC", rc_s, len_s] => {
                 let rc = rc_s.parse::<i32>().unwrap_or(1);
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
-                let mut buf = vec![0u8; len];
-                // Its output is evidence (COMMIT_ACK records, cell IDs): cut short, the reply is
-                // as good as none.
-                if reader.read_exact(&mut buf).is_err() {
-                    return AgentReply::Unreachable;
+                let mut buf = Vec::with_capacity(len);
+                let read = (&mut reader).take(len as u64).read_to_end(&mut buf);
+                // Its output is evidence (COMMIT_ACK records, cell IDs). Cut short, a failure
+                // stays one, with the whole lines that came; a success is unconfirmed, as a
+                // timeout's, those lines still counting.
+                if !matches!(read, Ok(n) if n == len) {
+                    if rc != 0 {
+                        return AgentReply::Ok(rc, whole_lines(&buf));
+                    }
+                    return AgentReply::Timeout(whole_lines(&buf));
                 }
                 AgentReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned())
             }
             ["TIMEOUT", len_s] => {
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
                 let mut buf = Vec::with_capacity(len);
-                // Cut short, what came is all it says, never padded: an ack it lost (or cut to
-                // fewer digits) only lowers what the oracle expects of a command that timed out.
+                // Cut short, the whole lines that came are all it says: an ack lost only lowers
+                // what the oracle expects of a command that timed out.
                 let _ = (&mut reader).take(len as u64).read_to_end(&mut buf);
-                AgentReply::Timeout(String::from_utf8_lossy(&buf).into_owned())
+                AgentReply::Timeout(whole_lines(&buf))
             }
             _ => AgentReply::Unreachable,
         }

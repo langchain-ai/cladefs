@@ -623,6 +623,14 @@ mod linux_main {
         matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
     }
 
+    /// A task of the client's that panicked: a fatal answer of its own kind, so that the run fails
+    /// on the client's bug, never passes over it, and no corruption is claimed.
+    fn harness_panic(msg: impl Into<String>) -> Value {
+        let msg = msg.into();
+        bucket_cell::buggify::always_fail("harness_panic", &msg);
+        json!({ "ok": false, "fatal": true, "kind": "harness_panic", "error": msg })
+    }
+
     fn transient_reply(msg: impl Into<String>) -> Value {
         json!({
             "ok": false,
@@ -4764,7 +4772,7 @@ mod linux_main {
                 })
                 .await
                 // A child's panic answered as a failed reply, naming it.
-                .unwrap_or_else(|e| transient_reply(format!("uffd child join: {e}")));
+                .unwrap_or_else(|e| harness_panic(format!("uffd child join: {e}")));
                 (req_meta, res)
             }));
         }
@@ -4778,7 +4786,7 @@ mod linux_main {
                 })
                 .await
                 // A child's panic answered as a failed reply, naming it.
-                .unwrap_or_else(|e| transient_reply(format!("eager child join: {e}")))
+                .unwrap_or_else(|e| harness_panic(format!("eager child join: {e}")))
             }));
         }
 
@@ -4825,7 +4833,7 @@ mod linux_main {
             match h.await {
                 Ok(pair) => uffd_results.push(pair),
                 // Its panic fails the burst, after any fatal answer (below).
-                Err(err) => uffd_panic = Some(transient_reply(format!("uffd child task: {err}"))),
+                Err(err) => uffd_panic = Some(harness_panic(format!("uffd child task: {err}"))),
             }
         }
         let mut eager_results = Vec::with_capacity(eager_handles.len());
@@ -4833,15 +4841,13 @@ mod linux_main {
             eager_results.push(match h.await {
                 Ok(res) => res,
                 // Its panic answered as a failed reply, naming it, as the uffd children's are.
-                Err(err) => transient_reply(format!("eager child task: {err}")),
+                Err(err) => harness_panic(format!("eager child task: {err}")),
             });
         }
         let (shrinks_done, shrink_fatal, shrink_panic) = match shrink_handle.await {
             Ok((done, fatal)) => (done, fatal, None),
             // Its panic fails the burst, after any fatal answer of the VMs' (below).
-            Err(err) => {
-                (0, None, Some(transient_reply(format!("MultiVmBurst shrink task: {err}"))))
-            }
+            Err(err) => (0, None, Some(harness_panic(format!("MultiVmBurst shrink task: {err}")))),
         };
 
         // Clean up temp sockets right away; keep temp cells until post-burst reopen checks finish.
@@ -4850,11 +4856,15 @@ mod linux_main {
             let _ = std::fs::remove_file(sock);
         }
 
-        // Propagate any fatal answer, ShrinkMemory's or a VM's, immediately; then a task's panic.
+        // Propagate any fatal answer, ShrinkMemory's or a VM's, immediately; then a task's panic,
+        // a fatal answer too.
         let is_fatal = |res: &&Value| res.get("fatal").and_then(Value::as_bool) == Some(true);
+        let is_found =
+            |res: &&Value| is_fatal(res) && req_str(res, "kind") != Some("harness_panic");
+        let vm_results = || eager_results.iter().chain(uffd_results.iter().map(|(_, res)| res));
         let failed = shrink_fatal
-            .or_else(|| eager_results.iter().find(is_fatal).cloned())
-            .or_else(|| uffd_results.iter().map(|(_, res)| res).find(is_fatal).cloned())
+            .or_else(|| vm_results().find(is_found).cloned())
+            .or_else(|| vm_results().find(is_fatal).cloned())
             .or(uffd_panic)
             .or(shrink_panic);
         if let Some(failed) = failed {

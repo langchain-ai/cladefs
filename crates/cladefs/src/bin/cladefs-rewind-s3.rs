@@ -1831,18 +1831,17 @@ mod imp {
             }
         }
 
-        // Out of the index only once off the disk for good: a DELETE that failed leaves it there,
-        // for its retry to remove again.
-        if let Some(existing) = bstate.objects.get(key) {
-            let bucket_dir = bstate.dir.clone();
-            let paths = [existing.file_path.clone()];
-            let removed =
-                tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir)).await;
-            if let Some(failed) = removed_durably(removed, &format!("{bucket}/{key}")) {
-                return failed;
-            }
-            bstate.objects.remove(key);
+        // Its file removed whether the index holds it or not (a PUT that failed after its rename
+        // left one the index doesn't), and out of the index only once off the disk for good: a
+        // DELETE that failed leaves it there, for its retry to remove again.
+        let bucket_dir = bstate.dir.clone();
+        let paths = [bucket_dir.join(key_filename(key))];
+        let removed =
+            tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir)).await;
+        if let Some(failed) = removed_durably(removed, &format!("{bucket}/{key}")) {
+            return failed;
         }
+        bstate.objects.remove(key);
 
         HttpResponse::empty(204)
     }
@@ -1870,12 +1869,12 @@ mod imp {
         let Some(bstate) = store.buckets.get_mut(bucket) else {
             return HttpResponse::xml_error(404, "NoSuchBucket", "bucket not found", false);
         };
+        // Each key's file, whether the index holds it or not (a PUT that failed after its rename
+        // left one the index doesn't).
         let mut paths_to_remove = Vec::new();
         let mut deleted_xml = String::new();
         for key in &keys_to_delete {
-            if let Some(existing) = bstate.objects.get(key.as_str()) {
-                paths_to_remove.push(existing.file_path.clone());
-            }
+            paths_to_remove.push(bstate.dir.join(key_filename(key)));
             deleted_xml.push_str("<Deleted><Key>");
             deleted_xml.push_str(&xml_escape(key));
             deleted_xml.push_str("</Key></Deleted>");

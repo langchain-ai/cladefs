@@ -1680,7 +1680,13 @@ mod imp {
     /// lost or corrupt; a refusal under faults it leaves to its caller.
     fn report_if_data_lost(call: &str, status: &tonic::Status) {
         let message = status.message().to_ascii_uppercase();
-        if status.code() == tonic::Code::DataLoss
+        // As the chaos client classifies them: corruption by its errno (EBADMSG, EUCLEAN, sent
+        // as Internal with the errno in metadata), its code, or its words.
+        let corrupt_errno = control::errno(status).is_some_and(|errno| {
+            matches!(errno, cladefs::Errno::EBADMSG | cladefs::Errno::EUCLEAN)
+        });
+        if corrupt_errno
+            || status.code() == tonic::Code::DataLoss
             || message.contains("CORRUPT")
             || message.contains("DATA_LOSS")
         {
