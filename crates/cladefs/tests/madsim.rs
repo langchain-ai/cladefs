@@ -2282,6 +2282,7 @@ where
             Ok(done) => return Ok(done),
             Err(status) => match cladefs::cladefsd::control::errno(&status) {
                 Some(errno) if !matches!(errno, cladefs::Errno::ENOTCONN | cladefs::Errno::EIO) => {
+                    log::info!("host {host}: answered {errno:?}: {}", status.message());
                     return Err(errno);
                 }
                 errno => {
