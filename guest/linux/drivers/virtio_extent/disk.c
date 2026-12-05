@@ -28,6 +28,7 @@
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -73,11 +74,29 @@ struct vext_disk {
 	struct virtio_extent_dirty_run *flush_buf;
 	struct work_struct resize_work;
 	int index;
+	bool read_only;
 	/* Flushes, and the time they took, all told. */
 	atomic64_t flushes, flush_ns;
 };
 
 static DEFINE_IDA(vext_disk_ida);
+
+/* Tags of F_DISK extent devices exposed read-only (set by VMM via virtio_extent.ro=tag1,tag2). */
+#define VEXT_MAX_RO_TAGS 32
+static char *vext_ro_tags[VEXT_MAX_RO_TAGS];
+static unsigned int vext_nr_ro_tags;
+module_param_array_named(ro, vext_ro_tags, charp, &vext_nr_ro_tags, 0444);
+MODULE_PARM_DESC(ro, "Tags of F_DISK extent devices to expose read-only");
+
+static bool vext_tag_is_ro(const char *tag)
+{
+	unsigned int i;
+
+	for (i = 0; i < vext_nr_ro_tags; i++)
+		if (vext_ro_tags[i] && !strcmp(vext_ro_tags[i], tag))
+			return true;
+	return false;
+}
 
 /* Marks `[offset, offset + len)` in `vd`'s DAX window dirty for the next COMMIT_DIRTY. */
 void vext_disk_mark_dirty(struct vext_disk *vd, u64 offset, u64 len)
@@ -459,6 +478,17 @@ static void vext_disk_submit_bio(struct bio *bio)
 	bool fua = bio->bi_opf & REQ_FUA;
 	int err = 0;
 
+	if (vd->read_only) {
+		if (op_is_write(bio_op(bio)) || bio_op(bio) == REQ_OP_DISCARD) {
+			err = -EROFS;
+			goto out;
+		}
+		if (bio_op(bio) == REQ_OP_FLUSH)
+			goto out;
+		preflush = false;
+		fua = false;
+	}
+
 	/*
 	 * A COMMIT persists all reported runs atomically in one COW root. When a write bio carries
 	 * both REQ_PREFLUSH and REQ_FUA (such as ext4/JBD2's or XFS's journal commit block), drain
@@ -554,8 +584,17 @@ static ssize_t flushes_show(struct device *dev, struct device_attribute *attr, c
 }
 static DEVICE_ATTR_RO(flushes);
 
+static ssize_t tag_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct vext_disk *vd = dev_to_disk(dev)->private_data;
+
+	return sysfs_emit(buf, "%s\n", virtio_extent_config(vd->vext)->tag);
+}
+static DEVICE_ATTR_RO(tag);
+
 static struct attribute *vext_disk_attrs[] = {
 	&dev_attr_flushes.attr,
+	&dev_attr_tag.attr,
 	NULL,
 };
 
@@ -669,7 +708,15 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	if (err)
 		goto free_bitmaps;
 	vd->size = size;
-	vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
+	vd->read_only = vext_tag_is_ro(config->tag);
+	/* Reserve vext0 for "root" so secondary disks never race ahead of rootfs. */
+	if (!strcmp(config->tag, "root")) {
+		vd->index = ida_alloc_range(&vext_disk_ida, 0, 0, GFP_KERNEL);
+		if (vd->index < 0)
+			vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
+	} else {
+		vd->index = ida_alloc_min(&vext_disk_ida, 1, GFP_KERNEL);
+	}
 	if (vd->index < 0) {
 		err = vd->index;
 		goto free_bitmaps;
@@ -683,6 +730,8 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	vd->disk->private_data = vd;
 	snprintf(vd->disk->disk_name, DISK_NAME_LEN, "vext%d", vd->index);
 	set_capacity(vd->disk, size >> SECTOR_SHIFT);
+	if (vd->read_only)
+		set_disk_ro(vd->disk, 1);
 	virtio_extent_set_disk(vext, vd);
 	err = dax_add_host(vd->dax, vd->disk);
 	if (err)
@@ -693,7 +742,8 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	virtio_extent_set_config_changed(vext, vext_disk_config_changed, vd);
 	/* Re-check once in case a resize landed between initial INFO and callback registration. */
 	schedule_work(&vd->resize_work);
-	dev_info(dev, "disk %s, of %llu bytes, in %llu-byte DAX window\n", vd->disk->disk_name,
+	dev_info(dev, "disk %s (tag \"%s\"%s), of %llu bytes, in %llu-byte DAX window\n",
+		 vd->disk->disk_name, config->tag, vd->read_only ? ", read-only" : "",
 		 size, vd->len);
 	return vd;
 

@@ -214,6 +214,10 @@ static DEFINE_MUTEX(devices_lock);
  * stream needs (board 14870): a module's are, as it loads. Under devices_lock.
  */
 static bool vext_booted = IS_MODULE(CONFIG_VIRTIO_EXTENT);
+/* Ordered single-thread workqueue so F_DISK gendisks register in deterministic PCI order. */
+#if IS_ENABLED(CONFIG_FS_DAX)
+static struct workqueue_struct *vext_disk_wq;
+#endif
 /* cladefs: unbinding, for a device's `users` to go; not the device's, which then goes too. */
 static DECLARE_WAIT_QUEUE_HEAD(devices_unused);
 
@@ -1518,7 +1522,17 @@ static ssize_t window_show(struct device *dev, struct device_attribute *attr, ch
 }
 static DEVICE_ATTR_RO(window);
 
+/* The `tag` attribute: the device's tag as configured by the VMM. */
+static ssize_t tag_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct virtio_extent *vext = dev_to_virtio(dev)->priv;
+
+	return sysfs_emit(buf, "%s\n", vext->config.tag);
+}
+static DEVICE_ATTR_RO(tag);
+
 static struct attribute *vext_attrs[] = {
+	&dev_attr_tag.attr,
 	&dev_attr_requests.attr,
 	&dev_attr_request_ns.attr,
 	&dev_attr_busy_ns.attr,
@@ -2013,11 +2027,23 @@ static int vext_probe(struct virtio_device *vdev)
 		return err;
 	}
 	mutex_lock(&devices_lock);
-	list_add(&vext->node, &devices);
+	/* Insert sorted by virtio device index (PCI slot order) for deterministic vextN numbering. */
+	{
+		struct virtio_extent *cur;
+
+		list_for_each_entry(cur, &devices, node) {
+			if (vdev->index < cur->vdev->index) {
+				list_add_tail(&vext->node, &cur->node);
+				goto inserted;
+			}
+		}
+		list_add_tail(&vext->node, &devices);
+	}
+inserted:
 	/* cladefs: its disk now, if the kernel booted; else once it has (vext_boot_done). */
 #if IS_ENABLED(CONFIG_FS_DAX)
 	if (vext_booted && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
-		schedule_work(&vext->disk_work);
+		queue_work(vext_disk_wq, &vext->disk_work);
 #endif
 	mutex_unlock(&devices_lock);
 	dev_info(&vdev->dev, "extent store \"%s\", cell %llx, requests over vsock port %u%s\n",
@@ -2238,12 +2264,26 @@ static int __init vext_init(void)
 {
 	int err;
 
+#if IS_ENABLED(CONFIG_FS_DAX)
+	vext_disk_wq = alloc_ordered_workqueue("vext_disk", 0);
+	if (!vext_disk_wq)
+		return -ENOMEM;
+#endif
 	err = vext_pmem_register();
 	if (err)
-		return err;
+		goto err_wq;
 	err = register_virtio_driver(&vext_driver);
-	if (err)
+	if (err) {
 		vext_pmem_unregister();
+		goto err_wq;
+	}
+	return 0;
+
+err_wq:
+#if IS_ENABLED(CONFIG_FS_DAX)
+	destroy_workqueue(vext_disk_wq);
+	vext_disk_wq = NULL;
+#endif
 	return err;
 }
 module_init(vext_init);
@@ -2252,27 +2292,34 @@ static void __exit vext_exit(void)
 {
 	unregister_virtio_driver(&vext_driver);
 	vext_pmem_unregister();
+#if IS_ENABLED(CONFIG_FS_DAX)
+	if (vext_disk_wq) {
+		destroy_workqueue(vext_disk_wq);
+		vext_disk_wq = NULL;
+	}
+#endif
 }
 module_exit(vext_exit);
 
 #ifndef MODULE
 /*
  * cladefs: the kernel's initcalls done, its vsock transport registered (a device initcall, after
- * this driver's), the disks of the devices bound so far are added; those bound later add theirs as
- * they are (board 14870).
+ * this driver's), wait for async virtio_extent probes so `devices` holds every boot-time disk in
+ * PCI attachment order, then queue them serially onto `vext_disk_wq` (board 14870).
  */
 static int __init vext_boot_done(void)
 {
 #if IS_ENABLED(CONFIG_FS_DAX)
 	struct virtio_extent *vext;
-#endif
 
+	wait_for_device_probe();
+#endif
 	mutex_lock(&devices_lock);
 	vext_booted = true;
 #if IS_ENABLED(CONFIG_FS_DAX)
 	list_for_each_entry(vext, &devices, node)
 		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK))
-			schedule_work(&vext->disk_work);
+			queue_work(vext_disk_wq, &vext->disk_work);
 #endif
 	mutex_unlock(&devices_lock);
 	return 0;
