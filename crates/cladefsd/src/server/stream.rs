@@ -2641,31 +2641,22 @@ impl Connection {
             disk.blocks.reclaim_deferred_dying(&cancel);
             // Defense in depth: every mapping of `dying` was remapped before `reclaim_deferred_dying`
             // ran, so `OpenCell::free` must never hit a live window mapping. If this invariant is
-            // ever violated, mark the disk failed (an already-privatized zero page cannot be
-            // repaired by `Private::Keep` and a partial repair failure must not leave zero
-            // mappings silently active; hotbed review 596 #3793), attempt best-effort refresh of
-            // mapped chunks, and fail hard with `EIO`.
+            // ever violated, mark the disk failed and revoke the entire DAX window with
+            // `Private::End` (hotbed review 596 #3793, review 597 #3799) so resident translations
+            // — including any corrupt privatized zero pages — cannot keep serving the guest, then
+            // fail hard with `EIO`.
             if open_cell.window_freed_seq() != freed_before {
                 log::error!(
                     "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; marking disk \
-                     failed and refreshing mapped chunks"
+                     failed and revoking DAX window mappings"
                 );
                 disk.failed = true;
-                const CHUNK: u64 = 2 << 20;
-                let chunk_ranges: Vec<std::ops::Range<u64>> = disk
-                    .mapped_chunks
-                    .iter()
-                    .filter_map(|(&chunk, &mapped_end)| {
-                        let start = chunk * CHUNK;
-                        (mapped_end > start).then_some(start..mapped_end)
-                    })
-                    .collect();
-                if let Err(err) = self.refresh_dax_disk_ranges(disk, open_cell, &chunk_ranges).await
-                {
+                if let Err(err) = open_cell.unmap(0, disk.window_len) {
                     log::error!(
-                        "cladefsd: best-effort DAX disk refresh after invariant violation failed: \
-                         {err}"
+                        "cladefsd: revoking DAX window after invariant violation failed: {err}"
                     );
+                } else {
+                    self.peer.acks.made_taking().await;
                 }
                 return Err(Errno::EIO);
             }
@@ -2793,21 +2784,27 @@ impl Connection {
             return Err(Errno::EIO);
         }
         dax_disk_add_range(&mut disk.pending_discards, at..end);
-        // Only publish `Zeros` (`Private::End`) into `DaxWindow` for chunks already populated by
-        // `ensure_dax_disk_chunk` (hotbed review 596 #3790): mapping a sub-page `Zeros` slice into
-        // an unpopulated 16 KiB Apple Silicon host page selects `HostPagePlan::DirectZeros` and
-        // eagerly maps `zeros_phys` over all 16 KiB in `HvfSecondStage`, causing live sibling
-        // blocks in that host page to silently read zeros without ever faulting into
-        // `ensure_dax_disk_chunk`. Unpopulated chunks keep the discard in `disk.pending_discards`
-        // and apply it on first fault; populated chunks already have every sibling block mapped in
-        // `DaxWindow`, so updating only `lo..hi` preserves live siblings while dropping any
-        // `Unit::Private` / `Unit::CleanPrivate` within `lo..hi`.
+        // For already-populated chunk ranges `[chunk_start..mapped_end)`, publish `Zeros`
+        // (`Private::End`) into `DaxWindow` so live sibling blocks in the same 16 KiB Apple
+        // Silicon host page stay mapped while any `Unit::Private` / `Unit::CleanPrivate` within
+        // `lo..hi` is dropped.
+        //
+        // For unpopulated chunk remainders `[mapped_end..chunk_end)`, do NOT publish a sub-page
+        // `Zeros` mapping — on 16 KiB host pages a lone 4 KiB `Origin::Zeros` slice would select
+        // `HostPagePlan::DirectZeros` and silently zero-out live sibling blocks (hotbed review 596
+        // #3790). Instead call `open_cell.unmap(rem_lo, rem_len)` (`Private::End`), which is a
+        // no-op on truly cold pages yet revokes any private unit created in the old-EOF 16 KiB host
+        // page after growth (hotbed review 597 #3797) or any prefix installed by a failed
+        // `ensure_dax_disk_chunk` batch (hotbed review 597 #3798). The discard stays in
+        // `disk.pending_discards` and is applied on first fault.
         const CHUNK: u64 = 2 << 20;
         let first_chunk = at / CHUNK;
         let last_chunk = (end - 1) / CHUNK;
         let mut mappings = Vec::new();
+        let mut unmaps = Vec::new();
         for chunk in first_chunk..=last_chunk {
             let chunk_start = chunk * CHUNK;
+            let chunk_end = (chunk_start + CHUNK).min(disk.size);
             let mapped_end = disk.mapped_chunks.get(&chunk).copied().unwrap_or(chunk_start);
             let lo = at.max(chunk_start);
             let hi = end.min(mapped_end);
@@ -2818,11 +2815,19 @@ impl Connection {
                     contents: cladefs_core::MappingContents::Zeros,
                 });
             }
+            let rem_lo = at.max(mapped_end);
+            let rem_hi = end.min(chunk_end);
+            if rem_lo < rem_hi {
+                unmaps.push(rem_lo..rem_hi);
+            }
         }
         if !mappings.is_empty() {
             open_cell.map_many(&mappings).await?;
-            self.peer.acks.made_taking().await;
         }
+        for rem in unmaps {
+            open_cell.unmap(rem.start, rem.end - rem.start)?;
+        }
+        self.peer.acks.made_taking().await;
         Ok(())
     }
 

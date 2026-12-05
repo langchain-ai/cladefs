@@ -746,3 +746,148 @@ fn macos_dax_disk_cold_discard_preserves_live_sibling_blocks() {
     drop(client);
     served.join().unwrap();
 }
+
+/// Hotbed review 597 #3797: when a disk's initial EOF sits 4 KiB into a 16 KiB Apple Silicon host
+/// page (`mapped_end == unit`), faulting block 0 maps the full 16 KiB host page in `HvfSecondStage`.
+/// After growing the disk into that host page's padding, writing block 1 (`unit..2*unit`) can
+/// privatize it locally in HVF without advancing `mapped_end`; discarding block 1 must STILL revoke
+/// that private copy so reads return zeros and a subsequent `COMMIT` cannot resurrect the discarded
+/// write.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dax_disk_grow_and_discard_in_old_eof_host_page() {
+    use crate::client::CellClient;
+    use bucket_cell::cell::Kind;
+    use cladefs_core::Access;
+    use macos_stage2_helpers::{LiveGuestMemory, send_disk_commit, send_disk_discard};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let unit = cladefs_core::dax::map_unit();
+    let initial_size: u64 = unit; // 4 KiB: 1 unit into a 16 KiB host page
+    let grown_size: u64 = 8 * unit;
+    let window_size: u64 = 2 << 20;
+    let padded_cap = cladefs_core::memory::disk_cell_capacity(grown_size);
+    let cell_path = dir.path().join("old-eof-discard-disk");
+
+    let block0 = vec![0xAAu8; unit as usize];
+    {
+        let daemon = crate::Daemon::process();
+        let cell_path = cell_path.clone();
+        let block0_init = block0.clone();
+        daemon.block_on(async move {
+            crate::cells::create(
+                daemon,
+                cell_path.clone(),
+                padded_cap,
+                cladefs_core::CellId { tenant: 0, id: 0 },
+                (None, Kind::Disk, None, None, true),
+            )
+            .await
+            .unwrap();
+            let open = Arc::new(
+                cladefs_core::OpenCell::open_with(
+                    &cell_path,
+                    cladefs_core::Opening::here_on(daemon.host.clone()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+            let open_bg = Arc::clone(&open);
+            tokio::task::spawn_blocking(move || {
+                let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
+                let blocks = block_device::BlockDevice::open(
+                    storage_device::DeviceHolder::new(dev),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .unwrap();
+                blocks.resize(initial_size).unwrap();
+                blocks.write(0, &block0_init).unwrap();
+                blocks.flush().unwrap();
+            })
+            .await
+            .unwrap();
+            cladefs_core::open_cell::release(open).await;
+        });
+    }
+
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || {
+        super::serve_connection(server, super::default_tenant().unwrap())
+    });
+    let client = CellClient::over(stream, &cell_path, crate::client::Opening::Existing).unwrap();
+    let guest_mem = Arc::new(LiveGuestMemory::new(unit, &[0]));
+    let stage = client
+        .create_dax_window_in_guest(
+            window_size,
+            Arc::clone(&guest_mem) as Arc<dyn cladefs_core::dax::hvf::GuestMemory>,
+            512,
+        )
+        .unwrap();
+    let sock_path = dir.path().join("old-eof-discard.sock");
+    let bound = UnixListener::bind(&sock_path).unwrap();
+    let token = *b"oldeof-dax-tok01";
+    client
+        .guest_stream_with_dax_window(
+            false,
+            false,
+            token,
+            None,
+            true,
+            false,
+            window_size,
+            bound.as_fd(),
+        )
+        .unwrap();
+    drop(bound);
+
+    let mut guest_stream = UnixStream::connect(&sock_path).unwrap();
+    guest_stream.write_all(&token).unwrap();
+
+    let guest_read = |offset: u64| -> Vec<u8> {
+        if let Some(bytes) = guest_mem.read_if_mapped(offset) {
+            return bytes;
+        }
+        stage.fault(offset, Access::Read).unwrap();
+        guest_mem.read_if_mapped(offset).expect("mapped after read fault")
+    };
+    let guest_write = |offset: u64, byte: u8| {
+        stage.fault(offset, Access::Write).unwrap();
+        guest_mem.write_mapped(offset, &vec![byte; unit as usize]);
+    };
+
+    // 1. Fault block 0 (maps the entire 16 KiB host page 0..4*unit in HvfSecondStage, with
+    //    `mapped_end == unit`).
+    assert_eq!(guest_read(0), block0);
+
+    // 2. Grow the live disk past the old EOF into the 16 KiB host page's padding.
+    super::resize(&cell_path, grown_size).unwrap();
+
+    // 3. Write block 1 (`unit..2*unit`): HVF privatizes it locally without advancing `mapped_end`.
+    guest_write(unit, 0xCC);
+    assert_eq!(guest_read(unit), vec![0xCCu8; unit as usize]);
+
+    // 4. Discard block 1, verify it reads zeros immediately, COMMIT, and verify zeros persist
+    //    while block 0 stays intact.
+    send_disk_discard(&mut guest_stream, unit, unit);
+    assert_eq!(
+        guest_read(unit),
+        vec![0u8; unit as usize],
+        "discard in grown old-EOF host page must revoke the private copy"
+    );
+    assert_eq!(guest_read(0), block0, "block 0 must stay intact");
+    send_disk_commit(&mut guest_stream);
+    assert_eq!(
+        guest_read(unit),
+        vec![0u8; unit as usize],
+        "COMMIT must not resurrect discarded private bytes from old-EOF host page"
+    );
+    assert_eq!(guest_read(0), block0);
+
+    drop(guest_stream);
+    drop(stage);
+    drop(client);
+    served.join().unwrap();
+}
