@@ -159,11 +159,12 @@ mod imp {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_file() {
-                        let _ = fs::remove_file(&path);
+                        fs::remove_file(&path)
+                            .with_context(|| format!("removing {}", path.display()))?;
                     }
                 }
             }
-            let _ = sync_dir(&tmp_dir);
+            sync_dir(&tmp_dir).with_context(|| format!("syncing {}", tmp_dir.display()))?;
 
             // Ensure CLI-requested buckets exist on disk before scanning.
             for bucket in &cfg.buckets {
@@ -270,6 +271,33 @@ mod imp {
         f.sync_all()
     }
 
+    /// Removes the objects' files `paths`, one gone already counted removed, and syncs `dir`,
+    /// their bucket's, so that no crash brings back an object a DELETE answered for.
+    fn remove_durably(paths: &[PathBuf], dir: &Path) -> io::Result<()> {
+        for path in paths {
+            match fs::remove_file(path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+        sync_dir(dir)
+    }
+
+    /// The answer to a DELETE whose files `remove_durably` removed, or failed to: an error
+    /// (500), the object perhaps still there after a crash, as S3 may after one.
+    fn removed_durably(
+        removed: std::result::Result<io::Result<()>, tokio::task::JoinError>,
+        what: &str,
+    ) -> Option<HttpResponse> {
+        let err = match removed {
+            Ok(Ok(())) => return None,
+            Ok(Err(err)) => err.to_string(),
+            Err(err) => err.to_string(),
+        };
+        eprintln!("cladefs-rewind-s3: removing {what}: {err}");
+        Some(HttpResponse::xml_error(500, "InternalError", "disk delete failed", false))
+    }
+
     struct ObjectWrite<'a> {
         tmp_path: &'a Path,
         final_path: &'a Path,
@@ -326,6 +354,7 @@ mod imp {
         })();
 
         if let Err(err) = write_result {
+            // The write's error is the answer; a temporary file left is swept at the next start.
             let _ = fs::remove_file(w.tmp_path);
             return Err(err);
         }
@@ -948,6 +977,7 @@ mod imp {
                 conn.write_all(&resp.body[..n]).await?;
             }
             conn.flush().await?;
+            // Its peer gone already: the connection is closed either way.
             let _ = conn.shutdown().await;
             return Ok(ConnAction::Close);
         }
@@ -1036,8 +1066,10 @@ mod imp {
                         if let Some(hex) =
                             other.strip_prefix("#x").or_else(|| other.strip_prefix("#X"))
                         {
+                            // Not a number: no entity, kept as written.
                             u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                         } else if let Some(dec) = other.strip_prefix('#') {
+                            // Not a number: no entity, kept as written.
                             dec.parse::<u32>().ok().and_then(char::from_u32)
                         } else {
                             None
@@ -1100,11 +1132,13 @@ mod imp {
                         RangeParse::Valid(size.saturating_sub(n), size)
                     }
                 }
+                // Not a number: refused (400).
                 Err(_) => RangeParse::BadRequest,
             },
             (start_s, "") => match start_s.parse::<u64>() {
                 Ok(s) if s >= size => RangeParse::NotSatisfiable,
                 Ok(s) => RangeParse::Valid(s, size),
+                // Not a number: refused (400).
                 Err(_) => RangeParse::BadRequest,
             },
             (start_s, end_s) => match (start_s.parse::<u64>(), end_s.parse::<u64>()) {
@@ -1328,6 +1362,7 @@ mod imp {
             None => 1000,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(n) => n,
+                // Not a number: refused (400).
                 Err(_) => {
                     return HttpResponse::xml_error(
                         400,
@@ -1447,6 +1482,7 @@ mod imp {
             None => None,
             Some(raw) => match raw.trim().parse::<u64>() {
                 Ok(off) => Some(off),
+                // Not a number: refused (400).
                 Err(_) => {
                     return HttpResponse::xml_error(
                         400,
@@ -1585,7 +1621,8 @@ mod imp {
                 eprintln!("cladefs-rewind-s3: persist error for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "disk persist failed", false);
             }
-            Err(_) => {
+            Err(err) => {
+                eprintln!("cladefs-rewind-s3: persist task for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "persist task failed", false);
             }
         };
@@ -1741,7 +1778,8 @@ mod imp {
                 eprintln!("cladefs-rewind-s3: read error for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "disk read failed", false);
             }
-            Err(_) => {
+            Err(err) => {
+                eprintln!("cladefs-rewind-s3: read task for {bucket}/{key}: {err}");
                 return HttpResponse::xml_error(500, "InternalError", "read task failed", false);
             }
         };
@@ -1792,18 +1830,12 @@ mod imp {
 
         if let Some(removed) = bstate.objects.remove(key) {
             let bucket_dir = bstate.dir.clone();
-            let path = removed.file_path;
-            let _ = tokio::task::spawn_blocking(move || {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        eprintln!("cladefs-rewind-s3: remove {}: {err}", path.display());
-                    }
-                }
-                let _ = sync_dir(&bucket_dir);
-            })
-            .await;
+            let paths = [removed.file_path];
+            let removed =
+                tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir)).await;
+            if let Some(failed) = removed_durably(removed, &format!("{bucket}/{key}")) {
+                return failed;
+            }
         }
 
         HttpResponse::empty(204)
@@ -1844,13 +1876,12 @@ mod imp {
         }
         let bucket_dir = bstate.dir.clone();
         if !paths_to_remove.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || {
-                for path in paths_to_remove {
-                    let _ = fs::remove_file(&path);
-                }
-                let _ = sync_dir(&bucket_dir);
-            })
-            .await;
+            let removed =
+                tokio::task::spawn_blocking(move || remove_durably(&paths_to_remove, &bucket_dir))
+                    .await;
+            if let Some(failed) = removed_durably(removed, &format!("objects of {bucket}")) {
+                return failed;
+            }
         }
         drop(store);
 
@@ -1869,17 +1900,20 @@ mod imp {
     }
 
     async fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
+        // Latency only: a connection without it still serves.
         let _ = stream.set_nodelay(true);
         let mut conn = Conn::new(stream);
         loop {
             let req = match read_http_request(&mut conn).await {
                 Ok(Some(req)) => req,
+                // A broken connection: closed; its client retries on another.
                 Ok(None) | Err(_) => break,
             };
             let close = req.should_close();
             let resp = handle_request(&state, req).await;
             match write_response(&mut conn, &resp, close).await {
                 Ok(ConnAction::KeepAlive) => continue,
+                // A broken connection: closed; its client retries on another.
                 Ok(ConnAction::Close) | Err(_) => break,
             }
         }

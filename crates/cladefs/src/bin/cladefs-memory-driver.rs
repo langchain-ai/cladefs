@@ -964,6 +964,7 @@ mod imp {
         }
 
         fn close_uffd(&self) {
+            // Its descriptor, closed: the take drops it; no error.
             let _ = self.uffd.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         }
 
@@ -1052,6 +1053,8 @@ mod imp {
                         let err = std::io::Error::last_os_error();
                         // SAFETY: Unmaps the temporary staging mapping we just created.
                         unsafe {
+                            // Unmapping what it mapped: fails only for a range not mapped; the bail
+                            // is the answer.
                             let _ = libc::munmap(tmp, len as usize);
                         }
                         bail!("UFFDIO_REGISTER(staging) failed: {err}");
@@ -1070,6 +1073,8 @@ mod imp {
                         let err = std::io::Error::last_os_error();
                         // SAFETY: Unmaps the staging mapping on failed mremap.
                         unsafe {
+                            // Unmapping what it mapped: fails only for a range not mapped; the bail
+                            // is the answer.
                             let _ = libc::munmap(tmp, len as usize);
                         }
                         bail!("mremap({entry:?}) failed: {err}");
@@ -1177,6 +1182,8 @@ mod imp {
         let ps = page_size();
         let (uffd, wp) = match open_userfaultfd(true) {
             Ok(fd) => (Some(fd), true),
+            // No userfaultfd here (its kernel or rights): the eager path, which the driver covers
+            // too.
             Err(_) => (None, false),
         };
         let ram_base = reserve_memory(mem_bytes)?;
@@ -1250,6 +1257,7 @@ mod imp {
             .map_err(|e| anyhow::anyhow!("connect_cell({disk_cell}): {e}"))?;
         let listener_path =
             PathBuf::from(format!("/tmp/fdisk-stream-{}-{seed}.sock", std::process::id()));
+        // A stale socket of an earlier run, if any: bind fails loudly if it stays.
         let _ = std::fs::remove_file(&listener_path);
         let listener = UnixListener::bind(&listener_path)?;
         let mut token = [0u8; doc4::STREAM_TOKEN_LEN];
@@ -1448,7 +1456,7 @@ mod imp {
         // Stop concurrent race threads before final post-commit window verification & detach.
         stop_race.store(true, std::sync::atomic::Ordering::Release);
         for t in race_threads {
-            let _ = t.join();
+            t.join().map_err(|_| anyhow::anyhow!("a race thread panicked"))?;
         }
 
         // Verify all 4 pages in the pmem window match shadow before teardown.
@@ -1524,9 +1532,11 @@ mod imp {
         // Clean detach: drop stream + cell, then shut down ServeMemory socket.
         drop(gs);
         drop(cell);
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&listener_path);
+        // Its peer gone already: shut either way.
         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-        let _ = reader_thread.join();
+        reader_thread.join().map_err(|_| anyhow::anyhow!("the ServeMemory reader panicked"))?;
 
         let mut page_hashes = Vec::new();
         for p in 0..4usize {
@@ -1670,7 +1680,9 @@ mod imp {
         bucket_cell::buggify::always_fail("uffd_vq_corrupt", msg);
         eprintln!("UFFD_CORRUPT {msg}");
         println!("UFFD_CORRUPT {msg}");
+        // Exiting: an output gone has no reader to tell.
         let _ = std::io::stdout().flush();
+        // Exiting: an output gone has no reader to tell.
         let _ = std::io::stderr().flush();
         std::process::exit(99);
     }
@@ -2123,6 +2135,7 @@ mod imp {
                 "/run/cladefsd/vq-stress-{}-{tag}-{seed}.sock",
                 std::process::id()
             ));
+            // A stale socket of an earlier run, if any: bind fails loudly if it stays.
             let _ = std::fs::remove_file(&mem_sock);
 
             let mem_sock_str = mem_sock.to_string_lossy().into_owned();
@@ -2153,8 +2166,12 @@ mod imp {
             let (uffd, wp) = if Path::new("/dev/userfaultfd").exists() {
                 match open_userfaultfd(true) {
                     Ok(fd) => (Some(fd), true),
+                    // No userfaultfd here (its kernel or rights): the eager path, which the driver
+                    // covers too.
                     Err(_) => match open_userfaultfd(false) {
                         Ok(fd) => (Some(fd), false),
+                        // No userfaultfd here (its kernel or rights): the eager path, which the
+                        // driver covers too.
                         Err(_) => (None, false),
                     },
                 }
@@ -2225,6 +2242,8 @@ mod imp {
                     match protocol::recv::<ToVmm>(&vmm_reader.stream) {
                         Ok((ToVmm::Map { id, region, entries }, fds)) => {
                             if let Err(err) = vmm_reader.apply(id, region, &entries, &fds) {
+                                // Its waiter gone: the session is over, the failure set in `gone`
+                                // too.
                                 let _ = persisted_tx.send(Err(format!("apply map {id}: {err:#}")));
                                 gone_r.store(true, std::sync::atomic::Ordering::Release);
                                 stop_r.store(true, std::sync::atomic::Ordering::Release);
@@ -2243,9 +2262,11 @@ mod imp {
                             | ToVmm::CommitQueueState { .. }),
                             _,
                         )) => {
+                            // Its waiter gone: the commit queue is closed.
                             let _ = cq_tx.send(msg);
                         }
                         Ok((ToVmm::Ready, _)) => {}
+                        // The socket closed: the daemon gone, which `gone` tells the session.
                         Err(_) => {
                             gone_r.store(true, std::sync::atomic::Ordering::Release);
                             stop_r.store(true, std::sync::atomic::Ordering::Release);
@@ -2270,6 +2291,7 @@ mod imp {
                     "/tmp/vq-stress-stream-{}-{tag}-{seed}.sock",
                     std::process::id()
                 ));
+                // A stale socket of an earlier run, if any: bind fails loudly if it stays.
                 let _ = std::fs::remove_file(&lpath);
                 let listener = UnixListener::bind(&lpath)?;
                 let mut token = [0u8; doc4::STREAM_TOKEN_LEN];
@@ -2281,6 +2303,8 @@ mod imp {
                     .map_err(|e| anyhow::anyhow!("guest_stream(F_DISK): {e}"))?;
                 drop(listener);
                 let mut gs = UnixStream::connect(&lpath)?;
+                // Connected: its path is no longer needed; a stale one is removed before the next
+                // bind.
                 let _ = std::fs::remove_file(&lpath);
                 gs.set_read_timeout(Some(Duration::from_secs(5)))?;
                 gs.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -2354,6 +2378,7 @@ mod imp {
                 .truncate(true)
                 .open(&tmp_path)
                 .with_context(|| format!("creating private pages file {tmp_path}"))?;
+            // Unlinked once open: the file lives on its descriptor; one left is in /tmp.
             let _ = std::fs::remove_file(&tmp_path);
             let (ram_base, _) = self.vmm.regions[0];
             let priv_pages = protocol::write_private(&file, &runs, ps, |run| {
@@ -2380,13 +2405,17 @@ mod imp {
             self.stop.store(true, std::sync::atomic::Ordering::Release);
             drop(self.disk_stream.take());
             drop(self.disk_client.take());
+            // Its peer gone already: shut either way.
             let _ = self.vmm.stream.shutdown(std::net::Shutdown::Both);
             if let Some(t) = self.reader_thread.take() {
+                // Closing: a reader's panic was printed; nothing to give it to here.
                 let _ = t.join();
             }
             self.vmm.close_uffd();
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&self.mem_sock);
             if let Some(lp) = self.listener_path.take() {
+                // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
                 let _ = std::fs::remove_file(&lp);
             }
         }
@@ -2563,9 +2592,9 @@ mod imp {
         let disk_size = rec_sess.disk_size;
         let got0 = match read_mapped_page(disk_ptr, disk_size, 0, ps) {
             Ok(b) => b,
-            Err(_) => {
+            Err(err) => {
                 rec_sess.close();
-                return Ok(false);
+                return Err(err.context("retired-piece recovery: a page past the reopened disk"));
             }
         };
         if let Err(err) = verify_page(&got0, 0, expected_seeds[0], cfg.disk_tag) {
@@ -2666,9 +2695,11 @@ mod imp {
         for &p in &[1usize, 0usize] {
             let got = match read_mapped_page(disk_ptr, disk_size, p as u64, ps) {
                 Ok(b) => b,
-                Err(_) => {
+                Err(err) => {
                     rec_sess.close();
-                    return Ok(false);
+                    return Err(
+                        err.context("retired-piece recovery: a page past the reopened disk")
+                    );
                 }
             };
             if let Err(err) = verify_page(&got, p as u64, expected_seeds[p], cfg.disk_tag) {
@@ -2682,9 +2713,11 @@ mod imp {
         for (p, &pseed) in expected_seeds.iter().enumerate().skip(KEEP_PAGES) {
             let got = match read_mapped_page(disk_ptr, disk_size, p as u64, ps) {
                 Ok(b) => b,
-                Err(_) => {
+                Err(err) => {
                     rec_sess.close();
-                    return Ok(false);
+                    return Err(
+                        err.context("retired-piece recovery: a page past the reopened disk")
+                    );
                 }
             };
             if let Err(err) = verify_page(&got, p as u64, pseed, cfg.disk_tag) {
@@ -2695,9 +2728,9 @@ mod imp {
         }
         let got_guard = match read_mapped_page(disk_ptr, disk_size, GUARD_PAGE, ps) {
             Ok(b) => b,
-            Err(_) => {
+            Err(err) => {
                 rec_sess.close();
-                return Ok(false);
+                return Err(err.context("retired-piece recovery: a page past the reopened disk"));
             }
         };
         if let Err(err) = verify_page(&got_guard, GUARD_PAGE, guard_seed, cfg.disk_tag) {
@@ -2859,9 +2892,11 @@ mod imp {
 
         let cleanup_cells = |rt: &tokio::runtime::Runtime| {
             if created_disk_cell || created_mem_cell {
+                // Cleanup, best effort: returns nothing; a cell left is the next run's to sweep.
                 let _ = rt.block_on(async {
                     if let Ok(mut daemon) = control::connect(&control_sock).await {
                         if created_disk_cell {
+                            // Cleanup, best effort: a cell left is the next run's to sweep.
                             let _ = daemon
                                 .delete_cell(proto::DeleteCellRequest {
                                     tenant: disk_cell.tenant,
@@ -2870,6 +2905,7 @@ mod imp {
                                 .await;
                         }
                         if created_mem_cell {
+                            // Cleanup, best effort: a cell left is the next run's to sweep.
                             let _ = daemon
                                 .delete_cell(proto::DeleteCellRequest {
                                     tenant: mem_cell.tenant,
@@ -3144,7 +3180,12 @@ mod imp {
         let mut disk_stream_c = session.disk_stream.take();
 
         let commit_thread = std::thread::spawn(move || {
-            let commit_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
+            // Without it no promotion nor reclaim would run: the thread panics, which its join
+            // reports.
+            let crt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("building the commit thread's runtime");
             let mut iter = 0u64;
             let mut promoted = false;
             while !workers_done_c.load(Ordering::Acquire) && !stop_c.load(Ordering::Acquire) {
@@ -3174,8 +3215,8 @@ mod imp {
                                 let ok_cnt = statuses.iter().filter(|&&s| s == 0).count() as u64;
                                 commits_c.fetch_add(ok_cnt, Ordering::Relaxed);
                             }
+                            // The daemon draining or under a nemesis fault: the commit loop ends.
                             Err(_) => {
-                                // Daemon may be draining or under transient nemesis fault.
                                 break;
                             }
                         }
@@ -3240,12 +3281,12 @@ mod imp {
                     && !promoted
                     && (iter == 1 || iter == 5)
                     && !stop_c.load(Ordering::Acquire)
-                    && let Some(ref crt) = commit_rt
                 {
                     let ok = crt.block_on(async {
                         let Ok(mut daemon) = control::connect(&control_sock_c).await else {
                             return false;
                         };
+                        // Its failure shows in the promotion it prepares, which follows.
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),
                             daemon.prepare_ephemeral_promotion(
@@ -3278,12 +3319,10 @@ mod imp {
                 // Periodically trigger governor eviction/reclaim concurrently with faults & commits.
                 if iter.is_multiple_of(3)
                     && !stop_c.load(Ordering::Acquire)
-                    && let Some(ref crt) = commit_rt
+                    && shrink_memory_once(&crt, &control_sock_c).is_ok()
                 {
-                    if shrink_memory_once(crt, &control_sock_c).is_ok() {
-                        bucket_cell::buggify::probe("uffd_vq_reclaims");
-                        reclaims_c.fetch_add(1, Ordering::Relaxed);
-                    }
+                    bucket_cell::buggify::probe("uffd_vq_reclaims");
+                    reclaims_c.fetch_add(1, Ordering::Relaxed);
                 }
 
                 iter += 1;
@@ -3303,15 +3342,18 @@ mod imp {
                     if !session.daemon_gone.load(Ordering::Acquire) {
                         workers_done.store(true, Ordering::Release);
                         session.stop.store(true, Ordering::Release);
+                        // Failing already: the error returned is the run's answer.
                         let _ = commit_thread.join();
                         session.close();
                         cleanup_cells(&rt);
                         return Err(err);
                     }
                 }
+                // A worker panicked: the run fails (below), whatever the commit thread's end.
                 Err(_) => {
                     workers_done.store(true, Ordering::Release);
                     session.stop.store(true, Ordering::Release);
+                    // Failing already: the error returned is the run's answer.
                     let _ = commit_thread.join();
                     session.close();
                     cleanup_cells(&rt);
@@ -3500,6 +3542,7 @@ mod imp {
             if let Ok(mut ring) = VqRing::new(Arc::clone(&abrupt.vmm), ps)
                 && ring.attach(&abrupt_cq_rx).is_ok()
             {
+                // Abrupt disconnect: the kick may fail; the drop that follows is the test.
                 let _ = ring.kick_without_wait(std::slice::from_ref(&(0..ps)));
             }
             // Drop session immediately without SyncCommitQueue/DetachCommitQueue.

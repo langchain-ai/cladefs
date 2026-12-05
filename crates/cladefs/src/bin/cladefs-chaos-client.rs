@@ -464,7 +464,11 @@ mod linux_main {
     // =========================================================================
 
     fn find_daemon_panic_line() -> Option<String> {
-        let content = std::fs::read_to_string(CLADEFSD_LOG_PATH).ok()?;
+        // Not there yet (no daemon started), or unreadable for now: none this time; the watchdog
+        // reads it again in 150 ms, and the host audit at the end fails on a log it can't read.
+        // Read lossily: a byte not UTF-8 (a line torn by a crash) must not hide a panic after it.
+        let content = std::fs::read(CLADEFSD_LOG_PATH).ok()?;
+        let content = String::from_utf8_lossy(&content);
         for line in content.lines() {
             if line.contains("panicked at")
                 || line.contains("BUGGIFY VIOLATION")
@@ -702,6 +706,7 @@ mod linux_main {
     }
 
     fn detect_home_bucket() -> String {
+        // Unset (or not unicode): the default bucket.
         std::env::var("CLADEFSD_BUCKET")
             .ok()
             .and_then(|raw| {
@@ -732,6 +737,7 @@ mod linux_main {
 
     impl AgentState {
         fn new(cfg: &AgentConfig) -> Self {
+            // Unset (or not unicode): no fast WAL.
             let fast_wal_enabled = std::env::var("CLADEFSD_FAST_WAL_BUCKET")
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty());
@@ -834,6 +840,7 @@ mod linux_main {
 
         async fn close_cell_now(&self, key: (u64, u64)) -> bool {
             if let Some(client) = self.take_open_cell(key).await {
+                // A panic in its drop was printed by the hook; closed either way.
                 let _ = tokio::task::spawn_blocking(move || drop(client)).await;
                 true
             } else {
@@ -848,6 +855,7 @@ mod linux_main {
             };
             let count = drained.len();
             if count > 0 {
+                // A panic in its drop was printed by the hook; closed either way.
                 let _ = tokio::task::spawn_blocking(move || drop(drained)).await;
             }
             count
@@ -890,16 +898,19 @@ mod linux_main {
             cfg.control_sock.display(),
             cfg.vms_sock.display()
         );
+        // No one reads stdout: the agent serves all the same.
         let _ = std::io::stdout().flush();
 
         loop {
             let (stream, _peer) = match listener.accept().await {
                 Ok(pair) => pair,
+                // An accept failed (descriptors out, for now): tried again shortly.
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
             };
+            // Latency only: a connection without it still serves.
             let _ = stream.set_nodelay(true);
             let st = Arc::clone(&state);
             tokio::spawn(async move {
@@ -913,6 +924,7 @@ mod linux_main {
         loop {
             let line = match tcp_read_line(&stream, &mut buf, MAX_JSON_LINE_BYTES).await {
                 Ok(Some(line)) => line,
+                // The connection closed or broken: its orchestrator reconnects.
                 Ok(None) | Err(_) => return,
             };
             let trimmed = line.trim();
@@ -1002,6 +1014,7 @@ mod linux_main {
                 }
                 v
             }
+            // Timed out: answered as starting, the control channel remade.
             Err(_) => {
                 state.invalidate_control().await;
                 json!({ "ok": false, "fatal": false, "status": "starting", "error": "health timeout" })
@@ -1044,6 +1057,7 @@ mod linux_main {
                             .await
                             .insert((cid.tenant, cid.id), Arc::new(client));
                     } else {
+                        // A panic in its drop was printed by the hook; closed either way.
                         let _ = tokio::task::spawn_blocking(move || drop(client)).await;
                     }
                     json!({
@@ -1098,6 +1112,7 @@ mod linux_main {
                 }
                 classify_tonic_status("CreateCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("CreateCell timeout")
@@ -1116,6 +1131,7 @@ mod linux_main {
         let key = (tenant, cell);
 
         if force_reopen {
+            // Whether it was open: closed now either way; no error.
             let _ = state.close_cell_now(key).await;
         }
         if race_duplicate {
@@ -1162,8 +1178,10 @@ mod linux_main {
         let place_after = req_bool(req, "place_after", false);
 
         if drop_first {
+            // Whether it was open: closed now either way; no error.
             let _ = state.close_cell_now((tenant, cell)).await;
             if let Ok(mut c) = state.control_client().await {
+                // Chaos, best effort: dropped or not, the next step tracks either.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1200),
                     c.drop_cell(proto::DropCellRequest { tenant, cell }),
@@ -1195,6 +1213,7 @@ mod linux_main {
             Ok(Ok(resp)) => {
                 let r = resp.into_inner();
                 if place_after && let Some(tok) = token {
+                    // Chaos, best effort: placed or not, the next step tracks either.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(1200),
                         client.place_cell(proto::PlaceCellRequest {
@@ -1213,6 +1232,7 @@ mod linux_main {
                 }
                 classify_tonic_status("AttachCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("AttachCell timeout")
@@ -1243,6 +1263,7 @@ mod linux_main {
                     }
                     return classify_tonic_status("DropCell", &status);
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => {
                     state.invalidate_control().await;
                     return transient_reply("DropCell timeout");
@@ -1261,6 +1282,7 @@ mod linux_main {
         let close_first = req_bool(req, "close_first", true);
         let drop_only = req_bool(req, "drop_only", false);
         if close_first {
+            // Whether it was open: closed now either way; no error.
             let _ = state.close_cell_now((tenant, cell)).await;
         }
         let mut client = match state.control_client().await {
@@ -1290,6 +1312,7 @@ mod linux_main {
                 }
                 classify_tonic_status(if drop_only { "DropCell" } else { "DeleteCell" }, &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("DeleteCell timeout")
@@ -1340,6 +1363,7 @@ mod linux_main {
                 }
                 classify_tonic_status("ForkCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("ForkCell timeout")
@@ -1370,6 +1394,7 @@ mod linux_main {
                 }
                 classify_tonic_status("MakeVersion", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("MakeVersion timeout")
@@ -1404,6 +1429,7 @@ mod linux_main {
                 state.evict_if_lost(key, &client).await;
                 return classify_errno("CommitExtents.info", errno);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.evict_if_lost(key, &client).await;
                 return transient_reply("CommitExtents.info timeout");
@@ -1416,6 +1442,7 @@ mod linux_main {
                 state.evict_if_lost(key, &client).await;
                 return classify_errno("CommitExtents.root", errno);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.evict_if_lost(key, &client).await;
                 return transient_reply("CommitExtents.root timeout");
@@ -1465,6 +1492,7 @@ mod linux_main {
                     }
                     return classify_errno("CommitExtents.write", errno);
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => {
                     state.evict_if_lost(key, &client).await;
                     return transient_reply("CommitExtents.write timeout");
@@ -1496,6 +1524,7 @@ mod linux_main {
                     // immediately, so freeing before a failed `commit` would leave the old root
                     // pointing at an already-freed extent on the same open handle.
                     if let Some((old_owner, old_seq)) = to_free {
+                        // Freed or not: the old extent is the cell's to collect either way.
                         let _ = tokio::time::timeout(
                             Duration::from_millis(800),
                             client.free_async(ExtentId { cell: old_owner, sequence: old_seq }),
@@ -1524,6 +1553,7 @@ mod linux_main {
                     }
                     return classify_errno("CommitExtents.commit", errno);
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => {
                     state.evict_if_lost(key, &client).await;
                     return transient_reply("CommitExtents.commit timeout");
@@ -1572,6 +1602,7 @@ mod linux_main {
                 state.evict_if_lost(key, &client).await;
                 return classify_errno("VerifyExtents.info", errno);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.evict_if_lost(key, &client).await;
                 return transient_reply("VerifyExtents.info timeout");
@@ -1593,6 +1624,7 @@ mod linux_main {
                 state.evict_if_lost(key, &client).await;
                 return classify_errno("VerifyExtents.root", errno);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.evict_if_lost(key, &client).await;
                 return transient_reply("VerifyExtents.root timeout");
@@ -1674,6 +1706,7 @@ mod linux_main {
                     state.evict_if_lost(key, &client).await;
                     return classify_errno("VerifyExtents.read", errno);
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => {
                     state.evict_if_lost(key, &client).await;
                     return transient_reply("VerifyExtents.read timeout");
@@ -1717,6 +1750,7 @@ mod linux_main {
                         return classify_errno("UploadCell.commit", errno);
                     }
                 }
+                // Timed out under faults: this check skipped; a fatal answer is checked above.
                 Err(_) => {}
             }
         }
@@ -1746,6 +1780,7 @@ mod linux_main {
                 }
                 classify_tonic_status("SyncCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("SyncCell timeout")
@@ -1790,6 +1825,7 @@ mod linux_main {
                 }
                 classify_tonic_status("StatCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("StatCell timeout")
@@ -1822,6 +1858,7 @@ mod linux_main {
                 }
                 classify_tonic_status("WarmVersion", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("WarmVersion timeout")
@@ -1845,6 +1882,7 @@ mod linux_main {
                 }
                 classify_tonic_status("ShrinkMemory", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("ShrinkMemory timeout")
@@ -1872,6 +1910,7 @@ mod linux_main {
                 }
                 classify_tonic_status("PlaceCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("PlaceCell timeout")
@@ -1916,6 +1955,7 @@ mod linux_main {
                         }
                         classify_tonic_status("PrepareEphemeralPromotion", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("PrepareEphemeralPromotion timeout")
@@ -1937,6 +1977,7 @@ mod linux_main {
                         }
                         classify_tonic_status("AbortEphemeralPromotion", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("AbortEphemeralPromotion timeout")
@@ -1945,6 +1986,7 @@ mod linux_main {
             }
             _ => {
                 if phase == "full" {
+                    // Its failure shows in the promotion it prepares, which follows.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(1200),
                         client.prepare_ephemeral_promotion(
@@ -1954,6 +1996,7 @@ mod linux_main {
                     .await;
                 }
                 if req_bool(req, "close_first", true) {
+                    // Whether it was open: closed now either way; no error.
                     let _ = state.close_cell_now((tenant, cell)).await;
                 }
                 let grpc_req = proto::PromoteEphemeralCellRequest { tenant, cell, token };
@@ -1982,6 +2025,7 @@ mod linux_main {
                         }
                         classify_tonic_status("PromoteEphemeralCell", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("PromoteEphemeralCell timeout")
@@ -2024,6 +2068,7 @@ mod linux_main {
                         }
                         classify_tonic_status("MigrateEphemeralCell", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("MigrateEphemeralCell timeout")
@@ -2032,6 +2077,7 @@ mod linux_main {
             }
             "handover" => {
                 if req_bool(req, "close_first", true) {
+                    // Whether it was open: closed now either way; no error.
                     let _ = state.close_cell_now((tenant, cell)).await;
                 }
                 let grpc_req = proto::HandOverEphemeralCellRequest { tenant, cell };
@@ -2048,6 +2094,7 @@ mod linux_main {
                         }
                         classify_tonic_status("HandOverEphemeralCell", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("HandOverEphemeralCell timeout")
@@ -2073,6 +2120,7 @@ mod linux_main {
                         }
                         classify_tonic_status("WaitEphemeralHandOver", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("WaitEphemeralHandOver timeout")
@@ -2094,6 +2142,7 @@ mod linux_main {
                         }
                         classify_tonic_status("AbortEphemeralMigration", &status)
                     }
+                    // Timed out: answered as a transient failure, naming the call.
                     Err(_) => {
                         state.invalidate_control().await;
                         transient_reply("AbortEphemeralMigration timeout")
@@ -2124,6 +2173,7 @@ mod linux_main {
                 }
                 classify_tonic_status("ResizeCell", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("ResizeCell timeout")
@@ -2374,6 +2424,7 @@ mod linux_main {
         let key = (tenant, cell);
         let io_lock = state.cell_io_lock(key).await;
         let _guard = io_lock.lock().await;
+        // Whether it was open: closed now either way; no error.
         let _ = state.close_cell_now(key).await;
 
         let mut control = match state.control_client().await {
@@ -2393,6 +2444,7 @@ mod linux_main {
                 }
                 return classify_tonic_status("BlockDiscardAndResize.stat", &status);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 return transient_reply("BlockDiscardAndResize.stat timeout");
@@ -2458,6 +2510,7 @@ mod linux_main {
                 }
                 return classify_tonic_status("BlockDiscardAndResize.create_mem", &status);
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 return transient_reply("BlockDiscardAndResize.create_mem timeout");
@@ -2469,7 +2522,9 @@ mod linux_main {
         let pid = std::process::id();
         let mem_sock = PathBuf::from(format!("/tmp/chaos-mem-{pid}-{uniq}.sock"));
         let stream_sock = PathBuf::from(format!("/tmp/chaos-fdisk-{pid}-{uniq}.sock"));
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&mem_sock);
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&stream_sock);
 
         let serve_res = tokio::time::timeout(
@@ -2486,8 +2541,11 @@ mod linux_main {
             }),
         )
         .await;
+        // Failed (timed out, or refused, given on below): its socket and cell cleaned up first.
         if let Err(_) | Ok(Err(_)) = &serve_res {
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&mem_sock);
+            // Cleanup, best effort: a temporary cell left is swept with its host.
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 control
@@ -2517,8 +2575,11 @@ mod linux_main {
         let outcome = tokio::task::spawn_blocking(move || -> FdiskOutcome {
             let (uffd, wp) = match open_userfaultfd(true) {
                 Ok(fd) => (Some(fd), true),
+                // No write-protect userfaultfd here: a plain one, then none (below).
                 Err(_) => match open_userfaultfd(false) {
                     Ok(fd) => (Some(fd), false),
+                    // No userfaultfd here (its kernel or rights): the eager path, which the client
+                    // covers too.
                     Err(_) => (None, false),
                 },
             };
@@ -2531,6 +2592,7 @@ mod linux_main {
                 Err(e) => {
                     // SAFETY: `ram_base` was just mapped with `ram_bytes`.
                     unsafe {
+                        // Unmapping what it mapped: fails only for a range not mapped.
                         let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
                     }
                     return FdiskOutcome::Transient(format!("reserve disk: {e:#}"));
@@ -2541,13 +2603,17 @@ mod linux_main {
                 Err(e) => {
                     // SAFETY: Both `ram_base` and `disk_base` were mapped above.
                     unsafe {
+                        // Unmapping what it mapped: fails only for a range not mapped.
                         let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                        // Unmapping what it mapped: fails only for a range not mapped.
                         let _ = libc::munmap(disk_base.as_ptr().cast(), window_bytes as usize);
                     }
                     return FdiskOutcome::Transient(format!("connect mem_sock: {e}"));
                 }
             };
+            // Not zero: can't fail.
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            // Not zero: can't fail.
             let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
             let regions = vec![
@@ -2648,7 +2714,9 @@ mod linux_main {
                     Ok(s) => s,
                     Err(e) => return FdiskOutcome::Transient(format!("connect stream_sock: {e}")),
                 };
+                // Not zero: can't fail.
                 let _ = gs.set_read_timeout(Some(Duration::from_secs(3)));
+                // Not zero: can't fail.
                 let _ = gs.set_write_timeout(Some(Duration::from_secs(3)));
                 if let Err(e) = gs.write_all(&token) {
                     return FdiskOutcome::Transient(format!("write token: {e}"));
@@ -2892,6 +2960,8 @@ mod linux_main {
                                 };
                             }
                         }
+                        // Timed out under faults: this check skipped; a fatal answer is checked
+                        // above.
                         Err(_) => {}
                     }
                 }
@@ -2951,7 +3021,9 @@ mod linux_main {
                 FdiskOutcome::Ok { final_size, resized, discard_page: dp, tail_page: written_tail }
             })();
 
+            // Its peer gone already: shut either way.
             let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+            // Closing: a reader's panic was printed; its replies are read already.
             let _ = reader_thread.join();
             result
         })
@@ -2959,7 +3031,9 @@ mod linux_main {
 
         // Clean up temp sockets & temp ephemeral memory cell.
         let _ = std::fs::remove_file(&mem_sock);
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&stream_sock);
+        // Cleanup, best effort: a temporary cell left is swept with its host.
         let _ = tokio::time::timeout(
             Duration::from_millis(800),
             control.delete_cell(proto::DeleteCellRequest { tenant: mem_cid.0, cell: mem_cid.1 }),
@@ -3003,6 +3077,7 @@ mod linux_main {
                         return v;
                     }
                 }
+                // Timed out under faults: this check skipped; a fatal answer is checked above.
                 Err(_) => {}
             }
 
@@ -3067,6 +3142,7 @@ mod linux_main {
             other => transient_reply(format!("unknown vm-session mode {other:?}")),
         };
         println!("{}", serde_json::to_string(&reply)?);
+        // No one reads stdout: the agent serves all the same.
         let _ = std::io::stdout().flush();
         Ok(())
     }
@@ -3107,12 +3183,15 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: `ram_base` was just mapped with `ram_bytes`.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
                 }
                 return transient_reply(format!("eager_seed connect: {e}"));
             }
         };
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
         let regions = vec![GuestRegion {
@@ -3166,6 +3245,7 @@ mod linux_main {
                         }
                     }
                     ToVmm::Persisted { result, .. } => {
+                        // Its waiter gone: the session is over.
                         let _ = persisted_tx.send(result);
                     }
                     ToVmm::Ready
@@ -3192,11 +3272,14 @@ mod linux_main {
             .open(&priv_path)
         {
             Ok(f) => {
+                // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
                 let _ = std::fs::remove_file(&priv_path);
                 f
             }
             Err(e) => {
+                // Its peer gone already: shut either way.
                 let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                // Closing: a reader's panic was printed; its replies are read already.
                 let _ = reader_thread.join();
                 return transient_reply(format!("eager_seed open priv file: {e}"));
             }
@@ -3214,7 +3297,9 @@ mod linux_main {
             }) {
                 Ok(p) => p,
                 Err(e) => {
+                    // Its peer gone already: shut either way.
                     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                    // Closing: a reader's panic was printed; its replies are read already.
                     let _ = reader_thread.join();
                     return transient_reply(format!("eager_seed write_private: {e}"));
                 }
@@ -3243,11 +3328,14 @@ mod linux_main {
                         json!({ "ok": true, "seeded": true })
                     }
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => transient_reply("eager_seed persist timeout"),
             }
         };
 
+        // Its peer gone already: shut either way.
         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        // Closing: a reader's panic was printed; its replies are read already.
         let _ = reader_thread.join();
         reply
     }
@@ -3271,12 +3359,15 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: `ram_base` was just mapped with `ram_bytes`.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
                 }
                 return transient_reply(format!("eager_disconnect connect: {e}"));
             }
         };
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
         let regions = vec![GuestRegion {
@@ -3418,6 +3509,7 @@ mod linux_main {
 
         let (uffd, wp) = match open_userfaultfd(true) {
             Ok(fd) => (fd, true),
+            // No write-protect userfaultfd here: a plain one, then none (below).
             Err(_) => match open_userfaultfd(false) {
                 Ok(fd) => (fd, false),
                 Err(e) => return transient_reply(format!("fdisk_uffd open_userfaultfd: {e:#}")),
@@ -3432,6 +3524,7 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: `ram_base` was just mapped with `ram_bytes`.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
                 }
                 return transient_reply(format!("fdisk_uffd reserve disk: {e:#}"));
@@ -3442,13 +3535,17 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: Both `ram_base` and `disk_base` were mapped above.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(disk_base.as_ptr().cast(), window_bytes as usize);
                 }
                 return transient_reply(format!("fdisk_uffd connect mem_sock: {e}"));
             }
         };
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
         let regions = vec![
@@ -3543,7 +3640,9 @@ mod linux_main {
                 Ok(s) => s,
                 Err(e) => return transient_reply(format!("fdisk_uffd connect stream_sock: {e}")),
             };
+            // Not zero: can't fail.
             let _ = gs.set_read_timeout(Some(Duration::from_secs(3)));
+            // Not zero: can't fail.
             let _ = gs.set_write_timeout(Some(Duration::from_secs(3)));
             if let Err(e) = gs.write_all(&token) {
                 return transient_reply(format!("fdisk_uffd write token: {e}"));
@@ -3721,8 +3820,12 @@ mod linux_main {
                     &cargs,
                     &[],
                 );
+                // Fired, then dropped mid-flight on purpose: the daemon must survive a commit cut
+                // off, landed or not.
                 let _ = fdisk_send(&mut gs, 5, &c_full, 8);
+                // Its peer gone already: shut either way.
                 let _ = gs.shutdown(std::net::Shutdown::Both);
+                // Its peer gone already: shut either way.
                 let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
                 return json!({
                     "ok": true,
@@ -3749,7 +3852,9 @@ mod linux_main {
                 };
                 match do_child_grpc_resize(control_sock, tenant, cell, target_size) {
                     Ok(()) => {
+                        // Its peer gone already: shut either way.
                         let _ = gs.shutdown(std::net::Shutdown::Both);
+                        // Its peer gone already: shut either way.
                         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
                         return json!({
                             "ok": true,
@@ -3767,7 +3872,9 @@ mod linux_main {
                         if err_val.get("fatal").and_then(Value::as_bool) == Some(true) {
                             return err_val;
                         }
+                        // Its peer gone already: shut either way.
                         let _ = gs.shutdown(std::net::Shutdown::Both);
+                        // Its peer gone already: shut either way.
                         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
                         return json!({
                             "ok": true,
@@ -3891,7 +3998,9 @@ mod linux_main {
             })
         })();
 
+        // Its peer gone already: shut either way.
         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        // Closing: a reader's panic was printed; its replies are read already.
         let _ = reader_thread.join();
         reply
     }
@@ -3918,6 +4027,7 @@ mod linux_main {
 
         let (uffd, wp) = match open_userfaultfd(true) {
             Ok(fd) => (fd, true),
+            // No write-protect userfaultfd here: a plain one, then none (below).
             Err(_) => match open_userfaultfd(false) {
                 Ok(fd) => (fd, false),
                 Err(e) => return transient_reply(format!("verify_post_resize uffd: {e:#}")),
@@ -3932,6 +4042,7 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: `ram_base` was just mapped with `ram_bytes`.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
                 }
                 return transient_reply(format!("verify_post_resize reserve disk: {e:#}"));
@@ -3942,13 +4053,17 @@ mod linux_main {
             Err(e) => {
                 // SAFETY: Both `ram_base` and `disk_base` were mapped above.
                 unsafe {
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(ram_base.as_ptr().cast(), ram_bytes as usize);
+                    // Unmapping what it mapped: fails only for a range not mapped.
                     let _ = libc::munmap(disk_base.as_ptr().cast(), window_bytes as usize);
                 }
                 return transient_reply(format!("verify_post_resize connect mem_sock: {e}"));
             }
         };
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
         let regions = vec![
@@ -4047,7 +4162,9 @@ mod linux_main {
                 Ok(s) => s,
                 Err(e) => return transient_reply(format!("verify_post_resize connect gs: {e}")),
             };
+            // Not zero: can't fail.
             let _ = gs.set_read_timeout(Some(Duration::from_secs(3)));
+            // Not zero: can't fail.
             let _ = gs.set_write_timeout(Some(Duration::from_secs(3)));
             if let Err(e) = gs.write_all(&token) {
                 return transient_reply(format!("verify_post_resize token: {e}"));
@@ -4107,7 +4224,9 @@ mod linux_main {
             json!({ "ok": true, "size": disk_size })
         })();
 
+        // Its peer gone already: shut either way.
         let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+        // Closing: a reader's panic was printed; its replies are read already.
         let _ = reader_thread.join();
         reply
     }
@@ -4139,14 +4258,18 @@ mod linux_main {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        // Exited already: nothing to kill; answered as a timeout.
                         let _ = child.kill();
+                        // Reaped already, or killed just now: answered as a timeout.
                         let _ = child.wait();
                         return transient_reply("vm-session timeout");
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
+                    // Exited already: nothing to kill; answered as a timeout.
                     let _ = child.kill();
+                    // Reaped already, or killed just now: answered as a timeout.
                     let _ = child.wait();
                     return transient_reply(format!("vm-session try_wait: {e}"));
                 }
@@ -4154,6 +4277,7 @@ mod linux_main {
         }
         let mut out = String::new();
         if let Some(mut stdout) = child.stdout.take() {
+            // Its output cut short: no reply line in it, answered as such below.
             let _ = stdout.read_to_string(&mut out);
         }
         for line in out.lines().rev() {
@@ -4213,6 +4337,7 @@ mod linux_main {
                         classify_tonic_status("MultiVmBurst.serve_memory", &status),
                     ));
                 }
+                // Timed out: answered as a transient failure, naming the call.
                 Err(_) => {
                     state.invalidate_control().await;
                     return Err((false, transient_reply("MultiVmBurst.serve_memory timeout")));
@@ -4256,6 +4381,7 @@ mod linux_main {
                 }
                 return Err(classify_tonic_status("MultiVmBurst.create_eager_mem", &status));
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 return Err(transient_reply("MultiVmBurst.create_eager_mem timeout"));
@@ -4265,11 +4391,14 @@ mod linux_main {
         let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let mem_sock =
             PathBuf::from(format!("/tmp/chaos-eseed-{}-{uniq}.sock", std::process::id()));
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&mem_sock);
         if let Err((_, err_val)) =
             serve_memory_with_retry(state, &mut control, tenant, cell, &mem_sock).await
         {
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&mem_sock);
+            // Cleanup, best effort: a temporary cell left is swept with its host.
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 control.delete_cell(proto::DeleteCellRequest { tenant, cell }),
@@ -4288,9 +4417,12 @@ mod linux_main {
             spawn_vm_session_child(spec, Duration::from_secs(5))
         })
         .await
+        // A child's panic answered as a failed reply, naming it.
         .unwrap_or_else(|e| transient_reply(format!("eager_seed join: {e}")));
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&mem_sock);
         if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            // Cleanup, best effort: a temporary cell left is swept with its host.
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 control.delete_cell(proto::DeleteCellRequest { tenant, cell }),
@@ -4345,6 +4477,7 @@ mod linux_main {
         for c in &requested_cells {
             let lock = state.cell_io_lock((c.tenant, c.cell)).await;
             _io_guards.push(lock.lock_owned().await);
+            // Whether it was open: closed now either way; no error.
             let _ = state.close_cell_now((c.tenant, c.cell)).await;
         }
 
@@ -4412,6 +4545,7 @@ mod linux_main {
                     }
                     break;
                 }
+                // Timed out: the control channel remade; this step of the burst ends early.
                 Err(_) => {
                     state.invalidate_control().await;
                     break;
@@ -4439,6 +4573,7 @@ mod linux_main {
                     }
                     continue;
                 }
+                // Timed out: the control channel remade; this step of the burst ends early.
                 Err(_) => {
                     state.invalidate_control().await;
                     continue;
@@ -4491,6 +4626,7 @@ mod linux_main {
                     }
                     continue;
                 }
+                // Timed out: the control channel remade; this step of the burst ends early.
                 Err(_) => {
                     state.invalidate_control().await;
                     continue;
@@ -4503,7 +4639,9 @@ mod linux_main {
             let pid = std::process::id();
             let mem_sock = PathBuf::from(format!("/tmp/chaos-dmem-{pid}-{uniq}.sock"));
             let stream_sock = PathBuf::from(format!("/tmp/chaos-dfdisk-{pid}-{uniq}.sock"));
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&mem_sock);
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&stream_sock);
             temp_socks.push(mem_sock.clone());
             temp_socks.push(stream_sock.clone());
@@ -4573,6 +4711,7 @@ mod linux_main {
             let uniq = state.tmp_seq.fetch_add(1, Ordering::Relaxed);
             let mem_sock =
                 PathBuf::from(format!("/tmp/chaos-deager-{}-{uniq}.sock", std::process::id()));
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&mem_sock);
             temp_socks.push(mem_sock.clone());
             match serve_memory_with_retry(state, &mut control, e_tenant, e_cell, &mem_sock).await {
@@ -4612,6 +4751,7 @@ mod linux_main {
                     spawn_vm_session_child(spec, Duration::from_secs(6))
                 })
                 .await
+                // A child's panic answered as a failed reply, naming it.
                 .unwrap_or_else(|e| transient_reply(format!("uffd child join: {e}")));
                 (req_meta, res)
             }));
@@ -4625,6 +4765,7 @@ mod linux_main {
                     spawn_vm_session_child(spec, Duration::from_secs(5))
                 })
                 .await
+                // A child's panic answered as a failed reply, naming it.
                 .unwrap_or_else(|e| transient_reply(format!("eager child join: {e}")))
             }));
         }
@@ -4657,6 +4798,7 @@ mod linux_main {
                             break;
                         }
                     }
+                    // Timed out: the control channel remade; the next round tries again.
                     Err(_) => {
                         shrink_state.invalidate_control().await;
                     }
@@ -4677,16 +4819,22 @@ mod linux_main {
                 eager_results.push(res);
             }
         }
-        let (shrinks_done, shrink_fatal) = shrink_handle.await.unwrap_or((0, None));
+        let (shrinks_done, shrink_fatal) = match shrink_handle.await {
+            Ok(outcome) => outcome,
+            // Its panic fails the burst, as a child's join does, after the cleanup below.
+            Err(err) => (0, Some(transient_reply(format!("MultiVmBurst shrink task: {err}")))),
+        };
 
         // Clean up temp sockets right away; keep temp cells until post-burst reopen checks finish.
         for sock in &temp_socks {
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(sock);
         }
 
         // Propagate any fatal error from children or ShrinkMemory immediately.
         if let Some(f) = shrink_fatal {
             for &(t, c) in &temp_cells {
+                // Cleanup, best effort: a temporary cell left is swept with its host.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(400),
                     control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
@@ -4698,6 +4846,7 @@ mod linux_main {
         for res in &eager_results {
             if res.get("fatal").and_then(Value::as_bool) == Some(true) {
                 for &(t, c) in &temp_cells {
+                    // Cleanup, best effort: a temporary cell left is swept with its host.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(400),
                         control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
@@ -4710,6 +4859,7 @@ mod linux_main {
         for (_, res) in &uffd_results {
             if res.get("fatal").and_then(Value::as_bool) == Some(true) {
                 for &(t, c) in &temp_cells {
+                    // Cleanup, best effort: a temporary cell left is swept with its host.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(400),
                         control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
@@ -4783,6 +4933,7 @@ mod linux_main {
                             return v;
                         }
                     }
+                    // Timed out under faults: this check skipped; a fatal answer is checked above.
                     Err(_) => {}
                 }
 
@@ -4830,7 +4981,9 @@ mod linux_main {
                         let pid = std::process::id();
                         let v_msock = PathBuf::from(format!("/tmp/chaos-dvmem-{pid}-{uniq}.sock"));
                         let v_ssock = PathBuf::from(format!("/tmp/chaos-dvstr-{pid}-{uniq}.sock"));
+                        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
                         let _ = std::fs::remove_file(&v_msock);
+                        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
                         let _ = std::fs::remove_file(&v_ssock);
                         if serve_memory_with_retry(
                             state,
@@ -4859,11 +5012,17 @@ mod linux_main {
                                 spawn_vm_session_child(vspec, Duration::from_secs(5))
                             })
                             .await
+                            // A child's panic answered as a failed reply, naming it.
                             .unwrap_or_else(|e| {
                                 transient_reply(format!("verify_post_resize join: {e}"))
                             });
+                            // Cleanup: a socket path gone already, or left in /tmp, harms no later
+                            // run.
                             let _ = std::fs::remove_file(&v_msock);
+                            // Cleanup: a socket path gone already, or left in /tmp, harms no later
+                            // run.
                             let _ = std::fs::remove_file(&v_ssock);
+                            // Cleanup, best effort: a temporary cell left is swept with its host.
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(800),
                                 control.delete_cell(proto::DeleteCellRequest {
@@ -4876,8 +5035,13 @@ mod linux_main {
                                 return vres;
                             }
                         } else {
+                            // Cleanup: a socket path gone already, or left in /tmp, harms no later
+                            // run.
                             let _ = std::fs::remove_file(&v_msock);
+                            // Cleanup: a socket path gone already, or left in /tmp, harms no later
+                            // run.
                             let _ = std::fs::remove_file(&v_ssock);
+                            // Cleanup, best effort: a temporary cell left is swept with its host.
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(800),
                                 control.delete_cell(proto::DeleteCellRequest {
@@ -4923,6 +5087,7 @@ mod linux_main {
 
         // Delete all temporary ephemeral memory and disk cells created for this burst.
         for (t, c) in temp_cells {
+            // Cleanup, best effort: a temporary cell left is swept with its host.
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
@@ -4989,6 +5154,8 @@ mod linux_main {
                 };
             let payload = build_extent_payload(client.cell(), seq, 4, seed);
             let write_fut = async {
+                // Cancelled mid-flight on purpose: its outcome is not the check; the reopen after
+                // is.
                 let _ = client
                     .write_with_barriers_async(
                         ExtentId { cell: client.cell(), sequence: seq },
@@ -4997,6 +5164,8 @@ mod linux_main {
                         WriteBarriers::default(),
                     )
                     .await;
+                // Cancelled mid-flight on purpose: its outcome is not the check; the reopen after
+                // is.
                 let _ = client.commit_async(None, Commit::Uploaded).await;
             };
             let cancelled = tokio::select! {
@@ -5156,6 +5325,7 @@ mod linux_main {
         let clear_cache_cap = req_bool(req, "clear_cache_cap", false);
         let dirty_budget_bytes = req.get("dirty_budget_bytes").and_then(Value::as_u64);
         let clear_dirty_budget = req_bool(req, "clear_dirty_budget", false);
+        // Past a u32: no headroom percent, as if none asked.
         let headroom_percent =
             req.get("headroom_percent").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         let clear_headroom = req_bool(req, "clear_headroom", false);
@@ -5189,6 +5359,7 @@ mod linux_main {
                 }
                 classify_tonic_status("SetDiskGovernance", &status)
             }
+            // Timed out: answered as a transient failure, naming the call.
             Err(_) => {
                 state.invalidate_control().await;
                 transient_reply("SetDiskGovernance timeout")
@@ -5215,6 +5386,7 @@ mod linux_main {
         let stream_sock = PathBuf::from(format!("/tmp/cladefs-stream-abuse-{pid}-{seq}.sock"));
 
         let res = tokio::task::spawn_blocking(move || -> Value {
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&stream_sock);
             let cid = CellId { tenant, id: cell };
             let cell_client = match CellClient::connect_cell(&vms_sock, cid) {
@@ -5238,6 +5410,7 @@ mod linux_main {
                 false,
                 listener.as_fd(),
             ) {
+                // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
                 let _ = std::fs::remove_file(&stream_sock);
                 if is_fatal_errno(errno) {
                     return json!({
@@ -5258,7 +5431,9 @@ mod linux_main {
 
             // 1. Out-of-bounds StreamRequest header -> `stream_bounds_err`.
             if let Ok(mut s1) = UnixStream::connect(&stream_sock) {
+                // Not zero: can't fail.
                 let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+                // Not zero: can't fail.
                 let _ = s1.set_write_timeout(Some(Duration::from_secs(2)));
                 if s1.write_all(&token).is_ok() {
                     let mut bad_hdr = [0u8; 16];
@@ -5267,8 +5442,12 @@ mod linux_main {
                     let _ = s1.write_all(&bad_hdr);
                     let mut probe_buf = [0u8; 16];
                     match s1.read(&mut probe_buf) {
+                        // Closed or broken: the daemon refused the out-of-bounds request, as it
+                        // should.
                         Ok(0) | Err(_) => bounds_closed = true,
                         Ok(n) => {
+                            // Cleanup: a socket path gone already, or left in /tmp, harms no later
+                            // run.
                             let _ = std::fs::remove_file(&stream_sock);
                             return json!({
                                 "ok": false,
@@ -5283,7 +5462,9 @@ mod linux_main {
 
             // 2. Concurrent second authenticated stream -> `stream_supersede`.
             if let Ok(mut s2) = UnixStream::connect(&stream_sock) {
+                // Not zero: can't fail.
                 let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+                // Not zero: can't fail.
                 let _ = s2.set_write_timeout(Some(Duration::from_secs(2)));
                 if s2.write_all(&token).is_ok()
                     && fdisk_send(&mut s2, 2, &info_req, 48 + 8).is_ok()
@@ -5291,7 +5472,9 @@ mod linux_main {
                 {
                     // Keep `s2` open while opening `s3` with the same token to supersede `s2`.
                     if let Ok(mut s3) = UnixStream::connect(&stream_sock) {
+                        // Not zero: can't fail.
                         let _ = s3.set_read_timeout(Some(Duration::from_secs(3)));
+                        // Not zero: can't fail.
                         let _ = s3.set_write_timeout(Some(Duration::from_secs(3)));
                         if s3.write_all(&token).is_ok()
                             && fdisk_send(&mut s3, 3, &info_req, 48 + 8).is_ok()
@@ -5299,6 +5482,7 @@ mod linux_main {
                         {
                             superseded = true;
                             let mut eof_buf = [0u8; 16];
+                            // Superseded: refused either way; the next stream is the check.
                             let _ = s2.read(&mut eof_buf);
                             drop(s2);
 
@@ -5342,6 +5526,8 @@ mod linux_main {
                                     Ok((_, body, status)) => {
                                         let errno = Errno::from_raw(status as i32);
                                         if is_fatal_errno(errno) {
+                                            // Cleanup: a socket path gone already, or left in /tmp,
+                                            // harms no later run.
                                             let _ = std::fs::remove_file(&stream_sock);
                                             return json!({
                                                 "ok": false,
@@ -5352,6 +5538,8 @@ mod linux_main {
                                         }
                                         break;
                                     }
+                                    // The connection broken: the pipeline ends; what it got is
+                                    // checked below.
                                     Err(_) => break,
                                 }
                             }
@@ -5360,6 +5548,7 @@ mod linux_main {
                 }
             }
 
+            // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
             let _ = std::fs::remove_file(&stream_sock);
             drop(cell_client);
             json!({
@@ -5769,6 +5958,7 @@ mod linux_main {
                 let Ok(Ok(stream)) = connected else {
                     return None;
                 };
+                // Latency only: a connection without it still serves.
                 let _ = stream.set_nodelay(true);
                 self.conns[host_idx] = Some((stream, Vec::with_capacity(4096)));
             }
@@ -5788,6 +5978,8 @@ mod linux_main {
             };
             let val = match serde_json::from_str::<Value>(line.trim()) {
                 Ok(v) => v,
+                // An answer not JSON: the connection dropped, answered as none (lost), as chaos
+                // may.
                 Err(_) => {
                     self.conns[host_idx] = None;
                     return None;
@@ -5949,6 +6141,7 @@ mod linux_main {
         if let Some(parent) = ctx.cfg.model_out.parent()
             && !parent.as_os_str().is_empty()
         {
+            // Its failure shows in the write after, which fails the run.
             let _ = std::fs::create_dir_all(parent);
         }
         let serialized = serde_json::to_string_pretty(&model_json)?;
@@ -6358,11 +6551,13 @@ mod linux_main {
             "cell": cell,
             "version": version,
         });
+        // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
         let _ = clients.call(ctx, target_host, &warm_req, Duration::from_secs(2)).await;
         ctx.probes.inc_warm_races();
 
         if rng.chance(55) {
             let target_bytes = if rng.chance(50) { 0 } else { 4 * 1024 * 1024 };
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -6399,6 +6594,7 @@ mod linux_main {
                 "force_reopen": rng.chance(30),
                 "race_duplicate": rng.chance(35),
             });
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients.call(ctx, host, &req, Duration::from_secs(2)).await;
         } else {
             let req = json!({
@@ -6407,6 +6603,7 @@ mod linux_main {
                 "cell": cell,
                 "drop_local": false,
             });
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients.call(ctx, host, &req, Duration::from_secs(2)).await;
         }
     }
@@ -6433,6 +6630,7 @@ mod linux_main {
 
         // Sync before takeover so uploaded durability invariants advance cleanly.
         if rng.chance(70) {
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -6512,6 +6710,7 @@ mod linux_main {
                 }
             }
             if old_host != target_host && rng.chance(60) {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -6623,6 +6822,8 @@ mod linux_main {
                                 Duration::from_secs(2),
                             )
                             .await;
+                        // Chaos: call records a fatal answer itself; a lost or refused one is the
+                        // chaos's.
                         let _ = clients
                             .call(
                                 ctx,
@@ -6671,6 +6872,8 @@ mod linux_main {
                     if h_res.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool)
                         == Some(true)
                     {
+                        // Chaos: call records a fatal answer itself; a lost or refused one is the
+                        // chaos's.
                         let _ = clients
                             .call(
                                 ctx,
@@ -6689,6 +6892,8 @@ mod linux_main {
                         }
                     }
                 } else {
+                    // Chaos: call records a fatal answer itself; a lost or refused one is the
+                    // chaos's.
                     let _ = clients
                         .call(
                             ctx,
@@ -6896,6 +7101,7 @@ mod linux_main {
             "capacity": slot.expected_min_size.max(DEFAULT_CELL_CAPACITY),
             "seed": rng.next_u64().max(1),
         });
+        // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
         let _ = clients.call(ctx, host_idx, &req, Duration::from_secs(2)).await;
         ctx.probes.inc_cancels();
     }
@@ -6922,6 +7128,7 @@ mod linux_main {
             snap
         };
         if let Some((tenant, cell)) = prev.cladefs_id {
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -6930,6 +7137,7 @@ mod linux_main {
                     Duration::from_secs(2),
                 )
                 .await;
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -6939,6 +7147,7 @@ mod linux_main {
                 )
                 .await;
         }
+        // Created or not: the slot is tried again at its next step.
         let _ = ensure_slot_created(ctx, clients, rng, slot_idx).await;
     }
 
@@ -7114,6 +7323,7 @@ mod linux_main {
             } else if let Ok(g) = ctx.density_burst_locks[1 - preferred].clone().try_lock_owned() {
                 (1 - preferred, g)
             } else {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -7132,6 +7342,7 @@ mod linux_main {
                 m.cells[idx].cladefs_id.is_none() || m.cells[idx].deleted
             };
             if needs_create {
+                // Created or not: the slot is tried again at its next step.
                 let _ = ensure_slot_created(ctx, clients, rng, idx).await;
             }
         }
@@ -7309,6 +7520,7 @@ mod linux_main {
             .await;
         } else if roll < 96 {
             let host_idx = rng.range(2);
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -7568,6 +7780,7 @@ mod linux_main {
             // Delete intermediate ancestors first, shrink memory, then verify deepest leaf still reads!
             let (leaf_host, leaf_t, leaf_c) = *created.last().unwrap();
             for &(h, t, c) in &created[..created.len() - 1] {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -7577,6 +7790,7 @@ mod linux_main {
                     )
                     .await;
             }
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -7607,6 +7821,7 @@ mod linux_main {
                 ctx.probes.inc_verifies();
                 bucket_cell::buggify::probe("pressure_deep_fork_leaf_verified");
             }
+            // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
             let _ = clients
                 .call(
                     ctx,
@@ -7617,6 +7832,7 @@ mod linux_main {
                 .await;
         } else {
             for (h, t, c) in created {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -7656,6 +7872,7 @@ mod linux_main {
                 "clear_headroom": true,
             })
         };
+        // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
         let _ = clients.call(ctx, host_idx, &req, Duration::from_secs(2)).await;
     }
 
@@ -7678,6 +7895,7 @@ mod linux_main {
             "cell": cell,
             "seed": seed,
         });
+        // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
         let _ = clients.call(ctx, snap.owner_host_idx, &req, Duration::from_secs(4)).await;
     }
 
@@ -7698,6 +7916,7 @@ mod linux_main {
                 do_block_discard_resize(ctx, clients, rng, slot_idx).await;
             } else if roll < 58 {
                 let host_idx = rng.range(2);
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -7790,6 +8009,7 @@ mod linux_main {
                 continue;
             }
             for disk_id in ["disk-0", "disk-1"] {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(
                         ctx,
@@ -7907,6 +8127,7 @@ mod linux_main {
         // drain test does not wait on long-lived agent `pidfd`s (TASK-79.100).
         for h in 0..2 {
             if up[h] {
+                // Chaos: call records a fatal answer itself; a lost or refused one is the chaos's.
                 let _ = clients
                     .call(ctx, h, &json!({ "op": "CloseAllCells" }), Duration::from_secs(2))
                     .await;

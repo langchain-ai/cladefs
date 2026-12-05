@@ -145,7 +145,13 @@ mod imp {
     fn find_panic_line(log_path: &Path) -> Option<String> {
         let bytes = match fs::read(log_path) {
             Ok(bytes) => bytes,
-            Err(_) => return None,
+            // No log: no daemon ran here, and none logged a panic.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => audit_fail(
+                "cladefsd_log_unreadable",
+                "DAEMON_LOG_UNREADABLE",
+                &format!("log={} err={err}", log_path.display()),
+            ),
         };
         let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
@@ -217,9 +223,11 @@ mod imp {
     /// Returns whether `/proc/<pid>/status` shows `SIGTERM` (signal 15, bit 14) blocked in
     /// `SigBlk`, or `None` if the status file cannot be read.
     fn proc_blocks_sigterm(pid: i32) -> Option<bool> {
+        // Unreadable (the process gone): none, which the wait for its handlers takes as ready.
         let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         for line in status.lines() {
             if let Some(hex) = line.strip_prefix("SigBlk:") {
+                // Not hex: none, as for an unreadable status.
                 let mask = u64::from_str_radix(hex.trim(), 16).ok()?;
                 return Some((mask & (1u64 << (libc::SIGTERM - 1))) != 0);
             }
@@ -406,6 +414,7 @@ mod imp {
             );
         };
         let version = if !ver_str.is_empty() && ver_str.bytes().all(|b| b.is_ascii_digit()) {
+            // Digits that overflow a u32: no version, which fails the audit below.
             ver_str.parse::<u32>().ok()
         } else {
             None
@@ -769,7 +778,9 @@ mod imp {
     ) -> Result<(u16, Vec<u8>)> {
         let mut stream = TcpStream::connect_timeout(&endpoint.addr, timeout)
             .with_context(|| format!("connecting to {}", endpoint.host_header))?;
+        // Not zero, as connect_timeout's was: can't fail.
         let _ = stream.set_read_timeout(Some(timeout));
+        // Not zero, as connect_timeout's was: can't fail.
         let _ = stream.set_write_timeout(Some(timeout));
 
         let req = format!(
@@ -958,7 +969,9 @@ mod imp {
             Err(err) => return AgentReply::Unreachable(format!("connect {addr}: {err}")),
         };
         let io_timeout = Duration::from_millis(timeout_ms.saturating_add(2000));
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(io_timeout));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
         let req = format!("EXEC {timeout_ms} {cmd}\n");
@@ -977,12 +990,15 @@ mod imp {
                 let rc = rc_s.parse::<i32>().unwrap_or(1);
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
                 let mut buf = vec![0u8; len];
+                // Its output cut short: for diagnostics alone; the verdict is its rc, read already.
                 let _ = reader.read_exact(&mut buf);
                 AgentReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned())
             }
             ["TIMEOUT", len_s] => {
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
                 let mut buf = vec![0u8; len];
+                // Its output cut short: for diagnostics alone; the verdict, a timeout, is read
+                // already.
                 let _ = reader.read_exact(&mut buf);
                 AgentReply::Timeout(String::from_utf8_lossy(&buf).into_owned())
             }
@@ -993,6 +1009,7 @@ mod imp {
     /// Invokes `cmd` on `host_addr` over `chaos-agent`'s TCP `EXEC` protocol, retrying briefly
     /// across nemesis partitions/pauses/restarts without stalling past `max_virtual_ms`.
     fn agent_exec_with_retry(host_addr: &str, timeout_ms: u64, cmd: &str) -> AgentReply {
+        // Unresolvable: answered unreachable, naming the address.
         let addr = match host_addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
             Some(a) => a,
             None => return AgentReply::Unreachable(format!("invalid host address {host_addr:?}")),
@@ -1089,7 +1106,12 @@ mod imp {
                     // skip if absent on this S3 endpoint (served by a separate S3 node).
                     let fetched = match fetch_bucket_keys(&endpoint, cell_bucket) {
                         Ok(FetchKeysOutcome::Keys(keys)) => Some(keys),
-                        Ok(FetchKeysOutcome::BucketMissing) | Err(_) => None,
+                        Ok(FetchKeysOutcome::BucketMissing) => None,
+                        Err(err) => audit_fail(
+                            "bucket_audit_unreachable",
+                            "BUCKET_AUDIT_UNREACHABLE",
+                            &format!("s3={} bucket={cell_bucket} err={err:#}", cfg.s3),
+                        ),
                     };
                     bucket_cache.insert(cell_bucket.to_owned(), fetched);
                 }

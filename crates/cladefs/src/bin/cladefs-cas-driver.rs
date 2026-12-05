@@ -170,9 +170,11 @@ mod linux_main {
                         continue;
                     }
                 };
+                // Latency only: a connection without it still serves.
                 let _ = tcp.set_nodelay(true);
                 let sock = Arc::clone(&control_sock);
                 tokio::spawn(async move {
+                    // Either side gone: the forwarded connection ends; its client retries.
                     let _ = forward_connection(tcp, &sock).await;
                 });
             }
@@ -218,6 +220,7 @@ mod linux_main {
             })
             .await?;
             if n == 0 {
+                // Its peer gone already: shut either way.
                 let _ = poll_fn(|cx| Pin::new(&mut *writer).poll_shutdown(cx)).await;
                 return Ok(());
             }
@@ -682,32 +685,38 @@ mod linux_main {
 
         async fn agent_exec(&self, timeout_ms: u64, shell_cmd: &str) -> Option<(bool, String)> {
             let agent_addr = self.agent.as_deref()?;
+            // Unreachable, timed out or cut off (a host down, as chaos makes it): none, as for a
+            // host with no agent; callers take the step for not done.
+            let reply = Self::agent_reply(agent_addr, timeout_ms, shell_cmd).await.ok()?;
+            let (hdr, body) = reply.split_once('\n')?;
+            Some((hdr.starts_with("RC 0 "), body.trim().to_owned()))
+        }
+
+        /// The agent at `agent_addr`'s reply to `shell_cmd`, run there within `timeout_ms`: its
+        /// header line, then what the command printed.
+        async fn agent_reply(
+            agent_addr: &str,
+            timeout_ms: u64,
+            shell_cmd: &str,
+        ) -> std::io::Result<String> {
             let mut stream = tokio::time::timeout(
                 Duration::from_millis(500),
                 tokio::net::TcpStream::connect(agent_addr),
             )
-            .await
-            .ok()?
-            .ok()?;
+            .await??;
             let line = format!("EXEC {timeout_ms} {shell_cmd}\n");
             tokio::time::timeout(
                 Duration::from_millis(500),
                 tokio::io::AsyncWriteExt::write_all(&mut stream, line.as_bytes()),
             )
-            .await
-            .ok()?
-            .ok()?;
+            .await??;
             let mut buf = Vec::new();
             tokio::time::timeout(
                 Duration::from_millis(timeout_ms.saturating_add(500)),
                 tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf),
             )
-            .await
-            .ok()?
-            .ok()?;
-            let reply = String::from_utf8_lossy(&buf);
-            let (hdr, body) = reply.split_once('\n')?;
-            Some((hdr.starts_with("RC 0 "), body.trim().to_owned()))
+            .await??;
+            Ok(String::from_utf8_lossy(&buf).into_owned())
         }
 
         async fn fetch_incarnation(&self) -> u64 {
@@ -785,18 +794,22 @@ mod linux_main {
             let Ok(mut stream) = StdTcpStream::connect_timeout(
                 &match addr.parse() {
                     Ok(sa) => sa,
+                    // Not an address: no agent there to ask.
                     Err(_) => continue,
                 },
                 Duration::from_millis(500),
             ) else {
                 continue;
             };
+            // Not zero: can't fail.
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            // Not zero: can't fail.
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             if stream.write_all(b"HEALTH\n").is_err() {
                 continue;
             }
             let mut reply = String::new();
+            // A reply cut short: no PANIC in it, as no reply; the next check asks again.
             let _ = stream.read_to_string(&mut reply);
             if reply.starts_with("PANIC") {
                 fail_hard("cladefsd_panic", &format!("agent={addr} reply={}", reply.trim()));
@@ -1021,7 +1034,8 @@ mod linux_main {
         }
 
         for h in handles {
-            let _ = h.await;
+            // A worker's panic is the driver's bug: the run fails, never passes without it.
+            h.await.context("a CAS worker panicked")?;
         }
         stop.store(true, Ordering::Relaxed);
 
@@ -1216,6 +1230,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1320,6 +1335,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1390,6 +1406,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1575,6 +1592,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1679,6 +1697,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1819,6 +1838,7 @@ mod linux_main {
                         ),
                     );
                 }
+                // Timed out: counted transient; the channel remade.
                 Err(_) => {
                     metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                     hosts[host_idx].reset_channel().await;
@@ -1906,6 +1926,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -1974,6 +1995,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient; the channel remade.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
                 hosts[host_idx].reset_channel().await;
@@ -2035,6 +2057,7 @@ mod linux_main {
                     clear_dirty_budget: false,
                     placement: None,
                 };
+                // Chaos, best effort: restored by the final pass if lost.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
                     ctrl.set_disk_governance(relax_req),
@@ -2090,6 +2113,7 @@ mod linux_main {
         metrics.corrupt_injects_ok.fetch_add(1, Ordering::Relaxed);
         // Clear RAM cache so subsequent reads MUST touch the corrupted `.up` pack on disk.
         if let Ok(mut ctrl) = hosts[host_idx].control_client().await {
+            // Not shrunk: the reads below find good bytes from memory instead, still checked.
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
@@ -2156,6 +2180,7 @@ mod linux_main {
                     PeerEndpoint { address: hosts[1].peer_addr.clone(), site: String::new() },
                 ],
             };
+            // Chaos, best effort: the final pass restores the ring.
             let _ =
                 tokio::time::timeout(Duration::from_millis(800), ctrl.set_scoped_peers(both)).await;
         }
@@ -2214,6 +2239,7 @@ mod linux_main {
                     let act_seed = oracle.lock().unwrap().alloc_seed();
                     let action_sha =
                         cas::sha256(format!("cas-drain-expire-{act_seed:016x}").as_bytes());
+                    // Chaos, best effort: the action's outcome is not the oracle's.
                     let _ = tokio::time::timeout(
                         Duration::from_millis(800),
                         target_client.put_action_result(PutActionResultRequest {
@@ -2288,6 +2314,7 @@ mod linux_main {
                     ),
                 );
             }
+            // Timed out: counted transient.
             Err(_) => {
                 metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
             }
@@ -2313,6 +2340,7 @@ mod linux_main {
                         PeerEndpoint { address: hosts[1].peer_addr.clone(), site: String::new() },
                     ],
                 };
+                // Best effort before the final verification, which checks what is reachable.
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), ctrl.set_scoped_peers(both))
                         .await;
@@ -2329,17 +2357,20 @@ mod linux_main {
                     clear_dirty_budget: false,
                     placement: None,
                 };
+                // Best effort before the final verification, which checks what is reachable.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(500),
                     ctrl.set_disk_governance(relax),
                 )
                 .await;
+                // Best effort before the final verification, which checks what is reachable.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
                     ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
                 )
                 .await;
             }
+            // Flushed or not: the oracle records only what a flush acknowledged.
             let _ = flush_host(hosts, oracle, metrics, host_idx).await;
         }
         check_agent_panics(agents);
