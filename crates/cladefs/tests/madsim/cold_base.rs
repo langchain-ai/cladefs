@@ -905,10 +905,13 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         0,
         "warm Step 2 peers must have 0 bucket pass-throughs"
     );
-    assert!(
-        peer_warm_after_s2 - peer_warm_before_s2 >= 30,
-        "warm Step 2 peers must serve >= 30 parts from memory/part_cache (got {})",
-        peer_warm_after_s2 - peer_warm_before_s2
+    // Every part host3 was given by a peer, its peers served warm. How many that is depends on
+    // how many of half A's parts the seed's keys give host3 itself as their rendezvous owner,
+    // which it has in its own PartCache from Step 1's pass-throughs (28 of 48 at seed 62).
+    assert_eq!(
+        peer_warm_after_s2 - peer_warm_before_s2,
+        s2_deltas[2].peer_parts,
+        "warm Step 2 peers must serve from memory/part_cache every part host3 was given by a peer"
     );
     assert_eq!(
         scrape_prom_u64(&nodes[2], "cladefsd_base_hydration_promotions_total{stage=\"1\"}"),
@@ -1538,6 +1541,16 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
 
     // --- Phase B: Read all 96 parts on host2 -> 100% local PartCache, 0 bucket part/tail GETs ---
     wan.reset_metrics();
+    let by_priority = |source: &str, priority: &str| {
+        scrape_prom_u64(
+            &nodes[1],
+            &format!(
+                "cladefsd_part_fetches_by_priority_total{{source=\"{source}\",priority=\"{priority}\"}}"
+            ),
+        )
+    };
+    let cache_demand_before = by_priority("part_cache", "demand");
+    let cache_ahead_before = by_priority("part_cache", "ahead");
     let h2_before = snapshot_node(&nodes[1]);
     let read_start = madsim::time::Instant::now();
     let version2 = base.version2;
@@ -1582,12 +1595,17 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
         0,
         "post-hydration scan must experience 0 foreground demand R2 stalls"
     );
-    assert!(
-        scrape_prom_u64(
-            &nodes[1],
-            "cladefsd_part_fetches_by_priority_total{source=\"part_cache\",priority=\"demand\"}"
-        ) >= total_extents * 2,
-        "post-hydration scan must record all demand parts served from part_cache in Prometheus"
+    // Each extent's part 0 is demanded, and its part 1, held in the local PartCache, is read ahead
+    // with it on that first touch (board 15816's zero-amplification local read-ahead): Prometheus
+    // records each of the 96 parts once, from part_cache, by the priority it was asked at.
+    assert_eq!(
+        (
+            by_priority("part_cache", "demand") - cache_demand_before,
+            by_priority("part_cache", "ahead") - cache_ahead_before,
+        ),
+        (total_extents, total_extents),
+        "post-hydration scan must record every part served from part_cache in Prometheus: \
+         (demand, ahead)"
     );
 }
 
