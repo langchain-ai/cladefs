@@ -477,6 +477,8 @@ impl OpenCell {
             incarnation: node_local::Incarnation::now(),
             #[cfg(test)]
             before_made_version: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            drop_reached_uploader: std::sync::atomic::AtomicBool::new(false),
             on_close: Default::default(),
         })
     }

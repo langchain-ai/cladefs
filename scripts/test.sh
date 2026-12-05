@@ -182,6 +182,7 @@ if part scripts; then
     "$root/scripts/license-headers.py"
     "$root/crates/cladefs/mutants.sh" --check
     "$root/crates/bucket_cell/mutants.sh" --check
+    "$root/crates/extent_frame/mutants.sh" --check
     "$root/scripts/loom-mutants.sh" --check
     # Firecracker's lock as Cargo resolves it with cladefs's crates, which only Linux builds: a
     # dependency added to them went unnoticed on macOS (TASK-395).

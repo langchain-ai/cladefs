@@ -3183,24 +3183,29 @@ async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
     let seen_id = listed[0].id;
     let drop_ids = std::collections::BTreeSet::from([seen_id]);
 
-    // `drop_versions` must wait for `versions_ops` rather than completing ahead of `made_version_on`.
-    {
-        use futures::FutureExt as _;
-        let drop_probe = writer.drop_versions(&drop_ids);
-        let mut drop_probe = std::pin::pin!(drop_probe);
-        assert!(
-            drop_probe.as_mut().now_or_never().is_none(),
-            "drop_versions must wait until in-flight make_version finishes source bookkeeping"
-        );
-    }
-
+    // `drop_versions` must wait on `versions_ops` without entering `uploader.drop_versions` while
+    // `make_version` is paused before `made_version_on` (board 15845, review 515 #3296).
     let w_drop = Arc::clone(&writer);
-    let drop_task = tokio::spawn(async move { w_drop.drop_versions(&drop_ids).await });
+    let mut drop_task = tokio::spawn(async move { w_drop.drop_versions(&drop_ids).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut drop_task).await.is_err(),
+        "drop_versions must block on versions_ops until in-flight make_version finishes"
+    );
+    assert!(
+        !writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
+        "drop_versions must not enter uploader.drop_versions while make_version holds versions_ops"
+    );
+    assert_eq!(writer.versions().await.len(), 1, "version must remain listed while blocked");
+
     let _ = proceed_tx.send(());
 
     let made_id = make_task.await.unwrap().unwrap();
     assert_eq!(made_id, seen_id);
     drop_task.await.unwrap().unwrap();
+    assert!(
+        writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
+        "drop_versions must proceed to uploader once make_version releases versions_ops"
+    );
 
     assert!(
         writer.versions().await.is_empty(),
@@ -3209,6 +3214,27 @@ async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
     assert!(
         host_cell::version_made_of_on(&writer.host, writer.cell(), made_id).is_none(),
         "dropped version must not be resurrected in versions_made"
+    );
+
+    // Review 515 #3299: cancelling `drop_versions` mid-flight after it acquires `versions_ops`
+    // must still forget the version's source record in `versions_made`.
+    let id2 = writer.make_version(None).await.unwrap();
+    assert!(host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_some());
+    writer.drop_reached_uploader.store(false, std::sync::atomic::Ordering::Release);
+    let drop_id2 = std::collections::BTreeSet::from([id2]);
+    {
+        use futures::FutureExt as _;
+        let mut drop_fut = std::pin::pin!(writer.drop_versions(&drop_id2));
+        let _ = drop_fut.as_mut().now_or_never();
+        assert!(
+            writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
+            "uncontested drop_versions must acquire versions_ops on first poll"
+        );
+        // Drop `drop_fut` without driving it to completion (simulates caller cancellation).
+    }
+    assert!(
+        host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_none(),
+        "cancelled drop_versions must still forget versions_made"
     );
     Arc::try_unwrap(writer).ok().expect("only test holds writer").close().await;
 }

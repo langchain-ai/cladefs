@@ -287,6 +287,10 @@ pub struct OpenCell {
     before_made_version: std::sync::Mutex<
         Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     >,
+    /// Test observation flag set in [`OpenCell::drop_versions`] only after `versions_ops` is
+    /// acquired and right before calling `uploader.drop_versions` (review 515 #3296).
+    #[cfg(test)]
+    drop_reached_uploader: std::sync::atomic::AtomicBool,
     /// cladefs: invoked once after all other fields of this open cell have dropped (board 8237,
     /// board 11701): last field so its `Drop` runs after `local` and `uploader` are closed.
     on_close: OnClose,
@@ -2353,12 +2357,25 @@ impl OpenCell {
         let admitted = self.admit(Changing::Versions)?;
         let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let _versions_ops = self.versions_ops.write(&self.halt).await?;
-        let dropped = uploader.drop_versions(ids).await.map_err(upload_errno);
-        // cladefs: forgotten as made here, dropped or not: a drop that failed may have taken
-        // effect, and one that didn't is the caller's to retry, which needs no open cell made here
-        // (TASK-610).
-        host_cell::dropped_versions_on(&self.host, self.cell(), ids);
-        Ok(dropped?)
+        #[cfg(test)]
+        self.drop_reached_uploader.store(true, std::sync::atomic::Ordering::Release);
+        // cladefs: forgotten as made here, dropped, failed, or cancelled: a drop that failed or
+        // was cancelled mid-flight may already have suppressed or removed the version in the
+        // uploader, and one that didn't is the caller's to retry, which needs no open cell made
+        // here (TASK-610, review 515 #3299). Dropped before `_versions_ops`.
+        struct ForgetOnDrop<'a> {
+            host: &'a crate::Host,
+            cell: CellId,
+            ids: &'a BTreeSet<u64>,
+        }
+        impl Drop for ForgetOnDrop<'_> {
+            fn drop(&mut self) {
+                host_cell::dropped_versions_on(self.host, self.cell, self.ids);
+            }
+        }
+        let _forget = ForgetOnDrop { host: &self.host, cell: self.cell(), ids };
+        uploader.drop_versions(ids).await.map_err(upload_errno)?;
+        Ok(())
     }
 
     /// cladefs: shares the version `id`, if `shared`, or no longer: forks of it into other tenants'

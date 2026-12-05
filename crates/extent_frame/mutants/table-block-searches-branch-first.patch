@@ -4,7 +4,7 @@
 # Killer: table::tests::table_lookup_across_multiple_branches_and_blocks
 --- a/crates/extent_frame/src/table.rs
 +++ b/crates/extent_frame/src/table.rs
-@@ -273,6 +273,9 @@ impl TableFooter {
+@@ -273,7 +273,10 @@ impl TableFooter {
      /// The block that holds `id`, if any does, searching the block index in [`ExtentId`]'s order
      /// (sequence number first, then cell; TASK-481 / board 2304).
      pub fn block(&self, id: ExtentId) -> Option<&Block> {

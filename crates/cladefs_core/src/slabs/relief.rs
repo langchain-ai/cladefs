@@ -82,6 +82,14 @@ pub(super) struct GovernorTick {
     tick: Box<dyn FnMut(&mut dyn FnMut()) + Send>,
 }
 
+/// Active governor callback slot on [`Reliever`], tagged with a monotonic generation so an older
+/// callback whose `tick()` was temporarily taken out (or a stale startup handoff) can never
+/// overwrite a newer replacement (review 515 #3294).
+struct GovernorSlot {
+    generation: u64,
+    tick: Option<GovernorTick>,
+}
+
 /// The relief/eviction thread's: what wakes it, whether it runs, and its optional periodic
 /// governor tick (board 11703).
 pub(super) struct Reliever {
@@ -91,7 +99,11 @@ pub(super) struct Reliever {
     /// would make room for fail.
     running: AtomicBool,
     /// Optional periodic memory-governor tick driven on the same thread as slab relief.
-    governor: Mutex<Option<GovernorTick>>,
+    governor: Mutex<GovernorSlot>,
+    /// Test hook signaled right after the relief thread observes an empty queue and selects its
+    /// indefinite `wanted.wait()` (review 515 #3295).
+    #[cfg(test)]
+    on_indefinite_wait: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 impl Reliever {
@@ -138,31 +150,50 @@ pub(super) fn attach_governor_on(
         return false;
     }
     let gov = GovernorTick { interval, next: Instant::now(), tick: Box::new(tick) };
+    // Hold `pending_governor` across both the published fast path and the pending handoff so
+    // startup's post-publication drain in `relieve_with_on_hooks` can never overwrite a newer
+    // governor attached directly after publication (review 515 #3294). Lock order is always
+    // `pending_governor` -> `reliever.governor`.
+    let mut pending = slabs.pending_governor.lock().unwrap();
     if let Some(slot) = slabs.reliever.get() {
+        *pending = None;
         let Some(reliever) = slot.as_ref() else {
             return false;
         };
         if !reliever.running.load(Ordering::Acquire) {
             return false;
         }
-        *reliever.governor.lock().unwrap() = Some(gov);
+        install_governor(reliever, gov);
+        drop(pending);
         reliever.wanted.signal();
         return true;
     }
-    *slabs.pending_governor.lock().unwrap() = Some(gov);
-    // Re-check in case `relieve_with_on` initialized `slabs.reliever` concurrently.
+    *pending = Some(gov);
+    // Re-check while still holding `pending` in case `relieve_with_on_hooks` published
+    // `slabs.reliever` concurrently.
     if let Some(slot) = slabs.reliever.get() {
         let Some(reliever) = slot.as_ref() else {
-            slabs.pending_governor.lock().unwrap().take();
+            *pending = None;
             return false;
         };
-        if let Some(gov) = slabs.pending_governor.lock().unwrap().take() {
-            *reliever.governor.lock().unwrap() = Some(gov);
-            reliever.wanted.signal();
+        if !reliever.running.load(Ordering::Acquire) {
+            *pending = None;
+            return false;
         }
-        return reliever.running.load(Ordering::Acquire);
+        if let Some(gov) = pending.take() {
+            install_governor(reliever, gov);
+        }
+        drop(pending);
+        reliever.wanted.signal();
+        return true;
     }
     true
+}
+
+fn install_governor(reliever: &Reliever, gov: GovernorTick) {
+    let mut slot = reliever.governor.lock().unwrap();
+    slot.generation = slot.generation.wrapping_add(1);
+    slot.tick = Some(gov);
 }
 
 /// Starts the relief of starved arenas on `slabs`, on a thread of its own, which frees runs with
@@ -172,13 +203,22 @@ pub(super) fn relieve_with_on(
     slabs: &Arc<HostSlabs>,
     evict: impl FnMut(Option<ArenaId>, u64) -> u64 + Send + 'static,
 ) -> std::io::Result<()> {
-    relieve_with_on_hook(slabs, evict, || {})
+    relieve_with_on_hooks(
+        slabs,
+        evict,
+        || {},
+        || {},
+        #[cfg(test)]
+        None,
+    )
 }
 
-fn relieve_with_on_hook(
+fn relieve_with_on_hooks(
     slabs: &Arc<HostSlabs>,
     evict: impl FnMut(Option<ArenaId>, u64) -> u64 + Send + 'static,
     after_spawn: impl FnOnce(),
+    after_publish: impl FnOnce(),
+    #[cfg(test)] on_indefinite_wait: Option<std::sync::mpsc::SyncSender<()>>,
 ) -> std::io::Result<()> {
     let mut started = Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -186,12 +226,17 @@ fn relieve_with_on_hook(
     ));
     let weak = Arc::downgrade(slabs);
     let mut after_spawn = Some(after_spawn);
+    #[cfg(test)]
+    let mut on_indefinite_wait = on_indefinite_wait;
     let published = slabs.reliever.get_or_init(|| {
         let pending = slabs.pending_governor.lock().unwrap().take();
+        let initial_gen = u64::from(pending.is_some());
         let reliever = Arc::new(Reliever {
             wanted: Signal::new(),
             running: AtomicBool::new(true),
-            governor: Mutex::new(pending),
+            governor: Mutex::new(GovernorSlot { generation: initial_gen, tick: pending }),
+            #[cfg(test)]
+            on_indefinite_wait: Mutex::new(on_indefinite_wait.take()),
         });
         let thread = reliever.clone();
         let spawned =
@@ -208,13 +253,18 @@ fn relieve_with_on_hook(
     if started.is_ok()
         && let Some(reliever) = published.as_ref()
     {
-        // Board 15448 (review 298 #1732): once `OnceLock::get_or_init` publishes `slabs.reliever`,
-        // pick up any governor attached during startup and signal the relief thread so a scrub
-        // fallback or arena starvation that observed `reliever() == None` while the thread entered
-        // its first wait cannot strand it indefinitely.
-        if let Some(gov) = slabs.pending_governor.lock().unwrap().take() {
-            *reliever.governor.lock().unwrap() = Some(gov);
+        after_publish();
+        // Board 15448 (review 298 #1732, review 515 #3294): once `OnceLock::get_or_init` publishes
+        // `slabs.reliever`, pick up any governor still waiting in `pending_governor` under the
+        // same lock `attach_governor_on` takes (so any newer direct attachment has already cleared
+        // `pending_governor`), and signal the relief thread so a scrub fallback or arena
+        // starvation that observed `reliever() == None` while the thread entered its first wait
+        // cannot strand it indefinitely.
+        let mut pending = slabs.pending_governor.lock().unwrap();
+        if let Some(gov) = pending.take() {
+            install_governor(reliever, gov);
         }
+        drop(pending);
         reliever.wanted.signal();
     }
     started
@@ -326,6 +376,7 @@ fn relieve(
             .governor
             .lock()
             .unwrap()
+            .tick
             .as_ref()
             .map(|gov| gov.next.saturating_duration_since(now));
         let scrub_wait = slabs.upgrade().and_then(|s| s.pending_scrub_wait(now));
@@ -336,7 +387,14 @@ fn relieve(
         match wait_for {
             Some(dur) if dur.is_zero() => {}
             Some(dur) => reliever.wanted.wait_timeout(dur),
-            None => reliever.wanted.wait(),
+            None => {
+                #[cfg(test)]
+                if let Some(tx) = reliever.on_indefinite_wait.lock().unwrap().take() {
+                    // Test receiver may have already timed out and dropped.
+                    let _ = tx.send(());
+                }
+                reliever.wanted.wait();
+            }
         }
         if !reliever.running.load(Ordering::Acquire) {
             break;
@@ -347,7 +405,7 @@ fn relieve(
         // pass under `Holding::work("memory governor")` so any panic on the unified eviction
         // thread aborts the daemon naming `"memory governor"` rather than silently halting relief
         // and governance (hotbed review 140 #521, review 293 #1711).
-        let supervised = reliever.governor.lock().unwrap().is_some();
+        let supervised = reliever.governor.lock().unwrap().tick.is_some();
         let _supervised = supervised.then(|| local_cell::shared::Holding::work("memory governor"));
         // Drain any due deferred failed slab scrubs on the already-running eviction thread with
         // bounded exponential backoff when no dedicated retry thread is active (review 291 #1684,
@@ -356,13 +414,13 @@ fn relieve(
         relieve_pass(node, &mut evict);
         let due = {
             let mut slot = reliever.governor.lock().unwrap();
-            if slot.as_ref().is_some_and(|gov| Instant::now() >= gov.next) {
-                slot.take()
+            if slot.tick.as_ref().is_some_and(|gov| Instant::now() >= gov.next) {
+                slot.tick.take().map(|gov| (slot.generation, gov))
             } else {
                 None
             }
         };
-        if let Some(mut gov) = due {
+        if let Some((taken_gen, mut gov)) = due {
             let mut service_relief = || relieve_pass(node, &mut evict);
             (gov.tick)(&mut service_relief);
             // Re-check starved arenas immediately after the governor tick returns so an ask that
@@ -371,8 +429,8 @@ fn relieve(
             relieve_pass(node, &mut evict);
             gov.next = Instant::now() + gov.interval;
             let mut slot = reliever.governor.lock().unwrap();
-            if slot.is_none() {
-                *slot = Some(gov);
+            if slot.generation == taken_gen && slot.tick.is_none() {
+                slot.tick = Some(gov);
             }
         }
     }
@@ -904,11 +962,11 @@ mod tests {
         evictable.lock().unwrap().clear();
     }
 
-    /// Board 15448 (review 298 #1732): a failed scrub enqueued after the relief thread starts and
-    /// enters its first indefinite wait, but before `OnceLock::get_or_init` publishes
-    /// `slabs.reliever`, sees `node.reliever() == None` and cannot wake the sleeping thread.
-    /// Signaling after publication must wake the relief thread so the queued scrub drains without
-    /// any further enqueue or poll.
+    /// Board 15448 (review 298 #1732, review 515 #3295): a failed scrub enqueued after the relief
+    /// thread observes an empty scrub queue and selects its first indefinite wait, but before
+    /// `OnceLock::get_or_init` publishes `slabs.reliever`, sees `node.reliever() == None` and
+    /// cannot wake the sleeping thread. Signaling after publication must wake the relief thread so
+    /// the queued scrub drains without any further enqueue or poll.
     #[cfg(not(any(feature = "shuttle", madsim)))]
     #[test]
     fn scrub_queued_before_reliever_publication_still_wakes_reliever() {
@@ -919,15 +977,19 @@ mod tests {
         std::mem::forget(part);
         assert!(slabs.node().populated.load(Ordering::Relaxed) > 0);
 
+        let (entered_wait_tx, entered_wait_rx) = std::sync::mpsc::sync_channel(1);
         let slabs_hook = Arc::clone(&slabs);
         let held_hook = std::sync::Mutex::new(Some(held));
-        relieve_with_on_hook(
+        relieve_with_on_hooks(
             &slabs,
             |_, _| 0,
             move || {
-                // Let the newly spawned relief thread check the empty scrub queue and enter its first
-                // indefinite wait before `slabs.reliever` is published.
-                std::thread::sleep(Duration::from_millis(50));
+                // Deterministically wait until the newly spawned relief thread has already sampled
+                // an empty scrub queue and selected `None => reliever.wanted.wait()` before
+                // `slabs.reliever` is published.
+                entered_wait_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("relief thread must observe empty queue and select indefinite wait");
                 let node = slabs_hook.node();
                 assert!(
                     node.reliever().is_none(),
@@ -941,6 +1003,8 @@ mod tests {
                 // so no wake can be delivered here.
                 assert!(node.reliever().is_none());
             },
+            || {},
+            Some(entered_wait_tx),
         )
         .unwrap();
 
@@ -966,7 +1030,7 @@ mod tests {
         let ticked = Arc::new(AtomicBool::new(false));
         let ticked_cb = Arc::clone(&ticked);
         let slabs_hook = Arc::clone(&slabs);
-        relieve_with_on_hook(
+        relieve_with_on_hooks(
             &slabs,
             |_, _| 0,
             move || {
@@ -974,6 +1038,8 @@ mod tests {
                     ticked_cb.store(true, Ordering::Release);
                 }));
             },
+            || {},
+            None,
         )
         .unwrap();
 
@@ -985,5 +1051,54 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Review 515 #3294: if governor A attaches into `pending_governor` during startup and then
+    /// governor B attaches directly after `OnceLock::get_or_init` publishes `slabs.reliever` but
+    /// before startup's post-publication handoff runs, startup must not overwrite B with older A.
+    #[cfg(not(any(feature = "shuttle", madsim)))]
+    #[test]
+    fn newer_governor_attached_after_publication_not_overwritten_by_pending_handoff() {
+        let slabs = HostSlabs::new();
+        let ran_a = Arc::new(AtomicBool::new(false));
+        let ran_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran_a_cb = Arc::clone(&ran_a);
+        let ran_b_cb = Arc::clone(&ran_b);
+        let slabs_spawn = Arc::clone(&slabs);
+        let slabs_publish = Arc::clone(&slabs);
+        relieve_with_on_hooks(
+            &slabs,
+            |_, _| 0,
+            move || {
+                // Before publication: lands in `pending_governor`.
+                assert!(slabs_spawn.attach_governor(Duration::from_millis(5), move |_| {
+                    ran_a_cb.store(true, Ordering::Release);
+                }));
+            },
+            move || {
+                // Immediately after publication, before startup drains `pending_governor`:
+                // takes the published path and must supersede A.
+                assert!(slabs_publish.attach_governor(Duration::from_millis(5), move |_| {
+                    ran_b_cb.fetch_add(1, Ordering::AcqRel);
+                }));
+            },
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ran_b.load(Ordering::Acquire) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "newer governor B never ran (ran_a={}, ran_b={})",
+                ran_a.load(Ordering::Acquire),
+                ran_b.load(Ordering::Acquire),
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !ran_a.load(Ordering::Acquire),
+            "older pending governor A must not overwrite newer governor B"
+        );
     }
 }
