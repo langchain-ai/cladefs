@@ -151,6 +151,10 @@ pub struct Config {
     /// Remote 9P2000.L cell exports (`Serve9p`, board 16073), served through `unkernel` workers.
     #[serde(default)]
     pub serve_9p: Serve9pConfig,
+    /// Remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074), served through `unkernel`
+    /// workers.
+    #[serde(default)]
+    pub serve_nfs: ServeNfsConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -739,6 +743,80 @@ impl Serve9pConfig {
     }
 }
 
+/// `[serve_nfs]` section: remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeNfsConfig {
+    /// Whether `ServeNfs` is enabled on this daemon.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default TCP bind address for each export (e.g. `"127.0.0.1:0"` or `"10.0.0.5:0"`).
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Optional directory containing mutual TLS credentials (`ca.crt`, `server.crt`/`peer.crt`,
+    /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
+    #[serde(default)]
+    pub tls_dir: Option<PathBuf>,
+    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-nfsd` guest binary.
+    #[serde(default)]
+    pub guest_nfsd_bin: Option<PathBuf>,
+    /// Number of in-guest `knfsd` worker threads per export (1..=64, default 4).
+    #[serde(default)]
+    pub threads: Option<u16>,
+    /// Maximum concurrent TCP client connections per export (default 64).
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+    /// Runtime paths for spawning `unkernel` workers.
+    #[serde(default, flatten)]
+    pub runtime: UnkernelRuntimeConfig,
+}
+
+impl ServeNfsConfig {
+    /// Default bind address when `[serve_nfs].listen` is omitted.
+    pub const DEFAULT_LISTEN: &'static str = "127.0.0.1:0";
+    /// Default concurrent client connection cap per export.
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 64;
+    /// Default in-guest `knfsd` worker thread count per export.
+    pub const DEFAULT_THREADS: u16 = 4;
+    /// Maximum allowed in-guest `knfsd` worker thread count per export.
+    pub const MAX_THREADS: u16 = 64;
+
+    /// Returns the configured bind address or [`Self::DEFAULT_LISTEN`].
+    pub fn listen(&self) -> &str {
+        self.listen.as_deref().unwrap_or(Self::DEFAULT_LISTEN)
+    }
+
+    /// Returns the configured `knfsd` thread count or [`Self::DEFAULT_THREADS`].
+    pub fn threads(&self) -> u16 {
+        self.threads.unwrap_or(Self::DEFAULT_THREADS)
+    }
+
+    /// Validates `[serve_nfs]` when `enabled` is true.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.listen().is_empty() {
+            return Err("serve_nfs.listen must be non-empty".to_owned());
+        }
+        if let Some(t) = self.threads
+            && (t == 0 || t > Self::MAX_THREADS)
+        {
+            return Err(format!(
+                "serve_nfs.threads must be between 1 and {}, got {t}",
+                Self::MAX_THREADS
+            ));
+        }
+        if let Some(0) = self.max_connections {
+            return Err("serve_nfs.max_connections must be positive".to_owned());
+        }
+        if let Some(0) = self.runtime.memory_mib {
+            return Err("serve_nfs.memory_mib must be positive".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ByteSize(pub u64);
 
@@ -1056,6 +1134,7 @@ impl Config {
         }
         self.cas.validate()?;
         self.serve_9p.validate()?;
+        self.serve_nfs.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }
@@ -1471,5 +1550,52 @@ disk_private_bytes = "0"
         // Not enabled, nothing of it is checked: a section kept for later.
         let off = Config::from_toml_str("[cas]\nprefix = \"tenants/\"\n").unwrap();
         off.validate().unwrap();
+    }
+
+    #[test]
+    fn serve_nfs_section_parses_and_validates() {
+        let cfg = Config::from_toml_str(
+            r#"
+[serve_nfs]
+enabled = true
+listen = "127.0.0.1:2049"
+threads = 8
+max_connections = 32
+guest_nfsd_bin = "/opt/cladefs-nfsd"
+node_bin = "/opt/node"
+unkernel_dir = "/opt/unkernel"
+kernel = "/opt/vmlinux"
+initrd = "/opt/base.cpio"
+worker_script = "/opt/serve-export-worker.mjs"
+memory_mib = 512
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.serve_nfs.enabled);
+        assert_eq!(cfg.serve_nfs.listen(), "127.0.0.1:2049");
+        assert_eq!(cfg.serve_nfs.threads(), 8);
+        assert_eq!(cfg.serve_nfs.max_connections, Some(32));
+        assert_eq!(
+            cfg.serve_nfs.guest_nfsd_bin.as_deref(),
+            Some(std::path::Path::new("/opt/cladefs-nfsd"))
+        );
+        assert_eq!(cfg.serve_nfs.runtime.memory_mib, Some(512));
+
+        for bad in [
+            "listen = \"\"",
+            "threads = 0",
+            "threads = 65",
+            "max_connections = 0",
+            "memory_mib = 0",
+        ] {
+            let res = Config::from_toml_str(&format!("[serve_nfs]\nenabled = true\n{bad}\n"))
+                .and_then(|parsed| parsed.validate().map(|()| parsed));
+            assert!(res.is_err(), "expected error for {bad}");
+        }
+
+        // Disabled section is not validated.
+        let disabled = Config::from_toml_str("[serve_nfs]\nthreads = 0\n").unwrap();
+        disabled.validate().unwrap();
     }
 }

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: remote filesystem exports (`Serve9p`, and shared seams for NFSv4; board 16073).
+//! cladefs: remote filesystem exports (`Serve9p`, `ServeNfs`; boards 16073, 16074).
 //!
 //! Exposes a `Kind::Disk` cell — either the live cell (`version == 0`, writable or read-only) or
 //! an immutable version (`version != 0`, always read-only via a temporary O(1) ephemeral fork) —
@@ -14,7 +14,7 @@
 //! inside the Wasm sandbox.
 
 use crate::{Daemon, cells};
-use cladefs_config::Serve9pConfig;
+use cladefs_config::{Serve9pConfig, ServeNfsConfig};
 use cladefs_core::{CellId, Errno};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub(crate) enum Protocol {
     /// 9P2000.L served by `cladefs-9pd` inside the `unkernel` guest over `AF_VSOCK`.
     NineP,
-    /// Seam reserved for NFSv4 (`knfsd`) exports inside `unkernel`.
-    #[allow(dead_code)]
+    /// NFSv4 (v4.0/v4.1/v4.2) served by Linux `knfsd` (`cladefs-nfsd`) inside the `unkernel`
+    /// guest over loopback TCP port 2049.
     Nfs4,
 }
 
@@ -93,7 +93,7 @@ pub(crate) struct Spec {
 /// Runtime backend that launches and bridges export workers (real `unkernel` or scripted test
 /// double).
 pub(crate) trait Backend: Send + Sync + 'static {
-    fn available(&self) -> bool;
+    fn available(&self, protocol: Protocol) -> bool;
     fn start(&self, spec: Spec) -> Result<Box<dyn Export>, Errno>;
 }
 
@@ -111,7 +111,7 @@ pub(crate) trait Export: Send + Sync + 'static {
 struct Unavailable;
 
 impl Backend for Unavailable {
-    fn available(&self) -> bool {
+    fn available(&self, _: Protocol) -> bool {
         false
     }
 
@@ -120,10 +120,16 @@ impl Backend for Unavailable {
     }
 }
 
+#[derive(Default)]
+struct Configs {
+    nine_p: Option<Serve9pConfig>,
+    nfs4: Option<ServeNfsConfig>,
+}
+
 /// Daemon-wide remote export registry, configuration, and backend.
 pub(crate) struct State {
     slots: Mutex<BTreeMap<Key, Slot>>,
-    config: Mutex<Option<Serve9pConfig>>,
+    configs: Mutex<Configs>,
     backend: Mutex<Arc<dyn Backend>>,
 }
 
@@ -142,31 +148,56 @@ impl Default for State {
     fn default() -> Self {
         Self {
             slots: Mutex::default(),
-            config: Mutex::new(None),
+            configs: Mutex::new(Configs::default()),
             backend: Mutex::new(Arc::new(Unavailable)),
         }
     }
 }
 
 impl State {
-    /// Installs `[serve_9p]` configuration at daemon boot.
-    pub(crate) fn configure(&self, cfg: Serve9pConfig) {
-        let enabled = cfg.enabled;
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner) =
-            enabled.then_some(cfg.clone());
+    /// Installs `[serve_9p]` and `[serve_nfs]` configuration at daemon boot.
+    pub(crate) fn configure(&self, serve_9p: Serve9pConfig, serve_nfs: ServeNfsConfig) {
+        let any_enabled = serve_9p.enabled || serve_nfs.enabled;
+        {
+            let mut configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
+            configs.nine_p = serve_9p.enabled.then_some(serve_9p.clone());
+            configs.nfs4 = serve_nfs.enabled.then_some(serve_nfs.clone());
+        }
         #[cfg(not(madsim))]
         {
-            let backend: Arc<dyn Backend> = if enabled {
-                Arc::new(real::UnkernelBackend::new(cfg))
+            let backend: Arc<dyn Backend> = if any_enabled {
+                Arc::new(real::UnkernelBackend::new(serve_9p, serve_nfs))
             } else {
                 Arc::new(Unavailable)
             };
             *self.backend.lock().unwrap_or_else(PoisonError::into_inner) = backend;
         }
+        #[cfg(madsim)]
+        let _ = any_enabled;
     }
 
-    fn config(&self) -> Option<Serve9pConfig> {
-        self.config.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    fn protocol_settings(&self, protocol: Protocol) -> (String, u32, Option<PathBuf>) {
+        let configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
+        match protocol {
+            Protocol::NineP => {
+                let cfg = configs.nine_p.as_ref();
+                let listen = cfg.map_or(Serve9pConfig::DEFAULT_LISTEN, Serve9pConfig::listen);
+                let max_conns = cfg
+                    .and_then(|c| c.max_connections)
+                    .unwrap_or(Serve9pConfig::DEFAULT_MAX_CONNECTIONS);
+                let tls_dir = cfg.and_then(|c| c.tls_dir.clone());
+                (listen.to_owned(), max_conns, tls_dir)
+            }
+            Protocol::Nfs4 => {
+                let cfg = configs.nfs4.as_ref();
+                let listen = cfg.map_or(ServeNfsConfig::DEFAULT_LISTEN, ServeNfsConfig::listen);
+                let max_conns = cfg
+                    .and_then(|c| c.max_connections)
+                    .unwrap_or(ServeNfsConfig::DEFAULT_MAX_CONNECTIONS);
+                let tls_dir = cfg.and_then(|c| c.tls_dir.clone());
+                (listen.to_owned(), max_conns, tls_dir)
+            }
+        }
     }
 
     fn backend(&self) -> Arc<dyn Backend> {
@@ -412,15 +443,12 @@ async fn start_now(
     listen_override: Option<String>,
 ) -> Result<ActiveExport, cells::CellError> {
     let backend = daemon.exports.backend();
-    if !backend.available() {
+    if !backend.available(key.2) {
         return Err(Errno::ENOTSUP.into());
     }
-    let cfg = daemon.exports.config().unwrap_or_default();
-    let listen_addr = listen_override
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.listen().to_owned());
-    let max_connections = cfg.max_connections.unwrap_or(Serve9pConfig::DEFAULT_MAX_CONNECTIONS);
-    let tls_dir = cfg.tls_dir.clone();
+    let (default_listen, max_connections, tls_dir) = daemon.exports.protocol_settings(key.2);
+    let listen_addr =
+        listen_override.filter(|s| !s.is_empty()).unwrap_or(default_listen);
 
     // Prepare temporary runtime directory for private Unix sockets (`vm.sock` + `bridge.sock`).
     let runtime_dir = make_export_dir(key)?;
@@ -567,57 +595,76 @@ mod real {
     const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
     pub(super) struct UnkernelBackend {
-        cfg: Serve9pConfig,
+        serve_9p: Serve9pConfig,
+        serve_nfs: ServeNfsConfig,
     }
 
     impl UnkernelBackend {
-        pub(super) fn new(cfg: Serve9pConfig) -> Self {
-            Self { cfg }
+        pub(super) fn new(serve_9p: Serve9pConfig, serve_nfs: ServeNfsConfig) -> Self {
+            Self { serve_9p, serve_nfs }
         }
     }
 
     impl Backend for UnkernelBackend {
-        fn available(&self) -> bool {
-            self.cfg.enabled
+        fn available(&self, protocol: Protocol) -> bool {
+            match protocol {
+                Protocol::NineP => self.serve_9p.enabled,
+                Protocol::Nfs4 => self.serve_nfs.enabled,
+            }
         }
 
         fn start(&self, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            let (section, runtime, guest_9pd_bin, guest_nfsd_bin, nfs_threads) = match spec.key.2 {
+                Protocol::NineP => {
+                    let bin = self.serve_9p.guest_9pd_bin.clone().ok_or_else(|| {
+                        log::error!("cladefsd: serve_9p.guest_9pd_bin is required");
+                        Errno::ENOTSUP
+                    })?;
+                    ("serve_9p", &self.serve_9p.runtime, Some(bin), None, None)
+                }
+                Protocol::Nfs4 => {
+                    let bin = self.serve_nfs.guest_nfsd_bin.clone().ok_or_else(|| {
+                        log::error!("cladefsd: serve_nfs.guest_nfsd_bin is required");
+                        Errno::ENOTSUP
+                    })?;
+                    (
+                        "serve_nfs",
+                        &self.serve_nfs.runtime,
+                        None,
+                        Some(bin),
+                        Some(self.serve_nfs.threads()),
+                    )
+                }
+            };
+
             let tls_cfg = match &spec.tls_dir {
                 Some(dir) => Some(load_mtls_server_config(dir).map_err(|err| {
-                    log::error!("cladefsd: loading serve_9p mTLS from {}: {err}", dir.display());
+                    log::error!("cladefsd: loading {section} mTLS from {}: {err}", dir.display());
                     Errno::EINVAL
                 })?),
                 None => None,
             };
 
-            let node_bin = self.cfg.runtime.node_bin.clone().ok_or_else(|| {
-                log::error!("cladefsd: serve_9p.node_bin is required");
+            let node_bin = runtime.node_bin.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.node_bin is required");
                 Errno::ENOTSUP
             })?;
-            let unkernel_dir = self.cfg.runtime.unkernel_dir.clone().ok_or_else(|| {
-                log::error!("cladefsd: serve_9p.unkernel_dir is required");
+            let unkernel_dir = runtime.unkernel_dir.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.unkernel_dir is required");
                 Errno::ENOTSUP
             })?;
-            let kernel = self.cfg.runtime.kernel.clone().ok_or_else(|| {
-                log::error!("cladefsd: serve_9p.kernel is required");
+            let kernel = runtime.kernel.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.kernel is required");
                 Errno::ENOTSUP
             })?;
-            let initrd = self.cfg.runtime.initrd.clone().ok_or_else(|| {
-                log::error!("cladefsd: serve_9p.initrd is required");
+            let initrd = runtime.initrd.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.initrd is required");
                 Errno::ENOTSUP
             })?;
-            let worker_script = self.cfg.runtime.worker_script.clone().ok_or_else(|| {
-                log::error!("cladefsd: serve_9p.worker_script is required");
+            let worker_script = runtime.worker_script.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.worker_script is required");
                 Errno::ENOTSUP
             })?;
-            let guest_9pd_bin = if spec.key.2 == Protocol::NineP {
-                Some(self.cfg.guest_9pd_bin.clone().ok_or_else(|| {
-                    log::error!("cladefsd: serve_9p.guest_9pd_bin is required");
-                    Errno::ENOTSUP
-                })?)
-            } else {
-                None
-            };
 
             // Bind TCP listener before spawning worker so invalid bind addresses fail immediately.
             let listener = TcpListener::bind(&spec.listen_addr).map_err(|err| {
@@ -632,7 +679,7 @@ mod real {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit());
-            if let Some(addon) = &self.cfg.runtime.addon_path {
+            if let Some(addon) = &runtime.addon_path {
                 cmd.env("CLADEFS_NODE_DAX_ADDON", addon);
             }
             let mut child = cmd.spawn().map_err(|err| {
@@ -651,13 +698,15 @@ mod real {
                     "unkernelDir": unkernel_dir.to_string_lossy(),
                     "kernel": kernel.to_string_lossy(),
                     "initrd": initrd.to_string_lossy(),
-                    "memoryMiB": self.cfg.runtime.memory_mib.unwrap_or(512),
+                    "memoryMiB": runtime.memory_mib.unwrap_or(512),
                     "cladefsSocket": spec.vm_socket.to_string_lossy(),
                     "tenant": spec.effective_cell.tenant.to_string(),
                     "cell": spec.effective_cell.id.to_string(),
                     "readOnly": spec.read_only,
                     "bridgeSocket": spec.bridge_socket.to_string_lossy(),
                     "guest9pdBin": guest_9pd_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "guestNfsdBin": guest_nfsd_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "nfsThreads": nfs_threads,
                     "guestPort": spec.key.2.default_guest_port(),
                 }
             });
@@ -1251,6 +1300,8 @@ mod tests {
     }
 
     struct ScriptedBackend {
+        allow_9p: bool,
+        allow_nfs: bool,
         starts: AtomicU64,
         last_counters: Mutex<Option<Arc<Counters>>>,
         last_failed: Mutex<Option<Arc<Mutex<Option<Errno>>>>>,
@@ -1260,6 +1311,8 @@ mod tests {
     impl Default for ScriptedBackend {
         fn default() -> Self {
             Self {
+                allow_9p: true,
+                allow_nfs: true,
                 starts: AtomicU64::new(0),
                 last_counters: Mutex::new(None),
                 last_failed: Mutex::new(None),
@@ -1269,8 +1322,11 @@ mod tests {
     }
 
     impl Backend for ScriptedBackend {
-        fn available(&self) -> bool {
-            true
+        fn available(&self, protocol: Protocol) -> bool {
+            match protocol {
+                Protocol::NineP => self.allow_9p,
+                Protocol::Nfs4 => self.allow_nfs,
+            }
         }
         fn start(&self, spec: Spec) -> Result<Box<dyn Export>, Errno> {
             let n = self.starts.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1294,10 +1350,54 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_returns_enotsup() {
         let daemon = Daemon::new();
-        let err = serve(&daemon, (CellId { tenant: 0, id: 7 }, 0, Protocol::NineP), false, None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.errno, Errno::ENOTSUP);
+        for protocol in [Protocol::NineP, Protocol::Nfs4] {
+            let err = serve(&daemon, (CellId { tenant: 0, id: 7 }, 0, protocol), false, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::ENOTSUP);
+        }
+    }
+
+    #[tokio::test]
+    async fn nfs_and_9p_coexist_with_independent_availability_and_slots() {
+        let daemon = Daemon::new();
+        let only_9p = Arc::new(ScriptedBackend { allow_nfs: false, ..ScriptedBackend::default() });
+        daemon.exports.use_backend(Arc::clone(&only_9p) as Arc<dyn Backend>);
+
+        let cell = CellId { tenant: 0, id: 19 };
+        let nfs_err = serve(&daemon, (cell, 0, Protocol::Nfs4), false, None).await.unwrap_err();
+        assert_eq!(nfs_err.errno, Errno::ENOTSUP);
+
+        // Enabling both protocols allows independent slots for the same cell, filtered by protocol.
+        let both = Arc::new(ScriptedBackend::default());
+        daemon.exports.use_backend(Arc::clone(&both) as Arc<dyn Backend>);
+
+        let nine_p = serve(&daemon, (cell, 0, Protocol::NineP), true, None).await.unwrap();
+        let nfs = serve(&daemon, (cell, 0, Protocol::Nfs4), false, None).await.unwrap();
+        assert_ne!(nine_p.address, nfs.address);
+        assert!(nine_p.read_only);
+        assert!(!nfs.read_only);
+        assert_eq!(list(&daemon, Protocol::NineP).len(), 1);
+        assert_eq!(list(&daemon, Protocol::Nfs4).len(), 1);
+        assert_eq!(count(&daemon), 2);
+
+        // Idempotent NFS serve and conflicting mode check.
+        let nfs_again = serve(&daemon, (cell, 0, Protocol::Nfs4), false, None).await.unwrap();
+        assert_eq!(nfs_again.address, nfs.address);
+        let conflict = serve(&daemon, (cell, 0, Protocol::Nfs4), true, None).await.unwrap_err();
+        assert_eq!(conflict.errno, Errno::EBUSY);
+
+        // Active client blocks non-forced NFS stop, force stops it cleanly.
+        let counters = both.last_counters.lock().unwrap().clone().unwrap();
+        counters.connections.store(1, Ordering::Release);
+        assert_eq!(stop(&daemon, (cell, 0, Protocol::Nfs4), false).await, Err(Errno::EBUSY));
+        assert_eq!(stop(&daemon, (cell, 0, Protocol::Nfs4), true).await, Ok(()));
+        assert!(list(&daemon, Protocol::Nfs4).is_empty());
+        assert_eq!(list(&daemon, Protocol::NineP).len(), 1);
+
+        // Drain stops remaining exports cleanly.
+        assert_eq!(stop_all(&daemon).await, 0);
+        assert_eq!(count(&daemon), 0);
     }
 
     #[tokio::test]

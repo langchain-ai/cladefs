@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright 2026 The cladefs Authors. All rights reserved.
 //
-// Out-of-process `unkernel` remote-export worker spawned by `cladefsd::export` (board 16073).
+// Out-of-process `unkernel` remote-export worker spawned by `cladefsd::export` (boards 16073, 16074).
 //
 // Connects `CladefsDaxDisk` to a cell-scoped `cladefsd` Unix socket, mounts `/dev/kwdax0` as XFS
 // (`-o dax=always,discard` for RW or `-o ro,norecovery,dax=always` for RO), runs the protocol's
-// in-guest server (`cladefs-9pd` over AF_VSOCK port 5640 for `9p`; extensible hook for `nfs4`),
-// and bridges incoming connections from a private host Unix socket into the guest.
+// in-guest server (`cladefs-9pd` over AF_VSOCK port 5640 for `9p`; `cladefs-nfsd` driving Linux
+// `knfsd` over guest loopback TCP port 2049 for `nfs4`), and bridges incoming connections from a
+// private host Unix socket into the guest.
 
 import fs from 'node:fs';
 import net from 'node:net';
@@ -97,7 +98,7 @@ function wireBridgeSocket(sock, openGuestConn) {
     closing = true;
     activeSockets.delete(sock);
     try {
-      guestConn?.close?.();
+      Promise.resolve(guestConn?.close?.()).catch(() => {});
     } catch {
       // ignore
     }
@@ -111,7 +112,7 @@ function wireBridgeSocket(sock, openGuestConn) {
   openGuestConn()
     .then((conn) => {
       if (closing || sock.destroyed) {
-        conn.close?.();
+        Promise.resolve(conn.close?.()).catch(() => {});
         return;
       }
       guestConn = conn;
@@ -161,6 +162,50 @@ async function waitFor9pReady(port, timeoutMs = 15_000) {
   );
 }
 
+async function waitForNfsReady(port, pid, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  let loggedReady = false;
+  while (Date.now() < deadline) {
+    if (!loggedReady) {
+      const check = await vm
+        .exec('sh', ['-c', 'grep -q "cladefs-nfsd: ready" /tmp/cladefs-nfsd.log 2>/dev/null'])
+        .catch(() => ({ exitCode: 1 }));
+      if (check.exitCode === 0) {
+        loggedReady = true;
+      } else if (pid && /^\d+$/.test(pid)) {
+        const alive = await vm.exec('sh', ['-c', `kill -0 ${pid} 2>/dev/null`]).catch(() => ({ exitCode: 1 }));
+        if (alive.exitCode !== 0) {
+          const log = await vm
+            .exec('sh', ['-c', 'cat /tmp/cladefs-nfsd.log 2>/dev/null || true'])
+            .catch(() => ({ stdout: '' }));
+          throw new Error(
+            `cladefs-nfsd exited prematurely before becoming ready: ${(log.stdout ?? '').trim()}`
+          );
+        }
+      }
+    }
+    if (loggedReady) {
+      try {
+        const probe = await vm.connect(port, { timeout: 1000 });
+        await Promise.resolve(probe.close?.()).catch(() => {});
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const log = await vm
+    .exec('sh', ['-c', 'cat /tmp/cladefs-nfsd.log 2>/dev/null || true'])
+    .catch(() => ({ stdout: '' }));
+  throw new Error(
+    `cladefs-nfsd did not become ready on tcp:127.0.0.1:${port} within ${timeoutMs}ms` +
+      (lastErr ? ` (${lastErr?.message ?? lastErr})` : '') +
+      (log.stdout?.trim() ? `: ${log.stdout.trim()}` : '')
+  );
+}
+
 async function startProtocol(params) {
   const protocol = params.protocol;
   if (protocol === '9p') {
@@ -175,9 +220,19 @@ async function startProtocol(params) {
     return () => vm.vsock.connect(guestPort, { timeout: 5000 });
   }
   if (protocol === 'nfs4') {
-    // Seam reserved for the sibling NFSv4 (`knfsd`) thread: mount `/proc/fs/nfsd`, export
-    // `/mnt/cell`, start `rpc.nfsd`, and return `() => vm.connect(params.guestPort ?? 2049)`.
-    throw new Error('nfs4 knfsd guest bootstrap is not yet configured');
+    if (!params.guestNfsdBin) {
+      throw new Error('guestNfsdBin is required for nfs4 exports');
+    }
+    const guestPort = params.guestPort ?? 2049;
+    const nfsThreads = params.nfsThreads ?? 4;
+    const binName = path.basename(params.guestNfsdBin);
+    const roFlag = readOnly ? ' --read-only' : '';
+    const cmd =
+      `/opt/cladefs-export/${shellQuote(binName)} --root /mnt/cell --port ${guestPort} --threads ${nfsThreads}${roFlag} >/tmp/cladefs-nfsd.log 2>&1 & echo $!`;
+    const started = await execChecked('start cladefs-nfsd', 'sh', ['-c', cmd]);
+    guestServerPid = started.stdout.trim();
+    await waitForNfsReady(guestPort, guestServerPid);
+    return () => vm.connect(guestPort, { timeout: 5000 });
   }
   throw new Error(`unsupported export protocol: ${String(protocol)}`);
 }
@@ -195,7 +250,27 @@ async function stopProtocol() {
       await vm.exec('sh', ['-c', 'killall -TERM cladefs-9pd 2>/dev/null || true']).catch(() => {});
     }
   } else if (activeProtocol === 'nfs4') {
-    // Seam reserved for `knfsd` teardown (`exportfs -au`, `rpc.nfsd 0`).
+    const pid = guestServerPid;
+    guestServerPid = null;
+    if (pid && /^\d+$/.test(pid)) {
+      await vm
+        .exec('sh', ['-c', `kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true`])
+        .catch(() => {});
+    } else {
+      await vm.exec('sh', ['-c', 'killall -TERM cladefs-nfsd 2>/dev/null || true']).catch(() => {});
+    }
+    // Belt-and-suspenders: ensure knfsd threads are stopped and sunrpc export caches flushed so
+    // `umount /mnt/cell` never sees EBUSY even if `cladefs-nfsd` exited abnormally.
+    await vm
+      .exec('sh', [
+        '-c',
+        'echo 0 > /proc/fs/nfsd/threads 2>/dev/null || true; ' +
+          'ts=$(( $(date +%s) + 1 )); ' +
+          'for c in nfsd.export nfsd.fh auth.unix.ip; do ' +
+          '  echo "$ts" > "/proc/net/rpc/$c/flush" 2>/dev/null || true; ' +
+          'done',
+      ])
+      .catch(() => {});
   }
 }
 
@@ -234,8 +309,9 @@ async function handleRequest(req) {
       const initrd = fs.readFileSync(path.resolve(params.initrd));
 
       const mounts = {};
-      if (params.guest9pdBin) {
-        const binDir = path.dirname(path.resolve(params.guest9pdBin));
+      const guestBin = activeProtocol === 'nfs4' ? params.guestNfsdBin : params.guest9pdBin;
+      if (guestBin) {
+        const binDir = path.dirname(path.resolve(guestBin));
         mounts['/opt/cladefs-export'] = { fs: nodeFs(binDir), readOnly: true };
       }
 

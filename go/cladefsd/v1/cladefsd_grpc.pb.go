@@ -146,6 +146,9 @@ const (
 	Cladefsd_Serve9P_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
 	Cladefsd_Stop9P_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
 	Cladefsd_List9PExports_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
+	Cladefsd_ServeNfs_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ServeNfs"
+	Cladefsd_StopNfs_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
+	Cladefsd_ListNfsExports_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -453,6 +456,20 @@ type CladefsdClient interface {
 	Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
 	List9PExports(ctx context.Context, in *List9PExportsRequest, opts ...grpc.CallOption) (*List9PExportsResponse, error)
+	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+	// version when version != 0) remotely over NFSv4 (v4.0 for macOS mount_nfs; v4.1/v4.2 for Linux
+	// mount -t nfs4) through a sandboxed unkernel worker running Linux knfsd and sharing this
+	// daemon's DAX page cache (board 16074). Returns the bound TCP address (plain TCP by default, or
+	// mTLS when [serve_nfs].tls_dir is configured). Idempotent when already exported with matching
+	// read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM or
+	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
+	ServeNfs(ctx context.Context, in *ServeNfsRequest, opts ...grpc.CallOption) (*ServeNfsResponse, error)
+	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+	StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error)
+	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
+	ListNfsExports(ctx context.Context, in *ListNfsExportsRequest, opts ...grpc.CallOption) (*ListNfsExportsResponse, error)
 }
 
 type cladefsdClient struct {
@@ -983,6 +1000,36 @@ func (c *cladefsdClient) List9PExports(ctx context.Context, in *List9PExportsReq
 	return out, nil
 }
 
+func (c *cladefsdClient) ServeNfs(ctx context.Context, in *ServeNfsRequest, opts ...grpc.CallOption) (*ServeNfsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ServeNfsResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ServeNfs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StopNfsResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_StopNfs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ListNfsExports(ctx context.Context, in *ListNfsExportsRequest, opts ...grpc.CallOption) (*ListNfsExportsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListNfsExportsResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ListNfsExports_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CladefsdServer is the server API for Cladefsd service.
 // All implementations must embed UnimplementedCladefsdServer
 // for forward compatibility.
@@ -1288,6 +1335,20 @@ type CladefsdServer interface {
 	Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error)
 	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
 	List9PExports(context.Context, *List9PExportsRequest) (*List9PExportsResponse, error)
+	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+	// version when version != 0) remotely over NFSv4 (v4.0 for macOS mount_nfs; v4.1/v4.2 for Linux
+	// mount -t nfs4) through a sandboxed unkernel worker running Linux knfsd and sharing this
+	// daemon's DAX page cache (board 16074). Returns the bound TCP address (plain TCP by default, or
+	// mTLS when [serve_nfs].tls_dir is configured). Idempotent when already exported with matching
+	// read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM or
+	// exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
+	ServeNfs(context.Context, *ServeNfsRequest) (*ServeNfsResponse, error)
+	// Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
+	// unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+	// and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+	StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error)
+	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
+	ListNfsExports(context.Context, *ListNfsExportsRequest) (*ListNfsExportsResponse, error)
 	mustEmbedUnimplementedCladefsdServer()
 }
 
@@ -1453,6 +1514,15 @@ func (UnimplementedCladefsdServer) Stop9P(context.Context, *Stop9PRequest) (*Sto
 }
 func (UnimplementedCladefsdServer) List9PExports(context.Context, *List9PExportsRequest) (*List9PExportsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method List9PExports not implemented")
+}
+func (UnimplementedCladefsdServer) ServeNfs(context.Context, *ServeNfsRequest) (*ServeNfsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ServeNfs not implemented")
+}
+func (UnimplementedCladefsdServer) StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StopNfs not implemented")
+}
+func (UnimplementedCladefsdServer) ListNfsExports(context.Context, *ListNfsExportsRequest) (*ListNfsExportsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListNfsExports not implemented")
 }
 func (UnimplementedCladefsdServer) mustEmbedUnimplementedCladefsdServer() {}
 func (UnimplementedCladefsdServer) testEmbeddedByValue()                  {}
@@ -2411,6 +2481,60 @@ func _Cladefsd_List9PExports_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Cladefsd_ServeNfs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ServeNfsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ServeNfs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ServeNfs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ServeNfs(ctx, req.(*ServeNfsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_StopNfs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopNfsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).StopNfs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_StopNfs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).StopNfs(ctx, req.(*StopNfsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ListNfsExports_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListNfsExportsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ListNfsExports(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ListNfsExports_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ListNfsExports(ctx, req.(*ListNfsExportsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Cladefsd_ServiceDesc is the grpc.ServiceDesc for Cladefsd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2625,6 +2749,18 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "List9pExports",
 			Handler:    _Cladefsd_List9PExports_Handler,
+		},
+		{
+			MethodName: "ServeNfs",
+			Handler:    _Cladefsd_ServeNfs_Handler,
+		},
+		{
+			MethodName: "StopNfs",
+			Handler:    _Cladefsd_StopNfs_Handler,
+		},
+		{
+			MethodName: "ListNfsExports",
+			Handler:    _Cladefsd_ListNfsExports_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

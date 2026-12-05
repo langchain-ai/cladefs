@@ -1797,6 +1797,66 @@ impl Cladefsd for Control {
         Ok(Response::new(List9pExportsResponse { exports: exports.collect() }))
     }
 
+    async fn serve_nfs(
+        &self,
+        request: Request<ServeNfsRequest>,
+    ) -> Result<Response<ServeNfsResponse>, Status> {
+        let ServeNfsRequest { tenant, cell, version, read_only, listen_addr } =
+            request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        let listen = (!listen_addr.is_empty()).then_some(listen_addr);
+        let exported = match crate::export::serve(
+            &self.daemon,
+            (of, version, crate::export::Protocol::Nfs4),
+            read_only,
+            listen,
+        )
+        .await
+        {
+            Ok(exported) => exported,
+            Err(err) => return Err(self.status_for_cell(of, err).await),
+        };
+        Ok(Response::new(ServeNfsResponse {
+            address: exported.address,
+            read_only: exported.read_only,
+            tls: exported.tls,
+        }))
+    }
+
+    async fn stop_nfs(
+        &self,
+        request: Request<StopNfsRequest>,
+    ) -> Result<Response<StopNfsResponse>, Status> {
+        let StopNfsRequest { tenant, cell, version, force } = request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::Nfs4), force)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(StopNfsResponse {}))
+    }
+
+    async fn list_nfs_exports(
+        &self,
+        _: Request<ListNfsExportsRequest>,
+    ) -> Result<Response<ListNfsExportsResponse>, Status> {
+        let exports =
+            crate::export::list(&self.daemon, crate::export::Protocol::Nfs4).into_iter().map(|e| {
+                ExportNfs {
+                    tenant: e.key.0.tenant,
+                    cell: e.key.0.id,
+                    version: e.key.1,
+                    address: e.address,
+                    read_only: e.read_only,
+                    tls: e.tls,
+                    connections: e.connections,
+                    bytes_sent: e.bytes_sent,
+                    bytes_received: e.bytes_received,
+                    errors: e.errors,
+                }
+            });
+        Ok(Response::new(ListNfsExportsResponse { exports: exports.collect() }))
+    }
+
     async fn decommission_host(
         &self,
         request: Request<DecommissionHostRequest>,

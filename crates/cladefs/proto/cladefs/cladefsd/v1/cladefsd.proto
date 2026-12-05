@@ -383,6 +383,20 @@ service Cladefsd {
   rpc Stop9p(Stop9pRequest) returns (Stop9pResponse);
   // Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
   rpc List9pExports(List9pExportsRequest) returns (List9pExportsResponse);
+  // Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+  // version when version != 0) remotely over NFSv4 (v4.0 for macOS mount_nfs; v4.1/v4.2 for Linux
+  // mount -t nfs4) through a sandboxed unkernel worker running Linux knfsd and sharing this
+  // daemon's DAX page cache (board 16074). Returns the bound TCP address (plain TCP by default, or
+  // mTLS when [serve_nfs].tls_dir is configured). Idempotent when already exported with matching
+  // read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM or
+  // exported in a conflicting mode; ENOTSUP when [serve_nfs] is not configured on this daemon.
+  rpc ServeNfs(ServeNfsRequest) returns (ServeNfsResponse);
+  // Stops an NFSv4 export (ServeNfs): FAILED_PRECONDITION (EBUSY) while clients are connected
+  // unless `force` is set. Cleanly stops knfsd, flushes sunrpc export caches, unmounts XFS, syncs,
+  // and commits writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+  rpc StopNfs(StopNfsRequest) returns (StopNfsResponse);
+  // Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
+  rpc ListNfsExports(ListNfsExportsRequest) returns (ListNfsExportsResponse);
 }
 
 // A version of a Kind::Disk cell to mount as a read-only block device.
@@ -495,6 +509,77 @@ message List9pExportsResponse {
 
 // An active 9P2000.L export and its traffic counters.
 message Export9p {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version (0 for the live cell).
+  uint64 version = 3;
+  // Bound TCP address (`HOST:PORT`).
+  string address = 4;
+  // Whether the export is read-only.
+  bool read_only = 5;
+  // Whether mutual TLS is enabled on the listener.
+  bool tls = 6;
+  // Currently connected client count.
+  uint64 connections = 7;
+  // Total bytes sent to clients.
+  uint64 bytes_sent = 8;
+  // Total bytes received from clients.
+  uint64 bytes_received = 9;
+  // Connection or bridge errors observed.
+  uint64 errors = 10;
+}
+
+// A Kind::Disk cell or version to export remotely over NFSv4 (board 16074).
+message ServeNfsRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version to export read-only, or 0 to export the live cell.
+  uint64 version = 3;
+  // Export read-only (implied true when version != 0).
+  bool read_only = 4;
+  // Optional bind address override (`HOST:PORT`, e.g. `127.0.0.1:0`); defaults to [serve_nfs].listen.
+  string listen_addr = 5;
+}
+
+// A live NFSv4 export endpoint.
+message ServeNfsResponse {
+  // Bound TCP address (`HOST:PORT`) for `mount -t nfs4` (Linux) or `mount_nfs -o vers=4` (macOS).
+  string address = 1;
+  // Whether the export is read-only.
+  bool read_only = 2;
+  // Whether the endpoint requires mutual TLS ([serve_nfs].tls_dir).
+  bool tls = 3;
+}
+
+// An NFSv4 export to stop.
+message StopNfsRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version (0 for the live cell).
+  uint64 version = 3;
+  // Force stop even while clients are connected.
+  bool force = 4;
+}
+
+// An NFSv4 export stopped.
+message StopNfsResponse {}
+
+// Asks for all active NFSv4 exports.
+message ListNfsExportsRequest {}
+
+// Active NFSv4 exports.
+message ListNfsExportsResponse {
+  repeated ExportNfs exports = 1;
+}
+
+// An active NFSv4 export and its traffic counters.
+message ExportNfs {
   // The cell's tenant.
   uint64 tenant = 1;
   // The cell's ID.

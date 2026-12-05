@@ -302,6 +302,7 @@ _INTEGRATION_TESTS = {
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "mounted": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_9p": {"linux": True, "common": True, "bins": [], "data": []},
+    "serve_nfs": {"linux": True, "common": True, "bins": [], "data": []},
     "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},
     "pages": {"linux": False, "common": False, "bins": [], "data": []},
     "peers": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
