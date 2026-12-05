@@ -479,6 +479,8 @@ impl OpenCell {
             before_made_version: std::sync::Mutex::new(None),
             #[cfg(test)]
             drop_reached_uploader: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            before_drop_uploader: std::sync::Mutex::new(None),
             on_close: Default::default(),
         })
     }

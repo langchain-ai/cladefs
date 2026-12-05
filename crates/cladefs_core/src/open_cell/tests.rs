@@ -3183,25 +3183,29 @@ async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
     let seen_id = listed[0].id;
     let drop_ids = std::collections::BTreeSet::from([seen_id]);
 
-    // `drop_versions` must wait on `versions_ops` without entering `uploader.drop_versions` while
-    // `make_version` is paused before `made_version_on` (board 15845, review 515 #3296).
-    let w_drop = Arc::clone(&writer);
-    let mut drop_task = tokio::spawn(async move { w_drop.drop_versions(&drop_ids).await });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), &mut drop_task).await.is_err(),
-        "drop_versions must block on versions_ops until in-flight make_version finishes"
-    );
-    assert!(
-        !writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
-        "drop_versions must not enter uploader.drop_versions while make_version holds versions_ops"
-    );
-    assert_eq!(writer.versions().await.len(), 1, "version must remain listed while blocked");
+    // Pin `drop_versions` in this task and poll it directly while `make_version` is paused before
+    // `made_version_on`: it must yield `Pending` on `versions_ops` without reaching
+    // `drop_reached_uploader` (board 15845, review 515 #3296, review 518 #3309).
+    use futures::FutureExt as _;
+    let made_id = {
+        let mut drop_fut = std::pin::pin!(writer.drop_versions(&drop_ids));
+        assert!(
+            drop_fut.as_mut().now_or_never().is_none(),
+            "drop_versions must yield Pending while make_version holds versions_ops"
+        );
+        assert!(
+            !writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
+            "drop_versions must not enter uploader.drop_versions while make_version holds versions_ops"
+        );
+        assert_eq!(writer.versions().await.len(), 1, "version must remain listed while blocked");
 
-    let _ = proceed_tx.send(());
+        let _ = proceed_tx.send(());
 
-    let made_id = make_task.await.unwrap().unwrap();
-    assert_eq!(made_id, seen_id);
-    drop_task.await.unwrap().unwrap();
+        let made_id = make_task.await.unwrap().unwrap();
+        assert_eq!(made_id, seen_id);
+        drop_fut.await.unwrap();
+        made_id
+    };
     assert!(
         writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
         "drop_versions must proceed to uploader once make_version releases versions_ops"
@@ -3216,21 +3220,35 @@ async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
         "dropped version must not be resurrected in versions_made"
     );
 
-    // Review 515 #3299: cancelling `drop_versions` mid-flight after it acquires `versions_ops`
-    // must still forget the version's source record in `versions_made`.
+    // Review 515 #3299 / review 518 #3310: pause `drop_versions` at a controlled await point after
+    // arming its cleanup guard, verify it is still Pending and `versions_made` is still present,
+    // then cancel (drop) the future and verify `versions_made` is forgotten.
     let id2 = writer.make_version(None).await.unwrap();
     assert!(host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_some());
     writer.drop_reached_uploader.store(false, std::sync::atomic::Ordering::Release);
+    let (drop_entered_tx, mut drop_entered_rx) = tokio::sync::oneshot::channel();
+    let (_drop_proceed_tx, drop_proceed_rx) = tokio::sync::oneshot::channel();
+    *writer.before_drop_uploader.lock().unwrap() = Some((drop_entered_tx, drop_proceed_rx));
     let drop_id2 = std::collections::BTreeSet::from([id2]);
     {
-        use futures::FutureExt as _;
-        let mut drop_fut = std::pin::pin!(writer.drop_versions(&drop_id2));
-        let _ = drop_fut.as_mut().now_or_never();
+        let mut cancel_fut = std::pin::pin!(writer.drop_versions(&drop_id2));
+        assert!(
+            cancel_fut.as_mut().now_or_never().is_none(),
+            "drop_versions must remain Pending at the controlled pre-uploader pause point"
+        );
+        assert!(
+            drop_entered_rx.try_recv().is_ok(),
+            "drop_versions must have armed its cleanup guard and entered the pause point"
+        );
         assert!(
             writer.drop_reached_uploader.load(std::sync::atomic::Ordering::Acquire),
-            "uncontested drop_versions must acquire versions_ops on first poll"
+            "uncontested drop_versions must acquire versions_ops before pausing"
         );
-        // Drop `drop_fut` without driving it to completion (simulates caller cancellation).
+        assert!(
+            host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_some(),
+            "versions_made must still exist while drop_versions is suspended"
+        );
+        // Drop `cancel_fut` without driving it to completion (simulates caller cancellation).
     }
     assert!(
         host_cell::version_made_of_on(&writer.host, writer.cell(), id2).is_none(),

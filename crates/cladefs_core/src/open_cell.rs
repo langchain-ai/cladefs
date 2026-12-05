@@ -291,6 +291,13 @@ pub struct OpenCell {
     /// acquired and right before calling `uploader.drop_versions` (review 515 #3296).
     #[cfg(test)]
     drop_reached_uploader: std::sync::atomic::AtomicBool,
+    /// Test hook: if set, [`OpenCell::drop_versions`] signals `entered` and awaits `proceed` right
+    /// after arming its cancellation-safe cleanup guard and before awaiting `uploader.drop_versions`
+    /// (review 518 #3310).
+    #[cfg(test)]
+    before_drop_uploader: std::sync::Mutex<
+        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    >,
     /// cladefs: invoked once after all other fields of this open cell have dropped (board 8237,
     /// board 11701): last field so its `Drop` runs after `local` and `uploader` are closed.
     on_close: OnClose,
@@ -2374,8 +2381,21 @@ impl OpenCell {
             }
         }
         let _forget = ForgetOnDrop { host: &self.host, cell: self.cell(), ids };
+        #[cfg(test)]
+        self.pause_before_drop_uploader().await;
         uploader.drop_versions(ids).await.map_err(upload_errno)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn pause_before_drop_uploader(&self) {
+        let hook = self.before_drop_uploader.lock().unwrap().take();
+        if let Some((entered, proceed)) = hook {
+            // Test harness may drop receiver before waiting.
+            let _ = entered.send(());
+            // Test harness may cancel the future without sending `proceed`.
+            let _ = proceed.await;
+        }
     }
 
     /// cladefs: shares the version `id`, if `shared`, or no longer: forks of it into other tenants'

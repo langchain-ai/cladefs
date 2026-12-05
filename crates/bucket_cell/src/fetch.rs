@@ -3982,18 +3982,29 @@ impl<B: Bucket> Fetching<B> {
                         && !parts.flights.contains_key(&(key.to_owned(), part, true))
                         && !parts.range_parts.contains_key(&(key.to_owned(), part))
                 };
-                while cursor < run.len() && !is_unclaimed(&parts, run[cursor].0) {
+                let mut claimed_run = Vec::new();
+                // Classify each candidate once so a concurrent cache fill cannot cause a second
+                // check on the same candidate to return an empty sub-run and stop the scan before
+                // later unclaimed parts (review 518 #3308).
+                while cursor < run.len() {
+                    let item = run[cursor];
                     cursor += 1;
+                    if is_unclaimed(&parts, item.0) {
+                        claimed_run.push(item);
+                        while cursor < run.len() {
+                            let next = run[cursor];
+                            cursor += 1;
+                            if !is_unclaimed(&parts, next.0) {
+                                break;
+                            }
+                            claimed_run.push(next);
+                        }
+                        break;
+                    }
                 }
-                let start_idx = cursor;
-                while cursor < run.len() && is_unclaimed(&parts, run[cursor].0) {
-                    cursor += 1;
-                }
-                if start_idx == cursor {
+                if claimed_run.is_empty() {
                     None
                 } else {
-                    let claimed_run: Vec<(u64, extent_frame::Stored)> =
-                        run[start_idx..cursor].to_vec();
                     let first = claimed_run[0].1;
                     let last = claimed_run[claimed_run.len() - 1].1;
                     let start = first.offset;
