@@ -13,6 +13,8 @@ pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 
+mod test_cells_per_host;
+use test_cells_per_host::TestCellsPerHost;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
 mod test_dax_disk_cold_fork;
@@ -69,6 +71,11 @@ pub enum ShouldRun {
 /// images are: what the case measures or checks (TASK-350.1).
 pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's local disks are";
 
+/// Linux `/proc` and cgroup v2 memory accounting, which `cells-per-host` needs to measure per-VM
+/// PSS/anonymous/shared pages, KVM `SecPageTables`, and governor room (board 5581).
+pub const LINUX_ONLY_HOST_MEASURES: &str =
+    "Linux /proc and cgroup memory accounting for host-wide density measurement";
+
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
     ($($(#[doc = $doc:literal])+ $tag:ident = $name:literal,)+) => {
@@ -121,6 +128,9 @@ tags! {
     PerfSingle = "perf-single",
     /// scripts/perf-gate-host.sh's density run, VMs on forks of one base.
     PerfDensity = "perf-density",
+    /// scripts/cells-per-host-host.sh's: VMs on XFS-DAX forks of one base added until a limit is
+    /// reached (board 5581).
+    CellsPerHost = "cells-per-host",
     /// In no suite, run by name alone: profiling, lock-stat, and runner-deadlock.
     Manual = "manual",
 }
@@ -177,6 +187,16 @@ pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new(
+            "cells-per-host-dax",
+            &[Tag::CellsPerHost],
+            Box::new(TestCellsPerHost { zygote: false }),
+        ),
+        TestCase::new(
+            "cells-per-host-dax-zygote",
+            &[Tag::CellsPerHost],
+            Box::new(TestCellsPerHost { zygote: true }),
+        ),
         TestCase::new("dax-disk-cold-fork", &[Tag::Manual], Box::new(TestDaxDiskColdFork)),
         TestCase::new(
             "dax-disk-import-xfs",
@@ -595,9 +615,12 @@ mod tests {
             .filter_map(|case| Some((case.name, case.test.linux_only()?)))
             .collect();
         let looped = LINUX_ONLY_LOOP;
+        let host_measures = LINUX_ONLY_HOST_MEASURES;
         assert_eq!(
             linux_only,
             [
+                ("cells-per-host-dax", host_measures),
+                ("cells-per-host-dax-zygote", host_measures),
                 ("dax-disk-cold-fork", "measures Linux KVM UFFD + XFS DAX cold-fork latency"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),

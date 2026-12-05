@@ -74,6 +74,9 @@ pub struct Vm {
     /// Boot directly from an uncompressed `newc` initramfs (`initrd_path`) with zero virtio-blk
     /// drives.
     initrd_root: bool,
+    /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
+    /// drives.
+    xfs_dax_root: bool,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -144,6 +147,7 @@ impl Vm {
             loops: Vec::new(),
             memory_backend: None,
             initrd_root: false,
+            xfs_dax_root: false,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -425,6 +429,12 @@ impl Vm {
         self.initrd_root = true;
     }
 
+    /// Boots directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
+    /// drives (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait`).
+    pub fn xfs_dax_root(&mut self) {
+        self.xfs_dax_root = true;
+    }
+
     /// Sets Firecracker's `machine-config.cpu_template` (e.g. `"T2A"`).
     /// Note: Firecracker's static `"T2A"` template checks an exact Milan FMS allowlist
     /// (`0x00a00f11`); for non-Milan AMD hosts (such as Zen 4/5 EPYC or Ryzen), use
@@ -572,7 +582,9 @@ impl Vm {
             "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
              Vm::memory_backend"
         );
-        let mut boot_args = if self.initrd_root {
+        let mut boot_args = if self.xfs_dax_root {
+            format!("{CMDLINE} root=/dev/vext0 rootfstype=xfs rootflags=dax=always rootwait")
+        } else if self.initrd_root {
             self.add_root_initrd(root)?;
             CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")
         } else {

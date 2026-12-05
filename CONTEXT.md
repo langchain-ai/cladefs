@@ -583,6 +583,9 @@ _Avoid_: window alone, which is a **DAX window**
 The test host's nightly A/B of main's head against the night before.
 _Avoid_: nightly for GitHub's nightly suite (say **nightly suite**), or Rust's toolchain
 
+**Cells per host** (a cell a host holds):
+How many concurrent microVMs on XFS-DAX (`F_DISK`) forks of one Alpine base a single host with one governed extent daemon holds before hitting a limit (`guest/tests/test_cases/src/test_cells_per_host.rs`, `scripts/cells-per-host-host.sh`, `scripts/cells-per-host.py`, board 5581). Each cell is a Firecracker VM (`CLADEFS_CELLS_VCPUS`, default 1 vCPU; `CLADEFS_CELLS_VM_MIB`, default 256 MiB RAM; `CLADEFS_CELLS_WINDOW_MIB`, default 1024 MiB XFS-DAX root on `/dev/vext0`; `virtio-balloon` free-page reporting enabled; per-VM cgroup v2 leaf), either cold-booted (`cells-per-host-dax`) or restored from a paused snapshot with a forked `Mappings` memory cell (`cells-per-host-dax-zygote`). Every second each guest runs four probes (`tick`, `echo`, `cat /etc/os-release`, and a 4 KiB `fsync` on its fork). VMs are added in steps up to half the remaining governor room (`memory`, `full` on `ENOMEM`, `latency:<probe|boot>` after two consecutive 10 s windows past budget — 100 ms p99 for `tick`/`echo`/`cat`, 250 ms for `fsync`, 10 s for `boot` — or `max`); any VM exit, guest hang, or daemon let-go is a bug, never a limit.
+
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
 
