@@ -1881,10 +1881,11 @@ struct RangeFlight {
 }
 
 /// An in-flight part or coalesced range GET skipped during a `fetch_ahead_range` scan or claim so
-/// the caller awaits its completion before declaring coverage complete (board 15968).
-enum SkippedInFlight {
-    Range { part: u64, done: futures::future::Shared<oneshot::Receiver<()>> },
-    Part { part: u64, flight: Flight<FetchedPart> },
+/// the caller awaits its removal before re-checking `PartCache`, without retaining the underlying
+/// `Flight` future or its budget `Slot` (board 15968, review 524 #3368-#3370).
+struct SkippedInFlight {
+    part: u64,
+    done: futures::future::Shared<oneshot::Receiver<()>>,
 }
 
 /// The GETs of parts that reads wait for, the reads of a host's fetchers, each until its last
@@ -1936,6 +1937,12 @@ struct Waited {
     ticket: Option<u64>,
     readers: usize,
     flight: Flight<FetchedPart>,
+    /// Signaled in [`Reading::drop`] only after `parts.flights.remove` and dropping `flight` (and
+    /// any held budget `Slot`), so overlap hydration observers never retain `flight`, never panic
+    /// on cancelled readers, never deadlock a 1-slot budget, and never rejoin a completed failed
+    /// flight before its last reader drops (review 524 #3368-#3370).
+    removed: futures::future::Shared<oneshot::Receiver<()>>,
+    removed_tx: Option<oneshot::Sender<()>>,
 }
 
 /// Whole-object hydration flight in progress for one object key (board 15561).
@@ -2581,7 +2588,7 @@ impl<B: Bucket> Fetcher<B> {
         const MAX_ALIGN_GAP: u64 = 4096;
         const MAX_OVERLAP_PASSES: usize = 8;
         let mut remaining: Vec<u64> = (parts.start..end).collect();
-        for _pass in 0..MAX_OVERLAP_PASSES {
+        for pass in 0..MAX_OVERLAP_PASSES {
             let mut peer_parts = Vec::new();
             let mut local_missing: Vec<(u64, extent_frame::Stored)> = Vec::new();
             let mut skipped: Vec<SkippedInFlight> = Vec::new();
@@ -2618,19 +2625,20 @@ impl<B: Bucket> Fetcher<B> {
                 if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
                     peer_parts.push((part, owner));
                 } else {
-                    // Track parts already being fetched by an in-flight part or coalesced range
-                    // flight so we avoid duplicate GETs while still awaiting coverage before
-                    // declaring success (review 372 #2226, board 15915, board 15968).
+                    // Observe removal of any in-flight part or coalesced range flight via a
+                    // completion channel without retaining the part's `Flight` future or its
+                    // budget `Slot` (review 372 #2226, board 15915, board 15968, review 524
+                    // #3368-#3370).
                     let active = {
                         let parts = self.shared.memory.parts.lock().unwrap();
                         if let Some(entry) = parts.range_parts.get(&(key.to_owned(), part)) {
-                            Some(SkippedInFlight::Range { part, done: entry.done.clone() })
+                            Some(SkippedInFlight { part, done: entry.done.clone() })
                         } else if let Some(w) = parts
                             .flights
                             .get(&(key.to_owned(), part, false))
                             .or_else(|| parts.flights.get(&(key.to_owned(), part, true)))
                         {
-                            Some(SkippedInFlight::Part { part, flight: w.flight.clone() })
+                            Some(SkippedInFlight { part, done: w.removed.clone() })
                         } else {
                             None
                         }
@@ -2643,26 +2651,44 @@ impl<B: Bucket> Fetcher<B> {
                 }
             }
             // 1. Fetch peer-owned parts from their rendezvous owners (`PartCacheOnly`).
+            //    Request `need_stored = true` so an unpacked RAM entry never bypasses disk
+            //    `PartCache` hydration (review 524 #3374).
             for (part, owner) in peer_parts {
-                let stored_len = tail.part(key, part)?.stored.len;
+                let stored = tail.part(key, part)?.stored;
                 let (flight, new, _, _reading) = self.join_kind(
                     key,
                     part,
                     &tail,
                     Priority::Ahead,
                     Some(owner),
-                    false,
+                    true,
                     false,
                     false,
                 )?;
                 match land(flight).await? {
-                    FetchedPart::Data(_, source) => {
+                    FetchedPart::Data(fetched, source) => {
+                        if source == Source::Memory
+                            && !cache.holds(key, part)
+                            && let Fetched::Stored { bytes, verified, .. } = fetched
+                            && verified == stored
+                        {
+                            let cache_bg = cache.clone();
+                            let key_owned = key.to_owned();
+                            let raw_tail = tail.raw.clone();
+                            // Best-effort disk hydration from already-verified RAM bytes; errors
+                            // leave `cache.holds(key, part) == false` for accurate accounting.
+                            let _ = blocking(move || {
+                                cache_bg.keep_part_verified(
+                                    &key_owned, part, &bytes, &stored, &raw_tail,
+                                )
+                            });
+                        }
                         if new && cache.holds(key, part) {
                             total.parts += 1;
-                            total.bytes += stored_len;
+                            total.bytes += stored.len;
                             if source == Source::Peer {
                                 total.peer_parts += 1;
-                                total.peer_bytes += stored_len;
+                                total.peer_bytes += stored.len;
                             } else if source == Source::Bucket {
                                 total.gets += 1;
                             }
@@ -2699,18 +2725,37 @@ impl<B: Bucket> Fetcher<B> {
                 let run = &local_missing[idx..run_end];
                 if run.len() == 1 {
                     let (part, stored) = run[0];
+                    // Request `need_stored = true` so an unpacked RAM entry never bypasses disk
+                    // `PartCache` hydration (review 524 #3374).
                     let (flight, new, _, _reading) = self.join_kind(
                         key,
                         part,
                         &tail,
                         Priority::Ahead,
                         None,
-                        false,
+                        true,
                         false,
                         false,
                     )?;
                     match land(flight).await? {
-                        FetchedPart::Data(_, source) => {
+                        FetchedPart::Data(fetched, source) => {
+                            if source == Source::Memory
+                                && !cache.holds(key, part)
+                                && let Fetched::Stored { bytes, verified, .. } = fetched
+                                && verified == stored
+                            {
+                                let cache_bg = cache.clone();
+                                let key_owned = key.to_owned();
+                                let raw_tail = tail.raw.clone();
+                                // Best-effort disk hydration from already-verified RAM bytes;
+                                // errors leave `cache.holds(key, part) == false` for accurate
+                                // accounting.
+                                let _ = blocking(move || {
+                                    cache_bg.keep_part_verified(
+                                        &key_owned, part, &bytes, &stored, &raw_tail,
+                                    )
+                                });
+                            }
                             if new && cache.holds(key, part) {
                                 total.parts += 1;
                                 total.bytes += stored.len;
@@ -2732,35 +2777,31 @@ impl<B: Bucket> Fetcher<B> {
                 idx = run_end;
             }
             if skipped.is_empty() {
-                break;
+                return Ok(total);
             }
-            // 3. Await any overlapping in-flight fetches observed during scanning or claiming,
-            //    then re-check only parts still absent from `PartCache` (e.g. if an overlapping
-            //    flight was cancelled or failed) without double-counting parts hydrated by peers
-            //    or other flights (board 15968, review 515 #3301).
+            // 3. Await removal of any overlapping in-flight fetches observed during scanning or
+            //    claiming, then re-check only parts still absent from `PartCache` without
+            //    double-counting parts hydrated by other flights (board 15968, review 524
+            //    #3368-#3370).
             let mut next_remaining = Vec::with_capacity(skipped.len());
-            for wait in skipped {
-                match wait {
-                    SkippedInFlight::Range { part, done } => {
-                        // A cancelled sender (`Err(Canceled)`) means the overlapping range GET
-                        // ended without completing; re-checking `part` on the next pass fetches it.
-                        let _ = done.await;
-                        next_remaining.push(part);
-                    }
-                    SkippedInFlight::Part { part, flight } => match land(flight).await {
-                        Ok(FetchedPart::Gone) => return Ok(total),
-                        Ok(FetchedPart::Data(..)) => next_remaining.push(part),
-                        // An overlapping part flight error is retried on our next pass if still
-                        // absent from PartCache.
-                        Err(_) => next_remaining.push(part),
-                    },
-                }
+            for SkippedInFlight { part, done } in skipped {
+                // A cancelled sender (`Err(Canceled)`) means the overlapping flight ended without
+                // populating PartCache; re-checking `part` on the next pass fetches it.
+                let _ = done.await;
+                next_remaining.push(part);
             }
             next_remaining.sort_unstable();
             next_remaining.dedup();
             next_remaining.retain(|&part| !cache.holds(key, part));
             if next_remaining.is_empty() {
-                break;
+                return Ok(total);
+            }
+            if pass + 1 == MAX_OVERLAP_PASSES {
+                return Err(Error::Read(format!(
+                    "{key}: {} part(s) still missing from PartCache after {MAX_OVERLAP_PASSES} \
+                     overlapping hydration passes",
+                    next_remaining.len()
+                )));
             }
             remaining = next_remaining;
         }
@@ -3214,6 +3255,7 @@ impl<B: Bucket> Fetcher<B> {
                     (self.shared.clone(), tail.clone(), key.to_owned(), id.clone());
                 let flight =
                     async move { shared.part(&key, part, &tail, id, owner, need_stored).await };
+                let (removed_tx, removed_rx) = oneshot::channel();
                 Waited {
                     budget,
                     priority,
@@ -3224,6 +3266,8 @@ impl<B: Bucket> Fetcher<B> {
                     ticket: None,
                     readers: 0,
                     flight: fly(flight),
+                    removed: removed_rx.shared(),
+                    removed_tx: Some(removed_tx),
                 }
             });
             if priority == Priority::Demand {
@@ -3315,13 +3359,29 @@ struct Reading<'a> {
 
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
-        let mut parts = self.parts.lock().unwrap();
-        let waited = parts.flights.get_mut(&self.id).expect("a flight its readers keep");
-        waited.readers -= 1;
-        if waited.readers == 0 {
-            let removed = parts.flights.remove(&self.id).expect("a flight its readers keep");
-            if let Some(ticket) = removed.ticket {
-                removed.budget.cancel(ticket);
+        let removed = {
+            let mut parts = self.parts.lock().unwrap();
+            let waited = parts.flights.get_mut(&self.id).expect("a flight its readers keep");
+            waited.readers -= 1;
+            if waited.readers == 0 {
+                let removed = parts.flights.remove(&self.id).expect("a flight its readers keep");
+                if let Some(ticket) = removed.ticket {
+                    removed.budget.cancel(ticket);
+                }
+                Some(removed)
+            } else {
+                None
+            }
+        };
+        if let Some(mut removed) = removed {
+            // Drop `removed.flight` (releasing any held budget `Slot`) BEFORE signaling
+            // `removed_tx` so overlap hydration observers wake with the flight already removed and
+            // its budget slot returned (review 524 #3368-#3370).
+            let tx = removed.removed_tx.take();
+            drop(removed);
+            if let Some(tx) = tx {
+                // `Err(())` means no overlap hydration waiter is observing this flight's removal.
+                let _ = tx.send(());
             }
         }
     }
@@ -4059,13 +4119,13 @@ impl<B: Bucket> Fetching<B> {
                     if cache.holds(key, part) {
                         Some(None)
                     } else if let Some(entry) = parts.range_parts.get(&(key.to_owned(), part)) {
-                        Some(Some(SkippedInFlight::Range { part, done: entry.done.clone() }))
+                        Some(Some(SkippedInFlight { part, done: entry.done.clone() }))
                     } else if let Some(w) = parts
                         .flights
                         .get(&(key.to_owned(), part, false))
                         .or_else(|| parts.flights.get(&(key.to_owned(), part, true)))
                     {
-                        Some(Some(SkippedInFlight::Part { part, flight: w.flight.clone() }))
+                        Some(Some(SkippedInFlight { part, done: w.removed.clone() }))
                     } else {
                         None
                     }
@@ -8020,6 +8080,189 @@ mod tests {
             };
             assert_eq!(res.parts, 3);
             assert_eq!(in_flight(&budget), (0, 0));
+        }
+    }
+
+    /// Review 524 #3368, #3369, #3374:
+    /// 1. Dropping a queued demand part reader while `fetch_ahead_range` observes it must wake
+    ///    hydration cleanly without panicking on a cancelled budget ticket.
+    /// 2. With a 1-request budget, dropping the demand reader holding the sole slot while
+    ///    `fetch_ahead_range` is queued for remaining parts must immediately release the slot
+    ///    without deadlocking.
+    /// 3. Singleton hydration (`run.len() == 1`) of a part present only as unpacked plaintext in
+    ///    `PartMemory` (missing from disk `PartCache`) must still populate disk `PartCache`.
+    #[test]
+    fn overlapping_range_hydration_handles_cancelled_part_reader_one_slot_budget_and_ram_only_part()
+    {
+        let mut raw = vec![0u8; (3 * PART) as usize];
+        let mut x = 0x8181_1234_9abc_def1u64;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 56) as u8;
+        }
+        let contents =
+            layout::Contents { extents: vec![(EXTENT, 0, 3 * PART)], ..Default::default() };
+        let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+        let footer_bytes = layout::encode_segment_footer(&footer);
+        let (dek, key_id) = crate::testing::encrypting(test_cell(1));
+        let obj = extent_frame::framed_keyed(
+            &raw,
+            &footer_bytes,
+            (&dek, key_id, extent_frame::Keyed::Encrypted),
+        );
+        let loc = location(3 * PART);
+
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Case 1 (#3368): queued demand reader cancelled while hydration observes it.
+        {
+            let bucket = holding(obj.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let budget = Budget::new(Limits { requests: 1, bytes: 8 * PART });
+            let fetcher = Fetcher::new(
+                bucket.clone(),
+                Budgets::from(budget.clone()),
+                mem.clone(),
+                Some(cache.clone()),
+            );
+
+            // Prime tail cache first by fetching part 2.
+            let mut prime = Box::pin(fetcher.fetch_ahead_range(KEY, 2..3));
+            loop {
+                match prime.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        res.unwrap();
+                        break;
+                    }
+                    Poll::Pending => bucket.complete(0, Fault::None),
+                }
+            }
+            // Occupy the single budget slot so demand read for part 0 queues on the budget.
+            let blocker = enter(&budget, PART).ok().expect("sole budget slot should be free");
+            let mut demand = Box::pin(fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+            assert!(demand.as_mut().poll(&mut cx).is_pending());
+            assert!(mem.parts.lock().unwrap().flights.contains_key(&(KEY.to_owned(), 0, false)));
+
+            let mut hydrate = Box::pin(fetcher.fetch_ahead_range(KEY, 0..1));
+            assert!(hydrate.as_mut().poll(&mut cx).is_pending());
+
+            // Cancel the queued demand reader (`Reading::drop` cancels its budget ticket and
+            // signals `Waited::removed`), then free the budget slot.
+            drop(demand);
+            drop(blocker);
+
+            let res = loop {
+                match hydrate.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => break res.unwrap(),
+                    Poll::Pending => {
+                        assert!(bucket.waiting() > 0, "hydration must fetch part 0 after cancel");
+                        bucket.complete(0, Fault::None);
+                    }
+                }
+            };
+            assert_eq!(res.parts, 1);
+            assert!(cache.holds(KEY, 0));
+        }
+
+        // Case 2 (#3369): 1-slot budget held by demand read of part 0 while hydration queues
+        // parts 1..=2; dropping demand must release the sole slot so hydration makes progress.
+        {
+            let bucket = holding(obj.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let budget = Budget::new(Limits { requests: 1, bytes: 8 * PART });
+            let fetcher = Fetcher::new(
+                bucket.clone(),
+                Budgets::from(budget.clone()),
+                mem.clone(),
+                Some(cache.clone()),
+            );
+
+            // Start demand read of part 0 and advance past tail GETs until part 0 GET holds the
+            // sole budget slot.
+            let mut demand = Box::pin(fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+            for _ in 0..8 {
+                assert!(demand.as_mut().poll(&mut cx).is_pending());
+                if mem.parts.lock().unwrap().flights.contains_key(&(KEY.to_owned(), 0, false))
+                    && in_flight(&budget).0 == 1
+                {
+                    break;
+                }
+                bucket.complete(0, Fault::None);
+            }
+            assert_eq!(in_flight(&budget).0, 1, "part 0 demand read must hold sole budget slot");
+
+            // Hydration skips part 0 (observing `Waited::removed`) and queues parts 1..=2 on the
+            // full 1-slot budget.
+            let mut hydrate = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            assert!(hydrate.as_mut().poll(&mut cx).is_pending());
+
+            // Dropping `demand` must release the sole budget slot immediately so parts 1..=2
+            // proceed without deadlocking.
+            drop(demand);
+            assert_eq!(
+                in_flight(&budget).0,
+                1,
+                "dropping demand must hand the sole slot to hydration's queued range GET"
+            );
+            let res = loop {
+                match hydrate.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => break res.unwrap(),
+                    Poll::Pending => {
+                        assert!(bucket.waiting() > 0, "expected hydration GETs to make progress");
+                        bucket.complete(0, Fault::None);
+                    }
+                }
+            };
+            assert_eq!(res.parts, 3);
+            assert!(cache.holds_all(KEY));
+        }
+
+        // Case 3 (#3374): unpacked plaintext resident in RAM (`PartMemory`) with empty disk
+        // `PartCache` must still hydrate disk `PartCache` on singleton `fetch_ahead_range`.
+        {
+            let bucket = holding(obj);
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            // Demand-read part 0 without a disk cache so unpacked plaintext lands in `PartMemory`.
+            let no_cache_fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), None);
+            let mut demand =
+                Box::pin(no_cache_fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+            loop {
+                match demand.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        assert_eq!(res.unwrap(), &raw[..PART as usize]);
+                        break;
+                    }
+                    Poll::Pending => bucket.complete(0, Fault::None),
+                }
+            }
+            // Now attach an empty disk `PartCache` sharing the same `Memory` and hydrate part 0.
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            assert!(!cache.holds(KEY, 0));
+            let cache_fetcher =
+                Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+            let mut hydrate = Box::pin(cache_fetcher.fetch_ahead_range(KEY, 0..1));
+            let res = loop {
+                match hydrate.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => break res.unwrap(),
+                    Poll::Pending => {
+                        assert!(bucket.waiting() > 0, "expected stored-part GET for disk cache");
+                        bucket.complete(0, Fault::None);
+                    }
+                }
+            };
+            assert_eq!(res.parts, 1);
+            assert!(cache.holds(KEY, 0), "singleton hydration must populate disk PartCache");
         }
     }
 }

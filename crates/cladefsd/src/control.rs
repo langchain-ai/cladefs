@@ -1003,67 +1003,92 @@ async fn stage_for(
 }
 
 /// Atomically moves `staging` into `<disk>/cells/<TENANT>/<CELL>`, registering `made` in the
-/// pool and migrating any per-cell upload interval entry.
+/// pool and migrating any per-cell upload interval and version source entries. Runs publication,
+/// marker finalization, and metadata relocation in a daemon-owned detached task holding the
+/// destination cell path so caller cancellation cannot release the hold mid-publication (board
+/// 15967, review 515 #3300, review 524 #3371-#3373).
 async fn commit_staged(
     daemon: &Arc<Daemon>,
     disk: Arc<crate::disks::ManagedDisk>,
     made: cladefs_core::CellId,
     staging: PathBuf,
 ) -> Result<PathBuf, Status> {
-    let pool = Arc::clone(disk_pool_of(daemon)?);
+    let pool = match disk_pool_of(daemon) {
+        Ok(pool) => Arc::clone(pool),
+        Err(err) => {
+            cladefs_core::caller::finish_to_end(cleanup_staging(daemon, staging)).await;
+            return Err(err);
+        }
+    };
     let expected_final_path = crate::disks::DiskPool::cell_path(&disk, made);
-    // Hold the destination cell path across publication and metadata relocation so no concurrent
-    // open/version-drop/delete can race between `rename`, clearing `UNMADE`, and updating
-    // `versions_made` / upload intervals (board 15967, review 515 #3300).
-    let _held = cells::hold(daemon, &expected_final_path).await.map_err(status)?;
-    let staging_for_commit = staging.clone();
-    match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
-        .await
-        .map_err(status)?
-    {
-        Ok(final_path) => {
-            // Clear any `UNMADE` ownership marker carried through staging publication now that
-            // `final_path` is durably published (review 446 #2820).
-            let local = Arc::clone(daemon.host.local());
-            let made_path = final_path.clone();
-            cells::blocking(move || {
-                local_cell::made_host_on(&local, &made_path).map_err(|err| {
-                    log::warn!(
-                        "cladefsd: finalizing published cell at {}: {err:#}",
-                        made_path.display()
-                    );
-                    Errno::EIO
-                })
-            })
+    let held = match cells::hold(daemon, &expected_final_path).await {
+        Ok(held) => held,
+        Err(errno) => {
+            cladefs_core::caller::finish_to_end(cleanup_staging(daemon, staging)).await;
+            return Err(status(errno));
+        }
+    };
+    let daemon_owned = Arc::clone(daemon);
+    let work = cladefs_core::caller::finish_to_end(async move {
+        let _held = held;
+        let staging_for_commit = staging.clone();
+        match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
             .await
-            .map_err(status)?;
-            cells::move_upload_interval(daemon, &staging, &final_path);
-            cladefs_core::host_cell::move_version_source_on(
-                &daemon.host,
-                made,
-                &staging,
-                &final_path,
-            );
-            Ok(final_path)
+            .map_err(status)?
+        {
+            Ok(final_path) => {
+                // Clear any `UNMADE` ownership marker carried through staging publication now that
+                // `final_path` is durably published (review 446 #2820).
+                let local = Arc::clone(daemon_owned.host.local());
+                let made_path = final_path.clone();
+                let finalized = cells::blocking(move || {
+                    local_cell::made_host_on(&local, &made_path).map_err(|err| {
+                        log::warn!(
+                            "cladefsd: finalizing published cell at {}: {err:#}",
+                            made_path.display()
+                        );
+                        Errno::EIO
+                    })
+                })
+                .await;
+                // Relocate upload interval and version source unconditionally once
+                // `pool.commit_staged` has published `final_path`, even if `made_host_on`'s dir
+                // sync fails (review 524 #3372).
+                cells::move_upload_interval(&daemon_owned, &staging, &final_path);
+                cladefs_core::host_cell::move_version_source_on(
+                    &daemon_owned.host,
+                    made,
+                    &staging,
+                    &final_path,
+                );
+                finalized.map_err(status)?;
+                Ok(final_path)
+            }
+            Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
+                // The atomic rename already published `final_path` before parent-dir `sync_dir`
+                // failed: migrate the upload interval override and any recorded version source
+                // path directly without probing disk again (review 342 #2049, review 344 #2057,
+                // board 15967).
+                cells::move_upload_interval(&daemon_owned, &staging, &final_path);
+                cladefs_core::host_cell::move_version_source_on(
+                    &daemon_owned.host,
+                    made,
+                    &staging,
+                    &final_path,
+                );
+                Err(status(errno))
+            }
+            Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
+                cleanup_staging(&daemon_owned, staging).await;
+                Err(status(errno))
+            }
         }
-        Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
-            // The atomic rename already published `final_path` before parent-dir `sync_dir`
-            // failed: migrate the upload interval override and any recorded version source path
-            // directly without probing disk again (review 342 #2049, review 344 #2057, board 15967).
-            cells::move_upload_interval(daemon, &staging, &final_path);
-            cladefs_core::host_cell::move_version_source_on(
-                &daemon.host,
-                made,
-                &staging,
-                &final_path,
-            );
-            Err(status(errno))
-        }
-        Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
-            cleanup_staging(daemon, staging).await;
-            Err(status(errno))
-        }
-    }
+    });
+    #[cfg(not(madsim))]
+    let detached = cladefs_core::caller::detached_on(daemon.runtime().handle(), work);
+    #[cfg(madsim)]
+    let detached = cladefs_core::caller::detached(work);
+    detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
 }
 
 /// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
@@ -1134,8 +1159,16 @@ impl Daemon {
         reference: Option<String>,
         options: cladefs_fs::import::DiskImportOptions,
     ) -> anyhow::Result<(cladefs_core::CellId, Option<u64>)> {
-        Box::pin(import_disk(self, tenant, capacity, image, reference, options))
+        let daemon = Arc::clone(self);
+        let work =
+            async move { import_disk(&daemon, tenant, capacity, image, reference, options).await };
+        #[cfg(not(madsim))]
+        let detached = cladefs_core::caller::detached_on(self.runtime().handle(), work);
+        #[cfg(madsim)]
+        let detached = cladefs_core::caller::detached(work);
+        detached
             .await
+            .map_err(|unfinished| anyhow::anyhow!("importing a disk image: {unfinished}"))?
             .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
     }
 
