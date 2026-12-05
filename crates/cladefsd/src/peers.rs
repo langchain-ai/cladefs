@@ -1077,6 +1077,11 @@ impl TransportActivity {
         self.last_ms.fetch_max(self.now_ms(), Ordering::Release);
     }
 
+    #[cfg(test)]
+    fn last_ms(&self) -> u64 {
+        self.last_ms.load(Ordering::Acquire)
+    }
+
     fn idle_for(&self) -> Duration {
         let now = self.now_ms();
         let last = self.last_ms.load(Ordering::Acquire);
@@ -1084,12 +1089,89 @@ impl TransportActivity {
     }
 }
 
+/// Broadcast cancellation signal that wakes and force-closes every detached peer connection task
+/// (including those lingering in `poll_shutdown` or stalled in TLS/HTTP2 handshakes) when the
+/// peer transport drain grace expires (review 558 #3590).
+#[cfg(not(madsim))]
+struct ForceClose {
+    closed: std::sync::atomic::AtomicBool,
+    event: event_listener::Event,
+}
+
+#[cfg(not(madsim))]
+impl ForceClose {
+    fn new() -> Self {
+        Self {
+            closed: std::sync::atomic::AtomicBool::new(false),
+            event: event_listener::Event::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.event.notify(usize::MAX);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn poll_closed(
+        &self,
+        slot: &mut Option<event_listener::EventListener>,
+        cx: &mut std::task::Context<'_>,
+    ) -> bool {
+        if self.is_closed() {
+            *slot = None;
+            return true;
+        }
+        loop {
+            let listener = slot.get_or_insert_with(|| self.event.listen());
+            if self.is_closed() {
+                *slot = None;
+                return true;
+            }
+            match std::future::Future::poll(std::pin::Pin::new(listener), cx) {
+                std::task::Poll::Pending => return false,
+                std::task::Poll::Ready(()) => {
+                    *slot = None;
+                    if self.is_closed() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(madsim))]
 struct ActivityTrackedIo<IO> {
-    inner: IO,
+    inner: Option<IO>,
     activity: Arc<TransportActivity>,
     daemon: Arc<Daemon>,
+    force_close: Arc<ForceClose>,
+    close_listener: Option<event_listener::EventListener>,
+    _conn: crate::drain::Doing,
     shutdown_sent: bool,
+}
+
+#[cfg(not(madsim))]
+impl<IO> ActivityTrackedIo<IO> {
+    fn aborted() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "peer transport drain deadline reached",
+        )
+    }
+
+    fn close_if_triggered(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.force_close.poll_closed(&mut self.close_listener, cx) {
+            self.inner = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(not(madsim))]
@@ -1099,7 +1181,7 @@ impl<IO: tonic::transport::server::Connected> tonic::transport::server::Connecte
     type ConnectInfo = IO::ConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.inner.connect_info()
+        self.inner.as_ref().expect("connect_info called before force_close").connect_info()
     }
 }
 
@@ -1110,12 +1192,29 @@ impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityTrackedI
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(polled, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.activity.touch();
+        if self.force_close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
         }
-        polled
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(inner).poll_read(cx, buf);
+        match polled {
+            std::task::Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                self.activity.touch();
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Pending => {
+                if self.close_if_triggered(cx) {
+                    std::task::Poll::Ready(Err(Self::aborted()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -1128,46 +1227,99 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let std::task::Poll::Ready(Ok(n)) = polled
-            && n > 0
-        {
-            self.activity.touch();
+        if self.force_close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
         }
-        polled
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        let polled = std::pin::Pin::new(inner).poll_write(cx, buf);
+        match polled {
+            std::task::Poll::Ready(Ok(n)) if n > 0 => {
+                self.activity.touch();
+                std::task::Poll::Ready(Ok(n))
+            }
+            std::task::Poll::Pending => {
+                if self.close_if_triggered(cx) {
+                    std::task::Poll::Ready(Err(Self::aborted()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        if self.force_close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        match std::pin::Pin::new(inner).poll_flush(cx) {
+            std::task::Poll::Pending => {
+                if self.close_if_triggered(cx) {
+                    std::task::Poll::Ready(Err(Self::aborted()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if self.force_close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Ok(()));
+        }
         if !self.shutdown_sent {
-            match std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) {
+            let Some(inner) = self.inner.as_mut() else {
+                return std::task::Poll::Ready(Ok(()));
+            };
+            match std::pin::Pin::new(inner).poll_shutdown(cx) {
                 std::task::Poll::Ready(Ok(())) => self.shutdown_sent = true,
+                std::task::Poll::Pending => {
+                    if self.close_if_triggered(cx) {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    return std::task::Poll::Pending;
+                }
                 other => return other,
             }
         }
         // During graceful drain, linger after `SHUT_WR` (TCP FIN) draining incoming peer bytes
         // (such as HTTP/2 WINDOW_UPDATE or TLS close_notify) until EOF so closing the socket
         // while the peer is still reading the final response body cannot emit a Linux TCP RST
-        // that discards unread response bytes (board 15981). Bounded by `transport_grace`.
+        // that discards unread response bytes (board 15981). `ForceClose` enforces termination
+        // when `transport_grace` expires (review 558 #3590).
         if crate::drain::draining(&self.daemon) {
             let mut scratch = [0u8; 512];
-            loop {
+            for _ in 0..16 {
+                if self.force_close.is_closed() {
+                    self.inner = None;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let Some(inner) = self.inner.as_mut() else {
+                    return std::task::Poll::Ready(Ok(()));
+                };
                 let mut buf = tokio::io::ReadBuf::new(&mut scratch);
-                match tokio::io::AsyncRead::poll_read(
-                    std::pin::Pin::new(&mut self.inner),
-                    cx,
-                    &mut buf,
-                ) {
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(inner), cx, &mut buf) {
+                    std::task::Poll::Pending => {
+                        if self.close_if_triggered(cx) {
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                        return std::task::Poll::Pending;
+                    }
                     std::task::Poll::Ready(Ok(())) if buf.filled().is_empty() => {
                         return std::task::Poll::Ready(Ok(()));
                     }
@@ -1179,12 +1331,14 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
                     }
                 }
             }
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
         }
         std::task::Poll::Ready(Ok(()))
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.inner.as_ref().is_some_and(tokio::io::AsyncWrite::is_write_vectored)
     }
 
     fn poll_write_vectored(
@@ -1192,13 +1346,28 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
         cx: &mut std::task::Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if let std::task::Poll::Ready(Ok(n)) = polled
-            && n > 0
-        {
-            self.activity.touch();
+        if self.force_close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
         }
-        polled
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        let polled = std::pin::Pin::new(inner).poll_write_vectored(cx, bufs);
+        match polled {
+            std::task::Poll::Ready(Ok(n)) if n > 0 => {
+                self.activity.touch();
+                std::task::Poll::Ready(Ok(n))
+            }
+            std::task::Poll::Pending => {
+                if self.close_if_triggered(cx) {
+                    std::task::Poll::Ready(Err(Self::aborted()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -1261,14 +1430,26 @@ where
     // unbinds the listener immediately (`accepting_work == 0`, review 460 #2920) while still
     // waiting for tonic to flush in-flight HTTP/2 responses before reporting drain complete
     // (review 463 #2954). Acquired BEFORE `accept_task` can drop `accepting`.
+    struct ForceCloseOnDrop(Arc<ForceClose>);
+    impl Drop for ForceCloseOnDrop {
+        fn drop(&mut self) {
+            self.0.trigger();
+        }
+    }
+
     let _transport = daemon.peer_transport.track();
     let activity = Arc::new(TransportActivity::new());
+    let force_close = Arc::new(ForceClose::new());
+    let _force_close_guard = ForceCloseOnDrop(Arc::clone(&force_close));
+    let active_conns = Arc::new(crate::drain::Work::new());
     let failed = Arc::new(std::sync::OnceLock::new());
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<ActivityTrackedIo<IO>>>(64);
     let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
     let accept_daemon = Arc::clone(&daemon);
     let accept_failed = Arc::clone(&failed);
     let accept_activity = Arc::clone(&activity);
+    let accept_force_close = Arc::clone(&force_close);
+    let accept_conns = Arc::clone(&active_conns);
     let mut accept_task = AbortOnDrop(Some(tokio::spawn(async move {
         let mut accepted =
             Box::pin(crate::run::accepting("a peer's", incoming, accept_failed.clone()));
@@ -1281,9 +1462,12 @@ where
                 item = accepted.next() => match item {
                     Some(conn) => {
                         let conn = conn.map(|io| ActivityTrackedIo {
-                            inner: io,
+                            inner: Some(io),
                             activity: Arc::clone(&accept_activity),
                             daemon: Arc::clone(&accept_daemon),
+                            force_close: Arc::clone(&accept_force_close),
+                            close_listener: None,
+                            _conn: accept_conns.track(),
                             shutdown_sent: false,
                         });
                         tokio::select! {
@@ -1318,11 +1502,12 @@ where
         }
     })));
 
-    // Bound HTTP/2 transport teardown once all in-flight peer RPC handlers and response bodies
-    // finish so a partitioned or crashed peer that never ACKs GOAWAY cannot wedge
-    // `daemon.peer_transport.done()` for the entire 60s drain bound (board 15860), while actively
-    // transferring HTTP/2 responses refresh `activity` and are never reset mid-body under heavy
-    // load (review 463 #2954, board 15981).
+    // Bound HTTP/2 transport teardown once all in-flight peer RPC handlers finish so a partitioned
+    // or crashed peer (including one whose flow-control window stalls response flushing or that
+    // keeps its sending half open after `SHUT_WR`) cannot wedge `daemon.peer_transport.done()` for
+    // the entire 60s drain bound (board 15860, review 558 #3589/#3590), while actively transferring
+    // HTTP/2 responses refresh `activity` and are never reset mid-body under heavy load (review 463
+    // #2954, board 15981).
     const PEER_TRANSPORT_DRAIN_GRACE: Duration = Duration::from_secs(1);
     const PEER_TRANSPORT_DRAIN_MAX: Duration = Duration::from_secs(10);
     let transport_grace = async {
@@ -1351,6 +1536,8 @@ where
             if let Some(handle) = accept_task.0.take() {
                 let _ = handle.await;
             }
+            force_close.trigger();
+            let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
             let original = Arc::into_inner(failed).and_then(std::sync::OnceLock::into_inner);
             return Err(original.unwrap_or(err));
         }
@@ -1370,11 +1557,19 @@ where
         let _ = handle.await;
     }
     let Some(served) = served else {
+        // Wake and close every lingering detached connection task (closing their OS descriptors
+        // and releasing `Arc<Daemon>`) before dropping `_transport` (review 558 #3590).
+        force_close.trigger();
+        let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
         return Ok(());
     };
     if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
+        force_close.trigger();
+        let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
         return Ok(());
     }
+    force_close.trigger();
+    let _ = tokio::time::timeout(Duration::from_secs(2), active_conns.done()).await;
     crate::run::accepted_until("the peer listener", served, failed)
 }
 

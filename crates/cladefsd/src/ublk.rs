@@ -141,94 +141,88 @@ fn orphaned(
     if is_alive(owner)? { Ok(None) } else { Ok(Some(owner)) }
 }
 
-/// Builds the Linux abstract Unix socket address `\0cladefsd-ublk-<token:08x>`.
-fn abstract_sockaddr(token: u32) -> (libc::sockaddr_un, libc::socklen_t) {
-    // SAFETY: `libc::sockaddr_un` is a plain C struct; zero-initialization is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let name = format!("cladefsd-ublk-{token:08x}");
-    let bytes = name.as_bytes();
-    // Abstract namespace: leading NUL at `sun_path[0]`, followed by ASCII name bytes (no trailing
-    // NUL). `1 + 22 = 23 <= 108`.
-    for (dst, &b) in addr.sun_path[1..1 + bytes.len()].iter_mut().zip(bytes) {
-        *dst = b as libc::c_char;
-    }
-    let len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + bytes.len()) as libc::socklen_t;
-    (addr, len)
+/// Builds an Open File Description (`F_OFD_*`) byte-range lock descriptor at byte `token`
+/// (`l_len = 1`, `l_pid = 0` as required by Linux for OFD locks).
+fn ofd_flock(token: u32, l_type: libc::c_short) -> libc::flock {
+    // SAFETY: `libc::flock` is a plain C struct; zero-initialization is valid.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = l_type;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = libc::off_t::from(token);
+    fl.l_len = 1;
+    fl.l_pid = 0;
+    fl
 }
 
-/// Kernel-lifetime-bound liveness proof for a daemon's ublk devices (board 15966): binds an
-/// abstract `AF_UNIX` datagram socket (`\0cladefsd-ublk-<token:08x>`, `SOCK_CLOEXEC`) that the
-/// Linux kernel automatically releases as soon as the daemon exits or is SIGKILLed, preventing
-/// PID reuse from ever masquerading as the dead daemon.
+/// Kernel-lifetime-bound liveness proof for a daemon's ublk devices (board 15966, review 558
+/// #3591): holds an Open File Description (`F_OFD_SETLK`) write lock at byte offset `token`
+/// (`1..=i32::MAX`) directly on `/dev/ublk-control`'s kernel inode. Because OFD locks live on the
+/// control device inode itself (independent of network or PID namespaces and independent of BSD
+/// `flock(2)`), every daemon sharing `/dev/ublk-control` sees the exact same liveness proof, and
+/// the kernel automatically releases the lock on exit or `SIGKILL`, preventing PID reuse from
+/// hiding orphaned devices.
 struct OwnerClaim {
     token: u32,
-    _socket: OwnedFd,
+    _file: File,
 }
 
 impl OwnerClaim {
     fn acquire() -> Result<Self, Errno> {
-        // SAFETY: Plain `socket(2)` syscall; fd is immediately wrapped in `OwnedFd`.
-        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if raw < 0 {
-            return Err(errno_of(&std::io::Error::last_os_error()));
-        }
-        // SAFETY: `raw` is a freshly created, exclusively owned fd.
-        let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+        Self::acquire_on(Path::new(CONTROL))
+    }
+
+    fn acquire_on(path: &Path) -> Result<Self, Errno> {
+        // The real host's control device (or a test file), outside the simulation.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => Errno::ENOTSUP,
+                _ => {
+                    log::warn!("cladefsd: opening {} for ublk owner claim: {err}", path.display());
+                    errno_of(&err)
+                }
+            })?;
         for _ in 0..64 {
-            let mut token = rand::random::<u32>();
-            if token == 0 {
-                token = 1;
-            }
-            let (addr, len) = abstract_sockaddr(token);
-            // SAFETY: `addr` and `len` describe a valid `sockaddr_un` of length `len`.
-            let bound = unsafe { libc::bind(socket.as_raw_fd(), (&raw const addr).cast(), len) };
-            if bound == 0 {
-                return Ok(Self { token, _socket: socket });
+            let token = (rand::random::<u32>() & (i32::MAX as u32)).max(1);
+            let fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
+            // SAFETY: `file` is an open fd we own and `fl` is a valid `libc::flock` with
+            // `l_pid == 0` for `F_OFD_SETLK`.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) } == 0 {
+                return Ok(Self { token, _file: file });
             }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EADDRINUSE) {
+            if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
                 continue;
             }
-            log::warn!("cladefsd: binding ublk owner claim socket: {err}");
+            log::warn!("cladefsd: acquiring ublk OFD owner lock on {}: {err}", path.display());
             return Err(errno_of(&err));
         }
-        Err(Errno::EADDRINUSE)
+        Err(Errno::EAGAIN)
     }
 }
 
-/// Probes whether the daemon owning `token` still holds its abstract Unix socket bound.
-fn token_alive(token: u32) -> Result<bool, Errno> {
-    if token == 0 {
+/// Probes whether the daemon owning `token` still holds its `F_OFD_SETLK` write lock on `file`
+/// (in production, `/dev/ublk-control`).
+fn token_alive_on(file: &File, token: u32) -> Result<bool, Errno> {
+    if token == 0 || token > i32::MAX as u32 {
         return Ok(false);
     }
-    // SAFETY: Plain `socket(2)` syscall; fd is immediately wrapped in `OwnedFd`.
-    let raw = unsafe {
-        libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
-    };
-    if raw < 0 {
+    let mut fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
+    // SAFETY: `file` is an open fd and `fl` is a valid `libc::flock` with `l_pid == 0` for
+    // `F_OFD_GETLK`.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) } != 0 {
         return Err(errno_of(&std::io::Error::last_os_error()));
     }
-    // SAFETY: `raw` is a freshly created, exclusively owned fd.
-    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    let (addr, len) = abstract_sockaddr(token);
-    // SAFETY: `addr` and `len` describe a valid `sockaddr_un` of length `len`.
-    let connected = unsafe { libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) };
-    if connected == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ECONNREFUSED | libc::ENOENT) => Ok(false),
-        _ => Err(errno_of(&err)),
-    }
+    Ok(fl.l_type != libc::F_UNLCK as libc::c_short)
 }
 
-/// Liveness check for any cladefs ublk [`Owner`].
-fn owner_alive(owner: Owner) -> Result<bool, Errno> {
+/// Liveness check for any cladefs ublk [`Owner`] against the open `/dev/ublk-control` inode.
+fn owner_alive_on(file: &File, owner: Owner) -> Result<bool, Errno> {
     match owner {
-        Owner::Token(token) => token_alive(token),
+        Owner::Token(token) => token_alive_on(file, token),
         Owner::LegacyPid(pid) => Ok(alive(pid)),
     }
 }
@@ -508,12 +502,16 @@ impl mounted::Backend for Ublk {
     }
 
     fn sweep(&self) -> Result<usize, Errno> {
+        control::reap_abandoned();
         let own = self.owner_if_claimed();
         let control = Control::open(&self.leftovers, own)?;
-        self.sweep_on_kernel(&control, own, std::process::id(), owner_alive)
+        self.sweep_on_kernel(&control, own, std::process::id(), |owner| {
+            owner_alive_on(&control.file, owner)
+        })
     }
 
     fn left(&self) -> bool {
+        control::reap_abandoned();
         !self.leftovers.is_empty()
     }
 
@@ -949,8 +947,28 @@ mod control {
 
     struct AbandonedCmd {
         ring: Box<dyn ControlRing>,
-        _payload: Box<[u8]>,
+        payload: Box<[u8]>,
         op: u32,
+        /// Owning backend's leftovers set when `op == sys::U_CMD_ADD_DEV` so a late successful
+        /// allocation reconciles its assigned `dev_id` for the next sweep (review 558 #3592).
+        add_leftovers: Option<Arc<Leftovers>>,
+    }
+
+    impl AbandonedCmd {
+        fn reconcile_on_complete(&self, result: i32) {
+            if self.op == sys::U_CMD_ADD_DEV
+                && result >= 0
+                && let Some(leftovers) = self.add_leftovers.as_ref()
+                && let Ok(info) = sys::DevInfo::read_from_bytes(&self.payload)
+            {
+                log::warn!(
+                    "cladefsd: late ADD_DEV completion allocated ublk device {}: recording in \
+                     leftovers for sweep",
+                    info.dev_id
+                );
+                leftovers.insert(info.dev_id);
+            }
+        }
     }
 
     #[derive(Default)]
@@ -983,7 +1001,8 @@ mod control {
     impl AbandonedRings {
         fn reap_locked(state: &mut AbandonedState) -> usize {
             state.parked.retain_mut(|entry| {
-                if entry.ring.next_cqe().is_some() {
+                if let Some(result) = entry.ring.next_cqe() {
+                    entry.reconcile_on_complete(result);
                     log::info!(
                         "cladefsd: reclaimed previously parked ublk control ring for op {:#x}",
                         entry.op
@@ -991,14 +1010,15 @@ mod control {
                     return false;
                 }
                 let _ = entry.ring.submit_and_wait(0);
-                let done = entry.ring.next_cqe().is_some();
-                if done {
+                if let Some(result) = entry.ring.next_cqe() {
+                    entry.reconcile_on_complete(result);
                     log::info!(
                         "cladefsd: reclaimed previously parked ublk control ring for op {:#x}",
                         entry.op
                     );
+                    return false;
                 }
-                !done
+                true
             });
             state.parked.len()
         }
@@ -1009,15 +1029,13 @@ mod control {
             Self::reap_locked(&mut state)
         }
 
-        /// Reaps completed parked rings and reserves a bounded slot for a payload-bearing command
-        /// when any prior ring is parked (returning `EBUSY` once `MAX_ABANDONED` is reached).
+        /// Reaps completed parked rings and reserves a bounded slot against `parked + in_flight`
+        /// so even concurrent failing payload-bearing commands can never exceed `MAX_ABANDONED`
+        /// parked rings (board 15970, review 558 #3588).
         pub(super) fn acquire_lent(&self) -> Result<LentPermit<'_>, Errno> {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             Self::reap_locked(&mut state);
-            if state.parked.len() >= MAX_ABANDONED
-                || (!state.parked.is_empty()
-                    && state.parked.len() + state.in_flight_lent >= MAX_ABANDONED)
-            {
+            if state.parked.len() + state.in_flight_lent >= MAX_ABANDONED {
                 return Err(Errno::EBUSY);
             }
             state.in_flight_lent += 1;
@@ -1030,6 +1048,7 @@ mod control {
             ring: Box<dyn ControlRing>,
             payload: Box<[u8]>,
             op: u32,
+            add_leftovers: Option<Arc<Leftovers>>,
         ) {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(p) = permit.as_mut()
@@ -1038,7 +1057,7 @@ mod control {
                 p.active = false;
                 state.in_flight_lent = state.in_flight_lent.saturating_sub(1);
             }
-            state.parked.push(AbandonedCmd { ring, _payload: payload, op });
+            state.parked.push(AbandonedCmd { ring, payload, op, add_leftovers });
         }
 
         #[cfg(test)]
@@ -1049,6 +1068,12 @@ mod control {
 
     static ABANDONED: LazyLock<AbandonedRings> = LazyLock::new(AbandonedRings::default);
 
+    /// Reaps any parked control rings whose commands completed since the last control call,
+    /// reconciling any late successful `ADD_DEV` into its backend's `Leftovers`.
+    pub(super) fn reap_abandoned() {
+        ABANDONED.reap();
+    }
+
     /// Submits and waits on `ring` for `op`, reclaiming or bounding ownership of `payload` and
     /// `ring` if `submit_and_wait` fails with a non-retried error (board 15970).
     pub(super) fn run_on_ring<R: ControlRing>(
@@ -1057,6 +1082,7 @@ mod control {
         mut ring: R,
         op: u32,
         payload: Box<[u8]>,
+        add_leftovers: Option<Arc<Leftovers>>,
     ) -> Result<(i32, Vec<u8>), Errno> {
         let lent = !payload.is_empty();
         loop {
@@ -1099,7 +1125,7 @@ mod control {
                         "cladefsd: a ublk control command {op:#x}: {err}: parking ring and \
                          payload until completion"
                     );
-                    abandoned.park(permit, Box::new(ring), payload, op);
+                    abandoned.park(permit, Box::new(ring), payload, op, add_leftovers);
                     return Err(errno_of(&err));
                 }
                 // Nothing of this process's is the kernel's for it: its ring closes, which
@@ -1126,15 +1152,25 @@ mod control {
     pub(super) fn command(
         control: &File,
         op: u32,
+        cmd: sys::CtrlCmd,
+        payload: Vec<u8>,
+    ) -> Result<(i32, Vec<u8>), Errno> {
+        command_with_leftovers(control, op, cmd, payload, None)
+    }
+
+    pub(super) fn command_with_leftovers(
+        control: &File,
+        op: u32,
         mut cmd: sys::CtrlCmd,
         payload: Vec<u8>,
+        add_leftovers: Option<Arc<Leftovers>>,
     ) -> Result<(i32, Vec<u8>), Errno> {
         let lent = !payload.is_empty();
         let permit = if lent {
             Some(ABANDONED.acquire_lent().inspect_err(|_| {
                 log::error!(
                     "cladefsd: ublk control command {op:#x} refused: {MAX_ABANDONED} prior \
-                     payload-bearing control rings still awaiting kernel completion"
+                     payload-bearing control rings still in flight or awaiting kernel completion"
                 );
             })?)
         } else {
@@ -1157,7 +1193,7 @@ mod control {
         // SAFETY: `payload` is a boxed slice whose heap allocation never moves; `run_on_ring`
         // keeps it alive until the kernel's CQE is observed (inline or via `ABANDONED`).
         unsafe { ring.submission().push(&entry) }.map_err(|_| Errno::EIO)?;
-        run_on_ring(&ABANDONED, permit, ring, op, payload)
+        run_on_ring(&ABANDONED, permit, ring, op, payload, add_leftovers)
     }
 
     /// A command of the device `id` with nothing beside it.
@@ -1218,7 +1254,13 @@ impl Kernel for Control {
     fn add(&self, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
         let cmd = sys::CtrlCmd { dev_id: u32::MAX, queue_id: u16::MAX, ..Default::default() };
         let payload = info.as_bytes().to_vec();
-        let (_, made) = control::command(&self.file, sys::U_CMD_ADD_DEV, cmd, payload)?;
+        let (_, made) = control::command_with_leftovers(
+            &self.file,
+            sys::U_CMD_ADD_DEV,
+            cmd,
+            payload,
+            Some(Arc::clone(&self.leftovers)),
+        )?;
         sys::DevInfo::read_from_bytes(&made).map_err(|_| Errno::EIO)
     }
 

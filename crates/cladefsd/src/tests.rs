@@ -11026,11 +11026,23 @@ fn flush_behind_must_survive_transient_flush_error() {
     assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
 
     // Wait deterministically until `flush_behind` has actually encountered at least 2 transient
-    // EMFILE turns (failing immediately if the task exits instead of backing off; board 15980).
+    // EMFILE turns, failing immediately if the task exits, drops the pending commit, or takes a
+    // spurious successful turn while EMFILE is active (board 15980, review 558 #3593).
+    let turns_before_emfile = open_cell.flush_turns();
     while open_cell.flush_transient_errors() < transient_before + 2 {
         assert!(
             !open_cell.flush_behind_exited(),
             "flush_behind exited permanently on transient EMFILE"
+        );
+        assert!(
+            open_cell.flush_pending(),
+            "pending ordered commit disappeared while EMFILE was active"
+        );
+        assert!(
+            open_cell.flush_turns() <= turns_before_emfile + 1,
+            "flush_behind reported unexpected successful turns while EMFILE was active \
+             (before={turns_before_emfile}, now={})",
+            open_cell.flush_turns(),
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -11042,7 +11054,7 @@ fn flush_behind_must_survive_transient_flush_error() {
     // The transient EMFILE is over and the cell is still healthy; wait deterministically for
     // `flush_behind` to complete a recovery turn without a fragile wall-clock deadline that can
     // race real fsync latency under full-suite load (board 15980). If `flush_behind` ever breaks
-    // out of its loop, `flush_behind_exited()` triggers an immediate failure.
+    // out of its loop or halts the cell, fail immediately.
     while open_cell.flush_pending() || open_cell.flush_turns() <= turns_after_emfile {
         assert!(
             !open_cell.flush_behind_exited(),
@@ -11052,6 +11064,7 @@ fn flush_behind_must_survive_transient_flush_error() {
             turns_after_emfile,
             open_cell.flush_turns(),
         );
+        assert!(!open_cell.is_halted(), "transient EMFILE must not halt the cell");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let still_pending = open_cell.flush_pending();

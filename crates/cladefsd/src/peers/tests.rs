@@ -1294,6 +1294,22 @@ fn drain_completes_within_grace_when_peer_stalls_after_goaway() {
         .expect("serve_on hung after drain completed")
         .unwrap()
         .expect("serve_on should return Ok(()) on bounded drain exit");
+    // Review 558 #3590: verify the server actually closed the stalled peer's OS socket descriptor
+    // before reporting `peer_transport` drained (reading from the peer side must see EOF/reset).
+    let mut stalled_socket = stalled_socket;
+    stalled_socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut probe = [0u8; 1];
+    match std::io::Read::read(&mut stalled_socket, &mut probe) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("stalled peer socket stayed open after drain completed: {other:?}"),
+    }
     drop(stalled_socket);
 }
 
@@ -1413,79 +1429,50 @@ fn scoped_set_peers_filters_by_site_and_blocks_legacy_events_clobber() {
     assert!(overlong_err.len() < 128, "error echoed unbounded site: {overlong_err}");
 }
 
-/// Board 15981: `Drained` keeps `peers_work` active until hyper finishes polling the response
-/// `Body`, and `ActivityTrackedIo` refreshes `TransportActivity` on forward I/O so active HTTP/2
-/// response flushes cannot be cut off mid-body by the idle transport drain grace.
+/// Board 15981 / review 558 #3590/#3594: `ActivityTrackedIo` advances `TransportActivity`
+/// monotonically on forward reads/writes, lingers in `poll_shutdown` during drain until EOF so
+/// closing never emits a Linux TCP RST under in-flight HTTP/2 responses, and releases its
+/// underlying stream immediately when `ForceClose` fires.
 #[cfg(not(madsim))]
 #[test]
-fn drain_keeps_work_until_body_polled_and_tracks_transport_activity() {
-    use http_body::Body as _;
+fn drain_lingering_shutdown_tracks_activity_and_honors_force_close() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        struct OneChunkBody(Option<tonic::codegen::Bytes>);
-        impl http_body::Body for OneChunkBody {
-            type Data = tonic::codegen::Bytes;
-            type Error = Status;
-
-            fn poll_frame(
-                mut self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
-            {
-                std::task::Poll::Ready(self.0.take().map(|b| Ok(http_body::Frame::data(b))))
-            }
-
-            fn is_end_stream(&self) -> bool {
-                self.0.is_none()
-            }
-        }
-
         let daemon = Daemon::new();
-        let guard = daemon.peers_work.begin(&daemon).expect("not draining yet");
-        assert_eq!(daemon.peers_work.count(), 1);
-        let payload = tonic::body::Body::new(OneChunkBody(Some(
-            tonic::codegen::Bytes::from_static(b"part-bytes"),
-        )));
-        let body = <tonic::body::Body as crate::control::HoldBody>::hold_doing(payload, guard);
-        // Work remains tracked while the non-empty response body is alive and unpolled.
-        assert_eq!(daemon.peers_work.count(), 1);
-        {
-            let mut pinned = std::pin::pin!(body);
-            let first = std::future::poll_fn(|cx| pinned.as_mut().poll_frame(cx)).await;
-            assert!(first.is_some());
-            assert_eq!(daemon.peers_work.count(), 1, "guard held until body completes and drops");
-            assert!(std::future::poll_fn(|cx| pinned.as_mut().poll_frame(cx)).await.is_none());
-        }
-        assert_eq!(daemon.peers_work.count(), 0);
-
         let activity = Arc::new(super::TransportActivity::new());
-        let (client, server) = tokio::io::duplex(64);
+        let force_close = Arc::new(super::ForceClose::new());
+        let active_conns = Arc::new(crate::drain::Work::new());
+
+        let (mut peer, server) = tokio::io::duplex(64);
         let mut tracked = super::ActivityTrackedIo {
-            inner: server,
+            inner: Some(server),
             activity: Arc::clone(&activity),
             daemon: Arc::clone(&daemon),
+            force_close: Arc::clone(&force_close),
+            close_listener: None,
+            _conn: active_conns.track(),
             shutdown_sent: false,
         };
-        let mut peer = client;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(activity.idle_for() >= Duration::from_millis(30));
 
-        // Writing bytes resets idle_for.
+        // Compare monotonic progress markers captured before and after I/O rather than upper
+        // bounds on wall-clock elapsed time so scheduler pauses cannot flake the test (#3594).
+        let before_write = activity.last_ms();
+        tokio::time::sleep(Duration::from_millis(15)).await;
         tracked.write_all(b"hello").await.unwrap();
-        assert!(activity.idle_for() < Duration::from_millis(30));
+        let after_write = activity.last_ms();
+        assert!(after_write > before_write, "write_all must advance TransportActivity");
         let mut buf = [0u8; 5];
         peer.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(activity.idle_for() >= Duration::from_millis(30));
-        // Reading bytes also resets idle_for.
+        tokio::time::sleep(Duration::from_millis(15)).await;
         peer.write_all(b"world").await.unwrap();
         tracked.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"world");
-        assert!(activity.idle_for() < Duration::from_millis(30));
+        let after_read = activity.last_ms();
+        assert!(after_read > after_write, "read_exact must advance TransportActivity");
 
         // During drain, `poll_shutdown` sends EOF to the peer and lingers draining incoming peer
         // bytes (e.g. HTTP/2 WINDOW_UPDATE) until the peer closes its half, preventing a Linux
@@ -1506,5 +1493,37 @@ fn drain_keeps_work_until_body_polled_and_tracks_transport_activity() {
             .await
             .expect("poll_shutdown must finish once peer sends EOF")
             .unwrap();
+        drop(tracked);
+        assert_eq!(active_conns.count(), 0);
+
+        // When a peer keeps its sending half open past the drain grace, `ForceClose::trigger`
+        // wakes `poll_shutdown`, drops the underlying stream (closing the descriptor), and lets
+        // the connection task exit cleanly (review 558 #3590).
+        let (mut peer2, server2) = tokio::io::duplex(64);
+        let mut tracked2 = super::ActivityTrackedIo {
+            inner: Some(server2),
+            activity: Arc::clone(&activity),
+            daemon: Arc::clone(&daemon),
+            force_close: Arc::clone(&force_close),
+            close_listener: None,
+            _conn: active_conns.track(),
+            shutdown_sent: false,
+        };
+        let mut shutdown_fut2 = std::pin::pin!(tracked2.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut shutdown_fut2).await.is_err(),
+            "second poll_shutdown must linger while peer2 stays open"
+        );
+        force_close.trigger();
+        tokio::time::timeout(Duration::from_secs(1), shutdown_fut2)
+            .await
+            .expect("ForceClose must wake lingering poll_shutdown immediately")
+            .unwrap();
+        // Verify the underlying stream was dropped by observing EOF on `peer2` even before
+        // `tracked2` itself is dropped.
+        let mut eof = [0u8; 1];
+        assert_eq!(peer2.read(&mut eof).await.unwrap(), 0);
+        drop(tracked2);
+        assert_eq!(active_conns.count(), 0);
     });
 }

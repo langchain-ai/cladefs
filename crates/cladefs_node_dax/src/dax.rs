@@ -4248,9 +4248,14 @@ mod tests {
             })
         }
         .unwrap();
-        // Reading page 1 proves Phase 3 did not install `PROT_NONE` underneath the new reader.
+        // Reading page 1 via `read_volatile` proves Phase 3 did not install `PROT_NONE` underneath
+        // the new reader and cannot be optimized away (review 558 #3595).
         // SAFETY: Page 1 remained mapped readable (zeroed after discard) after Phase 3 skipped it.
-        let _byte1 = unsafe { *att.window_ptr(host_ps).unwrap() };
+        let byte1 = unsafe { std::ptr::read_volatile(att.window_ptr(host_ps).unwrap()) };
+        assert_eq!(
+            byte1, 0,
+            "discarded page 1 must remain mapped readable (zeroed) for post-barrier reader"
+        );
 
         // A fresh `reclaim_with_quiesce` (with a new barrier after the second eviction) can still
         // reclaim once `state == 1` again.

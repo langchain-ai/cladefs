@@ -838,26 +838,53 @@ fn user_copy_unsupported_cleans_up_and_io_buf_offsets_are_valid() {
     }
 }
 
-/// Board 15966: owner liveness is proven by a kernel-lifetime-bound abstract Unix socket token,
-/// so dropping the previous daemon's claim (even while the same PID stays alive — simulating PID
-/// reuse) immediately allows the sweeper to delete its dead device, while live devices and live
-/// owner claims are preserved and transient probe errors fail the sweep cleanly.
+/// Board 15966 / review 558 #3591: owner liveness is proven by an `F_OFD_SETLK` byte-range lock
+/// directly on the control device inode (independent of network/PID namespaces and independent of
+/// BSD `flock(2)`), so dropping the previous daemon's claim (even while the same PID stays alive)
+/// immediately allows the sweeper to delete its dead device, while live devices and live owner
+/// claims are preserved and transient probe errors fail the sweep cleanly.
 #[test]
 fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
-    let claim_old = OwnerClaim::acquire().unwrap();
-    let old_token = claim_old.token;
-    assert_eq!(token_alive(old_token), Ok(true));
+    // Verify `F_OFD_SETLK` + `F_OFD_GETLK` works on a real Linux character device (`/dev/null`),
+    // matching `/dev/ublk-control`'s character device inode semantics.
+    let dev_null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
+    let chardev_claim = OwnerClaim::acquire_on(Path::new("/dev/null")).unwrap();
+    assert_eq!(token_alive_on(&dev_null, chardev_claim.token), Ok(true));
+    let chardev_token = chardev_claim.token;
+    drop(chardev_claim);
+    assert_eq!(token_alive_on(&dev_null, chardev_token), Ok(false));
 
-    let claim_new = OwnerClaim::acquire().unwrap();
+    // Also verify OFD owner locks coexist independently with BSD `flock(LOCK_EX)` (`exclusive`)
+    // on the same control inode.
+    let dir = tempfile::tempdir().unwrap();
+    let ctrl_path = dir.path().join("ublk-control");
+    let ctrl_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&ctrl_path)
+        .unwrap();
+
+    let claim_old = OwnerClaim::acquire_on(&ctrl_path).unwrap();
+    let old_token = claim_old.token;
+    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(true));
+
+    let claim_new = OwnerClaim::acquire_on(&ctrl_path).unwrap();
     let new_token = claim_new.token;
     assert_ne!(old_token, new_token);
-    assert_eq!(token_alive(new_token), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
+
+    // Holding BSD `exclusive(&ctrl_file)` must not conflict with probing or acquiring OFD locks.
+    let _excl = exclusive(&ctrl_file).unwrap();
+    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
 
     // Drop `claim_old` while the current process (`std::process::id()`) remains alive: this is
     // identical to an old daemon dying and its PID being reused by a live process.
     drop(claim_old);
-    assert_eq!(token_alive(old_token), Ok(false));
-    assert_eq!(token_alive(new_token), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, old_token), Ok(false));
+    assert_eq!(token_alive_on(&ctrl_file, new_token), Ok(true));
 
     let kernel = Scripted::default();
     // Device 1: dead daemon's orphan (`DEV_STATE_DEAD`, dropped token).
@@ -868,9 +895,11 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     kernel.hold_with_state(3, owner_flags(old_token), sys::DEV_STATE_LIVE);
 
     // Sweeping from a brand-new daemon (different token, same live PID) deletes ONLY device 1.
-    let claim_sweeper = OwnerClaim::acquire().unwrap();
+    let claim_sweeper = OwnerClaim::acquire_on(&ctrl_path).unwrap();
     assert_eq!(
-        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), owner_alive),
+        sweep_on(&kernel, Some(claim_sweeper.token), std::process::id(), |owner| {
+            owner_alive_on(&ctrl_file, owner)
+        }),
         Ok(1)
     );
     assert_eq!(kernel.device(1).err(), Some(Errno::ENODEV), "dead daemon orphan must be swept");
@@ -887,10 +916,11 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     assert!(kernel.device(4).is_ok(), "device must not be deleted on transient liveness error");
 }
 
-/// Board 15970: payload-bearing control commands drop their ring and payload immediately when
-/// `io_uring_enter` fails before consuming the SQE, park bounded ownership and reclaim both once
-/// the CQE arrives if the SQE was already consumed, return immediately if the CQE is already
-/// ready, and refuse new payload-bearing commands with `EBUSY` once `MAX_ABANDONED` are parked.
+/// Board 15970 / review 558 #3588/#3592: payload-bearing control commands drop their ring and
+/// payload immediately when `io_uring_enter` fails before consuming the SQE, enforce a hard cap
+/// on `parked + in_flight` permits across concurrent callers, park bounded ownership and reclaim
+/// both once the CQE arrives if the SQE was already consumed, reconcile late successful `ADD_DEV`
+/// allocations into `Leftovers`, and return immediately if the CQE is already ready.
 #[test]
 fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
     use std::sync::atomic::AtomicUsize;
@@ -945,6 +975,18 @@ fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
     let abandoned = control::AbandonedRings::default();
     let drops = Arc::new(AtomicUsize::new(0));
 
+    // 0. Concurrent cap (review 558 #3588): even with 0 parked rings, at most `MAX_ABANDONED`
+    //    concurrent payload-bearing permits can be held at once so 17 concurrent failures can
+    //    never exceed `MAX_ABANDONED`.
+    {
+        let mut concurrent = Vec::new();
+        for _ in 0..control::MAX_ABANDONED {
+            concurrent.push(abandoned.acquire_lent().unwrap());
+        }
+        assert_eq!(abandoned.acquire_lent().err(), Some(Errno::EBUSY));
+        drop(concurrent);
+    }
+
     // 1. Unsubmitted `EIO` (`sq_pending == 1`): ring and payload drop immediately, 0 parked.
     for _ in 0..32 {
         let permit = abandoned.acquire_lent().unwrap();
@@ -964,6 +1006,7 @@ fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
             ring,
             sys::U_CMD_GET_DEV_INFO2,
             vec![0u8; 64].into_boxed_slice(),
+            None,
         );
         assert_eq!(res, Err(Errno::EIO));
     }
@@ -988,14 +1031,17 @@ fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
         ring,
         sys::U_CMD_GET_DEV_INFO2,
         vec![7u8; 16].into_boxed_slice(),
+        None,
     );
     assert_eq!(res, Ok((0, vec![7u8; 16])));
     assert_eq!(abandoned.len(), 0);
     assert_eq!(drops.load(Ordering::SeqCst), 33);
 
-    // 3. `EIO` after SQE consumed with no CQE yet: parked until CQE arrives, then reaped.
+    // 3. `EIO` after SQE consumed with no CQE yet: parked until CQE arrives, then reaped, and a
+    //    late successful `ADD_DEV` reconciles its assigned `dev_id` into `Leftovers` (#3592).
+    let leftovers = Arc::new(Leftovers::default());
     let mut parked_states = Vec::new();
-    for _ in 0..control::MAX_ABANDONED {
+    for i in 0..control::MAX_ABANDONED {
         let permit = abandoned.acquire_lent().unwrap();
         let state = Arc::new(Mutex::new(FakeRingState {
             sq_pending: 1,
@@ -1006,33 +1052,40 @@ fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
         }));
         parked_states.push(Arc::clone(&state));
         let ring = FakeControlRing { state, drops: Arc::clone(&drops) };
+        let info = sys::DevInfo { dev_id: 40 + i as u32, ..Default::default() };
         let res = control::run_on_ring(
             &abandoned,
             Some(permit),
             ring,
             sys::U_CMD_ADD_DEV,
-            vec![0u8; 64].into_boxed_slice(),
+            info.as_bytes().to_vec().into_boxed_slice(),
+            Some(Arc::clone(&leftovers)),
         );
         assert_eq!(res, Err(Errno::EIO));
     }
     assert_eq!(abandoned.len(), control::MAX_ABANDONED);
     assert_eq!(drops.load(Ordering::SeqCst), 33, "parked rings must stay alive until CQE arrives");
+    assert!(leftovers.is_empty(), "uncompleted ADD_DEV must not be recorded yet");
 
     // Bound reached: further payload-bearing commands fail fast with `EBUSY`.
     assert_eq!(abandoned.acquire_lent().err(), Some(Errno::EBUSY));
 
-    // Once the kernel completes one parked command, `acquire_lent` reaps it and frees the slot.
+    // Once the kernel completes parked ADD_DEV #0 with result 0, `acquire_lent` reaps it, frees
+    // the slot, and records its assigned `dev_id` (40) into `leftovers` for the next sweep.
     parked_states[0].lock().unwrap().cqe = Some(0);
     let reclaimed_permit = abandoned.acquire_lent().unwrap();
     assert_eq!(abandoned.len(), control::MAX_ABANDONED - 1);
     assert_eq!(drops.load(Ordering::SeqCst), 34);
+    assert_eq!(leftovers.ids(), BTreeSet::from([40]));
     drop(reclaimed_permit);
 
-    // Completing all remaining parked commands reclaims every ring.
+    // Completing remaining parked ADD_DEV commands with errors reclaims every ring without
+    // adding failed allocations to `leftovers`.
     for st in &parked_states[1..] {
         st.lock().unwrap().cqe = Some(-libc::ECANCELED);
     }
     assert_eq!(abandoned.reap(), 0);
     assert_eq!(abandoned.len(), 0);
+    assert_eq!(leftovers.ids(), BTreeSet::from([40]));
     assert_eq!(drops.load(Ordering::SeqCst), 33 + control::MAX_ABANDONED);
 }
