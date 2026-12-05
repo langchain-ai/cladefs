@@ -1,0 +1,447 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cladefs <cladefs@localhost>
+Date: Sat, 5 Dec 2026 07:54:40 +0000
+Subject: [PATCH] v8: use precomputed memory0_safe_limit for 2-insn memory64
+ bounds checks
+
+---
+ .../backend/arm64/code-generator-arm64.cc     | 13 ++-
+ .../backend/x64/code-generator-x64.cc         | 13 ++-
+ deps/v8/src/wasm/baseline/liftoff-compiler.cc | 82 +++++++++++++++++--
+ .../v8/src/wasm/turboshaft-graph-interface.cc | 56 ++++++++++---
+ deps/v8/src/wasm/wasm-external-refs.cc        | 13 ++-
+ deps/v8/src/wasm/wasm-objects-inl.h           |  2 +
+ deps/v8/src/wasm/wasm-objects.cc              | 17 +++-
+ deps/v8/src/wasm/wasm-objects.h               |  3 +
+ 8 files changed, 173 insertions(+), 26 deletions(-)
+
+diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+index 10f7e592..a2c35865 100644
+--- a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
++++ b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+@@ -587,6 +587,16 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+         }
+         // x0 = WasmTrustedInstanceData from current Wasm frame.
+         __ Ldr(x0, MemOperand(fp, WasmFrameConstants::kWasmInstanceDataOffset));
++        // Fast exact-RAM check for accesses in [ram_limit - 65536, ram_limit)
++        // when Turboshaft used the conservative safe-margin bounds limit.
++        Label check_dax, fast_hit;
++        __ Ldr(tmp,
++               FieldMemOperand(x0, WasmTrustedInstanceData::kMemory0SizeOffset));
++        __ Subs(tmp, tmp, access_size);
++        __ B(lo, &check_dax);
++        __ Cmp(x1, tmp);
++        __ B(ls, &fast_hit);
++        __ Bind(&check_dax);
+         // tmp = dax_total_size. If 0 (DAX disabled), subtracting access_size
+         // (>= 1) borrows and falls through to slow_call -> kDaxFastOob -> trap.
+         __ Ldr(tmp, FieldMemOperand(
+@@ -629,7 +639,8 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+           __ Cmp(w1, 1);
+         }
+         __ B(lo, &slow_call);
+-        // Fast inline DAX hot hit!
++        // Fast inline RAM or DAX hot hit!
++        __ Bind(&fast_hit);
+         __ Pop(x1, x0);
+         __ B(exit());
+ 
+diff --git a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+index cb8088a4..d4abd368 100644
+--- a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
++++ b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+@@ -698,6 +698,16 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+       }
+       // rax = WasmTrustedInstanceData from current Wasm frame.
+       __ movq(rax, Operand(rbp, WasmFrameConstants::kWasmInstanceDataOffset));
++      // Fast exact-RAM check for accesses in [ram_limit - 65536, ram_limit)
++      // when Turboshaft used the conservative safe-margin bounds limit.
++      Label check_dax, fast_hit;
++      __ movq(rdx,
++              FieldOperand(rax, WasmTrustedInstanceData::kMemory0SizeOffset));
++      __ subq(rdx, Immediate(static_cast<int32_t>(access_size)));
++      __ j(carry, &check_dax);
++      __ cmpq(rcx, rdx);
++      __ j(below_equal, &fast_hit);
++      __ bind(&check_dax);
+       // rdx = dax_total_size. If 0 (DAX disabled), subtracting access_size (>= 1)
+       // sets carry and routes through slow_call -> kDaxFastOob -> OOB trap.
+       __ movq(rdx,
+@@ -733,7 +743,8 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+         __ cmpb(Operand(rdx, rcx, times_1, 0), Immediate(1));
+       }
+       __ j(below, &slow_call);
+-      // Fast inline DAX hot hit!
++      // Fast inline RAM or DAX hot hit!
++      __ bind(&fast_hit);
+       __ popq(rdx);
+       __ popq(rcx);
+       __ popq(rax);
+diff --git a/deps/v8/src/wasm/baseline/liftoff-compiler.cc b/deps/v8/src/wasm/baseline/liftoff-compiler.cc
+index c7e7c055..ff778e1e 100644
+--- a/deps/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/deps/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -710,7 +710,9 @@ class LiftoffCompiler {
+     Register dax_index_reg = no_reg;
+     uint32_t dax_mem_index = 0;
+     uintptr_t dax_offset = 0;
++    uintptr_t dax_end_offset = 0;
+     uint32_t dax_size_and_flags = 0;
++    bool dax_use_safe_limit = false;
+ 
+     // Named constructors:
+     static OutOfLineCode Trap(
+@@ -776,7 +778,7 @@ class LiftoffCompiler {
+         Register cached_instance_data, OutOfLineSafepointInfo* safepoint_info,
+         DebugSideTableBuilder::EntryBuilder* debug_sidetable_entry_builder,
+         Register index_reg, uint32_t mem_index, uintptr_t offset,
+-        uint32_t size_and_flags) {
++        uintptr_t end_offset, uint32_t size_and_flags, bool use_safe_limit) {
+       return {
+           MovableLabel{zone},             // label
+           MovableLabel{zone},             // continuation
+@@ -790,7 +792,9 @@ class LiftoffCompiler {
+           index_reg,                      // dax_index_reg
+           mem_index,                      // dax_mem_index
+           offset,                         // dax_offset
+-          size_and_flags                  // dax_size_and_flags
++          end_offset,                     // dax_end_offset
++          size_and_flags,                 // dax_size_and_flags
++          use_safe_limit                  // dax_use_safe_limit
+       };
+     }
+   };
+@@ -1326,6 +1330,56 @@ class LiftoffCompiler {
+     const bool is_tierup = ool->builtin == Builtin::kWasmTriggerTierUp;
+     const bool is_dax_check = ool->builtin == Builtin::kWasmDaxCheck;
+ 
++    if (is_dax_check && ool->dax_use_safe_limit) {
++      // Fast inline exact-RAM check for accesses in [ram_limit - 65536,
++      // ram_limit) (and when ram_limit < 65536) without spilling all registers
++      // or calling the WasmDaxCheck builtin.
++      Label slow_dax;
++      LiftoffRegList available = kGpCacheRegList;
++      available.clear(ool->dax_index_reg);
++      if (ool->cached_instance_data != no_reg) {
++        available.clear(ool->cached_instance_data);
++      }
++      Register tmp_size = available.GetFirstRegSet().gp();
++      available.clear(tmp_size);
++      Register tmp_end = available.GetFirstRegSet().gp();
++      available.clear(tmp_end);
++      LiftoffRegList fast_saved;
++      fast_saved.set(tmp_size);
++      fast_saved.set(tmp_end);
++      Register inst_reg = ool->cached_instance_data;
++      if (inst_reg == no_reg) {
++        inst_reg = available.GetFirstRegSet().gp();
++        fast_saved.set(inst_reg);
++      }
++      __ PushRegisters(fast_saved);
++      if (ool->cached_instance_data == no_reg) {
++        __ LoadInstanceDataFromFrame(inst_reg);
++      }
++      __ Load(LiftoffRegister(tmp_size), inst_reg, no_reg,
++              ObjectAccess::ToTagged(
++                  WasmTrustedInstanceData::kMemory0SizeOffset),
++              LoadType::kI64Load);
++      __ LoadConstant(LiftoffRegister(tmp_end),
++                      WasmValue::ForUintPtr(ool->dax_end_offset));
++      {
++        FreezeCacheState frozen{asm_};
++        // Note: dax_end_offset is inclusive (offset + access_size - 1), so
++        // in-bounds requires memory0_size > dax_end_offset and
++        // index < memory0_size - dax_end_offset.
++        __ emit_cond_jump(kUnsignedLessThanEqual, &slow_dax, kIntPtrKind,
++                          tmp_size, tmp_end, frozen);
++        __ emit_i64_addi(LiftoffRegister(tmp_size), LiftoffRegister(tmp_size),
++                         -static_cast<int64_t>(ool->dax_end_offset));
++        __ emit_cond_jump(kUnsignedGreaterThanEqual, &slow_dax, kIntPtrKind,
++                          ool->dax_index_reg, tmp_size, frozen);
++      }
++      __ PopRegisters(fast_saved);
++      __ emit_jump(ool->continuation.get());
++      __ bind(&slow_dax);
++      __ PopRegisters(fast_saved);
++    }
++
+     if (!ool->regs_to_save.is_empty()) {
+       __ PushRegisters(ool->regs_to_save);
+     }
+@@ -3796,12 +3850,23 @@ class LiftoffCompiler {
+     // needed to prevent the tagged bits for the ool safe point to be
+     // invalidated!
+     LiftoffRegList caller_pinned = pinned;
+-    LiftoffRegister end_offset_reg =
+-        pinned.set(__ GetUnusedRegister(kGpReg, pinned));
++    const bool use_mem64_safe_limit =
++        memory->is_memory64() && kSystemPointerSize == kInt64Size &&
++        memory->index == 0 && end_offset > 0 &&
++        end_offset < WasmTrustedInstanceData::kMemory0SafeMargin;
++    // Allocate end_offset_reg BEFORE creating OutOfLineCode::DaxCheck and
++    // FREEZE_STATE so regs_to_save and safepoint spill info stay exact.
++    std::optional<LiftoffRegister> opt_end_offset_reg;
++    if (!use_mem64_safe_limit && (!memory->is_memory64() || end_offset != 0)) {
++      opt_end_offset_reg = pinned.set(__ GetUnusedRegister(kGpReg, pinned));
++    }
+     LiftoffRegister mem_size = pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+ 
+     // TODO(13957): Clamp the loaded memory size to a safe value.
+-    if (memory->index == 0) {
++    if (use_mem64_safe_limit) {
++      LOAD_INSTANCE_FIELD(mem_size.gp(), Memory0SafeLimit, kSystemPointerSize,
++                          pinned);
++    } else if (memory->index == 0) {
+       LOAD_INSTANCE_FIELD(mem_size.gp(), Memory0Size, kSystemPointerSize,
+                           pinned);
+     } else {
+@@ -3832,15 +3897,17 @@ class LiftoffCompiler {
+           zone_, decoder->position(), regs_to_save,
+           __ cache_state()->cached_instance_data, safepoint_info,
+           RegisterOOLDebugSideTableEntry(decoder), index_ptrsize,
+-          memory->index, offset, size_and_flags));
++          memory->index, offset, end_offset, size_and_flags,
++          use_mem64_safe_limit));
+       OutOfLineCode& ool = out_of_line_code_.back();
+       {
+         FREEZE_STATE(dax_check);
+-        if (end_offset == 0) {
++        if (use_mem64_safe_limit || end_offset == 0) {
+           __ emit_cond_jump(kUnsignedGreaterThanEqual, ool.label.get(),
+                             kIntPtrKind, index_ptrsize, mem_size.gp(),
+                             dax_check);
+         } else {
++          LiftoffRegister end_offset_reg = *opt_end_offset_reg;
+           __ LoadConstant(end_offset_reg, WasmValue::ForUintPtr(end_offset));
+           __ emit_cond_jump(kUnsignedGreaterThanEqual, ool.label.get(),
+                             kIntPtrKind, end_offset_reg.gp(), mem_size.gp(),
+@@ -3856,6 +3923,7 @@ class LiftoffCompiler {
+       __ bind(ool.continuation.get());
+       return index_ptrsize;
+     }
++    LiftoffRegister end_offset_reg = *opt_end_offset_reg;
+ 
+     // {for_debugging_} needs spill slots in out of line code.
+     OolTrapLabel trap =
+diff --git a/deps/v8/src/wasm/turboshaft-graph-interface.cc b/deps/v8/src/wasm/turboshaft-graph-interface.cc
+index a9cd1540..44ca751c 100644
+--- a/deps/v8/src/wasm/turboshaft-graph-interface.cc
++++ b/deps/v8/src/wasm/turboshaft-graph-interface.cc
+@@ -6063,7 +6063,7 @@ class TurboshaftGraphBuildingInterface
+   class InstanceCache {
+    public:
+     explicit InstanceCache(Assembler& assembler)
+-        : mem_start_(assembler), mem_size_(assembler), asm_(assembler) {}
++        : mem_start_(assembler), mem_size_(assembler), mem_safe_limit_(assembler), asm_(assembler) {}
+ 
+     void Initialize(V<WasmTrustedInstanceData> trusted_instance_data,
+                     const WasmModule* mod) {
+@@ -6101,6 +6101,9 @@ class TurboshaftGraphBuildingInterface
+         memory_is_memory64_ = mem.is_memory64();
+         if (memory_size_cached_) {
+           mem_size_ = LoadMemSize();
++          if (memory_is_memory64_) {
++            mem_safe_limit_ = LoadMemSafeLimit();
++          }
+         }
+         mem_start_ = LoadMemStart();
+       }
+@@ -6112,6 +6115,9 @@ class TurboshaftGraphBuildingInterface
+       if (memory_can_move()) mem_start_ = LoadMemStart();
+       if ((memory_can_grow_ || memory_is_memory64_) && memory_size_cached_) {
+         mem_size_ = LoadMemSize();
++        if (memory_is_memory64_) {
++          mem_safe_limit_ = LoadMemSafeLimit();
++        }
+       }
+     }
+ 
+@@ -6127,6 +6133,14 @@ class TurboshaftGraphBuildingInterface
+       if (!memory_size_cached_) return LoadMemSize();
+       return mem_size_;
+     }
++    bool has_memory0_safe_limit() const {
++      return memory_is_memory64_;
++    }
++    V<WordPtr> memory0_safe_limit() {
++      DCHECK(has_memory0_safe_limit());
++      if (!memory_size_cached_) return LoadMemSafeLimit();
++      return mem_safe_limit_;
++    }
+ 
+    private:
+     static constexpr uint8_t kUnused = ~uint8_t{0};
+@@ -6165,9 +6179,20 @@ class TurboshaftGraphBuildingInterface
+     V<FixedArray> managed_object_maps_;
+     V<NativeContext> native_context_;
+ 
++    V<WordPtr> LoadMemSafeLimit() {
++      DCHECK(has_memory_);
++      LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
++      if (memory_is_shared_ && (memory_can_grow_ || memory_is_memory64_)) {
++        kind = kind.NotLoadEliminable();
++      }
++      return __ Load(trusted_data_, kind, MemoryRepresentation::UintPtr(),
++                     WasmTrustedInstanceData::kMemory0SafeLimitOffset);
++    }
++
+     // Cached mutable fields:
+     ScopedVar<WordPtr> mem_start_;
+     ScopedVar<WordPtr> mem_size_;
++    ScopedVar<WordPtr> mem_safe_limit_;
+ 
+     // Other fields for internal usage.
+     Assembler& asm_;
+@@ -7779,24 +7804,30 @@ class TurboshaftGraphBuildingInterface
+     CHECK_NE(bounds_checks, kTrapHandler);
+ #endif  // V8_TRAP_HANDLER_SUPPORTED
+ 
+-    V<WordPtr> memory_size = MemSize(memory->index);
+     if (memory->is_memory64() && kSystemPointerSize == kInt64Size) {
+       if (__ generating_unreachable_operations()) {
+         return {converted_index,
+                 compiler::BoundsCheckResult::kDynamicallyChecked};
+       }
+       V<WordPtr> effective_size;
+-      if (end_offset == 0) {
+-        effective_size = memory_size;
++      if (memory->index == 0 &&
++          end_offset < WasmTrustedInstanceData::kMemory0SafeMargin &&
++          instance_cache_.has_memory0_safe_limit()) {
++        effective_size = instance_cache_.memory0_safe_limit();
+       } else {
+-        V<WordPtr> sub = __ WordPtrSub(memory_size, end_offset);
+-        effective_size = __ Select(
+-            __ UintPtrLessThan(__ UintPtrConstant(end_offset), memory_size),
+-            sub, __ UintPtrConstant(0), RegisterRepresentation::WordPtr(),
+-            BranchHint::kTrue,
+-            SupportedOperations::word64_select()
+-                ? compiler::turboshaft::SelectOp::Implementation::kCMove
+-                : compiler::turboshaft::SelectOp::Implementation::kBranch);
++        V<WordPtr> memory_size = MemSize(memory->index);
++        if (end_offset == 0) {
++          effective_size = memory_size;
++        } else {
++          V<WordPtr> sub = __ WordPtrSub(memory_size, end_offset);
++          effective_size = __ Select(
++              __ UintPtrLessThan(__ UintPtrConstant(end_offset), memory_size),
++              sub, __ UintPtrConstant(0), RegisterRepresentation::WordPtr(),
++              BranchHint::kTrue,
++              SupportedOperations::word64_select()
++                  ? compiler::turboshaft::SelectOp::Implementation::kCMove
++                  : compiler::turboshaft::SelectOp::Implementation::kBranch);
++        }
+       }
+       uint32_t size_and_flags =
+           (static_cast<uint32_t>(repr.SizeInBytes()) << 2) |
+@@ -7807,6 +7838,7 @@ class TurboshaftGraphBuildingInterface
+               compiler::BoundsCheckResult::kDynamicallyChecked};
+     }
+ 
++    V<WordPtr> memory_size = MemSize(memory->index);
+     if (end_offset > memory->min_memory_size) {
+       // The end offset is larger than the smallest memory.
+       // Dynamically check the end offset against the dynamic memory size.
+diff --git a/deps/v8/src/wasm/wasm-external-refs.cc b/deps/v8/src/wasm/wasm-external-refs.cc
+index e9de5519..6b743da2 100644
+--- a/deps/v8/src/wasm/wasm-external-refs.cc
++++ b/deps/v8/src/wasm/wasm-external-refs.cc
+@@ -819,16 +819,21 @@ int32_t dax_check_wrapper(Address trusted_data_addr, uint32_t mem_index,
+   Tagged<WasmTrustedInstanceData> trusted_data =
+       TrustedCast<WasmTrustedInstanceData>(Tagged<Object>{trusted_data_addr});
+   if (mem_index != 0) return kDaxFastOob;
+-  size_t dax_total = trusted_data->dax_total_size();
+-  WasmDaxState* dax = trusted_data->dax_config();
+-  if (dax_total == 0 || dax == nullptr) return kDaxFastOob;
+-
+   uint64_t eff_addr = 0;
+   if (__builtin_add_overflow(static_cast<uint64_t>(index),
+                              static_cast<uint64_t>(offset), &eff_addr)) {
+     return kDaxFastOob;
+   }
+   uint32_t access_size = size_and_flags >> 2;
++  // Exact-RAM check for accesses in [ram_limit - 65536, ram_limit) routed here
++  // by the conservative safe-margin bounds check.
++  uint64_t ram_end = trusted_data->memory0_size();
++  if (base::IsInBounds<uint64_t>(eff_addr, access_size, ram_end)) {
++    return kDaxFastOk;
++  }
++  size_t dax_total = trusted_data->dax_total_size();
++  WasmDaxState* dax = trusted_data->dax_config();
++  if (dax_total == 0 || dax == nullptr) return kDaxFastOob;
+   bool is_write = (size_and_flags & 1u) != 0;
+   int32_t rc = CheckDaxRangeFast(dax, eff_addr, access_size, is_write);
+   if (rc == kDaxFastNeedJs) {
+diff --git a/deps/v8/src/wasm/wasm-objects-inl.h b/deps/v8/src/wasm/wasm-objects-inl.h
+index cdf89eaa..b37c223d 100644
+--- a/deps/v8/src/wasm/wasm-objects-inl.h
++++ b/deps/v8/src/wasm/wasm-objects-inl.h
+@@ -184,6 +184,8 @@ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, memory0_start, uint8_t*,
+                     kMemory0StartOffset)
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, memory0_size, size_t,
+                     kMemory0SizeOffset)
++PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, memory0_safe_limit, size_t,
++                    kMemory0SafeLimitOffset)
+ PROTECTED_POINTER_ACCESSORS(WasmTrustedInstanceData, managed_native_module,
+                             TrustedManaged<wasm::NativeModule>,
+                             kProtectedManagedNativeModuleOffset)
+diff --git a/deps/v8/src/wasm/wasm-objects.cc b/deps/v8/src/wasm/wasm-objects.cc
+index 16a1267d..1b8ca648 100644
+--- a/deps/v8/src/wasm/wasm-objects.cc
++++ b/deps/v8/src/wasm/wasm-objects.cc
+@@ -1715,8 +1715,22 @@ void WasmTrustedInstanceData::SetRawMemory(int memory_index, uint8_t* mem_start,
+   bases_and_sizes->set(memory_index * 2 + 1, mem_size);
+   // Memory 0 has fast-access fields.
+   if (memory_index == 0) {
++    size_t safe_limit =
++        mem_size >= kMemory0SafeMargin ? mem_size - kMemory0SafeMargin : 0;
+     set_memory0_start(mem_start);
+-    set_memory0_size(mem_size);
++    // Ordered so memory0_safe_limit <= sat_sub(memory0_size, kMemory0SafeMargin)
++    // always holds: shrink lowers safe_limit first, grow raises size first.
++    // Writers run either on the owning isolate thread or with other isolates
++    // quiesced via DAX attach/detach barriers.
++    if (mem_size < memory0_size()) {
++      set_memory0_safe_limit(safe_limit);
++      std::atomic_thread_fence(std::memory_order_release);
++      set_memory0_size(mem_size);
++    } else {
++      set_memory0_size(mem_size);
++      std::atomic_thread_fence(std::memory_order_release);
++      set_memory0_safe_limit(safe_limit);
++    }
+   }
+ }
+ 
+@@ -1859,6 +1873,7 @@ DirectHandle<WasmTrustedInstanceData> WasmTrustedInstanceData::New(
+     trusted_data->InitDataSegmentArrays(native_module.get());
+     trusted_data->set_memory0_start(empty_backing_store_buffer);
+     trusted_data->set_memory0_size(0);
++    trusted_data->set_memory0_safe_limit(0);
+     trusted_data->set_dax_total_size(0);
+     trusted_data->set_dax_state_table(nullptr);
+     trusted_data->set_dax_config(nullptr);
+diff --git a/deps/v8/src/wasm/wasm-objects.h b/deps/v8/src/wasm/wasm-objects.h
+index df0e88d9..855cbc88 100644
+--- a/deps/v8/src/wasm/wasm-objects.h
++++ b/deps/v8/src/wasm/wasm-objects.h
+@@ -520,6 +520,8 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   DECL_ACCESSORS(well_known_imports, Tagged<FixedArray>)
+   DECL_PRIMITIVE_ACCESSORS(memory0_start, uint8_t*)
+   DECL_PRIMITIVE_ACCESSORS(memory0_size, size_t)
++  static constexpr size_t kMemory0SafeMargin = 65536;
++  DECL_PRIMITIVE_ACCESSORS(memory0_safe_limit, size_t)
+   DECL_PROTECTED_POINTER_ACCESSORS(managed_native_module,
+                                    TrustedManaged<wasm::NativeModule>)
+   DECL_PRIMITIVE_ACCESSORS(globals_start, uint8_t*)
+@@ -576,6 +578,7 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   V(kDaxStateTableOffset, kSystemPointerSize)                             \
+   V(kDaxConfigOffset, kSystemPointerSize)                                 \
+   V(kDaxWriteMinStateOffset, kSizetSize)                                  \
++  V(kMemory0SafeLimitOffset, kSizetSize)                                  \
+   /* Less than system pointer size aligned fields are below. */           \
+   V(kProtectedMemoryBasesAndSizesOffset, kTaggedSize)                     \
+   V(kDataSegmentStartsOffset, kTaggedSize)                                \

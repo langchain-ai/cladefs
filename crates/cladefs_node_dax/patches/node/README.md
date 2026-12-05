@@ -10,6 +10,9 @@ safepoints).
 - **Patches** (applied in sorted order):
   - [`0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch`](./0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch)
   - [`0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch`](./0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch)
+  - [`0003-v8-restore-memory64-RAM-bulk-op-fast-path-and-tighte.patch`](./0003-v8-restore-memory64-RAM-bulk-op-fast-path-and-tighte.patch)
+  - [`0004-v8-src-add-in-instance-WasmJitPool-with-LRU-warm-cod.patch`](./0004-v8-src-add-in-instance-WasmJitPool-with-LRU-warm-cod.patch)
+  - [`0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch`](./0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch)
 
 ## In-Tree Clone, Patch & Build (Recommended)
 
