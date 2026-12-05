@@ -118,6 +118,10 @@ struct CircuitGuard {
 }
 
 impl CircuitGuard {
+    fn peer_gen(&self) -> u64 {
+        self.peer_gen
+    }
+
     fn is_site_verified(&self) -> bool {
         self.verified_site
     }
@@ -803,12 +807,22 @@ impl Cas {
         self.mesh.members()
     }
 
-    /// Whether `address` is currently an active member of this host's peer ring (and not this
-    /// host itself; board 15983).
-    pub(crate) fn is_peer(&self, address: &str) -> bool {
-        self.peers().is_some_and(|(me, addresses)| {
-            address != me && addresses.iter().any(|known| known == address)
+    /// Whether `address` is still an active member of this host's peer ring at ring generation
+    /// `expected_gen` (board 15983, review 554 #3573). Any `SetPeers` topology change (including
+    /// removing and re-adding the same address) bumps the ring generation and ends in-flight
+    /// batches before later chunks are sent so a replacement daemon cannot receive payloads before
+    /// fresh admission and site verification.
+    pub(crate) fn is_peer_at(&self, address: &str, expected_gen: u64) -> bool {
+        self.mesh.members_with_gen().is_some_and(|(me, addresses, peer_gen)| {
+            peer_gen == expected_gen
+                && address != me
+                && addresses.iter().any(|known| known == address)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_gen(&self) -> u64 {
+        self.mesh.members_with_gen().map_or(0, |(_, _, peer_gen)| peer_gen)
     }
 
     /// Prunes circuit breaker state for peers removed by `SetPeers` / `SetScopedPeers` at ring
@@ -871,7 +885,7 @@ impl Cas {
         if guard.is_site_verified() || self.mesh.site().is_empty() {
             return Ok(());
         }
-        peer::locate(self, address, &[]).await?;
+        peer::locate(self, address, guard.peer_gen(), &[]).await?;
         guard.mark_site_verified();
         Ok(())
     }
@@ -1305,7 +1319,7 @@ impl Cas {
                 return;
             }
             let locations = located.iter().map(|(_, location)| location.clone()).collect();
-            match peer::announce(self, owner, locations).await {
+            match peer::announce(self, owner, guard.peer_gen(), locations).await {
                 Ok(()) => guard.succeeded(),
                 Err(err) => {
                     if !matches!(err, peer::CallError::Removed) {
@@ -1585,7 +1599,7 @@ impl Cas {
         }
         let shas: Vec<Sha> = asking.keys().copied().collect();
         for chunk in shas.chunks(MOST_PEER_DIGESTS) {
-            let given = match peer::read(self, address, chunk).await {
+            let given = match peer::read(self, address, guard.peer_gen(), chunk).await {
                 Ok(given) => given,
                 Err(err) => {
                     guard.failed(self, err);
@@ -1684,7 +1698,7 @@ impl Cas {
             let shas: Vec<Sha> = wanted.keys().copied().collect();
             let mut answers = Vec::new();
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
-                match peer::locate(self, &owner, chunk).await {
+                match peer::locate(self, &owner, guard.peer_gen(), chunk).await {
                     Ok(found) => {
                         guard.mark_site_verified();
                         answers.extend(found);
@@ -1899,7 +1913,7 @@ impl Cas {
                 return held;
             }
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
-                match peer::locate(self, &holder, chunk).await {
+                match peer::locate(self, &holder, guard.peer_gen(), chunk).await {
                     Ok(answers) => {
                         // Answers of blobs asked alone (`peer::locate`).
                         for (sha, location) in answers {
@@ -1925,9 +1939,15 @@ impl Cas {
         futures::future::join_all(asked).await.into_iter().flatten().collect()
     }
 
-    /// The outputs `outputs` an action's result names, each with where in the bucket it is if
-    /// known: FAILED_PRECONDITION if one is found nowhere.
-    async fn resolve(&self, outputs: &[Digest]) -> Result<Vec<Output>, Status> {
+    /// Resolves `outputs` and registers the resulting [`ActionResult`] in [`Uploads`] atomically
+    /// under `index` -> `progress` lock order so any subsequent [`Cas::retire`] directly strips
+    /// matching output locations without replay logs or overflow (board 15996, review 554
+    /// #3575/#3578). FAILED_PRECONDITION if an output is found nowhere.
+    async fn resolve_and_admit(
+        &self,
+        outputs: &[Digest],
+        result: Vec<u8>,
+    ) -> Result<(upload::PublishAdmission<'_>, Arc<ActionResult>), Status> {
         let missing = self.find_missing(outputs, true).await?;
         if let Some(first) = missing.first() {
             return Err(Status::failed_precondition(format!(
@@ -1940,7 +1960,14 @@ impl Cas {
             .iter()
             .map(|digest| Output { sha: digest.sha, size: digest.size, at: None })
             .collect();
-        Ok(self.outputs_known(&unplaced))
+        let index = self.index.lock().unwrap();
+        let resolved = Self::outputs_known_in(&index, &unplaced);
+        let kept = Arc::new(ActionResult { result, outputs: resolved });
+        // Hold `index` across `admit_resolved` (strict `index` -> `progress` lock order) so no
+        // retirement can slip between reading `index` and indexing the admission in `Uploads`.
+        let admission = self.uploads.admit_resolved(Arc::clone(&kept));
+        drop(index);
+        Ok((admission, kept))
     }
 
     /// `outputs`, each with where in the bucket it is, as the bucket says: where this host's index
@@ -1948,6 +1975,10 @@ impl Cas {
     /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221).
     fn outputs_known(&self, outputs: &[Output]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
+        Self::outputs_known_in(&index, outputs)
+    }
+
+    fn outputs_known_in(index: &Bounded<Sha, Entry>, outputs: &[Output]) -> Vec<Output> {
         let at = |output: &Output| {
             let entry = index.peek(&output.sha);
             let remote = entry.and_then(|entry| entry.remote.as_ref());
@@ -1973,24 +2004,22 @@ impl Cas {
         result: Vec<u8>,
         outputs: &[Digest],
     ) -> Result<(), Status> {
-        // Track retirements that land between `resolve` and enqueue so a pack retired during the
-        // peer await (and evicted from `index`) can never be published as durable (board 15996).
-        let admission = self.uploads.begin_publish();
-        let outputs = self.resolve(outputs).await?;
-        let kept = Arc::new(ActionResult { result, outputs });
+        let (admission, kept) = self.resolve_and_admit(outputs, result).await?;
         self.actions.lock().unwrap().insert(action, Arc::clone(&kept));
         if let Some(owner) = self.other_owner(&action)
             && let Some(mut guard) = self.admit_peer(&owner)
         {
             match self.ensure_peer_site(&owner, &mut guard).await {
-                Ok(()) => match peer::put_action(self, &owner, &action, &kept).await {
-                    Ok(()) => guard.succeeded(),
-                    Err(err) => guard.failed(self, err),
-                },
+                Ok(()) => {
+                    match peer::put_action(self, &owner, guard.peer_gen(), &action, &kept).await {
+                        Ok(()) => guard.succeeded(),
+                        Err(err) => guard.failed(self, err),
+                    }
+                }
                 Err(err) => guard.failed(self, err),
             }
         }
-        admission.publish(action, kept);
+        admission.publish(action);
         Ok(())
     }
 
@@ -2034,7 +2063,7 @@ impl Cas {
             && let Some(mut guard) = self.admit_peer(&owner)
         {
             match self.ensure_peer_site(&owner, &mut guard).await {
-                Ok(()) => match peer::get_action(self, &owner, &action).await {
+                Ok(()) => match peer::get_action(self, &owner, guard.peer_gen(), &action).await {
                     Ok(kept) => {
                         guard.succeeded();
                         found = kept.map(Arc::new);

@@ -2863,6 +2863,8 @@ impl Connection {
                     };
                     if let Some((prepared, window)) = pending {
                         let mut guard = WindowAttachingGuard { conn: self, armed: true };
+                        #[cfg(test)]
+                        stream::test_hooks::notify_window_attaching();
                         let resizing = self.disk_resizing.lock().await;
                         {
                             let mut state =
@@ -2884,8 +2886,12 @@ impl Connection {
                         }
                         // Attach DAX disk while holding `resizing` BEFORE installing the window
                         // on `open_cell`/`Connection`/`Peer`/`Report` so a transient attach
-                        // error leaves the connection pristine for a retry (board 16002).
-                        self.attach_dax_disk_locked(open_cell, window.size(), &resizing).await?;
+                        // error leaves the connection pristine for a retry (board 16002). Size
+                        // atomics and the initial `CAPACITY` notice are published only after
+                        // window installation succeeds (review 554 #3574).
+                        let attached_size = self
+                            .attach_dax_disk_locked(open_cell, window.size(), &resizing)
+                            .await?;
                         let published = {
                             let mut state =
                                 self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2898,6 +2904,7 @@ impl Connection {
                             self.detach_disk().await;
                             return Err(errno);
                         }
+                        self.publish_dax_disk_size(attached_size);
                     }
                     Ok(())
                 }
