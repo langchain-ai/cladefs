@@ -163,9 +163,11 @@ the state with the rest of `fast_wal`. A taker of one cell still fences the host
 (`sharedFenceBeforeRecover`), and the host's other cells still degrade to the cold path and
 re-activate on a new stream (`sharedDegradeOnFence`): each re-activation is a state of that cell,
 counted by its GET, before its first append to the new stream. Reclaiming a rolled shared segment
-(`sharedReclaimAllCells`) waits for every cell in it to be acknowledged cold, now by GET: for the
-host's own cells it knows that; a cell taken over since is acknowledged by its taker's open CAS
-(the taker flushed the cell's commits from the stream before opening).
+(`sharedReclaimAllCells`) waits for every cell in it to be acknowledged cold (each sink's
+`head_acked`, `fast_wal_shared.rs`), now by GET rather than by a swap. A cell taken over since
+never catches up on this host; its taker flushed its commits from the stream before its open CAS,
+so a record whose `opened` is past the cell's epoch here acknowledges it too (to check against the
+code's handling of fenced sinks when modelling).
 
 specs/fast-wal (FastWal.tla) and specs/shared-fast-wal (SharedFastWal.tla) change with it: the cold head's CAS acknowledgements become GETs, and
 `keepOldWalInHead`/`activateAfterFlush` become the open CAS.
