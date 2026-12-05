@@ -421,6 +421,27 @@ mod rewind_cov_impl {
         }
     }
 
+    /// Touch every 4 KiB page of `[ptr, ptr + len)` with a no-op atomic write (`fetch_or(0)`)
+    /// before any read touches the mapping (board 16111).
+    ///
+    /// On Linux 7.2 aarch64 under HVF (`virtiofs dax=always`), reading an unfaulted
+    /// `/dev/rewind-cov` page first installs a clean RO DAX PTE whose subsequent write traps into
+    /// `fuse_dax_pfn_mkwrite` and livelocks. `madvise(MADV_POPULATE_WRITE)` aborts with `EFAULT`
+    /// on page 0 because Linux GUP rejects struct-page-less `virtiofs` DAX BAR PFNs, leaving
+    /// pages `1..` unfaulted. Direct atomic writes take hardware write-translation faults
+    /// (`FAULT_FLAG_WRITE`) on every page and install writable DAX PTEs up front.
+    ///
+    /// # Safety
+    /// `[ptr, ptr + len)` must be a valid readable and writable mapping.
+    unsafe fn prefault_writable(ptr: *mut u8, len: usize) {
+        let mut off = 0usize;
+        while off < len {
+            // SAFETY: Caller guarantees `[ptr, ptr + len)` is a valid RW mapping and `off < len`.
+            unsafe { &*ptr.add(off).cast::<AtomicU8>() }.fetch_or(0, Ordering::Relaxed);
+            off += 4096;
+        }
+    }
+
     fn map_region() -> Option<Region> {
         // RewindVM coverage device sits outside the simulation (real guest Linux `/dev/rewind-cov`);
         // when absent outside RewindVM, return None and disable coverage instrumentation cleanly.
@@ -439,6 +460,8 @@ mod rewind_cov_impl {
         if p as isize == -1 {
             return None;
         }
+        // SAFETY: `[p, p + CONTROL_LEN)` is the valid RW shared mapping just returned by `mmap`.
+        unsafe { prefault_writable(p.cast(), CONTROL_LEN) };
         let r = Region(p.cast());
         (r.u32(0).load(Ordering::Acquire) == MAGIC && r.u32(4).load(Ordering::Acquire) == VERSION)
             .then_some(r)
@@ -882,7 +905,12 @@ mod rewind_cov_impl {
                                         (COUNTERS_OFFSET + off) as i64,
                                     )
                                 };
-                                p as isize != -1
+                                let ok = p as isize != -1;
+                                if ok {
+                                    // SAFETY: `[p, p + len)` is the valid RW mapping just created.
+                                    unsafe { prefault_writable(p.cast(), len as usize) };
+                                }
+                                ok
                             },
                         )
                     },
