@@ -51,7 +51,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -76,16 +76,21 @@ const SECTOR: u64 = mounted::SECTOR;
 /// in the low 32 bits (`"CLAD"`). Recognized on sweep for upgrade compatibility.
 const LEGACY_OWNER_TAG: u64 = u32::from_le_bytes(*b"CLAD") as u64;
 
-/// What the devices a cladefs daemon adds say they are, in the high 20 bits of the field of their
+/// Relative path of the ublk control node inside Linux's singleton `devtmpfs` superblock.
+const CONTROL_DEVTMPFS_PATH: &str = "/ublk-control";
+
+/// What the devices a cladefs daemon adds say they are, in the high 16 bits of the field of their
 /// info the kernel keeps for their server (`ublksrv_flags`), untouched: `OWNER_TAG`
-/// ([`owner_flags`]), paired with a 20-bit fingerprint of `/dev/ublk-control`'s `(st_dev, st_ino)`
-/// inode and a random non-zero 24-bit instance token bound to a kernel-lifetime-bound
-/// `F_OFD_SETLK` write lock on `/dev/ublk-control` so PID reuse can never hide a dead daemon's
-/// orphaned device and separate device-node aliases never mistake a live daemon for dead (board
-/// 15966, review 558 #3591, review 559 #3596).
-const OWNER_TAG: u64 = 0xC_1D3A;
-const OWNER_TAG_SHIFT: u32 = 44;
-const INODE_BITS: u32 = 20;
+/// ([`owner_flags`]), paired with bit 47 (`SHARED_DEVTMPFS_BIT`) + the exact untruncated 23-bit
+/// `st_ino` of `/dev/ublk-control` on Linux's global singleton `devtmpfs` superblock and a random
+/// non-zero 24-bit instance token bound to a kernel-lifetime-bound `F_OFD_SETLK` write lock on
+/// `/dev/ublk-control`. Requiring exact `devtmpfs` superblock + exact `st_ino` equality (with no
+/// hash truncation) guarantees zero collisions across separately instantiated control device nodes
+/// (board 15966, review 558 #3591, review 559 #3596, review 560 #3600).
+const OWNER_TAG: u64 = 0xC1D3;
+const OWNER_TAG_SHIFT: u32 = 48;
+const SHARED_DEVTMPFS_BIT: u64 = 1u64 << 47;
+const INODE_BITS: u32 = 23;
 const INODE_MASK: u32 = (1 << INODE_BITS) - 1;
 const TOKEN_BITS: u32 = 24;
 const TOKEN_MASK: u32 = (1 << TOKEN_BITS) - 1;
@@ -93,10 +98,12 @@ const TOKEN_MASK: u32 = (1 << TOKEN_BITS) - 1;
 /// Per-daemon ublk owner identity stamped into `ublksrv_flags` alongside [`OWNER_TAG`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OwnerId {
-    /// Non-zero 20-bit fingerprint of the `/dev/ublk-control` `(st_dev, st_ino)` inode holding the
-    /// OFD write lock (review 559 #3596).
-    inode: u32,
-    /// Non-zero 24-bit byte offset of the `F_OFD_SETLK` write lock on that inode.
+    /// Exact untruncated `st_ino` (`1..=INODE_MASK`) on Linux's global singleton `devtmpfs`
+    /// superblock at `/ublk-control`, when verified via `/proc/self/fdinfo` and
+    /// `/proc/self/mountinfo`; `None` if `/dev/ublk-control` is an unshared device-node alias or
+    /// its `devtmpfs` identity cannot be established (review 560 #3600).
+    shared_ino: Option<u32>,
+    /// Non-zero 24-bit byte offset of the `F_OFD_SETLK` write lock on the control inode.
     token: u32,
 }
 
@@ -110,16 +117,19 @@ enum Owner {
     LegacyPid(u32),
 }
 
-/// The server's flags of a device added by a daemon holding `owner`: [`OWNER_TAG`], its control
-/// inode fingerprint, and its OFD lock token, said from its adding on so [`sweep_on_with`] never
-/// mistakes a device being added for an orphan (hotbed review 500 #3134, board 15966, review 559
-/// #3596).
+/// The server's flags of a device added by a daemon holding `owner`: [`OWNER_TAG`], whether it
+/// verified the shared `devtmpfs` control inode (plus its exact `st_ino`), and its OFD lock token,
+/// said from its adding on so [`sweep_on_with`] never mistakes a device being added for an orphan
+/// (hotbed review 500 #3134, board 15966, review 560 #3600).
 fn owner_flags(owner: OwnerId) -> u64 {
-    debug_assert!(owner.inode != 0 && owner.inode <= INODE_MASK);
     debug_assert!(owner.token != 0 && owner.token <= TOKEN_MASK);
-    (OWNER_TAG << OWNER_TAG_SHIFT)
-        | (u64::from(owner.inode & INODE_MASK) << TOKEN_BITS)
-        | u64::from(owner.token & TOKEN_MASK)
+    let ino_bits = match owner.shared_ino {
+        Some(ino) if ino != 0 && ino <= INODE_MASK => {
+            SHARED_DEVTMPFS_BIT | (u64::from(ino) << TOKEN_BITS)
+        }
+        _ => 0,
+    };
+    (OWNER_TAG << OWNER_TAG_SHIFT) | ino_bits | u64::from(owner.token & TOKEN_MASK)
 }
 
 /// Legacy PID-only flags (`"CLAD"`), kept for backward-compatible sweep tests.
@@ -131,9 +141,11 @@ fn legacy_owner_flags(pid: u32) -> u64 {
 /// The daemon identity stamped into `flags`, if a cladefs daemon added the device.
 fn owner_of(flags: u64) -> Option<Owner> {
     if (flags >> OWNER_TAG_SHIFT) == OWNER_TAG {
-        let inode = ((flags >> TOKEN_BITS) as u32) & INODE_MASK;
+        let shared = (flags & SHARED_DEVTMPFS_BIT) != 0;
+        let raw_ino = ((flags >> TOKEN_BITS) as u32) & INODE_MASK;
+        let shared_ino = (shared && raw_ino != 0).then_some(raw_ino);
         let token = (flags as u32) & TOKEN_MASK;
-        return Some(Owner::Token(OwnerId { inode, token }));
+        return Some(Owner::Token(OwnerId { shared_ino, token }));
     }
     if (flags >> 32) == LEGACY_OWNER_TAG {
         let id = u32::try_from(flags & u64::from(u32::MAX)).expect("the low half of a u64");
@@ -142,32 +154,95 @@ fn owner_of(flags: u64) -> Option<Owner> {
     None
 }
 
-/// Non-zero 20-bit fingerprint of a file's `(st_dev, st_ino)` identity, used to verify that
-/// `F_OFD_GETLK` probes the same `/dev/ublk-control` inode that holds the owner's `F_OFD_SETLK`
-/// lock (review 559 #3596).
-fn inode_fingerprint(file: &File) -> Result<u32, Errno> {
-    let meta = file.metadata().map_err(|err| {
-        log::warn!("cladefsd: stat on ublk control fd: {err}");
-        errno_of(&err)
-    })?;
-    let mut h = meta.dev().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ meta.ino();
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    Ok(((h as u32) & INODE_MASK).max(1))
+/// Verifies from `/proc/self/fdinfo/<fd>`, `/proc/self/mountinfo`, and `readlink(/proc/self/fd/<fd>)`
+/// that an open descriptor resolves to `expected_rel_path` (e.g. `"/ublk-control"`) on Linux's
+/// single global `devtmpfs` superblock (`drivers/base/devtmpfs.c`, review 560 #3600).
+fn parse_devtmpfs_control_path(
+    fdinfo: &str,
+    mountinfo: &str,
+    fd_link: &str,
+    expected_rel_path: &str,
+) -> bool {
+    if !fd_link.starts_with('/') || fd_link.ends_with(" (deleted)") {
+        return false;
+    }
+    let Some(mnt_id) = fdinfo.lines().find_map(|line| {
+        line.strip_prefix("mnt_id:").and_then(|rest| rest.trim().parse::<u64>().ok())
+    }) else {
+        return false;
+    };
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        if fields[0].parse::<u64>().ok() != Some(mnt_id) {
+            continue;
+        }
+        let Some(dash_rel) = fields[6..].iter().position(|&f| f == "-") else {
+            return false;
+        };
+        let fstype = fields.get(6 + dash_rel + 1).copied();
+        if fstype != Some("devtmpfs") {
+            return false;
+        }
+        let root = fields[3];
+        let mount_point = fields[4];
+        return if fd_link == mount_point {
+            root == expected_rel_path
+        } else if mount_point == "/" {
+            if root == "/" {
+                fd_link == expected_rel_path
+            } else {
+                format!("{root}{fd_link}") == expected_rel_path
+            }
+        } else if let Some(suffix) = fd_link.strip_prefix(mount_point)
+            && suffix.starts_with('/')
+        {
+            if root == "/" {
+                suffix == expected_rel_path
+            } else {
+                format!("{root}{suffix}") == expected_rel_path
+            }
+        } else {
+            false
+        };
+    }
+    false
+}
+
+/// Returns the exact untruncated `st_ino` (`1..=INODE_MASK`) of `file` iff `file` is a live
+/// character device at `expected_rel_path` on Linux's global singleton `devtmpfs` superblock.
+/// Returns `None` for private `tmpfs` device-node aliases, unlinked nodes, huge inode numbers, or
+/// environments where `/proc/self` cannot establish the shared identity (review 560 #3600).
+fn shared_devtmpfs_inode(file: &File, expected_rel_path: &str) -> Option<u32> {
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_char_device() {
+        return None;
+    }
+    let ino = u32::try_from(meta.ino()).ok()?;
+    if ino == 0 || ino > INODE_MASK {
+        return None;
+    }
+    let fd = file.as_raw_fd();
+    // The real host's `/proc/self` pseudo-filesystem, outside the simulation.
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let fd_link = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    let fd_link = fd_link.to_str()?;
+    parse_devtmpfs_control_path(&fdinfo, &mountinfo, fd_link, expected_rel_path).then_some(ino)
 }
 
 /// The gone daemon identity that added a device whose kernel info is `info`, if it is orphaned:
 /// - Other servers' devices, this daemon's own devices (`own` / `own_pid`), and devices whose
 ///   owner is still alive according to `is_alive` are not orphans.
-/// - Transient or cross-inode liveness probe errors (`EMFILE`, `EXDEV`) propagate as `Err` so the
-///   sweep neither deletes a live device nor falsely marks the host swept (board 15966, review 559
-///   #3596).
+/// - Transient or unverified-inode liveness probe errors (`EMFILE`, `EXDEV`) propagate as `Err` so
+///   the sweep neither deletes a live device nor falsely marks the host swept (board 15966, review
+///   560 #3600).
 /// - If a cladefs-tagged device's owner is already gone while the kernel still reports
 ///   `UBLK_S_DEV_LIVE` (delayed `ublk_nosrv_work` exit transition), preserve the device and return
-///   `Err(EAGAIN)` so `mounted::sweep` retries once it transitions to `DEAD` (review 559 #3597).
+///   `Err(EAGAIN)` so `mounted::sweep` clears its cached success and retries on the next mount
+///   (review 559 #3597, review 560 #3601).
 fn orphaned(
     info: &sys::DevInfo,
     own: Option<OwnerId>,
@@ -178,7 +253,7 @@ fn orphaned(
         return Ok(None);
     };
     match owner {
-        Owner::Token(id) if id.inode != 0 && id.token != 0 && Some(id) == own => return Ok(None),
+        Owner::Token(id) if id.token != 0 && Some(id) == own => return Ok(None),
         Owner::LegacyPid(pid) if pid != 0 && pid == own_pid => return Ok(None),
         _ => {}
     }
@@ -205,13 +280,13 @@ fn ofd_flock(token: u32, l_type: libc::c_short) -> libc::flock {
 }
 
 /// Kernel-lifetime-bound liveness proof for a daemon's ublk devices (board 15966, review 558
-/// #3591, review 559 #3596): holds an Open File Description (`F_OFD_SETLK`) write lock at byte
+/// #3591, review 560 #3600): holds an Open File Description (`F_OFD_SETLK`) write lock at byte
 /// offset `id.token` (`1..=TOKEN_MASK`) directly on `/dev/ublk-control`'s kernel inode and records
-/// that inode's fingerprint in `id.inode`. Because OFD locks live on the control device inode
-/// itself (independent of network or PID namespaces and independent of BSD `flock(2)`), every
-/// daemon sharing `/dev/ublk-control` sees the exact same liveness proof, separate device-node
-/// aliases are detected via `id.inode`, and the kernel automatically releases the lock on exit or
-/// `SIGKILL`, preventing PID reuse from hiding orphaned devices.
+/// its exact `st_ino` on Linux's singleton `devtmpfs` superblock when verified. Because OFD locks
+/// live on that single kernel inode (independent of network, PID, or mount namespaces and
+/// independent of BSD `flock(2)`), every daemon sharing `devtmpfs:/ublk-control` observes the exact
+/// same lock context, while separate device-node aliases are rejected with `EXDEV` without any hash
+/// collision risk, and the kernel automatically releases the lock on exit or `SIGKILL`.
 struct OwnerClaim {
     id: OwnerId,
     _file: File,
@@ -219,10 +294,10 @@ struct OwnerClaim {
 
 impl OwnerClaim {
     fn acquire() -> Result<Self, Errno> {
-        Self::acquire_on(Path::new(CONTROL))
+        Self::acquire_on(Path::new(CONTROL), CONTROL_DEVTMPFS_PATH)
     }
 
-    fn acquire_on(path: &Path) -> Result<Self, Errno> {
+    fn acquire_on(path: &Path, expected_devtmpfs_path: &str) -> Result<Self, Errno> {
         // The real host's control device (or a test file), outside the simulation.
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -236,14 +311,18 @@ impl OwnerClaim {
                     errno_of(&err)
                 }
             })?;
-        let inode = inode_fingerprint(&file)?;
+        let shared_ino = shared_devtmpfs_inode(&file, expected_devtmpfs_path);
+        Self::acquire_with_inode(file, path, shared_ino)
+    }
+
+    fn acquire_with_inode(file: File, path: &Path, shared_ino: Option<u32>) -> Result<Self, Errno> {
         for _ in 0..64 {
             let token = (rand::random::<u32>() & TOKEN_MASK).max(1);
             let fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
             // SAFETY: `file` is an open fd we own and `fl` is a valid `libc::flock` with
             // `l_pid == 0` for `F_OFD_SETLK`.
             if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) } == 0 {
-                return Ok(Self { id: OwnerId { inode, token }, _file: file });
+                return Ok(Self { id: OwnerId { shared_ino, token }, _file: file });
             }
             let err = std::io::Error::last_os_error();
             if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
@@ -257,11 +336,19 @@ impl OwnerClaim {
 }
 
 /// Probes whether the daemon owning `owner` still holds its `F_OFD_SETLK` write lock on `file`
-/// (in production, `/dev/ublk-control`). Refuses with `EXDEV` if `owner.inode` does not match
-/// `control_inode`, preventing a separately instantiated `/dev/ublk-control` device node from
-/// misclassifying another daemon's device as unlocked (review 559 #3596).
-fn token_alive_on(file: &File, control_inode: u32, owner: OwnerId) -> Result<bool, Errno> {
-    if owner.inode == 0 || owner.inode != control_inode {
+/// (in production, `/dev/ublk-control`). Refuses with `EXDEV` unless both the owner and sweeper
+/// verified the exact same `st_ino` on Linux's global singleton `devtmpfs` superblock, preventing
+/// separately instantiated control-device aliases from misclassifying a live owner as unlocked
+/// (review 560 #3600).
+fn token_alive_on(
+    file: &File,
+    control_shared_ino: Option<u32>,
+    owner: OwnerId,
+) -> Result<bool, Errno> {
+    let (Some(ctrl_ino), Some(owner_ino)) = (control_shared_ino, owner.shared_ino) else {
+        return Err(Errno::EXDEV);
+    };
+    if ctrl_ino == 0 || ctrl_ino != owner_ino {
         return Err(Errno::EXDEV);
     }
     if owner.token == 0 || owner.token > TOKEN_MASK {
@@ -277,9 +364,13 @@ fn token_alive_on(file: &File, control_inode: u32, owner: OwnerId) -> Result<boo
 }
 
 /// Liveness check for any cladefs ublk [`Owner`] against the open `/dev/ublk-control` inode.
-fn owner_alive_on(file: &File, control_inode: u32, owner: Owner) -> Result<bool, Errno> {
+fn owner_alive_on(
+    file: &File,
+    control_shared_ino: Option<u32>,
+    owner: Owner,
+) -> Result<bool, Errno> {
     match owner {
-        Owner::Token(id) => token_alive_on(file, control_inode, id),
+        Owner::Token(id) => token_alive_on(file, control_shared_ino, id),
         Owner::LegacyPid(pid) => Ok(alive(pid)),
     }
 }
@@ -563,7 +654,7 @@ impl mounted::Backend for Ublk {
         let own = self.owner_if_claimed();
         let control = Control::open(&self.leftovers, own)?;
         self.sweep_on_kernel(&control, own, std::process::id(), |owner| {
-            owner_alive_on(&control.file, control.inode, owner)
+            owner_alive_on(&control.file, control.shared_ino, owner)
         })
     }
 
@@ -1262,7 +1353,7 @@ mod control {
 /// The host's ublk control device, open: the host's [`Kernel`].
 struct Control {
     file: File,
-    inode: u32,
+    shared_ino: Option<u32>,
     leftovers: Arc<Leftovers>,
     owner: Option<OwnerId>,
 }
@@ -1287,8 +1378,8 @@ impl Control {
                 errno_of(&err)
             }
         })?;
-        let inode = inode_fingerprint(&file)?;
-        Ok(Self { file, inode, leftovers: Arc::clone(leftovers), owner })
+        let shared_ino = shared_devtmpfs_inode(&file, CONTROL_DEVTMPFS_PATH);
+        Ok(Self { file, shared_ino, leftovers: Arc::clone(leftovers), owner })
     }
 
     /// Sends the command `op` of the device `id`, with no payload.

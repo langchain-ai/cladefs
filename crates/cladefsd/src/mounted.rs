@@ -718,10 +718,16 @@ async fn sweep(daemon: &Daemon, backend: &Arc<dyn Backend>) {
             log::warn!("cladefsd: deleted {deleted} mounted disks' devices left by daemons gone");
             *swept = true;
         }
-        Err(errno) => log::warn!(
-            "cladefsd: deleting mounted disks' devices left by daemons gone: {errno}: tried again \
-             at the next mount"
-        ),
+        Err(errno) => {
+            // Clear any earlier cached success so a subsequent mount retries even if this sweep
+            // cleared the last local leftover before hitting a transient error such as a stale
+            // LIVE orphan (`EAGAIN`; review 560 #3601).
+            *swept = false;
+            log::warn!(
+                "cladefsd: deleting mounted disks' devices left by daemons gone: {errno}: tried \
+                 again at the next mount"
+            );
+        }
     }
 }
 

@@ -94,7 +94,7 @@ impl Scripted {
 
 /// Synthetic `OwnerId` for scripted `Kernel` unit tests that do not open `/dev/ublk-control`.
 fn test_owner(token: u32) -> OwnerId {
-    OwnerId { inode: 0x1234, token: (token & TOKEN_MASK).max(1) }
+    OwnerId { shared_ino: Some(0x1234), token: (token & TOKEN_MASK).max(1) }
 }
 
 impl Kernel for Scripted {
@@ -233,28 +233,36 @@ fn only_devices_of_daemons_gone_are_orphans() {
         Ok(alive_ids.contains(&id))
     };
     for token in [1, 2, 4242, TOKEN_MASK - 1, TOKEN_MASK] {
-        let owner_id = OwnerId { inode: 0x5_4321, token };
-        let flags = owner_flags(owner_id);
-        assert_eq!(owner_of(flags), Some(Owner::Token(owner_id)), "{token}'s flags {flags:#x}");
-        let dead_info =
-            sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_DEAD, ..Default::default() };
-        assert_eq!(
-            orphaned(&dead_info, None, 0, is_alive),
-            Ok((!alive_ids.contains(&token)).then_some(Owner::Token(owner_id))),
-            "{token}"
-        );
-        // A LIVE device whose owner is alive is preserved cleanly (`Ok(None)`), whereas a LIVE
-        // device whose owner is already gone is preserved AND forces a sweep retry (`Err(EAGAIN)`)
-        // so `mounted::sweep` does not cache success before Linux `ublk_nosrv_work` transitions it
-        // to `DEAD` (review 559 #3597).
-        let live_info =
-            sys::DevInfo { ublksrv_flags: flags, state: sys::DEV_STATE_LIVE, ..Default::default() };
-        assert_eq!(orphaned(&live_info, None, 0, |_| Ok(true)), Ok(None), "live owned {token}");
-        assert_eq!(
-            orphaned(&live_info, None, 0, |_| Ok(false)),
-            Err(Errno::EAGAIN),
-            "stale live device {token}"
-        );
+        for shared_ino in [Some(1), Some(0x5_4321), Some(INODE_MASK), None] {
+            let owner_id = OwnerId { shared_ino, token };
+            let flags = owner_flags(owner_id);
+            assert_eq!(owner_of(flags), Some(Owner::Token(owner_id)), "{token}'s flags {flags:#x}");
+            let dead_info = sys::DevInfo {
+                ublksrv_flags: flags,
+                state: sys::DEV_STATE_DEAD,
+                ..Default::default()
+            };
+            assert_eq!(
+                orphaned(&dead_info, None, 0, is_alive),
+                Ok((!alive_ids.contains(&token)).then_some(Owner::Token(owner_id))),
+                "{token}"
+            );
+            // A LIVE device whose owner is alive is preserved cleanly (`Ok(None)`), whereas a LIVE
+            // device whose owner is already gone is preserved AND forces a sweep retry
+            // (`Err(EAGAIN)`) so `mounted::sweep` clears its cached success and retries once Linux
+            // `ublk_nosrv_work` transitions it to `DEAD` (review 559 #3597, review 560 #3601).
+            let live_info = sys::DevInfo {
+                ublksrv_flags: flags,
+                state: sys::DEV_STATE_LIVE,
+                ..Default::default()
+            };
+            assert_eq!(orphaned(&live_info, None, 0, |_| Ok(true)), Ok(None), "live owned {token}");
+            assert_eq!(
+                orphaned(&live_info, None, 0, |_| Ok(false)),
+                Err(Errno::EAGAIN),
+                "stale live device {token}"
+            );
+        }
     }
     for id in [0, 1, 2, 4242, i32::MAX as u32, u32::MAX - 1, u32::MAX] {
         let legacy = legacy_owner_flags(id);
@@ -858,28 +866,87 @@ fn user_copy_unsupported_cleans_up_and_io_buf_offsets_are_valid() {
     }
 }
 
-/// Board 15966 / review 558 #3591 / review 559 #3596-#3597: owner liveness is proven by an
-/// `F_OFD_SETLK` byte-range lock on the control device inode paired with that inode's fingerprint
-/// in `ublksrv_flags`. Dropping the previous daemon's claim (even while the same PID stays alive)
-/// lets the sweeper delete its dead device; a separate control-device inode alias fails liveness
-/// verification with `EXDEV` without deleting the device; and a stale `DEV_STATE_LIVE` device
-/// whose owner claim is gone is preserved while failing the sweep with `EAGAIN` so `mounted::sweep`
-/// retries once the kernel transitions it to `DEV_STATE_DEAD`.
+/// Review 560 #3600: verifying Linux's singleton `devtmpfs` superblock and exact relative path
+/// accepts host `devtmpfs` and single-file bind-mounts from `devtmpfs`, and rejects private
+/// `tmpfs` `/dev` aliases, deleted nodes, and unrelated paths.
+#[test]
+fn devtmpfs_control_path_verification_rejects_private_aliases() {
+    let mountinfo = "\
+22 1 0:5 / /dev rw,nosuid,noexec,relatime shared:2 - devtmpfs udev rw,size=8192k,nr_inodes=2048,mode=755\n\
+35 22 0:5 /ublk-control /dev/ublk-control rw,nosuid,noexec,relatime shared:2 - devtmpfs udev rw,mode=755\n\
+41 1 0:63 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,size=65536k,mode=755\n";
+
+    // Host `devtmpfs` mounted at `/dev`.
+    assert!(parse_devtmpfs_control_path(
+        "pos:\t0\nmnt_id:\t22\n",
+        mountinfo,
+        "/dev/ublk-control",
+        "/ublk-control"
+    ));
+    // Single-file bind-mount of `/ublk-control` from host `devtmpfs` into a container.
+    assert!(parse_devtmpfs_control_path(
+        "pos:\t0\nmnt_id:\t35\n",
+        mountinfo,
+        "/dev/ublk-control",
+        "/ublk-control"
+    ));
+    // Private container `tmpfs` `/dev` with a separate `mknod /dev/ublk-control`: rejected!
+    assert!(!parse_devtmpfs_control_path(
+        "pos:\t0\nmnt_id:\t41\n",
+        mountinfo,
+        "/dev/ublk-control",
+        "/ublk-control"
+    ));
+    // Unlinked node on `devtmpfs`: rejected!
+    assert!(!parse_devtmpfs_control_path(
+        "pos:\t0\nmnt_id:\t22\n",
+        mountinfo,
+        "/dev/ublk-control (deleted)",
+        "/ublk-control"
+    ));
+    // Different filename on `devtmpfs`: rejected!
+    assert!(!parse_devtmpfs_control_path(
+        "pos:\t0\nmnt_id:\t22\n",
+        mountinfo,
+        "/dev/ublk-control-copy",
+        "/ublk-control"
+    ));
+    // Missing `mnt_id`: rejected!
+    assert!(!parse_devtmpfs_control_path(
+        "pos:\t0\n",
+        mountinfo,
+        "/dev/ublk-control",
+        "/ublk-control"
+    ));
+}
+
+/// Board 15966 / review 558 #3591 / review 559 #3596-#3597 / review 560 #3600: owner liveness is
+/// proven by an `F_OFD_SETLK` byte-range lock on `/dev/ublk-control` paired with exact singleton
+/// `devtmpfs` superblock + exact untruncated `st_ino` verification. Dropping the previous daemon's
+/// claim (even while the same PID stays alive) lets the sweeper delete its dead device; unverified
+/// (non-`devtmpfs`) or mismatched control inodes fail liveness verification with `EXDEV` without
+/// deleting the device; and a stale `DEV_STATE_LIVE` device whose owner claim is gone is preserved
+/// while failing the sweep with `EAGAIN` so `mounted::sweep` retries once it becomes `DEAD`.
 #[test]
 fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     // Verify `F_OFD_SETLK` + `F_OFD_GETLK` works on a real Linux character device (`/dev/null`),
     // matching `/dev/ublk-control`'s character device inode semantics.
     let dev_null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
-    let dev_null_inode = inode_fingerprint(&dev_null).unwrap();
-    let chardev_claim = OwnerClaim::acquire_on(Path::new("/dev/null")).unwrap();
-    assert_eq!(chardev_claim.id.inode, dev_null_inode);
-    assert_eq!(token_alive_on(&dev_null, dev_null_inode, chardev_claim.id), Ok(true));
+    let dev_null_for_claim =
+        std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
+    let dev_null_ino = Some(42);
+    let chardev_claim =
+        OwnerClaim::acquire_with_inode(dev_null_for_claim, Path::new("/dev/null"), dev_null_ino)
+            .unwrap();
+    assert_eq!(token_alive_on(&dev_null, dev_null_ino, chardev_claim.id), Ok(true));
     let chardev_id = chardev_claim.id;
     drop(chardev_claim);
-    assert_eq!(token_alive_on(&dev_null, dev_null_inode, chardev_id), Ok(false));
+    assert_eq!(token_alive_on(&dev_null, dev_null_ino, chardev_id), Ok(false));
 
-    // Also verify OFD owner locks coexist independently with BSD `flock(LOCK_EX)` (`exclusive`)
-    // on the same control inode.
+    // Verify a non-`devtmpfs` file (such as a container's private `tmpfs` `/dev/ublk-control`
+    // alias) cannot establish shared `devtmpfs` identity, so `OwnerClaim::acquire_on` marks
+    // `shared_ino: None` and `token_alive_on` refuses with `EXDEV` without deleting the device
+    // (review 560 #3600).
     let dir = tempfile::tempdir().unwrap();
     let ctrl_path = dir.path().join("ublk-control");
     let ctrl_file = std::fs::OpenOptions::new()
@@ -889,25 +956,34 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
         .write(true)
         .open(&ctrl_path)
         .unwrap();
-    let ctrl_inode = inode_fingerprint(&ctrl_file).unwrap();
+    assert_eq!(shared_devtmpfs_inode(&ctrl_file, CONTROL_DEVTMPFS_PATH), None);
+    let unverified_claim = OwnerClaim::acquire_on(&ctrl_path, CONTROL_DEVTMPFS_PATH).unwrap();
+    assert_eq!(unverified_claim.id.shared_ino, None);
+    assert_eq!(token_alive_on(&ctrl_file, None, unverified_claim.id), Err(Errno::EXDEV));
+    assert_eq!(token_alive_on(&ctrl_file, Some(100), unverified_claim.id), Err(Errno::EXDEV));
+    drop(unverified_claim);
 
-    let claim_old = OwnerClaim::acquire_on(&ctrl_path).unwrap();
+    // Simulate two daemons that both verified the exact same `devtmpfs` inode (`Some(100)`) and
+    // verify OFD owner locks coexist independently with BSD `flock(LOCK_EX)` (`exclusive`).
+    let open_ctrl = || std::fs::OpenOptions::new().read(true).write(true).open(&ctrl_path).unwrap();
+    let shared_ino = Some(100);
+    let claim_old = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
     let old_id = claim_old.id;
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, old_id), Ok(true));
 
-    let claim_new = OwnerClaim::acquire_on(&ctrl_path).unwrap();
+    let claim_new = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
     let new_id = claim_new.id;
     assert_ne!(old_id.token, new_id.token);
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, new_id), Ok(true));
 
     // Holding BSD `exclusive(&ctrl_file)` must not conflict with probing or acquiring OFD locks.
     let _excl = exclusive(&ctrl_file).unwrap();
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(true));
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, old_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, new_id), Ok(true));
 
-    // Separate control-device alias (distinct inode, as in two mount namespaces with separate
-    // mknod `/dev/ublk-control` nodes) must NEVER classify a live owner as dead (`Ok(false)`):
-    // it returns `EXDEV` and preserves the device while failing the sweep (review 559 #3596).
+    // Mismatched exact `st_ino` (e.g. unlinked and recreated node on `devtmpfs`) or unverified
+    // sweeper (`None`) must NEVER classify a live owner as dead (`Ok(false)`): it returns `EXDEV`
+    // and preserves the device while failing the sweep (review 560 #3600).
     let alias_path = dir.path().join("ublk-control-alias");
     let alias_file = std::fs::OpenOptions::new()
         .create(true)
@@ -916,28 +992,33 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
         .write(true)
         .open(&alias_path)
         .unwrap();
-    let alias_inode = inode_fingerprint(&alias_file).unwrap();
-    assert_ne!(alias_inode, ctrl_inode);
-    assert_eq!(token_alive_on(&alias_file, alias_inode, new_id), Err(Errno::EXDEV));
-    let alias_kernel = Scripted::default();
-    alias_kernel.hold_with_state(10, owner_flags(new_id), sys::DEV_STATE_DEAD);
-    let alias_sweeper = OwnerClaim::acquire_on(&alias_path).unwrap();
-    assert_eq!(
-        sweep_on(&alias_kernel, Some(alias_sweeper.id), std::process::id(), |owner| {
-            owner_alive_on(&alias_file, alias_inode, owner)
-        }),
-        Err(Errno::EXDEV)
-    );
-    assert!(
-        alias_kernel.device(10).is_ok(),
-        "mismatched control-node inode must never delete another daemon's device"
-    );
+    for bad_sweeper_ino in [None, Some(101)] {
+        assert_eq!(token_alive_on(&alias_file, bad_sweeper_ino, new_id), Err(Errno::EXDEV));
+        let alias_kernel = Scripted::default();
+        alias_kernel.hold_with_state(10, owner_flags(new_id), sys::DEV_STATE_DEAD);
+        let alias_sweeper = OwnerClaim::acquire_with_inode(
+            std::fs::OpenOptions::new().read(true).write(true).open(&alias_path).unwrap(),
+            &alias_path,
+            bad_sweeper_ino,
+        )
+        .unwrap();
+        assert_eq!(
+            sweep_on(&alias_kernel, Some(alias_sweeper.id), std::process::id(), |owner| {
+                owner_alive_on(&alias_file, bad_sweeper_ino, owner)
+            }),
+            Err(Errno::EXDEV)
+        );
+        assert!(
+            alias_kernel.device(10).is_ok(),
+            "mismatched or unverified control inode must never delete another daemon's device"
+        );
+    }
 
     // Drop `claim_old` while the current process (`std::process::id()`) remains alive: this is
     // identical to an old daemon dying and its PID being reused by a live process.
     drop(claim_old);
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, old_id), Ok(false));
-    assert_eq!(token_alive_on(&ctrl_file, ctrl_inode, new_id), Ok(true));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, old_id), Ok(false));
+    assert_eq!(token_alive_on(&ctrl_file, shared_ino, new_id), Ok(true));
 
     let kernel = Scripted::default();
     // Device 1: dead daemon's orphan (`DEV_STATE_DEAD`, dropped token).
@@ -948,10 +1029,11 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     kernel.hold_with_state(3, owner_flags(new_id), sys::DEV_STATE_LIVE);
 
     // Sweeping from a brand-new daemon (different token, same live PID) deletes ONLY device 1.
-    let claim_sweeper = OwnerClaim::acquire_on(&ctrl_path).unwrap();
+    let claim_sweeper =
+        OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
     assert_eq!(
         sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
-            owner_alive_on(&ctrl_file, ctrl_inode, owner)
+            owner_alive_on(&ctrl_file, shared_ino, owner)
         }),
         Ok(1)
     );
@@ -960,13 +1042,13 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     assert!(kernel.device(3).is_ok(), "live daemon's LIVE device must stay");
 
     // Stale `DEV_STATE_LIVE` after owner death (kernel exit worker hasn't stopped device yet):
-    // preserve device 5 AND fail the sweep with `EAGAIN` so `mounted::sweep` does not cache
+    // preserve device 5 AND fail the sweep with `EAGAIN` so `mounted::sweep` clears its cached
     // success; once the kernel transitions it to `DEV_STATE_DEAD`, the retry sweep deletes it
-    // (review 559 #3597).
+    // (review 559 #3597, review 560 #3601).
     kernel.hold_with_state(5, owner_flags(old_id), sys::DEV_STATE_LIVE);
     assert_eq!(
         sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
-            owner_alive_on(&ctrl_file, ctrl_inode, owner)
+            owner_alive_on(&ctrl_file, shared_ino, owner)
         }),
         Err(Errno::EAGAIN)
     );
@@ -974,7 +1056,7 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     kernel.hold_with_state(5, owner_flags(old_id), sys::DEV_STATE_DEAD);
     assert_eq!(
         sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
-            owner_alive_on(&ctrl_file, ctrl_inode, owner)
+            owner_alive_on(&ctrl_file, shared_ino, owner)
         }),
         Ok(1)
     );

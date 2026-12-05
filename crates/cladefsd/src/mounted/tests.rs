@@ -440,7 +440,9 @@ fn sweeping_is_tried_again_until_it_succeeds() {
 }
 
 /// A daemon that left devices it couldn't delete sweeps again at its next mount, though it swept
-/// before, until a sweep succeeds (#3207).
+/// before, until a sweep succeeds (#3207). Even if a sweep clears the last local leftover before
+/// failing on another orphan (e.g. stale `LIVE` returning `EAGAIN`), the cached success flag is
+/// cleared so the next mount still retries the sweep (review 560 #3601).
 #[test]
 fn devices_the_daemon_left_are_swept_at_the_next_mount() {
     let dir = tempfile::tempdir().unwrap();
@@ -453,6 +455,24 @@ fn devices_the_daemon_left_are_swept_at_the_next_mount() {
         state.sweeps.push_back(Err(Errno::EMFILE));
     });
     for swept in [2, 3, 3] {
+        mounted(&daemon, key).unwrap();
+        assert_eq!(fake.with(|state| state.swept), swept);
+        assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    }
+
+    // Review 560 #3601: earlier sweep succeeded (`*swept = true`), a new local leftover triggers a
+    // sweep that clears the local leftover (`left` becomes false) and then fails with `EAGAIN` on
+    // a stale `LIVE` device. The next mount must still retry even though `left` is now false.
+    fake.with(|state| {
+        state.left = true;
+        state.sweeps.extend([Err(Errno::EAGAIN), Ok(1)]);
+    });
+    mounted(&daemon, key).unwrap();
+    assert_eq!(fake.with(|state| state.swept), 4);
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    // Simulate the local leftover having been cleared during that EAGAIN sweep.
+    fake.with(|state| state.left = false);
+    for swept in [5, 5] {
         mounted(&daemon, key).unwrap();
         assert_eq!(fake.with(|state| state.swept), swept);
         assert_eq!(unmounted(&daemon, key, false), Ok(()));
