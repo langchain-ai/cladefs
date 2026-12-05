@@ -252,6 +252,9 @@ The record of every bucket, its number and details, in the root of every bucket:
 A cloud provider's geographic region, which has one bucket, its hosts' home bucket, and its own KMS (doc-23). Peers serve parts within one alone.
 _Avoid_: region alone (that is the guest's mapping of a sealed extent), zone
 
+**Peer site**:
+A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, CAS peer RPCs, live migration). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells and CAS blobs through the bucket alone. Empty/unset is the default unscoped site.
+
 **Home bucket**:
 The bucket a host keeps its own cells in (`CLADEFSD_BUCKET`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
 _Avoid_: local bucket, own bucket for the root bucket

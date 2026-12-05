@@ -17,7 +17,7 @@
 
 use crate::Daemon;
 use crate::grpc::Served;
-use cladefs_core::bucket::peers::{Asked, Link, Peers, Refusal, Region, admits};
+use cladefs_core::bucket::peers::{Asked, Link, Peers, Refusal, Region, admits_site};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use proto::peer_client::PeerClient;
@@ -199,6 +199,31 @@ pub(crate) fn check_migration_formats(
     SupportedFormats::current().check_migration(migration, theirs)
 }
 
+/// Tracks how this daemon's peer list is governed: either via legacy bucket-wide `events`
+/// `(bucket_number, generation)` updates, or topology-scoped (`Scoped`, once `[peers].site` is
+/// set or a structured/scoped `SetPeers` RPC is applied, so legacy unscoped `events` updates never
+/// overwrite site-scoped peers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerGeneration {
+    Events(Option<(u32, u64)>),
+    Scoped,
+}
+
+impl Default for PeerGeneration {
+    fn default() -> Self {
+        Self::Events(None)
+    }
+}
+
+/// This daemon's configured peer site (`[peers].site`), empty for the default unscoped site.
+pub(crate) fn site_on(daemon: &Daemon) -> &str {
+    daemon.peer_site.get().map_or("", String::as_str)
+}
+
+/// Validates a peer site label (`""` for unscoped, else `1..=64` ASCII `[A-Za-z0-9._-]+`).
+pub(crate) fn check_site(site: &str) -> Result<(), String> {
+    cladefs_config::validate_site_label(site)
+}
 /// What a daemon's peers asked it, since its start: the daemon's own, as its metrics say them
 /// (`Daemon::peers_served`), a simulated host's apart from another's (board 14521: counted for
 /// the process, the simulation's hosts of one cloud region had no way to say they served none of
@@ -311,16 +336,23 @@ pub(super) async fn prepare_on(
     let region = region.map_err(|err| failed(&err.to_string()))?;
     // What the CAS's calls of peers say of this host (board 15894): set once, at its boot.
     let _ = daemon.peer_region.set((url.clone(), region));
+    let site = site_on(daemon).to_owned();
+    if !site.is_empty() {
+        *daemon.peers_generation.lock().unwrap() = PeerGeneration::Scoped;
+    }
     let linked = url.clone();
+    let linked_site = site.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
         .map_err(|err| failed(&err.to_string()))?;
     let linking_daemon = Arc::clone(daemon);
-    let asking = Peers::new(address, move |peer| link(&linking_daemon, peer, (&linked, region)));
+    let asking = Peers::new(address, move |peer| {
+        link(&linking_daemon, peer, (&linked, region, &linked_site))
+    });
     asking.set(peers);
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket.clone(), asking)?;
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache);
     let serving = serving.map_err(|err| failed(&err.to_string()))?;
-    let server = Server { daemon: Arc::clone(daemon), bucket: url, region, serving };
+    let server = Server { daemon: Arc::clone(daemon), bucket: url, region, site, serving };
     #[cfg(not(madsim))]
     bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
     Ok(Prepared(Some(PreparedReady { daemon: Arc::clone(daemon), server, bound, runtime })))
@@ -372,12 +404,77 @@ pub(super) fn check_on(daemon: &Daemon, addresses: &[String]) -> Result<(), clad
     Ok(())
 }
 
+/// Validates a `SetPeers` RPC against `daemon`'s peer site and returns `(same_site_addresses,
+/// publish_to_bucket_events)`.
+///
+/// - When `peers` is non-empty or `scoped` is true, `addresses` must be empty (`EINVAL`), every
+///   endpoint's address and site is validated (`EINVAL`), only endpoints whose `site` matches
+///   `site_on(daemon)` are kept, and `publish_to_bucket_events` is `false` so multi-site clusters
+///   sharing a bucket never clobber each other through the flat bucket-global `events` log.
+/// - Legacy flat `addresses` calls validate every `HOST:PORT`, publish to `events` only on
+///   unscoped daemons (`site_on(daemon).is_empty()`), and apply locally on site-scoped daemons.
+pub(super) fn resolve_set_peers(
+    daemon: &Daemon,
+    addresses: Vec<String>,
+    peers: Vec<crate::control::proto::PeerEndpoint>,
+    scoped: bool,
+) -> Result<(Vec<String>, bool), cladefs_core::Errno> {
+    let _peers =
+        cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
+    let my_site = site_on(daemon);
+    if !peers.is_empty() || scoped {
+        if !addresses.is_empty() {
+            log::warn!("cladefsd: SetPeers: both addresses and peers/scoped were set");
+            return Err(cladefs_core::Errno::EINVAL);
+        }
+        let mut filtered = Vec::new();
+        for endpoint in peers {
+            if let Err(err) = check_address(&endpoint.address) {
+                log::warn!("cladefsd: SetPeers: {err}");
+                return Err(cladefs_core::Errno::EINVAL);
+            }
+            if let Err(err) = check_site(&endpoint.site) {
+                log::warn!("cladefsd: SetPeers: {err}");
+                return Err(cladefs_core::Errno::EINVAL);
+            }
+            if endpoint.site == my_site {
+                filtered.push(endpoint.address);
+            }
+        }
+        return Ok((filtered, false));
+    }
+    check_on(daemon, &addresses)?;
+    Ok((addresses, my_site.is_empty()))
+}
+
+/// Installs `addresses` directly on `daemon` (marking peer governance [`PeerGeneration::Scoped`]
+/// so subsequent legacy unscoped `events` polls cannot overwrite this daemon's site-scoped ring).
+pub(super) fn set_local_on(
+    daemon: &Daemon,
+    addresses: Vec<String>,
+) -> Result<(), cladefs_core::Errno> {
+    check_on(daemon, &addresses)?;
+    let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
+    let mut current = daemon.peers_generation.lock().unwrap();
+    log::info!("cladefsd: peers (site {:?}): {}", site_on(daemon), addresses.join(","));
+    peers.set(addresses.clone());
+    if let Some(channels) = daemon.peer_channels.get() {
+        channels.prune(&addresses);
+    }
+    if let Some(cas) = crate::cas::on(daemon) {
+        cas.prune_peers(&addresses);
+    }
+    *current = PeerGeneration::Scoped;
+    Ok(())
+}
+
 /// Has the hosts sharing the bucket on `daemon` be those at `addresses` if `(bucket, generation)`
 /// is newer than the generation already installed locally (`SetPeers`, `events` poller; hotbed
 /// review 140 finding 520, board 15442). Serialized under `daemon.peers_generation` so a racing
 /// `SetPeers` RPC cannot overwrite a newer generation already applied by the poller, and scoped to
 /// bucket identity so provisional bucket `0` generations cannot mask updates once formatted to a
 /// non-zero bucket (and a late provisional bucket `0` update cannot clobber a formatted bucket).
+/// Ignored once `daemon` is in [`PeerGeneration::Scoped`] mode (site-scoped or `scoped = true`).
 /// Returns `true` if applied.
 pub(super) fn set_generation_on(
     daemon: &Daemon,
@@ -388,7 +485,11 @@ pub(super) fn set_generation_on(
     check_on(daemon, &addresses)?;
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
-    if let Some((cur_bucket, cur_gen)) = *current {
+    let cur = match *current {
+        PeerGeneration::Scoped => return Ok(false),
+        PeerGeneration::Events(cur) => cur,
+    };
+    if let Some((cur_bucket, cur_gen)) = cur {
         if cur_bucket != 0 && bucket == 0 {
             return Ok(false);
         }
@@ -401,11 +502,14 @@ pub(super) fn set_generation_on(
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
-    let next_gen = match *current {
+    if let Some(cas) = crate::cas::on(daemon) {
+        cas.prune_peers(&addresses);
+    }
+    let next_gen = match cur {
         Some((cur_bucket, cur_gen)) if cur_bucket == bucket => cur_gen.max(generation),
         _ => generation,
     };
-    *current = Some((bucket, next_gen));
+    *current = PeerGeneration::Events(Some((bucket, next_gen)));
     Ok(true)
 }
 
@@ -1075,25 +1179,29 @@ where
 /// in it names it (board 9414).
 const REAPING: &str = "cladefsd reap";
 
-/// What serves the daemon's peers, of its region alone: the parts `serving` reads, of any bucket,
-/// and live migration RPCs.
+/// What serves the daemon's peers, of its region and site alone: the parts `serving` reads, of
+/// any bucket, and live migration RPCs.
 struct Server {
     daemon: Arc<Daemon>,
     bucket: String,
     region: Option<Region>,
+    site: String,
     serving: cladefs_core::bucket::Serving,
 }
 
 impl Server {
-    /// The daemon's CAS, to serve a call of `asker`'s (board 15894): its region checked as
-    /// GetPart's asker's is (FAILED_PRECONDITION of another), its address checked `HOST:PORT`
+    /// The daemon's CAS, to serve a call of `asker`'s (board 15894): its region and site checked
+    /// as GetPart's asker's are (FAILED_PRECONDITION of another), its address checked `HOST:PORT`
     /// (INVALID_ARGUMENT); FAILED_PRECONDITION if this host keeps no blobs.
     fn cas(&self, asker: Option<&proto::CasAsker>) -> Result<Arc<crate::cas::Cas>, Status> {
         let asker = asker.ok_or_else(|| Status::invalid_argument("no asker"))?;
         let home = u16::try_from(asker.home)
             .map_err(|_| Status::invalid_argument(format!("home {}: past a u16", asker.home)))?;
         let theirs = (asker.root != 0).then_some(Region { home, root: asker.root });
-        if let Err(refused) = admits((self.region, &self.bucket), (theirs, &asker.bucket)) {
+        if let Err(refused) = admits_site(
+            (self.region, &self.bucket, &self.site),
+            (theirs, &asker.bucket, &asker.site),
+        ) {
             return Err(Status::failed_precondition(refused));
         }
         check_address(&asker.address).map_err(Status::invalid_argument)?;
@@ -1204,13 +1312,15 @@ impl proto::peer_server::Peer for Server {
         &self,
         request: Request<GetPartRequest>,
     ) -> Result<Response<GetPartResponse>, Status> {
-        let GetPartRequest { bucket, key, part, home, root, ahead } = request.into_inner();
+        let GetPartRequest { bucket, key, part, home, root, ahead, site } = request.into_inner();
         // A home is a u16 (`Region`): one past it means nothing, refused as it comes in (board
         // 14354), never taken for no region's, which the bucket's URL alone would admit.
         let home = u16::try_from(home)
             .map_err(|_| Status::invalid_argument(format!("home {home}: past a u16")))?;
         let theirs = (root != 0).then_some(Region { home, root });
-        if let Err(refused) = admits((self.region, &self.bucket), (theirs, &bucket)) {
+        if let Err(refused) =
+            admits_site((self.region, &self.bucket, &self.site), (theirs, &bucket, &site))
+        {
             return Err(Status::failed_precondition(refused));
         }
         if !bucket_cell::peer::served(&key) {
@@ -1263,14 +1373,19 @@ impl proto::peer_server::Peer for Server {
     }
 }
 
-/// The link to the peer at `address`, a daemon serving the hosts of its region, asked as the host
-/// whose bucket is at `bucket`, of `region`, sharing `daemon`'s pooled HTTP/2 channel (board
-/// 11713). Called while `Peers` holds its lock, so it must not re-enter `Peers::addresses`.
-fn link(daemon: &Daemon, address: &str, (bucket, region): (&str, Option<Region>)) -> Arc<dyn Link> {
+/// The link to the peer at `address`, a daemon serving the hosts of its region and site, asked as
+/// the host whose bucket is at `bucket`, of `region` and `site`, sharing `daemon`'s pooled HTTP/2
+/// channel (board 11713). Called while `Peers` holds its lock, so it must not re-enter
+/// `Peers::addresses`.
+fn link(
+    daemon: &Daemon,
+    address: &str,
+    (bucket, region, site): (&str, Option<Region>, &str),
+) -> Arc<dyn Link> {
     // Its address checked, and the credentials as the daemon started.
     let channel = channel_on_with_prune(daemon, address, false)
         .expect("a peer's address checked, the credentials read");
-    Arc::new(Grpc { channel, bucket: bucket.to_owned(), region })
+    Arc::new(Grpc { channel, bucket: bucket.to_owned(), region, site: site.to_owned() })
 }
 
 /// Shared handle to a pooled peer HTTP/2 channel.
@@ -1412,6 +1527,7 @@ struct Grpc {
     channel: PeerChannel,
     bucket: String,
     region: Option<Region>,
+    site: String,
 }
 
 impl Link for Grpc {
@@ -1419,7 +1535,15 @@ impl Link for Grpc {
         let Asked { key, part, ahead } = asked;
         let (home, root) =
             self.region.map_or((0, 0), |region| (u32::from(region.home), region.root));
-        let request = GetPartRequest { bucket: self.bucket.clone(), key, part, home, root, ahead };
+        let request = GetPartRequest {
+            bucket: self.bucket.clone(),
+            key,
+            part,
+            home,
+            root,
+            ahead,
+            site: self.site.clone(),
+        };
         let mut client = client(&self.channel);
         async move {
             match tokio::time::timeout(DEADLINE, client.get_part(request)).await {

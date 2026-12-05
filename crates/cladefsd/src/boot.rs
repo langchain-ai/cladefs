@@ -165,6 +165,12 @@ pub(super) async fn boot_embedded(
         crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
     }
 
+    // Record this host's peer site before preparing peers, CAS, or events (even on standalone
+    // hosts with no `[peers].address` listener).
+    let site = config.peers.site.clone().unwrap_or_default();
+    // OnceLock: boot_embedded initializes peer_site once for this Daemon instance.
+    let _ = daemon.peer_site.set(site);
+
     // Prepare peer routing (`ask_peers_on`, `serving_peers_on`) BEFORE opening control or HTTP
     // listeners so `SetPeers` / `OpenCell` never race peer initialization and peer startup errors
     // fail before control is served, while deferring the peer accept loop until after the rest of

@@ -1646,7 +1646,10 @@ fn reshuffle_peers(
                 else {
                     return;
                 };
-                let told = daemon.set_peers(SetPeersRequest { addresses: addresses.clone() });
+                let told = daemon.set_peers(SetPeersRequest {
+                    addresses: addresses.clone(),
+                    ..SetPeersRequest::default()
+                });
                 log::info!("host {host}: peers {addresses:?}: {:?}", told.await.map(drop));
             })
         })

@@ -791,6 +791,7 @@ pub(super) async fn migrate_on(
         versions: Some(crate::peers::formats_for_host(&daemon.host)),
         #[allow(deprecated)]
         bucket_backed: false,
+        site: crate::peers::site_on(daemon).to_owned(),
     };
     let MigratePrepareResponse { incarnation, token } =
         match prepare_retrying(daemon, &mut client, prepare).await {
@@ -2574,6 +2575,7 @@ pub(super) mod target {
                 formats: _,
                 versions,
                 bucket_backed,
+                site,
             } = request;
             if bucket_backed {
                 return Err(Status::failed_precondition(
@@ -2581,6 +2583,12 @@ pub(super) mod target {
                      the bucket: SyncCell on source, CreateCell + PlaceCell on target, PUT \
                      /snapshot/load, then DropCell on source",
                 ));
+            }
+            if site != crate::peers::site_on(daemon) {
+                return Err(Status::failed_precondition(format!(
+                    "migration {migration:x}: source site {site:?} is not this host's: live \
+                     migration is intra-site only"
+                )));
             }
             crate::peers::check_migration_formats(migration, versions)?;
             // Never echoed: the host's bucket's URL is no peer's to learn (board 8437).
@@ -4168,6 +4176,7 @@ pub(super) mod target {
                 versions: Some(crate::peers::current_formats()),
                 #[allow(deprecated)]
                 bucket_backed: false,
+                site: String::new(),
             }
         }
 

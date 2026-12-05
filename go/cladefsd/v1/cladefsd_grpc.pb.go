@@ -419,8 +419,11 @@ type CladefsdClient interface {
 	// across restarts of the daemon: the caller mounts again.
 	MountDisk(ctx context.Context, in *MountDiskRequest, opts ...grpc.CallOption) (*MountDiskResponse, error)
 	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while the block device is open, as mounted, unless `force`, which
-	// fails its I/O from then on; NOT_FOUND (ENOENT) if the version isn't mounted.
+	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
+	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
+	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
+	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
+	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
 	UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error)
 	// Lists the mounted disks (MountDisk), and what each has served.
 	ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error)
@@ -1189,8 +1192,11 @@ type CladefsdServer interface {
 	// across restarts of the daemon: the caller mounts again.
 	MountDisk(context.Context, *MountDiskRequest) (*MountDiskResponse, error)
 	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while the block device is open, as mounted, unless `force`, which
-	// fails its I/O from then on; NOT_FOUND (ENOENT) if the version isn't mounted.
+	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
+	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
+	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
+	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
+	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
 	UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error)
 	// Lists the mounted disks (MountDisk), and what each has served.
 	ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error)

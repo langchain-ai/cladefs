@@ -383,3 +383,45 @@ fn hosts_ask_peers_only_for_framed_objects_they_dont_own() {
     assert!(!bucket_cell::peer::served(&layout::head(test_cell(1))), "a head served");
     assert!(bucket_cell::peer::served(&segment));
 }
+
+/// Peers sharing a bucket across different sites never admit each other, and foreign peers are
+/// excluded from `active_addresses()` as well as `owner()`.
+#[test]
+fn peers_serve_their_site_alone_and_exclude_foreign_from_active_ring() {
+    let east = Region { home: 2, root: 7 };
+    assert_eq!(
+        admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "home-lan")),
+        Ok(())
+    );
+    let refused =
+        admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "vultr-cdg"))
+            .unwrap_err();
+    assert!(refused.contains("vultr-cdg"), "{refused}");
+    assert!(!refused.contains("home-lan"), "server site must not be echoed: {refused}");
+    assert!(admits_site((Some(east), "s3://b", "home-lan"), (Some(east), "s3://b", "")).is_err());
+    assert!(admits_site((Some(east), "s3://b", ""), (Some(east), "s3://b", "vultr-cdg")).is_err());
+
+    let addresses = ["10.0.0.1:9185", "10.0.0.2:9185", "10.0.0.3:9185"];
+    let link: Arc<dyn Link> = Arc::new(InProcess {
+        serving: Arc::new(Fetcher::new(
+            holding(&[]).0,
+            Budget::new(Limits::UNBOUNDED),
+            Memory::new(),
+            None,
+        )),
+        calls: AtomicU64::new(0),
+        failing: AtomicBool::new(false),
+        missing: AtomicBool::new(false),
+        corrupt: AtomicBool::new(false),
+        foreign: AtomicBool::new(false),
+    });
+    let peers = Peers::new(addresses[0], move |_| link.clone());
+    peers.set(addresses);
+    assert_eq!(peers.active_addresses(), addresses);
+    peers.mark_foreign(addresses[2], "another site");
+    assert_eq!(peers.active_addresses(), ["10.0.0.1:9185", "10.0.0.2:9185"]);
+    // Removing and re-adding resets foreign status.
+    peers.set([addresses[0], addresses[1]]);
+    peers.set(addresses);
+    assert_eq!(peers.active_addresses(), addresses);
+}

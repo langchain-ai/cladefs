@@ -412,10 +412,17 @@ pub struct DiskEntryConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeersConfig {
-    /// This host's `HOST:PORT` peer service bind/advertised address.
+    /// This host's `HOST:PORT` peer service bind/advertised address. Omit on standalone hosts
+    /// with no same-site peers (zero listening socket / zero ingress).
     #[serde(default)]
     pub address: Option<String>,
-    /// Initial peer `HOST:PORT` list.
+    /// Optional locality / datacenter / private-network site identifier (e.g. `"home-lan"`,
+    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, CAS peer RPCs, live migration) is
+    /// strictly intra-site; hosts in different sites sharing a bucket exchange data through the
+    /// bucket alone. Omit for the default unscoped site.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Initial peer `HOST:PORT` list (same site as this host).
     #[serde(default)]
     pub peers: Vec<String>,
     /// Directory containing mTLS credentials (`ca.crt`, `peer.crt`, `peer.key`).
@@ -424,6 +431,29 @@ pub struct PeersConfig {
     /// Seconds an idle incoming migration is kept before timing out.
     #[serde(default)]
     pub migration_idle_secs: Option<u64>,
+}
+
+/// Maximum byte length of a peer site label (`[peers].site` and `PeerEndpoint.site`).
+pub const MAX_PEER_SITE_LEN: usize = 64;
+
+/// Validates a peer site label (`""` for the default unscoped site, or `1..=64` ASCII bytes of
+/// letters, digits, `.`, `_`, and `-`).
+pub fn validate_site_label(site: &str) -> Result<(), String> {
+    if site.is_empty() {
+        return Ok(());
+    }
+    if site.len() > MAX_PEER_SITE_LEN {
+        return Err(format!(
+            "peer site {site:?}: {} bytes, past the {MAX_PEER_SITE_LEN}-byte limit",
+            site.len()
+        ));
+    }
+    if !site.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        return Err(format!(
+            "peer site {site:?}: must contain only ASCII letters, digits, '.', '_', or '-'"
+        ));
+    }
+    Ok(())
 }
 
 /// `[telemetry]` section: observability, tracing, stats, and logging.
@@ -897,6 +927,15 @@ impl Config {
             {
                 return Err(format!("disks[{i}] ({id}): dirty_budget must be positive"));
             }
+        }
+        if let Some(site) = &self.peers.site {
+            if site.is_empty() {
+                return Err(
+                    "peers.site must be non-empty when set (omit for the default unscoped site)"
+                        .to_owned(),
+                );
+            }
+            validate_site_label(site)?;
         }
         if !self.peers.peers.is_empty() && self.peers.address.is_none() {
             return Err("peers.peers is set, but peers.address is unset".to_owned());

@@ -324,6 +324,7 @@ fn peers_are_set_at_runtime() {
                         .iter()
                         .map(|address| (*address).to_owned())
                         .collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })
@@ -338,6 +339,7 @@ fn peers_are_set_at_runtime() {
                         .iter()
                         .map(|address| (*address).to_owned())
                         .collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })
@@ -351,6 +353,7 @@ fn peers_are_set_at_runtime() {
             client
                 .set_peers(SetPeersRequest {
                     addresses: (&[&me]).iter().map(|address| (*address).to_owned()).collect(),
+                    ..SetPeersRequest::default()
                 })
                 .await
         })

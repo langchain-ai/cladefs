@@ -9462,6 +9462,7 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
         versions: Some(crate::peers::current_formats()),
         #[allow(deprecated)]
         bucket_backed: false,
+        site: String::new(),
     };
     let bucket = crate::cells::daemon_bucket().unwrap();
     let buckets = control(bucket.ephemeral_buckets()).unwrap();

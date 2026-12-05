@@ -1387,11 +1387,30 @@ message SetDiskWeightRequest {
 // The weight is set.
 message SetDiskWeightResponse {}
 
-// The hosts sharing the daemon's bucket.
+// A peer daemon's TCP endpoint and peer site (`[peers].site`).
+message PeerEndpoint {
+  // `HOST:PORT`, as the daemon serves its peers (`[peers].address`).
+  string address = 1;
+  // Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
+  // `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
+  string site = 2;
+}
+
+// The hosts sharing the daemon's bucket (or peer site).
 message SetPeersRequest {
-  // Each `HOST:PORT`, as it serves its peers (its CLADEFSD_PEER_ADDRESS), spelled as every
-  // host spells it: this host's among them or not.
+  // Legacy flat list of `HOST:PORT` addresses, each as it serves its peers (`[peers].address`),
+  // spelled as every host spells it: this host's among them or not. On an unscoped daemon
+  // (`[peers].site` unset), also published to the bucket's global `events` object so other
+  // unscoped daemons converge. Must be empty when `peers` is non-empty or `scoped` is true.
   repeated string addresses = 1;
+  // Topology-aware peer list (`address` + `site`). When non-empty or when `scoped` is true,
+  // the daemon keeps only entries whose `site` matches its own `[peers].site` and applies them
+  // locally without overwriting the bucket's global unscoped `events` peer list.
+  repeated PeerEndpoint peers = 2;
+  // When true, replace the daemon's peer list from `peers` even when `peers` is empty (clearing
+  // all same-site peers without falling back to `addresses`), applying locally without publishing
+  // to the bucket's global unscoped `events` object.
+  bool scoped = 3;
 }
 
 // The peers are set.

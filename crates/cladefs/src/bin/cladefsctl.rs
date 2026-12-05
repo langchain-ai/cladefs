@@ -1491,7 +1491,11 @@ mod cli {
                     }
                 }
                 Self::SetPeers { addresses, bucket: None } => {
-                    call!("setting the daemon's peers", set_peers, SetPeersRequest { addresses });
+                    call!(
+                        "setting the daemon's peers",
+                        set_peers,
+                        SetPeersRequest { addresses, ..SetPeersRequest::default() }
+                    );
                 }
                 Self::SetPeers { bucket: Some(_), .. } => unreachable!("served above"),
                 Self::Migrate { cell, peer } => {

@@ -399,3 +399,270 @@ fn what_is_not_what_it_says_is_refused() {
     let clean = Daemon::start(&dir.path().join("clean"), &bucket, None, NEVER);
     assert_eq!(get(&clean.cas(), &blob, ""), Err(Code::NotFound));
 }
+
+/// Two peerless daemons (different DCs, zero `:9185` ingress) sharing one bucket exchange blobs
+/// and action results immediately over the bucket without waiting for `[cas].manifest_secs`:
+/// - `Flush()` writes an index manifest discovered on-demand by `FindMissingBlobs` and `GetBlob`
+///   (including back-to-back flushes);
+/// - background `flush_ms` packs uploaded before any manifest are discovered on `GetBlob` miss
+///   via suffix-table scan;
+/// - `GetActionResult` reads `_cas/ac/<sha256>` directly and learns output pack coordinates so
+///   follow-up `GetBlob` calls range-read from the bucket immediately.
+#[test]
+fn cross_dc_peerless_sharing_over_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    let no_poll = |cfg: &mut cladefs::config::Config| {
+        cfg.cas.manifest_secs = Some(3600);
+    };
+    let writer = Daemon::start_with(&dir.path().join("writer"), &bucket, None, NEVER, no_poll);
+    let reader = Daemon::start_with(&dir.path().join("reader"), &bucket, None, NEVER, no_poll);
+
+    // 1. Flush batch 1 on writer; already-running reader finds it immediately via on-demand
+    // manifest refresh (manifest_secs = 3600 never fires).
+    let batch1 = blobs(10);
+    put(&writer.cas(), &batch1);
+    flush(&writer.cas());
+    let missing1 = reader
+        .cas()
+        .call(async |cas| {
+            cas.find_missing_blobs(FindMissingBlobsRequest {
+                digests: batch1.iter().map(|b| digest(b)).collect(),
+            })
+            .await
+        })
+        .unwrap();
+    assert_eq!(missing1.missing, Vec::new(), "FindMissingBlobs must see flushed batch1");
+    for blob in &batch1 {
+        assert_eq!(get(&reader.cas(), blob, "").as_deref(), Ok(&blob[..]));
+    }
+
+    // 2. Back-to-back Flush batch 2 immediately after: reader must not be blocked by cooldown.
+    let batch2 = blobs(11);
+    put(&writer.cas(), &batch2);
+    flush(&writer.cas());
+    for blob in &batch2 {
+        assert_eq!(get(&reader.cas(), blob, "").as_deref(), Ok(&blob[..]));
+    }
+
+    // 3. Background `flush_ms` pack uploaded WITHOUT `Flush()` (no new `.idx` manifest):
+    // reader discovers the unlisted pack on `GetBlob` miss via suffix scan.
+    let manifests_before = files(&bucket.join("_cas/index")).len();
+    let packs_before = packs(&bucket).len();
+    let bg_writer = Daemon::start_with(&dir.path().join("bg-writer"), &bucket, None, 100, no_poll);
+    let batch3 = blobs(12);
+    put(&bg_writer.cas(), &batch3);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while packs(&bucket).len() <= packs_before {
+        assert!(Instant::now() < deadline, "background flush_ms never uploaded pack");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        files(&bucket.join("_cas/index")).len(),
+        manifests_before,
+        "manifest_secs=3600 must not have written a manifest yet"
+    );
+    for blob in &batch3 {
+        assert_eq!(get(&reader.cas(), blob, "").as_deref(), Ok(&blob[..]));
+    }
+
+    // 4. Cross-DC peerless Action Cache: PutActionResult + Flush on writer -> GetActionResult on
+    // a fresh already-running reader -> immediate GetBlob of every output from learned pack coords.
+    let ac_reader =
+        Daemon::start_with(&dir.path().join("ac-reader"), &bucket, None, NEVER, no_poll);
+    let outputs = blobs(13);
+    put(&writer.cas(), &outputs);
+    let action = sha2::Sha256::digest(b"cross-dc-action").to_vec();
+    writer
+        .cas()
+        .call(async |cas| {
+            cas.put_action_result(PutActionResultRequest {
+                action: action.clone(),
+                result: b"cross-dc-result".to_vec(),
+                outputs: outputs.iter().map(|b| digest(b)).collect(),
+            })
+            .await
+        })
+        .unwrap();
+    flush(&writer.cas());
+    let got = ac_reader
+        .cas()
+        .call(async |cas| cas.get_action_result(GetActionResultRequest { action }).await)
+        .unwrap();
+    assert_eq!(got.result, b"cross-dc-result");
+    assert_eq!(got.outputs.len(), outputs.len());
+    for blob in &outputs {
+        assert_eq!(get(&ac_reader.cas(), blob, "").as_deref(), Ok(&blob[..]));
+    }
+}
+
+/// Hosts in two peer sites (`home-lan` and `vultr-cdg`) plus a standalone peerless host sharing
+/// one bucket:
+/// - broadcasting the full fleet via `SetPeers(peers, scoped=true)` isolates each site's peer ring
+///   without clobbering the other site through bucket `events`;
+/// - same-site peers read un-flushed blobs over TCP; cross-site peers (even with cross-site
+///   `hint_peer`) never read un-flushed blobs over TCP and seamlessly share blobs via the bucket
+///   once flushed.
+#[test]
+fn site_scoped_peering_isolates_dcs_and_prevents_events_clobber() {
+    use cladefs::cladefsd::control::proto::{PeerEndpoint, SetPeersRequest};
+    use cladefs::testing::Control;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    let addrs = addresses(4);
+    let start_site = |name: &str, addr_idx: Option<usize>, site: &str| {
+        let peers_arg = addr_idx.map(|i| (std::slice::from_ref(&addrs[i]), 0usize));
+        Daemon::start_with(&dir.path().join(name), &bucket, peers_arg, NEVER, |cfg| {
+            cfg.peers.site = Some(site.to_owned());
+            cfg.cas.manifest_secs = Some(3600);
+            cfg.daemon.events_poll_ms = Some(100);
+        })
+    };
+    let h0 = start_site("h0", Some(0), "home-lan");
+    let h1 = start_site("h1", Some(1), "home-lan");
+    let v0 = start_site("v0", Some(2), "vultr-cdg");
+    let v1 = start_site("v1", Some(3), "vultr-cdg");
+    let standalone = start_site("standalone", None, "vultr-ewr");
+
+    // Broadcast the whole fleet's endpoints with site tags to every peered daemon.
+    let fleet = vec![
+        PeerEndpoint { address: addrs[0].clone(), site: "home-lan".into() },
+        PeerEndpoint { address: addrs[1].clone(), site: "home-lan".into() },
+        PeerEndpoint { address: addrs[2].clone(), site: "vultr-cdg".into() },
+        PeerEndpoint { address: addrs[3].clone(), site: "vultr-cdg".into() },
+    ];
+    for host in [&h0, &h1, &v0, &v1] {
+        let req = SetPeersRequest { addresses: Vec::new(), peers: fleet.clone(), scoped: true };
+        Control::connect(&host.control)
+            .unwrap()
+            .call(async |client| client.set_peers(req).await)
+            .unwrap();
+    }
+    // Standalone node (no `[peers].address`, zero ingress) refuses SetPeers with ENOTSUP.
+    let req = SetPeersRequest { addresses: Vec::new(), peers: fleet, scoped: true };
+    let err = Control::connect(&standalone.control)
+        .unwrap()
+        .call(async |client| client.set_peers(req).await)
+        .unwrap_err();
+    assert_eq!(err.errno(), Some(cladefs::Errno::ENOTSUP));
+
+    // Same-site peers share un-flushed blobs over TCP; cross-site peers do not.
+    let home_blobs = blobs(20);
+    put(&h0.cas(), &home_blobs);
+    assert_eq!(packs(&bucket), Vec::<PathBuf>::new());
+    for blob in &home_blobs {
+        assert_eq!(get(&h1.cas(), blob, &addrs[0]).as_deref(), Ok(&blob[..]));
+    }
+    // Cross-site read before flush misses immediately (even when passing h0 as `hint_peer`).
+    assert_eq!(get(&v0.cas(), &home_blobs[0], &addrs[0]), Err(Code::NotFound));
+    assert_eq!(get(&standalone.cas(), &home_blobs[0], &addrs[0]), Err(Code::NotFound));
+
+    // vultr-cdg peers share un-flushed blobs with each other too.
+    let vultr_blobs = blobs(21);
+    put(&v0.cas(), &vultr_blobs);
+    for blob in &vultr_blobs {
+        assert_eq!(get(&v1.cas(), blob, &addrs[2]).as_deref(), Ok(&blob[..]));
+    }
+    assert_eq!(get(&h0.cas(), &vultr_blobs[0], &addrs[2]), Err(Code::NotFound));
+
+    // Once flushed, every site (and standalone zero-ingress node) reads from the bucket promptly
+    // once any prior empty-refresh cooldown (500 ms) elapses, without waiting for
+    // `manifest_secs = 3600`.
+    flush(&h0.cas());
+    flush(&v0.cas());
+    let wait_get = |host: &Daemon, blob: &[u8]| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match get(&host.cas(), blob, "") {
+                Ok(data) => return data,
+                Err(Code::NotFound) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(code) => panic!("expected blob after flush, got {code:?}"),
+            }
+        }
+    };
+    for blob in &home_blobs {
+        assert_eq!(wait_get(&v0, blob), *blob);
+        assert_eq!(wait_get(&standalone, blob), *blob);
+    }
+    for blob in &vultr_blobs {
+        assert_eq!(wait_get(&h0, blob), *blob);
+    }
+    // Bucket `events` was never polluted by scoped SetPeers.
+    assert!(!bucket.join("events").exists(), "scoped SetPeers must not write flat bucket events");
+}
+
+/// An unreachable/wedged same-DC peer (accepts TCP but never answers TLS/HTTP2) fails within the
+/// short CAS metadata/announce deadline (never stalling 30 s), trips the circuit breaker, and
+/// subsequent CAS RPCs fast-fail in milliseconds.
+#[test]
+fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+
+    // Raw TCP listener that accepts sockets and holds them open without speaking TLS/HTTP2,
+    // simulating a wedged or blackholed peer.
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap().to_string();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_accept = std::sync::Arc::clone(&stop);
+    let acceptor = std::thread::spawn(move || {
+        blackhole.set_nonblocking(true).unwrap();
+        let mut held = Vec::new();
+        while !stop_accept.load(std::sync::atomic::Ordering::Relaxed) {
+            match blackhole.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let [me] = &addresses(1)[..] else { unreachable!() };
+    let peers = vec![me.clone(), blackhole_addr.clone()];
+    let host =
+        Daemon::start_with(&dir.path().join("host"), &bucket, Some((&peers, 0)), NEVER, |cfg| {
+            cfg.peers.site = Some("home-lan".to_owned());
+            cfg.cas.manifest_secs = Some(3600);
+        });
+
+    // Put enough blobs that at least one hashes to `blackhole_addr` as owner, triggering
+    // `CasAnnounce` (bounded by ANNOUNCE_DEADLINE = 3s, well below the old 30s stall).
+    let sample = blobs(30);
+    let started = Instant::now();
+    put(&host.cas(), &sample);
+    let first_elapsed = started.elapsed();
+    assert!(
+        first_elapsed < Duration::from_secs(10),
+        "first PutBlob with wedged peer stalled for {first_elapsed:?} (expected fast-fail)"
+    );
+
+    // Circuit breaker is now OPEN for `blackhole_addr`: subsequent PutBlob, FindMissingBlobs,
+    // and GetBlob (even with `hint_peer = blackhole_addr`) must fast-fail in < 1s.
+    let started = Instant::now();
+    let sample2 = blobs(31);
+    put(&host.cas(), &sample2);
+    let unknown = noise(999, 512);
+    let missing = host
+        .cas()
+        .call(async |cas| {
+            cas.find_missing_blobs(FindMissingBlobsRequest { digests: vec![digest(&unknown)] })
+                .await
+        })
+        .unwrap();
+    assert_eq!(missing.missing, vec![digest(&unknown)]);
+    assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
+    let fast_elapsed = started.elapsed();
+    assert!(
+        fast_elapsed < Duration::from_secs(2),
+        "open circuit breaker took {fast_elapsed:?}, expected immediate fast-fail"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = acceptor.join();
+}

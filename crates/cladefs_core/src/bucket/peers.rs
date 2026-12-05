@@ -92,17 +92,37 @@ pub fn admits(
     (ours, our_url): (Option<Region>, &str),
     (theirs, their_url): (Option<Region>, &str),
 ) -> Result<(), String> {
+    admits_site((ours, our_url, ""), (theirs, their_url, ""))
+}
+
+/// cladefs: whether a host of region `ours`, bucket `our_url`, and peer site `our_site` serves a
+/// peer asking from `(theirs, their_url, their_site)`: same region/bucket ([`admits`]) AND same
+/// peer site (`[peers].site`). Peers never serve across cloud regions or across peer sites.
+pub fn admits_site(
+    (ours, our_url, our_site): (Option<Region>, &str, &str),
+    (theirs, their_url, their_site): (Option<Region>, &str, &str),
+) -> Result<(), String> {
     match (ours, theirs) {
-        (Some(ours), Some(theirs)) if ours == theirs => Ok(()),
+        (Some(ours), Some(theirs)) if ours == theirs => {}
         // This host's region and bucket never said: no peer's to learn (board 8437).
-        (Some(_), Some(theirs)) => Err(format!(
-            "asked from bucket {} of root {:x}, another region than this host's: peers never \
-             serve across regions",
-            theirs.home, theirs.root
-        )),
-        _ if their_url == our_url => Ok(()),
-        _ => Err("asked of a bucket not this host's".to_owned()),
+        (Some(_), Some(theirs)) => {
+            return Err(format!(
+                "asked from bucket {} of root {:x}, another region than this host's: peers never \
+                 serve across regions",
+                theirs.home, theirs.root
+            ));
+        }
+        _ if their_url == our_url => {}
+        _ => return Err("asked of a bucket not this host's".to_owned()),
     }
+    if our_site != their_site {
+        // This host's site never said: no peer's to learn (board 8437).
+        return Err(format!(
+            "asked from site {their_site:?}, another site than this host's: peers never serve \
+             across sites"
+        ));
+    }
+    Ok(())
 }
 
 /// What a host's asking of its peers did, since its start.
@@ -206,6 +226,29 @@ impl Peers {
         std::iter::once(self.me.clone())
             .chain(others.iter().map(|member| member.health.address.clone()))
             .collect()
+    }
+
+    /// The hosts sharing the bucket that have not been marked foreign (another region or site),
+    /// this one's address first.
+    pub fn active_addresses(&self) -> Vec<String> {
+        let others = self.others.read().unwrap();
+        std::iter::once(self.me.clone())
+            .chain(
+                others
+                    .iter()
+                    .filter(|member| !member.health.is_foreign())
+                    .map(|member| member.health.address.clone()),
+            )
+            .collect()
+    }
+
+    /// Marks the peer at `address` as foreign (another cloud region or peer site) so neither
+    /// part fetches nor CAS calls ask it again until `set` replaces the peer list.
+    pub fn mark_foreign(&self, address: &str, why: &str) {
+        let others = self.others.read().unwrap();
+        if let Some(member) = others.iter().find(|member| member.health.address == address) {
+            member.health.foreign(why);
+        }
     }
 
     /// What its asking did, since its start.

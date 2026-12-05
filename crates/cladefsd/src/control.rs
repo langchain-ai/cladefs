@@ -2143,23 +2143,31 @@ impl Cladefsd for Control {
         &self,
         request: Request<SetPeersRequest>,
     ) -> Result<Response<SetPeersResponse>, Status> {
-        let SetPeersRequest { addresses } = request.into_inner();
-        if let Err(errno) = crate::peers::check_on(&self.daemon, &addresses) {
-            return reply(Err(errno));
+        let SetPeersRequest { addresses, peers, scoped } = request.into_inner();
+        let (resolved, publish_events) =
+            match crate::peers::resolve_set_peers(&self.daemon, addresses, peers, scoped) {
+                Ok(resolved) => resolved,
+                Err(errno) => return reply(Err(errno)),
+            };
+        if !publish_events {
+            return reply(
+                crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}),
+            );
         }
-        // cladefs: thin v1 gRPC shim over global `events` (board 11711): publish `PeersUpdated`
-        // so all daemons sharing the bucket converge without fan-out, then apply locally.
+        // cladefs: thin v1 gRPC shim over global `events` (board 11711): for unscoped single-site
+        // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
+        // without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let resolved =
+        let authority =
             cladefs_core::caller::until_gone(bucket_cell::events::resolve_authority(&bucket))
                 .await
                 .ok_or_else(|| status(Errno::ECONNABORTED))?;
-        let published = match resolved {
+        let published = match authority {
             Ok((auth, number)) => bucket_cell::events::publish(
                 &*auth,
                 bucket_cell::events::Publish::PeersUpdated {
                     bucket: number,
-                    addresses: addresses.clone(),
+                    addresses: resolved.clone(),
                 },
             )
             .await
@@ -2177,7 +2185,7 @@ impl Cladefsd for Control {
         };
         let generation = log.peers_for(number).map_or(0, |peers| peers.generation);
         reply(
-            crate::peers::set_generation_on(&self.daemon, number, generation, addresses)
+            crate::peers::set_generation_on(&self.daemon, number, generation, resolved)
                 .map(|_| SetPeersResponse {}),
         )
     }

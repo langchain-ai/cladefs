@@ -21,8 +21,28 @@ use tonic::Status;
 /// The peer service's messages.
 pub(crate) use crate::peers::proto;
 
-/// How long a call of a peer's takes at most: a read of 48 MiB of blobs among them.
-const DEADLINE: Duration = Duration::from_secs(30);
+/// How long a small intra-DC metadata/action CAS RPC (`CasLocate`, `CasGetAction`,
+/// `CasPutAction`) waits at most before failing fast.
+const METADATA_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long `CasAnnounce` (carries up to 8 MiB of small blobs inline on `PutBlob`) waits at most.
+const ANNOUNCE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long `CasRead` (carries up to 48 MiB of blobs) waits at most.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Why a CAS RPC to a peer failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallError {
+    /// Network, timeout, or transient peer error: trip the circuit breaker with backoff.
+    Transient(String),
+    /// Peer belongs to another cloud region, bucket, or peer site: exclude as foreign until
+    /// `SetPeers` changes the peer list.
+    Foreign(String),
+    /// Same-site peer has `[cas]` disabled: cool down CAS calls without marking it foreign for
+    /// `GetPart`.
+    Disabled(String),
+}
 
 /// The most bytes of small blobs one announcement carries.
 const ANNOUNCE_BYTES: usize = 8 << 20;
@@ -106,16 +126,24 @@ fn digests(asked: &[Vec<u8>]) -> Result<Vec<Sha>, Status> {
     asked.iter().map(|digest| sha_of(digest)).collect()
 }
 
-/// Who this host is, as its calls of peers say it: its bucket, its region, its peer address.
-fn asker(cas: &Cas) -> Result<proto::CasAsker, String> {
-    let daemon = cas.daemon().ok_or("the daemon is gone")?;
-    let (bucket, region) = daemon.peer_region.get().cloned().ok_or("serving no peers")?;
-    let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or("asking no peers")?;
+/// Who this host is, as its calls of peers say it: its bucket, its region, its peer address, and
+/// its peer site.
+fn asker(cas: &Cas) -> Result<proto::CasAsker, CallError> {
+    let daemon =
+        cas.daemon().ok_or_else(|| CallError::Transient("the daemon is gone".to_owned()))?;
+    let (bucket, region) = daemon
+        .peer_region
+        .get()
+        .cloned()
+        .ok_or_else(|| CallError::Transient("serving no peers".to_owned()))?;
+    let peers = cladefs_core::bucket::peers_on(&daemon.host)
+        .ok_or_else(|| CallError::Transient("asking no peers".to_owned()))?;
     Ok(proto::CasAsker {
         bucket,
         home: region.map_or(0, |region| u32::from(region.home)),
         root: region.map_or(0, |region| region.root),
         address: peers.me().to_owned(),
+        site: crate::peers::site_on(&daemon).to_owned(),
     })
 }
 
@@ -123,19 +151,31 @@ fn asker(cas: &Cas) -> Result<proto::CasAsker, String> {
 fn client(
     cas: &Cas,
     address: &str,
-) -> Result<(crate::peers::Client, crate::peers::PeerChannel), String> {
-    let daemon = cas.daemon().ok_or("the daemon is gone")?;
-    crate::peers::client_on(&daemon, address)
+) -> Result<(crate::peers::Client, crate::peers::PeerChannel), CallError> {
+    let daemon =
+        cas.daemon().ok_or_else(|| CallError::Transient("the daemon is gone".to_owned()))?;
+    crate::peers::client_on(&daemon, address).map_err(CallError::Transient)
 }
 
-/// `call`'s answer within [`DEADLINE`], as a peer's failure says it.
+/// `call`'s answer within `deadline`, classified for circuit breaking and foreign-peer exclusion.
 async fn answered<T>(
+    deadline: Duration,
     call: impl Future<Output = Result<tonic::Response<T>, Status>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(DEADLINE, call).await {
+) -> Result<T, CallError> {
+    match tokio::time::timeout(deadline, call).await {
         Ok(Ok(response)) => Ok(response.into_inner()),
-        Ok(Err(status)) => Err(format!("{:?}: {}", status.code(), status.message())),
-        Err(_) => Err(format!("no answer within {DEADLINE:?}")),
+        Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
+            let msg = status.message().to_owned();
+            if msg.contains("keeps no blobs") {
+                Err(CallError::Disabled(msg))
+            } else {
+                Err(CallError::Foreign(msg))
+            }
+        }
+        Ok(Err(status)) => {
+            Err(CallError::Transient(format!("{:?}: {}", status.code(), status.message())))
+        }
+        Err(_) => Err(CallError::Transient(format!("no answer within {deadline:?}"))),
     }
 }
 
@@ -144,16 +184,17 @@ pub(crate) async fn read(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
-) -> Result<Vec<(Sha, Arc<[u8]>)>, String> {
+) -> Result<Vec<(Sha, Arc<[u8]>)>, CallError> {
     let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasReadRequest {
         asker: Some(asker(cas)?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = answered(client.cas_read(request)).await?;
+    let answer = answered(READ_DEADLINE, client.cas_read(request)).await?;
     let mut given = Vec::with_capacity(answer.blobs.len());
     for blob in answer.blobs {
-        let sha = sha_of(&blob.digest).map_err(|status| status.message().to_owned())?;
+        let sha = sha_of(&blob.digest)
+            .map_err(|status| CallError::Transient(status.message().to_owned()))?;
         given.push((sha, blob.data.into()));
     }
     Ok(given)
@@ -164,21 +205,22 @@ pub(crate) async fn locate(
     cas: &Cas,
     address: &str,
     shas: &[Sha],
-) -> Result<Vec<(Sha, Located)>, String> {
+) -> Result<Vec<(Sha, Located)>, CallError> {
     let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasLocateRequest {
         asker: Some(asker(cas)?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = answered(client.cas_locate(request)).await?;
+    let answer = answered(METADATA_DEADLINE, client.cas_locate(request)).await?;
     let known: Vec<String> = cas.peers().map(|(_, addresses)| addresses).unwrap_or_default();
     let mut located = Vec::with_capacity(answer.locations.len());
     for location in answer.locations {
-        let invalid = |status: Status| format!("its answer: {}", status.message());
+        let invalid =
+            |status: Status| CallError::Transient(format!("its answer: {}", status.message()));
         let sha = sha_of(&location.digest).map_err(invalid)?;
         let remote = location.pack.as_ref().map(|pack| remote_of(cas, location.size, pack));
         let remote = remote.transpose().map_err(invalid)?;
-        // Peers this host doesn't share the bucket with are none it asks.
+        // Peers this host doesn't share the bucket and site with are none it asks.
         let holders = location
             .peers
             .into_iter()
@@ -196,7 +238,7 @@ pub(crate) async fn announce(
     cas: &Cas,
     address: &str,
     locations: Vec<proto::CasLocation>,
-) -> Result<(), String> {
+) -> Result<(), CallError> {
     let asker = asker(cas)?;
     let (mut client, _channel) = client(cas, address)?;
     let mut left = locations.into_iter().peekable();
@@ -214,7 +256,7 @@ pub(crate) async fn announce(
             chunk.extend(left.next());
         }
         let request = proto::CasAnnounceRequest { asker: Some(asker.clone()), locations: chunk };
-        answered(client.cas_announce(request)).await?;
+        answered(ANNOUNCE_DEADLINE, client.cas_announce(request)).await?;
     }
     Ok(())
 }
@@ -224,14 +266,15 @@ pub(crate) async fn get_action(
     cas: &Cas,
     address: &str,
     action: &Sha,
-) -> Result<Option<ActionResult>, String> {
+) -> Result<Option<ActionResult>, CallError> {
     let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasGetActionRequest { asker: Some(asker(cas)?), action: action.to_vec() };
-    let answer = answered(client.cas_get_action(request)).await?;
+    let answer = answered(METADATA_DEADLINE, client.cas_get_action(request)).await?;
     if !answer.found {
         return Ok(None);
     }
-    let invalid = |status: Status| format!("its answer: {}", status.message());
+    let invalid =
+        |status: Status| CallError::Transient(format!("its answer: {}", status.message()));
     let outputs: Result<Vec<Output>, Status> =
         answer.outputs.iter().map(|output| output_of(cas, output)).collect();
     Ok(Some(ActionResult { result: answer.result, outputs: outputs.map_err(invalid)? }))
@@ -243,7 +286,7 @@ pub(crate) async fn put_action(
     address: &str,
     action: &Sha,
     kept: &ActionResult,
-) -> Result<(), String> {
+) -> Result<(), CallError> {
     let (mut client, _channel) = client(cas, address)?;
     let request = proto::CasPutActionRequest {
         asker: Some(asker(cas)?),
@@ -251,7 +294,7 @@ pub(crate) async fn put_action(
         result: kept.result.clone(),
         outputs: kept.outputs.iter().map(output).collect(),
     };
-    answered(client.cas_put_action(request)).await.map(drop)
+    answered(METADATA_DEADLINE, client.cas_put_action(request)).await.map(drop)
 }
 
 /// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at

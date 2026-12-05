@@ -163,6 +163,9 @@ message MigratePrepareRequest {
   // Deprecated: peer live migration serves ephemeral cells only. Bucket-backed requests are
   // refused (FAILED_PRECONDITION); move bucket-backed cells through the bucket instead.
   bool bucket_backed = 13 [deprecated = true];
+  // The source host's peer site (`[peers].site`): live migration is strictly intra-site, refused
+  // (FAILED_PRECONDITION) if different from this host's. Empty for the default unscoped site.
+  string site = 14;
 }
 
 // A migration prepared.
@@ -280,6 +283,9 @@ message GetPartRequest {
   // the owner so cold peer hydration never consumes foreground Demand budget or evicts PartMemory;
   // review 372 #2215).
   bool ahead = 10;
+  // The asker's peer site (`[peers].site`): peers never serve across sites (FAILED_PRECONDITION).
+  // Empty for the default unscoped site.
+  string site = 11;
 }
 
 // A part's stored bytes, as asked for.
@@ -300,6 +306,9 @@ message CasAsker {
   fixed64 root = 3;
   // The address the asker serves its peers at (`HOST:PORT`): where the blobs it announces are.
   string address = 4;
+  // The asker's peer site (`[peers].site`): peers never serve across sites (FAILED_PRECONDITION).
+  // Empty for the default unscoped site.
+  string site = 5;
 }
 
 // Where in the bucket a blob is: a range of a pack of the CAS prefix, its bytes stored as the
