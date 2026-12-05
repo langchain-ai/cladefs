@@ -2909,90 +2909,19 @@ impl Vm {
             RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
         }
-        if let Some(kind) = cell.kind()
-            && kind != bucket_cell::cell::Kind::Disk
-        {
-            log::warn!(
-                "cladefsd: refusing F_DISK attach on {device} for cell {} of kind {}",
-                cell.cell(),
-                kind.name()
-            );
-            return Ok(Err(Errno::EINVAL));
-        }
         let window_len = region.described.size as u64;
         let ps = page_size();
-        let cell_cap = match cell.info() {
-            Ok(info) => info.capacity,
-            Err(errno) => return Ok(Err(errno)),
+        let how = crate::disk_image::Opening {
+            read_only,
+            window: window_len,
+            unit: ps,
+            max_cached_nodes: Some(DISK_CELL_MAX_CACHED_NODES),
         };
-        let initial_len = (cell_cap.min(window_len) / ps) * ps;
-        let opened =
-            cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None).and_then(|device| {
-                // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
-                // threshold) so bulk writes stay in fast segments instead of copying into per-extent
-                // own files.
-                let blocks = if read_only {
-                    let blocks = BlockDevice::open_read_only(
-                        storage_device::DeviceHolder::new(device),
-                        block_device::Options { max_extent_blocks: 512 },
-                    )?;
-                    blocks.set_max_cached_nodes(DISK_CELL_MAX_CACHED_NODES);
-                    blocks
-                } else {
-                    let blocks = BlockDevice::open(
-                        storage_device::DeviceHolder::new(device),
-                        block_device::Options { max_extent_blocks: 512 },
-                    )?;
-                    // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
-                    // compact immediately only when < 12.5% live and >= 256 KiB dead (64 blocks),
-                    // while letting smaller sparse extents die naturally up to a 256 MiB deferred
-                    // dead cap (board 15418).
-                    blocks.set_sparse_denom(8);
-                    blocks.set_max_cached_nodes(DISK_CELL_MAX_CACHED_NODES);
-                    blocks
-                };
-                let size = blocks.size()?;
-                if size == 0 {
-                    if read_only {
-                        return Err(anyhow::Error::new(Errno::EROFS));
-                    }
-                    anyhow::ensure!(
-                        initial_len > 0,
-                        "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
-                    );
-                    // A new disk, of zeros: upgrade cell quota to carry CoW/B-tree headroom above
-                    // `initial_len` atomically with the initial `CLADEBLK` root (board 15833).
-                    let target_cap =
-                        cladefs_core::memory::disk_cell_capacity(initial_len).max(cell_cap);
-                    let _growth = cell.stage_capacity_growth(target_cap)?;
-                    blocks.resize(initial_len)?;
-                    blocks.flush_with_capacity(target_cap)?;
-                } else if !read_only {
-                    // Validate persisted image size and alignment BEFORE mutating cell quota so a
-                    // rejected attach never produces a durable commit (review 473 #2981).
-                    if size <= window_len && size.is_multiple_of(ps) {
-                        // Upgrade legacy pre-headroom disk cells on attach so guest writes cannot
-                        // hit `LocalCell` `ENOSPC` before filling the virtual disk (board 15833).
-                        let target_cap = cladefs_core::memory::disk_cell_capacity(size);
-                        if cell_cap < target_cap && !cell.is_public() {
-                            match cell.stage_capacity_growth(target_cap) {
-                                Ok(growth) => {
-                                    let _growth = growth;
-                                    blocks.flush_with_capacity(target_cap)?;
-                                }
-                                Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
-                                Err(errno) => return Err(anyhow::Error::new(errno)),
-                            }
-                        }
-                    }
-                }
-                Ok((blocks.size()?, blocks))
-            });
-        let (size, blocks) = match opened {
-            Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(ps) => {
-                (size, blocks)
-            }
-            Ok((size, _)) => {
+        let opened = cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None)
+            .and_then(|device| crate::disk_image::open(cell, device, how));
+        let (blocks, size) = match opened {
+            Ok((blocks, size)) if how.fits(size) => (blocks, size),
+            Ok((_, size)) => {
                 log::warn!(
                     "cladefsd: a disk's image of {size} bytes, not whole {ps}-byte pages within \
                      its window's {window_len}"
@@ -3000,11 +2929,10 @@ impl Vm {
                 return Ok(Err(Errno::EINVAL));
             }
             Err(err) => {
-                if let Some(errno) = err.downcast_ref::<Errno>() {
-                    return Ok(Err(*errno));
-                }
-                log::error!("cladefsd: opening cell {:?}'s image as a disk: {err:#}", cell.cell());
-                return Ok(Err(Errno::EIO));
+                return Ok(Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {}", cell.cell()),
+                )));
             }
         };
         #[cfg(target_os = "linux")]

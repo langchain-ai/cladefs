@@ -2385,73 +2385,18 @@ impl Connection {
         if test_hooks::take_fail_dax_attach() {
             return Err(Errno::EIO);
         }
-        if let Some(kind) = open_cell.kind()
-            && kind != bucket_cell::cell::Kind::Disk
-        {
-            log::warn!(
-                "cladefsd: refusing F_DISK DAX attach for cell {} of kind {}",
-                open_cell.cell(),
-                kind.name()
-            );
-            return Err(Errno::EINVAL);
-        }
         let unit = cladefs_core::dax::map_unit();
-        let cell_cap = open_cell.info()?.capacity;
-        let initial_len = (cell_cap.min(window_len) / unit) * unit;
-        let read_only = self.is_read_only();
-        let opened =
-            cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None).and_then(|device| {
-            let blocks = if read_only {
-                block_device::BlockDevice::open_read_only(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?
-            } else {
-                let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?;
-                blocks.set_sparse_denom(8);
-                blocks
-            };
-            let size = blocks.size()?;
-            if size == 0 {
-                if read_only {
-                    return Err(anyhow::Error::new(Errno::EROFS));
-                }
-                anyhow::ensure!(
-                    initial_len > 0,
-                    "disk cell capacity {cell_cap} / window {window_len} smaller than unit {unit}"
-                );
-                let target_cap =
-                    cladefs_core::memory::disk_cell_capacity(initial_len).max(cell_cap);
-                let _growth = open_cell.stage_capacity_growth(target_cap)?;
-                blocks.resize(initial_len)?;
-                blocks.flush_with_capacity(target_cap)?;
-            } else if !read_only {
-                // Validate persisted image size and alignment BEFORE mutating cell quota so a
-                // rejected attach never produces a durable commit (review 473 #2981).
-                if size <= window_len && size.is_multiple_of(unit) {
-                    let target_cap = cladefs_core::memory::disk_cell_capacity(size);
-                    if cell_cap < target_cap && !open_cell.is_public() {
-                        match open_cell.stage_capacity_growth(target_cap) {
-                            Ok(growth) => {
-                                let _growth = growth;
-                                blocks.flush_with_capacity(target_cap)?;
-                            }
-                            Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
-                            Err(errno) => return Err(anyhow::Error::new(errno)),
-                        }
-                    }
-                }
-            }
-            Ok((blocks.size()?, blocks))
-        });
-        let (size, blocks) = match opened {
-            Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(unit) => {
-                (size, blocks)
-            }
-            Ok((size, _)) => {
+        let how = crate::disk_image::Opening {
+            read_only: self.is_read_only(),
+            window: window_len,
+            unit,
+            max_cached_nodes: None,
+        };
+        let opened = cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None)
+            .and_then(|device| crate::disk_image::open(open_cell, device, how));
+        let (blocks, size) = match opened {
+            Ok((blocks, size)) if how.fits(size) => (blocks, size),
+            Ok((_, size)) => {
                 log::warn!(
                     "cladefsd: a DAX disk's image of {size} bytes, not whole {unit}-byte units \
                      within its window's {window_len}"
@@ -2459,14 +2404,10 @@ impl Connection {
                 return Err(Errno::EINVAL);
             }
             Err(err) => {
-                if let Some(errno) = err.downcast_ref::<Errno>() {
-                    return Err(*errno);
-                }
-                log::error!(
-                    "cladefsd: opening cell {:?}'s image as a DAX disk: {err:#}",
-                    open_cell.cell()
-                );
-                return Err(Errno::EIO);
+                return Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {:?}", open_cell.cell()),
+                ));
             }
         };
         *guard = Some(DaxDisk {
