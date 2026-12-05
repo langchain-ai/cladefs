@@ -2558,7 +2558,7 @@ impl<B: Bucket> Fetcher<B> {
             if let Some(flight) = existing_whole {
                 let _guard =
                     HydratingGuard { map: &self.shared.memory.hydrating, key: key.to_owned() };
-                let _ = land(flight).await?;
+                land(flight).await?;
                 if cache.holds_all(key) {
                     return Ok(Hydrated::default());
                 }

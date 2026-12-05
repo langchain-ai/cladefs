@@ -2730,7 +2730,7 @@ impl Cache {
     /// Keeps `bytes`, the stored bytes of part `part` of the object at `key`, on the shard that
     /// holds its tail.
     pub fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
-        let _ = self.keep_part_checked(key, part, bytes)?;
+        self.keep_part_checked(key, part, bytes)?;
         Ok(())
     }
 

@@ -725,7 +725,7 @@ pub async fn delete_host_on(
     path: &Path,
     before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let _ = delete_host_inner(host, path, async |meta| before(meta.cell).await, true).await?;
+    delete_host_inner(host, path, async |meta| before(meta.cell).await, true).await?;
     Ok(())
 }
 

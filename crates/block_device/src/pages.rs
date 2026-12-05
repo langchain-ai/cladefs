@@ -390,7 +390,7 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        let _ = self.load_checked_with(device, places, false, || true).await?;
+        self.load_checked_with(device, places, false, || true).await?;
         Ok(())
     }
 
@@ -402,7 +402,7 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        let _ = self.load_checked_with(device, places, true, || true).await?;
+        self.load_checked_with(device, places, true, || true).await?;
         Ok(())
     }
 

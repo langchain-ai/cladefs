@@ -190,11 +190,19 @@ class SilentFallback(unittest.TestCase):
                     .ok_or_else(|| E::Uncounted)
                     .unwrap_or_default();
                 let n = count().ok().ok_or(E::Uncounted)?.checked_add(1).ok().unwrap_or(0);
+                let _ = task.await?;
+                let _ = flush(); update()?;
+                let n = load().ok().or(Some(0)).ok_or(E::Missing)?;
+                save(load().ok().unwrap_or_default(), id.ok_or(E::NoId)?)?;
+                let n = id.map(|n| usize::try_from(n).ok()).ok_or(E::Missing)?;
+                let n = save(load().ok()).ok_or(E::Missing)?;
             }
             """), [(4, "silent-fallback"), (6, "silent-fallback"), (7, "silent-fallback"),
                    (8, "silent-fallback"), (11, "silent-fallback"), (12, "silent-fallback"),
                    (13, "silent-fallback"), (14, "silent-fallback"), (15, "silent-fallback"),
-                   (16, "silent-fallback"), (18, "silent-fallback"), (21, "silent-fallback")])
+                   (16, "silent-fallback"), (18, "silent-fallback"), (21, "silent-fallback"),
+                   (22, "silent-fallback"), (23, "silent-fallback"), (24, "silent-fallback"),
+                   (25, "silent-fallback"), (26, "silent-fallback"), (27, "silent-fallback")])
 
     def test_one_saying_why_passes_on_its_line_or_over_its_statement(self):
         self.assertEqual(self.matches("""\
@@ -239,10 +247,11 @@ class SilentFallback(unittest.TestCase):
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| E::Corrupt(format!("span of {key}")))?;
                 let len = usize::try_from(n).ok().ok_or(E::Corrupt)?;
-                let _ = loaded(places).await?;
-                let _ =
-                    loaded(places)
-                        .await?;
+                let part = usize::try_from(start)
+                    .ok()
+                    .zip(usize::try_from(end).ok())
+                    .and_then(|(s, e)| bytes.get(s..e))
+                    .ok_or_else(|| E::Corrupt)?;
             }
             """), [])
 
