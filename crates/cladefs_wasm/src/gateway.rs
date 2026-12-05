@@ -719,6 +719,32 @@ pub fn validate_head_transition(
                     ));
                 }
             };
+            // Enforce unique KEK and DEK generations and valid KEK references on head creation
+            // (board 16167, review 652 #4078/#4083).
+            let mut seen_kek_gens = BTreeSet::new();
+            for kek in &next.keks {
+                if !seen_kek_gens.insert(kek.generation) {
+                    return Err(Error::Corrupt("duplicate cell KEK generation in head".into()));
+                }
+            }
+            let mut seen_dek_gens = BTreeSet::new();
+            for dek in &next.deks {
+                if !seen_dek_gens.insert(dek.generation) {
+                    return Err(Error::Corrupt("duplicate cell DEK generation in head".into()));
+                }
+                if !seen_kek_gens.contains(&dek.kek) {
+                    return Err(Error::Corrupt(
+                        "cell DEK references unknown KEK generation".into(),
+                    ));
+                }
+            }
+            for inh in &next.inherited {
+                if !seen_kek_gens.contains(&inh.dek.kek) {
+                    return Err(Error::Corrupt(
+                        "inherited DEK references unknown KEK generation".into(),
+                    ));
+                }
+            }
             let added_keks = next.keks.iter().map(|k| hex_encode(&k.wrapped.0)).collect();
             Ok(HeadTransition {
                 cell: cell.to_string(),
@@ -854,6 +880,14 @@ pub fn validate_head_transition(
             let prev_keks: BTreeSet<&[u8]> =
                 prev.keks.iter().map(|k| k.wrapped.0.as_slice()).collect();
             if !next.shredded {
+                // Require unique KEK generations so a prepended/appended duplicate generation can
+                // never shadow an existing generation-to-KEK mapping (review 652 #4078).
+                let mut seen_kek_gens = BTreeSet::new();
+                for nk in &next.keks {
+                    if !seen_kek_gens.insert(nk.generation) {
+                        return Err(Error::Corrupt("duplicate cell KEK generation in head".into()));
+                    }
+                }
                 for pk in &prev.keks {
                     if !next.keks.iter().any(|nk| nk == pk) {
                         return Err(Error::Corrupt(
@@ -868,9 +902,11 @@ pub fn validate_head_transition(
                         "cannot drop or rewrite existing cell DEKs in head".into(),
                     ));
                 }
-                let mut last_dek_gen = prev.deks.last().map_or(0, |d| d.generation);
+                // Compare against the maximum across ALL previously stored DEKs (not only `.last()`)
+                // so unordered legacy heads cannot accept duplicate generations (review 652 #4083).
+                let mut max_dek_gen = prev.deks.iter().map(|d| d.generation).max().unwrap_or(0);
                 for dek in &next.deks[prev.deks.len()..] {
-                    if dek.generation <= last_dek_gen {
+                    if dek.generation <= max_dek_gen {
                         return Err(Error::Corrupt(
                             "added cell DEK generation must strictly increase".into(),
                         ));
@@ -880,7 +916,7 @@ pub fn validate_head_transition(
                             "added cell DEK references unknown KEK generation".into(),
                         ));
                     }
-                    last_dek_gen = dek.generation;
+                    max_dek_gen = dek.generation;
                 }
                 let initial_keying =
                     prev.deks.is_empty() && prev.inherited.is_empty() && !next.deks.is_empty();

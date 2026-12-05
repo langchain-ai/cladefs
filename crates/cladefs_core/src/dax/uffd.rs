@@ -1977,7 +1977,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// with memory nothing accesses, whose faults userfaultfd reports not, the guest's or this
     /// process's; and no change made to it from now on, as the thread receiving from the daemon
     /// may still make those it sent before it went.
-    pub fn release(&self) {
+    pub fn release(&self) -> bool {
         let mut pages = self.pages.lock().unwrap();
         pages.released = true;
         // cladefs: each page mapping nothing, as a window's pages begin: memory of zeros again,
@@ -2016,6 +2016,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
             }
         }
         self.host.map(self.base, self.size, libc::PROT_NONE, Memory::Anonymous);
+        true
     }
 
     /// What a fault finds of the page at `addr`, which a restriction of the page checks: the

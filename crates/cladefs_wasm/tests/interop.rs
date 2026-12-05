@@ -1034,4 +1034,83 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         .is_err(),
         "abandoning a Forking head must still refuse owner mutation"
     );
+
+    // 9. Review 652 #4078: duplicate KEK generation numbers must be refused on both head creation
+    //    and head updates (even if the original KEK record is also retained).
+    let mut create_dup_kek = prev.clone();
+    create_dup_kek.epoch = 0;
+    create_dup_kek.swaps = 0;
+    create_dup_kek.end = 0;
+    create_dup_kek.runs.clear();
+    create_dup_kek.made = Made::Root;
+    create_dup_kek.inherited.clear();
+    let mut shadow_kek = create_dup_kek.keks[0].clone();
+    shadow_kek.wrapped.0[0] ^= 0x55;
+    create_dup_kek.keks.insert(0, shadow_kek.clone());
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&create_dup_kek))
+            .is_err(),
+        "head creation with duplicate KEK generation must be refused"
+    );
+    let mut update_dup_kek = next_base();
+    update_dup_kek.keks.insert(0, shadow_kek);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&update_dup_kek),
+        )
+        .is_err(),
+        "head update prepending duplicate KEK generation must be refused"
+    );
+
+    // 10. Review 652 #4083: an unordered legacy head with DEK generations `[3, 1]` must reject
+    //     appending generation `3` or `2` and only allow generations strictly greater than `3`.
+    let mut unordered_prev = prev.clone();
+    unordered_prev.deks = vec![
+        Dek { generation: 3, kek: prev.keks[0].generation, wrapped: prev.deks[0].wrapped.clone() },
+        Dek { generation: 1, kek: prev.keks[0].generation, wrapped: prev.deks[0].wrapped.clone() },
+    ];
+    let unordered_prev_raw = encode(&unordered_prev);
+    let mut dup_max_dek = unordered_prev.clone();
+    dup_max_dek.epoch += 1;
+    dup_max_dek.swaps += 1;
+    dup_max_dek.holder = 99;
+    dup_max_dek.token += 1;
+    dup_max_dek.deks.push(Dek {
+        generation: 3,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&unordered_prev_raw),
+            &encode(&dup_max_dek),
+        )
+        .is_err(),
+        "appending generation 3 after [3, 1] must be refused"
+    );
+    let mut ok_after_unordered = unordered_prev.clone();
+    ok_after_unordered.epoch += 1;
+    ok_after_unordered.swaps += 1;
+    ok_after_unordered.holder = 99;
+    ok_after_unordered.token += 1;
+    ok_after_unordered.deks.push(Dek {
+        generation: 4,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&unordered_prev_raw),
+            &encode(&ok_after_unordered),
+        )
+        .is_ok(),
+        "appending generation 4 after [3, 1] must be allowed"
+    );
 }

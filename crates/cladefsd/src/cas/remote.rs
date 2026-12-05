@@ -1392,6 +1392,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         .unwrap_or(RECONCILE_BATCH_PACKS)
         .min(RECONCILE_BATCH_PACKS);
     for (key, pack) in remaining {
+        let q_gen = cas.quarantine_gen();
         let (remote_size, remote_table) = match read_table_stable(cas, &key).await {
             Ok(StableTable::Present { size, table }) => (size, table),
             Ok(StableTable::NotFound) => {
@@ -1435,8 +1436,14 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 );
                 // Record the replacement table's allowed coordinates without blacklisting `key` in
                 // `retired_packs` so stale coordinates cannot be re-learned while the valid
-                // replacement remains discoverable (review 605 #3831, review 620 #3911).
-                cas.replace_pack_entries(&key, &remote_table);
+                // replacement remains discoverable (review 605 #3831, review 620 #3911, review
+                // 652 #4080).
+                if !cas.replace_pack_entries_if_current(&key, &remote_table, q_gen) {
+                    cas.enqueue_reconciled_up_batch(batch);
+                    return Err(format!(
+                        "reconciling recovered uploaded pack {key} superseded by newer pack state"
+                    ));
+                }
                 cas.retire_recovered_up(&key, &pack, false);
                 continue;
             }

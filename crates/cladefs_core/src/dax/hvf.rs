@@ -136,8 +136,9 @@ impl HvfStage {
         }
     }
 
-    /// Lets go of every page, as the cell's connection goes.
-    pub fn release(&self) {
+    /// Lets go of every page, as the cell's connection goes. Returns `true` iff every mapped unit
+    /// was unmapped from the guest (board 16157, review 652 #4076).
+    pub fn release(&self) -> bool {
         match self {
             Self::Window(stage) => stage.release(),
             Self::Ram(stage) => stage.release(),
@@ -1154,12 +1155,12 @@ impl HvfSecondStage {
     /// Lets go of every page: each unmapped from the guest, which reaches nothing in the window
     /// after, as the cell's connection goes. Preserves the host backing (`HostRun` and private
     /// host pages) of any run whose `guest.unmap` fails so a subsequent [`Self::release`] call can
-    /// retry unmapping without violating `GuestMemory`'s safety contract (board 16157, review 620
-    /// #3919).
-    pub fn release(&self) {
+    /// retry unmapping without violating `GuestMemory`'s safety contract. Returns `true` iff every
+    /// mapped unit was unmapped cleanly (board 16157, review 620 #3919, review 652 #4076).
+    pub fn release(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.released {
-            return;
+            return true;
         }
         state.releasing = true;
         let units: Vec<u64> =
@@ -1193,6 +1194,7 @@ impl HvfSecondStage {
         if !any_failed {
             state.released = true;
         }
+        state.released
     }
 
     /// Maps `len` bytes from `phys` at `offset`, returning `Err` instead of panicking on bounds,
@@ -1285,7 +1287,7 @@ impl HvfSecondStage {
         let Ok(mut state) = self.state.lock() else {
             return Err(std::io::Error::other("HVF DAX stage state poisoned"));
         };
-        if state.releasing {
+        if state.released {
             return Ok(());
         }
         // The window maps and unmaps whole host pages: an unmap of some units of one takes its
@@ -1294,6 +1296,17 @@ impl HvfSecondStage {
         // asked end their private copies (board 14436).
         let host_page = page_size();
         let whole = offset - offset % host_page..end.next_multiple_of(host_page).min(self.size);
+        if state.releasing {
+            // Teardown started but some runs failed `guest.unmap` and remain mapped in the guest:
+            // never acknowledge an unmap for a range that still holds a guest mapping (board
+            // 16157, review 652 #4076).
+            if state.units.range(whole).any(|(_, unit)| unit.is_mapped()) {
+                return Err(std::io::Error::other(
+                    "HVF DAX stage release incomplete; guest mapping still retained",
+                ));
+            }
+            return Ok(());
+        }
         let mut gone = Vec::new();
         let mut unmapped_private = Vec::new();
         for (&at, unit) in state.units.range(whole) {
@@ -2276,7 +2289,7 @@ mod tests {
         // `priv_fail` fail and MUST retain their `HostRun` and private page backing.
         guest.fail_unmap_starts.lock().unwrap().extend([named_fail, priv_fail]);
         guest.unmapped.lock().unwrap().clear();
-        stage.release();
+        assert!(!stage.release(), "partial unmap failure must report incomplete release");
 
         assert_eq!(
             guest.unmapped.lock().unwrap().as_slice(),
@@ -2300,11 +2313,21 @@ mod tests {
         }
         assert_eq!(stage.fault(named_fail, Access::Read), Err(Errno::ENOTCONN));
         assert_eq!(stage.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::ENOTCONN));
+        // Review 652 #4076: wire `try_unmap` during incomplete release must NOT acknowledge a
+        // range that still contains a retained guest mapping, while already-unmapped ranges pass.
+        assert!(
+            stage.try_unmap(named_fail, unit, Private::End).is_err(),
+            "try_unmap must not acknowledge a retained guest mapping during incomplete release"
+        );
+        assert!(
+            stage.try_unmap(named_ok, unit, Private::End).is_ok(),
+            "try_unmap of an already-unmapped range may succeed during incomplete release"
+        );
 
         // Clear the unmap faults and retry `release()`: remaining runs unmap and all backing frees.
         guest.fail_unmap_starts.lock().unwrap().clear();
         guest.unmapped.lock().unwrap().clear();
-        stage.release();
+        assert!(stage.release(), "retry after fault clears must report complete release");
 
         assert_eq!(
             guest.unmapped.lock().unwrap().as_slice(),

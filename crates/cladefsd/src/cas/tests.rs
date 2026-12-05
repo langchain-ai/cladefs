@@ -6875,6 +6875,81 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     );
     assert!(!node.cas.is_pack_retired(&key2));
     assert_eq!(node.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+
+    // 3. Review 652 #4079: a per-coordinate payload-corruption retirement (`cas.retire`) MUST NOT
+    //    be cleared by a suffix-only `confirm_reconciled_pack_if_current`.
+    let blob_c = noise(0x4079, 512);
+    let rec_c = format::Record::of(format::sha256(&blob_c), &blob_c, 0);
+    let table_c = Table { entries: vec![(rec_c.sha, rec_c.stored_at(0))] };
+    let key3: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004079.pack"));
+    let remote_c = Remote { key: Arc::clone(&key3), stored: rec_c.stored_at(0) };
+    node.cas.retire(&rec_c.sha, &remote_c);
+    assert!(node.cas.is_retired(&rec_c.sha, &remote_c));
+    let q_corrupt = node.cas.quarantine_gen();
+    assert!(
+        node.cas.confirm_reconciled_pack_if_current(&key3, &table_c.entries, q_corrupt),
+        "suffix confirmation must still complete without stalling"
+    );
+    assert!(
+        node.cas.is_retired(&rec_c.sha, &remote_c),
+        "suffix-only confirmation must preserve per-coordinate payload-corruption retirement"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_c)], false).await.unwrap(),
+        vec![digest(&blob_c)],
+        "corrupt blob_c coordinate must remain missing after suffix confirmation"
+    );
+
+    // 4. Review 652 #4077: a large `RejectAll` replacement pack must let
+    //    `confirm_reconciled_pack_if_current` complete cleanly instead of looping Flush forever,
+    //    while still keeping `RejectAll` restrictions against indexing.
+    let huge_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004077.pack"));
+    let huge_blob = noise(0x4077, 64);
+    let huge_rec = format::Record::of(format::sha256(&huge_blob), &huge_blob, 0);
+    let mut huge_entries = Vec::with_capacity(65_540);
+    huge_entries.push((huge_rec.sha, huge_rec.stored_at(0)));
+    for i in 1u64..65_540 {
+        let mut sha = [0u8; 32];
+        sha[..8].copy_from_slice(&i.to_le_bytes());
+        huge_entries.push((
+            sha,
+            Stored {
+                offset: format::HEADER + i,
+                len: 1,
+                raw_len: 1,
+                encoding: format::Encoding::Raw,
+                crc: 0,
+            },
+        ));
+    }
+    let huge_table = Table { entries: huge_entries };
+    node.cas.replace_pack_entries(&huge_key, &huge_table);
+    assert!(node.cas.is_replaced_reject_all(&huge_key));
+    let q_huge = node.cas.quarantine_gen();
+    assert!(
+        node.cas.confirm_reconciled_pack_if_current(&huge_key, &huge_table.entries[..1], q_huge),
+        "RejectAll pack confirmation must return true so Flush completes"
+    );
+    assert!(node.cas.is_replaced_reject_all(&huge_key));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&huge_blob)], false).await.unwrap(),
+        vec![digest(&huge_blob)],
+        "RejectAll confirmation must not index coordinates into Cas::index"
+    );
+
+    // 5. Review 652 #4080: unverified/manifest replacement (`replace_pack_entries`) must never
+    //    clear an existing whole-pack retirement in `retired_packs`.
+    let retired_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004080.pack"));
+    node.cas.retire_pack(&retired_key);
+    assert!(node.cas.is_pack_retired(&retired_key));
+    node.cas.replace_pack_entries(&retired_key, &table_b);
+    assert!(
+        node.cas.is_pack_retired(&retired_key),
+        "manifest/unconditional replace_pack_entries must not clear whole-pack retirement"
+    );
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
