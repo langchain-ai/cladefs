@@ -485,11 +485,8 @@ async fn try_delete_temp_fork(daemon: &Arc<Daemon>, fork_id: CellId, fork_path: 
 
 async fn retry_pending_fork_deletes(daemon: &Arc<Daemon>) -> usize {
     let pending = {
-        let mut guard = daemon
-            .exports
-            .pending_fork_deletes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard =
+            daemon.exports.pending_fork_deletes.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_empty() {
             return 0;
         }
@@ -524,8 +521,7 @@ async fn start_now(
         return Err(Errno::ENOTSUP.into());
     }
     let (default_listen, max_connections, tls_dir) = daemon.exports.protocol_settings(key.2);
-    let listen_addr =
-        listen_override.filter(|s| !s.is_empty()).unwrap_or(default_listen);
+    let listen_addr = listen_override.filter(|s| !s.is_empty()).unwrap_or(default_listen);
 
     // Prepare temporary runtime directory for private Unix sockets (`vm.sock` + `bridge.sock`).
     let runtime_dir = make_export_dir(key)?;
@@ -718,7 +714,10 @@ mod real {
             Ok(Self { stdout, buf: Vec::new() })
         }
 
-        pub(super) fn read_line_timeout(&mut self, timeout: Duration) -> Result<String, WorkerRpcError> {
+        pub(super) fn read_line_timeout(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<String, WorkerRpcError> {
             let deadline = Instant::now() + timeout;
             let fd = self.stdout.as_raw_fd();
             let mut chunk = [0u8; 4096];
@@ -1172,8 +1171,9 @@ mod real {
             .map_err(|e| WorkerRpcError { errno: errno_of(&e), message: e.to_string() })?;
 
         let resp = stdout.read_line_timeout(timeout)?;
-        let parsed: serde_json::Value = serde_json::from_str(resp.trim())
-            .map_err(|e| WorkerRpcError { errno: Errno::EIO, message: format!("bad worker JSON: {e}") })?;
+        let parsed: serde_json::Value = serde_json::from_str(resp.trim()).map_err(|e| {
+            WorkerRpcError { errno: Errno::EIO, message: format!("bad worker JSON: {e}") }
+        })?;
         if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(());
         }
@@ -1230,9 +1230,8 @@ mod real {
             let conn_admission = Arc::clone(&admission);
             let stop_conn = Arc::clone(&stop_flag);
             // Real host per-connection proxy thread for unkernel TCP bridge, outside the simulation.
-            if let Ok(handle) = std::thread::Builder::new()
-                .name("export-conn".into())
-                .spawn(move || {
+            if let Ok(handle) =
+                std::thread::Builder::new().name("export-conn".into()).spawn(move || {
                     struct ConnGuard(Arc<Mutex<Admission>>, Arc<Counters>);
                     impl Drop for ConnGuard {
                         fn drop(&mut self) {
@@ -1288,7 +1287,13 @@ mod real {
                 conn.set_buffer_limit(Some(256 * 1024));
                 // Complete and authenticate the mTLS handshake within `handshake_timeout` BEFORE
                 // opening the guest bridge socket (review 575 #3690).
-                complete_tls_handshake(&mut tcp, &mut conn, handshake_timeout, counters, stop_flag)?;
+                complete_tls_handshake(
+                    &mut tcp,
+                    &mut conn,
+                    handshake_timeout,
+                    counters,
+                    stop_flag,
+                )?;
                 let unix = UnixStream::connect(bridge_socket)?;
                 unix.set_nonblocking(true)?;
                 proxy_tls(tcp, unix, conn, counters, stop_flag)
@@ -1600,7 +1605,8 @@ mod real {
             if rc == 0 {
                 continue;
             }
-            if !tcp_closed && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            if !tcp_closed
+                && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
             {
                 match conn.read_tls(&mut tcp) {
                     Ok(0) => tcp_closed = true,
@@ -1619,9 +1625,7 @@ mod real {
                                 }
                                 Ok(n) => {
                                     to_unix.extend_from_slice(&scratch[..n]);
-                                    counters
-                                        .bytes_received
-                                        .fetch_add(n as u64, Ordering::Relaxed);
+                                    counters.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                                 Err(e) => return Err(e),
@@ -1686,7 +1690,9 @@ mod real {
         };
 
         let mut roots = rustls::RootCertStore::empty();
-        for cert in CertificateDer::pem_file_iter(&ca_path).map_err(|e| format!("{ca_path:?}: {e}"))? {
+        for cert in
+            CertificateDer::pem_file_iter(&ca_path).map_err(|e| format!("{ca_path:?}: {e}"))?
+        {
             let cert = cert.map_err(|e| format!("{ca_path:?}: {e}"))?;
             roots.add(cert).map_err(|e| format!("CA root: {e}"))?;
         }
@@ -1930,10 +1936,7 @@ mod tests {
     }
 
     #[cfg(not(madsim))]
-    fn mock_9p_config(
-        script: PathBuf,
-        tls_dir: Option<PathBuf>,
-    ) -> Serve9pConfig {
+    fn mock_9p_config(script: PathBuf, tls_dir: Option<PathBuf>) -> Serve9pConfig {
         Serve9pConfig {
             enabled: true,
             listen: Some("127.0.0.1:0".to_owned()),
@@ -2045,7 +2048,10 @@ for line in sys.stdin:
             if active.len() == 1 && active[0].connections == 0 && active[0].errors >= 1 {
                 break;
             }
-            assert!(Instant::now() < deadline, "stalled TLS handshake did not time out: {active:?}");
+            assert!(
+                Instant::now() < deadline,
+                "stalled TLS handshake did not time out: {active:?}"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(

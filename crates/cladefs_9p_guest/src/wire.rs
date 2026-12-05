@@ -433,9 +433,8 @@ pub fn read_frame_interruptible(
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "slice bounds"));
             };
             // SAFETY: `dst` is a valid writable byte slice of length `dst.len()`.
-            let n = unsafe {
-                libc::recv(fd, dst.as_mut_ptr().cast(), dst.len(), libc::MSG_DONTWAIT)
-            };
+            let n =
+                unsafe { libc::recv(fd, dst.as_mut_ptr().cast(), dst.len(), libc::MSG_DONTWAIT) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted
@@ -541,9 +540,8 @@ pub fn write_all_interruptible(
                 "failed to write 9P reply frame",
             ));
         }
-        let n_usize = usize::try_from(n).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "negative write")
-        })?;
+        let n_usize = usize::try_from(n)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "negative write"))?;
         written = written.checked_add(n_usize).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "write overflow")
         })?;

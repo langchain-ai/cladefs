@@ -524,14 +524,19 @@ mod tests {
         let reply = ro_policy.handle_export_upcall(b"* /mnt/cell\n", 1000).unwrap();
         assert_eq!(
             reply,
-            format!("* /mnt/cell 87400 {ro_flags} 65534 65534 0 secinfo 2 1 {ro_flags} 0 {ro_flags}\n")
+            format!(
+                "* /mnt/cell 87400 {ro_flags} 65534 65534 0 secinfo 2 1 {ro_flags} 0 {ro_flags}\n"
+            )
         );
 
         // Paths outside root are strictly negative-cached.
         for forbidden in [b"* /\n".as_slice(), b"* /etc\n", b"* /mnt/cell2\n", b"* /mnt/cell/..\n"]
         {
             let neg = ro_policy.handle_export_upcall(forbidden, 1000).unwrap();
-            assert!(neg.ends_with(" 1060\n"), "expected negative reply for {forbidden:?}, got {neg}");
+            assert!(
+                neg.ends_with(" 1060\n"),
+                "expected negative reply for {forbidden:?}, got {neg}"
+            );
         }
 
         // Timestamp boundary values (0 and u64::MAX) never overflow or exceed i64::MAX.

@@ -361,7 +361,9 @@ pub(super) async fn prepare_on(
 /// Has `daemon` serve the hosts sharing its bucket, at `address` (`CLADEFSD_PEER_ADDRESS`),
 /// on `listening`, bound there (or, under madsim, its address on the simulated network), and its
 /// cells' fetchers ask them, `peers` at first (`CLADEFSD_PEERS`), for the parts they own: before
-/// any cell opens. It needs the host's part cache, which keeps what it serves.
+/// any cell opens. It needs the host's part cache, which keeps what it serves. Under madsim only
+/// its tests call it; the simulation's hosts start through [`prepare_on`].
+#[cfg_attr(all(madsim, not(test)), allow(dead_code))]
 pub(super) async fn start_on(
     daemon: &Arc<Daemon>,
     address: &str,

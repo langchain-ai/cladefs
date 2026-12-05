@@ -84,7 +84,8 @@ pub(crate) struct Mounted {
 
 /// Bytes read from a mounted disk [`Source`], carrying an optional daemon in-flight memory
 /// reservation (`crate::memory::InFlight`) until the buffer is copied to the kernel and dropped
-/// (board 15944).
+/// (board 15944). Only ublk reads a mounted disk (Linux, outside madsim).
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
 pub(crate) struct ReadData {
     // Field drop order matters: free `bytes` before `_reservation` releases the in-flight budget
     // so waking readers observe the buffer already freed.
@@ -118,11 +119,13 @@ impl std::fmt::Debug for ReadData {
 
 /// RAII reservation against the daemon's shared `InFlight` byte budget (board 15944). Released
 /// automatically on read completion, error, or cancellation.
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
 struct InFlightGuard {
     budget: Arc<crate::memory::InFlight>,
     bytes: u64,
 }
 
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
 impl InFlightGuard {
     async fn take(budget: Arc<crate::memory::InFlight>, bytes: u64) -> Self {
         if bytes > 0 {
@@ -142,8 +145,10 @@ impl Drop for InFlightGuard {
 /// number of sectors ([`SECTOR`]).
 pub(crate) trait Source: Send + Sync + 'static {
     /// Its bytes.
+    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
     fn size(&self) -> u64;
     /// The `len` bytes at `offset`, within its size, read: exactly `len` of them.
+    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
     fn read(
         self: Arc<Self>,
         offset: u64,
@@ -618,6 +623,7 @@ pub(crate) fn count(daemon: &Daemon) -> usize {
 }
 
 /// A version's disk image, read through its kept cell: what a mounted disk's device reads.
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
 struct VersionImage {
     /// Its block device, over the version's cell, read-only: dropped before the version.
     blocks: Arc<BlockDevice>,
@@ -642,6 +648,7 @@ impl Source for VersionImage {
     }
 }
 
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
 impl VersionImage {
     /// The `len` bytes at `offset`: the whole blocks around them read, each run of them from its
     /// extent, all at once, holes and what is past the image's end as zeros.

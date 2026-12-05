@@ -55,6 +55,9 @@ local_cell = { workspace = true, features = ["testing"] }
 object_store.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+# Paused time in the tests (tokio::test(start_paused), time::advance), which a build of this crate
+# alone, as the Shuttle and loom builds are, has from nothing else.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

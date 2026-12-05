@@ -1779,21 +1779,20 @@ impl Cladefsd for Control {
         &self,
         _: Request<List9pExportsRequest>,
     ) -> Result<Response<List9pExportsResponse>, Status> {
-        let exports =
-            crate::export::list(&self.daemon, crate::export::Protocol::NineP).into_iter().map(
-                |e| Export9p {
-                    tenant: e.key.0.tenant,
-                    cell: e.key.0.id,
-                    version: e.key.1,
-                    address: e.address,
-                    read_only: e.read_only,
-                    tls: e.tls,
-                    connections: e.connections,
-                    bytes_sent: e.bytes_sent,
-                    bytes_received: e.bytes_received,
-                    errors: e.errors,
-                },
-            );
+        let exports = crate::export::list(&self.daemon, crate::export::Protocol::NineP)
+            .into_iter()
+            .map(|e| Export9p {
+                tenant: e.key.0.tenant,
+                cell: e.key.0.id,
+                version: e.key.1,
+                address: e.address,
+                read_only: e.read_only,
+                tls: e.tls,
+                connections: e.connections,
+                bytes_sent: e.bytes_sent,
+                bytes_received: e.bytes_received,
+                errors: e.errors,
+            });
         Ok(Response::new(List9pExportsResponse { exports: exports.collect() }))
     }
 
@@ -1839,20 +1838,19 @@ impl Cladefsd for Control {
         &self,
         _: Request<ListNfsExportsRequest>,
     ) -> Result<Response<ListNfsExportsResponse>, Status> {
-        let exports =
-            crate::export::list(&self.daemon, crate::export::Protocol::Nfs4).into_iter().map(|e| {
-                ExportNfs {
-                    tenant: e.key.0.tenant,
-                    cell: e.key.0.id,
-                    version: e.key.1,
-                    address: e.address,
-                    read_only: e.read_only,
-                    tls: e.tls,
-                    connections: e.connections,
-                    bytes_sent: e.bytes_sent,
-                    bytes_received: e.bytes_received,
-                    errors: e.errors,
-                }
+        let exports = crate::export::list(&self.daemon, crate::export::Protocol::Nfs4)
+            .into_iter()
+            .map(|e| ExportNfs {
+                tenant: e.key.0.tenant,
+                cell: e.key.0.id,
+                version: e.key.1,
+                address: e.address,
+                read_only: e.read_only,
+                tls: e.tls,
+                connections: e.connections,
+                bytes_sent: e.bytes_sent,
+                bytes_received: e.bytes_received,
+                errors: e.errors,
             });
         Ok(Response::new(ListNfsExportsResponse { exports: exports.collect() }))
     }

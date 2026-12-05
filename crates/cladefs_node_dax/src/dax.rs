@@ -3817,8 +3817,8 @@ mod tests {
                 }],
             )
             .unwrap();
-        // SAFETY: Host page 0 remains mapped RW after private remap preservation.
         assert_eq!(
+            // SAFETY: Host page 0 remains mapped RW after private remap preservation.
             unsafe { *aligned_mem.add(phys_base as usize) },
             0,
             "STAGE_REMAP(Keep) must not resurrect discarded bytes over private zeroed slice"
@@ -3903,8 +3903,8 @@ mod tests {
         }
         .unwrap();
         assert_eq!(att.state_table[att.disk_to_pfn(hp2)].load(Ordering::Acquire), 1);
-        // SAFETY: Host page 2 is mapped RW; Phase 3 must have wiped the stale pre-discard byte.
         assert_eq!(
+            // SAFETY: Host page 2 is mapped RW; Phase 3 must have wiped the stale pre-discard byte.
             unsafe { *aligned_mem.add(phys_base as usize + hp2 as usize) },
             0,
             "Phase 3 must re-zero stale bytes after a mid-quiesce clean read refault"
@@ -3921,8 +3921,8 @@ mod tests {
                 }],
             )
             .unwrap();
-        // SAFETY: Host page 2 stays mapped RW and private.
         assert_eq!(
+            // SAFETY: Host page 2 stays mapped RW and private.
             unsafe { *aligned_mem.add(phys_base as usize + hp2 as usize) },
             0,
             "STAGE_REMAP(Keep) after mid-quiesce read refault must not restore discarded bytes"

@@ -8351,11 +8351,9 @@ pub(super) mod target {
                     'static,
                     object_store::Result<object_store::path::Path>,
                 > {
-                    let prev = self.fail_remaining.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |n| n.checked_sub(1),
-                    );
+                    let prev =
+                        self.fail_remaining
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
                     if prev.is_ok() {
                         return Box::pin(futures::stream::once(async {
                             Err(object_store::Error::Generic {

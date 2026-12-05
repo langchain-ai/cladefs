@@ -48,7 +48,8 @@ fn main() {
                 listen = Some(Listen::Vsock(port));
             }
             "--unix" => {
-                let path = args.next().map(PathBuf::from).unwrap_or_else(|| usage("missing --unix PATH"));
+                let path =
+                    args.next().map(PathBuf::from).unwrap_or_else(|| usage("missing --unix PATH"));
                 listen = Some(Listen::Unix(path));
             }
             "--tcp" => {
@@ -97,7 +98,11 @@ fn main() {
             let _ = std::fs::remove_file(&path);
             match UnixListener::bind(&path) {
                 Ok(l) => {
-                    eprintln!("cladefs-9pd: ready unix:{} root={}", path.display(), root_path.display());
+                    eprintln!(
+                        "cladefs-9pd: ready unix:{} root={}",
+                        path.display(),
+                        root_path.display()
+                    );
                     OwnedFd::from(l)
                 }
                 Err(err) => {

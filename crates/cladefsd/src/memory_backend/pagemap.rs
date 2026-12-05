@@ -431,6 +431,10 @@ fn push_run(runs: &mut Vec<Range<u64>>, start: u64, end: u64) {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "a list of one page run is a list of runs, as the code under test takes"
+)]
 mod tests {
     use super::*;
     use std::io::Write as _;

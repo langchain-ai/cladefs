@@ -7,6 +7,11 @@
 //! reserved, a userfaultfd made, each entry mapped inaccessible, registered, then opened, every
 //! map answered.
 
+#![allow(
+    clippy::single_range_in_vec_init,
+    reason = "a list of one page run is a list of runs, as the code under test takes"
+)]
+
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
 use crate::server::{default_tenant, serve};
 use cladefs_core::Errno;
@@ -1885,8 +1890,8 @@ fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
 
     // Make page 2 unreadable so `keep_private_pages` writes page 0 into `self.blocks` and then
     // fails with EFAULT on page 2.
-    // SAFETY: `vmm`'s own guest memory mapping.
     assert_eq!(
+        // SAFETY: `vmm`'s own guest memory mapping.
         unsafe {
             libc::mprotect(vmm.addr(2 * ps) as *mut libc::c_void, ps as usize, libc::PROT_NONE)
         },
@@ -1897,8 +1902,8 @@ fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
 
     // Restore page 2 permissions and discard page 0's private copy so live guest memory at page 0
     // reverts to the clean shared image (`image[..ps]`).
-    // SAFETY: `vmm`'s own guest memory mapping.
     assert_eq!(
+        // SAFETY: `vmm`'s own guest memory mapping.
         unsafe {
             libc::mprotect(
                 vmm.addr(2 * ps) as *mut libc::c_void,
@@ -1908,8 +1913,8 @@ fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
         },
         0
     );
-    // SAFETY: Discards private COW page 0 so it re-faults clean image bytes.
     assert_eq!(
+        // SAFETY: Discards private COW page 0 so it re-faults clean image bytes.
         unsafe {
             libc::madvise(vmm.addr(0) as *mut libc::c_void, ps as usize, libc::MADV_DONTNEED)
         },
@@ -2620,9 +2625,9 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     // NOT remap the whole node over our guest write.
     let guest_write = vec![0xCCu8; ps as usize];
     vmm.store(target, &guest_write);
-    // SAFETY: Discards sibling page `target + ps` inside the same materialized node so reading it
-    // triggers a fresh UFFD fault handled by `Vm::fault`.
     assert_eq!(
+        // SAFETY: Discards sibling page `target + ps` inside the same materialized node so reading it
+        // triggers a fresh UFFD fault handled by `Vm::fault`.
         unsafe {
             libc::madvise(
                 vmm.addr(target + ps) as *mut libc::c_void,

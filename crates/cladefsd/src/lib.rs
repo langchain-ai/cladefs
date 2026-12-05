@@ -114,6 +114,7 @@ pub mod drain;
 #[cfg(not(madsim))]
 pub mod embedded;
 pub mod events;
+mod export;
 pub mod governor;
 mod grants;
 mod grpc;
@@ -132,7 +133,6 @@ pub mod memory_backend;
 pub mod metrics;
 pub mod migration;
 mod mounted;
-mod export;
 pub mod otel;
 pub mod peers;
 mod pool;
@@ -234,7 +234,9 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 
 /// A daemon-owned Unix socket listener paired with its exclusive `.{name}.lock` file lock
 /// (board 5227 / TASK-727, review 494 #3100/#3101, review 495 #3112/#3113/#3114, board 15892).
-/// Field order guarantees `listener` is closed before `_lock` releases `flock`.
+/// Field order guarantees `listener` is closed before `_lock` releases `flock`. Made by
+/// [`bind_daemon_socket`] alone, outside madsim.
+#[cfg_attr(madsim, allow(dead_code))]
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
     pub _lock: std::fs::File,

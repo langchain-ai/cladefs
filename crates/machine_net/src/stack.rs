@@ -1309,7 +1309,6 @@ mod tests {
     use crate::fuzz::{FakeHost, frames};
     use crate::{EgressPolicy, HostPattern, Hosts, NetworkConfig, Ports};
 
-    #[derive(Default)]
     struct RealStreams;
 
     impl HostNet for RealStreams {
@@ -1657,7 +1656,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let p = EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port);
         let mut g = Guest::new();
-        let mut s = Stack::new(policy(p), RealStreams::default(), 1, Options::default(), g.now);
+        let mut s = Stack::new(policy(p), RealStreams, 1, Options::default(), g.now);
         s.guest_frame(arp_request());
         s.poll(g.tick());
         s.take_frame();
@@ -1741,7 +1740,7 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let p = EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port);
             let mut g = Guest::new();
-            let mut s = Stack::new(policy(p), RealStreams::default(), 1, Options::default(), g.now);
+            let mut s = Stack::new(policy(p), RealStreams, 1, Options::default(), g.now);
             s.guest_frame(arp_request());
             s.guest_frame(syn(40000, GATEWAY_ADDR, port));
             s.poll(g.tick());
@@ -2089,13 +2088,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = policy(EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port));
-        let mut s = Stack::new(
-            shared.clone(),
-            RealStreams::default(),
-            1,
-            Options::default(),
-            Instant::from_millis(0),
-        );
+        let mut s =
+            Stack::new(shared.clone(), RealStreams, 1, Options::default(), Instant::from_millis(0));
         s.guest_frame(arp_request());
         s.poll(Instant::from_millis(1));
         s.take_frame();
@@ -2187,8 +2181,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let shared = policy(EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port));
         let mut g = Guest::new();
-        let mut s =
-            Stack::new(shared.clone(), RealStreams::default(), 1, Options::default(), g.now);
+        let mut s = Stack::new(shared.clone(), RealStreams, 1, Options::default(), g.now);
         s.guest_frame(arp_request());
         s.poll(g.tick());
         s.take_frame();

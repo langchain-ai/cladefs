@@ -76,13 +76,17 @@ pub fn ensure_nfsd_mounted(nfsd_proc_dir: &Path) -> io::Result<()> {
     let fstype = CString::new("nfsd")
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     // SAFETY: valid NUL-terminated C strings passed to `mount(2)`.
-    let rc = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) };
+    let rc =
+        unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) };
     if rc != 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EBUSY) {
             return Err(io::Error::new(
                 err.kind(),
-                format!("mount nfsd at {} failed (is CONFIG_NFSD enabled?): {err}", nfsd_proc_dir.display()),
+                format!(
+                    "mount nfsd at {} failed (is CONFIG_NFSD enabled?): {err}",
+                    nfsd_proc_dir.display()
+                ),
             ));
         }
     }
@@ -303,7 +307,11 @@ impl RpcChannel {
     }
 }
 
-fn seed_all(channels: &mut [RpcChannel; 3], policy: &ExportPolicy, now_secs: u64) -> io::Result<()> {
+fn seed_all(
+    channels: &mut [RpcChannel; 3],
+    policy: &ExportPolicy,
+    now_secs: u64,
+) -> io::Result<()> {
     // Order matters: `auth.unix.ip` registers the `*` domain that `nfsd.fh` and `nfsd.export`
     // look up via `auth_domain_find`.
     for line in policy.seed_ip_lines(now_secs) {
@@ -347,9 +355,8 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
     // recovery entries already exist before deciding whether to lift the NFSv4 grace period.
     let v4recovery_dir = Path::new("/var/lib/nfs/v4recovery");
     let _ = fs::create_dir_all(v4recovery_dir);
-    let has_prior_clients = fs::read_dir(v4recovery_dir)
-        .ok()
-        .is_some_and(|mut entries| entries.next().is_some());
+    let has_prior_clients =
+        fs::read_dir(v4recovery_dir).ok().is_some_and(|mut entries| entries.next().is_some());
 
     // Ensure a clean starting state before changing versions/ports (best-effort on cold boot).
     let _ = write_proc_file(&cfg.nfsd_proc_dir.join("threads"), "0\n");

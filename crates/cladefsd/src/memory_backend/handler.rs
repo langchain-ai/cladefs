@@ -14131,6 +14131,10 @@ impl TestVm {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "a list of one page run is a list of runs, as the code under test takes"
+)]
 mod commit_worker_tests {
     use super::*;
     use std::thread::ThreadId;

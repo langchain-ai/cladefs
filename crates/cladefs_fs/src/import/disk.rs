@@ -3473,11 +3473,8 @@ mod tests {
                 let c_swapped =
                     std::ffi::CString::new(swapped.as_os_str().as_encoded_bytes()).unwrap();
                 // SAFETY: `c_swapped` is a valid NUL-terminated path string.
-                assert_eq!(
-                    unsafe { libc::mkfifo(c_swapped.as_ptr(), 0o600) },
-                    0,
-                    "mkfifo swapped failed"
-                );
+                let made = unsafe { libc::mkfifo(c_swapped.as_ptr(), 0o600) };
+                assert_eq!(made, 0, "mkfifo swapped failed");
 
                 let mut tar_out = Vec::new();
                 let mut io_buf = vec![0u8; 4096];
@@ -4251,34 +4248,30 @@ mod tests {
                     // SAFETY: Dedicated one-shot verification thread enters a private mount ns.
                     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
                     // SAFETY: Private mount propagation in our new mount namespace.
-                    assert_eq!(
-                        unsafe {
-                            libc::mount(
-                                std::ptr::null(),
-                                c"/".as_ptr(),
-                                std::ptr::null(),
-                                libc::MS_REC | libc::MS_PRIVATE,
-                                std::ptr::null(),
-                            )
-                        },
-                        0
-                    );
+                    let privatized = unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            c"/".as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REC | libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        )
+                    };
+                    assert_eq!(privatized, 0);
                     let ctl = open_loop_control().unwrap();
                     let loop_dev = LoopDevice::attach(&ctl, &img_path).unwrap();
                     // SAFETY: Mounts the freshly verified XFS image read-only in our private ns.
+                    let mounted = unsafe {
+                        libc::mount(
+                            loop_dev.path_cstr.as_ptr(),
+                            verify_cstr.as_ptr(),
+                            c"xfs".as_ptr(),
+                            libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+                            c"nouuid".as_ptr().cast(),
+                        )
+                    };
                     assert_eq!(
-                        unsafe {
-                            libc::mount(
-                                loop_dev.path_cstr.as_ptr(),
-                                verify_cstr.as_ptr(),
-                                c"xfs".as_ptr(),
-                                libc::MS_RDONLY
-                                    | libc::MS_NODEV
-                                    | libc::MS_NOSUID
-                                    | libc::MS_NOEXEC,
-                                c"nouuid".as_ptr().cast(),
-                            )
-                        },
+                        mounted,
                         0,
                         "mount verify failed: {}",
                         std::io::Error::last_os_error()

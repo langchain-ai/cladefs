@@ -608,18 +608,17 @@ impl Env {
 /// Extracts a POSIX errno name (e.g. `"EBUSY"`, `"ENOENT"`) from an `anyhow::Error` chain so JS
 /// callers receive a typed `err.code` (`review 575 #3705`).
 fn error_errno_code(err: &anyhow::Error) -> Option<&'static str> {
-    err.chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<cladefs_core::Errno>()
-                .copied()
-                .or_else(|| {
-                    cause
-                        .downcast_ref::<cladefs_core::error::Error>()
-                        .and_then(cladefs_core::error::Error::errno)
-                })
-                .and_then(cladefs_core::Errno::name)
-        })
+    err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<cladefs_core::Errno>()
+            .copied()
+            .or_else(|| {
+                cause
+                    .downcast_ref::<cladefs_core::error::Error>()
+                    .and_then(cladefs_core::error::Error::errno)
+            })
+            .and_then(cladefs_core::Errno::name)
+    })
 }
 
 /// Executes a fallible N-API callback body, converting `Err` or panics into JS exceptions.

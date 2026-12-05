@@ -32,15 +32,15 @@
 use crate::wire::{
     self, Cursor, HEADER_SIZE, MAX_MSIZE, MAX_WELEM, MIN_MSIZE, P9_DOTL_ACCMODE, P9_DOTL_APPEND,
     P9_DOTL_AT_REMOVEDIR, P9_DOTL_CREAT, P9_DOTL_DIRECTORY, P9_DOTL_EXCL, P9_DOTL_KNOWN_OPEN_FLAGS,
-    P9_DOTL_RDONLY, P9_DOTL_RDWR, P9_DOTL_TRUNC, P9_DOTL_WRONLY,
-    P9_SETATTR_ATIME, P9_SETATTR_ATIME_SET, P9_SETATTR_GID, P9_SETATTR_MODE, P9_SETATTR_MTIME,
-    P9_SETATTR_MTIME_SET, P9_SETATTR_SIZE, P9_SETATTR_UID, P9_STATS_BASIC, QTDIR, QTFILE,
-    QTSYMLINK, Qid, RATTACH, RCLUNK, RFLUSH, RFSYNC, RGETATTR, RLCREATE, RLINK, RLOPEN, RMKDIR,
-    RREAD, RREADDIR, RREADLINK, RREMOVE, RRENAME, RRENAMEAT, RSETATTR, RSTATFS, RSYMLINK,
-    RUNLINKAT, RVERSION, RWALK, RWRITE, RXATTRCREATE, RXATTRWALK, TATTACH, TAUTH, TCLUNK, TFLUSH,
-    TFSYNC, TGETATTR, TGETLOCK, TLCREATE, TLINK, TLOCK, TLOPEN, TMKDIR, TMKNOD, TREAD, TREADDIR,
-    TREADLINK, TREMOVE, TRENAME, TRENAMEAT, TSETATTR, TSTATFS, TSYMLINK, TUNLINKAT, TVERSION,
-    TWALK, TWRITE, TXATTRCREATE, TXATTRWALK, V9FS_MAGIC, VERSION_9P2000_L, WireError, Writer,
+    P9_DOTL_RDONLY, P9_DOTL_RDWR, P9_DOTL_TRUNC, P9_DOTL_WRONLY, P9_SETATTR_ATIME,
+    P9_SETATTR_ATIME_SET, P9_SETATTR_GID, P9_SETATTR_MODE, P9_SETATTR_MTIME, P9_SETATTR_MTIME_SET,
+    P9_SETATTR_SIZE, P9_SETATTR_UID, P9_STATS_BASIC, QTDIR, QTFILE, QTSYMLINK, Qid, RATTACH,
+    RCLUNK, RFLUSH, RFSYNC, RGETATTR, RLCREATE, RLINK, RLOPEN, RMKDIR, RREAD, RREADDIR, RREADLINK,
+    RREMOVE, RRENAME, RRENAMEAT, RSETATTR, RSTATFS, RSYMLINK, RUNLINKAT, RVERSION, RWALK, RWRITE,
+    RXATTRCREATE, RXATTRWALK, TATTACH, TAUTH, TCLUNK, TFLUSH, TFSYNC, TGETATTR, TGETLOCK, TLCREATE,
+    TLINK, TLOCK, TLOPEN, TMKDIR, TMKNOD, TREAD, TREADDIR, TREADLINK, TREMOVE, TRENAME, TRENAMEAT,
+    TSETATTR, TSTATFS, TSYMLINK, TUNLINKAT, TVERSION, TWALK, TWRITE, TXATTRCREATE, TXATTRWALK,
+    V9FS_MAGIC, VERSION_9P2000_L, WireError, Writer,
 };
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
@@ -274,7 +274,8 @@ impl<'a> Session<'a> {
         self.msize = client_msize.min(max_allowed);
         // `Tversion` resets the session and clunks all existing fids.
         self.clear_all_fids();
-        let chosen = if version.starts_with(VERSION_9P2000_L) { VERSION_9P2000_L } else { "unknown" };
+        let chosen =
+            if version.starts_with(VERSION_9P2000_L) { VERSION_9P2000_L } else { "unknown" };
         let mut w = Writer::with_capacity(4 + 2 + chosen.len());
         w.write_u32(self.msize);
         w.write_str(chosen).map_err(|e| e.0)?;
@@ -657,9 +658,8 @@ impl<'a> Session<'a> {
             (self.msize as usize).saturating_sub(HEADER_SIZE + 2).min(MAX_SYMLINK_BYTES);
         let mut buf = vec![0u8; max_target.saturating_add(1)];
         // SAFETY: Linux `readlinkat(fd, "", buf, len)` reads the symlink target of an `O_PATH` fd.
-        let n = unsafe {
-            libc::readlinkat(path_fd, c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len())
-        };
+        let n =
+            unsafe { libc::readlinkat(path_fd, c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             return Err(last_errno());
         }
@@ -892,8 +892,7 @@ impl<'a> Session<'a> {
                 break;
             }
             // SAFETY: `d_name` is NUL-terminated.
-            let name_bytes =
-                unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+            let name_bytes = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
             let entry_len = 13 + 8 + 1 + 2 + name_bytes.len();
             if payload.len().saturating_add(entry_len) > limit {
                 unsafe { libc::closedir(dirp) };
@@ -953,7 +952,8 @@ impl<'a> Session<'a> {
                 let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL as u32)?;
                 let mut buf = vec![0u8; count];
                 // SAFETY: `buf` is valid for `count` bytes.
-                let n = unsafe { libc::pread(open.as_raw_fd(), buf.as_mut_ptr().cast(), count, off) };
+                let n =
+                    unsafe { libc::pread(open.as_raw_fd(), buf.as_mut_ptr().cast(), count, off) };
                 if n < 0 {
                     return Err(last_errno());
                 }
@@ -1557,7 +1557,8 @@ pub fn serve_listener(
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         reap_finished(&mut workers);
-        let mut pfd = libc::pollfd { fd: listener_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut pfd =
+            libc::pollfd { fd: listener_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` is a valid single-element array.
         let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
         if ready < 0 {
@@ -1581,8 +1582,10 @@ pub fn serve_listener(
         };
         if client_fd < 0 {
             let err = std::io::Error::last_os_error();
-            if matches!(err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
-            {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
                 continue;
             }
             continue;
@@ -1591,9 +1594,8 @@ pub fn serve_listener(
         let file = unsafe { std::fs::File::from_raw_fd(client_fd) };
         let root = Arc::clone(&root);
         let stop_conn = Arc::clone(&stop);
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("cladefs-9p-conn".into())
-            .spawn(move || {
+        if let Ok(handle) =
+            std::thread::Builder::new().name("cladefs-9p-conn".into()).spawn(move || {
                 let _ = serve_stream_file(&root, file, &stop_conn);
             })
         {
@@ -1701,9 +1703,8 @@ fn is_symlink(st: &libc::stat) -> bool {
 }
 
 fn verify_same_inode(parent_fd: RawFd, name: &[u8], expected: &libc::stat) -> Result<(), u32> {
-    let child = open_child_opath(parent_fd, name).map_err(|e| {
-        if e == libc::ENOENT as u32 { libc::ESTALE as u32 } else { e }
-    })?;
+    let child = open_child_opath(parent_fd, name)
+        .map_err(|e| if e == libc::ENOENT as u32 { libc::ESTALE as u32 } else { e })?;
     let actual = fstat_fd(child.as_raw_fd())?;
     if actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino {
         return Err(libc::ESTALE as u32);
@@ -1799,7 +1800,8 @@ fn reopen_opath(path_fd: RawFd, flags: libc::c_int) -> Result<OwnedFd, u32> {
     // Note: never pass `O_NOFOLLOW` here because `/proc/self/fd/<fd>` is a magic symlink; symlink
     // and type checks are enforced against `fstat(path_fd)` before calling `reopen_opath` (`#3701`).
     // SAFETY: `proc_path` is NUL-terminated.
-    let fd = unsafe { libc::open(proc_path.as_ptr(), (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC) };
+    let fd =
+        unsafe { libc::open(proc_path.as_ptr(), (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(last_errno());
     }
@@ -1832,7 +1834,13 @@ fn p9_flags_to_linux(flags: u32, dir: bool) -> libc::c_int {
 /// Checks POSIX access permissions for attached client `uid` against `st` (`#3706`).
 /// `uid == 0` has root access; non-root callers are checked against owner bits if `st.st_uid == uid`
 /// or other bits otherwise.
-fn check_access(uid: u32, st: &libc::stat, need_r: bool, need_w: bool, need_x: bool) -> Result<(), u32> {
+fn check_access(
+    uid: u32,
+    st: &libc::stat,
+    need_r: bool,
+    need_w: bool,
+    need_x: bool,
+) -> Result<(), u32> {
     if uid == 0 {
         return Ok(());
     }
@@ -2115,8 +2123,8 @@ mod tests {
         std::fs::write(tmp.path().join("ok.txt"), b"hello").unwrap();
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("esc")).unwrap();
 
-        let root = ExportRoot::open(tmp.path(), Config { read_only: true, ..Default::default() })
-            .unwrap();
+        let root =
+            ExportRoot::open(tmp.path(), Config { read_only: true, ..Default::default() }).unwrap();
         let mut s = Session::new(&root);
 
         let rep = s.handle_frame(&req(TATTACH, 1, |w| {

@@ -931,7 +931,7 @@ fn probe_kvm_cpuid() -> Result<BTreeMap<(u32, u32), KvmCpuidEntry>, Status> {
             let nent = usize::try_from(buf[0]).unwrap_or(0).min(cap);
             let mut map = BTreeMap::new();
             for chunk in
-                buf[HEADER_WORDS..HEADER_WORDS + nent * ENTRY_WORDS].chunks_exact(ENTRY_WORDS)
+                buf[HEADER_WORDS..HEADER_WORDS + nent * ENTRY_WORDS].as_chunks::<ENTRY_WORDS>().0
             {
                 let leaf = chunk[0];
                 let subleaf = chunk[1];

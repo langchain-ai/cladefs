@@ -355,8 +355,8 @@ mod tests {
         let file = unsafe { File::from_raw_fd(fd) };
         let mut api = Api { api: 0xaa, features: 0, ioctls: 0 };
         let request = ioc(IOC_READ_WRITE, 0x3f, size_of::<Api>());
-        // SAFETY: UFFDIO_API with its argument.
         assert_eq!(
+            // SAFETY: UFFDIO_API with its argument.
             unsafe { libc::ioctl(file.as_raw_fd(), request as _, &mut api) },
             0,
             "UFFDIO_API: {}",

@@ -1856,12 +1856,8 @@ mod cli {
                     println!("{} {mode} {transport}", exported.address);
                 }
                 Self::Stop9p { target: cell, version, force } => {
-                    let request = Stop9pRequest {
-                        tenant: cell.tenant,
-                        cell: cell.id,
-                        version,
-                        force,
-                    };
+                    let request =
+                        Stop9pRequest { tenant: cell.tenant, cell: cell.id, version, force };
                     call!(
                         format!("stopping 9P export of cell {cell} (version {version:x})"),
                         stop9p,
@@ -1869,11 +1865,8 @@ mod cli {
                     );
                 }
                 Self::List9p { json } => {
-                    let listed = call!(
-                        "listing active 9P exports",
-                        list9p_exports,
-                        List9pExportsRequest {}
-                    );
+                    let listed =
+                        call!("listing active 9P exports", list9p_exports, List9pExportsRequest {});
                     if json {
                         let rows: Vec<_> = listed
                             .exports
@@ -1930,12 +1923,8 @@ mod cli {
                     println!("{} {mode} {transport}", exported.address);
                 }
                 Self::StopNfs { target: cell, version, force } => {
-                    let request = StopNfsRequest {
-                        tenant: cell.tenant,
-                        cell: cell.id,
-                        version,
-                        force,
-                    };
+                    let request =
+                        StopNfsRequest { tenant: cell.tenant, cell: cell.id, version, force };
                     call!(
                         format!("stopping NFSv4 export of cell {cell} (version {version:x})"),
                         stop_nfs,
@@ -2219,10 +2208,8 @@ mod cli {
             match arg {
                 "--ro" | "--read-only" => read_only = true,
                 "--listen" => {
-                    listen_addr = iter
-                        .next()
-                        .with_context(|| "--listen takes HOST:PORT")?
-                        .to_string();
+                    listen_addr =
+                        iter.next().with_context(|| "--listen takes HOST:PORT")?.to_string();
                 }
                 other if other.starts_with("--") => bail!(usage()),
                 other => pos.push(other),
@@ -2267,9 +2254,8 @@ mod cli {
             match arg {
                 "--ro" | "--read-only" => read_only = true,
                 "--tls-dir" => {
-                    tls_dir = Some(PathBuf::from(
-                        iter.next().with_context(|| "--tls-dir takes a path")?,
-                    ));
+                    tls_dir =
+                        Some(PathBuf::from(iter.next().with_context(|| "--tls-dir takes a path")?));
                 }
                 "--server-name" => {
                     server_name = Some(
@@ -2320,14 +2306,13 @@ mod cli {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::time::Duration;
 
-            let sock_addr: SocketAddr = addr
-                .parse()
-                .with_context(|| format!("invalid 9P server address {addr:?} (expected IP:PORT)"))?;
+            let sock_addr: SocketAddr = addr.parse().with_context(|| {
+                format!("invalid 9P server address {addr:?} (expected IP:PORT)")
+            })?;
             // Mount tenant-controlled remote filesystems with `nodev,nosuid` by default
             // (review 575 #3687).
-            let flags = libc::MS_NODEV
-                | libc::MS_NOSUID
-                | if read_only { libc::MS_RDONLY } else { 0 };
+            let flags =
+                libc::MS_NODEV | libc::MS_NOSUID | if read_only { libc::MS_RDONLY } else { 0 };
             // Avoid `cache=loose` on shared live RW exports so concurrent mounts observe coherent
             // updates; use `cache=loose` only for immutable/RO mounts, and `access=user` to match
             // `cladefs-9pd`'s per-`n_uname` credential policy (review 575 #3703, #3706).
@@ -2425,7 +2410,9 @@ mod cli {
                 // (review 575 #3688).
                 cancel.store(true, Ordering::Release);
                 if let Err(join_err) = proxy.join() {
-                    log::debug!("cladefsctl: mount-9p proxy thread ended on mount error: {join_err:?}");
+                    log::debug!(
+                        "cladefsctl: mount-9p proxy thread ended on mount error: {join_err:?}"
+                    );
                 }
                 return Err(err).with_context(|| {
                     format!("mounting 9P mTLS export {addr} on {}", mountpoint.display())
@@ -2448,10 +2435,8 @@ mod cli {
             match arg {
                 "--ro" | "--read-only" => read_only = true,
                 "--listen" => {
-                    listen_addr = iter
-                        .next()
-                        .with_context(|| "--listen takes HOST:PORT")?
-                        .to_string();
+                    listen_addr =
+                        iter.next().with_context(|| "--listen takes HOST:PORT")?.to_string();
                 }
                 other if other.starts_with("--") => bail!(usage()),
                 other => pos.push(other),
@@ -2504,9 +2489,8 @@ mod cli {
                     );
                 }
                 "--tls-dir" => {
-                    tls_dir = Some(PathBuf::from(
-                        iter.next().with_context(|| "--tls-dir takes a path")?,
-                    ));
+                    tls_dir =
+                        Some(PathBuf::from(iter.next().with_context(|| "--tls-dir takes a path")?));
                 }
                 "--server-name" => {
                     server_name = Some(
@@ -2624,7 +2608,8 @@ mod cli {
                 break;
             }
 
-            let can_read_local = !local_eof && to_tls_off == to_tls.len() && !tls_conn.wants_write();
+            let can_read_local =
+                !local_eof && to_tls_off == to_tls.len() && !tls_conn.wants_write();
             let mut pfds = [
                 libc::pollfd {
                     fd: remote.as_raw_fd(),
@@ -2663,9 +2648,9 @@ mod cli {
                 match tls_conn.read_tls(&mut remote) {
                     Ok(0) => remote_closed = true,
                     Ok(_) => {
-                        let io_state = tls_conn.process_new_packets().map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                        })?;
+                        let io_state = tls_conn
+                            .process_new_packets()
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                         loop {
                             match tls_conn.reader().read(&mut scratch) {
                                 Ok(0) => {
@@ -2782,9 +2767,9 @@ mod cli {
 
             const MAX_MOUNT_NFS_PROXY_CONNS: usize = 64;
 
-            let sock_addr: SocketAddr = addr
-                .parse()
-                .with_context(|| format!("invalid NFS server address {addr:?} (expected IP:PORT)"))?;
+            let sock_addr: SocketAddr = addr.parse().with_context(|| {
+                format!("invalid NFS server address {addr:?} (expected IP:PORT)")
+            })?;
 
             let nfs_vers = match vers {
                 Some("4" | "4.0") => "4.0",
@@ -2815,12 +2800,12 @@ mod cli {
                 }
             };
 
-            let invoke_mount = |host_ip: IpAddr, port: u16, require_resvport: bool| -> anyhow::Result<()> {
-                let host = if host_ip.is_ipv6() {
-                    format!("[{host_ip}]")
-                } else {
-                    host_ip.to_string()
-                };
+            let invoke_mount = |host_ip: IpAddr,
+                                port: u16,
+                                require_resvport: bool|
+             -> anyhow::Result<()> {
+                let host =
+                    if host_ip.is_ipv6() { format!("[{host_ip}]") } else { host_ip.to_string() };
                 let ro_opt = if read_only { ",ro" } else { "" };
                 let resvport_opt = if require_resvport { ",resvport" } else { "" };
                 #[cfg(target_os = "linux")]
@@ -2848,9 +2833,7 @@ mod cli {
                     std::process::Command::new("mount_nfs")
                         .args([
                             "-o",
-                            &format!(
-                                "vers=4,tcp,port={port},nodev,nosuid{resvport_opt}{ro_opt}"
-                            ),
+                            &format!("vers=4,tcp,port={port},nodev,nosuid{resvport_opt}{ro_opt}"),
                             &format!("{host}:/"),
                         ])
                         .arg(mountpoint)

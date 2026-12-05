@@ -811,8 +811,7 @@ impl CellClient {
                 .client
                 .request(&Request::LiveSince { since: cursor, limit: crate::wire::MAX_LIVE_SINCE })
                 .await?;
-            let page =
-                decode_live_since_page(&reply.payload, cursor, crate::wire::MAX_LIVE_SINCE)?;
+            let page = decode_live_since_page(&reply.payload, cursor, crate::wire::MAX_LIVE_SINCE)?;
             let page_len = page.len();
             let last = page.last().copied();
             out.extend(page.into_iter().map(|sequence| ExtentId::new(cell, sequence)));

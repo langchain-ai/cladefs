@@ -9,9 +9,7 @@
 mod common;
 
 use cladefs::Errno;
-use cladefs::cladefsd::control::proto::{
-    ListNfsExportsRequest, ServeNfsRequest, StopNfsRequest,
-};
+use cladefs::cladefsd::control::proto::{ListNfsExportsRequest, ServeNfsRequest, StopNfsRequest};
 use common::daemon::Daemon;
 
 fn failure(status: tonic::Status) -> (tonic::Code, Errno) {
