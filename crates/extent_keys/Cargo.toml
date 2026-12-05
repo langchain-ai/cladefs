@@ -17,6 +17,9 @@ aws-lc-rs = { workspace = true, optional = true }
 # cladefs: aws-lc's EVP interface, which aws-lc-rs builds on already, for AES-256-GCM's tag of
 # associated data given a piece at a time (`Aead::tag`, board 10553), which aws-lc-rs takes whole.
 aws-lc-sys = { workspace = true, optional = true }
+# cladefs: pure-Rust SHA-256 and CSPRNG for `pure-crypto` wasm32 builds (board 15939).
+getrandom = { version = "0.4.3", features = ["wasm_js"], optional = true }
+sha2 = { workspace = true, optional = true }
 # cladefs: atexit(3), which stops random draws as the process exits (src/random.rs, TASK-650).
 formats.workspace = true
 fprint.workspace = true
@@ -74,7 +77,17 @@ workspace = true
 [features]
 # cladefs: `default-features = false` exposes only pure data types and constants (`KeyId`, `Salt`,
 # `Wrapped`, `Secret`, `xts::SECTOR`) for keyless wasm32 builds without aws-lc or OS/HTTP deps.
+# `pure-crypto` enables pure-Rust AES-256-GCM/GMAC, AES-256-KW, AES-256-XTS, HMAC/HKDF-SHA256,
+# and BucketKms formats for wasm32 browser clients and Cloudflare Workers (board 15939).
 default = ["crypto"]
+pure-crypto = [
+    "dep:aes",
+    "dep:getrandom",
+    "dep:sha2",
+    "dep:storage_xts",
+    "dep:zerocopy",
+    "dep:zeroize",
+]
 crypto = [
     "dep:cladefs_config",
     "dep:node_local",
@@ -91,6 +104,7 @@ crypto = [
     "dep:object_store",
     "dep:reqwest",
     "dep:serde_json",
+    "dep:sha2",
     "dep:storage_xts",
     "dep:tokio",
     "dep:url",

@@ -20,20 +20,24 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKe
 use aws_lc_rs::key_wrap::{AES_256, KeyEncryptionKey, KeyWrap};
 #[cfg(feature = "crypto")]
 use aws_lc_rs::{hkdf, hmac};
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+const NONCE_LEN: usize = 12;
 use fprint::TypeFingerprint;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use zeroize::Zeroize;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub use zeroize::Zeroizing;
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub mod kms;
-#[cfg(feature = "crypto")]
+#[cfg(any(all(feature = "pure-crypto", not(feature = "crypto")), all(test, feature = "crypto"),))]
+mod pure_crypto;
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub mod random;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub mod xts;
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
 pub mod xts {
     /// The bytes of a sector: kept in keyless builds for frame alignment checks.
     pub const SECTOR: usize = 4096;
@@ -66,16 +70,16 @@ pub struct Unauthentic(pub &'static str);
 /// A secret key of [`KEY_LEN`] bytes: zeroed when dropped, never printed, never serialized, and not
 /// [`Clone`], so that each copy is one someone made on purpose. What leaves memory is a key
 /// [`Wrapped`] by another, or by a KMS.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub struct Secret(Box<[u8; KEY_LEN]>);
 
 /// Uninhabited placeholder for [`Secret`] in keyless builds (`default-features = false`): no key
 /// can ever be constructed or held, while trait signatures such as `extent_frame::Keys` stay
 /// identical.
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
 pub struct Secret(std::convert::Infallible);
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
 impl Secret {
     /// Unreachable: no `Secret` can ever be constructed in keyless builds.
     pub fn absurd(&self) -> ! {
@@ -83,7 +87,7 @@ impl Secret {
     }
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 impl Secret {
     /// A new key, from the system's random generator.
     pub fn random() -> Self {
@@ -105,35 +109,58 @@ impl Secret {
     /// The key HKDF-SHA256 derives from it, `salt` and `info`: a subkey, one per salt and info,
     /// that tells nothing of it nor of its other subkeys.
     pub fn derive(&self, salt: &Salt, info: &[&[u8]]) -> Secret {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt.0).extract(&self.0[..]);
-        let mut key = Box::new([0; KEY_LEN]);
-        prk.expand(info, hkdf::HKDF_SHA256)
-            .and_then(|okm| okm.fill(&mut key[..]))
-            .expect("HKDF-SHA256 expands to its hash's length");
-        Self(key)
+        #[cfg(feature = "crypto")]
+        {
+            let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt.0).extract(&self.0[..]);
+            let mut key = Box::new([0; KEY_LEN]);
+            prk.expand(info, hkdf::HKDF_SHA256)
+                .and_then(|okm| okm.fill(&mut key[..]))
+                .expect("HKDF-SHA256 expands to its hash's length");
+            Self(key)
+        }
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            let okm = pure_crypto::hkdf_sha256(&salt.0, &*self.0, info);
+            Self(Box::new(okm))
+        }
     }
 
     /// `key`, wrapped by this one with AES-KW (RFC 3394), which authenticates it.
     pub fn wrap(&self, key: &Secret) -> Wrapped {
-        let mut out = [0; WRAPPED_LEN];
-        let kek = KeyEncryptionKey::new(&AES_256, &self.0[..]).expect("a 256-bit AES-KW key");
-        let wrapped = kek.wrap(&key.0[..], &mut out).expect("AES-KW wraps a 256-bit key");
-        Wrapped(wrapped.to_vec())
+        #[cfg(feature = "crypto")]
+        {
+            let mut out = [0; WRAPPED_LEN];
+            let kek = KeyEncryptionKey::new(&AES_256, &self.0[..]).expect("a 256-bit AES-KW key");
+            let wrapped = kek.wrap(&key.0[..], &mut out).expect("AES-KW wraps a 256-bit key");
+            Wrapped(wrapped.to_vec())
+        }
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            Wrapped(pure_crypto::aes_kw_wrap(&self.0, &key.0).to_vec())
+        }
     }
 
     /// The key `wrapped` holds, if this one wrapped it. What was unwrapped into is a [`Secret`]
     /// from the start, zeroed however it is refused (board 8589).
     pub fn unwrap(&self, wrapped: &Wrapped) -> Result<Secret, Unauthentic> {
-        let mut key = Self(Box::new([0; KEY_LEN]));
-        let kek = KeyEncryptionKey::new(&AES_256, &self.0[..]).expect("a 256-bit AES-KW key");
-        let len = kek
-            .unwrap(&wrapped.0, &mut key.0[..])
-            .map_err(|_| Unauthentic("a wrapped key, by its integrity check"))?
-            .len();
-        if len != KEY_LEN {
-            return Err(Unauthentic("a wrapped key, of the wrong length"));
+        #[cfg(feature = "crypto")]
+        {
+            let mut key = Self(Box::new([0; KEY_LEN]));
+            let kek = KeyEncryptionKey::new(&AES_256, &self.0[..]).expect("a 256-bit AES-KW key");
+            let len = kek
+                .unwrap(&wrapped.0, &mut key.0[..])
+                .map_err(|_| Unauthentic("a wrapped key, by its integrity check"))?
+                .len();
+            if len != KEY_LEN {
+                return Err(Unauthentic("a wrapped key, of the wrong length"));
+            }
+            Ok(key)
         }
-        Ok(key)
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            let unwrapped = pure_crypto::aes_kw_unwrap(&self.0, &wrapped.0)?;
+            Ok(Self(Box::new(unwrapped)))
+        }
     }
 
     /// The HMAC-SHA256 of `bytes` under it.
@@ -148,16 +175,35 @@ impl Secret {
 
     /// The HMAC-SHA256 under it of `pieces`, one after another.
     pub fn mac_of(&self, pieces: &[&[u8]]) -> [u8; MAC_LEN] {
-        let mut context = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]));
-        pieces.iter().for_each(|piece| context.update(piece));
-        context.sign().as_ref().try_into().expect("HMAC-SHA256 is 32 bytes")
+        #[cfg(feature = "crypto")]
+        {
+            let mut context =
+                hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]));
+            pieces.iter().for_each(|piece| context.update(piece));
+            context.sign().as_ref().try_into().expect("HMAC-SHA256 is 32 bytes")
+        }
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            pure_crypto::hmac_sha256(&*self.0, pieces)
+        }
     }
 
     /// Checks `mac` is the HMAC-SHA256 of `pieces` under it ([`Secret::mac_of`]), in constant
     /// time.
     pub fn verify_of(&self, pieces: &[&[u8]], mac: &[u8; MAC_LEN]) -> Result<(), Unauthentic> {
-        aws_lc_rs::constant_time::verify_slices_are_equal(&self.mac_of(pieces), mac)
-            .map_err(|_| Unauthentic("bytes, by their MAC"))
+        #[cfg(feature = "crypto")]
+        {
+            aws_lc_rs::constant_time::verify_slices_are_equal(&self.mac_of(pieces), mac)
+                .map_err(|_| Unauthentic("bytes, by their MAC"))
+        }
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            if pure_crypto::ct_eq(&self.mac_of(pieces), mac) {
+                Ok(())
+            } else {
+                Err(Unauthentic("bytes, by their MAC"))
+            }
+        }
     }
 
     /// cladefs: the HMAC-SHA256 under it of `pieces`, one after another, truncated to its first
@@ -171,12 +217,23 @@ impl Secret {
 
     /// cladefs: checks `tag` is the tag of `pieces` under it ([`Secret::tag`]), in constant time.
     pub fn verify_tag(&self, pieces: &[&[u8]], tag: &[u8; TAG_LEN]) -> Result<(), Unauthentic> {
-        aws_lc_rs::constant_time::verify_slices_are_equal(&self.tag(pieces), tag)
-            .map_err(|_| Unauthentic("bytes, by their tag"))
+        #[cfg(feature = "crypto")]
+        {
+            aws_lc_rs::constant_time::verify_slices_are_equal(&self.tag(pieces), tag)
+                .map_err(|_| Unauthentic("bytes, by their tag"))
+        }
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        {
+            if pure_crypto::ct_eq(&self.tag(pieces), tag) {
+                Ok(())
+            } else {
+                Err(Unauthentic("bytes, by their tag"))
+            }
+        }
     }
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 impl Drop for Secret {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -193,7 +250,7 @@ impl std::fmt::Debug for Secret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Salt(pub [u8; SALT_LEN]);
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 impl Salt {
     /// A new salt, from the system's random generator.
     pub fn random() -> Self {
@@ -213,6 +270,47 @@ pub struct Wrapped(pub Vec<u8>);
 pub struct KeyId {
     pub cell: u64,
     pub generation: u32,
+}
+
+/// AES-256-GCM under one key, which seals with nonces its user makes unique for it: a subkey's
+/// parts' indices, as each object has a subkey of its own.
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+pub struct Aead {
+    inner: pure_crypto::PureAead,
+}
+
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+impl Aead {
+    pub fn new(key: &Secret) -> Self {
+        Self { inner: pure_crypto::PureAead::new(key.expose()) }
+    }
+
+    pub fn seal(&self, nonce: u64, aad: &[u8], in_out: &mut [u8]) -> [u8; TAG_LEN] {
+        self.inner.seal(&nonce_bytes(nonce), aad, in_out)
+    }
+
+    pub fn open(
+        &self,
+        nonce: u64,
+        aad: &[u8],
+        in_out: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), Unauthentic> {
+        self.inner.open(&nonce_bytes(nonce), aad, in_out, tag)
+    }
+
+    pub fn tag(&self, nonce: u64, pieces: &[&[u8]]) -> [u8; TAG_LEN] {
+        self.inner.tag(&nonce_bytes(nonce), pieces)
+    }
+
+    pub fn verify_tag(
+        &self,
+        nonce: u64,
+        pieces: &[&[u8]],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), Unauthentic> {
+        self.inner.verify_tag(&nonce_bytes(nonce), pieces, tag)
+    }
 }
 
 /// AES-256-GCM under one key, which seals with nonces its user makes unique for it: a subkey's
@@ -333,7 +431,7 @@ impl Aead {
 }
 
 /// The 96-bit nonce of `nonce`: zeros, then `nonce` big-endian.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 fn nonce_bytes(nonce: u64) -> [u8; NONCE_LEN] {
     let mut bytes = [0; NONCE_LEN];
     bytes[NONCE_LEN - 8..].copy_from_slice(&nonce.to_be_bytes());
@@ -482,5 +580,65 @@ mod tests {
         let mut flipped = tag;
         flipped[0] ^= 0x80;
         assert_eq!(aead.verify_tag(9, &[b"a part's bytes"], &flipped), refused);
+    }
+
+    /// Cross-verifies `pure_crypto` (used on `wasm32` browser/Worker builds) byte-for-byte
+    /// against `aws-lc-rs` across HMAC, HKDF, AES-256-KW, AES-256-GCM, and streaming GMAC
+    /// (board 15939).
+    #[test]
+    fn pure_crypto_matches_aws_lc_byte_for_byte() {
+        let k1 = key(0x11);
+        let k2 = key(0x22);
+        let salt = Salt([0x33; SALT_LEN]);
+
+        // HKDF-SHA256 & HMAC-SHA256
+        assert_eq!(
+            pure_crypto::hkdf_sha256(&salt.0, k1.expose(), &[b"part", b"segments/1/0"]),
+            *k1.derive(&salt, &[b"part", b"segments/1/0"]).expose()
+        );
+        assert_eq!(
+            pure_crypto::hmac_sha256(k1.expose(), &[b"footer-", b"bytes"]),
+            k1.mac_of(&[b"footer-", b"bytes"])
+        );
+
+        // AES-256-KW
+        let wrapped_native = k1.wrap(&k2);
+        let wrapped_pure = pure_crypto::aes_kw_wrap(k1.expose(), k2.expose());
+        assert_eq!(wrapped_pure.as_slice(), wrapped_native.0.as_slice());
+        assert_eq!(pure_crypto::aes_kw_unwrap(k1.expose(), &wrapped_native.0), Ok(*k2.expose()));
+        let mut tampered = wrapped_pure;
+        tampered[12] ^= 0x01;
+        assert!(pure_crypto::aes_kw_unwrap(k1.expose(), &tampered).is_err());
+
+        // AES-256-GCM seal/open + streaming GMAC across boundary sizes and edge nonces
+        let native_aead = Aead::new(&k1);
+        let pure_aead = pure_crypto::PureAead::new(k1.expose());
+        let data: Vec<u8> = (0..(1 << 20) + 41).map(|i: usize| (i * 37 + i / 251) as u8).collect();
+        for nonce in [0u64, 1, 7, u64::MAX - 1, u64::MAX] {
+            let iv = nonce_bytes(nonce);
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 63, 64, 4096, 65537] {
+                let aad = &data[..len.min(37)];
+                let mut native_ct = data[..len].to_vec();
+                let mut pure_ct = data[..len].to_vec();
+                let native_tag = native_aead.seal(nonce, aad, &mut native_ct);
+                let pure_tag = pure_aead.seal(&iv, aad, &mut pure_ct);
+                assert_eq!(pure_ct, native_ct, "ciphertext mismatch nonce={nonce} len={len}");
+                assert_eq!(pure_tag, native_tag, "tag mismatch nonce={nonce} len={len}");
+                pure_aead.open(&iv, aad, &mut pure_ct, &native_tag).unwrap();
+                assert_eq!(pure_ct, &data[..len]);
+
+                let mut bad_tag = native_tag;
+                bad_tag[15] ^= 0x01;
+                let mut check_ct = native_ct.clone();
+                assert!(pure_aead.open(&iv, aad, &mut check_ct, &bad_tag).is_err());
+            }
+            // Streaming GMAC across 1 MiB + 41 bytes split at awkward boundaries
+            let full = &data[..];
+            let pieces: [&[u8]; 4] = [&full[..1], &full[1..17], &full[17..65539], &full[65539..]];
+            let native_gmac = native_aead.tag(nonce, &pieces);
+            let pure_gmac = pure_aead.tag(&iv, &pieces);
+            assert_eq!(pure_gmac, native_gmac, "GMAC mismatch nonce={nonce}");
+            assert!(pure_aead.verify_tag(&iv, &pieces, &native_gmac).is_ok());
+        }
     }
 }

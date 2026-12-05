@@ -72,14 +72,14 @@ pub mod table;
 pub use extent_keys::xts::SECTOR;
 pub use extent_keys::{KeyId, Salt, Secret};
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use extent_keys::Aead;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use extent_keys::xts::Xts;
 use extent_keys::{MAC_LEN, SALT_LEN, TAG_LEN};
 use std::collections::HashMap;
 use std::ops::Range;
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use std::sync::Arc;
 
 /// Each this many bytes of an object's data, the last fewer, is a part, stored on its own, with
@@ -427,21 +427,21 @@ pub enum Keyed {
 }
 
 /// What HKDF derives an object's subkey that encrypts its parts with, as its info.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 const PARTS_INFO: &[u8] = b"cladefs frame parts";
 
 /// What HKDF derives an object's subkey that authenticates its footer and table with, as its info.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 const MAC_INFO: &[u8] = b"cladefs frame mac";
 
 /// cladefs: what HKDF derives a raw file's XTS subkeys with, as their info's first piece
 /// ([`Xts::derive`], TASK-411.5): an object of the file's sectors' parts' too (TASK-411.23).
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 const RAW_FILE_INFO: &[u8] = b"cladefs raw file";
 
 /// cladefs: what HKDF derives the subkey that tags the parts of an object of a raw file's sectors
 /// with, as its info (TASK-411.23).
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 const RAW_PART_TAG_INFO: &[u8] = b"cladefs raw part tag";
 
 /// cladefs: an object's subkeys, derived from its DEK and its salt (TASK-411.2): one that encrypts
@@ -451,7 +451,7 @@ const RAW_PART_TAG_INFO: &[u8] = b"cladefs raw part tag";
 /// that pack an object's parts ([`PartPacker::pack`]) and by its readers. cladefs: of an object of
 /// a raw file's sectors, the raw file's own, from the salt drawn for it, which encrypts the file as
 /// it is written and tags its parts as it is framed in place ([`ObjectKey::sectors`], TASK-411.23).
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub struct ObjectKey {
     id: KeyId,
     salt: Salt,
@@ -463,7 +463,7 @@ pub struct ObjectKey {
 }
 
 /// cladefs: what an object's parts are encrypted, tagged or encrypted under, as it is keyed.
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 enum PartKey {
     /// AES-256-GCM: its parts encrypted, or tagged alone (TASK-411.2, TASK-411.3).
     Aead(Aead),
@@ -472,7 +472,7 @@ enum PartKey {
     Sectors { xts: Box<Xts>, tag: Secret },
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 impl ObjectKey {
     fn new(dek: &Secret, id: KeyId, salt: Salt, keyed: Keyed) -> Self {
         let parts = match keyed {
@@ -634,7 +634,7 @@ impl ObjectKey {
     }
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 impl std::fmt::Debug for ObjectKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("ObjectKey");
@@ -646,7 +646,7 @@ impl std::fmt::Debug for ObjectKey {
 #[derive(Clone, Debug)]
 enum Opening {
     /// It is encrypted, or authenticated, under a key the reader holds: its subkeys.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
     Open(Arc<ObjectKey>),
     /// It is encrypted under a key the reader doesn't hold: its parts are checked, not opened.
     Locked(KeyId),
@@ -661,11 +661,11 @@ impl Opening {
     /// is authenticated under a key the reader doesn't hold, and the reader holds its objects
     /// encrypted (TASK-411.3).
     fn of(encryption: Encryption, keys: &dyn Keys) -> Result<Self, Error> {
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
         let opened = |dek: &Secret, key: KeyId, salt: Salt, keyed: Keyed| {
             Self::Open(Arc::new(ObjectKey::new(dek, key, salt, keyed)))
         };
-        #[cfg(not(feature = "crypto"))]
+        #[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
         let opened =
             |dek: &Secret, _key: KeyId, _salt: Salt, _keyed: Keyed| -> Self { dek.absurd() };
         Ok(match encryption {
@@ -694,7 +694,7 @@ impl Opening {
     }
 
     /// The object's subkeys, if the reader holds them.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
     fn key(&self) -> Option<&ObjectKey> {
         match self {
             Self::Open(key) => Some(key),
@@ -707,7 +707,7 @@ impl Opening {
 impl PartialEq for Opening {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            #[cfg(feature = "crypto")]
+            #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
             (Self::Open(one), Self::Open(other)) => {
                 (one.id, one.salt, one.keyed) == (other.id, other.salt, other.keyed)
             }
@@ -729,7 +729,7 @@ pub enum Encoding {
 
 impl Encoding {
     /// Its byte in a table's entry.
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
     fn byte(self) -> u8 {
         match self {
             Self::Raw => 0,
@@ -881,7 +881,7 @@ impl Part {
     pub fn check_open(&self) -> Result<(), Error> {
         match &self.opening {
             Opening::Locked(key) => Err(Error::NoKey(*key)),
-            #[cfg(feature = "crypto")]
+            #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
             Opening::Open(_) => Ok(()),
             Opening::Unchecked(_) => Ok(()),
         }
@@ -892,14 +892,14 @@ impl Part {
     /// (TASK-411.3); checks them against its tag and decrypts them, if a raw file's sectors
     /// (TASK-411.23). Authenticated under a key its reader doesn't hold, as they are.
     fn open_in_place(&self, bytes: &mut [u8]) -> Result<(), Error> {
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
         let (index, encoding) = (self.index, self.stored.encoding);
-        #[cfg(not(feature = "crypto"))]
+        #[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
         let _ = bytes;
         match &self.opening {
             Opening::Unchecked(_) => Ok(()),
             Opening::Locked(key) => Err(Error::NoKey(*key)),
-            #[cfg(feature = "crypto")]
+            #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
             Opening::Open(key) => Ok(match key.keyed {
                 Keyed::Encrypted => key.open_part(index, encoding, self.len(), bytes, &self.tag),
                 Keyed::Authenticated => {
@@ -914,11 +914,11 @@ impl Part {
     /// cryptographic authentication tag (AEAD/GMAC/sectors) when opening or verifying it (review
     /// 473 #2982).
     pub fn is_keyed_open(&self) -> bool {
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
         {
             matches!(self.opening, Opening::Open(_))
         }
-        #[cfg(not(feature = "crypto"))]
+        #[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
         {
             false
         }
@@ -942,11 +942,11 @@ impl Part {
     /// Like [`Part::verify_stored`], assuming the caller already verified `stored` with
     /// [`Stored::check`] (board 2530 / TASK-567).
     pub fn verify_stored_checked(&self, stored: &[u8]) -> Result<(), Error> {
-        #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
+        #[cfg_attr(not(any(feature = "crypto", feature = "pure-crypto")), allow(unused_variables))]
         let checked = self.stored.slice(stored)?;
         match &self.opening {
             Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
-            #[cfg(feature = "crypto")]
+            #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
             Opening::Open(key) => match key.keyed {
                 Keyed::Authenticated => {
                     key.check_part(
@@ -1011,7 +1011,7 @@ impl Part {
         match (&self.opening, self.stored.encoding) {
             (Opening::Unchecked(_), encoding) => decode(encoding, checked, out)?,
             // cladefs: checked where it is, then unpacked (TASK-411.3).
-            #[cfg(feature = "crypto")]
+            #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
             (Opening::Open(key), encoding) if key.keyed == Keyed::Authenticated => {
                 key.check_part(self.index, encoding, self.len(), checked, &self.tag)?;
                 decode(encoding, checked, out)?;
@@ -1042,11 +1042,12 @@ impl Part {
     }
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 mod packing {
     use super::*;
 
     /// A part, packed: compressed, or raw if compressing does not shrink it.
+    #[cfg(feature = "crypto")]
     fn pack_part(data: &[u8], compressor: &mut zstd::bulk::Compressor<'_>) -> Option<Vec<u8>> {
         // Room for no more than the raw part: compressing what will not fit fails.
         let mut packed = Vec::with_capacity(data.len().saturating_sub(1));
@@ -1149,17 +1150,26 @@ mod packing {
     /// data read on one thread first (TASK-336).
     pub struct PartPacker {
         /// Compression level this packer's compressor was built for.
+        #[cfg(feature = "crypto")]
         level: i32,
         /// None at level 0, which stores parts raw.
+        #[cfg(feature = "crypto")]
         compressor: Option<zstd::bulk::Compressor<'static>>,
     }
 
     impl Default for PartPacker {
         fn default() -> Self {
-            let lvl = level();
-            let compressor = (lvl != 0)
-                .then(|| zstd::bulk::Compressor::new(lvl).expect("zstd makes a compressor"));
-            Self { level: lvl, compressor }
+            #[cfg(feature = "crypto")]
+            {
+                let lvl = level();
+                let compressor = (lvl != 0)
+                    .then(|| zstd::bulk::Compressor::new(lvl).expect("zstd makes a compressor"));
+                Self { level: lvl, compressor }
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                Self {}
+            }
         }
     }
 
@@ -1170,6 +1180,7 @@ mod packing {
 
         /// Rebuilds the cached zstd compressor if this node's configured zstd level changed
         /// (review 424 #2646: pooled packers must track per-node compression settings).
+        #[cfg(feature = "crypto")]
         fn sync_level(&mut self) {
             let target = level();
             if self.level != target {
@@ -1214,21 +1225,36 @@ mod packing {
 
         /// How `part` is stored, and its bytes compressed, if compressing shrinks it.
         fn compressed(&mut self, part: &[u8]) -> (Encoding, Option<Vec<u8>>) {
-            self.sync_level();
-            let compressed =
-                self.compressor.as_mut().and_then(|compressor| pack_part(part, compressor));
-            let encoding = if compressed.is_some() { Encoding::Zstd } else { Encoding::Raw };
-            (encoding, compressed)
+            #[cfg(feature = "crypto")]
+            {
+                self.sync_level();
+                let compressed =
+                    self.compressor.as_mut().and_then(|compressor| pack_part(part, compressor));
+                let encoding = if compressed.is_some() { Encoding::Zstd } else { Encoding::Raw };
+                (encoding, compressed)
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                let _ = part;
+                (Encoding::Raw, None)
+            }
         }
 
         /// cladefs: the bytes `part`, a part of an object's data, or a piece of one, is stored in:
         /// compressed, or raw if that is no smaller. What a cell samples a segment's parts by, to tell
         /// whether compressing them is worth writing it again (TASK-310). Encryption adds no byte.
         pub fn packed_len(&mut self, part: &[u8]) -> u64 {
-            self.sync_level();
-            let compressor = self.compressor.as_mut();
-            let packed = compressor.and_then(|compressor| pack_part(part, compressor));
-            packed.map_or(part.len(), |packed| packed.len()) as u64
+            #[cfg(feature = "crypto")]
+            {
+                self.sync_level();
+                let compressor = self.compressor.as_mut();
+                let packed = compressor.and_then(|compressor| pack_part(part, compressor));
+                packed.map_or(part.len(), |packed| packed.len()) as u64
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                part.len() as u64
+            }
         }
     }
 
@@ -1509,7 +1535,7 @@ mod packing {
     }
 }
 
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub use packing::{
     PackedPart, Packer, PartPacker, RawPart, framed, framed_keyed, packed_len, restamp,
 };
@@ -1686,11 +1712,11 @@ impl Frame {
         if bytes.len() as u64 != self.footer_len || crc(bytes) != self.footer_crc {
             return Err(corrupt("footer, by its CRC"));
         }
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
         if let Some(key) = opening.key() {
             key.mac.verify(bytes, &self.footer_mac).map_err(|_| corrupt("footer, by its MAC"))?;
         }
-        #[cfg(not(feature = "crypto"))]
+        #[cfg(not(any(feature = "crypto", feature = "pure-crypto")))]
         let _ = opening;
         Ok(bytes)
     }
@@ -1817,7 +1843,7 @@ impl Parts {
         #[allow(unused_variables)]
         let (stored, tags, table) = frame.stored_in(suffix)?;
         let opening = Opening::of(frame.encryption, keys)?;
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
         if let Some(key) = opening.key() {
             let trailer =
                 suffix.len().checked_sub(TRAILER as usize).ok_or_else(|| corrupt("trailer"))?;

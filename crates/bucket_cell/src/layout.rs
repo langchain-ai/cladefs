@@ -1871,31 +1871,31 @@ pub use extent_frame::{Frame, PART, TRAILER, crc};
 
 /// How a writer encrypts what it frames: under its cell's DEK, the newest, and which it is
 /// ([`crate::keys::Ring::encrypting`], TASK-411.3). Nothing is framed in the clear (TASK-411.28).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub type EncryptionKey<'a> = (&'a extent_frame::Secret, extent_frame::KeyId);
 
 /// cladefs: borrowed or owned encryption key accepted by framing helpers so revocable `Ring`s can
 /// hand out owned `Arc<Secret>` keys without breaking borrowed callers (TASK-637, board 2704).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub trait KeyArg {
     fn as_key(&self) -> EncryptionKey<'_>;
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl KeyArg for (&extent_frame::Secret, extent_frame::KeyId) {
     fn as_key(&self) -> EncryptionKey<'_> {
         (self.0, self.1)
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl KeyArg for (std::sync::Arc<extent_frame::Secret>, extent_frame::KeyId) {
     fn as_key(&self) -> EncryptionKey<'_> {
         (&self.0, self.1)
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl KeyArg for &(std::sync::Arc<extent_frame::Secret>, extent_frame::KeyId) {
     fn as_key(&self) -> EncryptionKey<'_> {
         (&self.0, self.1)
@@ -1905,7 +1905,7 @@ impl KeyArg for &(std::sync::Arc<extent_frame::Secret>, extent_frame::KeyId) {
 /// The bytes of an object of `data` and `footer`, framed (`extent_frame`): the data's parts,
 /// compressed, the footer, the table of where the parts are, then the [`TRAILER`]. cladefs:
 /// encrypted as `encrypting` says (TASK-411.3).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub fn with_footer<T: Serialize>(data: &[u8], footer: &T, encrypting: impl KeyArg) -> Vec<u8> {
     extent_frame::framed(data, &encode(footer), encrypting.as_key())
 }
@@ -1964,7 +1964,7 @@ pub fn own_extent(extent: ExtentId, data: &[u8], encrypting: impl KeyArg) -> Vec
 
 /// cladefs: like [`own_extent`], tagging the own-extent footer with bucket layout `format`
 /// (doc-28, board 15048).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub fn own_extent_as(
     extent: ExtentId,
     data: &[u8],
@@ -1990,7 +1990,7 @@ impl Segment {
     }
 
     /// Its object tagged with bucket layout version `format` (doc-28, board 15048).
-    #[cfg(feature = "full")]
+    #[cfg(any(feature = "full", feature = "wasm-client"))]
     pub fn encode_as(&self, encrypting: impl KeyArg, format: u32) -> Vec<u8> {
         extent_frame::framed(
             &self.data,

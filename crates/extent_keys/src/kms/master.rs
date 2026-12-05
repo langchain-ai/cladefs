@@ -8,8 +8,10 @@
 //! known by its ID ([`MasterKeyId`]), a short hash of it, which is all that is ever written or
 //! said of it.
 
+#[cfg(feature = "crypto")]
 use super::Vars;
 use crate::{KEY_LEN, Secret};
+#[cfg(feature = "crypto")]
 use aws_lc_rs::digest;
 use zeroize::Zeroize as _;
 
@@ -37,11 +39,16 @@ impl MasterKeyId {
     /// The ID of `key`.
     fn of(key: &Secret) -> Self {
         // The label and the key hashed one after the other, never copied together (board 8589).
-        let mut context = digest::Context::new(&digest::SHA256);
-        context.update(ID_LABEL);
-        context.update(key.expose());
-        let hash = context.finish();
-        Self(hash.as_ref()[..MASTER_ID_LEN].try_into().expect("SHA-256 is 32 bytes"))
+        #[cfg(feature = "crypto")]
+        let hash: [u8; 32] = {
+            let mut context = digest::Context::new(&digest::SHA256);
+            context.update(ID_LABEL);
+            context.update(key.expose());
+            context.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
+        };
+        #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+        let hash = crate::pure_crypto::sha256_of(&[ID_LABEL, key.expose()]);
+        Self(hash[..MASTER_ID_LEN].try_into().expect("SHA-256 is 32 bytes"))
     }
 
     /// Whether `id` is a canonical 16-character lowercase hexadecimal master key ID (the exact
@@ -160,12 +167,14 @@ impl MasterKeys {
     /// The master keys the environment gives: [`MASTER_KEY_VAR`]'s, or those of the file
     /// [`MASTER_KEY_FILE_VAR`] names; none if neither is set (or both are empty). Both set is
     /// refused. What was read of them is zeroed once parsed (the environment's own copy stays).
+    #[cfg(feature = "crypto")]
     pub fn from_env() -> Result<Option<Self>, String> {
         Self::from_vars(&Vars::from_env()?)
     }
 
     /// cladefs: the same, of `vars` (TASK-633.6): a bucket's own over the host's
     /// ([`Vars::numbered`]).
+    #[cfg(feature = "crypto")]
     pub fn from_vars(vars: &Vars) -> Result<Option<Self>, String> {
         match (vars.get(MASTER_KEY_VAR), vars.get(MASTER_KEY_FILE_VAR)) {
             (None, None) => Ok(None),
@@ -179,6 +188,7 @@ impl MasterKeys {
     }
 
     /// cladefs: the master keys in the file at `path`, zeroizing what was read once parsed.
+    #[cfg(feature = "crypto")]
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let source = format!("{MASTER_KEY_FILE_VAR} {}", path.display());
         let mut bytes = std::fs::read(path).map_err(|err| format!("{source}: {err}"))?;
@@ -236,7 +246,7 @@ fn hex_key(word: &str) -> Option<Secret> {
     Some(secret)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto"))]
 mod tests {
     use super::*;
 

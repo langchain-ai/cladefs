@@ -98,9 +98,38 @@ pub struct WriteOptions<'a> {
     pub capacity: Option<u64>,
 }
 
-#[async_trait]
+/// cladefs: target-conditional `Send` bound for [`Device`] implementations and their futures:
+/// `Send` everywhere native multi-threaded executors run, relaxed on single-threaded `wasm32`
+/// where JS `Promise` futures (`JsFuture`) are `!Send` (board 15939).
+#[cfg(not(target_family = "wasm"))]
+pub trait DeviceSend: Send {}
+#[cfg(not(target_family = "wasm"))]
+impl<T: Send> DeviceSend for T {}
+#[cfg(target_family = "wasm")]
+pub trait DeviceSend {}
+#[cfg(target_family = "wasm")]
+impl<T> DeviceSend for T {}
+
+/// cladefs: target-conditional `Sync` bound for [`Device`] implementations (board 15939).
+#[cfg(not(target_family = "wasm"))]
+pub trait DeviceSync: Sync {}
+#[cfg(not(target_family = "wasm"))]
+impl<T: Sync> DeviceSync for T {}
+#[cfg(target_family = "wasm")]
+pub trait DeviceSync {}
+#[cfg(target_family = "wasm")]
+impl<T> DeviceSync for T {}
+
+/// cladefs: target-conditional boxed future for [`Device::write`] (board 15939).
+#[cfg(not(target_family = "wasm"))]
+pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_family = "wasm")]
+pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
 /// Device is an abstract representation of an underlying block device.
-pub trait Device: Send + Sync {
+pub trait Device: DeviceSend + DeviceSync {
     /// Allocates a transfer buffer of at least `size` bytes for doing I/O with the device.
     /// The actual size of the buffer will be rounded up to a block-aligned size.
     /// Blocks until enough capacity is available in the buffer.
@@ -154,7 +183,7 @@ pub trait Device: Send + Sync {
         extent: ExtentId,
         offset: u64,
         buffer: BufferRef<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+    ) -> DeviceFuture<'a, Result<(), Error>> {
         self.write_with_opts(extent, offset, buffer, WriteOptions::default())
     }
 

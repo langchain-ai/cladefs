@@ -51,6 +51,29 @@ cladefs_rust_library(
 )
 
 cladefs_rust_library(
+    name = "extent_frame_pure_crypto",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = [
+        "pure-crypto",
+        "pure-zstd",
+    ],
+    crate_name = "extent_frame",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/extent_keys:extent_keys_pure_crypto",
+        "//crates/formats",
+        "//crates/fprint",
+        "//crates/storage_device",
+        "@crates//:bincode",
+        "@crates//:ruzstd",
+        "@crates//:serde",
+        "@crates//:thiserror",
+    ],
+)
+
+cladefs_rust_library(
     name = "extent_frame_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),

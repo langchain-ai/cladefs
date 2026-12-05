@@ -128,6 +128,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs_fs:Cargo.toml",
     "//crates/cladefs_node_dax:Cargo.toml",
     "//crates/cladefs_proto:Cargo.toml",
+    "//crates/cladefs_wasm:Cargo.toml",
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
     "//crates/cladefs-examples:Cargo.toml",

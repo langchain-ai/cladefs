@@ -16,22 +16,29 @@
 //! gate means to have it (`RAND_bytes_core`'s `state_clear_lock`), never handed bytes from a
 //! cleared generator.
 
+#[cfg(feature = "crypto")]
 use std::sync::Once;
+#[cfg(feature = "crypto")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Whether the process is exiting: no draw begins once it is.
+#[cfg(feature = "crypto")]
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// The draws under way, which the exit waits for.
 // The process's draws, which its exit waits for: every host's, as the exit is the process's.
+#[cfg(feature = "crypto")]
 static DRAWING: AtomicUsize = AtomicUsize::new(0);
 
 /// The exit's handler, registered with the first draw.
 // The process's exit handler, registered once.
+#[cfg(feature = "crypto")]
 static REGISTERED: Once = Once::new();
 
-/// Fills `dest` with random bytes, from aws-lc's generator; once the process is exiting, never
-/// returns, the calling thread parked until the process ends.
+/// Fills `dest` with random bytes, from aws-lc's generator (or OS/WebCrypto CSPRNG via `getrandom`
+/// in pure-crypto wasm32 builds); once the process is exiting under `crypto`, never returns, the
+/// calling thread parked until the process ends.
+#[cfg(feature = "crypto")]
 pub fn fill(dest: &mut [u8]) {
     REGISTERED.call_once(|| {
         // SAFETY: atexit(3) of a function that takes nothing, unwinds never (it neither panics
@@ -54,11 +61,18 @@ pub fn fill(dest: &mut [u8]) {
     drop(drawing);
 }
 
+#[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
+pub fn fill(dest: &mut [u8]) {
+    getrandom::fill(dest).expect("the platform random generator fills its bytes");
+}
+
 /// A draw under way, counted in [`DRAWING`] until dropped: however it ends, a panic's unwinding
 /// too, which a caught panic (a task's, a worker thread's) would otherwise leave counted, the exit
 /// waiting for it for ever (board 8591).
+#[cfg(feature = "crypto")]
 struct Drawing;
 
+#[cfg(feature = "crypto")]
 impl Drawing {
     fn start() -> Self {
         // SeqCst, as the exit's handler: either it sees this draw under way and waits, or this
@@ -68,6 +82,7 @@ impl Drawing {
     }
 }
 
+#[cfg(feature = "crypto")]
 impl Drop for Drawing {
     fn drop(&mut self) {
         DRAWING.fetch_sub(1, Ordering::SeqCst);
@@ -75,6 +90,7 @@ impl Drop for Drawing {
 }
 
 /// The process exits: draws stop, and those under way end, before aws-lc clears its generators.
+#[cfg(feature = "crypto")]
 extern "C" fn stop_drawing() {
     EXITING.store(true, Ordering::SeqCst);
     while DRAWING.load(Ordering::SeqCst) != 0 {
@@ -82,7 +98,7 @@ extern "C" fn stop_drawing() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto"))]
 mod tests {
     use super::*;
     use std::process::Command;

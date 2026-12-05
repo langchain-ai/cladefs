@@ -898,11 +898,11 @@ enum CachedAuth {
     /// Decoded unauthenticated (keyless reader); cannot satisfy an encrypted reader.
     Unauthenticated,
     /// MAC-verified under `key_id` whose DEK matches `dek_tag` via SHA-256.
-    #[cfg(feature = "full")]
+    #[cfg(any(feature = "full", feature = "wasm-client"))]
     Keyed { key_id: extent_frame::KeyId, dek_tag: [u8; 32] },
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId) -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
     let mut h = Sha256::new();
@@ -916,7 +916,7 @@ fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId)
 }
 
 impl CachedAuth {
-    #[cfg(feature = "full")]
+    #[cfg(any(feature = "full", feature = "wasm-client"))]
     fn from_decode(
         cell: CellId,
         reader: &dyn extent_frame::Keys,
@@ -928,7 +928,7 @@ impl CachedAuth {
         }
     }
 
-    #[cfg(not(feature = "full"))]
+    #[cfg(not(any(feature = "full", feature = "wasm-client")))]
     fn from_decode(
         _cell: CellId,
         _reader: &dyn extent_frame::Keys,
@@ -941,7 +941,7 @@ impl CachedAuth {
         if !reader.encrypted() {
             return true;
         }
-        #[cfg(feature = "full")]
+        #[cfg(any(feature = "full", feature = "wasm-client"))]
         if let Self::Keyed { key_id, dek_tag: cached } = self {
             return reader.dek(key_id).is_some_and(|dek| dek_tag(dek, cell, key_id) == cached);
         }

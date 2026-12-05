@@ -36,3 +36,33 @@ pub use window::{Contents, Extents, Run, Window};
 pub fn root_image_size(bytes: &[u8]) -> Result<Option<u64>, anyhow::Error> {
     format::Root::image_size(bytes)
 }
+
+/// Monotonic elapsed-nanoseconds timer safe on both native targets and wasm
+/// (where `std::time::Instant::now` panics; board 15939).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct Timer(std::time::Instant);
+
+#[cfg(not(target_family = "wasm"))]
+impl Timer {
+    pub(crate) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(crate) fn elapsed_ns(&self) -> u64 {
+        self.0.elapsed().as_nanos() as u64
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) struct Timer;
+
+#[cfg(target_family = "wasm")]
+impl Timer {
+    pub(crate) fn start() -> Self {
+        Self
+    }
+
+    pub(crate) fn elapsed_ns(&self) -> u64 {
+        0
+    }
+}

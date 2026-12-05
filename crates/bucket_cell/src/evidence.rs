@@ -29,19 +29,19 @@
 //! cannot read. So a recording is written once, with no retries, and the collector deletes
 //! evidence without fencing anyone ([`doomed`]).
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::Error;
 use crate::bucket::Meta;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::bucket::{self, Bucket, PutMode};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::layout::Origin;
 use crate::layout::{self, CellId};
 use fprint::TypeFingerprint;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use storage_device::ExtentId;
@@ -79,14 +79,14 @@ impl Unit {
 }
 
 /// The version a fork's evidence is of, and the tenant whose forks' it is.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Of {
     pub origin: Origin,
     pub tenant: u64,
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl Of {
     /// The prefix its recordings are under.
     pub fn prefix(&self) -> String {
@@ -101,14 +101,14 @@ impl Of {
 
 /// A recording's footer: its bucket layout version first ([`layout::FORMAT`], doc-28, board
 /// 10038), then the key it was written at.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub(crate) struct Footer {
     pub(crate) format: u32,
     pub(crate) key: String,
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl Footer {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
@@ -127,7 +127,7 @@ pub fn encode(key: &str, units: &[Unit], encrypting: impl layout::KeyArg) -> Vec
     encode_as(key, units, encrypting, layout::FORMAT.current)
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub fn encode_as(
     key: &str,
     units: &[Unit],
@@ -141,7 +141,7 @@ pub fn encode_as(
 /// The units of the recording at `key` whose object is `bytes`, by a reader holding `keys`: refused
 /// if of an unsupported format ([`Error::EvidenceFormat`]), written at another key, under a key
 /// it lacks, exceeding [`MOST_UNITS`], or containing an overflowing [`Unit::mib`] (board 15301).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(key: &str, bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Vec<Unit>, Error> {
     let footer = Footer::decode(extent_frame::footer(bytes, keys)?)?;
@@ -168,7 +168,7 @@ pub fn decode(key: &str, bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<
 
 /// Writes a recording of `units`, of `of`, encrypted as `encrypting` says, at a new key: once, by a
 /// conditional create, retrying nothing. Returns its key.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub async fn write(
     bucket: &impl Bucket,
     of: Of,
@@ -188,7 +188,7 @@ pub async fn write(
 }
 
 /// What a read of a version's evidence found.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Read {
     /// The tenant's newest recordings read, newest first.
@@ -200,7 +200,7 @@ pub struct Read {
 /// The newest [`KEPT`] recordings of `of` of the last [`KEPT_FOR`], by the bucket's time, read by
 /// a reader holding `keys`, many at once: each asked once, what fails skipped and counted. None if
 /// the listing failed, which it says why of.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub async fn read(
     bucket: &impl Bucket,
     of: Of,
@@ -245,7 +245,7 @@ fn newest<'a>(listed: impl Iterator<Item = &'a Meta>) -> Vec<&'a Meta> {
 
 /// What a version's next fork will read, as its tenant's recordings predict it: every unit any of
 /// them read, each first where any of them read it first, in that order (TASK-702.1).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Prediction {
     pub units: Vec<Unit>,
@@ -253,7 +253,7 @@ pub struct Prediction {
     pub recordings: usize,
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 impl Prediction {
     /// The prediction `recordings` make.
     pub fn of(recordings: &[Vec<Unit>]) -> Self {

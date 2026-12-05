@@ -431,6 +431,13 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         rand::random()
     }
 
+    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
+    fn random_u64(&self) -> u64 {
+        let mut buf = [0u8; 8];
+        extent_keys::random::fill(&mut buf);
+        u64::from_le_bytes(buf)
+    }
+
     /// cladefs: the numbers of every bucket an ephemeral cell's reference may live in, including
     /// any newly recorded in the root bucket's authoritative registry (board 9966, hotbed question
     /// 543). `None` for an unrouted bucket, whose caller reads its own root directly
@@ -570,7 +577,7 @@ async fn readmitted(bucket: &impl Bucket, key: &str) -> Result<(), Refused> {
 /// ([`get_range`]): an object not as its reader took it to be.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{key}: {range:?} past its end, at {size} bytes")]
-pub(crate) struct Past {
+pub struct Past {
     key: String,
     range: ByteRange,
     size: u64,
@@ -585,7 +592,7 @@ impl From<Past> for crate::Error {
 /// cladefs: what a ranged read finds instead of its bytes: its range [`Past`] the object's end,
 /// or the read [`Refused`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum Unread {
+pub enum Unread {
     #[error(transparent)]
     Past(#[from] Past),
     #[error(transparent)]
@@ -606,7 +613,7 @@ impl From<Unread> for crate::Error {
 /// when the backend is out of reach (`Generic`, [`Error::Unavailable`] here): a read that fails
 /// goes again only once the object's size shows the range begins within it, and is [`Past`] its end
 /// otherwise.
-pub(crate) async fn get_range(
+pub async fn get_range(
     bucket: &impl Bucket,
     key: &str,
     range: ByteRange,
@@ -809,7 +816,7 @@ pub(crate) async fn delete_tracked(
 }
 
 /// What [`create`] found.
-pub(crate) enum Created {
+pub enum Created {
     /// The object holds what was written, of this version: this call wrote it, or one before it
     /// wrote the same.
     Created(Version),
@@ -819,11 +826,7 @@ pub(crate) enum Created {
 
 /// Writes `bytes` at `key` unless an object is there: held once, however often it is tried
 /// (TASK-317).
-pub(crate) async fn create(
-    bucket: &impl Bucket,
-    key: &str,
-    bytes: Vec<u8>,
-) -> Result<Created, Refused> {
+pub async fn create(bucket: &impl Bucket, key: &str, bytes: Vec<u8>) -> Result<Created, Refused> {
     let bytes = Bytes::from(bytes);
     let mut failures = 0;
     loop {

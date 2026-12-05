@@ -91,6 +91,38 @@ cladefs_rust_library(
 )
 
 cladefs_rust_library(
+    name = "bucket_cell_wasm_client",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
+    aliases = MADSIM_TOKIO_ALIAS,
+    crate_features = ["wasm-client"],
+    crate_name = "bucket_cell",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/extent_frame:extent_frame_pure_crypto",
+        "//crates/extent_keys:extent_keys_pure_crypto",
+        "//crates/formats",
+        "//crates/fprint",
+        "//crates/storage_device",
+        "@crates//:bincode",
+        "@crates//:bytes",
+        "@crates//:fail",
+        "@crates//:futures",
+        "@crates//:imbl",
+        "@crates//:log",
+        "@crates//:prost",
+        "@crates//:rustc-hash",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sha2",
+        "@crates//:thiserror",
+    ],
+)
+
+cladefs_rust_library(
     name = "bucket_cell_keys_testing",
     srcs = glob(
         ["src/**/*.rs"],

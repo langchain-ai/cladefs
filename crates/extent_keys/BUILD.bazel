@@ -48,6 +48,28 @@ cladefs_rust_library(
 )
 
 cladefs_rust_library(
+    name = "extent_keys_pure_crypto",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["pure-crypto"],
+    crate_name = "extent_keys",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/formats",
+        "//crates/fprint",
+        "//crates/storage_xts",
+        "@crates//:aes",
+        "@crates//:getrandom-0.4.3",
+        "@crates//:serde",
+        "@crates//:sha2",
+        "@crates//:thiserror",
+        "@crates//:zerocopy",
+        "@crates//:zeroize",
+    ],
+)
+
+cladefs_rust_library(
     name = "extent_keys_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),

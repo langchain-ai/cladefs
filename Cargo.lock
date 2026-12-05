@@ -1190,6 +1190,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base32_id",
+ "block_device",
+ "bucket_cell",
+ "bytes",
+ "extent_frame",
+ "extent_keys",
+ "formats",
+ "futures",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "storage_device",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "cladefs_wire"
 version = "0.1.0"
 dependencies = [
@@ -1740,12 +1762,14 @@ dependencies = [
  "formats",
  "fprint",
  "futures",
+ "getrandom 0.4.3",
  "libc",
  "node_local",
  "object_store",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "storage_xts",
  "tempfile",
  "thiserror",

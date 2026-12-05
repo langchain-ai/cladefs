@@ -359,6 +359,40 @@ impl Ring {
         state.deks.keys().map(|id| id.cell).chain(state.encrypted.iter().copied()).collect()
     }
 
+    /// Builds a [`Ring`] from explicitly unwrapped DEKs `(cell, generation, secret)`,
+    /// `encrypted` cell IDs, and optional `encrypting` key ID (used by `cladefs_wasm` when
+    /// unwrapping cell KEKs via a remote gateway KMS proxy; board 15939).
+    pub fn from_deks(
+        deks: Vec<(CellId, u32, Secret)>,
+        mut encrypted: BTreeSet<u64>,
+        encrypting: Option<KeyId>,
+    ) -> Arc<Self> {
+        let mut state = RingState { encrypting, ..RingState::default() };
+        for (cell, generation, secret) in deks {
+            encrypted.insert(cell.id);
+            state.insert(cell, generation, secret);
+        }
+        state.encrypted = encrypted;
+        Arc::new(Self { state: RwLock::new(Arc::new(state)), owner: None, kms: None })
+    }
+
+    /// Clones every unwrapped DEK held in this ring alongside its [`CellId`] and generation,
+    /// returning an empty list if the ring has been revoked (board 15939).
+    pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
+        let state = self.state.read().unwrap();
+        if state.revocation != Revocation::Active {
+            return Vec::new();
+        }
+        state
+            .deks
+            .iter()
+            .filter_map(|(id, secret)| {
+                let cell = *state.places.get(&id.cell)?;
+                Some((cell, id.generation, Secret::from_bytes(secret.expose())))
+            })
+            .collect()
+    }
+
     /// A writer's ring of `cell`, encrypting under `dek` as its DEK of the first generation, given
     /// by its maker rather than read from a record (TASK-411.28): a cell's kept in no bucket, whose
     /// maker keeps its DEK (`local_cell`'s unkept cells: tests', benches', simulations').

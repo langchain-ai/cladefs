@@ -68,9 +68,9 @@ if part clippy; then
     # Fuchsia path dependencies under the workspace rule above.
     cladefs_crates=(
         -p base32_id -p block_device -p bucket_cell -p cladefs -p cladefs_config -p cladefs_core
-        -p cladefs_fs -p cladefs_node_dax -p cladefs_proto -p cladefs_wire -p cladefsd
-        -p cladefs-examples -p extent_frame -p extent_keys -p fault_injection -p formats
-        -p gc_wasm -p host_fs -p libcladefs -p local_cell -p node_local
+        -p cladefs_fs -p cladefs_node_dax -p cladefs_proto -p cladefs_wasm -p cladefs_wire
+        -p cladefsd -p cladefs-examples -p extent_frame -p extent_keys -p fault_injection
+        -p formats -p gc_wasm -p host_fs -p libcladefs -p local_cell -p node_local
         -p sqlite_cladefs -p virtio_extent
     )
     cladefs_lints=(
@@ -84,7 +84,7 @@ if part clippy; then
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
         -p cladefs -p cladefsd -p libcladefs --no-default-features --lib --bins -- "${cladefs_lints[@]}"
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-        -p gc_wasm --target wasm32-unknown-unknown -- "${cladefs_lints[@]}"
+        -p gc_wasm -p cladefs_wasm --target wasm32-unknown-unknown -- "${cladefs_lints[@]}"
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p local_cell -p cladefs_core \
         --features shuttle --tests -- "${cladefs_lints[@]}"
     cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p cladefs_core -p virtio_extent \

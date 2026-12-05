@@ -10,7 +10,7 @@
 
 use crate::Error;
 use crate::layout::{self, Location};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::recovery::Lengths;
 use crate::recovery::State;
 use bincode::Options as _;
@@ -37,7 +37,7 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
 }
 
 /// Encodes a checkpoint tagged with bucket layout version `format` (doc-28).
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub fn encode_kept_as(
     state: &State,
     encrypting: impl layout::KeyArg,
@@ -79,7 +79,7 @@ pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
     encode_appendix_as(numbered, layout::FORMAT.current)
 }
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
     let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");

@@ -18,10 +18,10 @@ use crate::bucket::{self, Bucket, Created, Object, Updated};
 use crate::head::{self, Read};
 #[cfg(feature = "full")]
 use crate::keys::Parents;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::layout::Origin;
 use crate::layout::{self, CellId, Head};
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::record::Made;
 #[cfg(feature = "full")]
 use crate::recovery;
@@ -130,10 +130,45 @@ async fn change_leaving<R>(
 /// Creates `cell`, of no parent, of `owner`, which its maker chose at random, never taken: its
 /// first taking gives it its keys and kind ([`head::take`]). Returns whether it made it: a head
 /// there already, whoever's, being made or not, is left as it is.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-client"))]
 pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bool, Error> {
     let head = Head::of(Made::Root, owner);
     change(bucket, cell, Start::Create, |found| match found {
+        None => Ok(Step::Write(head.clone(), true)),
+        Some(_) => Ok(Step::Stop(false)),
+    })
+    .await
+}
+
+/// cladefs: creates `child` as a fork of `origin` (`parent`'s version at segment `at` / `epoch`)
+/// using pre-built `kek`, `deks`, `inherited` DEKs, and `kind` (for `wasm-client` browser/Worker
+/// callers that wrap keys via a remote KMS proxy; board 15939). Writes the parent checkpoint if
+/// missing (caller ensures `checkpoint_bytes` if needed), writes the child's clone reference under
+/// `parent`'s `refs/<at>/`, then creates `child`'s initial head in one create-only write.
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+pub async fn create_fork_head(
+    bucket: &impl Bucket,
+    origin: Origin,
+    child: CellId,
+    owner: u64,
+    kind: crate::cell::Kind,
+    keks: Vec<crate::keys::Kek>,
+    deks: Vec<crate::keys::Dek>,
+    inherited: Vec<crate::keys::InheritedDek>,
+) -> Result<bool, Error> {
+    if rules().references {
+        let key = layout::reference(origin.parent, origin.at, child);
+        let storage = bucket.storage_for(origin.parent).await?;
+        let format = layout::format_for_storage(storage);
+        let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+        bucket::create(bucket, &key, bytes).await?;
+    }
+    let mut head = Head::of(Made::Clone(origin), owner);
+    head.kind = Some(kind);
+    head.keks = keks;
+    head.deks = deks;
+    head.inherited = inherited;
+    change(bucket, child, Start::Create, |found| match found {
         None => Ok(Step::Write(head.clone(), true)),
         Some(_) => Ok(Step::Stop(false)),
     })

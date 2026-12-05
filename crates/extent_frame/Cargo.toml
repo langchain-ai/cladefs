@@ -25,8 +25,11 @@ zstd = { workspace = true, optional = true }
 [features]
 # cladefs: `default-features = false, features = ["pure-zstd"]` builds keyless framing readers in
 # pure Rust for wasm32 (`gc_wasm`), without C zstd, crc-fast, or aws-lc.
+# `pure-crypto` builds full encrypted/authenticated framing readers and raw-encoded writers in pure
+# Rust for wasm32 browser/Worker clients (`cladefs_wasm`, board 15939).
 default = ["crypto"]
 crypto = ["extent_keys/crypto", "dep:crc-fast", "dep:node_local", "dep:zstd"]
+pure-crypto = ["extent_keys/pure-crypto", "pure-zstd"]
 pure-zstd = ["dep:ruzstd"]
 testing = []
 

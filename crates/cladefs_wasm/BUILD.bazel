@@ -1,0 +1,73 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+)
+
+cladefs_rust_library(
+    name = "cladefs_wasm",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/block_device",
+        "//crates/bucket_cell:bucket_cell_wasm_client",
+        "//crates/extent_frame:extent_frame_pure_crypto",
+        "//crates/extent_keys:extent_keys_pure_crypto",
+        "//crates/formats",
+        "//crates/storage_device",
+    ] + all_crate_deps(normal = True),
+)
+
+cladefs_rust_test(
+    name = "cladefs_wasm_test",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate = ":cladefs_wasm",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "interop_test",
+    srcs = ["tests/interop.rs"],
+    aliases = aliases(normal = True, normal_dev = True, proc_macro = True, proc_macro_dev = True),
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/block_device",
+        "//crates/bucket_cell:bucket_cell_testing",
+        "//crates/extent_frame:extent_frame_testing",
+        "//crates/extent_keys:extent_keys_testing",
+        "//crates/formats",
+        "//crates/storage_device",
+        ":cladefs_wasm_full",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_library(
+    name = "cladefs_wasm_full",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "cladefs_wasm",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/base32_id",
+        "//crates/block_device",
+        "//crates/bucket_cell:bucket_cell_testing",
+        "//crates/extent_frame:extent_frame_testing",
+        "//crates/extent_keys:extent_keys_testing",
+        "//crates/formats",
+        "//crates/storage_device",
+    ] + all_crate_deps(normal = True),
+)

@@ -105,6 +105,9 @@ full = [
     "dep:url",
 ]
 keyless-gc = ["extent_frame/pure-zstd"]
+# cladefs: pure-Rust browser/Worker client with full AES-256-GCM/XTS/KW encryption, zstd
+# decompression, head taking/swapping, segment framing, and read-evidence prediction (board 15939).
+wasm-client = ["extent_frame/pure-crypto", "extent_keys/pure-crypto", "dep:serde_json"]
 # cladefs: what tests of the protocol outside this crate need, as its own have it: a bucket whose
 # requests take effect when the test says (`testing::SimBucket`), and the protocol's rules, which
 # they may turn off (`set_rules`), as local_cell's simulation does (TASK-88). cladefs: and the S3 server in memory (`s3_server`), whose

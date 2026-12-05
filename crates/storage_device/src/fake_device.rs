@@ -936,7 +936,8 @@ impl FakeDevice {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
 impl Device for FakeDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         assert!(!self.closed.load(Ordering::Relaxed));

@@ -111,7 +111,232 @@ pub use host::Host;
 pub mod identity;
 #[cfg(feature = "full")]
 pub mod keys;
-#[cfg(not(feature = "full"))]
+#[cfg(all(feature = "wasm-client", not(feature = "full")))]
+pub mod keys {
+    //! Pure-Rust key wrapping and [`Ring`] implementation for `wasm-client` builds without OS
+    //! KMS/tokio dependencies (board 15939). Wire format and key derivation match `crate::keys`
+    //! identically.
+    use crate::Error;
+    use crate::layout::CellId;
+    use extent_frame::{KeyId, Keys, Secret};
+    use extent_keys::{SALT_LEN, Salt, Wrapped};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Arc, RwLock};
+
+    pub const FIRST: u32 = 1;
+    const DEK_INFO: &[u8] = b"cladefs dek wrap";
+    const INHERITED_INFO: &[u8] = b"cladefs inherited dek wrap";
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Kek {
+        pub generation: u32,
+        pub wrapped: Wrapped,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Dek {
+        pub generation: u32,
+        pub kek: u32,
+        pub wrapped: Wrapped,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct InheritedDek {
+        pub cell: CellId,
+        pub dek: Dek,
+    }
+
+    fn wrapping_key(kek: &Secret, cell: CellId, generation: u32) -> Secret {
+        let place = [
+            &cell.tenant.to_le_bytes()[..],
+            &cell.id.to_le_bytes(),
+            &cell.id.to_le_bytes(),
+            &generation.to_le_bytes(),
+        ]
+        .concat();
+        kek.derive(&Salt([0; SALT_LEN]), &[DEK_INFO, &place])
+    }
+
+    pub fn wrap_dek(
+        (kek, kek_generation): (&Secret, u32),
+        cell: CellId,
+        generation: u32,
+        dek: &Secret,
+    ) -> Dek {
+        let wrapped = wrapping_key(kek, cell, generation).wrap(dek);
+        Dek { generation, kek: kek_generation, wrapped }
+    }
+
+    pub fn unwrap_dek(kek: &Secret, cell: CellId, dek: &Dek) -> Result<Secret, Error> {
+        wrapping_key(kek, cell, dek.generation).unwrap(&dek.wrapped).map_err(|err| {
+            Error::Corrupt(format!("cell {cell}'s DEK of generation {}: {err}", dek.generation))
+        })
+    }
+
+    fn inherited_key(kek: &Secret, holder: CellId, of: CellId, generation: u32) -> Secret {
+        let place = |cell: CellId| {
+            [cell.tenant.to_le_bytes(), cell.id.to_le_bytes(), cell.id.to_le_bytes()].concat()
+        };
+        let places = [place(holder), place(of), generation.to_le_bytes().to_vec()].concat();
+        kek.derive(&Salt([0; SALT_LEN]), &[INHERITED_INFO, &places])
+    }
+
+    pub fn wrap_inherited(
+        (kek, kek_generation): (&Secret, u32),
+        holder: CellId,
+        of: CellId,
+        generation: u32,
+        dek: &Secret,
+    ) -> InheritedDek {
+        let wrapped = inherited_key(kek, holder, of, generation).wrap(dek);
+        InheritedDek { cell: of, dek: Dek { generation, kek: kek_generation, wrapped } }
+    }
+
+    pub fn unwrap_inherited(
+        kek: &Secret,
+        holder: CellId,
+        inherited: &InheritedDek,
+    ) -> Result<Secret, Error> {
+        let InheritedDek { cell, dek } = inherited;
+        inherited_key(kek, holder, *cell, dek.generation).unwrap(&dek.wrapped).map_err(|err| {
+            Error::Corrupt(format!(
+                "cell {holder}'s DEK of cell {cell}, generation {}: {err}",
+                dek.generation
+            ))
+        })
+    }
+
+    #[derive(Debug, Default)]
+    struct RingState {
+        deks: HashMap<KeyId, Arc<Secret>>,
+        places: HashMap<u64, CellId>,
+        encrypted: BTreeSet<u64>,
+        encrypting: Option<KeyId>,
+        revoked: bool,
+    }
+
+    #[derive(Debug, Default)]
+    pub struct Ring {
+        state: RwLock<Arc<RingState>>,
+    }
+
+    pub struct RingView {
+        state: Arc<RingState>,
+        cell: u64,
+    }
+
+    impl Keys for RingView {
+        fn dek(&self, id: KeyId) -> Option<&Secret> {
+            if self.state.revoked || id.cell != self.cell {
+                return None;
+            }
+            self.state.deks.get(&id).map(Arc::as_ref)
+        }
+
+        fn encrypted(&self) -> bool {
+            self.state.encrypted.contains(&self.cell)
+        }
+    }
+
+    impl Ring {
+        pub fn keyless() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn from_deks(
+            deks: Vec<(CellId, u32, Secret)>,
+            mut encrypted: BTreeSet<u64>,
+            encrypting: Option<KeyId>,
+        ) -> Arc<Self> {
+            let mut state = RingState { encrypting, ..RingState::default() };
+            for (cell, generation, secret) in deks {
+                encrypted.insert(cell.id);
+                state.places.insert(cell.id, cell);
+                state.deks.insert(KeyId { cell: cell.id, generation }, Arc::new(secret));
+            }
+            state.encrypted = encrypted;
+            Arc::new(Self { state: RwLock::new(Arc::new(state)) })
+        }
+
+        pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
+            let state = self.state.read().unwrap();
+            if state.revoked {
+                return Vec::new();
+            }
+            state
+                .deks
+                .iter()
+                .filter_map(|(id, secret)| {
+                    let cell = *state.places.get(&id.cell)?;
+                    Some((cell, id.generation, Secret::from_bytes(secret.expose())))
+                })
+                .collect()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            let state = self.state.read().unwrap();
+            state.deks.is_empty() && state.encrypted.is_empty()
+        }
+
+        pub fn is_revoked(&self) -> bool {
+            self.state.read().unwrap().revoked
+        }
+
+        pub fn revoke(&self) {
+            let mut state = self.state.write().unwrap();
+            let encrypted = state.encrypted.clone();
+            let places = state.places.clone();
+            *state =
+                Arc::new(RingState { encrypted, places, revoked: true, ..RingState::default() });
+        }
+
+        pub fn of(&self, cell: u64) -> RingView {
+            RingView { state: self.state.read().unwrap().clone(), cell }
+        }
+
+        pub fn try_encrypting(&self) -> Result<(Arc<Secret>, KeyId), Error> {
+            let state = self.state.read().unwrap();
+            if state.revoked {
+                return Err(Error::Kms("key ring revoked".to_owned()));
+            }
+            let id = state
+                .encrypting
+                .ok_or_else(|| Error::Kms("a reader's ring encrypts nothing".to_owned()))?;
+            let dek = state
+                .deks
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
+            Ok((dek, id))
+        }
+
+        pub fn encrypting(&self) -> (Arc<Secret>, KeyId) {
+            self.try_encrypting().expect("a writer's ring holds the key it encrypts under")
+        }
+
+        pub fn encrypting_as(&self, cell: u64) -> Option<(Arc<Secret>, KeyId)> {
+            let state = self.state.read().unwrap();
+            if state.revoked {
+                return None;
+            }
+            let generation =
+                state.deks.keys().filter(|id| id.cell == cell).map(|id| id.generation).max()?;
+            let id = KeyId { cell, generation };
+            Some((state.deks.get(&id)?.clone(), id))
+        }
+
+        pub fn encrypts(&self) -> bool {
+            self.state.read().unwrap().encrypting.is_some()
+        }
+    }
+
+    pub fn shredded(cell: CellId) -> Error {
+        Error::Kms(format!("cell {cell} was shredded"))
+    }
+}
+#[cfg(not(any(feature = "full", feature = "wasm-client")))]
 pub mod keys {
     //! Minimal keyless types used by `Head`, `head`, and `recovery` in pure-Rust `keyless-gc`
     //! builds without `aws-lc` or KMS backends.

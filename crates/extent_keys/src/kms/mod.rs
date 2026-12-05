@@ -14,12 +14,16 @@
 //! ([`bucket`], [`master`]) and its objects in `bucket_cell::bucket_kms`, where buckets are known:
 //! it is named by no URL, but chosen where `CLADEFS_KMS` names none and a master key is given.
 
-use crate::{Secret, Unauthentic, Wrapped};
+use crate::Unauthentic;
+#[cfg(feature = "crypto")]
+use crate::{Secret, Wrapped};
+#[cfg(feature = "crypto")]
 use std::future::Future;
 use std::io;
 
 /// Implements [`Kms`] for a backend that runs `inner.wrap_now` / `inner.unwrap_now` on
 /// `self.runtime` and exposes `&self.inner.names`.
+#[cfg(feature = "crypto")]
 macro_rules! impl_runtime_kms {
     ($ty:ty) => {
         impl super::Kms for $ty {
@@ -49,31 +53,50 @@ macro_rules! impl_runtime_kms {
     };
 }
 
+#[cfg(feature = "crypto")]
 mod aws;
+#[cfg(feature = "crypto")]
 mod azure;
+#[cfg(feature = "crypto")]
 mod background;
 pub mod bucket;
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto"))]
 mod fake_http;
+#[cfg(feature = "crypto")]
 mod gcp;
+#[cfg(feature = "crypto")]
 mod http;
+#[cfg(feature = "crypto")]
 mod local;
 pub mod master;
+#[cfg(feature = "crypto")]
 mod names;
+#[cfg(feature = "crypto")]
 pub mod openbao;
+#[cfg(feature = "crypto")]
 mod real;
+#[cfg(feature = "crypto")]
 mod retry;
+#[cfg(feature = "crypto")]
 pub mod trust;
+#[cfg(feature = "crypto")]
 pub mod vars;
 
+#[cfg(feature = "crypto")]
 pub use azure::TOKEN_VAR as AZURE_TOKEN_VAR;
+#[cfg(feature = "crypto")]
 pub use gcp::TOKEN_VAR as GCP_TOKEN_VAR;
+#[cfg(feature = "crypto")]
 pub use local::{KekVersion, LOCAL_WRAPPED_LEN, LocalKms};
+#[cfg(feature = "crypto")]
 pub use names::{KeyNames, OverrideFiles, Staged};
+#[cfg(feature = "crypto")]
 pub use trust::{Origin, Trust};
+#[cfg(feature = "crypto")]
 pub use vars::{KMS_VAR, Vars};
 
 /// A KMS, holding tenants' KEKs, each named by its tenant's ID.
+#[cfg(feature = "crypto")]
 pub trait Kms: Send + Sync + 'static {
     /// `key`, wrapped under `tenant`'s KEK: its newest version, if the KMS keeps several.
     fn wrap(
@@ -110,6 +133,7 @@ pub trait Kms: Send + Sync + 'static {
 
 /// cladefs: a KMS a host holds whatever it is, as a trait object ([`Shared`], TASK-411.3): every
 /// [`Kms`] is one.
+#[cfg(feature = "crypto")]
 pub trait Dyn: Send + Sync + 'static {
     /// [`Kms::wrap`].
     fn wrap_dyn<'a>(&'a self, tenant: u64, key: &'a Secret) -> Boxed<'a, Wrapped>;
@@ -128,8 +152,10 @@ pub trait Dyn: Send + Sync + 'static {
 }
 
 /// What a [`Dyn`] KMS's calls return.
+#[cfg(feature = "crypto")]
 pub type Boxed<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
+#[cfg(feature = "crypto")]
 impl<K: Kms> Dyn for K {
     fn wrap_dyn<'a>(&'a self, tenant: u64, key: &'a Secret) -> Boxed<'a, Wrapped> {
         Box::pin(self.wrap(tenant, key))
@@ -153,6 +179,7 @@ impl<K: Kms> Dyn for K {
 }
 
 /// cladefs: the KMS a host's processes are configured with, shared (TASK-411.3).
+#[cfg(feature = "crypto")]
 pub type Shared = std::sync::Arc<dyn Dyn>;
 
 /// cladefs: the KMS `url` names (TASK-411.3), by its scheme:
@@ -174,6 +201,7 @@ pub type Shared = std::sync::Arc<dyn Dyn>;
 /// A real KMS names each tenant's KEK as [`KeyNames`] says, from `key` and `keys`. Any other URL is
 /// refused, naming it. Its credentials are the process's environment's ([`Vars::from_env`]), the
 /// URL the host's own ([`Origin::Host`]).
+#[cfg(feature = "crypto")]
 pub fn from_url(url: &str) -> Result<Shared, String> {
     from_url_with(url, &Vars::from_env()?, Origin::Host)
 }
@@ -182,12 +210,14 @@ pub fn from_url(url: &str) -> Result<Shared, String> {
 /// them (board 8485): a bucket's own over the host's ([`Vars::numbered`]); and the URL of
 /// `origin`, which, one the registry of buckets records, reaches what the host allows alone
 /// (board 8525, [`trust`]), refused before any file or connection is opened.
+#[cfg(feature = "crypto")]
 pub fn from_url_with(url: &str, vars: &Vars, origin: Origin) -> Result<Shared, String> {
     from_url_with_files(url, vars, origin, None)
 }
 
 /// cladefs: like [`from_url_with`], sharing `keys=FILE` override cells in `files` across KMS
 /// instances of the same host (board 10466).
+#[cfg(feature = "crypto")]
 pub fn from_url_with_files(
     url: &str,
     vars: &Vars,
@@ -208,6 +238,7 @@ pub fn from_url_with_files(
 }
 
 /// Decoded query key for a single raw `key=value` segment of a URL query string.
+#[cfg(feature = "crypto")]
 fn decoded_query_key(pair: &str) -> Option<std::borrow::Cow<'_, str>> {
     url::form_urlencoded::parse(pair.as_bytes()).next().map(|(k, _)| k)
 }
@@ -216,6 +247,7 @@ fn decoded_query_key(pair: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// [`Origin::Recorded`] rejects when read from a shared bucket registry (review 424 #2639,
 /// review 427 #2660/#2661). `local://` treats everything after `local://` as a literal
 /// filesystem path and has no query options.
+#[cfg(feature = "crypto")]
 pub fn has_host_local_options(url: &str) -> bool {
     if url.starts_with("local://") {
         return false;
@@ -232,6 +264,7 @@ pub fn has_host_local_options(url: &str) -> bool {
 /// host's local `[kms].url` (which may supply its own host-local `ca=`/`keys=` paths; review 424
 /// #2639, review 427 #2660/#2661). Uses the same percent-decoding as the KMS URL parsers while
 /// preserving non-local query pairs (such as `{tenant}` templates) verbatim.
+#[cfg(feature = "crypto")]
 pub fn portable_url(url: &str) -> String {
     if url.starts_with("local://") {
         return url.to_owned();
@@ -249,6 +282,7 @@ pub fn portable_url(url: &str) -> String {
 /// bucket registry — rejecting host-local file options (`ca=`/`keys=`, including percent-encoded
 /// spellings) and backend syntax errors (such as missing `?key=` templates) without contacting
 /// the remote KMS (review 427 #2661/#2662).
+#[cfg(feature = "crypto")]
 pub fn validate_pin_url(url: &str) -> Result<(), String> {
     if has_host_local_options(url) {
         return Err(format!(
@@ -280,6 +314,7 @@ pub fn validate_pin_url(url: &str) -> Result<(), String> {
 
 /// Checks whether a registry entry may reuse an already-open KMS of the same URL and credentials.
 /// The same URL parsers enforce the recorded origin on both a new instance and a reused one.
+#[cfg(feature = "crypto")]
 pub fn check_recorded_url(url: &str, trust: &Trust) -> Result<(), String> {
     let origin = Origin::Recorded(trust);
     match url.split_once("://").map(|(scheme, _)| scheme) {
@@ -344,7 +379,7 @@ pub enum Error {
     Io { tenant: u64, source: io::Error },
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto"))]
 mod portable_tests {
     use super::{has_host_local_options, portable_url, validate_pin_url};
 

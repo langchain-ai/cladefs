@@ -2311,7 +2311,7 @@ impl Pages {
         // ones of the extents left sparse, whose live nodes are written again too; and those
         // discarded, holes. The written ones borrowed, not copied: a commit's data is copied once,
         // into the plan (TASK-583).
-        let sparse_t0 = std::time::Instant::now();
+        let sparse_t0 = crate::Timer::start();
         let mut forced = BTreeSet::new();
         if !self.committed.sparse.is_empty() || !self.pending_sparse.is_empty() {
             let mut sparse_extents: Vec<(ExtentId, u32)> =
@@ -2405,7 +2405,7 @@ impl Pages {
             }
         }
         let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
-        let plan_sparse_ns = sparse_t0.elapsed().as_nanos() as u64;
+        let plan_sparse_ns = sparse_t0.elapsed_ns();
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.written.clear();
         scratch.written.reserve(self.dirty.len());

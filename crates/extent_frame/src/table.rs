@@ -13,7 +13,7 @@
 //! no key (doc-16, What is encrypted).
 
 use crate::{Corrupt, Error, Keys, crc};
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
 use fprint::TypeFingerprint;
@@ -106,7 +106,7 @@ pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
 /// Fallible variant of [`encode`] that returns `Err` instead of panicking if the encoded footer or
 /// part count exceeds `extent_frame` limits (`MAX_FOOTER_LEN`, `MAX_PARTS`, `MAX_TAIL_LEN`;
 /// review 460 #2928).
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub fn try_encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
     rest: Vec<u8>,
@@ -162,7 +162,7 @@ pub fn try_encode<'a>(
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
 /// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
-#[cfg(feature = "crypto")]
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub fn encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
     rest: Vec<u8>,
