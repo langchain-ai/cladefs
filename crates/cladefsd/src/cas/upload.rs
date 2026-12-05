@@ -99,17 +99,26 @@ struct Flushing {
     results: Lost,
 }
 
+/// Where a [`PendingManifest`]'s table comes from at manifest-write time (board 16140, review 615
+/// #3863).
+enum PendingSource {
+    /// Fresh pack uploaded by this daemon in the current lifetime.
+    LocalUpload,
+    /// Legacy `.up` pack reconciled at startup: bound to the `(size, table_fp)` verified during
+    /// reconciliation so `write_manifests` detects if the bucket object changed during an index
+    /// outage before publishing or confirming coordinates.
+    ReconciledUp { size: u64, table_fp: [u8; 32], corrupt_local: bool },
+}
+
 /// An uploaded pack whose durable index manifest has not yet been published in the bucket
-/// (board 15987): holds only lightweight metadata (`key`, `pack`, optional `remote_size`, and
-/// `entry_count`) and materializes `Table`s ONLY for the single bounded manifest chunk currently
-/// being written so `progress.listed` never retains decoded tables during an index PUT outage
-/// (review 605 #3832, review 612 #3861). `remote_size` is `Some` only when a recovered `.up` pack
-/// had a corrupt local table and its verified suffix table must be re-fetched on demand when its
-/// manifest chunk is written (review 605 #3830).
+/// (board 15987): holds only lightweight metadata (`key`, `pack`, `source`, and `entry_count`) and
+/// materializes `Table`s ONLY for the single bounded manifest chunk currently being written so
+/// `progress.listed` never retains decoded tables during an index PUT outage (review 605 #3832,
+/// review 612 #3861, board 16140 / review 615 #3863).
 struct PendingManifest {
     key: Arc<str>,
     pack: Arc<Pack>,
-    remote_size: Option<u64>,
+    source: PendingSource,
     entry_count: u64,
 }
 
@@ -634,15 +643,20 @@ impl Uploads {
     /// decoded tables in `progress.listed` (board 16051, review 605 #3832, review 612 #3861).
     pub(crate) fn queue_pending_manifests(
         &self,
-        items: Vec<(Arc<str>, Arc<Pack>, Option<u64>, u64)>,
+        items: Vec<(Arc<str>, Arc<Pack>, (u64, [u8; 32], bool), u64)>,
     ) {
         if items.is_empty() {
             return;
         }
         {
             let mut progress = self.progress.lock().unwrap();
-            for (key, pack, remote_size, entry_count) in items {
-                progress.listed.push(PendingManifest { key, pack, remote_size, entry_count });
+            for (key, pack, (size, table_fp, corrupt_local), entry_count) in items {
+                progress.listed.push(PendingManifest {
+                    key,
+                    pack,
+                    source: PendingSource::ReconciledUp { size, table_fp, corrupt_local },
+                    entry_count,
+                });
             }
             progress.manifests_asked = progress.manifests_asked.saturating_add(1);
         }
@@ -1179,7 +1193,12 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
             let entry_count = table.entries.len() as u64;
             let kick = {
                 let mut progress = cas.uploads.progress.lock().unwrap();
-                progress.listed.push(PendingManifest { key, pack, remote_size: None, entry_count });
+                progress.listed.push(PendingManifest {
+                    key,
+                    pack,
+                    source: PendingSource::LocalUpload,
+                    entry_count,
+                });
                 manifest_pressure(cas, &progress.listed)
             };
             if kick {
@@ -1360,11 +1379,11 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let mut progress = cas.uploads.progress.lock().unwrap();
         (progress.manifests_asked, std::mem::take(&mut progress.listed))
     };
-    let mut left = listed.into_iter().peekable();
-    while left.peek().is_some() {
+    let mut left: VecDeque<PendingManifest> = listed.into();
+    while !left.is_empty() {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
-        while let Some(next) = left.peek() {
+        while let Some(next) = left.front() {
             let more = next.entry_count;
             if !chunk.is_empty()
                 && (chunk.len() as u64 >= format::MAX_MANIFEST_PACKS
@@ -1373,47 +1392,74 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                 break;
             }
             entries = entries.saturating_add(more);
-            chunk.extend(left.next());
+            chunk.extend(left.pop_front());
         }
         let mut manifest_entries: Vec<Listed> = Vec::with_capacity(chunk.len());
-        let mut discarded_indices: Vec<usize> = Vec::new();
-        for (idx, item) in chunk.iter().enumerate() {
-            if let Some(size) = item.remote_size {
-                match super::remote::read_reconciled_table(cas, &item.key, size).await {
-                    Ok(Some(table)) => {
-                        manifest_entries.push(Listed { key: Arc::clone(&item.key), table });
-                    }
-                    Ok(None) => {
-                        discarded_indices.push(idx);
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "cladefsd: CAS: fetching remote suffix table for {} before manifest \
-                             write: {err}: tried again",
-                            item.key
-                        );
-                        let mut progress = cas.uploads.progress.lock().unwrap();
-                        let later = std::mem::take(&mut progress.listed);
-                        progress.listed.extend(chunk);
-                        progress.listed.extend(left);
-                        progress.listed.extend(later);
-                        return false;
+        let mut published_items: Vec<PendingManifest> = Vec::with_capacity(chunk.len());
+        let mut encoded_entries = 0u64;
+        let mut chunk_iter = chunk.into_iter();
+        while let Some(item) = chunk_iter.next() {
+            let table = match item.source {
+                PendingSource::ReconciledUp { size, table_fp, .. } => {
+                    match super::remote::read_reconciled_table(cas, &item.key, size, table_fp).await
+                    {
+                        Ok(super::remote::ReconciledTable::Matched(table)) => table,
+                        Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
+                            cas.retire_pack(&item.key);
+                            local_cell::upload::blocking(|| {
+                                let _unlink = cas.unlink_lock.lock().unwrap();
+                                cas.store.discard(&item.pack);
+                                cas.forget_local_pack(&item.pack);
+                            });
+                            continue;
+                        }
+                        Ok(super::remote::ReconciledTable::Replaced(replacement)) => {
+                            cas.replace_pack_entries(&item.key, &replacement);
+                            local_cell::upload::blocking(|| {
+                                let _unlink = cas.unlink_lock.lock().unwrap();
+                                cas.store.discard(&item.pack);
+                                cas.forget_local_pack(&item.pack);
+                            });
+                            continue;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: CAS: fetching remote suffix table for {} before \
+                                 manifest write: {err}: tried again",
+                                item.key
+                            );
+                            let mut progress = cas.uploads.progress.lock().unwrap();
+                            let later = std::mem::take(&mut progress.listed);
+                            progress.listed.extend(published_items);
+                            progress.listed.push(item);
+                            progress.listed.extend(chunk_iter);
+                            progress.listed.extend(left);
+                            progress.listed.extend(later);
+                            return false;
+                        }
                     }
                 }
-            } else {
-                manifest_entries
-                    .push(Listed { key: Arc::clone(&item.key), table: item.pack.table() });
+                PendingSource::LocalUpload => item.pack.table(),
+            };
+            let actual = table.entries.len() as u64;
+            // Enforce the manifest entry limit against the actual decoded tables (board 16140,
+            // review 615 #3863): if an item's actual table would overflow the current chunk, push
+            // it and the remaining items back onto `left` for the next manifest chunk.
+            if !manifest_entries.is_empty()
+                && (manifest_entries.len() as u64 >= format::MAX_MANIFEST_PACKS
+                    || encoded_entries.saturating_add(actual) > format::MAX_MANIFEST_ENTRIES)
+            {
+                let mut overflow: Vec<PendingManifest> = Vec::new();
+                overflow.push(PendingManifest { entry_count: actual, ..item });
+                overflow.extend(chunk_iter);
+                for back in overflow.into_iter().rev() {
+                    left.push_front(back);
+                }
+                break;
             }
-        }
-        if !discarded_indices.is_empty() {
-            for idx in discarded_indices.into_iter().rev() {
-                let removed = chunk.remove(idx);
-                cas.retire_pack(&removed.key);
-                local_cell::upload::blocking(|| {
-                    let _unlink = cas.unlink_lock.lock().unwrap();
-                    cas.store.discard(&removed.pack);
-                });
-            }
+            encoded_entries = encoded_entries.saturating_add(actual);
+            manifest_entries.push(Listed { key: Arc::clone(&item.key), table });
+            published_items.push(item);
         }
         if manifest_entries.is_empty() {
             continue;
@@ -1422,23 +1468,43 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             log::warn!("cladefsd: CAS: writing an index manifest: {err}: tried again");
             let mut progress = cas.uploads.progress.lock().unwrap();
             let later = std::mem::take(&mut progress.listed);
-            progress.listed.extend(chunk);
+            progress.listed.extend(published_items);
             progress.listed.extend(left);
             progress.listed.extend(later);
             return false;
         }
-        for item in &chunk {
+        for (item, listed) in published_items.iter().zip(manifest_entries.iter()) {
             let pack = Arc::clone(&item.pack);
             let key = Arc::clone(&item.key);
-            if pack.has_corrupt_local_table() {
-                local_cell::upload::blocking(|| {
-                    let _unlink = cas.unlink_lock.lock().unwrap();
-                    cas.store.discard(&pack);
-                });
-            } else if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
-                log::warn!(
-                    "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
-                );
+            match item.source {
+                PendingSource::ReconciledUp { corrupt_local, .. } => {
+                    // Confirm recovered `.up` coordinates only once their verified manifest is
+                    // durably in the bucket (board 16140, review 615 #3863).
+                    for (sha, stored) in &listed.table.entries {
+                        cas.confirm_remote(*sha, Remote { key: Arc::clone(&key), stored: *stored });
+                    }
+                    if corrupt_local {
+                        local_cell::upload::blocking(|| {
+                            let _unlink = cas.unlink_lock.lock().unwrap();
+                            cas.store.discard(&pack);
+                        });
+                    } else if let Err(err) =
+                        local_cell::upload::blocking(|| cas.store.manifested(&pack))
+                    {
+                        log::warn!(
+                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
+                             tried again"
+                        );
+                    }
+                }
+                PendingSource::LocalUpload => {
+                    if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+                        log::warn!(
+                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
+                             tried again"
+                        );
+                    }
+                }
             }
         }
         cas.evict_soon(cas.settings.disk_bytes);

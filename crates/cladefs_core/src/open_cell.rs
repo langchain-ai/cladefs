@@ -1965,20 +1965,22 @@ impl OpenCell {
     /// ([`OpenCell::window_mappings`]) are mapped again so as its VM is restored, where a `MAP`
     /// each took a change of their own (TASK-92.14).
     pub async fn map_many(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, false, crate::dax::Private::End).await
+        self.map_many_with(mappings, false, crate::dax::Private::End, false).await
     }
 
-    /// Maps `mappings` while keeping existing private pages in the stage (`Private::Keep`): used
-    /// when lazily populating or refreshing `F_DAX` + `F_DISK` chunk mappings so live dirty or
-    /// clean-private guest pages are never discarded.
+    /// Maps `mappings` atomically while keeping existing private pages in the stage
+    /// (`Private::Keep`): used when lazily populating or refreshing `F_DAX` + `F_DISK` chunk
+    /// mappings so live dirty or clean-private guest pages are never discarded, and a failed
+    /// extent lookup never installs a partial `Zeros` prefix over a live sibling unit on a
+    /// sub-host-page boundary (board 16129).
     pub async fn map_many_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, false, crate::dax::Private::Keep).await
+        self.map_many_with(mappings, false, crate::dax::Private::Keep, true).await
     }
 
     /// cladefs: [`OpenCell::map_many`], warming each mapped extent range in the daemon's
     /// [`ExtentCache`] before installing the mappings (`MAP_MANY_WARM`, board 11681).
     pub async fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, true, crate::dax::Private::End).await
+        self.map_many_with(mappings, true, crate::dax::Private::End, false).await
     }
 
     async fn map_many_with(
@@ -1986,6 +1988,7 @@ impl OpenCell {
         mappings: &[WindowMapping],
         warm: bool,
         private: crate::dax::Private,
+        atomic: bool,
     ) -> Result<()> {
         let start = std::time::Instant::now();
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
@@ -2054,6 +2057,10 @@ impl OpenCell {
                 break;
             }
         }
+        if atomic && failed.is_some() {
+            pieces.clear();
+            piece_extents.clear();
+        }
         // Reconcile any piece promoted while later pieces in the batch were collected/warmed (or
         // right before acquiring `self.dax`), warming promoted default-arena ranges outside the
         // DAX lock so `MAP_MANY_WARM` never installs a cold public extent (hotbed review 410
@@ -2100,9 +2107,12 @@ impl OpenCell {
                         && let Err(errno) = self.held_sealed(extent)
                     {
                         failed = Some((at, errno));
-                        kept = starts[at];
+                        kept = if atomic { 0 } else { starts[at] };
                         break;
                     }
+                }
+                if atomic && failed.is_some() {
+                    kept = 0;
                 }
                 pieces.truncate(kept);
                 piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
@@ -2130,9 +2140,11 @@ impl OpenCell {
                             }
                         }
                     }
-                    match private {
-                        crate::dax::Private::End => dax.map_many(&pieces),
-                        crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                    if !pieces.is_empty() {
+                        match private {
+                            crate::dax::Private::End => dax.map_many(&pieces),
+                            crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                        }
                     }
                     // If any kept piece's source was promoted concurrently after `promoted_to()`
                     // above and after the promoter snapshotted `from.windows()`, rebind
@@ -2183,6 +2195,7 @@ impl OpenCell {
         for (at, mapping) in mappings[..tried].iter().enumerate() {
             let result = match failed {
                 Some((failed, errno)) if failed == at => Err(errno),
+                Some(_) if atomic => continue,
                 _ => Ok(()),
             };
             let is_extent = matches!(mapping.contents, MappingContents::Extent { .. });

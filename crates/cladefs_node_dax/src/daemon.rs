@@ -448,6 +448,36 @@ impl DiskBackend {
         }
     }
 
+    /// Ensures the backing cell's capacity covers `disk_size` plus the required CoW / B-tree
+    /// reserve (`disk_cell_capacity(disk_size)`): grows an embedded cell automatically, or refuses
+    /// an external cell whose fixed capacity lacks the reserve (boards 15833, 15854).
+    pub fn ensure_capacity_for(&self, disk_size: u64) -> Result<()> {
+        let required_cap = cladefs_core::memory::disk_cell_capacity(disk_size);
+        match self {
+            Self::Embedded { daemon, cell, .. } => {
+                let open_cell = cell.open_cell();
+                let info = open_cell
+                    .info()
+                    .map_err(|errno| anyhow::anyhow!("reading cell info for resize: {errno}"))?;
+                if required_cap > info.capacity {
+                    daemon.block_on(open_cell.set_capacity(required_cap)).map_err(|errno| {
+                        anyhow::anyhow!("growing cell capacity to {required_cap}: {errno}")
+                    })?;
+                }
+                Ok(())
+            }
+            Self::External { client, .. } => {
+                let cap = client.capacity();
+                ensure!(
+                    required_cap <= cap,
+                    "newSize ({disk_size}) requires cell capacity {required_cap} including CoW \
+                     reserve, exceeding external cladefsd cell capacity ({cap})"
+                );
+                Ok(())
+            }
+        }
+    }
+
     pub fn close(&self) -> Result<()> {
         match self {
             Self::Embedded { blocks, .. } | Self::External { blocks, .. } => {
@@ -474,18 +504,22 @@ pub fn create_disk_cell_with_socket(
         "disk_size must be a positive multiple of 4096"
     );
     ensure!(capacity >= disk_size, "cell capacity ({capacity}) must be >= disk_size ({disk_size})");
+    // Provision at least `disk_cell_capacity(disk_size)` so both embedded and external disks carry
+    // the CoW / B-tree headroom required for writes and compaction (board 15854).
+    let cell_capacity = capacity.max(cladefs_core::memory::disk_cell_capacity(disk_size));
     if let Some(sock) = resolve_socket(socket) {
         let client = DaemonConnection::connect(&sock)
             .map_err(|err| {
                 anyhow::anyhow!("connecting to cladefsd at {}: {err:#}", sock.display())
             })?
-            .create_disk_cell(tenant, capacity)
+            .create_disk_cell(tenant, cell_capacity)
             .map_err(|err| anyhow::anyhow!("creating external disk cell: {err:#}"))?;
         return DiskBackend::from_external(Arc::new(client), sock, Some(disk_size), false);
     }
     let daemon = running()?;
-    let cell = futures::executor::block_on(daemon.create_embedded(tenant, capacity, Kind::Disk))
-        .map_err(|err| anyhow::anyhow!("creating disk cell: {err:#}"))?;
+    let cell =
+        futures::executor::block_on(daemon.create_embedded(tenant, cell_capacity, Kind::Disk))
+            .map_err(|err| anyhow::anyhow!("creating disk cell: {err:#}"))?;
     DiskBackend::from_embedded(daemon, cell, Some(disk_size), false)
 }
 

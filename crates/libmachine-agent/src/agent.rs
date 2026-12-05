@@ -477,6 +477,9 @@ struct Job {
 struct JobState {
     stdout: Stream,
     stderr: Stream,
+    /// Set once the leader's PID/PGID is about to be reaped (so its numeric PGID may be reused by
+    /// an unrelated process and must never be signalled via `kill(-pid, ...)` again; board 15800).
+    pgid_reaped: bool,
     /// Set once the process has exited and its output pipes have ended.
     exit: Option<Exit>,
     finished_at: Option<Instant>,
@@ -533,6 +536,28 @@ impl Jobs {
 /// Numbers the connections attaching to commands.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
+/// Waits for child `pid` to exit WITHOUT reaping it (`WNOWAIT`), keeping its PID and process group
+/// ID pinned in the kernel as an unreaped zombie while output pipes drain so `kill(-pid, ...)` can
+/// still signal surviving descendants without ever colliding with a reused PGID (board 15800).
+fn wait_unreaped(pid: u32) -> io::Result<()> {
+    loop {
+        // SAFETY: `siginfo_t` is plain C data; all zeroes is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT)` only inspects our child `pid`
+        // without reaping it.
+        let rc = unsafe {
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 fn kill_group(pgid: u32, signal: i32) -> io::Result<()> {
     // SAFETY: plain system call. The group is the process's own, made for
     // it by process_group(0).
@@ -568,7 +593,9 @@ fn janitor(jobs: &Jobs) {
             if now < at {
                 next = Some(next.map_or(at, |n| n.min(at)));
             } else if st.finished_at.is_none() {
-                let _ = kill_group(job.pid, libc::SIGKILL);
+                if !st.pgid_reaped {
+                    let _ = kill_group(job.pid, libc::SIGKILL);
+                }
                 st.orphan_killed = true;
             } else {
                 expired.push(id);
@@ -681,7 +708,8 @@ fn deliver_signal(
     match st.signals.check(seq) {
         Ok(SignalSeqStatus::Duplicate) => Frame::Done,
         Ok(SignalSeqStatus::New) => {
-            let delivered = if st.exit.is_none() { kill(signal) } else { Ok(()) };
+            let delivered =
+                if st.exit.is_none() && !st.pgid_reaped { kill(signal) } else { Ok(()) };
             match delivered {
                 Ok(()) => {
                     st.signals.record_delivered(seq);
@@ -862,11 +890,34 @@ fn feed_stdin(job: &Job, mut stdin: ChildStdin) {
 }
 
 /// Waits for the process, then for its output to end: then it has exited.
+///
+/// Uses `waitid(..., WEXITED | WNOWAIT)` to hold the leader unreaped (pinning its PID/PGID in the
+/// kernel) while stdout/stderr pumps drain, then sets `st.pgid_reaped = true` under `job.state`
+/// immediately before reaping `child` so no concurrent `signal_job`, `release`, or `janitor` can
+/// ever signal a reused numeric process group ID (board 15800).
 fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandle<()>; 2]) {
-    let status = child.wait();
-    for p in pumps {
-        let _ = p.join();
-    }
+    let status = if wait_unreaped(job.pid).is_ok() {
+        for p in pumps {
+            let _ = p.join();
+        }
+        {
+            let mut st = lock(&job.state);
+            st.pgid_reaped = true;
+        }
+        child.wait()
+    } else {
+        // Fallback if `waitid(WNOWAIT)` is unavailable: disable further PGID signalling before
+        // reaping so a reused PGID can never be signalled while pumps drain.
+        {
+            let mut st = lock(&job.state);
+            st.pgid_reaped = true;
+        }
+        let status = child.wait();
+        for p in pumps {
+            let _ = p.join();
+        }
+        status
+    };
     let exit = match status {
         Ok(st) => match (st.code(), st.signal()) {
             (Some(code), _) => Exit::Code(code),
@@ -1072,7 +1123,7 @@ fn detach(jobs: &Jobs, job: &Job, me: u64) {
 /// succeeds (or the job has already exited), so a failed `SIGKILL` leaves the
 /// job tracked for retry and janitor cleanup (review 454 #2906).
 fn release_state(st: &mut JobState, kill: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    if st.exit.is_none() {
+    if st.exit.is_none() && !st.pgid_reaped {
         kill()?;
     }
     st.released = true;
@@ -1141,6 +1192,7 @@ mod tests {
             stdin_close: false,
             stdin_gone: false,
             signals: SignalSeqs::default(),
+            pgid_reaped: false,
             exit: None,
             detached_since: None,
             finished_at: None,
@@ -1225,5 +1277,99 @@ mod tests {
             table.forgotten.contains(id),
             "released job ID must be recorded in forgotten table so delayed Exec gets ESRCH"
         );
+    }
+
+    /// Board 15800: once `pgid_reaped` is set (immediately before reaping the leader PID/PGID),
+    /// neither `deliver_signal` nor `release_state` may call `kill(-pid, ...)` even while
+    /// `st.exit` is still `None`.
+    #[test]
+    fn deliver_signal_and_release_skip_kill_once_pgid_reaped() {
+        let mut st = empty_state();
+        st.pgid_reaped = true;
+        let mut signal_kills = 0usize;
+        let reply = deliver_signal(&mut st, 42, 1, libc::SIGTERM, |_| {
+            signal_kills += 1;
+            Ok(())
+        });
+        assert_eq!(reply, Frame::Done);
+        assert_eq!(signal_kills, 0, "deliver_signal must not kill a reaped PGID");
+
+        let mut release_kills = 0usize;
+        release_state(&mut st, || {
+            release_kills += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(release_kills, 0, "release_state must not kill a reaped PGID");
+        assert!(st.released);
+    }
+
+    /// Board 15800: while a descendant still holds stdout open after the leader process exits,
+    /// `wait()` keeps the leader unreaped via `waitid(WNOWAIT)` (pinning its PID/PGID in the
+    /// kernel) so `release()` can still safely SIGKILL the process group without PID reuse.
+    #[test]
+    fn wait_keeps_exited_leader_unreaped_while_descendant_holds_pipe_open() {
+        let jobs = Arc::new(Jobs {
+            table: Mutex::new(Table { jobs: HashMap::new(), forgotten: Forgotten::new(FORGOTTEN) }),
+            janitor: Condvar::new(),
+        });
+        let req = ExecRequest {
+            program: b"/bin/sh".to_vec(),
+            args: vec![b"-c".to_vec(), b"sleep 30 & echo ready; exit 0".to_vec()],
+            env: vec![(b"PATH".to_vec(), DEFAULT_PATH.as_bytes().to_vec())],
+            cwd: None,
+            stdin: false,
+        };
+        let job = start(0x15800, req, &jobs).unwrap();
+        lock(&jobs.table).jobs.insert(job.id, Arc::clone(&job));
+
+        // Wait until the leader printed "ready" and exited, while `sleep 30` still holds stdout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = lock(&job.state);
+            if st.stdout.end() >= 6 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for ready output");
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Wait briefly for the shell leader to become a zombie (state 'Z' in /proc/<pid>/stat),
+        // confirming it exited yet has NOT been reaped while the pipe pump is still open.
+        let stat_path = format!("/proc/{}/stat", job.pid);
+        let mut saw_zombie = false;
+        while Instant::now() < deadline {
+            if let Ok(stat) = std::fs::read_to_string(&stat_path)
+                && stat.contains(") Z ")
+            {
+                saw_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_zombie,
+            "exited leader must remain an unreaped zombie pinning its PGID while pipes stay open"
+        );
+        {
+            let st = lock(&job.state);
+            assert!(!st.pgid_reaped, "pgid must stay pinned while pumps are still running");
+            assert!(st.exit.is_none());
+        }
+
+        // Releasing the job sends SIGKILL to the still-pinned process group, killing `sleep 30`,
+        // closing the pipe, and allowing `wait()` to mark `pgid_reaped = true` and reap cleanly.
+        release(&jobs, &job).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = lock(&job.state);
+            if st.exit.is_some() && st.pgid_reaped {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for job waiter to reap leader");
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

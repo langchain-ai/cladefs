@@ -260,16 +260,49 @@ impl Drop for HostRun {
     }
 }
 
+/// Mapping and dirty-commit state of a private unit in [`PrivateMemory`] (board 16126).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateState {
+    /// Mapped writable into the guest; holds uncommitted guest modifications.
+    MappedRw,
+    /// Mapped read-only from private memory; `dirty == true` means a snapshot failed to roll back
+    /// to writable and the unit still holds uncommitted bytes that must be included in the next
+    /// `snapshot_dirty_disk`.
+    MappedRo { dirty: bool },
+    /// Unmapped from the guest (e.g. a stage-2 remap failed after `unmap`), while the private
+    /// copy and its `state.private` host-page refcount remain intact in [`PrivateMemory`].
+    Unmapped { dirty: bool },
+}
+
+impl PrivateState {
+    fn is_dirty(self) -> bool {
+        matches!(
+            self,
+            Self::MappedRw | Self::MappedRo { dirty: true } | Self::Unmapped { dirty: true }
+        )
+    }
+
+    fn is_mapped(self) -> bool {
+        !matches!(self, Self::Unmapped { .. })
+    }
+}
+
 /// A unit of the window, as the guest has it.
 enum Unit {
     /// The window's page at `phys`, mapped read-only from `_run`, which it keeps mapped.
     Named { _run: Arc<HostRun>, phys: PhysLocation },
-    /// Its private copy, in the window's private memory, mapped writable.
-    Private,
-    /// A committed private copy of a disk window (`F_DISK`): still mapped from the window's
-    /// private memory, read-only, so reads run natively and a subsequent write traps and flips it
-    /// back to [`Unit::Private`] without copying.
-    CleanPrivate,
+    /// Its private copy, in the window's private memory (writable, read-only, or temporarily
+    /// unmapped after a failed stage-2 remap so dirty bytes are never lost; board 16126).
+    Private(PrivateState),
+}
+
+impl Unit {
+    fn is_mapped(&self) -> bool {
+        match self {
+            Self::Named { .. } => true,
+            Self::Private(ps) => ps.is_mapped(),
+        }
+    }
 }
 
 /// What the window's units are, the units not here being unmapped.
@@ -475,18 +508,42 @@ impl HvfSecondStage {
                 if state.released {
                     return Err(Errno::ENOTCONN);
                 }
-                match (state.units.get(&at), access) {
-                    (Some(Unit::Private), _)
-                    | (Some(Unit::Named { .. } | Unit::CleanPrivate), Access::Read) => {
+                let current = match state.units.get(&at) {
+                    Some(Unit::Named { .. }) => Some(None),
+                    Some(Unit::Private(ps)) => Some(Some(*ps)),
+                    None => None,
+                };
+                match (current, access) {
+                    (Some(Some(PrivateState::MappedRw)), _)
+                    | (Some(None | Some(PrivateState::MappedRo { .. })), Access::Read) => {
                         return Ok(FaultOutcome::Resolved);
                     }
-                    (Some(Unit::CleanPrivate), Access::Write) => {
+                    (Some(Some(PrivateState::Unmapped { dirty })), Access::Read) => {
+                        let Some((memory, _)) = self.private.get() else {
+                            return Err(Errno::EIO);
+                        };
+                        // SAFETY: The private memory, mapped as long as the stage, which unmaps
+                        // every unit from the guest before it goes.
+                        let mapped = unsafe {
+                            let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                            self.guest.map(at, ptr, self.unit, false)
+                        };
+                        if let Err(err) = mapped {
+                            log::error!(
+                                "mapping unmapped private DAX unit at {at:#x} read-only: {err}"
+                            );
+                            return Err(Errno::EIO);
+                        }
+                        state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty }));
+                        return Ok(FaultOutcome::Resolved);
+                    }
+                    (Some(Some(PrivateState::MappedRo { dirty })), Access::Write) => {
                         let Some((memory, _)) = self.private.get() else {
                             return Err(Errno::EROFS);
                         };
                         if let Err(err) = self.guest.unmap(at, self.unit) {
                             log::error!(
-                                "unmapping clean private DAX unit at {at:#x} for write: {err}"
+                                "unmapping read-only private DAX unit at {at:#x} for write: {err}"
                             );
                             return Err(Errno::EIO);
                         }
@@ -498,22 +555,44 @@ impl HvfSecondStage {
                         };
                         if let Err(err) = mapped {
                             log::error!(
-                                "remapping clean private DAX unit at {at:#x} writable: {err}"
+                                "remapping read-only private DAX unit at {at:#x} writable: {err}"
                             );
-                            state.units.remove(&at);
-                            self.end_private(&mut state, &[at]);
+                            // Preserve the private copy and dirty bit instead of discarding it
+                            // (board 16126).
+                            state.units.insert(at, Unit::Private(PrivateState::Unmapped { dirty }));
                             return Err(Errno::EIO);
                         }
-                        state.units.insert(at, Unit::Private);
+                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
                         return Ok(FaultOutcome::Resolved);
                     }
-                    (Some(Unit::Named { .. }), Access::Write) => {
+                    (Some(Some(PrivateState::Unmapped { .. })), Access::Write) => {
+                        let Some((memory, _)) = self.private.get() else {
+                            return Err(Errno::EROFS);
+                        };
+                        // SAFETY: The private memory, mapped as long as the stage, which unmaps
+                        // every unit from the guest before it goes.
+                        let mapped = unsafe {
+                            let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                            self.guest.map(at, ptr, self.unit, true)
+                        };
+                        if let Err(err) = mapped {
+                            log::error!(
+                                "mapping unmapped private DAX unit at {at:#x} writable: {err}"
+                            );
+                            return Err(Errno::EIO);
+                        }
+                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+                        return Ok(FaultOutcome::Resolved);
+                    }
+                    (Some(None), Access::Write) => {
                         let start = std::time::Instant::now();
                         self.privatize(&mut state, at..at + self.unit)?;
                         self.count_copies(1, start);
                         return Ok(FaultOutcome::Resolved);
                     }
-                    (None, _) if asked == Some(state.unmaps) => return Err(Errno::ENOENT),
+                    (None, _) if asked == Some(state.unmaps) => {
+                        return Err(Errno::ENOENT);
+                    }
                     (None, _) => asked = Some(state.unmaps),
                 }
             }
@@ -589,8 +668,13 @@ impl HvfSecondStage {
             let mut all = true;
             for at in (offset..end).step_by(self.unit as usize) {
                 match state.units.get(&at) {
-                    Some(Unit::Named { .. } | Unit::CleanPrivate) => named += 1,
-                    Some(Unit::Private) => {}
+                    Some(
+                        Unit::Named { .. }
+                        | Unit::Private(
+                            PrivateState::MappedRo { .. } | PrivateState::Unmapped { .. },
+                        ),
+                    ) => named += 1,
+                    Some(Unit::Private(PrivateState::MappedRw)) => {}
                     None => all = false,
                 }
             }
@@ -614,12 +698,16 @@ impl HvfSecondStage {
             return Err(Errno::EROFS);
         };
         let mut named: Vec<(u64, PhysLocation)> = Vec::new();
-        let mut clean: Vec<u64> = Vec::new();
+        let mut non_rw_private: Vec<(u64, PrivateState)> = Vec::new();
         for (&at, unit) in state.units.range(range) {
             match unit {
                 Unit::Named { phys, .. } => named.push((at, *phys)),
-                Unit::CleanPrivate => clean.push(at),
-                Unit::Private => {}
+                Unit::Private(
+                    ps @ (PrivateState::MappedRo { .. } | PrivateState::Unmapped { .. }),
+                ) => {
+                    non_rw_private.push((at, *ps));
+                }
+                Unit::Private(PrivateState::MappedRw) => {}
             }
         }
         let mut new_pages: Vec<u64> = (named.iter())
@@ -630,24 +718,38 @@ impl HvfSecondStage {
         if (state.private.len() + new_pages.len()) as u64 > *most {
             return Err(Errno::ENOMEM);
         }
-        for at in clean {
-            if let Err(err) = self.guest.unmap(at, self.unit) {
-                log::error!("unmapping clean private DAX unit at {at:#x}: {err}");
-                return Err(Errno::EIO);
+        for (at, ps) in non_rw_private {
+            if let PrivateState::MappedRo { dirty } = ps {
+                if let Err(err) = self.guest.unmap(at, self.unit) {
+                    log::error!("unmapping read-only private DAX unit at {at:#x}: {err}");
+                    return Err(Errno::EIO);
+                }
+                // SAFETY: The private memory, mapped as long as the stage, which unmaps every unit
+                // from the guest before it goes.
+                let mapped = unsafe {
+                    let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                    self.guest.map(at, ptr, self.unit, true)
+                };
+                if let Err(err) = mapped {
+                    log::error!("remapping read-only private DAX unit at {at:#x} writable: {err}");
+                    // Preserve the private copy and dirty bit instead of discarding it
+                    // (board 16126).
+                    state.units.insert(at, Unit::Private(PrivateState::Unmapped { dirty }));
+                    return Err(Errno::EIO);
+                }
+            } else {
+                // SAFETY: The private memory, mapped as long as the stage, which unmaps every unit
+                // from the guest before it goes.
+                let mapped = unsafe {
+                    let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                    self.guest.map(at, ptr, self.unit, true)
+                };
+                if let Err(err) = mapped {
+                    log::error!("mapping unmapped private DAX unit at {at:#x} writable: {err}");
+                    return Err(Errno::EIO);
+                }
             }
-            // SAFETY: The private memory, mapped as long as the stage, which unmaps every unit
-            // from the guest before it goes.
-            let mapped = unsafe {
-                let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                self.guest.map(at, ptr, self.unit, true)
-            };
-            if let Err(err) = mapped {
-                log::error!("remapping clean private DAX unit at {at:#x} writable: {err}");
-                state.units.remove(&at);
-                self.end_private(state, &[at]);
-                return Err(Errno::EIO);
-            }
-            state.units.insert(at, Unit::Private);
+            state.units.insert(at, Unit::Private(PrivateState::MappedRw));
         }
         for (at, phys) in named {
             let Some((fd, _)) = self.memory(phys.arena) else {
@@ -676,7 +778,7 @@ impl HvfSecondStage {
                 state.units.remove(&at);
                 return Err(Errno::EIO);
             }
-            state.units.insert(at, Unit::Private);
+            state.units.insert(at, Unit::Private(PrivateState::MappedRw));
             *state.private.entry(host_page_of(at)).or_insert(0) += 1;
         }
         Ok(())
@@ -807,7 +909,7 @@ impl HvfSecondStage {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
         for (&at, unit) in &state.units {
-            if !matches!(unit, Unit::Private) {
+            if !matches!(unit, Unit::Private(ps) if ps.is_dirty()) {
                 continue;
             }
             match runs.last_mut() {
@@ -843,7 +945,13 @@ impl HvfSecondStage {
 
     /// How many units are mapped into the guest.
     pub fn installed(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).units.len() as u64
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .units
+            .values()
+            .filter(|unit| unit.is_mapped())
+            .count() as u64
     }
 
     /// Runs overwritten and left out to keep within a budget: none, as it has no budget to keep.
@@ -851,13 +959,14 @@ impl HvfSecondStage {
         [0; 2]
     }
 
-    /// Re-arms every dirty [`Unit::Private`] unit read-only ([`Unit::CleanPrivate`]) and writes a
-    /// snapshot of their `(offset: u64, bytes: [u8; unit])` records into an unlinked temporary
-    /// file, returning `(units, Some(fd))` — or `(0, None)` if no units are dirty.
+    /// Re-arms every dirty private unit read-only (or keeps already-unmapped dirty units unmapped)
+    /// and writes a snapshot of their `(offset: u64, bytes: [u8; unit])` records into an unlinked
+    /// temporary file, returning `(units, Some(fd))` — or `(0, None)` if no units are dirty.
     ///
     /// Used by `F_DAX` + `F_DISK` commits so the extent daemon can persist every dirty disk page
     /// into the cell's `BlockDevice` while concurrent guest writes trap and re-dirty into the next
-    /// commit.
+    /// commit. Any mapping or I/O failure preserves every dirty unit's private bytes and dirty
+    /// flag so a retry never omits committed writes (board 16126).
     pub fn snapshot_dirty_disk(&self) -> std::result::Result<(u64, Option<OwnedFd>), Errno> {
         use std::io::Write as _;
         // outside the simulation: macOS HVF stage's own unlinked temporary transfer file.
@@ -869,10 +978,13 @@ impl HvfSecondStage {
         let Some((memory, _)) = self.private.get() else {
             return Err(Errno::EINVAL);
         };
-        let dirty: Vec<u64> = state
+        let dirty: Vec<(u64, PrivateState)> = state
             .units
             .iter()
-            .filter_map(|(&at, unit)| matches!(unit, Unit::Private).then_some(at))
+            .filter_map(|(&at, unit)| match unit {
+                Unit::Private(ps) if ps.is_dirty() => Some((at, *ps)),
+                _ => None,
+            })
             .collect();
         if dirty.is_empty() {
             return Ok((0, None));
@@ -896,52 +1008,108 @@ impl HvfSecondStage {
         let _ = std::fs::remove_file(&path);
         let mut writer = std::io::BufWriter::with_capacity(64 << 10, file);
         let unit_len = self.unit as usize;
-        let mut transitioned = Vec::with_capacity(dirty.len());
-        let rollback = |state: &mut State, transitioned: &[u64]| {
-            for &at in transitioned {
-                if let Err(err) = self.guest.unmap(at, self.unit) {
-                    log::error!("rolling back snapshot_dirty_disk unmap at {at:#x}: {err}");
-                    continue;
+        let mut transitioned: Vec<(u64, PrivateState)> = Vec::with_capacity(dirty.len());
+        let rollback = |state: &mut State, transitioned: &[(u64, PrivateState)]| {
+            for &(at, prev) in transitioned {
+                match prev {
+                    PrivateState::MappedRw => {
+                        if let Err(err) = self.guest.unmap(at, self.unit) {
+                            log::error!("rolling back snapshot_dirty_disk unmap at {at:#x}: {err}");
+                            // Still mapped RO: keep dirty so the next snapshot retries it.
+                            state
+                                .units
+                                .insert(at, Unit::Private(PrivateState::MappedRo { dirty: true }));
+                            continue;
+                        }
+                        // SAFETY: `at + unit_len <= memory.len` because every unit offset in
+                        // `state.units` is unit-aligned within `self.size == memory.len`, and
+                        // `memory` outlives the stage.
+                        let mapped = unsafe {
+                            let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                            self.guest.map(at, ptr, self.unit, true)
+                        };
+                        if let Err(err) = mapped {
+                            log::error!("rolling back snapshot_dirty_disk map at {at:#x}: {err}");
+                            // Unmapped from guest, but keep the private copy and dirty bit intact
+                            // instead of calling `end_private` (board 16126).
+                            state
+                                .units
+                                .insert(at, Unit::Private(PrivateState::Unmapped { dirty: true }));
+                            continue;
+                        }
+                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+                    }
+                    PrivateState::MappedRo { .. } => {
+                        state
+                            .units
+                            .insert(at, Unit::Private(PrivateState::MappedRo { dirty: true }));
+                    }
+                    PrivateState::Unmapped { .. } => {
+                        let restored = match state.units.get(&at) {
+                            Some(Unit::Private(PrivateState::MappedRo { .. })) => {
+                                PrivateState::MappedRo { dirty: true }
+                            }
+                            _ => PrivateState::Unmapped { dirty: true },
+                        };
+                        state.units.insert(at, Unit::Private(restored));
+                    }
                 }
-                // SAFETY: `at + unit_len <= memory.len` because every unit offset in `state.units`
-                // is unit-aligned within `self.size == memory.len`, and `memory` outlives the stage.
-                let mapped = unsafe {
-                    let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                    self.guest.map(at, ptr, self.unit, true)
-                };
-                if let Err(err) = mapped {
-                    log::error!("rolling back snapshot_dirty_disk map at {at:#x}: {err}");
-                    state.units.remove(&at);
-                    self.end_private(state, &[at]);
-                    continue;
-                }
-                state.units.insert(at, Unit::Private);
             }
         };
-        for &at in &dirty {
-            // Re-arm read-only BEFORE reading the bytes so any concurrent guest store traps and
-            // waits for `self.state` rather than slipping past this commit.
-            if let Err(err) = self.guest.unmap(at, self.unit) {
-                log::error!("snapshot_dirty_disk unmap at {at:#x}: {err}");
-                rollback(&mut state, &transitioned);
-                return Err(Errno::EIO);
+        for &(at, prev) in &dirty {
+            match prev {
+                PrivateState::MappedRw => {
+                    // Re-arm read-only BEFORE reading the bytes so any concurrent guest store
+                    // traps and waits for `self.state` rather than slipping past this commit.
+                    if let Err(err) = self.guest.unmap(at, self.unit) {
+                        log::error!("snapshot_dirty_disk unmap at {at:#x}: {err}");
+                        rollback(&mut state, &transitioned);
+                        return Err(Errno::EIO);
+                    }
+                    // SAFETY: `at + unit_len <= memory.len` because every unit offset in
+                    // `state.units` is unit-aligned within `self.size == memory.len`, and
+                    // `memory` outlives the stage.
+                    let mapped = unsafe {
+                        let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                        self.guest.map(at, ptr, self.unit, false)
+                    };
+                    if let Err(err) = mapped {
+                        log::error!("snapshot_dirty_disk map RO at {at:#x}: {err}");
+                        // Keep private bytes and dirty flag intact in `Unmapped { dirty: true }`
+                        // so a retry still commits them (board 16126).
+                        state
+                            .units
+                            .insert(at, Unit::Private(PrivateState::Unmapped { dirty: true }));
+                        rollback(&mut state, &transitioned);
+                        return Err(Errno::EIO);
+                    }
+                    state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
+                    transitioned.push((at, prev));
+                }
+                PrivateState::MappedRo { .. } => {
+                    // Already mapped read-only in the guest; clear dirty for this snapshot.
+                    state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
+                    transitioned.push((at, prev));
+                }
+                PrivateState::Unmapped { .. } => {
+                    // Already unmapped from the guest (inaccessible to guest writes); map RO if
+                    // possible so subsequent guest reads run without trapping, otherwise leave
+                    // unmapped clean.
+                    // SAFETY: Same bounds as above; `memory` outlives the stage.
+                    let mapped = unsafe {
+                        let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                        self.guest.map(at, ptr, self.unit, false)
+                    };
+                    let next = if mapped.is_ok() {
+                        PrivateState::MappedRo { dirty: false }
+                    } else {
+                        PrivateState::Unmapped { dirty: false }
+                    };
+                    state.units.insert(at, Unit::Private(next));
+                    transitioned.push((at, prev));
+                }
             }
-            // SAFETY: `at + unit_len <= memory.len` because every unit offset in `state.units` is
-            // unit-aligned within `self.size == memory.len`, and `memory` outlives the stage.
-            let mapped = unsafe {
-                let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
-                self.guest.map(at, ptr, self.unit, false)
-            };
-            if let Err(err) = mapped {
-                log::error!("snapshot_dirty_disk map RO at {at:#x}: {err}");
-                state.units.remove(&at);
-                self.end_private(&mut state, &[at]);
-                rollback(&mut state, &transitioned);
-                return Err(Errno::EIO);
-            }
-            state.units.insert(at, Unit::CleanPrivate);
-            transitioned.push(at);
-            // SAFETY: Same bounds as above; now mapped RO to the guest and guarded by `state`.
+            // SAFETY: Same bounds as above; now non-writable to the guest and guarded by `state`.
             let bytes = unsafe {
                 std::slice::from_raw_parts(memory.base.as_ptr().add(at as usize), unit_len)
             };
@@ -968,7 +1136,8 @@ impl HvfSecondStage {
             return;
         }
         state.released = true;
-        let units: Vec<u64> = state.units.keys().copied().collect();
+        let units: Vec<u64> =
+            state.units.iter().filter_map(|(&at, unit)| unit.is_mapped().then_some(at)).collect();
         for (start, len) in self.unit_runs(&units) {
             if let Err(err) = self.guest.unmap(start, len) {
                 log::warn!("releasing DAX window run {len:#x} bytes at {start:#x}: {err}");
@@ -1029,7 +1198,7 @@ impl HvfSecondStage {
         // after each `guest.map` call succeeds so a failure leaves `state.units` accurate.
         let mut to_map: Vec<(u64, u64)> = Vec::new();
         for at in (offset..end).step_by(self.unit as usize) {
-            if matches!(state.units.get(&at), Some(Unit::Private | Unit::CleanPrivate)) {
+            if matches!(state.units.get(&at), Some(Unit::Private(_))) {
                 continue;
             }
             match to_map.last_mut() {
@@ -1083,15 +1252,18 @@ impl HvfSecondStage {
         let host_page = page_size();
         let whole = offset - offset % host_page..end.next_multiple_of(host_page).min(self.size);
         let mut gone = Vec::new();
+        let mut unmapped_private = Vec::new();
         for (&at, unit) in state.units.range(whole) {
             match (unit, private) {
                 (Unit::Named { .. }, _) => gone.push((at, false)),
-                (Unit::Private | Unit::CleanPrivate, Private::End)
-                    if (offset..end).contains(&at) =>
-                {
-                    gone.push((at, true));
+                (Unit::Private(ps), Private::End) if (offset..end).contains(&at) => {
+                    if ps.is_mapped() {
+                        gone.push((at, true));
+                    } else {
+                        unmapped_private.push(at);
+                    }
                 }
-                (Unit::Private | Unit::CleanPrivate, _) => {}
+                (Unit::Private(_), _) => {}
             }
         }
         let gone_offsets: Vec<u64> = gone.iter().map(|&(at, _)| at).collect();
@@ -1111,6 +1283,10 @@ impl HvfSecondStage {
                 }
                 idx += 1;
             }
+        }
+        for at in unmapped_private {
+            state.units.remove(&at);
+            ended.push(at);
         }
         self.end_private(&mut state, &ended);
         state.unmaps += 1;
@@ -1733,5 +1909,222 @@ mod tests {
         stage.release();
         assert_eq!(*guest.unmapped.lock().unwrap(), vec![(unit, unit)]);
         assert_eq!(stage.installed(), 0);
+    }
+
+    /// Board 16126: `snapshot_dirty_disk` and its rollback must never discard private dirty bytes
+    /// or lose dirty ownership when `guest.map` (RO or RW) or `guest.unmap` fails.
+    #[test]
+    fn snapshot_dirty_disk_preserves_dirty_units_across_map_and_rollback_failures() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::sync::atomic::AtomicBool;
+
+        struct FaultyGuest {
+            fail_map_ro: AtomicBool,
+            fail_map_rw: AtomicBool,
+            fail_unmap_at: Mutex<Option<u64>>,
+            fail_map_ro_at: Mutex<Option<u64>>,
+            unmapped: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl Default for FaultyGuest {
+            fn default() -> Self {
+                Self {
+                    fail_map_ro: AtomicBool::new(false),
+                    fail_map_rw: AtomicBool::new(false),
+                    fail_unmap_at: Mutex::new(None),
+                    fail_map_ro_at: Mutex::new(None),
+                    unmapped: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl GuestMemory for FaultyGuest {
+            unsafe fn map(
+                &self,
+                offset: u64,
+                _host: NonNull<u8>,
+                _len: u64,
+                write: bool,
+            ) -> std::io::Result<()> {
+                if !write
+                    && (self.fail_map_ro.load(Ordering::SeqCst)
+                        || *self.fail_map_ro_at.lock().unwrap() == Some(offset))
+                {
+                    return Err(std::io::Error::other("simulated RO map failure"));
+                }
+                if write && self.fail_map_rw.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("simulated RW map failure"));
+                }
+                Ok(())
+            }
+
+            fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+                if *self.fail_unmap_at.lock().unwrap() == Some(offset) {
+                    return Err(std::io::Error::other("simulated unmap failure"));
+                }
+                self.unmapped.lock().unwrap().push((offset, len));
+                Ok(())
+            }
+        }
+
+        let unit = map_unit();
+        let make_stage = || {
+            let mut arena = tempfile::tempfile().unwrap();
+            arena.write_all(&[7; 256 << 10]).unwrap();
+            let guest = Arc::new(FaultyGuest::default());
+            let stage = HvfSecondStage::new(
+                1 << 20,
+                vec![(ArenaId::DEFAULT, OwnedFd::from(arena))],
+                guest.clone(),
+            )
+            .unwrap();
+            stage.copy_on_write(8).unwrap();
+            stage.serve(Arc::new(Silent)).unwrap();
+            (stage, guest)
+        };
+
+        let read_records = |fd: OwnedFd, count: u64| -> Vec<(u64, u8)> {
+            let mut f = std::fs::File::from(fd);
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut out = Vec::new();
+            let mut off_buf = [0u8; 8];
+            let mut page_buf = vec![0u8; unit as usize];
+            for _ in 0..count {
+                f.read_exact(&mut off_buf).unwrap();
+                f.read_exact(&mut page_buf).unwrap();
+                out.push((u64::from_le_bytes(off_buf), page_buf[0]));
+            }
+            out
+        };
+
+        // Case 1: RO remap fails during `snapshot_dirty_disk` on the sole private unit of its
+        // host page. Its private memory and dirty state must survive for retry.
+        {
+            let (stage, guest) = make_stage();
+            stage.map(0, at(0), unit);
+            {
+                let mut state = stage.state.lock().unwrap();
+                stage.privatize(&mut state, 0..unit).unwrap();
+            }
+            let (memory, _) = stage.private.get().unwrap();
+            // SAFETY: Unit 0 is private within `memory`.
+            unsafe { *memory.base.as_ptr() = 0xA5 };
+
+            guest.fail_map_ro.store(true, Ordering::SeqCst);
+            assert_eq!(stage.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::EIO));
+            assert_eq!(
+                stage.private_pages(),
+                1,
+                "private page must not be given back on RO failure"
+            );
+            assert_eq!(stage.private_runs().unwrap(), vec![0..unit]);
+
+            // Retry once RO mapping works again: unit 0 with byte 0xA5 must be snapshotted.
+            guest.fail_map_ro.store(false, Ordering::SeqCst);
+            let (count, fd) = stage.snapshot_dirty_disk().unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(read_records(fd.unwrap(), count), vec![(0, 0xA5)]);
+            assert_eq!(stage.snapshot_dirty_disk().unwrap().0, 0);
+        }
+
+        // Case 2: Unit 0 transitions to RO clean, unit 1 fails RO remap, and rollback's `unmap`
+        // fails on unit 0 -> unit 0 stays `MappedRo { dirty: true }`, unit 1 stays
+        // `Unmapped { dirty: true }`, and retry snapshots BOTH with original bytes.
+        {
+            struct RollbackUnmapFailGuest {
+                unmaps_0: AtomicU64,
+                fail_map_ro_at: u64,
+            }
+            impl GuestMemory for RollbackUnmapFailGuest {
+                unsafe fn map(
+                    &self,
+                    offset: u64,
+                    _host: NonNull<u8>,
+                    _len: u64,
+                    write: bool,
+                ) -> std::io::Result<()> {
+                    if !write && offset == self.fail_map_ro_at {
+                        return Err(std::io::Error::other("RO map failure on unit 1"));
+                    }
+                    Ok(())
+                }
+                fn unmap(&self, offset: u64, _len: u64) -> std::io::Result<()> {
+                    // First unmap of 0 is privatize, second is snapshot, third is rollback -> fail!
+                    if offset == 0 && self.unmaps_0.fetch_add(1, Ordering::SeqCst) == 2 {
+                        return Err(std::io::Error::other("rollback unmap failure on unit 0"));
+                    }
+                    Ok(())
+                }
+            }
+
+            let mut arena = tempfile::tempfile().unwrap();
+            arena.write_all(&[7; 256 << 10]).unwrap();
+            let g2 = Arc::new(RollbackUnmapFailGuest {
+                unmaps_0: AtomicU64::new(0),
+                fail_map_ro_at: unit,
+            });
+            let stage2 =
+                HvfSecondStage::new(1 << 20, vec![(ArenaId::DEFAULT, OwnedFd::from(arena))], g2)
+                    .unwrap();
+            stage2.copy_on_write(8).unwrap();
+            stage2.serve(Arc::new(Silent)).unwrap();
+            stage2.map(0, at(0), 2 * unit);
+            {
+                let mut state = stage2.state.lock().unwrap();
+                stage2.privatize(&mut state, 0..2 * unit).unwrap();
+            }
+            let (mem2, _) = stage2.private.get().unwrap();
+            // SAFETY: Units 0 and 1 are private within `mem2`.
+            unsafe {
+                *mem2.base.as_ptr() = 0x33;
+                *mem2.base.as_ptr().add(unit as usize) = 0x44;
+            }
+            assert_eq!(stage2.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::EIO));
+            assert_eq!(stage2.private_runs().unwrap(), vec![0..2 * unit]);
+            // Even while RO map on unit 1 still fails, unit 0 is MappedRo{dirty:true} and unit 1
+            // is Unmapped{dirty:true}, so retrying `snapshot_dirty_disk` succeeds and snapshots BOTH!
+            let (count, fd) = stage2.snapshot_dirty_disk().unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(read_records(fd.unwrap(), count), vec![(0, 0x33), (unit, 0x44)]);
+        }
+
+        // Case 3: Rollback's RW `guest.map` fails on unit 0 -> unit 0 becomes `Unmapped { dirty:
+        // true }`, private bytes stay intact, guest read fault remaps it RO while preserving
+        // dirty=true, and retry snapshots BOTH units.
+        {
+            let (stage, guest) = make_stage();
+            stage.map(0, at(0), 2 * unit);
+            {
+                let mut state = stage.state.lock().unwrap();
+                stage.privatize(&mut state, 0..2 * unit).unwrap();
+            }
+            let (memory, _) = stage.private.get().unwrap();
+            // SAFETY: Units 0 and 1 are private within `memory`.
+            unsafe {
+                *memory.base.as_ptr() = 0x55;
+                *memory.base.as_ptr().add(unit as usize) = 0x66;
+            }
+            *guest.fail_map_ro_at.lock().unwrap() = Some(unit);
+            guest.fail_map_rw.store(true, Ordering::SeqCst);
+            assert_eq!(stage.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::EIO));
+            assert_eq!(stage.installed(), 0, "both units unmapped after RO+rollback RW failures");
+            assert_eq!(stage.private_runs().unwrap(), vec![0..2 * unit]);
+
+            // Guest read fault on unmapped dirty unit 0 remaps RO without losing dirty bit!
+            *guest.fail_map_ro_at.lock().unwrap() = None;
+            guest.fail_map_rw.store(false, Ordering::SeqCst);
+            assert_eq!(stage.fault(0, Access::Read), Ok(()));
+            assert_eq!(stage.installed(), 1);
+            assert_eq!(stage.private_runs().unwrap(), vec![0..2 * unit]);
+
+            let (count, fd) = stage.snapshot_dirty_disk().unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(read_records(fd.unwrap(), count), vec![(0, 0x55), (unit, 0x66)]);
+
+            // Releasing unmaps only mapped units (unit 0 and unit 1 were mapped RO by retry).
+            guest.unmapped.lock().unwrap().clear();
+            stage.release();
+            assert_eq!(stage.installed(), 0);
+        }
     }
 }

@@ -1252,6 +1252,56 @@ impl Cas {
         self.uploads.retire_pack(pack_key);
     }
 
+    /// Invalidates cached remote or hinted coordinates pointing at `pack_key` whose `(sha, stored)`
+    /// does not appear in `replacement`, retiring those specific `(sha, remote)` pairs so stale
+    /// manifests or prior unlisted-pack scans cannot resurrect them while keeping `pack_key`
+    /// unblacklisted so `replacement` stays discoverable (board 16140, review 615 #3863).
+    pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+        let replacement_set: HashSet<(Sha, Stored)> = replacement.entries.iter().copied().collect();
+        {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let stale_shas: Vec<Sha> = index
+                .map
+                .iter_lru()
+                .filter_map(|(&sha, entry)| {
+                    let stale_remote = entry.remote.as_ref().is_some_and(|r| {
+                        r.key == *pack_key && !replacement_set.contains(&(sha, r.stored))
+                    });
+                    let stale_hint = entry.hinted.as_ref().is_some_and(|r| {
+                        r.key == *pack_key && !replacement_set.contains(&(sha, r.stored))
+                    });
+                    (stale_remote || stale_hint).then_some(sha)
+                })
+                .collect();
+            for sha in stale_shas {
+                let Some(entry) = index.map.peek_mut(&sha) else { continue };
+                if let Some(old) = entry
+                    .remote
+                    .take_if(|r| r.key == *pack_key && !replacement_set.contains(&(sha, r.stored)))
+                {
+                    retired.insert((sha, old.clone()), ());
+                    entry.retired = Some(old);
+                }
+                if entry.hinted.as_ref().is_some_and(|r| {
+                    r.key == *pack_key && !replacement_set.contains(&(sha, r.stored))
+                }) {
+                    entry.hinted = None;
+                }
+            }
+            self.uploads.retire_pack(pack_key);
+        }
+        for &(sha, stored) in &replacement.entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            self.learn_remote(sha, remote.clone());
+            self.attach_waiting_output(sha, remote);
+        }
+    }
+
+    pub(crate) fn forget_local_pack(&self, pack: &Arc<store::Pack>) {
+        self.forget_local(std::slice::from_ref(pack));
+    }
+
     /// Whether either bounded retirement cache has evicted an older invalidation, requiring
     /// conservative bucket revalidation of manifest coordinates recovered after index eviction
     /// (review 563 #3623).
@@ -1500,25 +1550,18 @@ impl Cas {
     /// review 605 #3832, review 612 #3861).
     pub(crate) fn enqueue_reconciled_up_batch(
         &self,
-        batch: Vec<(Arc<str>, Arc<store::Pack>, Option<u64>, u64)>,
+        batch: Vec<(Arc<str>, Arc<store::Pack>, (u64, [u8; 32], bool), u64)>,
     ) {
         if batch.is_empty() {
             return;
         }
         {
             let mut unverified = self.unverified_up.lock().unwrap();
-            for (key, pack, remote_size, _) in &batch {
-                if remote_size.is_none() {
+            for (key, pack, (_, _, corrupt_local), _) in &batch {
+                if !*corrupt_local {
                     pack.mark_verified_in_bucket();
                 }
                 unverified.remove(key.as_ref());
-            }
-        }
-        for (key, pack, remote_size, _) in &batch {
-            if remote_size.is_none() {
-                for (sha, stored) in pack.entries() {
-                    self.confirm_remote(sha, Remote { key: Arc::clone(key), stored });
-                }
             }
         }
         self.uploads.queue_pending_manifests(batch);

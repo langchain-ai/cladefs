@@ -3256,3 +3256,86 @@ async fn concurrent_drop_versions_cannot_resurrect_versions_made() {
     );
     Arc::try_unwrap(writer).ok().expect("only test holds writer").close().await;
 }
+
+/// Board 16129: `map_many_keeping_private` must install all-or-nothing so a failed extent lookup
+/// in a chunk batch never leaves a partial `Zeros` prefix installed in the DAX window (which on
+/// sub-host-page discards would map `DirectZeros` over a live sibling unit).
+#[tokio::test(flavor = "multi_thread")]
+async fn map_many_keeping_private_failure_does_not_install_partial_zeros() {
+    use crate::dax::{Private, SecondStage};
+
+    #[derive(Default)]
+    struct RecordingStage {
+        maps: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl SecondStage for RecordingStage {
+        fn map(&self, offset: u64, _phys: crate::slabs::PhysLocation, len: u64) {
+            self.maps.lock().unwrap().push((offset, len));
+        }
+        fn unmap(&self, _offset: u64, _len: u64, _private: Private) {}
+    }
+
+    let (open_cell, _dir) = cell(4 << 20).await;
+    let unit = crate::dax::map_unit();
+    let window_size = (4 * crate::pages::page_size()).max(4 * unit);
+    let stage = Arc::new(RecordingStage::default());
+    let window = open_cell.create_copying_dax_window(window_size, stage.clone()).unwrap();
+
+    // Write and commit a live extent for sibling unit `[unit, 2 * unit)`.
+    let live_ext = id(&open_cell, 1);
+    let missing_ext = id(&open_cell, 99);
+    write(&open_cell, live_ext, 0, &pattern(0x5A, unit as usize)).await.unwrap();
+    open_cell.commit(None).await.unwrap();
+
+    // Batch 1: `[0, unit)` is `Zeros` followed by missing extent at `[unit, 2 * unit)`.
+    // Must return ENOENT and leave ZERO pieces installed in the DAX window (so faulting offset 0
+    // or `unit` still sees ENOENT rather than a partial `DirectZeros` mapping).
+    let failed = open_cell
+        .map_many_keeping_private(&[
+            WindowMapping { window_offset: 0, len: unit, contents: MappingContents::Zeros },
+            WindowMapping {
+                window_offset: unit,
+                len: unit,
+                contents: MappingContents::Extent { extent: missing_ext, offset: 0 },
+            },
+        ])
+        .await;
+    assert_eq!(failed, Err(Errno::ENOENT));
+    assert!(
+        stage.maps.lock().unwrap().is_empty(),
+        "failed map_many_keeping_private must not map any prefix into the stage"
+    );
+    assert_eq!(
+        window.fault(0, crate::dax::Access::Read).await,
+        Err(Errno::ENOENT),
+        "failed map_many_keeping_private must not install partial Zeros at offset 0"
+    );
+    assert_eq!(
+        window.fault(unit, crate::dax::Access::Read).await,
+        Err(Errno::ENOENT),
+        "sibling unit must remain unmapped until full chunk mapping succeeds"
+    );
+
+    // Batch 2: retry with `[0, unit)` Zeros and `[unit, 2 * unit)` live_ext succeeds atomically
+    // and faults in the sibling cleanly.
+    open_cell
+        .map_many_keeping_private(&[
+            WindowMapping { window_offset: 0, len: unit, contents: MappingContents::Zeros },
+            WindowMapping {
+                window_offset: unit,
+                len: unit,
+                contents: MappingContents::Extent { extent: live_ext, offset: 0 },
+            },
+        ])
+        .await
+        .unwrap();
+    window.fault(0, crate::dax::Access::Read).await.unwrap();
+    window.fault(unit, crate::dax::Access::Read).await.unwrap();
+    assert!(
+        !stage.maps.lock().unwrap().is_empty(),
+        "retry with valid sibling extent must map the host page"
+    );
+    drop(window);
+    open_cell.close().await;
+}

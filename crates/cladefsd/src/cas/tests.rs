@@ -5820,6 +5820,109 @@ async fn same_length_replacement_pack_and_corrupt_local_up_reconcile_safely() {
     }
 }
 
+/// Board 16140 (review 615 #3863): if a recovered damaged-local `.up` pack is replaced at the
+/// same key by a same-length pack containing different blobs between startup reconciliation and
+/// manifest retry, `write_manifests` must detect the table fingerprint mismatch, discard the
+/// stale local `.up` without confirming the old blob or blacklisting the key, and ensure
+/// `find_missing` reports the old blob missing while the replacement remains discoverable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_local_up_same_size_replacement_before_manifest_retry_does_not_confirm_stale_blob()
+{
+    let blob_a = noise(1120, 2048);
+    let blob_b = noise(1121, 2048);
+
+    // 1. Upload a pack containing `blob_a` without a manifest, rename local `.pack` -> `.up`,
+    //    and corrupt its local trailer so recovery must verify via remote suffix table.
+    let cluster = Cluster::new();
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key = cluster.keys("_cas/packs/").await.pop().unwrap();
+    let orig_len = cluster.object(&key).await.len();
+    drop(writer1);
+
+    let mut up_path = None;
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            let up = path.with_extension("up");
+            std::fs::rename(&path, &up).unwrap();
+            let mut bytes = std::fs::read(&up).unwrap();
+            let len = bytes.len();
+            for b in &mut bytes[len - 16..] {
+                *b ^= 0xff;
+            }
+            std::fs::write(&up, &bytes).unwrap();
+            up_path = Some(up);
+        }
+    }
+    let up_path = up_path.expect("expected one .up file");
+
+    // 2. Refuse `_cas/index/` PUT while writer2 boots and completes reconciliation (including
+    //    Phase 2 unlisted-pack scan, which observes `blob_a` before the swap) so the damaged local
+    //    `.up` stays queued for manifest retry.
+    cluster.objects.rule(Op::Put, "_cas/index/", u32::MAX, Act::Refuse);
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    writer2.cas.indexed().await;
+
+    // 3. Replace `key` in the bucket with a same-length pack holding `blob_b`.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_b.len(), orig_len, "replacement pack must match original byte length");
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+
+    // 4. Allow manifest PUTs again and flush: `write_manifests` must detect the table fingerprint
+    //    mismatch, evict stale `blob_a` from `writer2`'s live index, discard the stale local `.up`
+    //    without blacklisting `key`, and leave `blob_b` discoverable.
+    cluster.objects.clear();
+    writer2.flush().await;
+
+    assert!(
+        !up_path.exists(),
+        "stale damaged local .up must be discarded once replacement is detected"
+    );
+    assert!(
+        !writer2.cas.is_pack_retired(&key),
+        "valid replacement pack key must not be blacklisted in retired_packs"
+    );
+    assert!(
+        cluster.keys("_cas/index/").await.is_empty(),
+        "replaced recovered pack must not publish a stale or mixed manifest"
+    );
+    assert_eq!(
+        writer2.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "stale blob_a learned before replacement must be evicted from writer2's live index"
+    );
+    assert_eq!(
+        writer2.cas.find_missing(&[digest(&blob_a)], true).await.unwrap(),
+        vec![digest(&blob_a)],
+        "old blob_a must be reported missing so PutBlob(blob_a) writes durably instead of deduping"
+    );
+    // Re-putting `blob_a` and flushing must upload it so a cold reader retrieves `blob_a`,
+    // and the replacement `blob_b` must remain readable too.
+    writer2.put(&[&blob_a]).await;
+    writer2.flush().await;
+    let cold = cluster.node("cold", Settings { memory_bytes: 0, ..settings() }, false);
+    cold.cas.indexed().await;
+    assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.
