@@ -217,8 +217,9 @@ impl Peers {
     }
 
     /// Has `addresses` be the hosts sharing the bucket, this one's among them or not: those it had
-    /// already kept as they were, down or not, their links too; the others reached anew.
-    pub fn set(&self, addresses: impl IntoIterator<Item = impl AsRef<str>>) {
+    /// already kept as they were, down or not, their links too; the others reached anew. Returns
+    /// the new monotonic ring generation.
+    pub fn set(&self, addresses: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
         let mut ring = self.others.write().unwrap();
         ring.generation = ring.generation.saturating_add(1);
         let mut had: HashMap<String, Arc<Member>> =
@@ -238,6 +239,7 @@ impl Peers {
             });
             ring.members.push(member);
         }
+        ring.generation
     }
 
     /// The hosts sharing the bucket, this one's address first.

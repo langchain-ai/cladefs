@@ -489,12 +489,12 @@ pub(super) fn set_local_on(
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
     log::info!("cladefsd: peers (site {:?}): {}", site_on(daemon), addresses.join(","));
-    peers.set(addresses.clone());
+    let peer_gen = peers.set(addresses.clone());
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
     if let Some(cas) = crate::cas::on(daemon) {
-        cas.prune_peers(&addresses);
+        cas.prune_peers(&addresses, peer_gen);
     }
     *current = PeerGeneration::Scoped;
     Ok(())
@@ -530,12 +530,12 @@ pub(super) fn set_generation_on(
         }
     }
     log::info!("cladefsd: peers: {}", addresses.join(","));
-    peers.set(addresses.clone());
+    let peer_gen = peers.set(addresses.clone());
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
     if let Some(cas) = crate::cas::on(daemon) {
-        cas.prune_peers(&addresses);
+        cas.prune_peers(&addresses, peer_gen);
     }
     let next_gen = match cur {
         Some((cur_bucket, cur_gen)) if cur_bucket == bucket => cur_gen.max(generation),

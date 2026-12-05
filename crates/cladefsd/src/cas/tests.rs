@@ -1112,11 +1112,18 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
     let probe2 = circuits
         .acquire_at(peer, 1, half_open)
         .expect("cancelled probe must release half-open slot");
+    // Review 526 #3382: pruning with `peer` still active must NOT strand the active Half-Open
+    // probe; completing it closes the circuit cleanly.
+    circuits.prune(&[peer.to_owned()], 2);
     probe2.succeeded();
 
-    // Back to Closed: admits concurrent calls again.
-    let pre_prune = circuits.acquire_at(peer, 1, half_open).expect("closed admits");
-    assert!(circuits.acquire_at(peer, 1, half_open).is_some());
+    // Review 526 #3391: admissions from an older `peer_gen` (< installed_peer_gen) are rejected
+    // without recreating circuit state for removed peers.
+    assert!(circuits.acquire_at("10.0.0.99:9185", 1, half_open).is_none());
+
+    // Back to Closed: admits concurrent calls again at the current peer_gen.
+    let pre_prune = circuits.acquire_at(peer, 2, half_open).expect("closed admits");
+    assert!(circuits.acquire_at(peer, 2, half_open).is_some());
 
     // Foreign peers are rejected until pruned by SetPeers, and stale pre-prune guards cannot
     // alter the new ring's circuit state.
@@ -1124,10 +1131,10 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
         let mut inner = circuits.inner.lock().unwrap();
         inner.states.entry(peer.to_owned()).or_default().foreign = true;
     }
-    assert!(circuits.acquire_at(peer, 1, half_open + Duration::from_secs(3600)).is_none());
-    circuits.prune(&[]);
+    assert!(circuits.acquire_at(peer, 2, half_open + Duration::from_secs(3600)).is_none());
+    circuits.prune(&[], 3);
     pre_prune.succeeded();
-    assert!(circuits.acquire_at(peer, 2, half_open).is_some());
+    assert!(circuits.acquire_at(peer, 3, half_open).is_some());
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
@@ -1209,6 +1216,20 @@ async fn stale_peer_hint_falls_through_to_r2_discovery() {
 
     // Single GetBlob retires the stale hint and discovers + reads the real pack from R2.
     assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+
+    // Review 526 #3392: an out-of-range hint pointing past EOF of an EXISTING shorter pack must
+    // also be retired and fall through to R2 discovery rather than returning UNAVAILABLE.
+    let blob2 = noise(31, 4096);
+    let short_key = "_cas/packs/20261204/00000000000000000000000000000001.pack";
+    cluster.raw.put(short_key, vec![0u8; 64].into(), PutMode::Create).await.unwrap();
+    let past_eof = Remote {
+        key: short_key.into(),
+        stored: format::Record::of(format::sha256(&blob2), &blob2, 3).stored_at(10_000),
+    };
+    reader.cas.learn_hint(format::sha256(&blob2), past_eof);
+    writer.put(&[&blob2]).await;
+    writer.flush().await;
+    assert_eq!(reader.get(&blob2).await.as_deref(), Ok(&blob2[..]));
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the

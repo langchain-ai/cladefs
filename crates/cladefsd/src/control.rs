@@ -2144,6 +2144,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<SetScopedPeersRequest>,
     ) -> Result<Response<SetPeersResponse>, Status> {
+        let _update = self.daemon.peers_update.lock().await;
         let SetScopedPeersRequest { peers } = request.into_inner();
         let resolved = match crate::peers::resolve_scoped_peers(&self.daemon, peers) {
             Ok(resolved) => resolved,
@@ -2156,6 +2157,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<SetPeersRequest>,
     ) -> Result<Response<SetPeersResponse>, Status> {
+        let _update = self.daemon.peers_update.lock().await;
         #[allow(deprecated)]
         let SetPeersRequest { addresses, peers, scoped } = request.into_inner();
         let (resolved, publish_events) =

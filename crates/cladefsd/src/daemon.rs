@@ -153,6 +153,10 @@ pub struct Daemon {
     /// overwrite them), serialized with peer list updates so a racing `SetPeers` RPC cannot
     /// overwrite a newer polled generation (hotbed review 140 #520, board 15442).
     pub(super) peers_generation: Mutex<peers::PeerGeneration>,
+    /// Serializes `SetPeers` and `SetScopedPeers` RPCs so a rejected legacy flat update can never
+    /// race past a concurrent `SetScopedPeers` transition and write bucket-global `events`
+    /// (review 526 finding 3383).
+    pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
     /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
@@ -254,6 +258,7 @@ impl Daemon {
             peer_credentials: Mutex::new(None),
             peer_channels: OnceLock::new(),
             peers_generation: Mutex::new(peers::PeerGeneration::default()),
+            peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
             peer_region: OnceLock::new(),
             peer_site: OnceLock::new(),
