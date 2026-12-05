@@ -3530,7 +3530,7 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
 /// `flush_with_capacity` (which commits the `CLADEBLK` root and padded quota atomically together)
 /// can never leave this lookup observing an empty root paired with the padded quota (review 510
 /// #3238), and avoids spawning blocking work that outlives a cancelled `Hold` (review 510 #3239).
-fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
+pub(super) fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
     let quota_cap = open_cell.info()?.capacity;
     if open_cell.kind() == Some(Kind::Disk) {
         let root = open_cell.root().inspect_err(|&err| {

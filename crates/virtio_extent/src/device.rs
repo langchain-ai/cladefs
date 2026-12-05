@@ -478,9 +478,6 @@ impl Device {
                 (*frozen, pmem_window.is_some() && !config.disk && migration)
             }
         };
-        config_space.stream_token =
-            start_stream(&config, &stream, &cell, pmem_window, frozen, no_restore)?;
-        config_space.stream_port = stream.port.to_le();
         let notices = Arc::new(Notices::default());
         notices.resizing.opened(cell.capacity());
         let changes = notices.clone();
@@ -488,6 +485,9 @@ impl Device {
         let answered = notices.clone();
         cell.on_resized(move |capacity, took| answered.resizing.answered(capacity, took));
         hear_stats_asks(&cell, &notices);
+        config_space.stream_token =
+            start_stream(&config, &stream, &cell, pmem_window, frozen, no_restore)?;
+        config_space.stream_port = stream.port.to_le();
 
         let window = match config.dax_window_size {
             Some(size) => {
@@ -892,7 +892,12 @@ impl Device {
                 found: cell.cell(),
             });
         }
-        self.notices.resizing.opened(cell.capacity());
+        // For `F_DISK`, preserve the logical disk size until `start_stream` (or `create_dax_window`
+        // on macOS) attaches the `BlockDevice` and delivers its `CAPACITY` notice rather than
+        // overwriting config space with the padded `OPEN` quota (board 15963).
+        if !self.config.disk {
+            self.notices.resizing.opened(cell.capacity());
+        }
         let changes = self.notices.clone();
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
         let answered = self.notices.clone();

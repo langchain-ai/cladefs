@@ -3536,9 +3536,13 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     drop(disk_cell);
     drop(disk_embedded);
 
-    // Part B: failed online `Connection::resize_disk` must leave `open_cell.capacity` unchanged.
+    // Part B: failed online `Connection::resize_disk` must leave `open_cell.capacity` unchanged,
+    // and attaching an already-padded `F_DISK` cell delivers an initial `CAPACITY` notice carrying
+    // the logical `BlockDevice` size while keeping raw `OPEN` quota semantics (board 15963).
+    let expected_cap = cladefs_core::memory::disk_cell_capacity(initial_size);
+    assert!(expected_cap > initial_size);
     let fail_disk = versions.dir.path().join("f-disk-resize-fail-15661");
-    create_disk_cell(&runtime, &fail_disk, initial_size);
+    create_disk_cell(&runtime, &fail_disk, expected_cap);
     {
         let embedded = runtime
             .block_on(crate::embedded::embed_at(
@@ -3571,13 +3575,33 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
         cladefs_wire::codec::Opening::Create(initial_size, bucket_cell::cell::Kind::Disk),
     )
     .unwrap();
+    assert_eq!(
+        client.capacity(),
+        expected_cap,
+        "raw extent OPEN must keep returning the cell quota before F_DISK attach"
+    );
+    let (cap_tx, cap_rx) = std::sync::mpsc::channel();
+    client.on_capacity(move |cap, ask| {
+        // Test assertion receives capacity notice synchronously before guest_stream returns.
+        let _ = cap_tx.send((cap, ask));
+    });
     let vsock_path = versions.dir.path().join("resize-fail-15661.vsock");
     let bound = UnixListener::bind(&vsock_path).unwrap();
     client
         .guest_stream(false, false, [0x42; 16], Some("disk"), true, false, bound.as_fd())
         .unwrap();
     drop(bound);
-    let expected_cap = cladefs_core::memory::disk_cell_capacity(initial_size);
+    assert_eq!(
+        client.capacity(),
+        initial_size,
+        "F_DISK guest_stream attach must update client.capacity() to the logical disk size (board 15963)"
+    );
+    assert_eq!(
+        cap_rx
+            .try_recv()
+            .expect("initial F_DISK CAPACITY notice must arrive before guest_stream returns"),
+        (initial_size, false)
+    );
     assert_eq!(client.info().unwrap().capacity, expected_cap);
 
     // Tear down the memory backend so `window.resize_disk` fails.
