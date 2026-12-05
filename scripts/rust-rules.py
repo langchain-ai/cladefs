@@ -319,6 +319,27 @@ PROPAGATED = re.compile(r"\s*(?:\|[\w, ]*\|\s*)?(?:=>\s*)?(?:return\s+)?(?:Err\(
 # A line continuing the statement above it: a method chained, a closing bracket, a `?`, a
 # condition's next term.
 CONTINUES = re.compile(r"^\s*(?:\.|\?|\)|\]|&&|\|\|)")
+# What makes an `Option` an error again further on in its statement, at its end: `.ok()` turned
+# back into an `Err` given on with `?`, nothing defaulting it after. Board 16113: the checked
+# conversions of untrusted offsets, `usize::try_from(n).ok()).ok_or_else(|| corrupt(..))?`.
+ERRED_AGAIN = re.compile(r"\.ok_or(?:_else)?\((?:(?!\.unwrap_or|\.ok\(\)|\.unwrap_or_default).)*\?\s*;?\s*$")
+# How many lines a statement the rule reads whole may run to.
+STATEMENT_LINES = 12
+
+
+def statement_on(lines, number, column):
+    """The code of the statement that line `number` of `lines`, from 1, is in, from `column` of
+    that line to its `;` or the end of its block's opening (comments aside), on at most
+    STATEMENT_LINES lines."""
+    code = lines[number - 1].split("//", 1)[0][column:]
+    depth = brackets(code)
+    for following in lines[number:number - 1 + STATEMENT_LINES]:
+        if depth <= 0 and code.rstrip().endswith((";", "{", "}")):
+            break
+        following = following.split("//", 1)[0]
+        code += " " + following.strip()
+        depth += brackets(following)
+    return code.strip()
 
 
 def parent_module(path):
@@ -405,12 +426,17 @@ def silent_fallback(path, text):
                            re.fullmatch(r"\s*(?:\|[\w, ]*\|\s*)?(?:=>\s*)?\{\s*",
                                         code[found.end():]) and
                            PROPAGATED.match(following) or
-                           found.group().startswith("Err") and "matches!(" in code)
+                           found.group().startswith("Err") and "matches!(" in code or
+                           found.group() == ".ok()" and
+                           ERRED_AGAIN.search(statement_on(lines, number, found.end())))
                       for found in DROPPED.finditer(code))
         follows_await = re.match(r"\s*\.unwrap_or(?:_default|_else)?\(", code) and number > 1 \
             and lines[number - 2].split("//", 1)[0].rstrip().endswith(".await")
-        # A `let _ =` its value on the line after.
-        let = LET_DROPPED.search(code) and LET_DROPPED.search(f"{code} {following}")
+        # A `let _ =` its value on the line after; not one whose error is given on with `?`, which
+        # drops only the value of its success.
+        found = LET_DROPPED.search(code)
+        let = found and LET_DROPPED.search(f"{code} {following}") \
+            and not re.search(r"\?\s*;$", statement_on(lines, number, found.start()))
         if not (dropped or follows_await or let) or explained(lines, number):
             continue
         yield Match(path, number, "silent-fallback",

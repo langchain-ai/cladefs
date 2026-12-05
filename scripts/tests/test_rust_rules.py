@@ -182,10 +182,19 @@ class SilentFallback(unittest.TestCase):
                     .unwrap_or_default();
                 let _ = flushed(epoch);
                 let _ = task.await;
+                let _ = opened()?.close();
+                let _ = flushed(epoch?);
+                let n = count().ok().ok_or(E::Uncounted).unwrap_or(1);
+                let n = count()
+                    .ok()
+                    .ok_or_else(|| E::Uncounted)
+                    .unwrap_or_default();
+                let n = count().ok().ok_or(E::Uncounted)?.checked_add(1).ok().unwrap_or(0);
             }
             """), [(4, "silent-fallback"), (6, "silent-fallback"), (7, "silent-fallback"),
                    (8, "silent-fallback"), (11, "silent-fallback"), (12, "silent-fallback"),
-                   (13, "silent-fallback")])
+                   (13, "silent-fallback"), (14, "silent-fallback"), (15, "silent-fallback"),
+                   (16, "silent-fallback"), (18, "silent-fallback"), (21, "silent-fallback")])
 
     def test_one_saying_why_passes_on_its_line_or_over_its_statement(self):
         self.assertEqual(self.matches("""\
@@ -225,6 +234,15 @@ class SilentFallback(unittest.TestCase):
                     }
                 }
                 assert!(matches!(found, Err(_)));
+                let len = end
+                    .checked_sub(start)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| E::Corrupt(format!("span of {key}")))?;
+                let len = usize::try_from(n).ok().ok_or(E::Corrupt)?;
+                let _ = loaded(places).await?;
+                let _ =
+                    loaded(places)
+                        .await?;
             }
             """), [])
 
