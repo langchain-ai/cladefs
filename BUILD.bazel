@@ -49,6 +49,7 @@ filegroup(
         "//crates/block_device:crate_files",
         "//crates/bucket_cell:crate_files",
         "//crates/cladefs:crate_files",
+        "//crates/cladefs_9p_guest:crate_files",
         "//crates/cladefs_config:crate_files",
         "//crates/cladefs_core:crate_files",
         "//crates/cladefs_fs:crate_files",

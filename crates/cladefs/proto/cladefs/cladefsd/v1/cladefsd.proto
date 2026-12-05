@@ -370,6 +370,19 @@ service Cladefsd {
   rpc UnmountDisk(UnmountDiskRequest) returns (UnmountDiskResponse);
   // Lists the mounted disks (MountDisk), and what each has served.
   rpc ListMountedDisks(ListMountedDisksRequest) returns (ListMountedDisksResponse);
+  // Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+  // version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
+  // this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
+  // default, or mTLS when [serve_9p].tls_dir is configured). Idempotent when already exported with
+  // matching read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM
+  // or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
+  rpc Serve9p(Serve9pRequest) returns (Serve9pResponse);
+  // Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
+  // unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+  // writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+  rpc Stop9p(Stop9pRequest) returns (Stop9pResponse);
+  // Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
+  rpc List9pExports(List9pExportsRequest) returns (List9pExportsResponse);
 }
 
 // A version of a Kind::Disk cell to mount as a read-only block device.
@@ -431,6 +444,77 @@ message MountedDisk {
   uint64 bytes_read = 7;
   // Requests failed: reads the version failed, and requests other than reads (writes refused).
   uint64 errors = 8;
+}
+
+// A Kind::Disk cell or version to export remotely over 9P2000.L (board 16073).
+message Serve9pRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version to export read-only, or 0 to export the live cell.
+  uint64 version = 3;
+  // Export read-only (implied true when version != 0).
+  bool read_only = 4;
+  // Optional bind address override (`HOST:PORT`, e.g. `127.0.0.1:0`); defaults to [serve_9p].listen.
+  string listen_addr = 5;
+}
+
+// A live 9P2000.L export endpoint.
+message Serve9pResponse {
+  // Bound TCP address (`HOST:PORT`) for `mount -t 9p -o trans=tcp|fd,version=9p2000.L,...`.
+  string address = 1;
+  // Whether the export is read-only.
+  bool read_only = 2;
+  // Whether the endpoint requires mutual TLS ([serve_9p].tls_dir).
+  bool tls = 3;
+}
+
+// A 9P2000.L export to stop.
+message Stop9pRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version (0 for the live cell).
+  uint64 version = 3;
+  // Force stop even while clients are connected.
+  bool force = 4;
+}
+
+// A 9P2000.L export stopped.
+message Stop9pResponse {}
+
+// Asks for all active 9P2000.L exports.
+message List9pExportsRequest {}
+
+// Active 9P2000.L exports.
+message List9pExportsResponse {
+  repeated Export9p exports = 1;
+}
+
+// An active 9P2000.L export and its traffic counters.
+message Export9p {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version (0 for the live cell).
+  uint64 version = 3;
+  // Bound TCP address (`HOST:PORT`).
+  string address = 4;
+  // Whether the export is read-only.
+  bool read_only = 5;
+  // Whether mutual TLS is enabled on the listener.
+  bool tls = 6;
+  // Currently connected client count.
+  uint64 connections = 7;
+  // Total bytes sent to clients.
+  uint64 bytes_sent = 8;
+  // Total bytes received from clients.
+  uint64 bytes_received = 9;
+  // Connection or bridge errors observed.
+  uint64 errors = 10;
 }
 
 // A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD

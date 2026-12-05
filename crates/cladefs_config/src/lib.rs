@@ -148,6 +148,9 @@ pub struct Config {
     /// The daemon's content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
     #[serde(default)]
     pub cas: CasConfig,
+    /// Remote 9P2000.L cell exports (`Serve9p`, board 16073), served through `unkernel` workers.
+    #[serde(default)]
+    pub serve_9p: Serve9pConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -654,6 +657,88 @@ impl CasConfig {
 
 /// Byte count deserialized from either an integer (`1073741824`) or a suffixed string
 /// (`"500GiB"`, `"1.5TiB"`, `"256MiB"`, `"64KiB"`, `"100GB"`).
+/// Shared `unkernel` Wasm/Linux runtime paths used by remote filesystem export workers
+/// (`[serve_9p]`, and future protocol sections such as NFSv4; board 16073).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnkernelRuntimeConfig {
+    /// Path to the patched Node.js binary exporting `node_wasm_dax_*`.
+    #[serde(default)]
+    pub node_bin: Option<PathBuf>,
+    /// Path to the `unkernel` checkout directory containing `js/node.ts`.
+    #[serde(default)]
+    pub unkernel_dir: Option<PathBuf>,
+    /// Path to the `arch/wasm` memory64 Linux `vmlinux` image.
+    #[serde(default)]
+    pub kernel: Option<PathBuf>,
+    /// Path to the `unkernel` guest `initrd` (`base.cpio`).
+    #[serde(default)]
+    pub initrd: Option<PathBuf>,
+    /// Optional path to `serve-export-worker.mjs` (defaults beside `unkernel_dir` or in-tree).
+    #[serde(default)]
+    pub worker_script: Option<PathBuf>,
+    /// Optional explicit path to the compiled `cladefs_node_dax.node` addon.
+    #[serde(default)]
+    pub addon_path: Option<PathBuf>,
+    /// Guest RAM per export worker in MiB (default 512).
+    #[serde(default)]
+    pub memory_mib: Option<u32>,
+}
+
+/// `[serve_9p]` section: remote 9P2000.L cell exports (`Serve9p`, board 16073).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Serve9pConfig {
+    /// Whether `Serve9p` is enabled on this daemon.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default TCP bind address for each export (e.g. `"127.0.0.1:0"` or `"10.0.0.5:0"`).
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Optional directory containing mutual TLS credentials (`ca.crt`, `server.crt`/`peer.crt`,
+    /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
+    #[serde(default)]
+    pub tls_dir: Option<PathBuf>,
+    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-9pd` guest binary.
+    #[serde(default)]
+    pub guest_9pd_bin: Option<PathBuf>,
+    /// Maximum concurrent TCP client connections per export (default 64).
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+    /// Runtime paths for spawning `unkernel` workers.
+    #[serde(default, flatten)]
+    pub runtime: UnkernelRuntimeConfig,
+}
+
+impl Serve9pConfig {
+    /// Default bind address when `[serve_9p].listen` is omitted.
+    pub const DEFAULT_LISTEN: &'static str = "127.0.0.1:0";
+    /// Default concurrent client connection cap per export.
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 64;
+
+    /// Returns the configured bind address or [`Self::DEFAULT_LISTEN`].
+    pub fn listen(&self) -> &str {
+        self.listen.as_deref().unwrap_or(Self::DEFAULT_LISTEN)
+    }
+
+    /// Validates `[serve_9p]` when `enabled` is true.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.listen().is_empty() {
+            return Err("serve_9p.listen must be non-empty".to_owned());
+        }
+        if let Some(0) = self.max_connections {
+            return Err("serve_9p.max_connections must be positive".to_owned());
+        }
+        if let Some(0) = self.runtime.memory_mib {
+            return Err("serve_9p.memory_mib must be positive".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ByteSize(pub u64);
 
@@ -970,6 +1055,7 @@ impl Config {
             ));
         }
         self.cas.validate()?;
+        self.serve_9p.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }

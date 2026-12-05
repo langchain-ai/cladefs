@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright 2026 The cladefs Authors. All rights reserved.
+//
+// Out-of-process `unkernel` remote-export worker spawned by `cladefsd::export` (board 16073).
+//
+// Connects `CladefsDaxDisk` to a cell-scoped `cladefsd` Unix socket, mounts `/dev/kwdax0` as XFS
+// (`-o dax=always,discard` for RW or `-o ro,norecovery,dax=always` for RO), runs the protocol's
+// in-guest server (`cladefs-9pd` over AF_VSOCK port 5640 for `9p`; extensible hook for `nfs4`),
+// and bridges incoming connections from a private host Unix socket into the guest.
+
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
+
+import { CladefsDaxDisk, connectDaemon } from './index.mjs';
+
+const rpcOut = process.stdout;
+console.log = (...args) => console.error(...args);
+console.info = (...args) => console.error(...args);
+
+function send(msg) {
+  rpcOut.write(`${JSON.stringify(msg)}\n`);
+}
+
+let vm = null;
+let disk = null;
+let bridgeServer = null;
+let bridgeSocketPath = null;
+let activeProtocol = null;
+let guestServerPid = null;
+let readOnly = false;
+const activeSockets = new Set();
+
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+async function execChecked(label, program, args) {
+  const res = await vm.exec(program, args);
+  if (res.exitCode !== 0 || res.signal != null) {
+    throw new Error(
+      `${label} failed (exitCode=${res.exitCode}, signal=${res.signal}): ${res.stderr ?? res.stdout ?? ''}`
+    );
+  }
+  return res;
+}
+
+async function pumpVsockToSocket(conn, sock) {
+  const reader = conn.readable.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        if (!sock.destroyed) sock.end();
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        if (sock.destroyed) break;
+        const ok = sock.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        if (!ok) {
+          await new Promise((resolve) => {
+            const doneWait = () => {
+              sock.off('drain', doneWait);
+              sock.off('close', doneWait);
+              sock.off('error', doneWait);
+              resolve();
+            };
+            sock.once('drain', doneWait);
+            sock.once('close', doneWait);
+            sock.once('error', doneWait);
+          });
+        }
+      }
+    }
+  } catch {
+    if (!sock.destroyed) sock.destroy();
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function wireBridgeSocket(sock, openGuestConn) {
+  activeSockets.add(sock);
+  let guestConn = null;
+  let writer = null;
+  let closing = false;
+  let writeChain = Promise.resolve();
+
+  const cleanup = () => {
+    if (closing) return;
+    closing = true;
+    activeSockets.delete(sock);
+    try {
+      guestConn?.close?.();
+    } catch {
+      // ignore
+    }
+    if (!sock.destroyed) sock.destroy();
+  };
+
+  sock.pause();
+  sock.on('error', cleanup);
+  sock.on('close', cleanup);
+
+  openGuestConn()
+    .then((conn) => {
+      if (closing || sock.destroyed) {
+        conn.close?.();
+        return;
+      }
+      guestConn = conn;
+      writer = conn.writable.getWriter();
+
+      sock.on('data', (chunk) => {
+        sock.pause();
+        const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        writeChain = writeChain
+          .then(() => writer.write(bytes))
+          .then(() => {
+            if (!closing && !sock.destroyed) sock.resume();
+          })
+          .catch(() => cleanup());
+      });
+
+      sock.on('end', () => {
+        writeChain = writeChain
+          .then(() => writer?.close?.())
+          .catch(() => {});
+      });
+
+      sock.resume();
+      void pumpVsockToSocket(conn, sock);
+    })
+    .catch((err) => {
+      console.error(`[serve-export-worker] guest connect failed: ${err?.message ?? err}`);
+      cleanup();
+    });
+}
+
+async function waitFor9pReady(port, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const probe = await vm.vsock.connect(port, { timeout: 1000 });
+      probe.close();
+      return;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  throw new Error(
+    `cladefs-9pd did not become ready on vsock:${port} within ${timeoutMs}ms: ${lastErr?.message ?? lastErr}`
+  );
+}
+
+async function startProtocol(params) {
+  const protocol = params.protocol;
+  if (protocol === '9p') {
+    const guestPort = params.guestPort ?? 5640;
+    const binName = path.basename(params.guest9pdBin);
+    const roFlag = readOnly ? ' --read-only' : '';
+    const cmd =
+      `/opt/cladefs-export/${shellQuote(binName)} --root /mnt/cell --vsock ${guestPort}${roFlag} >/tmp/cladefs-9pd.log 2>&1 & echo $!`;
+    const started = await execChecked('start cladefs-9pd', 'sh', ['-c', cmd]);
+    guestServerPid = started.stdout.trim();
+    await waitFor9pReady(guestPort);
+    return () => vm.vsock.connect(guestPort, { timeout: 5000 });
+  }
+  if (protocol === 'nfs4') {
+    // Seam reserved for the sibling NFSv4 (`knfsd`) thread: mount `/proc/fs/nfsd`, export
+    // `/mnt/cell`, start `rpc.nfsd`, and return `() => vm.connect(params.guestPort ?? 2049)`.
+    throw new Error('nfs4 knfsd guest bootstrap is not yet configured');
+  }
+  throw new Error(`unsupported export protocol: ${String(protocol)}`);
+}
+
+async function stopProtocol() {
+  if (!vm || vm.kernel?.result) return;
+  if (activeProtocol === '9p') {
+    const pid = guestServerPid;
+    guestServerPid = null;
+    if (pid && /^\d+$/.test(pid)) {
+      await vm
+        .exec('sh', ['-c', `kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true`])
+        .catch(() => {});
+    } else {
+      await vm.exec('sh', ['-c', 'killall -TERM cladefs-9pd 2>/dev/null || true']).catch(() => {});
+    }
+  } else if (activeProtocol === 'nfs4') {
+    // Seam reserved for `knfsd` teardown (`exportfs -au`, `rpc.nfsd 0`).
+  }
+}
+
+async function handleRequest(req) {
+  const { op, params = {} } = req;
+
+  if (op === 'start') {
+    if (vm) {
+      throw new Error('export worker is already started');
+    }
+    const unkernelDir = path.resolve(params.unkernelDir);
+    const unkernelEntry = path.join(unkernelDir, 'js', 'node.ts');
+    if (!fs.existsSync(unkernelEntry)) {
+      throw new Error(`unkernel entrypoint not found: ${unkernelEntry}`);
+    }
+    const { createKernel, loadKernelModule, nodeFs } = await import(
+      pathToFileURL(unkernelEntry).href
+    );
+
+    const socketPath = path.resolve(params.cladefsSocket);
+    bridgeSocketPath = path.resolve(params.bridgeSocket);
+    activeProtocol = params.protocol ?? '9p';
+    readOnly = !!params.readOnly;
+
+    connectDaemon({ socket: socketPath });
+    let openedDisk = null;
+    try {
+      openedDisk = CladefsDaxDisk.open({
+        socket: socketPath,
+        tenant: BigInt(params.tenant),
+        cell: BigInt(params.cell),
+        readOnly,
+      });
+
+      const mod = await loadKernelModule(fs.readFileSync(path.resolve(params.kernel)));
+      const initrd = fs.readFileSync(path.resolve(params.initrd));
+
+      const mounts = {};
+      if (params.guest9pdBin) {
+        const binDir = path.dirname(path.resolve(params.guest9pdBin));
+        mounts['/opt/cladefs-export'] = { fs: nodeFs(binDir), readOnly: true };
+      }
+
+      vm = await createKernel({
+        kernel: mod,
+        initrd,
+        cmdline: params.cmdline ?? 'console=hvc0 rdinit=/init',
+        memoryMiB: params.memoryMiB ?? 512,
+        dax: [openedDisk],
+        mounts,
+        vsock: true,
+      });
+      disk = openedDisk;
+
+      const mountOpts = readOnly ? 'ro,norecovery,dax=always' : 'dax=always,discard';
+      await execChecked('mount cell xfs', 'sh', [
+        '-c',
+        `mkdir -p /mnt/cell && mount -t xfs -o ${mountOpts} /dev/kwdax0 /mnt/cell`,
+      ]);
+
+      const openGuestConn = await startProtocol(params);
+
+      try {
+        fs.unlinkSync(bridgeSocketPath);
+      } catch {
+        // ignore
+      }
+      bridgeServer = net.createServer((sock) => wireBridgeSocket(sock, openGuestConn));
+      await new Promise((resolve, reject) => {
+        bridgeServer.once('error', reject);
+        bridgeServer.listen(bridgeSocketPath, () => {
+          bridgeServer.off('error', reject);
+          try {
+            fs.chmodSync(bridgeSocketPath, 0o600);
+          } catch {
+            // ignore
+          }
+          resolve();
+        });
+      });
+
+      return {
+        bridgeSocket: bridgeSocketPath,
+        diskSize: disk.diskSize,
+      };
+    } catch (err) {
+      await shutdownAll(false).catch(() => {});
+      if (openedDisk && openedDisk !== disk) {
+        try {
+          openedDisk.close({ commit: false });
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+  }
+
+  if (op === 'stop') {
+    await shutdownAll(!readOnly);
+    return { stopped: true };
+  }
+
+  throw new Error(`unknown op: ${String(op)}`);
+}
+
+async function shutdownAll(commitDisk) {
+  for (const sock of activeSockets) {
+    try {
+      sock.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  activeSockets.clear();
+
+  if (bridgeServer) {
+    const srv = bridgeServer;
+    bridgeServer = null;
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+  if (bridgeSocketPath) {
+    try {
+      fs.unlinkSync(bridgeSocketPath);
+    } catch {
+      // ignore
+    }
+    bridgeSocketPath = null;
+  }
+
+  let unmountErr = null;
+  if (vm && !vm.kernel?.result) {
+    try {
+      await stopProtocol();
+      await execChecked('umount and sync cell', 'sh', [
+        '-c',
+        'sync && (umount /mnt/cell || umount -l /mnt/cell) && sync',
+      ]);
+    } catch (err) {
+      unmountErr = err;
+    }
+  }
+
+  const activeVm = vm;
+  const activeDisk = disk;
+  vm = null;
+  disk = null;
+
+  let closeErr = null;
+  if (activeDisk) {
+    const origClose = activeDisk.close.bind(activeDisk);
+    let closed = false;
+    activeDisk.close = (opts) => {
+      if (closed) return;
+      closed = true;
+      try {
+        return origClose({ commit: commitDisk && (opts?.commit ?? true) });
+      } catch (err) {
+        closeErr = err;
+        throw err;
+      }
+    };
+  }
+
+  if (activeVm) {
+    try {
+      await activeVm.stop();
+    } catch (err) {
+      if (!closeErr) closeErr = err;
+    }
+  }
+
+  if (activeDisk) {
+    try {
+      activeDisk.close({ commit: commitDisk });
+    } catch (err) {
+      if (!closeErr) closeErr = err;
+    }
+  }
+
+  if (unmountErr) throw unmountErr;
+  if (closeErr) throw closeErr;
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let chain = Promise.resolve();
+let stopping = false;
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  chain = chain.then(async () => {
+    let id = null;
+    let op = null;
+    try {
+      const req = JSON.parse(trimmed);
+      id = req.id ?? null;
+      op = req.op ?? null;
+      const result = await handleRequest(req);
+      send({ id, ok: true, result });
+      if (op === 'stop') {
+        stopping = true;
+        rl.close();
+        process.exit(0);
+      }
+    } catch (err) {
+      send({
+        id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (op === 'stop') {
+        stopping = true;
+        rl.close();
+        process.exit(1);
+      }
+    }
+  });
+});
+
+rl.on('close', () => {
+  if (stopping) return;
+  stopping = true;
+  chain = chain.finally(async () => {
+    await shutdownAll(!readOnly).catch(() => {});
+    process.exit(0);
+  });
+});
+
+process.on('SIGTERM', () => {
+  if (stopping) return;
+  stopping = true;
+  void shutdownAll(!readOnly)
+    .catch(() => {})
+    .finally(() => process.exit(0));
+});

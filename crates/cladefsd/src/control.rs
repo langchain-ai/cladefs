@@ -1738,6 +1738,65 @@ impl Cladefsd for Control {
         Ok(Response::new(ListMountedDisksResponse { disks: disks.collect() }))
     }
 
+    async fn serve9p(
+        &self,
+        request: Request<Serve9pRequest>,
+    ) -> Result<Response<Serve9pResponse>, Status> {
+        let Serve9pRequest { tenant, cell, version, read_only, listen_addr } = request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        let listen = (!listen_addr.is_empty()).then_some(listen_addr);
+        let exported = match crate::export::serve(
+            &self.daemon,
+            (of, version, crate::export::Protocol::NineP),
+            read_only,
+            listen,
+        )
+        .await
+        {
+            Ok(exported) => exported,
+            Err(err) => return Err(self.status_for_cell(of, err).await),
+        };
+        Ok(Response::new(Serve9pResponse {
+            address: exported.address,
+            read_only: exported.read_only,
+            tls: exported.tls,
+        }))
+    }
+
+    async fn stop9p(
+        &self,
+        request: Request<Stop9pRequest>,
+    ) -> Result<Response<Stop9pResponse>, Status> {
+        let Stop9pRequest { tenant, cell, version, force } = request.into_inner();
+        let of = cell_id(tenant, cell)?;
+        crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::NineP), force)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(Stop9pResponse {}))
+    }
+
+    async fn list9p_exports(
+        &self,
+        _: Request<List9pExportsRequest>,
+    ) -> Result<Response<List9pExportsResponse>, Status> {
+        let exports =
+            crate::export::list(&self.daemon, crate::export::Protocol::NineP).into_iter().map(
+                |e| Export9p {
+                    tenant: e.key.0.tenant,
+                    cell: e.key.0.id,
+                    version: e.key.1,
+                    address: e.address,
+                    read_only: e.read_only,
+                    tls: e.tls,
+                    connections: e.connections,
+                    bytes_sent: e.bytes_sent,
+                    bytes_received: e.bytes_received,
+                    errors: e.errors,
+                },
+            );
+        Ok(Response::new(List9pExportsResponse { exports: exports.collect() }))
+    }
+
     async fn decommission_host(
         &self,
         request: Request<DecommissionHostRequest>,

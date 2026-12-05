@@ -176,6 +176,8 @@ pub struct Daemon {
     /// cladefs: versions of disk cells mounted on the host as read-only block devices (board
     /// 15893).
     pub(super) mounted: crate::mounted::State,
+    /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
+    pub(super) exports: crate::export::State,
     /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
     /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
     /// without killing its VM process.
@@ -267,6 +269,7 @@ impl Daemon {
             migrations: migration::State::new(),
             promotions: promote::State::new(),
             mounted: crate::mounted::State::default(),
+            exports: crate::export::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
             stats_reports: Mutex::new(Vec::new()),

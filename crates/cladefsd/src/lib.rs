@@ -132,6 +132,7 @@ pub mod memory_backend;
 pub mod metrics;
 pub mod migration;
 mod mounted;
+mod export;
 pub mod otel;
 pub mod peers;
 mod pool;

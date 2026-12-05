@@ -57,6 +57,10 @@
 //! cladefsctl ephemeral-hosts
 //! cladefsctl mount-disk TENANT/CELL VERSION
 //! cladefsctl unmount-disk [--force] TENANT/CELL VERSION
+//! cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION]
+//! cladefsctl stop-9p [--force] TENANT/CELL [VERSION]
+//! cladefsctl list-9p [--json]
+//! cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT
 //! cladefsctl mounted-disks
 //!
 //! # Without the daemon: bucket administration.
@@ -521,6 +525,9 @@ mod cli {
          cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
          cladefsctl mount-disk TENANT/CELL VERSION | \
          cladefsctl unmount-disk [--force] TENANT/CELL VERSION | cladefsctl mounted-disks | \
+         cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
+         cladefsctl stop-9p [--force] TENANT/CELL [VERSION] | cladefsctl list-9p [--json] | \
+         cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
          cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
          cladefsctl buckets URL | cladefsctl formats URL | \
          cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
@@ -797,6 +804,33 @@ mod cli {
         },
         /// cladefs: the mounted disks (board 15893).
         MountedDisks,
+        /// cladefs: a disk cell or version exported remotely over 9P2000.L (board 16073).
+        Serve9p {
+            target: cladefs::CellId,
+            version: u64,
+            read_only: bool,
+            listen_addr: String,
+        },
+        /// cladefs: a 9P2000.L export stopped, even while clients are connected if `force` (board
+        /// 16073).
+        Stop9p {
+            target: cladefs::CellId,
+            version: u64,
+            force: bool,
+        },
+        /// cladefs: active 9P2000.L exports (board 16073).
+        List9p {
+            json: bool,
+        },
+        /// cladefs: mounts a remote 9P2000.L export on Linux (`trans=tcp`, or `trans=fd` with
+        /// mTLS when `--tls-dir` is given; board 16073).
+        Mount9p {
+            addr: String,
+            mountpoint: PathBuf,
+            read_only: bool,
+            tls_dir: Option<PathBuf>,
+            server_name: Option<String>,
+        },
         /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
         FormatBucket {
             url: String,
@@ -1184,6 +1218,11 @@ mod cli {
                     Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: true }
                 }
                 ["mounted-disks"] => Self::MountedDisks,
+                ["serve-9p", ref rest @ ..] => parse_serve_9p(rest)?,
+                ["stop-9p", ref rest @ ..] => parse_stop_9p(rest)?,
+                ["list-9p"] => Self::List9p { json: false },
+                ["list-9p", "--json"] => Self::List9p { json: true },
+                ["mount-9p", ref rest @ ..] => parse_mount_9p(rest)?,
                 ["format-bucket", url, ref rest @ ..] => {
                     Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
                 }
@@ -1758,6 +1797,80 @@ mod cli {
                         );
                     }
                 }
+                Self::Serve9p { target: cell, version, read_only, listen_addr } => {
+                    let request = Serve9pRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        version,
+                        read_only,
+                        listen_addr,
+                    };
+                    let exported = call!(
+                        format!("exporting cell {cell} (version {version:x}) over 9P"),
+                        serve9p,
+                        request
+                    );
+                    let mode = if exported.read_only { "ro" } else { "rw" };
+                    let transport = if exported.tls { "mtls" } else { "tcp" };
+                    println!("{} {mode} {transport}", exported.address);
+                }
+                Self::Stop9p { target: cell, version, force } => {
+                    let request = Stop9pRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        version,
+                        force,
+                    };
+                    call!(
+                        format!("stopping 9P export of cell {cell} (version {version:x})"),
+                        stop9p,
+                        request
+                    );
+                }
+                Self::List9p { json } => {
+                    let listed = call!(
+                        "listing active 9P exports",
+                        list9p_exports,
+                        List9pExportsRequest {}
+                    );
+                    if json {
+                        let rows: Vec<_> = listed
+                            .exports
+                            .iter()
+                            .map(|e| {
+                                serde_json::json!({
+                                    "tenant": e.tenant,
+                                    "cell": e.cell,
+                                    "version": e.version,
+                                    "address": e.address,
+                                    "read_only": e.read_only,
+                                    "tls": e.tls,
+                                    "connections": e.connections,
+                                    "bytes_sent": e.bytes_sent,
+                                    "bytes_received": e.bytes_received,
+                                    "errors": e.errors,
+                                })
+                            })
+                            .collect();
+                        println!("{}", serde_json::to_string(&rows)?);
+                    } else {
+                        for e in listed.exports {
+                            let cell = cladefs::CellId { tenant: e.tenant, id: e.cell };
+                            let mode = if e.read_only { "ro" } else { "rw" };
+                            let transport = if e.tls { "mtls" } else { "tcp" };
+                            println!(
+                                "{cell} {:x} {} {mode} {transport} conns={} tx={} rx={} errors={}",
+                                e.version,
+                                e.address,
+                                e.connections,
+                                e.bytes_sent,
+                                e.bytes_received,
+                                e.errors
+                            );
+                        }
+                    }
+                }
+                Self::Mount9p { .. } => unreachable!("handled above"),
                 Self::FormatBucket { .. }
                 | Self::AddBucket { .. }
                 | Self::Buckets { .. }
@@ -1779,6 +1892,7 @@ mod cli {
                     | Self::ShredTenant { bucket: Some(_), .. }
                     | Self::ShredCell { bucket: Some(_), .. }
                     | Self::SetPeers { bucket: Some(_), .. }
+                    | Self::Mount9p { .. }
             )
         }
 
@@ -1852,6 +1966,15 @@ mod cli {
                         cladefs::bucket::set_peers_bucket(&url, addresses).map_err(printable)?;
                     println!("generation {generation}");
                 }
+                Self::Mount9p { addr, mountpoint, read_only, tls_dir, server_name } => {
+                    mount_9p(
+                        &addr,
+                        &mountpoint,
+                        read_only,
+                        tls_dir.as_deref(),
+                        server_name.as_deref(),
+                    )?;
+                }
                 _ => unreachable!("acts on no bucket"),
             }
             Ok(())
@@ -1889,6 +2012,10 @@ mod cli {
                 Self::MountDisk { .. } | Self::UnmountDisk { .. } | Self::MountedDisks => {
                     "mounted disks are"
                 }
+                Self::Serve9p { .. } | Self::Stop9p { .. } | Self::List9p { .. } => {
+                    "9P exports are"
+                }
+                Self::Mount9p { .. } => unreachable!("handled above"),
                 Self::Cells { .. } => "the cells VM processes have open are",
                 Self::Counters { .. } => "its counters are",
                 Self::SetPeers { .. } => "its peers are",
@@ -1951,6 +2078,350 @@ mod cli {
             }
         }
         Ok(details)
+    }
+
+    /// cladefs: parses `[--ro] [--listen ADDR] TENANT/CELL [VERSION]` for `cladefsctl serve-9p`
+    /// (board 16073).
+    fn parse_serve_9p(args: &[&str]) -> anyhow::Result<Command> {
+        let mut read_only = false;
+        let mut listen_addr = String::new();
+        let mut pos = Vec::new();
+        let mut iter = args.iter();
+        while let Some(&arg) = iter.next() {
+            match arg {
+                "--ro" | "--read-only" => read_only = true,
+                "--listen" => {
+                    listen_addr = iter
+                        .next()
+                        .with_context(|| "--listen takes HOST:PORT")?
+                        .to_string();
+                }
+                other if other.starts_with("--") => bail!(usage()),
+                other => pos.push(other),
+            }
+        }
+        let (cell, ver) = match pos.as_slice() {
+            [cell] => (parse_cell(cell)?, 0),
+            [cell, ver] => (parse_cell(cell)?, version(ver)?),
+            _ => bail!(usage()),
+        };
+        Ok(Command::Serve9p { target: cell, version: ver, read_only, listen_addr })
+    }
+
+    /// cladefs: parses `[--force] TENANT/CELL [VERSION]` for `cladefsctl stop-9p` (board 16073).
+    fn parse_stop_9p(args: &[&str]) -> anyhow::Result<Command> {
+        let mut force = false;
+        let mut pos = Vec::new();
+        for &arg in args {
+            match arg {
+                "--force" => force = true,
+                other if other.starts_with("--") => bail!(usage()),
+                other => pos.push(other),
+            }
+        }
+        let (cell, ver) = match pos.as_slice() {
+            [cell] => (parse_cell(cell)?, 0),
+            [cell, ver] => (parse_cell(cell)?, version(ver)?),
+            _ => bail!(usage()),
+        };
+        Ok(Command::Stop9p { target: cell, version: ver, force })
+    }
+
+    /// cladefs: parses `[--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT` for
+    /// `cladefsctl mount-9p` (board 16073).
+    fn parse_mount_9p(args: &[&str]) -> anyhow::Result<Command> {
+        let mut read_only = false;
+        let mut tls_dir = None;
+        let mut server_name = None;
+        let mut pos = Vec::new();
+        let mut iter = args.iter();
+        while let Some(&arg) = iter.next() {
+            match arg {
+                "--ro" | "--read-only" => read_only = true,
+                "--tls-dir" => {
+                    tls_dir = Some(PathBuf::from(
+                        iter.next().with_context(|| "--tls-dir takes a path")?,
+                    ));
+                }
+                "--server-name" => {
+                    server_name = Some(
+                        iter.next()
+                            .with_context(|| "--server-name takes a DNS name or IP")?
+                            .to_string(),
+                    );
+                }
+                other if other.starts_with("--") => bail!(usage()),
+                other => pos.push(other),
+            }
+        }
+        let [addr, mountpoint] = pos.as_slice() else {
+            bail!(usage());
+        };
+        Ok(Command::Mount9p {
+            addr: (*addr).to_owned(),
+            mountpoint: PathBuf::from(mountpoint),
+            read_only,
+            tls_dir,
+            server_name,
+        })
+    }
+
+    /// cladefs: mounts a remote 9P2000.L export on Linux (direct `trans=tcp`, or mTLS tunnel over
+    /// `trans=fd` when `tls_dir` is given; board 16073).
+    fn mount_9p(
+        addr: &str,
+        mountpoint: &Path,
+        read_only: bool,
+        tls_dir: Option<&Path>,
+        server_name: Option<&str>,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (addr, mountpoint, read_only, tls_dir, server_name);
+            bail!("mount-9p requires Linux's 9p kernel filesystem");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::io::{Read as _, Write as _};
+            use std::net::{SocketAddr, TcpStream};
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::net::UnixStream;
+            use std::sync::Arc;
+
+            let sock_addr: SocketAddr = addr
+                .parse()
+                .with_context(|| format!("invalid 9P server address {addr:?} (expected IP:PORT)"))?;
+            let flags = if read_only { libc::MS_RDONLY } else { 0 };
+            let target_c = CString::new(mountpoint.as_os_str().as_bytes())
+                .context("mountpoint contains NUL")?;
+            let fstype_c = c"9p";
+
+            let Some(tls_dir) = tls_dir else {
+                let source_c = CString::new(sock_addr.ip().to_string())?;
+                let opts = format!(
+                    "trans=tcp,port={},version=9p2000.L,msize=1048576,cache=loose",
+                    sock_addr.port()
+                );
+                let opts_c = CString::new(opts)?;
+                // SAFETY: all C strings are NUL-terminated.
+                let rc = unsafe {
+                    libc::mount(
+                        source_c.as_ptr(),
+                        target_c.as_ptr(),
+                        fstype_c.as_ptr(),
+                        flags,
+                        opts_c.as_ptr().cast(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("mounting 9P export {addr} on {}", mountpoint.display())
+                    });
+                }
+                return Ok(());
+            };
+
+            use rustls::pki_types::pem::PemObject as _;
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+            let ca_path = tls_dir.join("ca.crt");
+            let cert_path = if tls_dir.join("client.crt").exists() {
+                tls_dir.join("client.crt")
+            } else {
+                tls_dir.join("peer.crt")
+            };
+            let key_path = if tls_dir.join("client.key").exists() {
+                tls_dir.join("client.key")
+            } else {
+                tls_dir.join("peer.key")
+            };
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in CertificateDer::pem_file_iter(&ca_path)
+                .with_context(|| format!("reading {}", ca_path.display()))?
+            {
+                roots.add(cert?)?;
+            }
+            let certs = CertificateDer::pem_file_iter(&cert_path)
+                .with_context(|| format!("reading {}", cert_path.display()))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = PrivateKeyDer::from_pem_file(&key_path)
+                .with_context(|| format!("reading {}", key_path.display()))?;
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let tls_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(certs, key)?,
+            );
+            let sni: ServerName<'static> = match server_name {
+                Some(name) => ServerName::try_from(name.to_owned())
+                    .map_err(|e| anyhow::anyhow!("invalid --server-name {name:?}: {e}"))?,
+                None => ServerName::from(sock_addr.ip()),
+            };
+
+            let mut tcp = TcpStream::connect(sock_addr)
+                .with_context(|| format!("connecting to 9P mTLS server {addr}"))?;
+            // TCP_NODELAY is a latency hint; proceed even if unsupported on this socket.
+            if let Err(err) = tcp.set_nodelay(true) {
+                log::debug!("cladefsctl: mount-9p set_nodelay failed: {err}");
+            }
+            let mut tls_conn = rustls::ClientConnection::new(tls_cfg, sni)?;
+            while tls_conn.is_handshaking() {
+                tls_conn.complete_io(&mut tcp)?;
+            }
+
+            let mut fds = [-1i32; 2];
+            // SAFETY: valid 2-int array for `socketpair`.
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }
+                != 0
+            {
+                return Err(std::io::Error::last_os_error()).context("socketpair for 9P trans=fd");
+            }
+            // SAFETY: `fds[0]` is a valid descriptor returned by `socketpair`.
+            let kernel_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: `fds[1]` is a valid descriptor returned by `socketpair`.
+            let mut proxy_sock = unsafe { UnixStream::from_raw_fd(fds[1]) };
+
+            tcp.set_nonblocking(true)?;
+            proxy_sock.set_nonblocking(true)?;
+            let proxy = std::thread::Builder::new()
+                .name("cladefs-9p-mtls".into())
+                .spawn(move || -> std::io::Result<()> {
+                    let mut to_unix: Vec<u8> = Vec::new();
+                    let mut to_unix_off = 0usize;
+                    let mut scratch = vec![0u8; 64 * 1024];
+                    let mut tcp_eof = false;
+                    let mut unix_eof = false;
+                    loop {
+                        while tls_conn.wants_write() {
+                            match tls_conn.write_tls(&mut tcp) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if tcp_eof
+                            && to_unix_off == to_unix.len()
+                            && unix_eof
+                            && !tls_conn.wants_write()
+                        {
+                            break;
+                        }
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: tcp.as_raw_fd(),
+                                events: (if !tcp_eof
+                                    && tls_conn.wants_read()
+                                    && to_unix_off == to_unix.len()
+                                {
+                                    libc::POLLIN
+                                } else {
+                                    0
+                                }) | (if tls_conn.wants_write() { libc::POLLOUT } else { 0 }),
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: proxy_sock.as_raw_fd(),
+                                events: (if !unix_eof { libc::POLLIN } else { 0 })
+                                    | (if to_unix_off < to_unix.len() { libc::POLLOUT } else { 0 }),
+                                revents: 0,
+                            },
+                        ];
+                        // SAFETY: `pfds` is a valid two-element `pollfd` array for this call.
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        if rc == 0 {
+                            continue;
+                        }
+                        if !tcp_eof && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                            match tls_conn.read_tls(&mut tcp) {
+                                Ok(0) => tcp_eof = true,
+                                Ok(_) => {
+                                    tls_conn.process_new_packets().map_err(|e| {
+                                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                                    })?;
+                                    loop {
+                                        match tls_conn.reader().read(&mut scratch) {
+                                            Ok(0) => break,
+                                            Ok(n) => to_unix.extend_from_slice(&scratch[..n]),
+                                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                                break;
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if to_unix_off < to_unix.len() {
+                            match proxy_sock.write(&to_unix[to_unix_off..]) {
+                                Ok(n) => {
+                                    to_unix_off += n;
+                                    if to_unix_off == to_unix.len() {
+                                        to_unix.clear();
+                                        to_unix_off = 0;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if !unix_eof && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                            match proxy_sock.read(&mut scratch) {
+                                Ok(0) => {
+                                    unix_eof = true;
+                                    tls_conn.send_close_notify();
+                                }
+                                Ok(n) => tls_conn.writer().write_all(&scratch[..n])?,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+
+            let fd_num = kernel_fd.as_raw_fd();
+            let source_c = CString::new(format!("cladefs-9p:{addr}"))?;
+            let opts_c = CString::new(format!(
+                "trans=fd,rfdno={fd_num},wfdno={fd_num},version=9p2000.L,msize=1048576,cache=loose"
+            ))?;
+            // SAFETY: all C strings are NUL-terminated.
+            let rc = unsafe {
+                libc::mount(
+                    source_c.as_ptr(),
+                    target_c.as_ptr(),
+                    fstype_c.as_ptr(),
+                    flags,
+                    opts_c.as_ptr().cast(),
+                )
+            };
+            drop(kernel_fd);
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                // Mount failed; join the proxy thread best-effort before returning the mount errno.
+                if let Err(join_err) = proxy.join() {
+                    log::debug!("cladefsctl: mount-9p proxy thread ended on mount error: {join_err:?}");
+                }
+                return Err(err).with_context(|| {
+                    format!("mounting 9P mTLS export {addr} on {}", mountpoint.display())
+                });
+            }
+            println!("mounted {addr} (mTLS) on {}; waiting until unmount", mountpoint.display());
+            proxy.join().map_err(|_| anyhow::anyhow!("9P mTLS proxy thread panicked"))??;
+            Ok(())
+        }
     }
 
     /// cladefs: parses `[--storage N] [--fxfs N]` for `cladefsctl ratchet` (doc-28).

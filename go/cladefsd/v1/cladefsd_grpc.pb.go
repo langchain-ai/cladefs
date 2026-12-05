@@ -143,6 +143,9 @@ const (
 	Cladefsd_MountDisk_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/MountDisk"
 	Cladefsd_UnmountDisk_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/UnmountDisk"
 	Cladefsd_ListMountedDisks_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ListMountedDisks"
+	Cladefsd_Serve9P_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
+	Cladefsd_Stop9P_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
+	Cladefsd_List9PExports_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -437,6 +440,19 @@ type CladefsdClient interface {
 	UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error)
 	// Lists the mounted disks (MountDisk), and what each has served.
 	ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error)
+	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
+	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
+	// default, or mTLS when [serve_9p].tls_dir is configured). Idempotent when already exported with
+	// matching read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM
+	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
+	Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error)
+	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+	Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error)
+	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
+	List9PExports(ctx context.Context, in *List9PExportsRequest, opts ...grpc.CallOption) (*List9PExportsResponse, error)
 }
 
 type cladefsdClient struct {
@@ -937,6 +953,36 @@ func (c *cladefsdClient) ListMountedDisks(ctx context.Context, in *ListMountedDi
 	return out, nil
 }
 
+func (c *cladefsdClient) Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Serve9PResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_Serve9P_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) Stop9P(ctx context.Context, in *Stop9PRequest, opts ...grpc.CallOption) (*Stop9PResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Stop9PResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_Stop9P_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) List9PExports(ctx context.Context, in *List9PExportsRequest, opts ...grpc.CallOption) (*List9PExportsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(List9PExportsResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_List9PExports_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CladefsdServer is the server API for Cladefsd service.
 // All implementations must embed UnimplementedCladefsdServer
 // for forward compatibility.
@@ -1229,6 +1275,19 @@ type CladefsdServer interface {
 	UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error)
 	// Lists the mounted disks (MountDisk), and what each has served.
 	ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error)
+	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
+	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
+	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
+	// default, or mTLS when [serve_9p].tls_dir is configured). Idempotent when already exported with
+	// matching read_only mode; FAILED_PRECONDITION (EBUSY) if the live cell is already open by a VM
+	// or exported in a conflicting mode; ENOTSUP when [serve_9p] is not configured on this daemon.
+	Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error)
+	// Stops a 9P2000.L export (Serve9p): FAILED_PRECONDITION (EBUSY) while clients are connected
+	// unless `force` is set. Cleanly stops the in-guest 9P server, unmounts XFS, syncs, and commits
+	// writable disks before tearing down the worker. NOT_FOUND (ENOENT) if not exported.
+	Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error)
+	// Lists active 9P2000.L exports (Serve9p), their addresses, and traffic counters.
+	List9PExports(context.Context, *List9PExportsRequest) (*List9PExportsResponse, error)
 	mustEmbedUnimplementedCladefsdServer()
 }
 
@@ -1385,6 +1444,15 @@ func (UnimplementedCladefsdServer) UnmountDisk(context.Context, *UnmountDiskRequ
 }
 func (UnimplementedCladefsdServer) ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListMountedDisks not implemented")
+}
+func (UnimplementedCladefsdServer) Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Serve9P not implemented")
+}
+func (UnimplementedCladefsdServer) Stop9P(context.Context, *Stop9PRequest) (*Stop9PResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Stop9P not implemented")
+}
+func (UnimplementedCladefsdServer) List9PExports(context.Context, *List9PExportsRequest) (*List9PExportsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method List9PExports not implemented")
 }
 func (UnimplementedCladefsdServer) mustEmbedUnimplementedCladefsdServer() {}
 func (UnimplementedCladefsdServer) testEmbeddedByValue()                  {}
@@ -2289,6 +2357,60 @@ func _Cladefsd_ListMountedDisks_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Cladefsd_Serve9P_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Serve9PRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).Serve9P(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_Serve9P_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).Serve9P(ctx, req.(*Serve9PRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_Stop9P_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Stop9PRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).Stop9P(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_Stop9P_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).Stop9P(ctx, req.(*Stop9PRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_List9PExports_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(List9PExportsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).List9PExports(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_List9PExports_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).List9PExports(ctx, req.(*List9PExportsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Cladefsd_ServiceDesc is the grpc.ServiceDesc for Cladefsd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2491,6 +2613,18 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListMountedDisks",
 			Handler:    _Cladefsd_ListMountedDisks_Handler,
+		},
+		{
+			MethodName: "Serve9p",
+			Handler:    _Cladefsd_Serve9P_Handler,
+		},
+		{
+			MethodName: "Stop9p",
+			Handler:    _Cladefsd_Stop9P_Handler,
+		},
+		{
+			MethodName: "List9pExports",
+			Handler:    _Cladefsd_List9PExports_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -1079,6 +1079,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_9p_guest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "cladefs_config"
 version = "0.1.0"
 dependencies = [
@@ -1158,6 +1166,14 @@ dependencies = [
  "sha2 0.11.0",
  "storage_device",
  "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "cladefs_nfs_guest"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "tempfile",
 ]
 

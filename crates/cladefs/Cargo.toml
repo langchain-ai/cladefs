@@ -34,6 +34,7 @@ libcladefs.workspace = true
 local_cell.workspace = true
 log.workspace = true
 rand.workspace = true
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 serde_json = "1.0.154"
 tar = { version = "0.4.46", default-features = false }
 tokio.workspace = true
@@ -61,7 +62,6 @@ object_store.workspace = true
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
 proptest.workspace = true
 prost = "0.14.4"
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 sha2.workspace = true
 storage_device.workspace = true
 tempfile.workspace = true

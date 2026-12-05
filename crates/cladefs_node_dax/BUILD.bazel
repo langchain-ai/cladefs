@@ -18,6 +18,7 @@ filegroup(
             "build.rs",
             "index.mjs",
             "libmachine-worker.mjs",
+            "serve-export-worker.mjs",
             "patches/**/*",
             "src/**/*",
             "test/**/*",

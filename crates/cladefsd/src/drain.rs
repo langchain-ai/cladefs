@@ -92,6 +92,8 @@ pub struct Left {
     /// cladefs: mounted disks let go of undetached, their detach failing, their kernel's devices
     /// left (hotbed review 507 #3204).
     pub undetached: usize,
+    /// cladefs: remote filesystem exports (`Serve9p`, board 16073) still active or failed to stop.
+    pub exports: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
     /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
@@ -111,6 +113,7 @@ impl std::fmt::Display for Left {
             cleanup,
             mounted,
             undetached,
+            exports,
             uploaders,
             cas,
         } = self;
@@ -133,6 +136,9 @@ impl std::fmt::Display for Left {
         }
         if *undetached > 0 {
             write!(f, ", and {undetached} mounted disks let go of undetached")?;
+        }
+        if *exports > 0 {
+            write!(f, ", and {exports} remote exports")?;
         }
         if *cas {
             write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
@@ -162,6 +168,14 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).
     crate::mounted::stop_reads(daemon);
+    // cladefs: stop remote exports before closing VM sockets so `unkernel` workers flush and
+    // commit their XFS disks cleanly over their cell-scoped VM sockets (board 16073).
+    let exports_failed = tokio::time::timeout(
+        within.saturating_sub(began.elapsed()),
+        crate::export::stop_all(daemon),
+    )
+    .await
+    .unwrap_or_else(|_| crate::export::count(daemon));
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let mut cas_failed = false;
@@ -190,8 +204,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         .await
     };
     let drained = drained.await;
+    let exports_left = exports_failed.max(crate::export::count(daemon));
     match drained {
-        Ok((true, 0)) if !health && !cas_failed => Ok(()),
+        Ok((true, 0)) if !health && !cas_failed && exports_left == 0 => Ok(()),
         _ => Err(Left {
             health,
             accepting: daemon.accepting_work.count(),
@@ -208,6 +223,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
             undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),
+            exports: exports_left,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             cas: cas_failed,
         }),
