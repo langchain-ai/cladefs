@@ -80,14 +80,9 @@ impl HttpConnector for Connector {
     }
 }
 
-/// Whether a request to `url` is of `bucket`'s own, as its backend's requests are: naming it as its
-/// host's first label (virtual-hosted, `bucket.s3.region.amazonaws.com`), or one of its path's first
-/// two segments (path-style S3's and GCS's first, Azure's container, the emulator's second, after
-/// its account), and at no link-local address, an instance's metadata service's (whose paths begin
-/// `/latest/`, a bucket's name as well as any). Its credentials' requests, to services of their
-/// own, name it nowhere.
-/// Whether `url` points at a link-local address (e.g. EC2/GCE/Azure instance metadata).
-fn is_link_local(url: &reqwest::Url) -> bool {
+/// Whether `url` points at a cloud instance metadata service (link-local IPv4/IPv6 or GCE's
+/// `metadata.google.internal`).
+fn is_instance_metadata(url: &reqwest::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_link_local(),
         // EC2's metadata service's, fd00:ec2::254, and link-local addresses.
@@ -95,31 +90,63 @@ fn is_link_local(url: &reqwest::Url) -> bool {
             let segments = ip.segments();
             segments[..2] == [0xfd00, 0xec2] || segments[0] & 0xffc0 == 0xfe80
         }
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("metadata.google.internal"),
         _ => false,
     }
 }
 
+/// Whether `url`'s domain begins with `bucket` as a complete DNS label prefix (matching both
+/// single-label `cladefs.s3.us-east-1.amazonaws.com` and dotted virtual-hosted bucket names such as
+/// `my.bucket.s3.us-east-1.amazonaws.com`).
+fn host_names_bucket(bucket: &str, url: &reqwest::Url) -> bool {
+    if bucket.is_empty() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    host.get(..bucket.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(bucket))
+        && matches!(host.as_bytes().get(bucket.len()), None | Some(&b'.'))
+}
+
+/// Whether a single URL path segment percent-decodes to `bucket` (`object_store`'s GCS client
+/// percent-encodes bucket names with `NON_ALPHANUMERIC`, so `-`, `_`, and `.` arrive as `%2D`,
+/// `%5F`, and `%2E`, board 16191).
+fn segment_names_bucket(bucket: &str, segment: &str) -> bool {
+    !bucket.is_empty() && percent_decode_path(segment) == bucket
+}
+
+/// Whether a request to `url` is of `bucket`'s own, as its backend's requests are: naming it as its
+/// host's leading label(s) (virtual-hosted, `bucket.s3.region.amazonaws.com`), or one of its path's
+/// first two segments (path-style S3's and GCS's first, Azure's container, the emulator's second,
+/// after its account), and at no instance metadata address (link-local or
+/// `metadata.google.internal`, whose paths begin `/latest/` or `/computeMetadata/`, a bucket's name
+/// as well as any). Its credentials' requests, to services of their own, name it nowhere.
 pub(crate) fn names(bucket: &str, url: &reqwest::Url) -> bool {
-    let local = is_link_local(url);
-    let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
-    let pathed = url.path_segments().is_some_and(|path| path.take(2).any(|at| at == bucket));
-    !local && (labelled || pathed)
+    if is_instance_metadata(url) {
+        return false;
+    }
+    let labelled = host_names_bucket(bucket, url);
+    let pathed = url
+        .path_segments()
+        .is_some_and(|path| path.take(2).any(|seg| segment_names_bucket(bucket, seg)));
+    labelled || pathed
 }
 
 /// Whether an HTTP request inside `tracking_delete_ambiguity` targets the bucket itself (covering
 /// S3 `POST ?delete`, Azure/S3 `DELETE`, and GCS `DELETE /storage/v1/b/<percent-encoded-bucket>/o/...`
 /// while excluding IMDS/STS/OAuth credential requests, review 479 #3029, review 482 #3039).
 fn is_tracked_bucket_delete(bucket: &str, method: &reqwest::Method, url: &reqwest::Url) -> bool {
-    if is_link_local(url) {
+    if is_instance_metadata(url) {
         return false;
     }
     if *method == reqwest::Method::DELETE {
         return true;
     }
-    let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
+    let labelled = host_names_bucket(bucket, url);
     let pathed = url
         .path_segments()
-        .is_some_and(|mut path| path.any(|seg| percent_decode_path(seg) == bucket));
+        .is_some_and(|mut path| path.any(|seg| segment_names_bucket(bucket, seg)));
     labelled || pathed
 }
 
@@ -1154,6 +1181,19 @@ mod tests {
             assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::POST, &sts_post));
             let imds = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/iam/").unwrap();
             assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::DELETE, &imds));
+            let gce_imds = reqwest::Url::parse(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            )
+            .unwrap();
+            assert!(!is_tracked_bucket_delete("metadata", &reqwest::Method::DELETE, &gce_imds));
+            let dotted_s3_post =
+                reqwest::Url::parse("https://my.bucket.s3.us-east-1.amazonaws.com/?delete")
+                    .unwrap();
+            assert!(is_tracked_bucket_delete(
+                "my.bucket",
+                &reqwest::Method::POST,
+                &dotted_s3_post
+            ));
 
             server.abort();
         });

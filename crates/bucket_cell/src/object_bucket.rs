@@ -5049,24 +5049,44 @@ pub(crate) mod tests {
         use object_store::client::{HttpConnector as _, HttpRequestBody};
         let url = |url: &str| reqwest::Url::parse(url).unwrap();
         let named = [
-            "https://s3.us-east-1.amazonaws.com/cladefs/cells/1",
-            "https://cladefs.s3.us-east-1.amazonaws.com/cells/1",
-            "https://storage.googleapis.com/cladefs?list-type=2",
-            "http://127.0.0.1:10000/devstoreaccount1/cladefs/cells/1",
+            ("cladefs", "https://s3.us-east-1.amazonaws.com/cladefs/cells/1"),
+            ("cladefs", "https://cladefs.s3.us-east-1.amazonaws.com/cells/1"),
+            ("cladefs", "https://storage.googleapis.com/cladefs?list-type=2"),
+            ("cladefs", "http://127.0.0.1:10000/devstoreaccount1/cladefs/cells/1"),
+            // Board 16191: object_store's GCS client percent-encodes bucket names with
+            // NON_ALPHANUMERIC (`-` -> `%2D`, `_` -> `%5F`, `.` -> `%2E`).
+            ("my-bucket", "https://storage.googleapis.com/my%2Dbucket/cells/1"),
+            ("my-bucket", "https://storage.googleapis.com/my%2dbucket?list-type=2"),
+            ("my_bucket", "https://storage.googleapis.com/my%5Fbucket/prefix%2Fcells%2F1"),
+            ("my.bucket", "https://storage.googleapis.com/my%2Ebucket/cells/1"),
+            ("team-data_01.prod", "https://storage.googleapis.com/team%2Ddata%5F01%2Eprod/cells/1"),
+            ("my-bucket", "http://127.0.0.1:10000/devstoreaccount1/my%2Dbucket/cells/1"),
+            // Dotted S3 virtual-hosted-style bucket names.
+            ("my.bucket", "https://my.bucket.s3.us-east-1.amazonaws.com/cells/1"),
         ];
         let unnamed = [
-            "http://169.254.169.254/cladefs/meta-data/iam/security-credentials/",
-            "http://[fd00:ec2::254]/cladefs/api/token",
-            "https://sts.us-east-1.amazonaws.com/",
-            "https://oauth2.googleapis.com/token",
-            "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
-            "https://storage.googleapis.com/a/b/cladefs",
+            ("cladefs", "http://169.254.169.254/cladefs/meta-data/iam/security-credentials/"),
+            ("my-bucket", "http://169.254.169.254/my%2Dbucket/meta-data/iam/security-credentials/"),
+            ("cladefs", "http://[fd00:ec2::254]/cladefs/api/token"),
+            (
+                "metadata",
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            ("cladefs", "https://sts.us-east-1.amazonaws.com/"),
+            ("cladefs", "https://oauth2.googleapis.com/token"),
+            ("cladefs", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
+            ("cladefs", "https://storage.googleapis.com/a/b/cladefs"),
+            ("my-bucket", "https://storage.googleapis.com/a/b/my%2Dbucket"),
+            ("my.bucket", "https://my.bucket-other.s3.us-east-1.amazonaws.com/cells/1"),
+            ("my.bucket", "https://my.s3.us-east-1.amazonaws.com/cells/1"),
+            ("127", "http://127.0.0.1:10000/other/path"),
+            ("", "https://storage.googleapis.com/"),
         ];
-        for at in named {
-            assert!(crate::client::names("cladefs", &url(at)), "{at}");
+        for (bucket_name, at) in named {
+            assert!(crate::client::names(bucket_name, &url(at)), "{bucket_name} @ {at}");
         }
-        for at in unnamed {
-            assert!(!crate::client::names("cladefs", &url(at)), "{at}");
+        for (bucket_name, at) in unnamed {
+            assert!(!crate::client::names(bucket_name, &url(at)), "{bucket_name} @ {at}");
         }
 
         let serving = runtime();
@@ -5092,6 +5112,185 @@ pub(crate) mod tests {
         get("cladefs/absent");
         let host = crate::clock::Clock::Host.now();
         assert!(served.now() <= host && served.now() + 2_000 >= host, "{}", served.now());
+    }
+
+    /// Board 16191: `object_store`'s GCS client percent-encodes bucket names with
+    /// `NON_ALPHANUMERIC` (`-` -> `%2D`, `_` -> `%5F`, `.` -> `%2E`). Real `gs://` buckets
+    /// opened through `reach` and wired through `client::Connector` must still recognise their
+    /// own responses, date their backend clock, and pass `probe`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn gcs_buckets_with_punctuation_pass_probe() {
+        use http_body_util::{BodyExt as _, Full};
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let objects: Arc<Mutex<BTreeMap<String, (u64, Vec<u8>, std::time::SystemTime)>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let next_gen = Arc::new(AtomicU64::new(1));
+            let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let objects_srv = Arc::clone(&objects);
+            let gen_srv = Arc::clone(&next_gen);
+            let paths_srv = Arc::clone(&seen_paths);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let objects = Arc::clone(&objects_srv);
+                    let next_gen = Arc::clone(&gen_srv);
+                    let seen_paths = Arc::clone(&paths_srv);
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let objects = Arc::clone(&objects);
+                            let next_gen = Arc::clone(&next_gen);
+                            let seen_paths = Arc::clone(&seen_paths);
+                            async move {
+                                let method = req.method().clone();
+                                let path = req.uri().path().to_owned();
+                                let if_gen = req
+                                    .headers()
+                                    .get("x-goog-if-generation-match")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes().to_vec())
+                                    .unwrap_or_default();
+                                seen_paths.lock().unwrap().push(path.clone());
+                                let now = std::time::SystemTime::now();
+                                let date = httpdate::fmt_http_date(now);
+                                let resp = match method {
+                                    hyper::Method::PUT => {
+                                        let mut map = objects.lock().unwrap();
+                                        let cur_gen = map.get(&path).map(|(g, _, _)| *g);
+                                        let conflict = match if_gen.as_deref() {
+                                            Some("0") => cur_gen.is_some(),
+                                            Some(expected) => cur_gen
+                                                .is_none_or(|g| g.to_string() != expected),
+                                            None => false,
+                                        };
+                                        if conflict {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::PRECONDITION_FAILED)
+                                                .header(hyper::header::DATE, date)
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        } else {
+                                            let generation =
+                                                next_gen.fetch_add(1, Ordering::Relaxed);
+                                            map.insert(path, (generation, body_bytes, now));
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::OK)
+                                                .header(hyper::header::DATE, date)
+                                                .header(
+                                                    hyper::header::ETAG,
+                                                    format!("\"{generation}\""),
+                                                )
+                                                .header(
+                                                    "x-goog-generation",
+                                                    generation.to_string(),
+                                                )
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        }
+                                    }
+                                    hyper::Method::HEAD => {
+                                        let map = objects.lock().unwrap();
+                                        if let Some((generation, bytes, modified)) = map.get(&path)
+                                        {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::OK)
+                                                .header(hyper::header::DATE, date)
+                                                .header(
+                                                    hyper::header::LAST_MODIFIED,
+                                                    httpdate::fmt_http_date(*modified),
+                                                )
+                                                .header(
+                                                    hyper::header::ETAG,
+                                                    format!("\"{generation}\""),
+                                                )
+                                                .header(
+                                                    "x-goog-generation",
+                                                    generation.to_string(),
+                                                )
+                                                .header(
+                                                    hyper::header::CONTENT_LENGTH,
+                                                    bytes.len().to_string(),
+                                                )
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        } else {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::NOT_FOUND)
+                                                .header(hyper::header::DATE, date)
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        }
+                                    }
+                                    hyper::Method::DELETE => {
+                                        objects.lock().unwrap().remove(&path);
+                                        hyper::Response::builder()
+                                            .status(hyper::StatusCode::NO_CONTENT)
+                                            .header(hyper::header::DATE, date)
+                                            .body(Full::new(bytes::Bytes::new()))
+                                            .unwrap()
+                                    }
+                                    _ => hyper::Response::builder()
+                                        .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                                        .header(hyper::header::DATE, date)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .unwrap(),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        },
+                    );
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let sa_key = format!(
+                r#"{{"private_key":"k","private_key_id":"id","client_email":"e@example.com","disable_oauth":true,"gcs_base_url":"http://{addr}"}}"#
+            );
+            for (bucket_name, expected_prefix) in [
+                ("my-bucket", "/my%2Dbucket/"),
+                ("my_bucket", "/my%5Fbucket/"),
+                ("my.bucket", "/my%2Ebucket/"),
+                ("team-data_01.prod", "/team%2Ddata%5F01%2Eprod/"),
+            ] {
+                seen_paths.lock().unwrap().clear();
+                let options = [
+                    ("google_service_account_key".to_owned(), sa_key.clone()),
+                    ("allow_http".to_owned(), "true".to_owned()),
+                ];
+                let url = format!("gs://{bucket_name}/prefix");
+                let bucket =
+                    ObjectBucket::reached(reach(&url, options, &Client::DEFAULT).unwrap());
+                assert_eq!(bucket.now(), 0, "{bucket_name}");
+                assert_eq!(probe(&bucket, 1).await, Ok(()), "{bucket_name}");
+                assert!(bucket.now() > 0, "{bucket_name} clock should be dated after probe");
+                let paths = seen_paths.lock().unwrap();
+                assert!(!paths.is_empty(), "{bucket_name}");
+                for path in paths.iter() {
+                    assert!(
+                        path.starts_with(expected_prefix),
+                        "expected percent-encoded bucket prefix {expected_prefix}, got {path}"
+                    );
+                }
+            }
+
+            server.abort();
+        });
     }
 
     /// Board 8467: a bucket over HTTP keeps its backend's clock, as its responses date it, whatever
