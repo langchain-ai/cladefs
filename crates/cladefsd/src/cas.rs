@@ -744,6 +744,86 @@ struct Announcing {
 /// #3607).
 const RETIRED_LIMIT: u64 = 65_536;
 
+/// Replacement invalidation record for a single bucket pack key whose object was replaced by a
+/// different valid pack (board 16140, review 620 #3911, review 622 #3922).
+enum ReplacedPack {
+    /// Replacement table fit within the global exact-entry budget (`RETIRED_LIMIT`): only
+    /// `(sha, stored)` coordinates present in this set are valid for the pack key.
+    Exact(Arc<HashSet<(Sha, Stored)>>),
+    /// Replacement table exceeded the exact-entry budget: conservatively reject all coordinates
+    /// citing this pack key so stale coordinates from old manifests/wrappers can never be
+    /// resurrected while keeping memory strictly bounded (1 slot, 0 heap entries).
+    RejectAll,
+}
+
+impl ReplacedPack {
+    fn exact_len(&self) -> usize {
+        match self {
+            Self::Exact(allowed) => allowed.len(),
+            Self::RejectAll => 0,
+        }
+    }
+
+    fn rejects(&self, sha: Sha, stored: Stored) -> bool {
+        match self {
+            Self::Exact(allowed) => !allowed.contains(&(sha, stored)),
+            Self::RejectAll => true,
+        }
+    }
+}
+
+/// Bounded map of replaced pack keys (`RETIRED_LIMIT` pack keys at cost 1 each, plus a separate
+/// `RETIRED_LIMIT` cap on total `Exact` coordinate entries) so a single legal large pack
+/// (>65,536 entries) never evicts its own replacement record (review 622 #3922).
+pub(crate) struct ReplacedPacks {
+    map: Bounded<Arc<str>, ReplacedPack>,
+    exact_entries: usize,
+}
+
+impl ReplacedPacks {
+    fn new() -> Self {
+        Self { map: Bounded::new(RETIRED_LIMIT, |_| 1), exact_entries: 0 }
+    }
+
+    /// Records `replacement` for `key`. Returns `true` if the full `Exact` set was installed, or
+    /// `false` if the entry fell back to conservative `RejectAll`.
+    fn insert(&mut self, key: Arc<str>, replacement: &format::Table) -> bool {
+        if let Some(prev) = self.map.remove(&key) {
+            self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+        }
+        let max_exact = RETIRED_LIMIT as usize;
+        let len = replacement.entries.len();
+        let (entry, is_exact) =
+            if len <= max_exact && self.exact_entries.saturating_add(len) <= max_exact {
+                let allowed: HashSet<(Sha, Stored)> = replacement.entries.iter().copied().collect();
+                self.exact_entries = self.exact_entries.saturating_add(allowed.len());
+                (ReplacedPack::Exact(Arc::new(allowed)), true)
+            } else {
+                (ReplacedPack::RejectAll, false)
+            };
+        let evictions_before = self.map.evictions();
+        self.map.insert(key, entry);
+        if self.map.evictions() > evictions_before {
+            self.exact_entries = self.map.map.iter_lru().map(|(_, v)| v.exact_len()).sum();
+        }
+        is_exact
+    }
+
+    fn remove(&mut self, key: &Arc<str>) {
+        if let Some(prev) = self.map.remove(key) {
+            self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+        }
+    }
+
+    pub(crate) fn rejects(&self, sha: Sha, remote: &Remote) -> bool {
+        self.map.peek(&remote.key).is_some_and(|rp| rp.rejects(sha, remote.stored))
+    }
+
+    fn evictions(&self) -> u64 {
+        self.map.evictions()
+    }
+}
+
 /// Maximum bounded re-scan rounds in `Cas::get` when an evicted coordinate returned by
 /// `lookup_evicted` turns out to be stale/missing while an older manifest/pack still holds an
 /// intact copy (review 562 #3608).
@@ -773,10 +853,11 @@ pub(crate) struct Cas {
     /// `uploads.progress` lock order; review 563 #3623, board 16140 / review 620 #3910/#3911).
     retired_packs: Mutex<Bounded<Arc<str>, ()>>,
     /// Pack keys whose bucket object was replaced by a different valid pack: maps `pack_key` to
-    /// the replacement table's allowed `(sha, stored)` coordinates so stale/evicted/hinted
-    /// coordinates from the old pack version (e.g. from durable action wrappers) can never be
-    /// re-learned while the replacement pack remains discoverable (board 16140, review 620 #3911).
-    replaced_packs: Mutex<Bounded<Arc<str>, Arc<HashSet<(Sha, Stored)>>>>,
+    /// either the replacement table's allowed `(sha, stored)` coordinates (`Exact`) or a compact
+    /// `RejectAll` marker when the table exceeds the exact-entry budget so a single large legal
+    /// pack (>65,536 entries) never evicts its replacement record while memory stays bounded
+    /// (board 16140, review 620 #3911, review 622 #3922).
+    replaced_packs: Mutex<ReplacedPacks>,
     /// Recovered `.up` pack keys still awaiting startup manifest reconciliation or manifest
     /// publication: kept out of authoritative remote deduplication across discovery, hints, and
     /// `FindMissingBlobs`/`PutBlob` until their manifest is durably published or the key is
@@ -1041,10 +1122,7 @@ impl Cas {
             index: Mutex::new(Bounded::new(index_entries, |_| 1)),
             retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
-            replaced_packs: Mutex::new(Bounded::new(
-                RETIRED_LIMIT,
-                |allowed: &Arc<HashSet<(Sha, Stored)>>| (allowed.len() as u64).max(1),
-            )),
+            replaced_packs: Mutex::new(ReplacedPacks::new()),
             pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
             memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
                 (blob.len() as u64).saturating_add(64)
@@ -1071,7 +1149,13 @@ impl Cas {
         });
         let recovered_packs = recovered.len();
         for pack in recovered {
-            cas.learn_pack(&pack);
+            // Do not index unverified recovered `.up` packs into `entry.local` before startup
+            // manifest reconciliation proves their remote copy matches: otherwise
+            // `FindMissingBlobs` can suppress a client upload while reconciliation later discards
+            // the stale local `.up` (board 16140, review 622 #3924).
+            if !pack.is_uploaded_own() {
+                cas.learn_pack(&pack);
+            }
             if pack.waits_for_upload() {
                 cas.uploads.sealed(pack);
             }
@@ -1200,7 +1284,7 @@ impl Cas {
     }
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
     /// bucket at its key. Nothing if the pack was given back meanwhile.
-    fn learn_pack(&self, pack: &store::Pack) {
+    pub(crate) fn learn_pack(&self, pack: &store::Pack) {
         // Only install remote coordinates and Bloom bits once a pack's bucket presence is
         // confirmed by a durable manifest (recovered `.up` packs remain unverified until
         // startup reconciliation completes; review 595 #3766).
@@ -1210,16 +1294,24 @@ impl Cas {
         if !self.store.holds(pack.id) {
             return;
         }
-        let remote = remote.filter(|key| self.retired_packs.lock().unwrap().peek(key).is_none());
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let remote = remote
+            .filter(|key| retired_packs.peek(key).is_none() && !pending_reconcile.contains(key));
         for (sha, stored) in pack.entries() {
-            if remote.is_some() {
+            let entry_remote = remote
+                .as_ref()
+                .map(|key| Remote { key: Arc::clone(key), stored })
+                .filter(|r| !replaced_packs.rejects(sha, r));
+            if entry_remote.is_some() {
                 self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
             }
             index.update(sha, |entry| {
                 entry.size = stored.raw_len;
                 entry.local = Some(Local { pack: pack.id, stored, own });
-                if let Some(key) = &remote {
-                    entry.remote = Some(Remote { key: Arc::clone(key), stored });
+                if let Some(r) = entry_remote {
+                    entry.remote = Some(r);
                 }
             });
         }
@@ -1248,16 +1340,11 @@ impl Cas {
     /// Whether `(sha, remote)` or its pack key has been retired by a failed/corrupt/404 bucket
     /// read, excluded by a verified pack replacement, or held out of authoritative remote
     /// deduplication while awaiting startup `.up` manifest reconciliation (review 562 #3607,
-    /// review 563 #3623, board 16140 / review 620 #3910/#3911).
+    /// review 563 #3623, board 16140 / review 620 #3910/#3911, review 622 #3922).
     pub(crate) fn is_retired(&self, sha: &Sha, remote: &Remote) -> bool {
         self.retired.lock().unwrap().peek(&(*sha, remote.clone())).is_some()
             || self.retired_packs.lock().unwrap().peek(&remote.key).is_some()
-            || self
-                .replaced_packs
-                .lock()
-                .unwrap()
-                .peek(&remote.key)
-                .is_some_and(|allowed| !allowed.contains(&(*sha, remote.stored)))
+            || self.replaced_packs.lock().unwrap().rejects(*sha, remote)
             || self.pending_reconcile_packs.lock().unwrap().contains(&remote.key)
     }
 
@@ -1294,54 +1381,56 @@ impl Cas {
     }
 
     /// Invalidates cached remote or hinted coordinates pointing at `pack_key` whose `(sha, stored)`
-    /// does not appear in `replacement`, records the replacement's allowed coordinate set in
+    /// does not appear in `replacement`, records the replacement's allowed coordinate set (or a
+    /// compact `RejectAll` marker when `replacement` exceeds the exact-entry budget) in
     /// `replaced_packs` so cleared hints or evicted digests from stale manifests/action wrappers
     /// can never be re-learned, and keeps `pack_key` unblacklisted so `replacement` stays
-    /// discoverable (board 16140, review 615 #3863, review 620 #3911).
+    /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922).
     pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
-        let allowed: Arc<HashSet<(Sha, Stored)>> =
-            Arc::new(replacement.entries.iter().copied().collect());
-        {
+        let installed_exact = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
-            self.replaced_packs.lock().unwrap().insert(Arc::clone(pack_key), Arc::clone(&allowed));
+            let mut replaced = self.replaced_packs.lock().unwrap();
+            let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
             self.pending_reconcile_packs.lock().unwrap().remove(pack_key.as_ref());
-            let stale_shas: Vec<Sha> =
-                index
-                    .map
-                    .iter_lru()
-                    .filter_map(|(&sha, entry)| {
-                        let stale_remote = entry.remote.as_ref().is_some_and(|r| {
-                            r.key == *pack_key && !allowed.contains(&(sha, r.stored))
-                        });
-                        let stale_hint = entry.hinted.as_ref().is_some_and(|r| {
-                            r.key == *pack_key && !allowed.contains(&(sha, r.stored))
-                        });
-                        (stale_remote || stale_hint).then_some(sha)
-                    })
-                    .collect();
+            let stale_shas: Vec<Sha> = index
+                .map
+                .iter_lru()
+                .filter_map(|(&sha, entry)| {
+                    let stale_remote = entry
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.key == *pack_key && replaced.rejects(sha, r));
+                    let stale_hint = entry
+                        .hinted
+                        .as_ref()
+                        .is_some_and(|r| r.key == *pack_key && replaced.rejects(sha, r));
+                    (stale_remote || stale_hint).then_some(sha)
+                })
+                .collect();
             for sha in stale_shas {
                 let Some(entry) = index.map.peek_mut(&sha) else { continue };
-                if let Some(old) = entry
-                    .remote
-                    .take_if(|r| r.key == *pack_key && !allowed.contains(&(sha, r.stored)))
+                if let Some(old) =
+                    entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
                     retired.insert((sha, old.clone()), ());
                     entry.retired = Some(old);
                 }
-                if let Some(old_hint) = entry
-                    .hinted
-                    .take_if(|r| r.key == *pack_key && !allowed.contains(&(sha, r.stored)))
+                if let Some(old_hint) =
+                    entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
                     retired.insert((sha, old_hint), ());
                 }
             }
             self.uploads.retire_pack(pack_key);
-        }
-        for &(sha, stored) in &replacement.entries {
-            let remote = Remote { key: Arc::clone(pack_key), stored };
-            self.learn_remote(sha, remote.clone());
-            self.attach_waiting_output(sha, remote);
+            installed_exact
+        };
+        if installed_exact {
+            for &(sha, stored) in &replacement.entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                self.learn_remote(sha, remote.clone());
+                self.attach_waiting_output(sha, remote);
+            }
         }
     }
 
@@ -1374,9 +1463,7 @@ impl Cas {
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
             if retired.peek(&(sha, remote.clone())).is_some()
                 || retired_packs.peek(&remote.key).is_some()
-                || replaced_packs
-                    .peek(&remote.key)
-                    .is_some_and(|allowed| !allowed.contains(&(sha, remote.stored)))
+                || replaced_packs.rejects(sha, &remote)
                 || pending_reconcile.contains(&remote.key)
             {
                 return;
@@ -1406,23 +1493,23 @@ impl Cas {
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
     /// this host's upload of it, says, and directly attaches it to any queued/pending action
     /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
-    /// (review 563 #3620).
+    /// (review 563 #3620). Never promotes a key still in `pending_reconcile_packs` or overrides a
+    /// `replaced_packs` invalidation so delayed range reads from a pre-replacement generation
+    /// cannot restore stale coordinates or erase the replacement allowlist (board 16140, review
+    /// 622 #3921).
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
         let digest = Digest { sha, size: remote.stored.raw_len };
-        self.refresher.note_bucket_digest(digest);
         {
             let mut index = self.index.lock().unwrap();
-            self.retired.lock().unwrap().remove(&(sha, remote.clone()));
-            self.retired_packs.lock().unwrap().remove(&remote.key);
-            {
-                let mut replaced = self.replaced_packs.lock().unwrap();
-                if replaced
-                    .peek(&remote.key)
-                    .is_some_and(|allowed| !allowed.contains(&(sha, remote.stored)))
-                {
-                    replaced.remove(&remote.key);
-                }
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            if replaced.rejects(sha, &remote) || pending_reconcile.contains(&remote.key) {
+                return;
             }
+            retired.remove(&(sha, remote.clone()));
+            retired_packs.remove(&remote.key);
             index.update(sha, |entry| {
                 if entry.retired.as_ref() == Some(&remote) {
                     entry.retired = None;
@@ -1435,6 +1522,7 @@ impl Cas {
             });
             self.uploads.confirm_output(&sha, &remote);
         }
+        self.refresher.note_bucket_digest(digest);
         self.refresher.capture_discovered(digest, &remote);
     }
 
@@ -1458,9 +1546,7 @@ impl Cas {
         let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
         if retired.peek(&(sha, remote.clone())).is_some()
             || retired_packs.peek(&remote.key).is_some()
-            || replaced_packs
-                .peek(&remote.key)
-                .is_some_and(|allowed| !allowed.contains(&(sha, remote.stored)))
+            || replaced_packs.rejects(sha, &remote)
             || pending_reconcile.contains(&remote.key)
         {
             return;
@@ -1572,8 +1658,10 @@ impl Cas {
                 });
             } else {
                 // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
-                // `evictable` without any filesystem rename.
+                // `evictable` without any filesystem rename, and only now do we index its local
+                // copy (review 622 #3924).
                 let _ = self.store.manifested(&pack);
+                self.learn_pack(&pack);
                 self.evict_soon(self.settings.disk_bytes);
             }
             if now_empty {
@@ -3168,12 +3256,24 @@ impl Cas {
         let index = self.index.lock().unwrap();
         let retired = self.retired.lock().unwrap();
         let retired_packs = self.retired_packs.lock().unwrap();
-        let resolved = Self::outputs_known_in(&index, &retired, &retired_packs, &unplaced);
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let resolved = Self::outputs_known_in(
+            &index,
+            &retired,
+            &retired_packs,
+            &replaced_packs,
+            &pending_reconcile,
+            &unplaced,
+        );
         let kept = Arc::new(ActionResult { result, outputs: resolved });
-        // Hold `index`, `retired`, and `retired_packs` across `admit_resolved` (strict
-        // `index` -> `retired` -> `retired_packs` -> `progress` lock order) so no retirement can
-        // slip between reading them and indexing the admission in `Uploads`.
+        // Hold `index`, `retired`, `retired_packs`, `replaced_packs`, and
+        // `pending_reconcile_packs` across `admit_resolved` (strict lock order) so no retirement
+        // or pack replacement can slip between reading them and indexing the admission in
+        // `Uploads` (review 622 #3923).
         let admission = self.uploads.admit_resolved(Arc::clone(&kept));
+        drop(pending_reconcile);
+        drop(replaced_packs);
         drop(retired_packs);
         drop(retired);
         drop(index);
@@ -3184,23 +3284,36 @@ impl Cas {
     /// `outputs`, each with where in the bucket it is, as the bucket says: where this host's index
     /// says now, of the output's length (review 509 finding 3225); or, the index saying nowhere,
     /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221,
-    /// review 562 #3607, review 563 #3623).
+    /// review 562 #3607, review 563 #3623, review 622 #3923).
     fn outputs_known(&self, outputs: &[Output]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
         let retired = self.retired.lock().unwrap();
         let retired_packs = self.retired_packs.lock().unwrap();
-        Self::outputs_known_in(&index, &retired, &retired_packs, outputs)
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        Self::outputs_known_in(
+            &index,
+            &retired,
+            &retired_packs,
+            &replaced_packs,
+            &pending_reconcile,
+            outputs,
+        )
     }
 
     fn outputs_known_in(
         index: &Bounded<Sha, Entry>,
         retired: &Bounded<(Sha, Remote), ()>,
         retired_packs: &Bounded<Arc<str>, ()>,
+        replaced_packs: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
         outputs: &[Output],
     ) -> Vec<Output> {
         let is_retired = |sha: &Sha, remote: &Remote| {
             retired.peek(&(*sha, remote.clone())).is_some()
                 || retired_packs.peek(&remote.key).is_some()
+                || replaced_packs.rejects(*sha, remote)
+                || pending_reconcile.contains(&remote.key)
         };
         let at = |output: &Output| {
             let entry = index.peek(&output.sha);

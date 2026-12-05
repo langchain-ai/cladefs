@@ -822,6 +822,8 @@ pub(crate) fn serve_announce(
             let mut index = cas.index.lock().unwrap();
             let retired = cas.retired.lock().unwrap();
             let retired_packs = cas.retired_packs.lock().unwrap();
+            let replaced_packs = cas.replaced_packs.lock().unwrap();
+            let pending_reconcile = cas.pending_reconcile_packs.lock().unwrap();
             index.update(sha, |entry| {
                 // A length other than the one this host knows is no word of the blob (review 509
                 // finding 3225).
@@ -831,9 +833,14 @@ pub(crate) fn serve_announce(
                 taken = true;
                 entry.held_by(Arc::clone(&holder));
                 // The asker's say-so: read and checked before anything relies on it but a read.
+                // Honor `replaced_packs` and `pending_reconcile_packs` under the index lock so
+                // peer announcements cannot resurrect stale coordinates or promote unverified
+                // recovered `.up` packs (board 16140, review 622 #3921).
                 if let Some(remote) = remote
                     && retired.peek(&(sha, remote.clone())).is_none()
                     && retired_packs.peek(&remote.key).is_none()
+                    && !replaced_packs.rejects(sha, &remote)
+                    && !pending_reconcile.contains(&remote.key)
                 {
                     entry.hint(remote, &retired_packs);
                 }

@@ -1269,7 +1269,10 @@ impl Store {
             .unwrap()
             .by_id
             .values()
-            .filter(|pack| pack.durable.load(Ordering::Acquire))
+            .filter(|pack| {
+                pack.durable.load(Ordering::Acquire)
+                    && !(pack.is_uploaded_own() && !pack.is_manifested())
+            })
             .cloned()
             .collect();
         let mut own_hits = 0usize;

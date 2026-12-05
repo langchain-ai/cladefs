@@ -1474,14 +1474,37 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             progress.listed.extend(later);
             return false;
         }
-        for (item, listed) in published_items.iter().zip(manifest_entries.iter()) {
+        // Process `LocalUpload` items first so their local packs are marked manifested immediately;
+        // then post-verify every `ReconciledUp` item against the bucket AFTER the manifest PUT
+        // succeeded so an overwrite that landed while `write_manifest` was in flight can never
+        // confirm stale coordinates or leave cold readers unaware of the replacement (board 16140,
+        // review 622 #3920/#3924).
+        let mut reconciled_to_confirm: VecDeque<(PendingManifest, Listed)> = VecDeque::new();
+        for (item, listed) in published_items.into_iter().zip(manifest_entries.into_iter()) {
+            match item.source {
+                PendingSource::LocalUpload => {
+                    let pack = Arc::clone(&item.pack);
+                    let key = Arc::clone(&item.key);
+                    if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+                        log::warn!(
+                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
+                             tried again"
+                        );
+                    }
+                }
+                PendingSource::ReconciledUp { .. } => {
+                    reconciled_to_confirm.push_back((item, listed));
+                }
+            }
+        }
+        while let Some((item, listed)) = reconciled_to_confirm.pop_front() {
+            let PendingSource::ReconciledUp { size, table_fp, corrupt_local } = item.source else {
+                unreachable!();
+            };
             let pack = Arc::clone(&item.pack);
             let key = Arc::clone(&item.key);
-            match item.source {
-                PendingSource::ReconciledUp { corrupt_local, .. } => {
-                    // Release from `pending_reconcile_packs` and confirm recovered `.up`
-                    // coordinates only once their verified manifest is durably in the bucket
-                    // (board 16140, review 615 #3863, review 620 #3910).
+            match super::remote::read_reconciled_table(cas, &key, size, table_fp).await {
+                Ok(super::remote::ReconciledTable::Matched(_)) => {
                     cas.clear_pending_reconcile(&key);
                     for (sha, stored) in &listed.table.entries {
                         cas.confirm_remote(*sha, Remote { key: Arc::clone(&key), stored: *stored });
@@ -1491,22 +1514,55 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                             let _unlink = cas.unlink_lock.lock().unwrap();
                             cas.store.discard(&pack);
                         });
-                    } else if let Err(err) =
-                        local_cell::upload::blocking(|| cas.store.manifested(&pack))
-                    {
+                    } else {
+                        if let Err(err) =
+                            local_cell::upload::blocking(|| cas.store.manifested(&pack))
+                        {
+                            log::warn!(
+                                "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
+                                 {err}: tried again"
+                            );
+                        }
+                        cas.learn_pack(&pack);
+                    }
+                }
+                Ok(super::remote::ReconciledTable::Replaced(replacement)) => {
+                    cas.replace_pack_entries(&key, &replacement);
+                    local_cell::upload::blocking(|| {
+                        let _unlink = cas.unlink_lock.lock().unwrap();
+                        cas.store.discard(&pack);
+                        cas.forget_local_pack(&pack);
+                    });
+                    // Publish a follow-up manifest with the replacement table so cold readers
+                    // whose `known.packs` observed the earlier manifest still learn the
+                    // replacement and invalidate stale entries (board 16140, review 622 #3920).
+                    let follow_up = [Listed { key: Arc::clone(&key), table: replacement }];
+                    if let Err(err) = super::remote::write_manifest(cas, &follow_up).await {
                         log::warn!(
-                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
-                             tried again"
+                            "cladefsd: CAS: writing replacement index manifest for {key}: {err}"
                         );
                     }
                 }
-                PendingSource::LocalUpload => {
-                    if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
-                        log::warn!(
-                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
-                             tried again"
-                        );
-                    }
+                Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
+                    cas.retire_pack(&key);
+                    local_cell::upload::blocking(|| {
+                        let _unlink = cas.unlink_lock.lock().unwrap();
+                        cas.store.discard(&pack);
+                        cas.forget_local_pack(&pack);
+                    });
+                }
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: CAS: post-manifest verification for {key} failed: {err}: \
+                         tried again"
+                    );
+                    let mut progress = cas.uploads.progress.lock().unwrap();
+                    let later = std::mem::take(&mut progress.listed);
+                    progress.listed.push(item);
+                    progress.listed.extend(reconciled_to_confirm.into_iter().map(|(it, _)| it));
+                    progress.listed.extend(left);
+                    progress.listed.extend(later);
+                    return false;
                 }
             }
         }

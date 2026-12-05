@@ -468,9 +468,34 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Job {
     id: u64,
     pid: u32,
+    /// Level-triggered eventfd signaled when the job is released or orphan-killed so output pumps
+    /// blocked in `poll()` on inherited pipes exit immediately and allow `wait()` to reap the
+    /// leader (board 15800, review 622 #3926).
+    cancel: OwnedFd,
     state: Mutex<JobState>,
     /// Notified on every change of `state`.
     changed: Condvar,
+}
+
+impl Job {
+    fn new_cancel() -> io::Result<OwnedFd> {
+        // SAFETY: plain Linux syscall; the returned fd is owned exclusively by this `Job`.
+        let fd = check(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+        // SAFETY: newly created fd owned exclusively by `Job::cancel`.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn cancel_pumps(&self) {
+        let val: u64 = 1;
+        // SAFETY: `self.cancel` is a live `EFD_NONBLOCK` eventfd owned by `self`.
+        let _ = unsafe {
+            libc::write(
+                self.cancel.as_raw_fd(),
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
 }
 
 #[derive(Default)]
@@ -536,23 +561,24 @@ impl Jobs {
 /// Numbers the connections attaching to commands.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
-/// Probes once whether the running Linux kernel allows `waitid(P_PID, ..., WEXITED | WNOWAIT)`.
-/// Refuses job startup if `waitid` is unavailable (`ENOSYS`/`EPERM`) rather than silently
-/// disabling signals on live jobs (board 15800, review 620 #3915).
+/// Probes once whether the running Linux kernel allows `waitid(P_PID, ..., WEXITED | WNOWAIT)`
+/// with the exact flags used by [`wait_unreaped`]. Refuses job startup if `waitid` is unavailable
+/// (`ENOSYS`/`EPERM`/`EINVAL`) rather than silently disabling signals on live jobs (board 15800,
+/// review 620 #3915, review 622 #3925).
 fn check_waitid_supported() -> io::Result<()> {
     static SUPPORTED: std::sync::OnceLock<Result<(), i32>> = std::sync::OnceLock::new();
     let res = *SUPPORTED.get_or_init(|| {
         // SAFETY: `siginfo_t` is plain C data; all zeroes is valid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: Non-blocking `waitid` probe on our own PID (not a child of itself): a kernel
-        // supporting `waitid(WNOWAIT)` validates the call and returns `ECHILD`, whereas a blocked
-        // or unsupported syscall returns `ENOSYS` or `EPERM`.
+        // SAFETY: Probing `waitid(P_PID, own_pid, ..., WEXITED | WNOWAIT)` on our own PID (never
+        // a child of itself) returns `ECHILD` immediately without blocking on supporting kernels,
+        // whereas a blocked/unsupported syscall policy returns `ENOSYS`, `EPERM`, or `EINVAL`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
                 std::process::id() as libc::id_t,
                 &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                libc::WEXITED | libc::WNOWAIT,
             )
         };
         if rc == 0 {
@@ -600,44 +626,52 @@ fn kill_group(pgid: u32, signal: i32) -> io::Result<()> {
     Err(err)
 }
 
+/// Runs one janitor sweep at `now`: kills detached orphans past `ORPHAN_GRACE` (cancelling their
+/// output pumps so inherited pipes cannot trap zombie leaders) and forgets finished detached
+/// commands past `RESULT_KEPT` (review 620 #3914, review 622 #3926).
+fn janitor_sweep(table: &mut Table, now: Instant) -> Option<Instant> {
+    let mut next: Option<Instant> = None;
+    let mut expired = Vec::new();
+    for (&id, job) in &table.jobs {
+        let mut st = lock(&job.state);
+        let Some(since) = st.detached_since else {
+            continue;
+        };
+        let at = match st.finished_at {
+            None if st.orphan_killed => continue,
+            None => since + Duration::from_secs(ORPHAN_GRACE),
+            Some(finished) => since.max(finished) + Duration::from_secs(RESULT_KEPT),
+        };
+        if now < at {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        } else if st.finished_at.is_none() {
+            if !st.pgid_reaped {
+                let _ = kill_group(job.pid, libc::SIGKILL);
+            }
+            st.orphan_killed = true;
+            // Cancel output pumps (including any blocked in `poll()` on inherited pipes from
+            // descendants in another process group) and wake full-buffer/stdin waiters so `wait()`
+            // always reaps the leader (review 620 #3914, review 622 #3926).
+            drop(st);
+            job.cancel_pumps();
+            job.changed.notify_all();
+        } else {
+            expired.push(id);
+        }
+    }
+    for id in expired {
+        table.jobs.remove(&id);
+        table.forgotten.insert(id);
+    }
+    next
+}
+
 /// Kills orphans whose host has not come back within the grace, and forgets
 /// finished commands whose result nobody came for.
 fn janitor(jobs: &Jobs) {
     let mut table = lock(&jobs.table);
     loop {
-        let now = Instant::now();
-        let mut next: Option<Instant> = None;
-        let mut expired = Vec::new();
-        for (&id, job) in &table.jobs {
-            let mut st = lock(&job.state);
-            let Some(since) = st.detached_since else {
-                continue;
-            };
-            let at = match st.finished_at {
-                None if st.orphan_killed => continue,
-                None => since + Duration::from_secs(ORPHAN_GRACE),
-                Some(finished) => since.max(finished) + Duration::from_secs(RESULT_KEPT),
-            };
-            if now < at {
-                next = Some(next.map_or(at, |n| n.min(at)));
-            } else if st.finished_at.is_none() {
-                if !st.pgid_reaped {
-                    let _ = kill_group(job.pid, libc::SIGKILL);
-                }
-                st.orphan_killed = true;
-                // Wake any output pump blocked on a full buffer and stdin feeder so they drain to
-                // EOF and let `wait()` reap the leader instead of keeping a zombie indefinitely
-                // (review 620 #3914).
-                drop(st);
-                job.changed.notify_all();
-            } else {
-                expired.push(id);
-            }
-        }
-        for id in expired {
-            table.jobs.remove(&id);
-            table.forgotten.insert(id);
-        }
+        let next = janitor_sweep(&mut table, Instant::now());
         table = match next {
             Some(at) => {
                 let left = at.saturating_duration_since(Instant::now());
@@ -811,6 +845,7 @@ fn start(id: u64, request: ExecRequest, jobs: &Arc<Jobs>) -> Result<Arc<Job>, Fr
     if let Err(e) = check_waitid_supported() {
         return Err(error_frame("waitid(WNOWAIT) unsupported", &e));
     }
+    let cancel = Job::new_cancel().map_err(|e| error_frame("eventfd", &e))?;
     let program = String::from_utf8_lossy(&request.program).into_owned();
     let mut cmd = Command::new(os(&request.program));
     cmd.args(request.args.iter().map(|a| os(a)))
@@ -830,6 +865,7 @@ fn start(id: u64, request: ExecRequest, jobs: &Arc<Jobs>) -> Result<Arc<Job>, Fr
     let job = Arc::new(Job {
         id,
         pid: child.id(),
+        cancel,
         state: Mutex::new(JobState { stdin_gone: stdin.is_none(), ..Default::default() }),
         changed: Condvar::new(),
     });
@@ -850,27 +886,57 @@ fn start(id: u64, request: ExecRequest, jobs: &Arc<Jobs>) -> Result<Arc<Job>, Fr
     if let Err(e) = spawned {
         // Whatever started ends with the process.
         let _ = kill_group(job.pid, libc::SIGKILL);
+        job.cancel_pumps();
+        job.changed.notify_all();
         return Err(error_frame("start a thread", &e));
     }
     Ok(job)
 }
 
 /// Reads what `pipe` gives into the stream `which` picks, while there is
-/// room: no further ahead of what was sent than the stream allows.
-fn pump(job: &Job, mut pipe: impl Read, which: fn(&mut JobState) -> &mut Stream) {
+/// room: no further ahead of what was sent than the stream allows. Uses
+/// `poll()` with `job.cancel` so releasing or orphan-killing the job stops
+/// the pump immediately even if an escaped descendant holds the write end open
+/// (review 622 #3926).
+fn pump(job: &Job, mut pipe: impl Read + AsRawFd, which: fn(&mut JobState) -> &mut Stream) {
     let mut buf = vec![0; CHUNK];
+    let pipe_fd = pipe.as_raw_fd();
+    let cancel_fd = job.cancel.as_raw_fd();
     loop {
         let room = {
             let mut st = lock(&job.state);
             loop {
-                let room =
-                    if st.released || st.orphan_killed { CHUNK } else { which(&mut st).room() };
+                if st.released || st.orphan_killed {
+                    which(&mut st).eof = true;
+                    drop(st);
+                    job.changed.notify_all();
+                    return;
+                }
+                let room = which(&mut st).room();
                 if room > 0 {
                     break room.min(CHUNK);
                 }
                 st = job.changed.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let mut fds = [
+            libc::pollfd { fd: pipe_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: cancel_fd, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: `fds` holds two valid `pollfd` entries for live fds owned by this thread/`Job`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            break;
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
         let n = match pipe.read(&mut buf[..room]) {
             Ok(0) => break,
             Ok(n) => n,
@@ -878,9 +944,10 @@ fn pump(job: &Job, mut pipe: impl Read, which: fn(&mut JobState) -> &mut Stream)
             Err(_) => break,
         };
         let mut st = lock(&job.state);
-        if !st.released && !st.orphan_killed {
-            which(&mut st).push(&buf[..n]);
+        if st.released || st.orphan_killed {
+            break;
         }
+        which(&mut st).push(&buf[..n]);
         drop(st);
         job.changed.notify_all();
     }
@@ -960,15 +1027,28 @@ fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandl
             status
         }
         Err(_) => {
-            // `start()` already verified `waitid(WNOWAIT)` support; if a transient error still
-            // occurred, do NOT disable signals while the child may still be alive (review 620
-            // #3915). Wait for the child to exit first, immediately disable PGID signaling, then
-            // join the pumps.
-            let status = child.wait();
-            {
-                let mut st = lock(&job.state);
-                st.pgid_reaped = true;
-            }
+            // `start()` already verified `waitid(WNOWAIT)` support; if an unexpected error still
+            // occurred, poll non-blocking `try_wait()` UNDER `job.state` so live jobs remain
+            // signalable while running AND `pgid_reaped = true` is set atomically with the reap so
+            // no concurrent `signal_job`/`release`/`janitor` can ever signal a reused PGID
+            // (review 620 #3915, review 622 #3925).
+            let status = loop {
+                {
+                    let mut st = lock(&job.state);
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            st.pgid_reaped = true;
+                            break Ok(status);
+                        }
+                        Err(err) => {
+                            st.pgid_reaped = true;
+                            break Err(err);
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
             for p in pumps {
                 let _ = p.join();
             }
@@ -1200,6 +1280,7 @@ fn release(jobs: &Jobs, job: &Job) -> io::Result<()> {
         let mut st = lock(&job.state);
         release_state(&mut st, || kill_group(job.pid, libc::SIGKILL))?;
     }
+    job.cancel_pumps();
     job.changed.notify_all();
     let mut table = lock(&jobs.table);
     if table.jobs.get(&job.id).is_some_and(|j| std::ptr::eq(Arc::as_ptr(j), job)) {
@@ -1324,7 +1405,13 @@ mod tests {
         let id = 0xfeed_face_u64;
         let mut st = empty_state();
         st.exit = Some(Exit::Code(0));
-        let job = Arc::new(Job { id, pid: 0, state: Mutex::new(st), changed: Condvar::new() });
+        let job = Arc::new(Job {
+            id,
+            pid: 0,
+            cancel: Job::new_cancel().unwrap(),
+            state: Mutex::new(st),
+            changed: Condvar::new(),
+        });
         lock(&jobs.table).jobs.insert(id, Arc::clone(&job));
         release(&jobs, &job).unwrap();
 
@@ -1430,65 +1517,150 @@ mod tests {
         }
     }
 
-    /// Review 620 #3914: when a detached orphan fills its output buffer and `janitor` marks it
-    /// `orphan_killed` and notifies `job.changed`, the blocked pump must wake up, drain to EOF,
-    /// and allow `wait()` to reap the leader and record `exit` / `finished_at`.
+    /// Review 620 #3914 & review 622 #3926:
+    /// 1. When a detached orphan fills its output buffer (`room() == 0`), `janitor_sweep` must
+    ///    cancel/wake its output pumps and let `wait()` reap the leader.
+    /// 2. When a descendant escapes into a new session/process group (`setsid`) and keeps stdout
+    ///    open after the leader exits, `janitor_sweep` must interrupt the blocking pump `poll()`
+    ///    via `cancel_pumps()` so `wait()` still reaps the leader instead of keeping a zombie.
     #[test]
     fn orphan_kill_unblocks_full_output_pump_and_reaps_leader() {
-        let jobs = Arc::new(Jobs {
-            table: Mutex::new(Table { jobs: HashMap::new(), forgotten: Forgotten::new(FORGOTTEN) }),
-            janitor: Condvar::new(),
-        });
-        // Emit > 4 MiB (exceeding `Stream`'s unread buffer) without any attached reader so
-        // `pump` blocks in `job.changed.wait`, then stay alive in `sleep 30` until killed.
-        let req = ExecRequest {
-            program: b"/bin/sh".to_vec(),
-            args: vec![
-                b"-c".to_vec(),
-                b"dd if=/dev/zero bs=65536 count=80 2>/dev/null; sleep 30".to_vec(),
-            ],
-            env: vec![(b"PATH".to_vec(), DEFAULT_PATH.as_bytes().to_vec())],
-            cwd: None,
-            stdin: false,
-        };
-        let job = start(0x3914, req, &jobs).unwrap();
-
-        // Wait until stdout buffer is full (`room() == 0`), proving `pump` is blocked.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let st = lock(&job.state);
-            if st.stdout.room() == 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "timed out filling stdout buffer");
-            drop(st);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // Simulate `janitor` orphan expiry: kill group, set `orphan_killed = true`, notify.
+        // Part 1 (#3914): full unread output buffer (`room() == 0`) unblocked by `janitor_sweep`.
         {
-            let mut st = lock(&job.state);
-            if !st.pgid_reaped {
-                let _ = kill_group(job.pid, libc::SIGKILL);
+            let jobs = Arc::new(Jobs {
+                table: Mutex::new(Table {
+                    jobs: HashMap::new(),
+                    forgotten: Forgotten::new(FORGOTTEN),
+                }),
+                janitor: Condvar::new(),
+            });
+            let req = ExecRequest {
+                program: b"/bin/sh".to_vec(),
+                args: vec![
+                    b"-c".to_vec(),
+                    b"dd if=/dev/zero bs=65536 count=80 2>/dev/null; sleep 30".to_vec(),
+                ],
+                env: vec![(b"PATH".to_vec(), DEFAULT_PATH.as_bytes().to_vec())],
+                cwd: None,
+                stdin: false,
+            };
+            let job = start(0x3914, req, &jobs).unwrap();
+            {
+                let mut st = lock(&job.state);
+                st.detached_since = Some(Instant::now());
             }
-            st.orphan_killed = true;
-            drop(st);
-            job.changed.notify_all();
+            lock(&jobs.table).jobs.insert(job.id, job.clone());
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = lock(&job.state);
+                if st.stdout.room() == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out filling stdout buffer");
+                drop(st);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            {
+                let mut table = lock(&jobs.table);
+                let _ = janitor_sweep(
+                    &mut table,
+                    Instant::now() + Duration::from_secs(ORPHAN_GRACE + 1),
+                );
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = lock(&job.state);
+                if st.exit.is_some() && st.finished_at.is_some() && st.pgid_reaped {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "janitor_sweep failed to unblock full output pump and reap leader"
+                );
+                drop(st);
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
-        // The blocked pump must unblock, drain to EOF, and `wait()` must reap the leader.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let st = lock(&job.state);
-            if st.exit.is_some() && st.finished_at.is_some() && st.pgid_reaped {
-                break;
+        // Part 2 (#3926): descendant escapes into a new session (`setsid`) and keeps stdout open
+        // after the leader exits, so `kill_group` cannot kill it; `janitor_sweep` must cancel the
+        // blocking pump `poll()` and reap the leader anyway.
+        {
+            let jobs = Arc::new(Jobs {
+                table: Mutex::new(Table {
+                    jobs: HashMap::new(),
+                    forgotten: Forgotten::new(FORGOTTEN),
+                }),
+                janitor: Condvar::new(),
+            });
+            let req = ExecRequest {
+                program: b"/bin/sh".to_vec(),
+                args: vec![b"-c".to_vec(), b"setsid sleep 30 & echo $!; exit 0".to_vec()],
+                env: vec![(b"PATH".to_vec(), DEFAULT_PATH.as_bytes().to_vec())],
+                cwd: None,
+                stdin: false,
+            };
+            let job = start(0x3926, req, &jobs).unwrap();
+            {
+                let mut st = lock(&job.state);
+                st.detached_since = Some(Instant::now());
             }
+            lock(&jobs.table).jobs.insert(job.id, job.clone());
+
+            // Wait until the leader printed the `setsid` descendant's PID to stdout.
+            let escaped_pid: libc::pid_t = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let st = lock(&job.state);
+                    let buf = st.stdout.chunk(0, 64);
+                    if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        let s = std::str::from_utf8(&buf[..nl]).unwrap().trim();
+                        break s.parse::<libc::pid_t>().unwrap();
+                    }
+                    assert!(Instant::now() < deadline, "timed out reading setsid child PID");
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+
+            // Give the leader a moment to exit while the `setsid` descendant keeps stdout open;
+            // the waiter should still be holding the leader unreaped until `janitor_sweep` runs.
+            std::thread::sleep(Duration::from_millis(50));
             assert!(
-                Instant::now() < deadline,
-                "orphan_killed failed to unblock full output pump and reap leader"
+                lock(&job.state).exit.is_none(),
+                "expected waiter to remain waiting while setsid descendant holds stdout open"
             );
-            drop(st);
-            std::thread::sleep(Duration::from_millis(10));
+
+            {
+                let mut table = lock(&jobs.table);
+                let _ = janitor_sweep(
+                    &mut table,
+                    Instant::now() + Duration::from_secs(ORPHAN_GRACE + 1),
+                );
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = lock(&job.state);
+                if st.exit.is_some() && st.finished_at.is_some() && st.pgid_reaped {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "janitor_sweep failed to interrupt pump on inherited pipe and reap leader"
+                );
+                drop(st);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // Clean up the escaped `setsid sleep 30` child.
+            // SAFETY: killing the child PID we spawned in this test.
+            unsafe {
+                libc::kill(escaped_pid, libc::SIGKILL);
+            }
         }
     }
 }

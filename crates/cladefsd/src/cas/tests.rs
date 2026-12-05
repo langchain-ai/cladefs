@@ -5997,6 +5997,190 @@ async fn damaged_local_up_same_size_replacement_before_manifest_retry_does_not_c
     }
 }
 
+/// Review 622 #3920-#3924:
+/// 1. (#3920, #3924) With an INTACT recovered `.up` pack (valid local trailer) and a delayed
+///    SUCCEEDING `_cas/index/` PUT (`Act::Hold`), `FindMissingBlobs` must still report `blob_a`
+///    missing while the `.up` is pending so a repair put writes a fresh pack; replacing `key`
+///    with `pack_b` while the manifest PUT is in flight must be caught post-PUT so the writer
+///    never confirms `blob_a` at `key`, publishes a follow-up replacement manifest, and a cold
+///    reader retrieves both repaired `blob_a` and replacement `blob_b` (without `known.packs`
+///    hiding `blob_b`).
+/// 2. (#3921) A delayed `confirm_remote` from a pre-replacement read must neither install a stale
+///    coordinate nor erase `replaced_packs`; peer announcements citing a replaced or pending pack
+///    must not install hints.
+/// 3. (#3922) A replacement table exceeding `RETIRED_LIMIT` (65,537 entries) must fall back to
+///    `RejectAll` without evicting itself, continuing to reject stale coordinates in `is_retired`
+///    and `learn_remote`.
+/// 4. (#3923) `outputs_known` must reject captured coordinates for replaced or pending packs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciled_up_replacement_guards_delayed_put_intact_up_peer_confirm_and_large_pack() {
+    let blob_a = noise(1140, 2048);
+    let blob_b = noise(1141, 2048);
+
+    // 1. Upload a pack containing `blob_a` without a manifest and rename `.pack` -> intact `.up`.
+    let cluster = Cluster::new();
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key = cluster.keys("_cas/packs/").await.pop().unwrap();
+    let orig_len = cluster.object(&key).await.len();
+    drop(writer1);
+
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+        }
+    }
+
+    // 2. Hold the first `_cas/index/` PUT with `Act::Hold` (so it SUCCEEDS when released!).
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::Hold(Arc::clone(&gate), Arc::clone(&held)),
+    );
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    writer2.cas.indexed().await;
+    tokio::time::timeout(PATIENCE, held.notified())
+        .await
+        .expect("initial reconciled manifest write must reach _cas/index/ PUT");
+
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let stale_remote = Remote { key: Arc::from(key.as_str()), stored: rec_a.stored_at(0) };
+
+    // #3924: even with an intact local `.up` pack, `find_missing` must report `blob_a` missing
+    // while reconciliation/manifest publication is still pending.
+    assert_eq!(
+        writer2.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "intact pending .up pack must not suppress repair upload in find_missing"
+    );
+
+    // #3921: `confirm_remote` while `key` is still in `pending_reconcile_packs` must not promote.
+    writer2.cas.confirm_remote(rec_a.sha, stale_remote.clone());
+    assert!(
+        writer2.entry(&blob_a).and_then(|e| e.remote).is_none(),
+        "confirm_remote must not promote a key still in pending_reconcile_packs"
+    );
+
+    // #3923: `outputs_known` must reject a captured coordinate for a pending pack.
+    let captured = vec![Output {
+        sha: rec_a.sha,
+        size: rec_a.raw_len,
+        at: Some((Arc::clone(&stale_remote.key), stale_remote.stored)),
+    }];
+    assert!(
+        writer2.cas.outputs_known(&captured)[0].at.is_none(),
+        "outputs_known must reject coordinates for pending reconciled packs"
+    );
+
+    // 3. Overwrite `key` with same-length `pack_b` WHILE the `_cas/index/` PUT is in flight!
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_b.len(), orig_len);
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+
+    // Release the held manifest PUT (it SUCCEEDS!) and do a repair put + flush.
+    writer2.put(&[&blob_a]).await;
+    gate.add_permits(1);
+    writer2.flush().await;
+
+    // #3920: post-PUT verification must have detected the replacement, recorded `replaced_packs`,
+    // and rejected stale `(blob_a, key)`.
+    assert!(
+        writer2.cas.is_retired(&rec_a.sha, &stale_remote),
+        "delayed succeeding manifest PUT must still reject stale coordinate post-PUT"
+    );
+
+    // #3921: a delayed `confirm_remote` from the old generation must NOT erase `replaced_packs`
+    // or restore the stale coordinate.
+    writer2.cas.confirm_remote(rec_a.sha, stale_remote.clone());
+    assert!(
+        writer2.cas.is_retired(&rec_a.sha, &stale_remote),
+        "delayed confirm_remote must not erase replaced_packs allowlist"
+    );
+
+    // #3923: `outputs_known` must also reject stale coordinates after replacement.
+    let stale_other = noise(1142, 512);
+    let rec_other = format::Record::of(format::sha256(&stale_other), &stale_other, 0);
+    let stale_output = vec![Output {
+        sha: rec_other.sha,
+        size: rec_other.raw_len,
+        at: Some((Arc::from(key.as_str()), rec_other.stored_at(0))),
+    }];
+    assert!(
+        writer2.cas.outputs_known(&stale_output)[0].at.is_none(),
+        "outputs_known must reject stale coordinates of a replaced pack"
+    );
+
+    // #3920: cold reader reading BOTH the delayed stale manifest and the follow-up replacement
+    // manifest in chronological order must retrieve both repaired `blob_a` AND replacement
+    // `blob_b` (even without re-scanning `_cas/packs/`).
+    let cold = cluster.node("cold", Settings { memory_bytes: 0, ..settings() }, false);
+    cold.cas.indexed().await;
+    assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+
+    // #3922: a replacement table with 65,537 entries (> RETIRED_LIMIT) must NOT evict itself from
+    // `replaced_packs`; it falls back to `RejectAll` and continues rejecting stale coordinates.
+    let huge_key: Arc<str> = Arc::from("_cas/packs/20261205/00000000000000000000000000003922.pack");
+    let huge_entries: Vec<(Sha, Stored)> = (0u64..65_537)
+        .map(|i| {
+            let mut sha = [0u8; 32];
+            sha[..8].copy_from_slice(&i.to_le_bytes());
+            (
+                sha,
+                Stored {
+                    offset: i * 64,
+                    len: 32,
+                    raw_len: 32,
+                    encoding: format::Encoding::Raw,
+                    crc: 0,
+                },
+            )
+        })
+        .collect();
+    writer2.cas.replace_pack_entries(&huge_key, &Table { entries: huge_entries });
+    let evicted_stale = Remote {
+        key: Arc::clone(&huge_key),
+        stored: Stored { offset: 0, len: 32, raw_len: 32, encoding: format::Encoding::Raw, crc: 0 },
+    };
+    let evicted_sha = [0xffu8; 32];
+    assert!(
+        writer2.cas.is_retired(&evicted_sha, &evicted_stale),
+        "large (>65,536 entry) replacement pack must retain RejectAll record instead of evicting"
+    );
+    writer2.cas.learn_remote(evicted_sha, evicted_stale);
+    assert!(
+        writer2
+            .cas
+            .index
+            .lock()
+            .unwrap()
+            .peek(&evicted_sha)
+            .and_then(|e| e.remote.as_ref())
+            .is_none(),
+        "learn_remote must reject stale coordinate under RejectAll for >65,536-entry replacement"
+    );
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.

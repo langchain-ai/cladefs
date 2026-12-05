@@ -973,7 +973,7 @@ fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
 /// highest historical day completed and pruned during `bootstrap` (board 15953).
 struct Known {
     manifests: super::Bounded<String, ()>,
-    packs: super::Bounded<Arc<str>, ()>,
+    packs: super::Bounded<Arc<str>, Option<[u8; 32]>>,
     manifest_day_digests: HashMap<String, DayDigest>,
     pack_day_digests: HashMap<String, DayDigest>,
     manifests_covered_day: Option<String>,
@@ -1131,12 +1131,15 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
             }
         }
         if !new.is_empty() {
+            // Preserve chronological manifest key order while downloading in parallel so a newer
+            // replacement/repair manifest always wins over an earlier stale manifest (board 16140,
+            // review 622 #3920).
             let mut reads = futures::stream::iter(new)
                 .map(|key| async move {
                     let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
                     (key, res)
                 })
-                .buffer_unordered(MANIFEST_READS_AT_ONCE);
+                .buffered(MANIFEST_READS_AT_ONCE);
             while let Some((key, res)) = reads.next().await {
                 match res {
                     Ok(Some(bytes)) => {
@@ -1144,9 +1147,18 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                         match format::decode_manifest(&bytes, &cas.settings.packs()) {
                             Ok(listed) => {
                                 for Listed { key, table } in listed {
+                                    let fp = table_fingerprint(&table);
                                     cas.mark_up_manifested(&key, &table);
-                                    learn(cas, &key, table);
-                                    known.packs.insert(key, ());
+                                    let replaced = known
+                                        .packs
+                                        .peek(&key)
+                                        .is_some_and(|prev| prev.is_some_and(|p| p != fp));
+                                    if replaced {
+                                        cas.replace_pack_entries(&key, &table);
+                                    } else {
+                                        learn(cas, &key, table);
+                                    }
+                                    known.packs.insert(key, Some(fp));
                                 }
                                 read_count += 1;
                             }
@@ -1236,14 +1248,15 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             while let Some((key, table)) = reads.next().await {
                 match table {
                     Ok(table) => {
+                        let fp = table_fingerprint(&table);
                         learn(cas, &key, table);
-                        known.packs.insert(key, ());
+                        known.packs.insert(key, Some(fp));
                         learned += 1;
                     }
                     Err(Unread::Corrupt(err)) => {
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                         log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-                        known.packs.insert(key, ());
+                        known.packs.insert(key, None);
                     }
                     // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
                     Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
