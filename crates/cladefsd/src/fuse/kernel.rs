@@ -3,8 +3,10 @@
 // found in the LICENSE file.
 
 //! cladefs: the kernel's side of the FUSE disk files (`crate::fuse`): Linux's `/dev/fuse`, through
-//! `fuser` (MIT), mounted by `mount(2)` as root, or `fusermount3` otherwise, the daemon's user's
-//! alone, as a FUSE mount is by default. Each request is a call of `crate::fuse`'s on one of the
+//! `fuser` (MIT), mounted by `mount(2)` as root, or `fusermount3` otherwise: the mounting user's
+//! alone, as a FUSE mount is by default, or every user's with `[fuse].allow_other`
+//! (`allow_other`, `default_permissions`; `fusermount3` then needs `user_allow_other` in
+//! `/etc/fuse.conf`). Each request is a call of `crate::fuse`'s on one of the
 //! mount's threads, its answer what it returns.
 
 use super::{Access, Attr};
@@ -13,7 +15,7 @@ use cladefs_core::Errno;
 use fuser::{
     FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
     LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, WriteFlags,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SessionACL, WriteFlags,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,12 @@ pub(crate) fn mount(daemon: &Arc<Daemon>, mountpoint: &Path) -> Result<Session, 
         MountOption::NoExec,
         MountOption::NoAtime,
     ];
+    // Every user reaches it, the kernel holding each to its nodes' owner and mode, or the
+    // mounting user alone, FUSE's default.
+    if daemon.fuse.allow_other() {
+        config.mount_options.push(MountOption::DefaultPermissions);
+        config.acl = SessionACL::All;
+    }
     config.n_threads = Some(THREADS);
     config.clone_fd = true;
     let files = Files { daemon: Arc::downgrade(daemon) };

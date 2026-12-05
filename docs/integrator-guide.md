@@ -81,9 +81,21 @@ whose file is open is refused (`EBUSY`). A punched hole (a loop device's discard
 its blocks.
 
 Callers name no host path: the mount is one, the daemon's. Tenants are logical here, not users:
-everything in the mount is the daemon's user's, and only that user reaches it, as with any FUSE
-mount by default (no `allow_other`). Loop-mount the files as that user, normally root, as with the
-daemon's control socket.
+everything in the mount has one owner and mode, and only the user that mounted it reaches it, as
+with any FUSE mount by default (no `allow_other`). Loop-mount the files as that user, normally root.
+To let another user open them, as other FUSE filesystems without owners of their own do (`uid=`,
+`gid=`, `umask=`):
+
+```toml
+[fuse]
+uid = 1000           # every node's owner (default: the daemon's)
+gid = 1000
+mode = "0600"        # volume.img's bits (default "0644"); directories add x where r, cell.json r alone
+allow_other = true   # every user reaches the mount, the kernel holding each to uid/gid/mode
+```
+
+A daemon not running as root needs `user_allow_other` in `/etc/fuse.conf` for `allow_other`.
+Loop devices and `mount` need root whoever owns the file.
 
 ## Upgrading the daemon
 

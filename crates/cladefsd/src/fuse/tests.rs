@@ -4,8 +4,9 @@
 
 //! FUSE disk files' rules, through `crate::fuse`'s calls as the kernel makes them, with no mount,
 //! so that they run on any host and as any user: which writers a file's opening refuses and which
-//! refuse it, what a tenant's directory lists, and what a drain keeps. The kernel's side, a real mount, loop-mounted XFS on it, is
-//! `crates/cladefs/tests/fuse.rs`'s, root's.
+//! refuse it, what a tenant's directory lists, whose its nodes are, and what a drain keeps. The
+//! kernel's side, a real mount, loop-mounted XFS on it, is `crates/cladefs/tests/fuse.rs`'s,
+//! root's.
 
 use super::*;
 use crate::drain::drain_daemon;
@@ -125,7 +126,7 @@ fn a_tenants_directory_lists_its_disk_cells() {
     let disk_cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
     let sqlite_cell = new_cell(&daemon, 7, crate::embedded::Kind::Sqlite);
     let elsewhere = new_cell(&daemon, 9, crate::embedded::Kind::Disk);
-    let (uid, gid) = owner();
+    let (uid, gid) = daemon_owner();
 
     assert_eq!(names(&daemon, ROOT).unwrap(), [".", "..", "7", "9"]);
     let seven = look(&daemon, ROOT, "7").unwrap();
@@ -305,4 +306,31 @@ fn a_discard_of_whole_blocks_is_committed_at_close() {
     drop(disk);
     release(&daemon, writing);
     release(&daemon, reading);
+}
+
+/// Every node is `[fuse]`'s owner's, with its mode: `volume.img` the mode, directories the same
+/// with execute where read is, `cell.json` its read bits; taken once, as the mount is made.
+#[test]
+fn every_node_has_the_configured_owner_and_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    shared_bucket(dir.path());
+    let daemon = daemon(dir.path());
+    let cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let config = FuseConfig {
+        uid: Some(4242),
+        gid: Some(4343),
+        mode: Some("0640".to_owned()),
+        ..FuseConfig::default()
+    };
+    daemon.fuse.configure(&config).unwrap();
+    assert_eq!(daemon.fuse.configure(&FuseConfig::default()), Err(Errno::EEXIST));
+    let perm = |ino| getattr(&daemon, ino).map(|attr| (attr.perm, attr.uid, attr.gid)).unwrap();
+    assert_eq!(perm(ROOT), (0o750, 4242, 4343));
+    let tenant = look(&daemon, ROOT, "7").unwrap();
+    assert_eq!(perm(tenant), (0o750, 4242, 4343));
+    assert_eq!(perm(file(&daemon, cell, VOLUME)), (0o640, 4242, 4343));
+    assert_eq!(perm(file(&daemon, cell, META)), (0o440, 4242, 4343));
+    let other = Daemon::new();
+    let bad = FuseConfig { mode: Some("4755".to_owned()), ..FuseConfig::default() };
+    assert_eq!(other.fuse.configure(&bad), Err(Errno::EINVAL));
 }

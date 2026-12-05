@@ -57,9 +57,13 @@
 //!   quota reserves its space already. Its size is the cell's: a write past it is refused
 //!   (`ENOSPC`), as a block device's is; `ResizeCell` of a cell whose image is open here is refused
 //!   (`EBUSY`) rather than leaving the image's size behind its cell's.
-//! - **One owner.** Tenants are logical, not users: every node is the daemon's user's, and the
-//!   mount is that user's alone, as any FUSE mount is by default (no `allow_other`), so what
-//!   reaches it is what the daemon's user runs, as with its control socket.
+//! - **One owner.** Tenants are logical, not users: every node has one owner, `[fuse].uid` and
+//!   `gid` (the daemon's user's by default), and one mode, `[fuse].mode` (`volume.img`'s, `0644`
+//!   by default; directories with execute where read is, `cell.json` its read bits), as FUSE
+//!   filesystems with no owners of their own say (s3fs's, rclone's `uid=`, `gid=`, `umask=`). The
+//!   mount is the mounting user's alone, as any FUSE mount is, unless `[fuse].allow_other`, which
+//!   lets every user reach it, the kernel holding each to that owner and mode
+//!   (`default_permissions`).
 //!
 //! Every request runs on one of the mount's threads, which block on the cell's I/O, as a block
 //! device's callers do (`BlockDevice`'s rule): none on the daemon's runtime.
@@ -355,8 +359,8 @@ pub(crate) struct State {
     /// Each cell's slot, held as its image opens and closes: one for each cell a file opened since
     /// the mount, of the cells the daemon's disks hold.
     slots: Mutex<HashMap<CellId, Arc<Mutex<Slot>>>>,
-    /// What `fsync(2)` waits for, and when it was mounted, as the mount was made.
-    mounted: OnceLock<(FuseSync, std::time::SystemTime)>,
+    /// How it was mounted ([`State::configure`]).
+    mounted: OnceLock<Mounted>,
     /// Whether the daemon's drain stopped it: every request but a release fails from then on.
     stopped: AtomicBool,
     /// What all of its images hold in memory unwritten ([`DIRTY_MOST`]).
@@ -415,25 +419,87 @@ impl State {
         }
     }
 
+    /// Takes `config`'s settings, once: `EEXIST` after that, `EINVAL` if they are not valid.
+    fn configure(&self, config: &FuseConfig) -> Result<(), Errno> {
+        let mode = config.mode().map_err(|err| {
+            log::error!("cladefsd: {err}");
+            Errno::EINVAL
+        })?;
+        let (uid, gid) = daemon_owner();
+        let mounted = Mounted {
+            fsync: config.fsync,
+            at: std::time::SystemTime::now(),
+            owner: (config.uid.unwrap_or(uid), config.gid.unwrap_or(gid)),
+            mode,
+            allow_other: config.allow_other,
+        };
+        self.mounted.set(mounted).map_err(|_| Errno::EEXIST)
+    }
+
+    /// How it was mounted: as `FuseConfig`'s defaults say if it wasn't (tests', which mount
+    /// nothing).
+    fn mounted(&self) -> Mounted {
+        self.mounted.get().copied().unwrap_or_else(|| Mounted {
+            fsync: FuseSync::Local,
+            at: std::time::UNIX_EPOCH,
+            owner: daemon_owner(),
+            mode: FuseConfig::DEFAULT_MODE,
+            allow_other: false,
+        })
+    }
+
     fn fsync(&self) -> FuseSync {
-        self.mounted.get().map_or(FuseSync::Local, |(fsync, _)| *fsync)
+        self.mounted().fsync
     }
 
     /// When it was mounted: every node's times.
     pub(crate) fn time(&self) -> std::time::SystemTime {
-        self.mounted.get().map_or(std::time::UNIX_EPOCH, |(_, at)| *at)
+        self.mounted().at
+    }
+
+    /// Whether every user reaches it (`[fuse].allow_other`).
+    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+    pub(crate) fn allow_other(&self) -> bool {
+        self.mounted().allow_other
+    }
+}
+
+/// How a mount was made, from its `[fuse]` section.
+#[derive(Clone, Copy, Debug)]
+struct Mounted {
+    /// What `fsync(2)` waits for.
+    fsync: FuseSync,
+    /// When it was mounted: every node's times.
+    at: std::time::SystemTime,
+    /// Every node's uid and gid.
+    owner: (u32, u32),
+    /// `volume.img`'s permission bits ([`Mounted::perm`]).
+    mode: u32,
+    /// Whether every user reaches it.
+    allow_other: bool,
+}
+
+impl Mounted {
+    /// The permission bits of a node: `volume.img`'s, a directory's (execute where read is), or
+    /// `cell.json`'s (its read bits).
+    fn perm(&self, node: Node) -> u16 {
+        let mode = match node {
+            Node::Volume(_) => self.mode,
+            Node::Meta(_) => self.mode & 0o444,
+            Node::Root | Node::Tenant(_) | Node::Cell(_) => self.mode | (self.mode & 0o444) >> 2,
+        };
+        // Permission bits alone (`FuseConfig::mode`): within 0o777.
+        (mode & 0o777) as u16
     }
 }
 
 impl Daemon {
     /// cladefs: mounts the daemon's FUSE disk files on `config`'s mountpoint, if it names one
-    /// (`crate::fuse`, board 16153): `ENOTSUP` outside Linux, `EEXIST` if mounted already, and
-    /// what the mount fails with else.
+    /// (`crate::fuse`, board 16153): `ENOTSUP` outside Linux, `EEXIST` if mounted already,
+    /// `EINVAL` if `config` is not valid, and what the mount fails with else.
     pub fn mount_fuse(self: &Arc<Self>, config: &FuseConfig) -> Result<(), Errno> {
         let Some(mountpoint) = &config.mountpoint else { return Ok(()) };
-        if self.fuse.mounted.set((config.fsync, std::time::SystemTime::now())).is_err() {
-            return Err(Errno::EEXIST);
-        }
+        self.fuse.configure(config)?;
         mount(self, mountpoint)
     }
 
@@ -538,8 +604,8 @@ pub(crate) fn open_count(daemon: &Daemon) -> usize {
     slots.values().filter(|slot| slot.try_lock().map_or(true, |slot| slot.disk.is_some())).count()
 }
 
-/// Whose every node is: the daemon's own uid and gid.
-fn owner() -> (u32, u32) {
+/// The daemon's own uid and gid: every node's, unless `[fuse]` names others.
+fn daemon_owner() -> (u32, u32) {
     // SAFETY: geteuid and getegid read the process's credentials, and cannot fail.
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
@@ -552,15 +618,16 @@ pub(crate) fn getattr(daemon: &Arc<Daemon>, ino: u64) -> Result<Attr, Errno> {
 
 fn attr(daemon: &Arc<Daemon>, ino: u64, node: Node) -> Result<Attr, Errno> {
     daemon.fuse.live()?;
-    let (uid, gid) = owner();
-    let (dir, perm, size) = match node {
-        Node::Root | Node::Tenant(_) | Node::Cell(_) => (true, 0o755, 0),
-        Node::Volume(cell) => (false, 0o644, volume_size(daemon, cell)?),
+    let mounted = daemon.fuse.mounted();
+    let (uid, gid) = mounted.owner;
+    let (dir, size) = match node {
+        Node::Root | Node::Tenant(_) | Node::Cell(_) => (true, 0),
+        Node::Volume(cell) => (false, volume_size(daemon, cell)?),
         // Its bytes are said as it is read, as procfs's are: its size, nothing, so that what
         // reads it reads to its end.
-        Node::Meta(_) => (false, 0o444, 0),
+        Node::Meta(_) => (false, 0),
     };
-    Ok(Attr { ino, dir, size, perm, uid, gid })
+    Ok(Attr { ino, dir, size, perm: mounted.perm(node), uid, gid })
 }
 
 /// The bytes of `cell`'s image: its open image's, or as its cell says, opening it if none has it

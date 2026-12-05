@@ -57,12 +57,17 @@ impl Hosts {
 
     /// The next host's daemon, its disk files mounted on its mountpoint, which it returns.
     fn daemon(&mut self, fsync: FuseSync) -> (Daemon, PathBuf) {
+        self.daemon_with(FuseConfig { fsync, ..FuseConfig::default() })
+    }
+
+    /// The next host's daemon, its disk files mounted on its mountpoint as `config` says.
+    fn daemon_with(&mut self, config: FuseConfig) -> (Daemon, PathBuf) {
         self.hosts += 1;
         let dir = self.dir.join(format!("host{}", self.hosts));
         let mountpoint = dir.join("files");
         std::fs::create_dir_all(&mountpoint).unwrap();
         let daemon = Daemon::cold(&dir);
-        let config = FuseConfig { mountpoint: Some(mountpoint.clone()), fsync };
+        let config = FuseConfig { mountpoint: Some(mountpoint.clone()), ..config };
         daemon.inner.mount_fuse(&config).unwrap();
         assert!(daemon.inner.fuse_mounted());
         (daemon, mountpoint)
@@ -269,5 +274,54 @@ fn a_second_writer_is_refused() {
     writing.write_all(b"the cell is the file's once the VM process lets it go").unwrap();
     writing.sync_all().unwrap();
     drop(writing);
+    drain(&daemon, &mountpoint);
+}
+
+/// `[fuse]`'s owner and mode, with `allow_other`, are what the kernel holds every user to: `stat`
+/// says them, the user they name reads the cell's files, and another user is refused.
+#[test]
+#[ignore = "root's: mounts FUSE for every user, runs commands as others (scripts/test-fuse-disks.sh)"]
+fn the_configured_owner_alone_reaches_the_files() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    // The way to the mount open to every user: a tempdir is its maker's alone.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut hosts = Hosts::new(dir.path());
+    let config = FuseConfig {
+        uid: Some(65534),
+        gid: Some(65534),
+        mode: Some("0600".to_owned()),
+        allow_other: true,
+        ..FuseConfig::default()
+    };
+    let (mut daemon, mountpoint) = hosts.daemon_with(config);
+    std::fs::set_permissions(mountpoint.parent().unwrap(), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    let cell = disk_cell(&mut daemon, CAPACITY);
+    let volume = file(&mountpoint, cell, "volume.img");
+    let stat = std::fs::metadata(&volume).unwrap();
+    assert_eq!((stat.uid(), stat.gid(), stat.mode() & 0o7777), (65534, 65534, 0o600));
+    let dir_mode = std::fs::metadata(volume.parent().unwrap()).unwrap().mode() & 0o7777;
+    assert_eq!(dir_mode, 0o700);
+    let as_user = |uid: u32, path: &Path| {
+        let id = uid.to_string();
+        Command::new("setpriv")
+            .args(["--reuid", &id, "--regid", &id, "--clear-groups", "head", "-c", "16"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let owner = as_user(65534, &volume);
+    assert!(owner.status.success(), "the owner reads: {}", String::from_utf8_lossy(&owner.stderr));
+    assert_eq!(owner.stdout, vec![0; 16], "a new image reads as zeros");
+    let meta = as_user(65534, &file(&mountpoint, cell, "cell.json"));
+    assert!(meta.status.success(), "the owner reads cell.json");
+    let other = as_user(65533, &volume);
+    assert!(!other.status.success(), "another user is refused");
+    assert!(
+        String::from_utf8_lossy(&other.stderr).contains("Permission denied"),
+        "refused for permission: {}",
+        String::from_utf8_lossy(&other.stderr)
+    );
     drain(&daemon, &mountpoint);
 }

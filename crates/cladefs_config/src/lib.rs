@@ -765,6 +765,22 @@ pub struct FuseConfig {
     /// default), or `uploaded`, in the bucket.
     #[serde(default)]
     pub fsync: FuseSync,
+    /// The uid owning every file and directory of the mount (default: the daemon's).
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The gid owning every file and directory of the mount (default: the daemon's).
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// `volume.img`'s permission bits, in octal (`"0600"`; default `"0644"`): directories have
+    /// the same with execute where read is, `cell.json` its read bits alone.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Whether users other than the one that mounted it reach the mount (`allow_other`), each held
+    /// to `uid`, `gid` and `mode` by the kernel (`default_permissions`). Off by default: the
+    /// mounting user's alone, as a FUSE mount is. A daemon not root needs `user_allow_other` in
+    /// `/etc/fuse.conf` for it.
+    #[serde(default)]
+    pub allow_other: bool,
 }
 
 /// A commit's level a FUSE disk file's `fsync(2)` waits for (`[fuse].fsync`).
@@ -779,14 +795,32 @@ pub enum FuseSync {
 }
 
 impl FuseConfig {
-    /// Validates `[fuse]`: its mountpoint, if any, absolute.
-    pub fn validate(&self) -> Result<(), String> {
-        match &self.mountpoint {
-            Some(mountpoint) if !mountpoint.is_absolute() => {
-                Err(format!("fuse.mountpoint must be absolute, got {}", mountpoint.display()))
-            }
-            _ => Ok(()),
+    /// `volume.img`'s permission bits when `mode` names none.
+    pub const DEFAULT_MODE: u32 = 0o644;
+
+    /// `volume.img`'s permission bits: `mode`'s, parsed as octal, or [`Self::DEFAULT_MODE`];
+    /// refused unless they are permission bits alone (`0` to `0777`).
+    pub fn mode(&self) -> Result<u32, String> {
+        let Some(mode) = &self.mode else { return Ok(Self::DEFAULT_MODE) };
+        let bad = || format!("fuse.mode must be octal permission bits, 0 to 0777, got {mode:?}");
+        let digits = mode.strip_prefix("0o").unwrap_or(mode);
+        if digits.is_empty() || digits.len() > 4 {
+            return Err(bad());
         }
+        match u32::from_str_radix(digits, 8) {
+            Ok(bits) if bits <= 0o777 => Ok(bits),
+            _ => Err(bad()),
+        }
+    }
+
+    /// Validates `[fuse]`: its mountpoint, if any, absolute, and its mode permission bits.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mountpoint) = &self.mountpoint
+            && !mountpoint.is_absolute()
+        {
+            return Err(format!("fuse.mountpoint must be absolute, got {}", mountpoint.display()));
+        }
+        self.mode().map(drop)
     }
 }
 
@@ -1645,5 +1679,24 @@ memory_mib = 512
         // Disabled section is not validated.
         let disabled = Config::from_toml_str("[serve_nfs]\nthreads = 0\n").unwrap();
         disabled.validate().unwrap();
+    }
+
+    /// `[fuse].mode` is octal permission bits alone: anything else, set-id and sticky bits among
+    /// them, is refused rather than taken for something it isn't.
+    #[test]
+    fn fuse_mode_is_octal_permission_bits() {
+        let mode = |text: &str| {
+            Config::from_toml_str(&format!("[fuse]\nmode = {text:?}\n"))
+                .and_then(|cfg| cfg.validate().map(|()| cfg))
+                .and_then(|cfg| cfg.fuse.mode())
+        };
+        assert_eq!(Config::from_toml_str("").unwrap().fuse.mode(), Ok(0o644));
+        assert_eq!(mode("0600"), Ok(0o600));
+        assert_eq!(mode("640"), Ok(0o640));
+        assert_eq!(mode("0o777"), Ok(0o777));
+        assert_eq!(mode("0"), Ok(0));
+        for bad in ["", "0o", "0800", "1777", "4755", "07777", "rw-r--r--", "-1", "00000"] {
+            assert!(mode(bad).is_err(), "{bad:?} refused");
+        }
     }
 }
