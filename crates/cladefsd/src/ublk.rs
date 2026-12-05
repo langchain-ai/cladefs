@@ -327,7 +327,14 @@ impl Ublk {
         if let Some(Err(errno)) = self.probed.known() {
             return Err(errno);
         }
-        sweep_on_with(kernel, own, alive, Some(&self.probed))
+        let (res, async_unsupported) = sweep_on_with(kernel, own, alive);
+        // Record after `sweep_on_with` drops the control-device flock so `Probed`'s mutex is
+        // never acquired under `exclusive` (opposite lock order to `Probed::check`; review 551
+        // #3552).
+        if async_unsupported {
+            self.probed.record_unsupported();
+        }
+        res
     }
 }
 
@@ -1598,20 +1605,24 @@ impl Drop for Queue {
 /// Blocks: called on a blocking thread.
 #[cfg(test)]
 fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Result<usize, Errno> {
-    sweep_on_with(kernel, own, alive, None)
+    sweep_on_with(kernel, own, alive).0
 }
 
-/// Like [`sweep_on`], also notifying `probed` immediately if any `DEL_DEV_ASYNC` call returns
-/// `ENOTSUP`, even when an earlier device's inspection or deletion returned another error
-/// (review 549 #3545).
+/// Sweeps leftovers and orphans under `kernel.exclusive()`, returning both the sweep result and
+/// whether any `DEL_DEV_ASYNC` call returned `ENOTSUP` (even if an earlier device failed
+/// inspection with another error; review 549 #3545). Callers update `Probed` only AFTER this
+/// returns and drops the flock to avoid inverting `Probed` -> `exclusive` lock order (review 551
+/// #3552).
 fn sweep_on_with<K: Kernel>(
     kernel: &K,
     own: u32,
     alive: impl Fn(u32) -> bool,
-    probed: Option<&Probed>,
-) -> Result<usize, Errno> {
-    let _exclusive = kernel.exclusive()?;
-    let (mut swept, mut failed) = (0, None);
+) -> (Result<usize, Errno>, bool) {
+    let _exclusive = match kernel.exclusive() {
+        Ok(exclusive) => exclusive,
+        Err(errno) => return (Err(errno), false),
+    };
+    let (mut swept, mut failed, mut async_unsupported) = (0, None, false);
     for id in kernel.leftovers().ids() {
         match inspect(kernel, id) {
             Ok(info) if owner_of(info.ublksrv_flags) == Some(own) => match remove(kernel, id) {
@@ -1620,10 +1631,8 @@ fn sweep_on_with<K: Kernel>(
                     swept += 1;
                 }
                 Err(errno) => {
-                    if errno == Errno::ENOTSUP
-                        && let Some(probed) = probed
-                    {
-                        probed.record_unsupported();
+                    if errno == Errno::ENOTSUP {
+                        async_unsupported = true;
                     }
                     failed.get_or_insert(errno);
                 }
@@ -1637,7 +1646,11 @@ fn sweep_on_with<K: Kernel>(
             }
         }
     }
-    for id in kernel.devices()? {
+    let devices = match kernel.devices() {
+        Ok(devices) => devices,
+        Err(errno) => return (Err(errno), async_unsupported),
+    };
+    for id in devices {
         let info = match inspect(kernel, id) {
             Ok(info) => info,
             Err(errno) if gone(errno) => continue,
@@ -1652,16 +1665,14 @@ fn sweep_on_with<K: Kernel>(
         match remove(kernel, id) {
             Ok(()) => swept += 1,
             Err(errno) => {
-                if errno == Errno::ENOTSUP
-                    && let Some(probed) = probed
-                {
-                    probed.record_unsupported();
+                if errno == Errno::ENOTSUP {
+                    async_unsupported = true;
                 }
                 failed.get_or_insert(errno);
             }
         }
     }
-    failed.map_or(Ok(swept), Err)
+    (failed.map_or(Ok(swept), Err), async_unsupported)
 }
 
 /// Stops and deletes through `kernel` the device `id`, left: stopped already, as the kernel stops a

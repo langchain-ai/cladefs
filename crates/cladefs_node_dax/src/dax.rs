@@ -1107,12 +1107,20 @@ impl DaxAttachment {
             if stage_state.as_ref().is_some_and(|s| s.released) {
                 return;
             }
+            // Revalidate under `stage.state` that `fault_pfn` is STILL `0`: a concurrent
+            // `STAGE_UNMAP(Keep)` may have transiently cleared this clean sub-page to `0` and
+            // restored it to `1` upon finding a dirty sibling, after which a peer could promote
+            // and write it before we took `stage.state` (review 551 #3551).
+            if self.state_table[fault_pfn].load(Ordering::Acquire) != 0 {
+                return;
+            }
             // Revalidate under `stage.state` that a sibling sub-page is still resident
             // (`STAGE_UNMAP` may have evicted all siblings to `PROT_NONE` before we acquired
             // `stage.state`). If no sibling remains live, fall through to full-page populate.
             let still_has_sibling = (0..sub_pages).any(|sub| {
                 let sib_pfn = self.disk_to_pfn(hp_start + sub * DAX_PAGE_SIZE);
-                sib_pfn < self.state_table.len()
+                sib_pfn != fault_pfn
+                    && sib_pfn < self.state_table.len()
                     && self.state_table[sib_pfn].load(Ordering::Acquire) != 0
             });
             if still_has_sibling {
