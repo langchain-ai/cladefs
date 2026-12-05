@@ -89,9 +89,12 @@ pub struct ObjectBucket {
     parts: std::sync::Mutex<std::collections::HashMap<Path, u32>>,
     /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
     ratchet: Arc<formats::Ratchet>,
-    /// Effective custom cloud endpoint resolved when opening this bucket (empty for default cloud
-    /// endpoints, memory, and file buckets; board 15950, review 578 #3719).
+    /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     origin_endpoint: String,
+    /// Pre-board-16098 legacy endpoint string used solely to recognize and upgrade existing
+    /// `.origin` markers on formatted buckets whose `(number, id)` identity matches (review 595
+    /// #3761).
+    legacy_origin_endpoint: String,
 }
 
 /// cladefs: how a bucket performs offset-checked appends ([`Bucket::append`], doc-29).
@@ -693,13 +696,19 @@ impl ObjectBucket {
             parts: Default::default(),
             ratchet: Arc::new(formats::Ratchet::current()),
             origin_endpoint: String::new(),
+            legacy_origin_endpoint: String::new(),
         }
     }
 
-    /// Effective custom cloud endpoint resolved when opening this bucket (empty if default or
-    /// non-cloud; board 15950, review 578 #3719).
+    /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     pub fn origin_endpoint(&self) -> &str {
         &self.origin_endpoint
+    }
+
+    /// Pre-board-16098 legacy endpoint string for safe formatted-bucket `.origin` upgrades
+    /// (review 595 #3761).
+    pub fn legacy_origin_endpoint(&self) -> &str {
+        &self.legacy_origin_endpoint
     }
 
     /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
@@ -719,6 +728,7 @@ impl ObjectBucket {
             clock,
             appends,
             origin_endpoint,
+            legacy_origin_endpoint,
         } = reached;
         let bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
         #[cfg(any(test, feature = "testing"))]
@@ -726,7 +736,7 @@ impl ObjectBucket {
             Arc::new(test_hooks::HookedObjectStore::new(store, &bucket.prefix))
                 as Arc<dyn ObjectStore>
         });
-        Self { no_retry, clock, appends, origin_endpoint, ..bucket }
+        Self { no_retry, clock, appends, origin_endpoint, legacy_origin_endpoint, ..bucket }
     }
 
     /// cladefs: the same bucket, each write of a key at least `every` after the last of it was
@@ -902,8 +912,11 @@ pub(crate) struct Reached {
     pub clock: Clock,
     /// cladefs: how it performs offset-checked appends (doc-29).
     pub appends: Appends,
-    /// Effective custom cloud endpoint resolved by the builder (review 578 #3719).
+    /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     pub origin_endpoint: String,
+    /// Pre-board-16098 legacy endpoint string for formatted-bucket `.origin` upgrades (review 595
+    /// #3761).
+    pub legacy_origin_endpoint: String,
 }
 
 /// Whether `name` (case-insensitive) is a configuration option recognized by one of the cloud
@@ -1259,13 +1272,14 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, no_retry, pages, path, clock, appends, origin_endpoint): (
+    let (backend, no_retry, pages, path, clock, appends, origin_endpoint, legacy_origin_endpoint): (
         Arc<dyn ObjectStore>,
         Option<Arc<dyn ObjectStore>>,
         _,
         Path,
         _,
         _,
+        String,
         String,
     ) = match url.scheme() {
         // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
@@ -1278,7 +1292,16 @@ pub(crate) fn reach<V: AsRef<str>>(
                 let local = Arc::new(local);
                 (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
             };
-            (backend, None, pages, Path::default(), Clock::Host, appends, String::new())
+            (
+                backend,
+                None,
+                pages,
+                Path::default(),
+                Clock::Host,
+                appends,
+                String::new(),
+                String::new(),
+            )
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
@@ -1314,12 +1337,30 @@ pub(crate) fn reach<V: AsRef<str>>(
         None => (backend, no_retry, pages, appends),
     };
     let prefix = path.as_ref().to_owned();
-    Ok(Reached { objects, no_retry, pages, prefix, rewrite_every, clock, appends, origin_endpoint })
+    Ok(Reached {
+        objects,
+        no_retry,
+        pages,
+        prefix,
+        rewrite_every,
+        clock,
+        appends,
+        origin_endpoint,
+        legacy_origin_endpoint,
+    })
 }
 
 /// cladefs: what [`cloud`] reaches.
-type Cloud =
-    (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, Appends, String);
+type Cloud = (
+    Arc<dyn ObjectStore>,
+    Option<Arc<dyn ObjectStore>>,
+    Pages,
+    Path,
+    Clock,
+    Appends,
+    String,
+    String,
+);
 
 /// The backend of a URL of a cloud's, or of memory, the same backend as it lists a level of keys a
 /// page a request, if it does, the path it names in it, as `object_store::parse_url_opts` makes
@@ -1385,259 +1426,367 @@ fn cloud<V: AsRef<str>>(
         (built.clone() as Arc<dyn ObjectStore>, Some(built as Arc<dyn PaginatedListStore>))
     }
     let no_retry_cfg = || object_store::RetryConfig { max_retries: 0, ..Default::default() };
-    let (backend, no_retry, pages, clock, appends, origin_endpoint) = match scheme {
-        Scheme::Memory => {
-            // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
-            // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
-            // opening's own.
-            #[cfg(madsim)]
-            let served = crate::clouds::at(url);
-            #[cfg(not(madsim))]
-            let served: Option<(Arc<dyn ObjectStore>, Arc<tokio::sync::Mutex<()>>)> = None;
-            let (memory, appending) = served.unwrap_or_else(|| {
-                (Arc::new(object_store::memory::InMemory::new()), Arc::default())
-            });
-            let appends = Appends::InProcess(appending);
-            (memory, None, None, Clock::Host, appends, String::new())
-        }
-        Scheme::AmazonS3 => {
-            let allow_http = options.iter().any(|(k, v)| {
-                (k.eq_ignore_ascii_case("aws_allow_http") || k.eq_ignore_ascii_case("allow_http"))
-                    && matches!(
-                        v.as_ref().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "on" | "yes" | "y"
-                    )
-            });
-            let bucket_name = url.host_str().unwrap_or("");
-            let explicit_express = options.iter().rev().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case("aws_s3_express") || k.eq_ignore_ascii_case("s3_express")
-                {
-                    Some(matches!(
-                        v.as_ref().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "on" | "yes" | "y"
-                    ))
-                } else {
-                    None
-                }
-            });
-            let has_custom_endpoint = options.iter().any(|(k, _)| {
-                k.eq_ignore_ascii_case("aws_endpoint") || k.eq_ignore_ascii_case("endpoint")
-            });
-            let s3_express = explicit_express.unwrap_or_else(|| bucket_name.ends_with("--x-s3"));
-            let make_s3_builder = || -> object_store::Result<object_store::aws::AmazonS3Builder> {
-                // Over HTTPS, cladefs objects are already AEAD-authenticated and TLS-protected;
-                // avoid hashing multi-megabyte PUT bodies synchronously with SHA-256 on Tokio
-                // workers before sending bytes (explicit AWS_UNSIGNED_PAYLOAD=false still
-                // overrides this).
-                let mut builder = object_store::aws::AmazonS3Builder::new()
-                    .with_url(url.as_str())
-                    .with_client_options(client.options())
-                    .with_http_connector(crate::client::Connector {
-                        client: *client,
-                        clock: served.clone(),
-                        bucket: bucket()?,
-                    });
-                if !allow_http {
-                    builder = builder.with_unsigned_payload(true);
-                }
-                let mut builder = options.iter().fold(builder, |builder, (key, value)| {
-                    match key.to_ascii_lowercase().parse() {
-                        Ok(key) => builder.with_config(key, value.as_ref()),
-                        // Not one of this backend's: the environment holds every cloud's, each
-                        // builder taking its own.
-                        Err(_) => builder,
-                    }
+    let (backend, no_retry, pages, clock, appends, origin_endpoint, legacy_origin_endpoint) =
+        match scheme {
+            Scheme::Memory => {
+                // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
+                // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
+                // opening's own.
+                #[cfg(madsim)]
+                let served = crate::clouds::at(url);
+                #[cfg(not(madsim))]
+                let served: Option<(
+                    Arc<dyn ObjectStore>,
+                    Arc<tokio::sync::Mutex<()>>,
+                )> = None;
+                let (memory, appending) = served.unwrap_or_else(|| {
+                    (Arc::new(object_store::memory::InMemory::new()), Arc::default())
                 });
-                if s3_express && explicit_express.is_none() && !has_custom_endpoint {
-                    builder = builder.with_s3_express(true);
-                }
-                Ok(builder)
-            };
-            let builder = make_s3_builder()?;
-            let region = builder
-                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
-                .unwrap_or_else(|| "us-east-1".to_owned());
-            let s3_endpoint = builder
-                .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Endpoint)
-                .or_else(|| {
-                    builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
-                });
-            let virtual_hosted = builder
-                .get_config_value(&object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest)
-                .as_deref()
-                == Some("true");
-            let s3 = Arc::new(builder.build()?);
-            let s3_display = s3.to_string();
-            let resolved_bucket = s3_display
-                .strip_prefix("AmazonS3(")
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(bucket_name);
-            // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination so changing
-            // `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT`, `AWS_REGION`, or virtual-host mode binds
-            // unformatted CAS `.origin` markers to the exact target store (board 16098).
-            let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
-                (Some(ep), _, true) => ep.trim_end_matches('/').to_owned(),
-                (Some(ep), _, false) => format!("{}/{resolved_bucket}", ep.trim_end_matches('/')),
-                (None, true, _) => {
-                    format!("https://{resolved_bucket}.s3express.{region}.amazonaws.com")
-                }
-                (None, false, true) => {
-                    format!("https://{resolved_bucket}.s3.{region}.amazonaws.com")
-                }
-                (None, false, false) => {
-                    format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
-                }
-            };
-            let s3_no_retry: Arc<dyn ObjectStore> =
-                Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
-            let backend: Arc<dyn ObjectStore> = s3.clone();
-            let pages: Pages = Some(s3.clone() as Arc<dyn PaginatedListStore>);
-            let mut client_opts = client.options();
-            for (key, value) in &options {
-                let lower = key.to_ascii_lowercase();
-                let trimmed = lower.strip_prefix("aws_").unwrap_or(&lower);
-                if let Ok(key) = trimmed.parse::<object_store::ClientConfigKey>() {
-                    client_opts = client_opts.with_config(key, value.as_ref());
-                }
+                let appends = Appends::InProcess(appending);
+                (memory, None, None, Clock::Host, appends, String::new(), String::new())
             }
-            let http_client = crate::client::reqwest_client(&client_opts)?;
-            let appends = Appends::HttpS3 {
-                objects: backend.clone(),
-                s3,
-                client: http_client,
-                region,
-                s3_express,
-                skip_signature,
-            };
-            (backend, Some(s3_no_retry), pages, Clock::Served(served), appends, origin_endpoint)
-        }
-        Scheme::GoogleCloudStorage => {
-            let builder = configured!(object_store::gcp::GoogleCloudStorageBuilder);
-            let gcs_base_url =
-                builder.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
-            let service_account_key =
-                builder.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
-            let service_account_path =
-                builder.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
-            let gcs = builder.build()?;
-            let gcs_display = gcs.to_string();
-            let resolved_bucket = gcs_display
-                .strip_prefix("GoogleCloudStorage(")
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or_default();
-            // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
-            // precedence: `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON
-            // `gcs_base_url` > default `https://storage.googleapis.com` (board 16098).
-            let base_url = gcs_origin_base_url(
-                gcs_base_url,
-                service_account_key.as_deref(),
-                service_account_path.as_deref(),
-            )?;
-            let origin_endpoint = format!("{}/{resolved_bucket}", base_url.trim_end_matches('/'));
-            let (backend, pages) = paged(gcs);
-            let no_retry: Arc<dyn ObjectStore> = Arc::new(
-                configured!(object_store::gcp::GoogleCloudStorageBuilder)
-                    .with_retry(no_retry_cfg())
-                    .build()?,
-            );
-            let appends = Appends::Refused(
-                "GCS Rapid Storage requires gRPC BidiWriteObject appendable writes, which are not \
-                 yet implemented",
-            );
-            (backend, Some(no_retry), pages, Clock::Served(served), appends, origin_endpoint)
-        }
-        Scheme::MicrosoftAzure => {
-            let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
-            let use_emulator = builder
-                .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
-                .as_deref()
-                == Some("true");
-            let use_fabric = builder
-                .get_config_value(&object_store::azure::AzureConfigKey::UseFabricEndpoint)
-                .as_deref()
-                == Some("true");
-            let explicit_endpoint =
-                builder.get_config_value(&object_store::azure::AzureConfigKey::Endpoint);
-            let account_cfg =
-                builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
-            let azure = builder.build()?;
-            let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
-            // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
-            // emulator URL + account + container, or explicit endpoint / default
-            // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
-            // container (board 16098).
-            let origin_endpoint = if use_emulator {
-                let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
-                    Ok(v) => v,
-                    Err(std::env::VarError::NotPresent) => "http://127.0.0.1:10000".to_owned(),
-                    Err(err) => {
-                        return Err(object_store::Error::Generic {
-                            store: "cladefs",
-                            source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
+            Scheme::AmazonS3 => {
+                let allow_http = options.iter().any(|(k, v)| {
+                    (k.eq_ignore_ascii_case("aws_allow_http")
+                        || k.eq_ignore_ascii_case("allow_http"))
+                        && matches!(
+                            v.as_ref().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "on" | "yes" | "y"
+                        )
+                });
+                let bucket_name = url.host_str().unwrap_or("");
+                let explicit_express = options.iter().rev().find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("aws_s3_express")
+                        || k.eq_ignore_ascii_case("s3_express")
+                    {
+                        Some(matches!(
+                            v.as_ref().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "on" | "yes" | "y"
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let has_custom_endpoint = options.iter().any(|(k, _)| {
+                    k.eq_ignore_ascii_case("aws_endpoint") || k.eq_ignore_ascii_case("endpoint")
+                });
+                let s3_express =
+                    explicit_express.unwrap_or_else(|| bucket_name.ends_with("--x-s3"));
+                let make_s3_builder =
+                    || -> object_store::Result<object_store::aws::AmazonS3Builder> {
+                        // Over HTTPS, cladefs objects are already AEAD-authenticated and TLS-protected;
+                        // avoid hashing multi-megabyte PUT bodies synchronously with SHA-256 on Tokio
+                        // workers before sending bytes (explicit AWS_UNSIGNED_PAYLOAD=false still
+                        // overrides this).
+                        let mut builder = object_store::aws::AmazonS3Builder::new()
+                            .with_url(url.as_str())
+                            .with_client_options(client.options())
+                            .with_http_connector(crate::client::Connector {
+                                client: *client,
+                                clock: served.clone(),
+                                bucket: bucket()?,
+                            });
+                        if !allow_http {
+                            builder = builder.with_unsigned_payload(true);
+                        }
+                        let mut builder = options.iter().fold(builder, |builder, (key, value)| {
+                            match key.to_ascii_lowercase().parse() {
+                                Ok(key) => builder.with_config(key, value.as_ref()),
+                                // Not one of this backend's: the environment holds every cloud's, each
+                                // builder taking its own.
+                                Err(_) => builder,
+                            }
                         });
+                        if s3_express && explicit_express.is_none() && !has_custom_endpoint {
+                            builder = builder.with_s3_express(true);
+                        }
+                        Ok(builder)
+                    };
+                let builder = make_s3_builder()?;
+                let region = builder
+                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
+                    .unwrap_or_else(|| "us-east-1".to_owned());
+                let legacy_origin_endpoint = builder
+                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                    .unwrap_or_default();
+                let s3_endpoint = builder
+                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Endpoint)
+                    .or_else(|| {
+                        builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                    });
+                let virtual_hosted = is_truthy_config(
+                    builder
+                        .get_config_value(
+                            &object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest,
+                        )
+                        .as_deref(),
+                );
+                let s3 = Arc::new(builder.build()?);
+                let s3_display = s3.to_string();
+                let resolved_bucket = s3_display
+                    .strip_prefix("AmazonS3(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(bucket_name);
+                // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination (including
+                // S3 Express AZ zone; board 16098, review 595 #3762/#3764) so changing endpoint,
+                // region, or virtual-host mode binds CAS `.origin` markers to the exact target store.
+                let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
+                    (Some(ep), _, true) => ep.trim_end_matches('/').to_owned(),
+                    (Some(ep), _, false) => {
+                        format!("{}/{resolved_bucket}", ep.trim_end_matches('/'))
+                    }
+                    (None, true, _) => match parse_s3_express_zone(resolved_bucket) {
+                        Some(zone) => {
+                            format!(
+                                "https://{resolved_bucket}.s3express-{zone}.{region}.amazonaws.com"
+                            )
+                        }
+                        None => {
+                            format!("https://{resolved_bucket}.s3express.{region}.amazonaws.com")
+                        }
+                    },
+                    (None, false, true) => {
+                        format!("https://{resolved_bucket}.s3.{region}.amazonaws.com")
+                    }
+                    (None, false, false) => {
+                        format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
                     }
                 };
-                format!(
-                    "emulator:{}|account={account}|container={container}",
-                    storage_url.trim_end_matches('/')
-                )
-            } else {
-                let storage_url = match explicit_endpoint {
-                    Some(ep) => ep,
-                    None if use_fabric => format!("https://{account}.blob.fabric.microsoft.com"),
-                    None => format!("https://{account}.blob.core.windows.net"),
+                let s3_no_retry: Arc<dyn ObjectStore> =
+                    Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
+                let backend: Arc<dyn ObjectStore> = s3.clone();
+                let pages: Pages = Some(s3.clone() as Arc<dyn PaginatedListStore>);
+                let mut client_opts = client.options();
+                for (key, value) in &options {
+                    let lower = key.to_ascii_lowercase();
+                    let trimmed = lower.strip_prefix("aws_").unwrap_or(&lower);
+                    if let Ok(key) = trimmed.parse::<object_store::ClientConfigKey>() {
+                        client_opts = client_opts.with_config(key, value.as_ref());
+                    }
+                }
+                let http_client = crate::client::reqwest_client(&client_opts)?;
+                let appends = Appends::HttpS3 {
+                    objects: backend.clone(),
+                    s3,
+                    client: http_client,
+                    region,
+                    s3_express,
+                    skip_signature,
                 };
-                format!(
-                    "{}|account={account}|container={container}",
-                    storage_url.trim_end_matches('/')
+                (
+                    backend,
+                    Some(s3_no_retry),
+                    pages,
+                    Clock::Served(served),
+                    appends,
+                    origin_endpoint,
+                    legacy_origin_endpoint,
                 )
-            };
-            let (backend, pages) = paged(azure);
-            let no_retry: Arc<dyn ObjectStore> = Arc::new(
-                configured!(object_store::azure::MicrosoftAzureBuilder)
-                    .with_retry(no_retry_cfg())
-                    .build()?,
-            );
-            let appends =
-                Appends::Refused("Azure Blob Storage does not support cladefs fast WAL appends");
-            (backend, Some(no_retry), pages, Clock::Served(served), appends, origin_endpoint)
-        }
-        other => {
-            let source = format!("no buckets of {other:?}").into();
-            return Err(object_store::Error::Generic { store: "cladefs", source });
-        }
-    };
-    Ok((backend, no_retry, pages, path, clock, appends, origin_endpoint))
+            }
+            Scheme::GoogleCloudStorage => {
+                let legacy_origin_endpoint = options
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case("google_endpoint")
+                            || k.eq_ignore_ascii_case("endpoint")
+                    })
+                    .map(|(_, v)| v.as_ref().to_owned())
+                    .unwrap_or_default();
+                let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
+                let gcs_base_url =
+                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
+                let service_account_key =
+                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
+                let service_account_path =
+                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
+                // Read any service-account JSON file ONCE and pass the exact immutable snapshot to
+                // the primary client, the no-retry client, and `origin_endpoint` resolution so a
+                // concurrent credential rotation cannot split them (review 595 #3763).
+                let loaded_sa_json = match (&service_account_key, &service_account_path) {
+                    (None, Some(path)) => {
+                        // Host credential file read outside the simulation, matching
+                        // `object_store::gcp::ServiceAccountCredentials::from_file`.
+                        Some(std::fs::read_to_string(path).map_err(|err| {
+                            object_store::Error::Generic {
+                                store: "cladefs",
+                                source: format!("reading GCS service account {path}: {err}").into(),
+                            }
+                        })?)
+                    }
+                    _ => None,
+                };
+                let make_gcs_builder =
+                    || -> object_store::Result<object_store::gcp::GoogleCloudStorageBuilder> {
+                        let builder = object_store::gcp::GoogleCloudStorageBuilder::new()
+                            .with_url(url.as_str())
+                            .with_client_options(client.options())
+                            .with_http_connector(crate::client::Connector {
+                                client: *client,
+                                clock: served.clone(),
+                                bucket: bucket()?,
+                            });
+                        let mut builder = options.iter().fold(builder, |builder, (key, value)| {
+                            match key
+                                .to_ascii_lowercase()
+                                .parse::<object_store::gcp::GoogleConfigKey>()
+                            {
+                                Ok(object_store::gcp::GoogleConfigKey::ServiceAccount)
+                                    if loaded_sa_json.is_some() =>
+                                {
+                                    builder
+                                }
+                                Ok(key) => builder.with_config(key, value.as_ref()),
+                                // Not one of this backend's: the environment holds every cloud's,
+                                // each builder taking its own.
+                                Err(_) => builder,
+                            }
+                        });
+                        if let Some(raw) = &loaded_sa_json {
+                            builder = builder.with_service_account_key(raw);
+                        }
+                        Ok(builder)
+                    };
+                let gcs = make_gcs_builder()?.build()?;
+                let gcs_display = gcs.to_string();
+                let resolved_bucket = gcs_display
+                    .strip_prefix("GoogleCloudStorage(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or_default();
+                // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
+                // precedence: `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON
+                // `gcs_base_url` > default `https://storage.googleapis.com` (board 16098).
+                let effective_sa_json =
+                    service_account_key.as_deref().or(loaded_sa_json.as_deref());
+                let base_url = gcs_origin_base_url(gcs_base_url, effective_sa_json)?;
+                let origin_endpoint =
+                    format!("{}/{resolved_bucket}", base_url.trim_end_matches('/'));
+                let (backend, pages) = paged(gcs);
+                let no_retry: Arc<dyn ObjectStore> =
+                    Arc::new(make_gcs_builder()?.with_retry(no_retry_cfg()).build()?);
+                let appends = Appends::Refused(
+                    "GCS Rapid Storage requires gRPC BidiWriteObject appendable writes, which are not \
+                 yet implemented",
+                );
+                (
+                    backend,
+                    Some(no_retry),
+                    pages,
+                    Clock::Served(served),
+                    appends,
+                    origin_endpoint,
+                    legacy_origin_endpoint,
+                )
+            }
+            Scheme::MicrosoftAzure => {
+                let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
+                let use_emulator = is_truthy_config(
+                    builder
+                        .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
+                        .as_deref(),
+                );
+                let use_fabric = is_truthy_config(
+                    builder
+                        .get_config_value(&object_store::azure::AzureConfigKey::UseFabricEndpoint)
+                        .as_deref(),
+                );
+                let explicit_endpoint =
+                    builder.get_config_value(&object_store::azure::AzureConfigKey::Endpoint);
+                let legacy_origin_endpoint = explicit_endpoint.clone().unwrap_or_default();
+                let account_cfg =
+                    builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
+                let azure = builder.build()?;
+                let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
+                // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
+                // emulator URL + account + container, or explicit endpoint / default
+                // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
+                // container (board 16098, review 595 #3762).
+                let origin_endpoint = if use_emulator {
+                    let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
+                        Ok(v) => v,
+                        Err(std::env::VarError::NotPresent) => "http://127.0.0.1:10000".to_owned(),
+                        Err(err) => {
+                            return Err(object_store::Error::Generic {
+                                store: "cladefs",
+                                source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
+                            });
+                        }
+                    };
+                    format!(
+                        "emulator:{}|account={account}|container={container}",
+                        storage_url.trim_end_matches('/')
+                    )
+                } else {
+                    let storage_url = match explicit_endpoint {
+                        Some(ep) => ep,
+                        None if use_fabric => {
+                            format!("https://{account}.blob.fabric.microsoft.com")
+                        }
+                        None => format!("https://{account}.blob.core.windows.net"),
+                    };
+                    format!(
+                        "{}|account={account}|container={container}",
+                        storage_url.trim_end_matches('/')
+                    )
+                };
+                let (backend, pages) = paged(azure);
+                let no_retry: Arc<dyn ObjectStore> = Arc::new(
+                    configured!(object_store::azure::MicrosoftAzureBuilder)
+                        .with_retry(no_retry_cfg())
+                        .build()?,
+                );
+                let appends = Appends::Refused(
+                    "Azure Blob Storage does not support cladefs fast WAL appends",
+                );
+                (
+                    backend,
+                    Some(no_retry),
+                    pages,
+                    Clock::Served(served),
+                    appends,
+                    origin_endpoint,
+                    legacy_origin_endpoint,
+                )
+            }
+            other => {
+                let source = format!("no buckets of {other:?}").into();
+                return Err(object_store::Error::Generic { store: "cladefs", source });
+            }
+        };
+    Ok((backend, no_retry, pages, path, clock, appends, origin_endpoint, legacy_origin_endpoint))
+}
+
+/// Matches `object_store::config::Parse for bool` (case-insensitive `1`, `true`, `on`, `yes`, `y`)
+/// so deferred boolean config values agree with the built client (review 595 #3762).
+fn is_truthy_config(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "y")
+    })
+}
+
+/// Extracts the S3 Express availability zone from `<name>--<zone>--x-s3` or
+/// `<name>--<zone>--xa-s3`, matching `object_store::aws::builder::parse_bucket_az` (review 595
+/// #3764).
+fn parse_s3_express_zone(bucket: &str) -> Option<&str> {
+    let base = bucket.strip_suffix("--x-s3").or_else(|| bucket.strip_suffix("--xa-s3"))?;
+    Some(base.rsplit_once("--")?.1)
 }
 
 /// Resolves the effective GCS base URL matching `object_store::gcp::GoogleCloudStorageBuilder`:
-/// explicit `BaseUrl` (`google_base_url` / `base_url`) > `gcs_base_url` inside service-account
-/// credentials > `https://storage.googleapis.com` (board 16098).
+/// explicit `BaseUrl` (`google_base_url` / `base_url`) > `gcs_base_url` inside the single loaded
+/// service-account JSON snapshot > `https://storage.googleapis.com` (board 16098, review 595
+/// #3763).
 fn gcs_origin_base_url(
     explicit: Option<String>,
-    service_account_key: Option<&str>,
-    service_account_path: Option<&str>,
+    service_account_json: Option<&str>,
 ) -> object_store::Result<String> {
     const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
     if let Some(base) = explicit {
         return Ok(base);
     }
-    let json_text = match (service_account_key, service_account_path) {
-        (Some(key), _) => Some(key.to_owned()),
-        (None, Some(path)) => {
-            // Host credential file read outside the simulation, matching
-            // `object_store::gcp::ServiceAccountCredentials::from_file`.
-            Some(std::fs::read_to_string(path).map_err(|err| object_store::Error::Generic {
-                store: "cladefs",
-                source:
-                    format!("reading GCS service account {path} for origin endpoint: {err}").into(),
-            })?)
-        }
-        (None, None) => None,
-    };
-    if let Some(raw) = json_text {
+    if let Some(raw) = service_account_json {
         let value: serde_json::Value =
-            serde_json::from_str(&raw).map_err(|err| object_store::Error::Generic {
+            serde_json::from_str(raw).map_err(|err| object_store::Error::Generic {
                 store: "cladefs",
                 source: format!("parsing GCS service account JSON for origin endpoint: {err}")
                     .into(),
@@ -5988,6 +6137,61 @@ pub(crate) mod tests {
             az_acct_b.origin_endpoint.contains("accountbeta.blob.core.windows.net"),
             "{}",
             az_acct_b.origin_endpoint
+        );
+
+        // Review 595 #3762: boolean aliases (`1`, `YES`, `on`) must match `true`.
+        let az_emu_one = reach(
+            "az://same-container",
+            vec![("azure_storage_use_emulator".to_owned(), "1".to_owned())],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(az_emu_one.origin_endpoint, az_emu.origin_endpoint);
+        let az_fabric_yes = reach(
+            "az://same-container",
+            vec![
+                ("azure_storage_account_name".to_owned(), "accountalpha".to_owned()),
+                ("azure_storage_access_key".to_owned(), dummy_key.to_owned()),
+                ("azure_use_fabric_endpoint".to_owned(), "YES".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(az_fabric_yes.origin_endpoint, az_fabric.origin_endpoint);
+        let s3_vhost_true = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_virtual_hosted_style_request".to_owned(), "true".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let s3_vhost_one = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_virtual_hosted_style_request".to_owned(), "1".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(s3_vhost_true.origin_endpoint, s3_vhost_one.origin_endpoint);
+
+        // Review 595 #3764: S3 Express default origin must include `-<zone>`.
+        let s3_express_default = reach(
+            "s3://mybucket--use1-az4--x-s3",
+            vec![
+                ("aws_region".to_owned(), "us-east-1".to_owned()),
+                ("aws_access_key_id".to_owned(), "test".to_owned()),
+                ("aws_secret_access_key".to_owned(), "test".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(
+            s3_express_default.origin_endpoint,
+            "https://mybucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"
         );
     }
 }

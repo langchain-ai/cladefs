@@ -147,15 +147,16 @@ impl Local {
     }
 
     /// Scans one filesystem directory level in `O(max)` memory (board 16052): streams `read_dir`
-    /// entries into a bounded top-(max + 1) `BTreeMap` without calling `stat()` on skipped entries
-    /// or materializing the full directory.
+    /// entries into a bounded top-(max + 1) `BTreeMap` without calling `stat()` on skipped entries,
+    /// without opening files (preventing hangs on FIFO symlinks; review 595 #3771), and preserving
+    /// percent-encoded `object_store` path segments without re-encoding (review 595 #3770).
     fn scan_page(
         dir: &std::path::Path,
         prefix: Option<&str>,
         after: Option<&str>,
         offset: Option<&str>,
         max: usize,
-    ) -> Result<(Vec<(Path, bool)>, Option<String>)> {
+    ) -> Result<PaginatedListResult> {
         let raw_prefix = prefix.unwrap_or("");
         let (dir_prefix_str, name_prefix) = match raw_prefix.rsplit_once('/') {
             Some((parent, tail)) => (parent, tail),
@@ -175,7 +176,14 @@ impl Local {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                return Ok((Vec::new(), None));
+                return Ok(PaginatedListResult {
+                    result: ListResult {
+                        common_prefixes: Vec::new(),
+                        objects: Vec::new(),
+                        extensions: Default::default(),
+                    },
+                    page_token: None,
+                });
             }
             Err(err) => {
                 return Err(generic(format!("reading directory {}: {err}", fs_dir.display())));
@@ -184,7 +192,7 @@ impl Local {
         // Bounded top-(max + 1) set ordered by canonical delimited listing key (`<path>/` for
         // directories, `<path>` for files), matching `crate::bucket::Listing::page`.
         let cap = max.saturating_add(1);
-        let mut top: std::collections::BTreeMap<String, (Path, bool)> =
+        let mut top: std::collections::BTreeMap<String, (Path, bool, std::path::PathBuf)> =
             std::collections::BTreeMap::new();
         for entry in entries {
             let entry = match entry {
@@ -219,9 +227,11 @@ impl Local {
                 false
             } else if file_type.is_symlink() {
                 match std::fs::metadata(entry.path()) {
-                    Ok(meta) => meta.is_dir(),
-                    // Broken or vanished symlinks are skipped, matching `LocalFileSystem`.
-                    Err(_) => continue,
+                    Ok(meta) if meta.is_dir() => true,
+                    Ok(meta) if meta.is_file() => false,
+                    // Broken symlinks or symlinks to special files (FIFOs, sockets, devices) are
+                    // skipped so listing never blocks opening a special file (review 595 #3771).
+                    _ => continue,
                 }
             } else {
                 continue;
@@ -229,9 +239,13 @@ impl Local {
             if !is_dir && !Self::is_valid_file_name(&file_name) {
                 continue;
             }
-            let location = Path::from_iter(
-                dir_path_obj.parts().chain(std::iter::once(PathPart::from(file_name.as_str()))),
-            );
+            // Directory entries written by `LocalFileSystem` already use `object_store::path::Path`
+            // percent-encoding; validate via `PathPart::parse` without double-encoding (review 595
+            // #3770).
+            let Ok(part) = PathPart::parse(file_name.as_str()) else {
+                continue;
+            };
+            let location = Path::from_iter(dir_path_obj.parts().chain(std::iter::once(part)));
             let sort_key = if is_dir {
                 format!("{}/", location.as_ref())
             } else {
@@ -255,15 +269,45 @@ impl Local {
                 }
                 top.pop_last();
             }
-            top.insert(sort_key, (location, is_dir));
+            top.insert(sort_key, (location, is_dir, entry.path()));
         }
         let has_more = top.len() > max;
         if has_more {
             top.pop_last();
         }
-        let next = if has_more { top.last_key_value().map(|(k, _)| k.clone()) } else { None };
-        let items = top.into_values().collect();
-        Ok((items, next))
+        let page_token = if has_more { top.last_key_value().map(|(k, _)| k.clone()) } else { None };
+        let mut common_prefixes = Vec::new();
+        let mut objects = Vec::with_capacity(top.len());
+        for (_, (location, is_dir, fs_path)) in top {
+            if is_dir {
+                common_prefixes.push(location);
+            } else {
+                // `stat()` only — never open the path so a concurrent swap to a FIFO cannot block
+                // the listing worker (review 595 #3771).
+                let meta = match std::fs::metadata(&fs_path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(generic(format!("stat {}: {err}", fs_path.display())));
+                    }
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                objects.push(ObjectMeta {
+                    location,
+                    last_modified: modified.into(),
+                    size: meta.len(),
+                    e_tag: Some(local_etag(&meta)),
+                    version: None,
+                });
+            }
+        }
+        Ok(PaginatedListResult {
+            result: ListResult { common_prefixes, objects, extensions: Default::default() },
+            page_token,
+        })
     }
 
     /// Whether `meta` is an object's, not a lock's.
@@ -721,34 +765,36 @@ impl PaginatedListStore for Local {
             Self::scan_page(&dir, prefix.as_deref(), after.as_deref(), offset.as_deref(), max)
         };
         #[cfg(not(madsim))]
-        let (items, page_token) = match tokio::runtime::Handle::try_current() {
+        match tokio::runtime::Handle::try_current() {
             Ok(rt) => rt
                 .spawn_blocking(scan)
                 .await
-                .map_err(|err| generic(format!("listing local bucket page: {err}")))??,
-            Err(_) => scan()?,
-        };
-        #[cfg(madsim)]
-        let (items, page_token) = scan()?;
-        let mut common_prefixes = Vec::new();
-        let mut objects = Vec::with_capacity(items.len());
-        for (location, is_dir) in items {
-            if is_dir {
-                common_prefixes.push(location);
-            } else {
-                match self.files.head(&location).await {
-                    Ok(meta) => objects.push(meta),
-                    // Deleted concurrently between `read_dir` and `head`.
-                    Err(object_store::Error::NotFound { .. }) => {}
-                    Err(err) => return Err(err),
-                }
-            }
+                .map_err(|err| generic(format!("listing local bucket page: {err}")))?,
+            // Called outside a Tokio runtime (e.g. `futures::executor::block_on` unit test):
+            // run the directory scan inline.
+            Err(_) => scan(),
         }
-        Ok(PaginatedListResult {
-            result: ListResult { common_prefixes, objects, extensions: Default::default() },
-            page_token,
-        })
+        #[cfg(madsim)]
+        scan()
     }
+}
+
+/// Computes the exact ETag format used by `object_store::local::LocalFileSystem::get_etag`
+/// (`"<ino>-<mtime_us>-<size>"`) from `stat` metadata alone without opening the file.
+fn local_etag(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        // Platforms without mtime or pre-epoch timestamps yield 0, matching `LocalFileSystem`.
+        .ok()
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_micros();
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 #[cfg(test)]
@@ -1120,6 +1166,91 @@ mod tests {
                 .unwrap();
             assert_eq!(root.prefixes, vec!["day/"]);
             assert!(root.objects.is_empty(), "lock files must be hidden: {:?}", root.objects);
+
+            // Review 595 #3770: keys with percent-encoded components (such as `#` -> `%23`) must
+            // not be double-encoded into `%2523` by `Local::list_paginated`, matching
+            // `LocalFileSystem::list_with_delimiter` and `head()` ETag verbatim.
+            let local = super::Local::new(dir.path()).unwrap();
+            let hash_path = object_store::path::Path::from("dir#1/obj#2");
+            assert_eq!(hash_path.as_ref(), "dir%231/obj%232");
+            object_store::ObjectStore::put_opts(
+                &local,
+                &hash_path,
+                object_store::PutPayload::from(&b"hash-body"[..]),
+                object_store::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+            let root2 = object_store::list::PaginatedListStore::list_paginated(
+                &local,
+                None,
+                object_store::list::PaginatedListOptions {
+                    max_keys: Some(10),
+                    delimiter: Some("/".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                root2.result.common_prefixes.iter().any(|p| p.as_ref() == "dir%231"),
+                "expected dir%231 prefix without double-encoding, got {:?}",
+                root2.result.common_prefixes
+            );
+            let sub = object_store::list::PaginatedListStore::list_paginated(
+                &local,
+                Some("dir%231/"),
+                object_store::list::PaginatedListOptions {
+                    max_keys: Some(10),
+                    delimiter: Some("/".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let expected = object_store::ObjectStore::list_with_delimiter(
+                &local,
+                Some(&object_store::path::Path::parse("dir%231").unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sub.result.objects.len(), 1, "expected 1 object: {:?}", sub.result.objects);
+            assert_eq!(sub.result.objects[0].location, hash_path);
+            assert_eq!(sub.result.objects[0].location, expected.objects[0].location);
+            assert_eq!(sub.result.objects[0].e_tag, expected.objects[0].e_tag);
+            let head_meta = object_store::ObjectStoreExt::head(&local, &hash_path).await.unwrap();
+            assert_eq!(sub.result.objects[0].e_tag, head_meta.e_tag);
+            let got = object_store::ObjectStoreExt::get(&local, &sub.result.objects[0].location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(&got[..], b"hash-body");
+        });
+    }
+
+    /// Review 595 #3771: a symlink pointing to a FIFO inside the bucket directory must be skipped
+    /// via `stat` metadata alone without opening the FIFO and hanging the listing worker.
+    #[cfg(unix)]
+    #[test]
+    fn list_paginated_skips_fifo_symlink_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_dir = tempfile::tempdir().unwrap();
+        let fifo = fifo_dir.path().join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to POSIX mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let bucket = file(dir.path());
+        futures::executor::block_on(async {
+            bucket.put("sub/real.txt", b"ok".to_vec().into(), PutMode::Create).await.unwrap();
+            std::os::unix::fs::symlink(&fifo, dir.path().join("sub/fifo-link")).unwrap();
+            let page = bucket
+                .list_delimited("sub/", crate::bucket::Page { after: None, max: 10 })
+                .await
+                .unwrap();
+            let keys: Vec<&str> = page.objects.iter().map(|m| m.key.as_str()).collect();
+            assert_eq!(keys, vec!["sub/real.txt"]);
         });
     }
 }

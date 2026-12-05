@@ -644,6 +644,7 @@ impl Cluster {
                 settings,
                 bucket,
                 "memory:///test-bucket",
+                None,
                 &dir.join("cas"),
                 disk,
                 crate::run::Runtime::current(),
@@ -671,6 +672,7 @@ impl Cluster {
                 settings,
                 bucket,
                 &origin,
+                None,
                 &dir.join("cas"),
                 disk,
                 crate::run::Runtime::current(),
@@ -5133,9 +5135,10 @@ async fn retired_output_not_published_across_await_retry_or_admission() {
     );
 }
 
-/// Board 16099 (review 582 #3730): two concurrent puts that each individually fit alongside a
-/// sealed cache pack, but together exceed `disk_bytes`, must evict the sealed cache pack before
-/// writing so physical disk usage never exceeds `disk_bytes`.
+/// Board 16099 (review 582 #3730, review 595 #3773): two concurrent puts that each individually
+/// fit alongside a sealed cache pack, but together exceed `disk_bytes`, must evict the sealed
+/// cache pack before writing so physical disk usage never exceeds `disk_bytes` even while the
+/// sibling put's `DirtyReservation` has not yet hit `store.bytes()`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_puts_evict_shared_physical_headroom() {
     let cluster = Cluster::new();
@@ -5156,32 +5159,105 @@ async fn concurrent_puts_evict_shared_physical_headroom() {
     let evictable_before = node.cas.store.committed_parts().0;
     assert!(evictable_before >= 60 << 10, "expected >= 60 KiB evictable, got {evictable_before}");
 
-    // Block uploads so both concurrent 30 KiB puts stay dirty throughout their writes.
+    // Block uploads so dirty packs remain on disk throughout.
     let (_gate, _held) = hold(&cluster, "_cas/packs/");
+
+    // Deterministically simulate Put A having acquired its `DirtyReservation` BEFORE its bytes are
+    // written to disk (`store.bytes()` is still ~60 KiB <= cap - 30 KiB, which previously fooled
+    // `bytes() + packed <= cap` into skipping eviction when Put B arrived).
     let blob_a = noise(902, 30 << 10);
-    let blob_b = noise(903, 30 << 10);
-    let cas_a = Arc::clone(&node.cas);
-    let cas_b = Arc::clone(&node.cas);
-    let (res_a, res_b) =
-        tokio::join!(async move { cas_a.put(vec![(digest(&blob_a), blob_a)]).await }, async move {
-            cas_b.put(vec![(digest(&blob_b), blob_b)]).await
-        },);
-    assert!(res_a[0].is_ok(), "put A failed: {:?}", res_a[0]);
-    assert!(res_b[0].is_ok(), "put B failed: {:?}", res_b[0]);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let packed_a = store::packed_bytes(std::slice::from_ref(&rec_a));
+    let res_a = node.cas.store.admit(packed_a).unwrap();
     assert!(
-        node.cas.store.bytes() <= cap,
-        "physical disk bytes {} exceeded cap {cap} after concurrent puts",
-        node.cas.store.bytes()
+        node.cas.store.bytes().saturating_add(packed_a) <= cap,
+        "precondition: store.bytes() alone must still look <= cap - packed_b before Put B runs"
     );
+
+    // Put B arrives while Put A holds an unwritten `DirtyReservation`: Put B MUST see
+    // `evictable_bytes (~60 KiB) + non_evictable (~60 KiB) > 100 KiB` and evict the 60 KiB `.up`
+    // pack before writing.
+    let blob_b = noise(903, 30 << 10);
+    let put_b = node.cas.put(vec![(digest(&blob_b), blob_b)]).await;
+    assert!(put_b[0].is_ok(), "put B failed: {:?}", put_b[0]);
     assert_eq!(
         node.cas.store.committed_parts().0,
         0,
-        "sealed 60 KiB pack must have been evicted to accommodate both 30 KiB puts"
+        "sealed 60 KiB pack must be evicted while Put A's reservation is still unwritten"
+    );
+
+    // Now Put A writes its reserved pack to disk: total physical bytes stay <= cap.
+    let pack_a = local_cell::upload::blocking(|| {
+        node.cas.store.pack_of(std::slice::from_ref(&rec_a), res_a.total())
+    })
+    .unwrap();
+    let _ = res_a.commit();
+    node.cas.learn_pack(&pack_a);
+    assert!(
+        node.cas.store.bytes() <= cap,
+        "physical disk bytes {} exceeded cap {cap} after both concurrent puts wrote",
+        node.cas.store.bytes()
     );
 }
 
-/// Board 15953: `bootstrap` streams day-by-day, prunes historical `< yesterday` discovery keys
-/// from `Known` once ingested, and keeps single-day `Known` state strictly bounded.
+/// Review 595 #3775: best-effort `Cas::cache` fills must respect physical disk headroom
+/// (`evictable_bytes + non_evictable <= disk_bytes`) when sealed `.up` cache packs and a
+/// concurrent dirty put reservation are already present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_fill_respects_physical_disk_cap_with_sealed_cache_and_dirty_put() {
+    let cluster = Cluster::new();
+    let cap: u64 = 100 << 10;
+
+    // Seed a remote 30 KiB blob from a separate publisher so `reader` fetches and caches it.
+    let remote_blob = noise(911, 30 << 10);
+    let publisher = cluster.node("publisher", settings(), false);
+    publisher.put(&[&remote_blob]).await;
+    publisher.flush().await;
+    drop(publisher);
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            disk_bytes: cap,
+            large_blob_bytes: 16 << 10,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+
+    // Seed a 60 KiB uploaded & manifested `.up` pack on `reader`'s disk.
+    let local_blob = noise(912, 60 << 10);
+    reader.put(&[&local_blob]).await;
+    reader.flush().await;
+    assert!(reader.cas.store.committed_parts().0 >= 60 << 10);
+
+    // Hold a 25 KiB unwritten dirty reservation (leaves 75 KiB non-evictable room, so 60 KiB
+    // evictable + 25 KiB dirty + 30 KiB cache = 115 KiB > 100 KiB cap).
+    let res = reader.cas.store.admit(25 << 10).unwrap();
+
+    // Reading `remote_blob` triggers detached `Cas::cache`, which must synchronously evict the
+    // 60 KiB `.up` pack before writing the 30 KiB cache record so physical + reserved <= cap.
+    assert_eq!(reader.get(&remote_blob).await.as_deref(), Ok(&remote_blob[..]));
+    assert!(
+        eventually(|| reader.cas.counts.cached.load(Ordering::Relaxed) >= 1).await,
+        "remote blob should finish caching on disk after evicting sealed pack"
+    );
+    let (evictable, non_evictable) = reader.cas.store.committed_parts();
+    assert!(
+        evictable.saturating_add(non_evictable) <= cap,
+        "committed bytes (evictable={evictable} + non_evictable={non_evictable}) exceeded cap {cap}"
+    );
+    drop(res);
+}
+
+/// Board 15953 (review 595 #3769): `bootstrap` streams day-by-day, prunes historical `< yesterday`
+/// discovery keys from `Known` once ingested, keeps single-day `Known` state strictly bounded,
+/// performs ZERO manifest GETs on unchanged high-volume days after `Known` eviction, and still
+/// discovers a late manifest added anywhere in the day's keyspace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
     let cluster = Cluster::new();
@@ -5279,16 +5355,61 @@ async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
     let (km2, kp2) = reader2.cas.refresher.known_counts();
     assert!(km2 <= 1_024, "Known.manifests must stay bounded at <= 1,024, got {km2}");
     assert!(kp2 <= 1_024, "Known.packs must stay bounded at <= 1,024, got {kp2}");
+
+    // Review 595 #3769: with >1,024 manifests in today's prefix (so `Known.manifests` has evicted),
+    // an unchanged refresh must perform ZERO `_cas/index/` GETs — refusing all index GETs proves
+    // the streaming DayDigest short-circuits cleanly.
+    cluster.objects.rule(Op::Get, "_cas/index/", u32::MAX, Act::Refuse);
+    let absent = digest(b"absent-on-unchanged-high-volume-day");
+    let missing = reader2.cas.find_missing(&[absent], false).await.unwrap();
+    assert_eq!(
+        missing,
+        vec![absent],
+        "unchanged high-volume day must not re-GET evicted manifests"
+    );
+
+    // Adding ONE late manifest with an early lexicographic key MUST invalidate the DayDigest and
+    // be discovered on the next read.
+    cluster.objects.clear();
+    let late_blob = noise(1098, 512);
+    let late_rec = format::Record::of(format::sha256(&late_blob), &late_blob, 0);
+    let late_pack_bytes = {
+        let mut b = late_rec.encode();
+        let table = Table { entries: vec![(late_rec.sha, late_rec.stored_at(0))] };
+        b.extend_from_slice(&table.encode(b.len() as u64));
+        b
+    };
+    let late_pack: Arc<str> = Arc::from(format!("_cas/packs/{today}/{:032x}.pack", 1u64));
+    cluster.raw.put(&late_pack, late_pack_bytes.into(), PutMode::Create).await.unwrap();
+    let late_manifest = format!("_cas/index/{today}/{:016x}-0000000000000001.idx", 1u64);
+    let late_mbytes = format::encode_manifest(&[format::Listed {
+        key: late_pack,
+        table: Table { entries: vec![(late_rec.sha, late_rec.stored_at(0))] },
+    }]);
+    cluster.raw.put(&late_manifest, late_mbytes.into(), PutMode::Create).await.unwrap();
+    // Wait past empty-scan cooldown before fetching the newly added manifest.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reader2.get(&late_blob).await.as_deref(), Ok(&late_blob[..]));
 }
 
-/// Board 16051 (review 562 #3616): a legacy `.up` pack recovered after upgrading from a binary
-/// that renamed `.pack -> .up` before writing its manifest must be reconciled against durable
-/// bucket manifests before `Flush` succeeds, while normal restarts where `.up` packs are already
-/// manifested cause zero additional manifest writes.
+/// Board 16051 (review 562 #3616, review 595 #3774): a legacy `.up` pack recovered after upgrading
+/// from a binary that renamed `.pack -> .up` before writing its manifest must be reconciled
+/// against durable bucket manifests before `Flush` succeeds, while normal restarts where `.up`
+/// packs are already manifested cause zero additional manifest writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovered_legacy_up_pack_without_manifest_is_reconciled_before_flush() {
     let cluster = Cluster::new();
     let blob = noise(1101, 2048);
+
+    // Start a peerless reader on the EMPTY bucket before `writer1` writes `blob` so `reader` has
+    // zero prior knowledge of the pack when `writer2.flush()` publishes its manifest (review 595
+    // #3774).
+    let reader = cluster.node(
+        "reader",
+        Settings { memory_bytes: 0, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    reader.cas.indexed().await;
 
     // Put blob on `writer` with `manifest_every = NEVER` so the pack uploads to `_cas/packs/`
     // without publishing any manifest in `_cas/index/`.
@@ -5331,12 +5452,16 @@ async fn recovered_legacy_up_pack_without_manifest_is_reconciled_before_flush() 
     let manifests_after = cluster.keys("_cas/index/").await.len();
     assert_eq!(manifests_after, 1, "legacy .up pack must be published in _cas/index/ before Flush");
 
-    // A peerless reader with `_cas/packs/` LIST blocked must still discover the blob via
-    // `_cas/index/`.
-    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
-    reader.cas.indexed().await;
-    cluster.objects.rule(Op::List, "_cas/packs/", 8, Act::Refuse);
+    // Block `_cas/packs` LIST BEFORE `reader` asks for `blob` so discovery can succeed ONLY via
+    // the manifest published by `writer2.flush()`.
+    cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Refuse);
     assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+    assert_eq!(
+        reader.cas.counts.packs_discovered.load(Ordering::Relaxed),
+        0,
+        "reader must discover the blob through _cas/index/ without scanning _cas/packs/"
+    );
+    cluster.objects.clear();
     drop(writer2);
 
     // Normal restart where the `.up` pack IS already manifested must produce ZERO additional
@@ -5353,6 +5478,264 @@ async fn recovered_legacy_up_pack_without_manifest_is_reconciled_before_flush() 
         manifests_after,
         "already-manifested .up pack must not trigger redundant manifest writes on restart"
     );
+}
+
+/// Review 595 #3765: a recovered legacy `.up` pack whose manifest has not yet been confirmed or
+/// published must remain pinned (`pending_manifest > 0`, `evictable == 0`) under disk-pressure
+/// eviction until reconciliation completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_recovered_up_pack_stays_pinned_under_disk_pressure() {
+    let cluster = Cluster::new();
+    let blob = noise(1102, 4096);
+
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    drop(writer1);
+
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+        }
+    }
+
+    // Block `_cas/index` LIST (matching both root prefix `_cas/index` and day subprefixes) so
+    // startup reconciliation cannot confirm/reconcile yet.
+    cluster.objects.rule(Op::List, "_cas/index", u32::MAX, Act::Refuse);
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    // Urge full disk eviction (`evict_soon(0)`): the unverified `.up` pack must stay pinned!
+    bucket_cell::host_disk::Urge::urge(&*writer2.cas);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        writer2.cas.store.pending_manifest() > 0,
+        "unverified recovered .up pack must remain pinned in pending_manifest"
+    );
+    assert_eq!(
+        writer2.cas.store.committed_parts().0,
+        0,
+        "unverified recovered .up pack must not be evictable before manifest reconciliation"
+    );
+
+    // Unblock `_cas/index/`: reconciliation publishes the manifest and unpins `.up` to evictable.
+    cluster.objects.clear();
+    writer2.flush().await;
+    assert_eq!(writer2.cas.store.pending_manifest(), 0);
+    assert!(writer2.cas.store.committed_parts().0 > 0);
+    assert_eq!(cluster.keys("_cas/index/").await.len(), 1);
+}
+
+/// Review 595 #3766: if a recovered legacy `.up` pack's remote object was deleted (`404 NotFound`)
+/// from the bucket before restart, reconciliation must retire its key and drop the stale local
+/// `.up` pack so `FindMissingBlobs` reports it absent and a subsequent `PutBlob` + `Flush`
+/// re-uploads it durably.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_bucket_object_for_recovered_up_pack_retires_and_allows_reput() {
+    let cluster = Cluster::new();
+    let blob = noise(1103, 2048);
+
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let uploaded_key = cluster.keys("_cas/packs/").await.pop().unwrap();
+    drop(writer1);
+
+    // Delete the remote pack from the bucket and convert local `.pack` -> legacy `.up`.
+    cluster.raw.delete(&uploaded_key).await.unwrap();
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+        }
+    }
+
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    writer2.cas.indexed().await;
+    assert!(
+        writer2.cas.is_pack_retired(&uploaded_key),
+        "missing bucket pack {uploaded_key} must be retired during startup reconciliation"
+    );
+    assert_eq!(
+        writer2.cas.find_missing(&[digest(&blob)], true).await.unwrap(),
+        vec![digest(&blob)],
+        "retired recovered .up blob must be reported missing"
+    );
+
+    // Re-putting the same blob must write durably into a new pack and upload to the bucket.
+    writer2.put(&[&blob]).await;
+    writer2.flush().await;
+    assert!(!cluster.keys("_cas/packs/").await.is_empty(), "re-put blob must upload a new pack");
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Review 595 #3768: an unrelated `_cas/packs/` listing outage during startup `bootstrap` must not
+/// block `Flush` once all recovered `.up` packs are confirmed in `_cas/index/` (or reconciled).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pack_list_outage_does_not_block_flush_for_reconciled_up_pack() {
+    let cluster = Cluster::new();
+    let blob = noise(1104, 2048);
+
+    // Put + flush so the pack is already uploaded, manifested, and renamed to `.up`.
+    let writer1 = cluster.node("writer", settings(), false);
+    writer1.put(&[&blob]).await;
+    writer1.flush().await;
+    assert_eq!(cluster.keys("_cas/index/").await.len(), 1);
+    drop(writer1);
+
+    // Fail ALL `_cas/packs` LIST calls (both root prefix and day subprefixes) permanently before
+    // restarting `writer`.
+    cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Fail);
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    // `flush()` must succeed promptly once `_cas/index/` confirms the recovered `.up` pack,
+    // without waiting for the unrelated `_cas/packs/` outage to heal.
+    tokio::time::timeout(Duration::from_secs(5), writer2.cas.flush())
+        .await
+        .expect("flush must not hang on unrelated _cas/packs/ outage")
+        .unwrap();
+}
+
+/// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
+/// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
+/// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn formatted_bucket_legacy_origin_upgrade_preserves_dirty_packs() {
+    let cluster = Cluster::new();
+    let formatted_bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+    bucket_cell::identity::format(&*formatted_bucket, &bucket_cell::identity::Details::default())
+        .await
+        .unwrap();
+
+    let (current_origin, legacy_origin) = resolve_bucket_origins(
+        &formatted_bucket,
+        "s3://upgrade-bucket",
+        "https://new-endpoint.example",
+        "https://legacy-endpoint.example",
+    )
+    .await
+    .unwrap();
+    assert!(legacy_origin.is_some(), "formatted bucket must emit legacy origin for upgrade");
+
+    // Seed a directory with a dirty `.pack` written under the legacy origin marker.
+    let dir = cluster.dir.path().join("upgrade-node");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cas_dir = dir.join("cas");
+    let disk = local_cell::upload::blocking(|| HostDisk::of_on(&cluster.host, &dir)).unwrap();
+    let legacy_str = legacy_origin.as_deref().unwrap();
+    let runtime = crate::run::Runtime::current();
+    local_cell::upload::blocking(|| {
+        let (cas, _tasks) = Cas::open(
+            Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
+            settings(),
+            Arc::clone(&formatted_bucket),
+            legacy_str,
+            None,
+            &cas_dir,
+            Arc::clone(&disk),
+            runtime.clone(),
+        )
+        .unwrap();
+        let blob = noise(1105, 4096);
+        let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+        let packed = store::packed_bytes(std::slice::from_ref(&rec));
+        let res = cas.store.admit(packed).unwrap();
+        let _pack = cas.store.pack_of(&[rec], res.total()).unwrap();
+        let _ = res.commit();
+    });
+
+    // Reopening with `(current_origin, legacy_origin)` must preserve the dirty pack and rewrite
+    // `.origin` to the canonical new marker.
+    local_cell::upload::blocking(|| {
+        let (reopened, _tasks) = Cas::open(
+            Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
+            settings(),
+            Arc::clone(&formatted_bucket),
+            &current_origin,
+            legacy_origin.as_deref(),
+            &cas_dir,
+            Arc::clone(&disk),
+            runtime.clone(),
+        )
+        .unwrap();
+        assert!(
+            reopened.store.dirty() > 0,
+            "dirty pack must be preserved across legacy .origin upgrade"
+        );
+    });
+
+    // Reopening again with `legacy_origin = None` succeeds because `.origin` was atomically
+    // upgraded on disk.
+    local_cell::upload::blocking(|| {
+        let (upgraded, _tasks) = Cas::open(
+            Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
+            settings(),
+            Arc::clone(&formatted_bucket),
+            &current_origin,
+            None,
+            &cas_dir,
+            Arc::clone(&disk),
+            runtime.clone(),
+        )
+        .unwrap();
+        assert!(upgraded.store.dirty() > 0);
+    });
+
+    // Contrast: an unformatted bucket NEVER produces a legacy origin and MUST still refuse dirty
+    // packs if the endpoint changed.
+    let unformatted = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+    let (unfmt_cur, unfmt_legacy) = resolve_bucket_origins(
+        &unformatted,
+        "s3://unformatted-bucket",
+        "https://new-endpoint.example",
+        "https://legacy-endpoint.example",
+    )
+    .await
+    .unwrap();
+    assert!(unfmt_legacy.is_none(), "unformatted bucket must not allow legacy-origin upgrade");
+    let err = local_cell::upload::blocking(|| {
+        Cas::open(
+            Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
+            settings(),
+            unformatted,
+            &unfmt_cur,
+            unfmt_legacy.as_deref(),
+            &cas_dir,
+            disk,
+            runtime,
+        )
+    })
+    .err()
+    .expect("unformatted bucket with mismatched .origin must refuse dirty packs");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the

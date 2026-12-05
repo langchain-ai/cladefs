@@ -821,22 +821,41 @@ pub(crate) fn on(daemon: &Daemon) -> Option<&Arc<Cas>> {
     daemon.cas.get()
 }
 
-/// Builds the durable bucket provenance string hashed into `.origin`, binding local CAS packs to
-/// the formatted bucket's `(number, id)` identity (when formatted), configured URL, and the opened
-/// bucket's effective custom endpoint so two buckets sharing a URL cannot adopt each other's packs
-/// (board 15950, review 571 #3669, review 578 #3719).
+/// Builds the canonical bucket provenance string hashed into `.origin` and, when the bucket is
+/// formatted with a verified `(number, id)` identity, the pre-board-16098 legacy provenance
+/// string so upgrades from older builds preserve dirty packs and `.up` files while atomically
+/// upgrading `.origin` (board 15950, board 16098, review 595 #3761).
+pub(crate) async fn resolve_bucket_origins(
+    bucket: &ObjectBucket,
+    url: &str,
+    endpoint: &str,
+    legacy_endpoint: &str,
+) -> Result<(String, Option<String>), bucket_cell::Error> {
+    let identity = bucket_cell::identity::get(bucket).await?;
+    Ok(match identity {
+        Some(id) => {
+            let current =
+                format!("identity:{}:{:016x}\nurl:{url}\nendpoint:{endpoint}", id.number, id.id);
+            let legacy = (legacy_endpoint != endpoint).then(|| {
+                format!(
+                    "identity:{}:{:016x}\nurl:{url}\nendpoint:{legacy_endpoint}",
+                    id.number, id.id
+                )
+            });
+            (current, legacy)
+        }
+        None => (format!("unformatted\nurl:{url}\nendpoint:{endpoint}"), None),
+    })
+}
+
+/// Builds the durable bucket provenance string hashed into `.origin` (board 15950).
+#[cfg(test)]
 pub(crate) async fn resolve_bucket_origin(
     bucket: &ObjectBucket,
     url: &str,
     endpoint: &str,
 ) -> Result<String, bucket_cell::Error> {
-    let identity = bucket_cell::identity::get(bucket).await?;
-    Ok(match identity {
-        Some(id) => {
-            format!("identity:{}:{:016x}\nurl:{url}\nendpoint:{endpoint}", id.number, id.id)
-        }
-        None => format!("unformatted\nurl:{url}\nendpoint:{endpoint}"),
-    })
+    resolve_bucket_origins(bucket, url, endpoint, endpoint).await.map(|(cur, _)| cur)
 }
 
 /// Starts `daemon`'s CAS as `config` says, if `[cas]` enables it: its packs on the managed disk
@@ -862,12 +881,26 @@ pub(crate) async fn start_on(
     let mesh = Arc::new(peer::DaemonMesh(Arc::downgrade(daemon)));
     let runtime = crate::run::Runtime::of(daemon);
     let bucket_url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host).unwrap_or_default();
-    let origin_bucket = resolve_bucket_origin(&bucket, &bucket_url, bucket.origin_endpoint())
-        .await
-        .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
+    let (origin_bucket, legacy_origin) = resolve_bucket_origins(
+        &bucket,
+        &bucket_url,
+        bucket.origin_endpoint(),
+        bucket.legacy_origin_endpoint(),
+    )
+    .await
+    .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
     let (cas, tasks) = local_cell::upload::blocking(|| {
         let disk = HostDisk::of_on(daemon.host.bucket_host(), &root)?;
-        Cas::open(mesh, settings, bucket, &origin_bucket, &dir, disk, runtime)
+        Cas::open(
+            mesh,
+            settings,
+            bucket,
+            &origin_bucket,
+            legacy_origin.as_deref(),
+            &dir,
+            disk,
+            runtime,
+        )
     })
     .map_err(|err| failed(format!("its packs in {}: {err}", dir.display())))?;
     if daemon.cas.set(Arc::clone(&cas)).is_err() {
@@ -901,11 +934,13 @@ impl Cas {
     /// The CAS of `settings`, its packs in `dir` on `disk` (blocking: they are read, those a crash
     /// left open closed, those not yet in the bucket handed to be), its bucket `bucket`, its peers
     /// `mesh`'s, its tasks to run on `runtime` (and the [`Tasks`] its caller runs).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         mesh: Arc<dyn peer::Mesh>,
         settings: Settings,
         bucket: Arc<ObjectBucket>,
         origin_bucket: &str,
+        legacy_origin_bucket: Option<&str>,
         dir: &Path,
         disk: Arc<HostDisk>,
         runtime: crate::run::Runtime,
@@ -920,6 +955,7 @@ impl Cas {
             settings,
             bucket,
             origin_bucket,
+            legacy_origin_bucket,
             dir,
             disk,
             runtime,
@@ -935,6 +971,7 @@ impl Cas {
         settings: Settings,
         bucket: Arc<ObjectBucket>,
         origin_bucket: &str,
+        legacy_origin_bucket: Option<&str>,
         dir: &Path,
         disk: Arc<HostDisk>,
         runtime: crate::run::Runtime,
@@ -942,8 +979,14 @@ impl Cas {
         max_pending_action_bytes: u64,
         cache_fill_bytes: u64,
     ) -> std::io::Result<(Arc<Self>, Tasks)> {
-        let (store, recovered) =
-            store::Store::open(dir, disk, settings.disk_bytes, origin_bucket, &settings.prefix)?;
+        let (store, recovered) = store::Store::open(
+            dir,
+            disk,
+            settings.disk_bytes,
+            origin_bucket,
+            legacy_origin_bucket,
+            &settings.prefix,
+        )?;
         let (writer, writing) = store::Writer::with_limit(writer_queue_bytes);
         let (uploads, uploading) = upload::Uploads::new(max_pending_action_bytes);
         let index_entries = settings.index_entries;
@@ -1124,7 +1167,10 @@ impl Cas {
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
     /// bucket at its key. Nothing if the pack was given back meanwhile.
     fn learn_pack(&self, pack: &store::Pack) {
-        let remote = pack.uploaded_key(&self.settings);
+        // Only install remote coordinates and Bloom bits once a pack's bucket presence is
+        // confirmed by a durable manifest (recovered `.up` packs remain unverified until
+        // startup reconciliation completes; review 595 #3766).
+        let remote = pack.is_manifested().then(|| pack.uploaded_key(&self.settings)).flatten();
         let own = pack.kind() == store::Kind::Own;
         let mut index = self.index.lock().unwrap();
         if !self.store.holds(pack.id) {
@@ -1360,12 +1406,27 @@ impl Cas {
     }
 
     /// Marks recovered `.up` pack `key` as confirmed present in a durable bucket manifest during
-    /// startup `bootstrap` so it will not be re-manifested (board 16051).
+    /// startup `bootstrap`, immediately releasing its `pending_manifest` pin to `evictable` and
+    /// unblocking `Flush` as soon as the last recovered `.up` pack is accounted for (board 16051,
+    /// review 595 #3765/#3768).
     pub(crate) fn mark_up_manifested(&self, key: &str) {
         if *self.up_reconciled.borrow() {
             return;
         }
-        self.unverified_up.lock().unwrap().remove(key);
+        let (removed, now_empty) = {
+            let mut unverified = self.unverified_up.lock().unwrap();
+            let removed = unverified.remove(key);
+            (removed, unverified.is_empty())
+        };
+        if let Some(pack) = removed {
+            // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
+            // `evictable` without any filesystem rename.
+            let _ = self.store.manifested(&pack);
+            self.evict_soon(self.settings.disk_bytes);
+            if now_empty {
+                self.up_reconciled.send_replace(true);
+            }
+        }
     }
 
     /// Snapshot of recovered `.up` packs still not observed in any bucket manifest (board 16051).
@@ -1378,28 +1439,78 @@ impl Cas {
             .collect()
     }
 
-    /// Completes legacy `.up` reconciliation after `bootstrap` verifies every remaining
-    /// unmanifested `.up` pack against the bucket, queuing missing manifests and unblocking
-    /// `Flush` (board 16051).
-    pub(crate) fn finish_up_reconciliation(
+    /// Retires a recovered `.up` pack whose bucket object is missing (`404`) or size-mismatched so
+    /// subsequent `FindMissingBlobs` / `PutBlob` / `PutActionResult` treat its blobs as absent and
+    /// write durably instead of trusting a dead remote key, and discards its local `.up` file and
+    /// `pending_manifest` pin (review 595 #3765/#3766/#3767).
+    pub(crate) fn retire_recovered_up(&self, key: &Arc<str>, pack: &Arc<store::Pack>) {
+        self.unverified_up.lock().unwrap().remove(key.as_ref());
+        self.retire_pack(key);
+        local_cell::upload::blocking(|| {
+            let _unlink = self.unlink_lock.lock().unwrap();
+            self.store.discard(pack);
+            self.forget_local(std::slice::from_ref(pack));
+        });
+    }
+
+    /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: installs
+    /// confirmed remote coordinates, removes them from `unverified_up` (preserving progress across
+    /// retries while `pending_manifest` keeps their `.up` files pinned on disk until
+    /// `write_manifests` succeeds), and queues manifest publication (board 16051, review 595
+    /// #3765/#3766/#3767).
+    pub(crate) fn enqueue_reconciled_up_batch(
         &self,
-        missing_manifests: Vec<(format::Listed, Arc<store::Pack>)>,
+        batch: Vec<(format::Listed, Arc<store::Pack>)>,
     ) {
-        self.unverified_up.lock().unwrap().clear();
-        self.uploads.queue_pending_manifests(missing_manifests);
+        if batch.is_empty() {
+            return;
+        }
+        {
+            let mut unverified = self.unverified_up.lock().unwrap();
+            for (listed, pack) in &batch {
+                pack.mark_verified_in_bucket();
+                unverified.remove(listed.key.as_ref());
+            }
+        }
+        for (listed, _) in &batch {
+            for &(sha, stored) in &listed.table.entries {
+                self.confirm_remote(sha, Remote { key: Arc::clone(&listed.key), stored });
+            }
+        }
+        self.uploads.queue_pending_manifests(batch);
+    }
+
+    /// Marks startup legacy `.up` reconciliation complete once `unverified_up` is empty,
+    /// unblocking `Flush` (board 16051, review 595 #3768).
+    pub(crate) fn mark_up_reconciled(&self) {
         self.up_reconciled.send_replace(true);
+    }
+
+    /// Effective live CAS disk cap for durable puts (`enforce_zero = true`) or best-effort cache
+    /// fills (`enforce_zero = false`, matching `Store::reserve_cache`/`cache_write_allowed` where
+    /// `disk_bytes == 0` disables the static cap and relies on `spare_for_cas()`).
+    fn write_disk_cap(&self, enforce_zero: bool) -> u64 {
+        let spare = self.store.disk().spare_for_cas();
+        if !enforce_zero && self.settings.disk_bytes == 0 {
+            spare
+        } else {
+            self.settings.disk_bytes.min(spare)
+        }
     }
 
     /// Whether physical disk commitment (`evictable_bytes + non_evictable`) currently exceeds the
     /// live CAS disk cap (`disk_bytes.min(spare_for_cas())`) while evictable packs occupy disk
     /// space (board 16099).
     fn needs_evict_for_write(&self) -> bool {
+        self.needs_evict_for_write_with(true)
+    }
+
+    fn needs_evict_for_write_with(&self, enforce_zero: bool) -> bool {
         let (evictable, non_evictable) = self.store.committed_parts();
         if evictable == 0 {
             return false;
         }
-        let cap = self.settings.disk_bytes.min(self.store.disk().spare_for_cas());
-        evictable.saturating_add(non_evictable) > cap
+        evictable.saturating_add(non_evictable) > self.write_disk_cap(enforce_zero)
     }
 
     /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
@@ -1407,23 +1518,34 @@ impl Cas {
     /// writes and failing with `RESOURCE_EXHAUSTED` if required unlinks fail to free physical
     /// headroom (review 578 #3718, board 16099 / review 582 #3730).
     async fn evict_for_write(self: &Arc<Self>) -> Result<(), Status> {
-        if !self.needs_evict_for_write() {
+        self.evict_for_write_with(true).await
+    }
+
+    async fn evict_for_write_with(self: &Arc<Self>, enforce_zero: bool) -> Result<(), Status> {
+        if !self.needs_evict_for_write_with(enforce_zero) {
             return Ok(());
         }
         let cas = Arc::clone(self);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.runtime.off_workers(move || {
             let _unlink = cas.unlink_lock.lock().unwrap();
-            let cap = cas.settings.disk_bytes.min(cas.store.disk().spare_for_cas());
-            let chosen = cas.store.select_for_committed(cap);
-            if !chosen.is_empty() {
+            let mut failed_unlinks = 0usize;
+            loop {
+                let cap = cas.write_disk_cap(enforce_zero);
+                let chosen = cas.store.select_for_committed(cap);
+                if chosen.is_empty() {
+                    break;
+                }
                 cas.forget_local(&chosen);
-                cas.store.remove(chosen);
+                failed_unlinks = cas.store.remove(chosen);
+                if failed_unlinks > 0 {
+                    break;
+                }
             }
             let (evictable, non_evictable) = cas.store.committed_parts();
-            let live_cap = cas.settings.disk_bytes.min(cas.store.disk().spare_for_cas());
+            let live_cap = cas.write_disk_cap(enforce_zero);
             let total = evictable.saturating_add(non_evictable);
-            let outcome = if evictable > 0 && total > live_cap {
+            let outcome = if failed_unlinks > 0 && evictable > 0 && total > live_cap {
                 Err(Status::resource_exhausted(format!(
                     "CAS failed to reclaim evictable packs to fit {total} committed bytes within \
                      {live_cap} byte disk allowance ({evictable} evictable bytes remain on disk)"
@@ -2394,6 +2516,14 @@ impl Cas {
                 let level = cas.settings.level;
                 local_cell::upload::blocking(|| format::Record::of(digest.sha, &blob, level))
             };
+            // Synchronously reclaim sealed evictable packs if needed so best-effort cache fills
+            // never combine with sealed packs and concurrent puts to exceed `disk_bytes` or
+            // `spare_for_cas()` (review 595 #3775).
+            if cas.evict_for_write_with(false).await.is_err() {
+                drop(disk_reservation);
+                cas.caching.lock().unwrap().remove(&digest.sha);
+                return;
+            }
             match cas.writer.cache(record, disk_reservation).await {
                 Ok((pack, stored)) => {
                     cas.place(digest.sha, digest.size, pack, stored, false);

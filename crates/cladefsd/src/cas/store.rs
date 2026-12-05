@@ -196,6 +196,10 @@ pub(crate) struct Pack {
     named: Mutex<Named>,
     /// Whether it is in the bucket: so as its upload answers ([`Store::in_bucket`]).
     in_bucket: AtomicBool,
+    /// Whether this process has verified the pack exists in the bucket (either uploaded in this
+    /// process or confirmed by a bucket manifest or `HEAD` check during startup recovery; review
+    /// 595 #3766).
+    verified_in_bucket: AtomicBool,
     /// Whether a durable bucket index manifest lists this pack: only once manifested is its file
     /// renamed `.pack -> .up` and eligible for cache eviction so a crash before manifest
     /// publication re-publishes it on recovery (board 15987).
@@ -311,9 +315,15 @@ impl Pack {
         format!("{}{}/{:032x}.pack", settings.packs(), self.date, self.id)
     }
 
-    /// Its key in the bucket, if it is there.
+    /// Its key in the bucket, if verified present in the bucket in this process (review 595 #3766).
     pub(crate) fn uploaded_key(&self, settings: &Settings) -> Option<Arc<str>> {
-        self.in_bucket.load(Ordering::Acquire).then(|| self.key(settings).into())
+        self.verified_in_bucket.load(Ordering::Acquire).then(|| self.key(settings).into())
+    }
+
+    /// Records that this recovered `.up` pack has been verified present in the bucket (via
+    /// manifest or `HEAD`; review 595 #3766).
+    pub(crate) fn mark_verified_in_bucket(&self) {
+        self.verified_in_bucket.store(true, Ordering::Release);
     }
 
     /// Whether it is closed and not yet uploaded.
@@ -326,6 +336,12 @@ impl Pack {
     /// Whether it is a host-owned pack whose file is already named `.up` (board 16051).
     pub(crate) fn is_uploaded_own(&self) -> bool {
         self.kind == Kind::Own && self.state() == State::Uploaded
+    }
+
+    /// Whether a durable bucket manifest is confirmed to list this pack (board 16051, review 595
+    /// #3766).
+    pub(crate) fn is_manifested(&self) -> bool {
+        self.manifested.load(Ordering::Acquire)
     }
 
     /// Its blobs, as its table says.
@@ -501,6 +517,7 @@ impl Store {
         disk: Arc<HostDisk>,
         most: u64,
         origin_bucket: &str,
+        legacy_origin_bucket: Option<&str>,
         prefix: &str,
     ) -> io::Result<(Self, Vec<Arc<Pack>>)> {
         host_fs::create_dir_all_durably(dir)?;
@@ -540,10 +557,11 @@ impl Store {
             found.push((name, id));
         }
         let (expected_bucket, expected_marker) = origin_marker(origin_bucket, prefix);
+        let legacy_expected_bucket = legacy_origin_bucket.map(|b| origin_marker(b, prefix).0);
         let has_dirty = found.iter().any(|(name, _)| {
             parse_name(name).is_some_and(|(_, _, ext)| matches!(ext, "open" | "pack"))
         });
-        let origin_matches = match read_origin(dir)? {
+        let (origin_matches, needs_marker_write) = match read_origin(dir)? {
             Origin::Corrupt(why) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -561,10 +579,17 @@ impl Store {
                         ),
                     ));
                 }
-                false
+                (false, true)
             }
             Origin::Valid { bucket, prefix: stored_prefix } => {
-                let matches = bucket == expected_bucket && stored_prefix == prefix;
+                let exact = bucket == expected_bucket && stored_prefix == prefix;
+                // Formatted buckets carry a verified `(number, id)` identity inside `.origin`,
+                // allowing safe in-place upgrade from pre-board-16098 markers without rejecting
+                // dirty packs or discarding `.up` files (review 595 #3761).
+                let legacy = !exact
+                    && stored_prefix == prefix
+                    && legacy_expected_bucket.as_deref() == Some(bucket.as_str());
+                let matches = exact || legacy;
                 if !matches && has_dirty {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -575,7 +600,7 @@ impl Store {
                         ),
                     ));
                 }
-                matches
+                (matches, !exact)
             }
         };
         let store = Self { dir: dir.to_owned(), disk, most, packs: Arc::default() };
@@ -600,6 +625,8 @@ impl Store {
             // removals from this startup OR an interrupted earlier startup are durable before the
             // new marker is renamed into place (review 570 #3654, review 571 #3667).
             host_fs::sync_dir(dir)?;
+        }
+        if needs_marker_write {
             write_origin(dir, &expected_marker)?;
         }
         host_fs::sync_dir(dir)?;
@@ -633,7 +660,12 @@ impl Store {
             dir: self.dir.clone(),
             named: Mutex::new(Named { state, removed: false }),
             in_bucket: AtomicBool::new(state == State::Uploaded),
-            manifested: AtomicBool::new(state == State::Uploaded),
+            verified_in_bucket: AtomicBool::new(false),
+            // Recovered `.up` packs stay non-evictable (`manifested = false`, pinned in
+            // `pending_manifest`) until startup `bootstrap` confirms a durable bucket manifest
+            // lists them or publishes one, so disk pressure + crash cannot erase a legacy
+            // manifest obligation (board 16051, review 595 #3765).
+            manifested: AtomicBool::new(false),
             durable: AtomicBool::new(true),
             entries: Mutex::default(),
             corrupt: Mutex::default(),
@@ -709,12 +741,17 @@ impl Store {
         // rather than raw payload sum (board 15951).
         let physical = pack.size();
         pack.admitted.store(physical, Ordering::Relaxed);
+        if pack.is_uploaded_own() {
+            pack.pending_bytes.store(physical, Ordering::Release);
+        }
         *pack.entries.lock().unwrap() = table.entries;
         let pack = Arc::new(pack);
         let mut packs = self.packs.lock().unwrap();
         packs.bytes = packs.bytes.saturating_add(physical);
         if pack.waits_for_upload() {
             packs.dirty = packs.dirty.saturating_add(physical);
+        } else if pack.is_uploaded_own() {
+            packs.pending_manifest = packs.pending_manifest.saturating_add(physical);
         } else {
             packs.evictable.push_back(pack.id);
             packs.evictable_bytes = packs.evictable_bytes.saturating_add(physical);
@@ -785,17 +822,19 @@ impl Store {
         (packs.evictable_bytes, packs.non_evictable())
     }
 
-    /// Revalidates whether currently reserved non-evictable CAS bytes (including an already
-    /// admitted `CacheReservation`) still fit within the managed disk's write policy, pressure
-    /// state, `disk_bytes`, and live `spare_for_cas()` (review 570 #3660, review 571 #3677).
+    /// Revalidates whether aggregate physical CAS commitment (`evictable_bytes + non_evictable`,
+    /// including an already admitted `CacheReservation`) still fits within the managed disk's
+    /// write policy, pressure state, `disk_bytes`, and live `spare_for_cas()` so cache fills
+    /// cannot push physical usage past the cap (review 570 #3660, review 571 #3677, review 595
+    /// #3775).
     pub(crate) fn cache_write_allowed(&self) -> bool {
         if !self.disk.accepts_writes() || self.disk.under_pressure() {
             return false;
         }
         std::sync::atomic::fence(Ordering::SeqCst);
         let packs = self.packs.lock().unwrap();
-        let pinned = packs.non_evictable();
-        (self.most == 0 || pinned <= self.most) && pinned <= self.disk.spare_for_cas()
+        let committed = packs.evictable_bytes.saturating_add(packs.non_evictable());
+        (self.most == 0 || committed <= self.most) && committed <= self.disk.spare_for_cas()
     }
 
     /// Reserves aggregate disk space for a best-effort `Cas::cache` fill against both the CAS
@@ -956,6 +995,7 @@ impl Store {
             dir: self.dir.clone(),
             named: Mutex::new(Named { state: State::Open, removed: false }),
             in_bucket: AtomicBool::new(false),
+            verified_in_bucket: AtomicBool::new(false),
             manifested: AtomicBool::new(false),
             durable: AtomicBool::new(false),
             entries: Mutex::default(),
@@ -1080,6 +1120,7 @@ impl Store {
             if packs.by_id.remove(&pack.id).is_none() {
                 return;
             }
+            pack.durable.store(false, Ordering::Release);
             let admitted = pack.admitted();
             if !pack.manifested.load(Ordering::Acquire) {
                 if pack.in_bucket.load(Ordering::Acquire) {
@@ -1104,6 +1145,7 @@ impl Store {
     /// a durable index manifest lists it (board 15987, review 562 #3604, review 563 #3619).
     pub(crate) fn in_bucket(&self, pack: &Arc<Pack>) {
         let mut packs = self.packs.lock().unwrap();
+        pack.verified_in_bucket.store(true, Ordering::Release);
         if pack.in_bucket.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1125,6 +1167,7 @@ impl Store {
     pub(crate) fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
         {
             let mut packs = self.packs.lock().unwrap();
+            pack.verified_in_bucket.store(true, Ordering::Release);
             if pack.manifested.swap(true, Ordering::AcqRel) {
                 return Ok(());
             }
@@ -1344,12 +1387,14 @@ impl Store {
     /// Removes the files of `chosen` ([`Store::select`]'s), with no lock of the store's held (each
     /// pack's name's alone, [`Pack::unlink`]): each counted no more once its file is gone; one
     /// whose removal failed put back, given back first, to be tried again as the next eviction
-    /// goes.
-    pub(crate) fn remove(&self, chosen: Vec<Arc<Pack>>) {
+    /// goes. Returns the number of packs whose unlink failed.
+    pub(crate) fn remove(&self, chosen: Vec<Arc<Pack>>) -> usize {
+        let mut failed = 0usize;
         for pack in chosen {
             match pack.unlink() {
                 Ok(()) => {}
                 Err(err) => {
+                    failed = failed.saturating_add(1);
                     if !pack.unremoved.swap(true, Ordering::Relaxed) {
                         log::warn!(
                             "cladefsd: CAS: giving back {}: {err}: kept, counted, and tried again",
@@ -1367,6 +1412,7 @@ impl Store {
             packs.evictable_bytes = packs.evictable_bytes.saturating_sub(pack.size());
             packs.sync_disk(&self.disk);
         }
+        failed
     }
 }
 

@@ -182,6 +182,9 @@ struct Conn<S> {
     /// tracked independently of `recv_queue()` so an accepted RST with buffered data is never
     /// mistaken for a graceful close (board 16089).
     guest_fin: bool,
+    /// smoltcp transitioned this socket to `Closed` upon accepting a guest `RST` (including from
+    /// `LastAck`; board 16089, review 595 #3772).
+    guest_reset: bool,
     /// The guest closed its end; FIN passed on to the host.
     host_shut: bool,
     /// Remove once smoltcp has sent what it owes (the RST after an abort).
@@ -696,6 +699,7 @@ impl<H: HostNet> Stack<H> {
                         writable: false,
                         host_eof: false,
                         guest_fin: false,
+                        guest_reset: false,
                         host_shut: false,
                         remove: false,
                     },
@@ -966,14 +970,34 @@ impl<H: HostNet> Stack<H> {
         self.settle_ready(now);
         self.prune_listeners();
         for _ in 0..POLL_ROUNDS {
-            if self.has_half_open() && !self.phy.rx.is_empty() {
+            let needs_single_step =
+                self.has_half_open() || self.phy.rx.iter().any(|f| rst_tuple(f).is_some());
+            if needs_single_step && !self.phy.rx.is_empty() {
                 while !self.phy.rx.is_empty() && self.phy.tx.len() < OUT_FRAMES {
                     let before = self.phy.rx.len();
+                    let rst_target = self.phy.rx.front().and_then(|frame| {
+                        let tuple = rst_tuple(frame)?;
+                        let &id = self.tuples.get(&tuple)?;
+                        let conn = self.conns.get(&id)?;
+                        let Phase::Open(handle) = conn.phase else { return None };
+                        (self.sockets.get::<tcp::Socket>(handle).state() != tcp::State::Closed)
+                            .then_some((id, handle))
+                    });
                     self.phy.rx_budget = Some(1);
                     self.iface.poll(now, &mut self.phy, &mut self.sockets);
                     self.phy.rx_budget = None;
+                    if let Some((id, handle)) = rst_target
+                        && self.phy.rx.len() < before
+                        && self.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Closed
+                        && let Some(conn) = self.conns.get_mut(&id)
+                    {
+                        conn.guest_reset = true;
+                    }
                     self.prune_listeners();
-                    if self.phy.rx.len() == before || !self.has_half_open() {
+                    if self.phy.rx.len() == before
+                        || (!self.has_half_open()
+                            && !self.phy.rx.iter().any(|f| rst_tuple(f).is_some()))
+                    {
                         break;
                     }
                 }
@@ -1130,7 +1154,9 @@ impl<H: HostNet> Stack<H> {
                     }
                     continue;
                 }
-                tcp::State::Closed if !conn.host_shut && conn.guest_fin && conn.host_eof => {
+                tcp::State::Closed
+                    if !conn.host_shut && !conn.guest_reset && conn.guest_fin && conn.host_eof =>
+                {
                     progress |= relay_one(conn, socket, &self.shared);
                     if conn.host_shut {
                         finished.push(id);
@@ -1138,7 +1164,7 @@ impl<H: HostNet> Stack<H> {
                     continue;
                 }
                 tcp::State::Closed | tcp::State::TimeWait => {
-                    if !(conn.host_eof && conn.host_shut) {
+                    if conn.guest_reset || !(conn.host_eof && conn.host_shut) {
                         // The guest reset the connection: so do we.
                         conn.stream.reset_on_drop();
                     }
@@ -1218,6 +1244,26 @@ impl<H: HostNet> Stack<H> {
             assert!(frame.len() <= MAX_FRAME, "{} byte frame", frame.len());
         }
     }
+}
+
+/// Extracts `(guest, dst)` if `frame` is an IPv4 TCP segment carrying the `RST` flag (board 16089,
+/// review 595 #3772).
+fn rst_tuple(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    tcp.rst().then(|| {
+        (
+            SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+            SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+        )
+    })
 }
 
 /// The host address a guest destination stands for: the gateway is the
@@ -2624,6 +2670,60 @@ mod tests {
             assert_eq!(st.written, b"complete-body");
             assert!(st.shut, "orderly close after LAST-ACK must deliver orderly EOF");
             assert!(!st.reset, "orderly close must not reset the host stream");
+            assert!(s.connection_ids().is_empty());
+        }
+
+        // Part 3 (review 595 #3772): guest sends FIN + host EOF -> LAST-ACK, then guest sends
+        // RST in LAST-ACK while guest bytes are still buffered. Must reset the host stream and
+        // never deliver orderly EOF.
+        {
+            let state = Rc::new(RefCell::new(StreamState::default()));
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                RecordingHost { state: Rc::clone(&state) },
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(41003, one, 443));
+            s.poll(g.tick());
+            let id = s.connection_ids()[0];
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+            let ack = tcp_out(&mut s)[0].0.seq_number + 1;
+
+            s.guest_frame(segment(41003, dst, TcpControl::Fin, 1, ack, b"last-ack-rst-body"));
+            s.poll(g.tick());
+            let _ = tcp_out(&mut s);
+
+            // Host sends EOF -> socket moves CloseWait -> LastAck.
+            state.borrow_mut().read_eof = true;
+            s.host_event(id, Ready { readable: true, writable: false, closed: false });
+            s.poll(g.tick());
+            let out = tcp_out(&mut s);
+            let fin_ack = out
+                .iter()
+                .find(|(r, _)| r.control == TcpControl::Fin)
+                .map(|(r, _)| r.seq_number + 1)
+                .expect("stack must send FIN after host EOF");
+
+            // Guest sends RST in LAST-ACK instead of ACK while buffered bytes remain.
+            let guest_after_fin = 1 + b"last-ack-rst-body".len() as i32 + 1;
+            s.guest_frame(segment(41003, dst, TcpControl::Rst, guest_after_fin, fin_ack, &[]));
+            s.poll(g.tick());
+
+            state.borrow_mut().allow_write = true;
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+
+            let st = state.borrow();
+            assert!(st.reset, "guest RST in LAST-ACK must reset the host stream");
+            assert!(!st.shut, "guest RST in LAST-ACK must never deliver orderly EOF");
             assert!(s.connection_ids().is_empty());
         }
     }

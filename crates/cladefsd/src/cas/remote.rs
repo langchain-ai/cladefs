@@ -22,6 +22,7 @@ use super::format::{self, ActionResult, Listed, Sha, Table};
 use super::{Cas, Digest, Remote};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, Listing, Page, PutMode};
 use futures::StreamExt as _;
+use sha2::Digest as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -794,6 +795,39 @@ const KNOWN_MAX_ENTRIES: u64 = 65_536;
 /// Page size used by streaming manifest and pack discovery listings (board 15953).
 const DISCOVERY_PAGE: usize = 1_000;
 
+/// Maximum number of verified legacy `.up` packs queued per incremental batch during startup
+/// reconciliation so memory stays bounded and partial progress survives transient bucket errors
+/// (review 595 #3767).
+const RECONCILE_BATCH_PACKS: usize = 64;
+
+/// Streaming fingerprint of every matching object `(key, size)` listed under one day prefix, so
+/// when a high-volume active day exceeds [`Known`]'s bounded LRU capacity an unchanged listing
+/// returns `Ok(0)` without re-downloading evicted manifests or pack suffixes (review 595 #3769).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DayDigest {
+    count: u64,
+    sha256: [u8; 32],
+}
+
+#[derive(Default)]
+struct DayDigestBuilder {
+    count: u64,
+    hasher: sha2::Sha256,
+}
+
+impl DayDigestBuilder {
+    fn push(&mut self, key: &str, size: u64) {
+        self.count = self.count.saturating_add(1);
+        self.hasher.update((key.len() as u64).to_le_bytes());
+        self.hasher.update(key.as_bytes());
+        self.hasher.update(size.to_le_bytes());
+    }
+
+    fn finish(self) -> DayDigest {
+        DayDigest { count: self.count, sha256: self.hasher.finalize().into() }
+    }
+}
+
 /// Extracts the UTC `yyyymmdd` day directory component immediately under `root`, if valid.
 fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
     let rest = key.strip_prefix(root)?;
@@ -802,12 +836,15 @@ fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
 }
 
 /// What `cas` read of the bucket's index: bounded caches of recently-polled manifests and packs,
-/// the latest UTC `yyyymmdd` day up through which incremental refreshes have succeeded
-/// continuously (board 16055 / review 565 #3634), and the highest historical day completed and
-/// pruned during `bootstrap` (board 15953).
+/// per-day listing fingerprints so high-volume active days do not trigger infinite re-downloads
+/// after LRU eviction (review 595 #3769), the latest UTC `yyyymmdd` day up through which
+/// incremental refreshes have succeeded continuously (board 16055 / review 565 #3634), and the
+/// highest historical day completed and pruned during `bootstrap` (board 15953).
 struct Known {
     manifests: super::Bounded<String, ()>,
     packs: super::Bounded<Arc<str>, ()>,
+    manifest_day_digests: HashMap<String, DayDigest>,
+    pack_day_digests: HashMap<String, DayDigest>,
     manifests_covered_day: Option<String>,
     packs_covered_day: Option<String>,
     bootstrap_done_through: Option<String>,
@@ -819,6 +856,8 @@ impl Known {
         Self {
             manifests: super::Bounded::new(cap, |_| 1),
             packs: super::Bounded::new(cap, |_| 1),
+            manifest_day_digests: HashMap::new(),
+            pack_day_digests: HashMap::new(),
             manifests_covered_day: None,
             packs_covered_day: None,
             bootstrap_done_through: None,
@@ -828,16 +867,24 @@ impl Known {
     fn prune_manifests_before(&mut self, manifests_root: &str, min_day: &str) {
         self.manifests
             .retain_keys(|key| key_day(key, manifests_root).is_none_or(|day| day >= min_day));
+        self.manifest_day_digests
+            .retain(|prefix, _| key_day(prefix, manifests_root).is_none_or(|day| day >= min_day));
     }
 
     fn prune_packs_before(&mut self, packs_root: &str, min_day: &str) {
         self.packs.retain_keys(|key| key_day(key, packs_root).is_none_or(|day| day >= min_day));
+        self.pack_day_digests
+            .retain(|prefix, _| key_day(prefix, packs_root).is_none_or(|day| day >= min_day));
     }
 
     fn prune_through(&mut self, manifests_root: &str, packs_root: &str, done_day: &str) {
         self.manifests
             .retain_keys(|key| key_day(key, manifests_root).is_none_or(|day| day > done_day));
         self.packs.retain_keys(|key| key_day(key, packs_root).is_none_or(|day| day > done_day));
+        self.manifest_day_digests
+            .retain(|prefix, _| key_day(prefix, manifests_root).is_none_or(|day| day > done_day));
+        self.pack_day_digests
+            .retain(|prefix, _| key_day(prefix, packs_root).is_none_or(|day| day > done_day));
     }
 
     fn prune_covered(&mut self, cas: &Cas) {
@@ -888,13 +935,14 @@ async fn list_day_prefixes(cas: &Cas, root: &str) -> Result<BTreeSet<String>, St
     Ok(days)
 }
 
-/// Reads the manifests under day prefix `prefix` not read yet, paginating listings and streaming
-/// up to [`MANIFEST_READS_AT_ONCE`] manifest downloads in flight so decoded manifest bodies and
-/// full-directory listings are never retained in memory (review 501 finding 3157, review 517
-/// finding 3311, board 15953).
-async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
-    let mut read_count = 0usize;
-    let mut first_err: Option<String> = None;
+/// Streams one day prefix listing into a bounded [`DayDigest`] without retaining object keys
+/// (review 595 #3769).
+async fn fingerprint_prefix(
+    cas: &Cas,
+    prefix: &str,
+    mut include: impl FnMut(&str) -> bool,
+) -> Result<DayDigest, String> {
+    let mut builder = DayDigestBuilder::default();
     let mut after: Option<String> = None;
     loop {
         let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
@@ -903,12 +951,54 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
             .list_delimited(prefix, page)
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
-        let new: Vec<String> = listing
-            .objects
-            .into_iter()
-            .map(|meta| meta.key)
-            .filter(|key| key.ends_with(".idx") && known.manifests.peek(key).is_none())
-            .collect();
+        for meta in listing.objects {
+            if include(&meta.key) {
+                builder.push(&meta.key, meta.size);
+            }
+        }
+        match listing.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(builder.finish())
+}
+
+/// Reads the manifests under day prefix `prefix` not read yet, paginating listings and streaming
+/// up to [`MANIFEST_READS_AT_ONCE`] manifest downloads in flight so decoded manifest bodies and
+/// full-directory listings are never retained in memory (review 501 finding 3157, review 517
+/// finding 3311, board 15953). When `known.manifests` has evicted older entries, verifies the
+/// day's streaming [`DayDigest`] first so an unchanged high-volume day performs 0 GETs and
+/// preserves empty-scan cooldowns (review 595 #3769).
+async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
+    if known.manifests.evictions() > 0
+        && let Some(&prev) = known.manifest_day_digests.get(prefix)
+    {
+        let current = fingerprint_prefix(cas, prefix, |key| key.ends_with(".idx")).await?;
+        if current == prev {
+            return Ok(0);
+        }
+    }
+    let mut read_count = 0usize;
+    let mut first_err: Option<String> = None;
+    let mut after: Option<String> = None;
+    let mut digest = DayDigestBuilder::default();
+    loop {
+        let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
+        let listing = cas
+            .bucket
+            .list_delimited(prefix, page)
+            .await
+            .map_err(|err| format!("listing {prefix}: {err}"))?;
+        let mut new = Vec::new();
+        for meta in listing.objects {
+            if meta.key.ends_with(".idx") {
+                digest.push(&meta.key, meta.size);
+                if known.manifests.peek(&meta.key).is_none() {
+                    new.push(meta.key);
+                }
+            }
+        }
         if !new.is_empty() {
             let mut reads = futures::stream::iter(new)
                 .map(|key| async move {
@@ -959,18 +1049,30 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     if let Some(err) = first_err {
         return Err(err);
     }
+    known.manifest_day_digests.insert(prefix.to_owned(), digest.finish());
     Ok(read_count)
 }
 
 /// Reads the suffix tables of packs under day prefix `prefix` not yet in `known.packs`,
 /// paginating listings and streaming up to [`READS_AT_ONCE`] table reads in flight so decoded
 /// tables and full-directory listings are never accumulated in memory (review 517 finding 3311,
-/// board 15953).
+/// board 15953). When `known.packs` has evicted older entries, verifies the day's streaming
+/// [`DayDigest`] first so an unchanged high-volume day performs 0 suffix reads (review 595 #3769).
 async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let packs_root = cas.settings.packs();
+    if known.packs.evictions() > 0
+        && let Some(&prev) = known.pack_day_digests.get(prefix)
+    {
+        let current =
+            fingerprint_prefix(cas, prefix, |key| format::is_pack_key(key, &packs_root)).await?;
+        if current == prev {
+            return Ok(0);
+        }
+    }
     let mut learned = 0usize;
     let mut first_err: Option<String> = None;
     let mut after: Option<String> = None;
+    let mut digest = DayDigestBuilder::default();
     loop {
         let page = Page { after: after.as_deref(), max: DISCOVERY_PAGE };
         let listing = cas
@@ -978,13 +1080,16 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             .list_delimited(prefix, page)
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
-        let unlisted: Vec<(Arc<str>, u64)> = listing
-            .objects
-            .into_iter()
-            .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
-            .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-            .filter(|(key, _)| known.packs.peek(key).is_none())
-            .collect();
+        let mut unlisted: Vec<(Arc<str>, u64)> = Vec::new();
+        for meta in listing.objects {
+            if format::is_pack_key(&meta.key, &packs_root) {
+                digest.push(&meta.key, meta.size);
+                let key = Arc::<str>::from(meta.key);
+                if known.packs.peek(&key).is_none() {
+                    unlisted.push((key, meta.size));
+                }
+            }
+        }
         if !unlisted.is_empty() {
             let mut reads = futures::stream::iter(unlisted)
                 .map(|(key, size)| async move {
@@ -1020,19 +1125,26 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if let Some(err) = first_err {
         return Err(err);
     }
+    known.pack_day_digests.insert(prefix.to_owned(), digest.finish());
     Ok(learned)
 }
 
 /// Reconciles any recovered legacy `.up` packs that were NOT listed in any durable bucket
 /// manifest during `bootstrap` (board 16051): verifies each still exists in the bucket with its
-/// expected size before queueing a manifest write, avoiding any manifest churn on normal restarts
-/// where all `.up` packs are already manifested.
+/// expected size, enqueues verified packs in bounded batches (saving progress across transient
+/// retries), retires missing/mismatched packs so subsequent writes re-upload durably, and marks
+/// reconciliation complete once every recovered `.up` pack is accounted for (review 595
+/// #3765/#3766/#3767/#3768).
 async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
     if *cas.up_reconciled.borrow() {
         return Ok(());
     }
     let remaining = cas.unverified_up_packs();
-    let mut missing_manifests = Vec::new();
+    let mut batch: Vec<(Listed, Arc<super::store::Pack>)> = Vec::new();
+    let mut batch_entries = 0u64;
+    let max_packs = usize::try_from(format::MAX_MANIFEST_PACKS)
+        .unwrap_or(RECONCILE_BATCH_PACKS)
+        .min(RECONCILE_BATCH_PACKS);
     for (key, pack) in remaining {
         let head = tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await;
         match head {
@@ -1041,40 +1153,57 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                     "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
                      publishing one"
                 );
-                missing_manifests.push((Listed { key, table: pack.table() }, pack));
+                let table = pack.table();
+                let entries = table.entries.len() as u64;
+                if !batch.is_empty()
+                    && (batch.len() >= max_packs
+                        || batch_entries.saturating_add(entries) > format::MAX_MANIFEST_ENTRIES)
+                {
+                    cas.enqueue_reconciled_up_batch(std::mem::take(&mut batch));
+                    batch_entries = 0;
+                }
+                batch_entries = batch_entries.saturating_add(entries);
+                batch.push((Listed { key, table }, pack));
             }
             Ok(Ok(meta)) => {
                 log::warn!(
                     "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: \
-                     skipping manifest reconciliation",
+                     retiring local .up pack",
                     meta.size,
                     pack.size()
                 );
+                cas.retire_recovered_up(&key, &pack);
             }
             Ok(Err(Error::NotFound)) => {
                 log::info!(
-                    "cladefsd: CAS: recovered {key} is no longer in the bucket: skipping manifest \
-                     reconciliation"
+                    "cladefsd: CAS: recovered {key} is no longer in the bucket: retiring local \
+                     .up pack"
                 );
+                cas.retire_recovered_up(&key, &pack);
             }
             Ok(Err(err)) => {
+                cas.enqueue_reconciled_up_batch(batch);
                 return Err(format!("verifying recovered uploaded pack {key}: {err}"));
             }
             Err(_) => {
+                cas.enqueue_reconciled_up_batch(batch);
                 return Err(format!(
                     "verifying recovered uploaded pack {key}: no answer within {DEADLINE:?}"
                 ));
             }
         }
     }
-    cas.finish_up_reconciliation(missing_manifests);
+    cas.enqueue_reconciled_up_batch(batch);
+    cas.mark_up_reconciled();
     Ok(())
 }
 
 /// What the bucket holds of the CAS, as the daemon starts: every manifest and unlisted pack
 /// streamed day-by-day in ascending order so newest blobs stay hottest in `Cas::index` while
 /// historical discovery keys older than the active polling window are pruned immediately
-/// (board 15953), followed by legacy `.up` manifest reconciliation (board 16051).
+/// (board 15953), followed by legacy `.up` manifest reconciliation (board 16051). Unrelated
+/// `_cas/packs/` listing or suffix-read errors do not block manifest scanning or legacy `.up`
+/// reconciliation so `Flush` is never stalled by a pack-listing outage (review 595 #3768).
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     // Record `yesterday` (the oldest day that can still accept unmanifested packs during `today`
     // under `upload.rs::is_recent_day`) so a late previous-day pack uploaded after `bootstrap` is
@@ -1083,7 +1212,13 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     let manifests_root = cas.settings.manifests();
     let packs_root = cas.settings.packs();
     let manifest_days = list_day_prefixes(cas, &manifests_root).await?;
-    let pack_days = list_day_prefixes(cas, &packs_root).await?;
+    let (pack_days, mut first_pack_err) = match list_day_prefixes(cas, &packs_root).await {
+        Ok(days) => (days, None),
+        Err(err) => {
+            log::warn!("cladefsd: CAS: listing pack day prefixes during bootstrap: {err}");
+            (BTreeSet::new(), Some(err))
+        }
+    };
     let all_days: BTreeSet<String> = manifest_days.union(&pack_days).cloned().collect();
     let mut manifests = 0usize;
     let mut packs_read = 0usize;
@@ -1095,11 +1230,21 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
             let prefix = format!("{manifests_root}{day}/");
             manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
         }
+        let mut day_pack_ok = true;
         if pack_days.contains(&day) {
             let prefix = format!("{packs_root}{day}/");
-            packs_read = packs_read.saturating_add(read_unlisted_packs(cas, &prefix, known).await?);
+            match read_unlisted_packs(cas, &prefix, known).await {
+                Ok(n) => packs_read = packs_read.saturating_add(n),
+                Err(err) => {
+                    log::warn!("cladefsd: CAS: reading unlisted packs under {prefix}: {err}");
+                    first_pack_err.get_or_insert(err);
+                    day_pack_ok = false;
+                }
+            }
         }
-        if day.len() == 8
+        if first_pack_err.is_none()
+            && day_pack_ok
+            && day.len() == 8
             && day.bytes().all(|b| b.is_ascii_digit())
             && day.as_str() < started_covered.as_str()
         {
@@ -1108,6 +1253,9 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
         }
     }
     reconcile_unverified_up(cas).await?;
+    if let Some(err) = first_pack_err {
+        return Err(err);
+    }
     known.manifests_covered_day = Some(started_covered.clone());
     known.packs_covered_day = Some(started_covered);
     known.prune_covered(cas);
