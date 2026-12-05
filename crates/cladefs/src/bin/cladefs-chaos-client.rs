@@ -618,6 +618,11 @@ mod linux_main {
         })
     }
 
+    /// Whether `err`, a read's on a socket with a timeout, is that timeout.
+    fn is_timeout(err: &std::io::Error) -> bool {
+        matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    }
+
     fn transient_reply(msg: impl Into<String>) -> Value {
         json!({
             "ok": false,
@@ -1986,14 +1991,21 @@ mod linux_main {
             }
             _ => {
                 if phase == "full" {
-                    // Its failure shows in the promotion it prepares, which follows.
-                    let _ = tokio::time::timeout(
+                    let prepared = tokio::time::timeout(
                         Duration::from_millis(1200),
                         client.prepare_ephemeral_promotion(
                             proto::PrepareEphemeralPromotionRequest { tenant, cell, token },
                         ),
                     )
                     .await;
+                    // A fatal refusal fails the step; any other the promotion after answers for,
+                    // preparing what it must itself.
+                    if let Ok(Err(status)) = &prepared {
+                        let reply = classify_tonic_status("PrepareEphemeralPromotion", status);
+                        if reply.get("fatal").and_then(Value::as_bool) == Some(true) {
+                            return reply;
+                        }
+                    }
                 }
                 if req_bool(req, "close_first", true) {
                     // Whether it was open: closed now either way; no error.
@@ -4808,21 +4820,28 @@ mod linux_main {
         });
 
         let mut uffd_results = Vec::with_capacity(uffd_handles.len());
+        let mut uffd_panic = None;
         for h in uffd_handles {
-            if let Ok(pair) = h.await {
-                uffd_results.push(pair);
+            match h.await {
+                Ok(pair) => uffd_results.push(pair),
+                // Its panic fails the burst, after any fatal answer (below).
+                Err(err) => uffd_panic = Some(transient_reply(format!("uffd child task: {err}"))),
             }
         }
         let mut eager_results = Vec::with_capacity(eager_handles.len());
         for h in eager_handles {
-            if let Ok(res) = h.await {
-                eager_results.push(res);
-            }
+            eager_results.push(match h.await {
+                Ok(res) => res,
+                // Its panic answered as a failed reply, naming it, as the uffd children's are.
+                Err(err) => transient_reply(format!("eager child task: {err}")),
+            });
         }
-        let (shrinks_done, shrink_fatal) = match shrink_handle.await {
-            Ok(outcome) => outcome,
-            // Its panic fails the burst, as a child's join does, after the cleanup below.
-            Err(err) => (0, Some(transient_reply(format!("MultiVmBurst shrink task: {err}")))),
+        let (shrinks_done, shrink_fatal, shrink_panic) = match shrink_handle.await {
+            Ok((done, fatal)) => (done, fatal, None),
+            // Its panic fails the burst, after any fatal answer of the VMs' (below).
+            Err(err) => {
+                (0, None, Some(transient_reply(format!("MultiVmBurst shrink task: {err}"))))
+            }
         };
 
         // Clean up temp sockets right away; keep temp cells until post-burst reopen checks finish.
@@ -4831,8 +4850,14 @@ mod linux_main {
             let _ = std::fs::remove_file(sock);
         }
 
-        // Propagate any fatal error from children or ShrinkMemory immediately.
-        if let Some(f) = shrink_fatal {
+        // Propagate any fatal answer, ShrinkMemory's or a VM's, immediately; then a task's panic.
+        let is_fatal = |res: &&Value| res.get("fatal").and_then(Value::as_bool) == Some(true);
+        let failed = shrink_fatal
+            .or_else(|| eager_results.iter().find(is_fatal).cloned())
+            .or_else(|| uffd_results.iter().map(|(_, res)| res).find(is_fatal).cloned())
+            .or(uffd_panic)
+            .or(shrink_panic);
+        if let Some(failed) = failed {
             for &(t, c) in &temp_cells {
                 // Cleanup, best effort: a temporary cell left is swept with its host.
                 let _ = tokio::time::timeout(
@@ -4841,33 +4866,7 @@ mod linux_main {
                 )
                 .await;
             }
-            return f;
-        }
-        for res in &eager_results {
-            if res.get("fatal").and_then(Value::as_bool) == Some(true) {
-                for &(t, c) in &temp_cells {
-                    // Cleanup, best effort: a temporary cell left is swept with its host.
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(400),
-                        control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
-                    )
-                    .await;
-                }
-                return res.clone();
-            }
-        }
-        for (_, res) in &uffd_results {
-            if res.get("fatal").and_then(Value::as_bool) == Some(true) {
-                for &(t, c) in &temp_cells {
-                    // Cleanup, best effort: a temporary cell left is swept with its host.
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(400),
-                        control.delete_cell(proto::DeleteCellRequest { tenant: t, cell: c }),
-                    )
-                    .await;
-                }
-                return res.clone();
-            }
+            return failed;
         }
 
         let mut disconnects = 0u64;
@@ -5442,7 +5441,9 @@ mod linux_main {
                     let _ = s1.write_all(&bad_hdr);
                     let mut probe_buf = [0u8; 16];
                     match s1.read(&mut probe_buf) {
-                        // Closed or broken: the daemon refused the out-of-bounds request, as it
+                        // No answer within its timeout: inconclusive, not counted as closed.
+                        Err(err) if is_timeout(&err) => {}
+                        // Closed or reset: the daemon refused the out-of-bounds request, as it
                         // should.
                         Ok(0) | Err(_) => bounds_closed = true,
                         Ok(n) => {
@@ -5480,10 +5481,13 @@ mod linux_main {
                             && fdisk_send(&mut s3, 3, &info_req, 48 + 8).is_ok()
                             && matches!(fdisk_recv(&mut s3), Ok((_, ref b, 0)) if b.len() == 48)
                         {
-                            superseded = true;
                             let mut eof_buf = [0u8; 16];
-                            // Superseded: refused either way; the next stream is the check.
-                            let _ = s2.read(&mut eof_buf);
+                            // Superseded only if the old stream was closed or reset; an answer,
+                            // or none within its timeout, leaves it unconfirmed.
+                            superseded = match s2.read(&mut eof_buf) {
+                                Ok(n) => n == 0,
+                                Err(err) => !is_timeout(&err),
+                            };
                             drop(s2);
 
                             // 3. Shrink client SO_RCVBUF and pipeline INFO requests with large

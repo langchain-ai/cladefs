@@ -1670,6 +1670,7 @@ mod linux_main {
         check_ok(doc4_recv(&mut s)?.2, "THAW")?;
         let resv = doc4_req(doc4::VIRTIO_EXTENT_T_RESERVE, 0, 704, &65536u64.to_le_bytes(), &[]);
         doc4_send(&mut s, 704, &resv, 8)?;
+        // Its answer drained: granted or refused (a full disk refuses), either is right here.
         let _ = doc4_recv(&mut s)?;
         let stats_ok =
             doc4_req(doc4::VIRTIO_EXTENT_T_STATS, 0, 705, &1u64.to_le_bytes(), b"seals 1\n");
@@ -2688,15 +2689,15 @@ mod linux_main {
         }
         let mut body = Vec::new();
         if chunked {
+            // A body cut short or framed wrong is no request: never one stored half.
+            let framing = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
             loop {
                 let mut sz_line = String::new();
                 if reader.read_line(&mut sz_line)? == 0 {
-                    break;
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 let hex = sz_line.trim().split(';').next().unwrap_or("");
-                let Ok(len) = usize::from_str_radix(hex, 16) else {
-                    break;
-                };
+                let len = usize::from_str_radix(hex, 16).map_err(|_| framing("chunk size"))?;
                 if len == 0 {
                     loop {
                         let mut trailer = String::new();
@@ -2714,9 +2715,10 @@ mod linux_main {
                 body.resize(start + len, 0);
                 reader.read_exact(&mut body[start..])?;
                 let mut crlf = [0u8; 2];
-                // A chunk's CRLF cut short: the next chunk's size line fails to parse and ends the
-                // connection.
-                let _ = reader.read_exact(&mut crlf);
+                reader.read_exact(&mut crlf)?;
+                if &crlf != b"\r\n" {
+                    return Err(framing("chunk delimiter"));
+                }
             }
         } else if content_len > 0 {
             body.resize(content_len, 0);
@@ -3082,9 +3084,13 @@ mod linux_main {
     }
 
     fn find_daemon_panic_line() -> Option<String> {
-        let Ok(text) = std::fs::read_to_string(DAEMON_LOG_PATH) else {
+        // Not there yet (no daemon started), or unreadable for now: none this time; asked again at
+        // the next health check, and the host audit at the end fails on a log it can't read.
+        // Read lossily: a byte not UTF-8 (a line torn by a crash) must not hide a panic after it.
+        let Ok(bytes) = std::fs::read(DAEMON_LOG_PATH) else {
             return None;
         };
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
             if line.contains("panicked at")
                 || line.contains("BUGGIFY VIOLATION")
@@ -3361,15 +3367,19 @@ mod linux_main {
                 let rc = rc_s.parse::<i32>().unwrap_or(1);
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
                 let mut buf = vec![0u8; len];
-                // Its output cut short: for diagnostics alone; the verdict is read already.
-                let _ = reader.read_exact(&mut buf);
+                // Its output is evidence (COMMIT_ACK records, cell IDs): cut short, the reply is
+                // as good as none.
+                if reader.read_exact(&mut buf).is_err() {
+                    return AgentReply::Unreachable;
+                }
                 AgentReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned())
             }
             ["TIMEOUT", len_s] => {
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
-                let mut buf = vec![0u8; len];
-                // Its output cut short: for diagnostics alone; the verdict is read already.
-                let _ = reader.read_exact(&mut buf);
+                let mut buf = Vec::with_capacity(len);
+                // Cut short, what came is all it says, never padded: an ack it lost (or cut to
+                // fewer digits) only lowers what the oracle expects of a command that timed out.
+                let _ = (&mut reader).take(len as u64).read_to_end(&mut buf);
                 AgentReply::Timeout(String::from_utf8_lossy(&buf).into_owned())
             }
             _ => AgentReply::Unreachable,

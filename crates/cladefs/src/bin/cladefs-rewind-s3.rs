@@ -155,13 +155,16 @@ mod imp {
             fs::create_dir_all(&tmp_dir)
                 .with_context(|| format!("creating {}", tmp_dir.display()))?;
             // Clean up any temp files left behind by a hard crash.
-            if let Ok(entries) = fs::read_dir(&tmp_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        fs::remove_file(&path)
-                            .with_context(|| format!("removing {}", path.display()))?;
-                    }
+            let entries =
+                fs::read_dir(&tmp_dir).with_context(|| format!("listing {}", tmp_dir.display()))?;
+            for entry in entries {
+                let entry = entry.with_context(|| format!("listing {}", tmp_dir.display()))?;
+                let path = entry.path();
+                let kind =
+                    entry.file_type().with_context(|| format!("statting {}", path.display()))?;
+                if kind.is_file() {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("removing {}", path.display()))?;
                 }
             }
             sync_dir(&tmp_dir).with_context(|| format!("syncing {}", tmp_dir.display()))?;
@@ -284,7 +287,7 @@ mod imp {
     }
 
     /// The answer to a DELETE whose files `remove_durably` removed, or failed to: an error
-    /// (500), the object perhaps still there after a crash, as S3 may after one.
+    /// (500), the objects kept in the index for a retry to remove, as S3 may keep them after one.
     fn removed_durably(
         removed: std::result::Result<io::Result<()>, tokio::task::JoinError>,
         what: &str,
@@ -1828,14 +1831,17 @@ mod imp {
             }
         }
 
-        if let Some(removed) = bstate.objects.remove(key) {
+        // Out of the index only once off the disk for good: a DELETE that failed leaves it there,
+        // for its retry to remove again.
+        if let Some(existing) = bstate.objects.get(key) {
             let bucket_dir = bstate.dir.clone();
-            let paths = [removed.file_path];
+            let paths = [existing.file_path.clone()];
             let removed =
                 tokio::task::spawn_blocking(move || remove_durably(&paths, &bucket_dir)).await;
             if let Some(failed) = removed_durably(removed, &format!("{bucket}/{key}")) {
                 return failed;
             }
+            bstate.objects.remove(key);
         }
 
         HttpResponse::empty(204)
@@ -1867,14 +1873,16 @@ mod imp {
         let mut paths_to_remove = Vec::new();
         let mut deleted_xml = String::new();
         for key in &keys_to_delete {
-            if let Some(removed) = bstate.objects.remove(key.as_str()) {
-                paths_to_remove.push(removed.file_path);
+            if let Some(existing) = bstate.objects.get(key.as_str()) {
+                paths_to_remove.push(existing.file_path.clone());
             }
             deleted_xml.push_str("<Deleted><Key>");
             deleted_xml.push_str(&xml_escape(key));
             deleted_xml.push_str("</Key></Deleted>");
         }
         let bucket_dir = bstate.dir.clone();
+        // Out of the index only once all are off the disk for good: a failure leaves every one
+        // there, for the retry to remove again.
         if !paths_to_remove.is_empty() {
             let removed =
                 tokio::task::spawn_blocking(move || remove_durably(&paths_to_remove, &bucket_dir))
@@ -1882,6 +1890,9 @@ mod imp {
             if let Some(failed) = removed_durably(removed, &format!("objects of {bucket}")) {
                 return failed;
             }
+        }
+        for key in &keys_to_delete {
+            bstate.objects.remove(key.as_str());
         }
         drop(store);
 

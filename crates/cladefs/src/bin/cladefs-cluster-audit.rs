@@ -142,11 +142,15 @@ mod imp {
         Ok(out)
     }
 
-    fn find_panic_line(log_path: &Path) -> Option<String> {
+    /// The first line of the daemon's log at `log_path` that says it panicked or found
+    /// corruption; none if no line does, or if there is no log and `ran`, whether a daemon ran
+    /// here by its pid file, says none did. A log unreadable, or missing for a daemon that ran,
+    /// fails the audit.
+    fn find_panic_line(log_path: &Path, ran: bool) -> Option<String> {
         let bytes = match fs::read(log_path) {
             Ok(bytes) => bytes,
-            // No log: no daemon ran here, and none logged a panic.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            // No log and no daemon ran here: none logged a panic.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !ran => return None,
             Err(err) => audit_fail(
                 "cladefsd_log_unreadable",
                 "DAEMON_LOG_UNREADABLE",
@@ -179,8 +183,8 @@ mod imp {
         None
     }
 
-    fn check_daemon_log(log_path: &Path, phase: &str) {
-        if let Some(line) = find_panic_line(log_path) {
+    fn check_daemon_log(log_path: &Path, phase: &str, ran: bool) {
+        if let Some(line) = find_panic_line(log_path, ran) {
             audit_fail(
                 "cladefsd_panic",
                 "DAEMON_PANIC_CORRUPT",
@@ -223,11 +227,11 @@ mod imp {
     /// Returns whether `/proc/<pid>/status` shows `SIGTERM` (signal 15, bit 14) blocked in
     /// `SigBlk`, or `None` if the status file cannot be read.
     fn proc_blocks_sigterm(pid: i32) -> Option<bool> {
-        // Unreadable (the process gone): none, which the wait for its handlers takes as ready.
+        // Unreadable (the process gone, or procfs failing): none; the caller decides.
         let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         for line in status.lines() {
             if let Some(hex) = line.strip_prefix("SigBlk:") {
-                // Not hex: none, as for an unreadable status.
+                // Not hex: none, as for an unreadable status; the caller decides.
                 let mask = u64::from_str_radix(hex.trim(), 16).ok()?;
                 return Some((mask & (1u64 << (libc::SIGTERM - 1))) != 0);
             }
@@ -478,11 +482,11 @@ mod imp {
     fn cmd_host(args: &[String]) -> Result<()> {
         let cfg = parse_host_args(args)?;
 
-        // Check 1: No panics / BUGGIFY violations / assertion failures / fatal signals in log.
-        check_daemon_log(&cfg.log_file, "pre-drain");
-
         // Read daemon PID (with brief grace in case host loop is mid-restart).
         let pid = read_pid_with_grace(&cfg.pid_file, Duration::from_millis(500));
+
+        // Check 1: No panics / BUGGIFY violations / assertion failures / fatal signals in log.
+        check_daemon_log(&cfg.log_file, "pre-drain", pid.is_some());
 
         // Check 2: File descriptor leak check.
         let mut observed_fds: Option<usize> = None;
@@ -512,8 +516,9 @@ mod imp {
             // for the kernel `fork`->`execve`->`main()` path to install its `SIGTERM` block
             // (`SigBlk` bit 14) so we don't kill it before `main()` starts.
             let ready_deadline = Instant::now() + Duration::from_millis(500);
+            // A status unreadable while it lives is no sign of readiness: waited on to the deadline.
             while proc_is_alive(p)
-                && !proc_blocks_sigterm(p).unwrap_or(true)
+                && !proc_blocks_sigterm(p).unwrap_or(false)
                 && Instant::now() < ready_deadline
             {
                 std::thread::sleep(Duration::from_millis(10));
@@ -568,7 +573,7 @@ mod imp {
         audit_ephemeral_dir(&cfg.data_root.join("ephemeral"), &mut stats);
 
         // Re-scan daemon log after SIGTERM drain to catch drop-time panics (e.g. `OpenCell::drop`).
-        check_daemon_log(&cfg.log_file, "post-drain");
+        check_daemon_log(&cfg.log_file, "post-drain", pid.is_some());
 
         println!(
             "HOST_AUDIT_OK pid={} fds={} drained_ms={} cells={} eph_files={} \

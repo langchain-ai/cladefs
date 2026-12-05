@@ -1676,6 +1676,18 @@ mod imp {
     // reclaim + disconnect/drain stress mode (board 15725, 15734).
     // -------------------------------------------------------------------------
 
+    /// Fails the run as `report_uffd_corrupt` does if `status`, `call`'s answer, says data was
+    /// lost or corrupt; a refusal under faults it leaves to its caller.
+    fn report_if_data_lost(call: &str, status: &tonic::Status) {
+        let message = status.message().to_ascii_uppercase();
+        if status.code() == tonic::Code::DataLoss
+            || message.contains("CORRUPT")
+            || message.contains("DATA_LOSS")
+        {
+            report_uffd_corrupt(&format!("{call}: {status}"));
+        }
+    }
+
     fn report_uffd_corrupt(msg: &str) -> ! {
         bucket_cell::buggify::always_fail("uffd_vq_corrupt", msg);
         eprintln!("UFFD_CORRUPT {msg}");
@@ -2266,8 +2278,17 @@ mod imp {
                             let _ = cq_tx.send(msg);
                         }
                         Ok((ToVmm::Ready, _)) => {}
-                        // The socket closed: the daemon gone, which `gone` tells the session.
-                        Err(_) => {
+                        // A frame this build can't read is the daemon's bug, never a drain.
+                        Err(
+                            err
+                            @ (protocol::FrameError::Size(_) | protocol::FrameError::Message(_)),
+                        ) => {
+                            report_uffd_corrupt(&format!(
+                                "ServeMemory sent an unreadable frame: {err}"
+                            ));
+                        }
+                        // The daemon or its socket gone: `gone` tells the session.
+                        Err(protocol::FrameError::Gone | protocol::FrameError::Io(_)) => {
                             gone_r.store(true, std::sync::atomic::Ordering::Release);
                             stop_r.store(true, std::sync::atomic::Ordering::Release);
                             vmm_reader.close_uffd();
@@ -3286,8 +3307,7 @@ mod imp {
                         let Ok(mut daemon) = control::connect(&control_sock_c).await else {
                             return false;
                         };
-                        // Its failure shows in the promotion it prepares, which follows.
-                        let _ = tokio::time::timeout(
+                        let prepared = tokio::time::timeout(
                             Duration::from_secs(2),
                             daemon.prepare_ephemeral_promotion(
                                 proto::PrepareEphemeralPromotionRequest {
@@ -3298,18 +3318,24 @@ mod imp {
                             ),
                         )
                         .await;
-                        matches!(
-                            tokio::time::timeout(
-                                Duration::from_secs(3),
-                                daemon.promote_ephemeral_cell(proto::PromoteEphemeralCellRequest {
-                                    tenant: mem_cell.tenant,
-                                    cell: mem_cell.id,
-                                    token: 0,
-                                },),
-                            )
-                            .await,
-                            Ok(Ok(_))
+                        // Data lost fails the run; any other refusal the promotion after answers
+                        // for, preparing what it must itself.
+                        if let Ok(Err(status)) = &prepared {
+                            report_if_data_lost("PrepareEphemeralPromotion", status);
+                        }
+                        let promoted = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            daemon.promote_ephemeral_cell(proto::PromoteEphemeralCellRequest {
+                                tenant: mem_cell.tenant,
+                                cell: mem_cell.id,
+                                token: 0,
+                            }),
                         )
+                        .await;
+                        if let Ok(Err(status)) = &promoted {
+                            report_if_data_lost("PromoteEphemeralCell", status);
+                        }
+                        matches!(promoted, Ok(Ok(_)))
                     });
                     if ok {
                         promoted = true;

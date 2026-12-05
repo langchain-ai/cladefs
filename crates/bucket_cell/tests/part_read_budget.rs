@@ -24,8 +24,10 @@ use storage_device::ExtentId;
 
 struct CountingAlloc;
 
-// Relaxed in the allocator: the counting thread's own stores and loads around it are SeqCst, and
-// it counts its own allocations.
+// Relaxed in the allocator: a count, no synchronizer. Every thread's allocations count while
+// COUNTING is set; the measuring thread's SeqCst store that opens the window, and its SeqCst
+// load of the total once the window is closed, order it on that thread. Other threads' allocations
+// inside the window count too: the total bounds the measured closure's own from above.
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 

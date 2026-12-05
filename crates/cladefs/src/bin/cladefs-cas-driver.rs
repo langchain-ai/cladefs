@@ -2111,14 +2111,24 @@ mod linux_main {
             return;
         }
         metrics.corrupt_injects_ok.fetch_add(1, Ordering::Relaxed);
-        // Clear RAM cache so subsequent reads MUST touch the corrupted `.up` pack on disk.
-        if let Ok(mut ctrl) = hosts[host_idx].control_client().await {
-            // Not shrunk: the reads below find good bytes from memory instead, still checked.
-            let _ = tokio::time::timeout(
-                Duration::from_millis(800),
-                ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
-            )
-            .await;
+        // Clear RAM cache so subsequent reads MUST touch the corrupted `.up` pack on disk. Not
+        // cleared, the reads would find the bytes in memory and exercise no recovery: the probe is
+        // inconclusive, counted transient, and ends.
+        let shrunk = match hosts[host_idx].control_client().await {
+            Ok(mut ctrl) => matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(800),
+                    ctrl.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }),
+                )
+                .await,
+                Ok(Ok(_))
+            ),
+            // No control channel: not shrunk, as above.
+            Err(_) => false,
+        };
+        if !shrunk {
+            metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let sample: Vec<usize> = {
             let guard = oracle.lock().unwrap();
