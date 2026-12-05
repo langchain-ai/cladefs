@@ -191,7 +191,8 @@ proptest! {
         let adds_up = u64::from(entries).checked_mul(ENTRY)
             .and_then(|len| len.checked_add(TRAILER))
             .and_then(|len| len.checked_add(toc_offset)) == Some(size)
-            && u64::from(entries) <= MAX_ENTRIES;
+            && u64::from(entries) <= MAX_ENTRIES
+            && size <= MAX_PACK;
         let len = Table::suffix_len(&suffix, size);
         prop_assert_eq!(len.is_ok(), adds_up);
         let decoded = Table::decode(&suffix, size);
@@ -352,4 +353,47 @@ fn scans_read_a_record_at_a_time() {
     assert!(largest <= biggest.max(HEADER as usize), "{largest}");
     // A reader's error is returned, not taken for a torn record.
     assert_eq!(scan_with(size, |_, _| Err::<Vec<u8>, _>("failing")), Err("failing"));
+}
+
+/// Review 509 finding 3227: records are scanned no further than leaves room for their table
+/// within the largest pack, however long the file; and a table of a pack larger than that is
+/// refused, whatever it says.
+#[test]
+fn scans_and_tables_stay_within_the_largest_pack() {
+    let blob = noise(3, MAX_BLOB as usize);
+    let record =
+        Record { sha: [7; SHA_LEN], raw_len: MAX_BLOB, encoding: Encoding::Raw, stored: blob };
+    let record = record.encode();
+    let len = record.len() as u64;
+    // Records one after another, as far as the file goes.
+    let read = |at: u64, want: usize| -> Result<Vec<u8>, ()> {
+        let within = (at % len) as usize;
+        Ok(record[within..(within + want).min(record.len())].to_vec())
+    };
+    let (entries, end) = scan_with(2 * MAX_PACK, read).unwrap();
+    let count = entries.len() as u64;
+    assert_eq!(count, (MAX_PACK - TRAILER) / (len + ENTRY));
+    assert_eq!(end, count * len);
+    assert!(end + count * ENTRY + TRAILER <= MAX_PACK);
+    let size = MAX_PACK + TRAILER;
+    let suffix = trailer(MAX_PACK, 0, crc(&[]), VERSION);
+    assert!(Table::suffix_len(&suffix, size).is_err());
+    assert!(Table::decode(&suffix, size).is_err());
+}
+
+/// Review 509 finding 3234: a table whose entries overlap, or go back, is refused, as a pack's
+/// and as a manifest lists it: what their stored bytes take together is no more than their pack's.
+#[test]
+fn tables_of_overlapping_entries_are_refused() {
+    let (pack, table, end) = pack_of(&blobs());
+    let records = &pack[..end as usize];
+    let (noisy, compressible) = (table.entries[3], table.entries[2]);
+    for entries in [vec![noisy, noisy], vec![noisy, compressible]] {
+        let mut bytes = records.to_vec();
+        bytes.extend_from_slice(&Table { entries: entries.clone() }.encode(end));
+        assert!(Table::decode(&bytes, bytes.len() as u64).is_err(), "{entries:?}");
+        let key = "_cas/packs/20261204/0123456789abcdef0123456789abcdef.pack";
+        let listed = Listed { key: key.into(), table: Table { entries } };
+        assert!(decode_manifest(&encode_manifest(&[listed]), "_cas/packs/").is_err());
+    }
 }

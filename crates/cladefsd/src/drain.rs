@@ -94,6 +94,9 @@ pub struct Left {
     pub undetached: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
+    /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
+    /// the bucket (board 15894, review 509 finding 3219).
+    pub cas: bool,
 }
 
 impl std::fmt::Display for Left {
@@ -109,6 +112,7 @@ impl std::fmt::Display for Left {
             mounted,
             undetached,
             uploaders,
+            cas,
         } = self;
         write!(
             f,
@@ -129,6 +133,9 @@ impl std::fmt::Display for Left {
         }
         if *undetached > 0 {
             write!(f, ", and {undetached} mounted disks let go of undetached")?;
+        }
+        if *cas {
+            write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -157,6 +164,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     crate::mounted::stop_reads(daemon);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
+    let mut cas_failed = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
             daemon.accepting_work.done().await;
@@ -167,8 +175,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.peer_transport.done().await;
             // cladefs: every blob its CAS was given in the bucket, and every action result whose
             // outputs are (board 15894): no call puts more now.
+            // Its failure the drain's, the rest drained all the same (review 509 finding 3219).
             if let Some(cas) = crate::cas::on(daemon) {
-                cas.drain().await;
+                cas_failed = cas.drain().await.is_err();
             }
             crate::promote::stop_all(daemon).await;
             // cladefs: before the versions kept open, which mounted disks pin (board 15893).
@@ -182,7 +191,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     };
     let drained = drained.await;
     match drained {
-        Ok((true, 0)) if !health => Ok(()),
+        Ok((true, 0)) if !health && !cas_failed => Ok(()),
         _ => Err(Left {
             health,
             accepting: daemon.accepting_work.count(),
@@ -194,6 +203,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             mounted: crate::mounted::count(daemon),
             undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
+            cas: cas_failed,
         }),
     }
 }
