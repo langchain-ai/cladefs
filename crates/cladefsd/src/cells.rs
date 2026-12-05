@@ -790,6 +790,37 @@ pub(super) async fn ensure_capacity(
     Ok(())
 }
 
+/// Read-only analogue of [`ensure_capacity`]: rejects shrinking (`EINVAL`) and any requested
+/// growth past the persisted logical disk size (or quota for uninitialized/non-disk cells) with
+/// `EROFS` without mutating cell metadata or `BlockDevice` headers (review 593 #3776, review 601
+/// #3806).
+async fn check_capacity_readonly(
+    open_cell: &Arc<OpenCell>,
+    capacity: u64,
+    source_capacity: u64,
+) -> Result<(), Errno> {
+    let cell_cap = open_cell.info()?.capacity;
+    if open_cell.kind() == Some(Kind::Disk) {
+        let disk_size = read_disk_image_size(open_cell).await?;
+        if disk_size > 0 {
+            if capacity < disk_size {
+                return Err(Errno::EINVAL);
+            }
+            if capacity == disk_size || capacity == source_capacity {
+                return Ok(());
+            }
+            return Err(Errno::EROFS);
+        }
+    }
+    if capacity < source_capacity || capacity < cell_cap {
+        return Err(Errno::EINVAL);
+    }
+    if capacity > source_capacity || capacity > cell_cap {
+        return Err(Errno::EROFS);
+    }
+    Ok(())
+}
+
 /// Holder-bound bucket + local deletion for a freshly forked cell whose post-fork setup (such as
 /// `OPEN_FORK` capacity growth) failed while the caller already holds `path` (review 421 #2620,
 /// review 423 #2630, review 425 #2631, review 446 #2817).
@@ -2560,10 +2591,7 @@ pub(super) async fn at_version(
     }
     if capacity > 0 {
         if read_only {
-            let current = open_cell.info()?.capacity;
-            if capacity > current {
-                return Err(Errno::EROFS);
-            }
+            check_capacity_readonly(open_cell, capacity, source_capacity).await?;
         } else {
             ensure_capacity(open_cell, capacity, source_capacity).await?;
         }

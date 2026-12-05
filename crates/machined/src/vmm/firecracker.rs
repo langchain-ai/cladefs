@@ -1452,9 +1452,20 @@ impl Vm {
             }));
         }
 
+        // Require explicit caller-authorized `root` on multi-disk snapshots (legacy root-only
+        // snapshots keep backward-compatible implicit root from metadata; review 601 #3808).
         let root_cell = match &restore.root {
             Some(c) => libcladefs::CellId { tenant: c.tenant, id: c.cell },
-            None => libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell },
+            None if meta.extra_disks.is_empty() => {
+                libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell }
+            }
+            None => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(Status::invalid_argument(
+                    "RestoreMachine must specify root when restoring a multi-disk snapshot",
+                ));
+            }
         };
 
         let (resolved_extras, req_extra_dax) =
@@ -2209,7 +2220,7 @@ fn resolve_restore_extra_disks(
     let mut resolved = Vec::with_capacity(meta_extras.len());
     let mut req_dax: HashMap<String, u64> = HashMap::new();
 
-    for meta_disk in meta_extras {
+    for (idx, meta_disk) in meta_extras.iter().enumerate() {
         checks::disk_tag(&meta_disk.tag).map_err(|e| {
             Status::failed_precondition(format!("snapshot metadata invalid extra disk tag: {e}"))
         })?;
@@ -2219,6 +2230,14 @@ fn resolve_restore_extra_disks(
             return Err(Status::failed_precondition(format!(
                 "snapshot metadata extra disk {:?} has invalid Firecracker device id {fc_id:?}",
                 meta_disk.tag
+            )));
+        }
+        if fc_id.starts_with("extra_") && fc_id != extra_fc_id(idx) {
+            return Err(Status::failed_precondition(format!(
+                "snapshot metadata extra disk {:?} ordinal id {fc_id:?} does not match position \
+                 {idx} (expected {:?})",
+                meta_disk.tag,
+                extra_fc_id(idx)
             )));
         }
         if !seen_tags.insert(meta_disk.tag.as_str()) {
@@ -2431,9 +2450,11 @@ fn validate_restored_vm_config(
         ))
     })?;
 
-    // Require `cladefs` to match the exact expected set `[root, ...extra_disks]` in managed
-    // `F_DISK` mode with matching guest-visible tags and pointing at this VM's cell-scoped
-    // `cladefsd` socket (never raw extent devices or unscoped sockets; review 593 #3786).
+    // Require `cladefs` to match the exact expected attachment order `[root, ...extra_disks]` in
+    // managed `F_DISK` mode with `Writeback` flush durability, matching guest-visible tags, and
+    // pointing at this VM's cell-scoped `cladefsd` socket (never raw extent devices, `Unsafe`
+    // cache mode, reordered PCI slots, or unscoped sockets; review 593 #3786, review 601 #3809,
+    // #3810).
     let cladefs_devs = vm_cfg
         .get("cladefs")
         .and_then(Value::as_array)
@@ -2445,8 +2466,8 @@ fn validate_restored_vm_config(
             expected_ids.len()
         )));
     }
-    let mut live_by_id: std::collections::HashMap<&str, (proto::Cell, &str)> =
-        std::collections::HashMap::with_capacity(cladefs_devs.len());
+    let mut live_ordered: Vec<(&str, proto::Cell, &str)> = Vec::with_capacity(cladefs_devs.len());
+    let mut seen_live_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for dev in cladefs_devs {
         let id = dev.get("id").and_then(Value::as_str).ok_or_else(|| {
             Status::failed_precondition("restored snapshot cladefs device missing string id")
@@ -2455,6 +2476,15 @@ fn validate_restored_vm_config(
             return Err(Status::failed_precondition(format!(
                 "restored cladefs device {id:?} is not a managed F_DISK device (disk=true required)"
             )));
+        }
+        match dev.get("cache_type") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s == "Writeback" => {}
+            Some(other) => {
+                return Err(Status::failed_precondition(format!(
+                    "restored cladefs device {id:?} cache_type {other}: machined requires Writeback"
+                )));
+            }
         }
         let tag = dev.get("tag").and_then(Value::as_str).ok_or_else(|| {
             Status::failed_precondition(format!(
@@ -2476,22 +2506,21 @@ fn validate_restored_vm_config(
                 "unexpected Firecracker cladefs {id:?} path_on_host {cell_path:?}: {e}"
             ))
         })?;
-        if live_by_id
-            .insert(id, (proto::Cell { tenant: parsed.tenant, cell: parsed.id }, tag))
-            .is_some()
-        {
+        if !seen_live_ids.insert(id) {
             return Err(Status::failed_precondition(format!(
                 "restored snapshot contains duplicate cladefs device {id:?}"
             )));
         }
+        live_ordered.push((id, proto::Cell { tenant: parsed.tenant, cell: parsed.id }, tag));
     }
 
-    let (live_root, live_root_tag) = live_by_id.remove(checks::ROOT_TAG).ok_or_else(|| {
-        Status::failed_precondition(format!(
-            "restored snapshot missing cladefs device {:?}",
+    let (root_id, live_root, live_root_tag) = live_ordered[0];
+    if root_id != checks::ROOT_TAG {
+        return Err(Status::failed_precondition(format!(
+            "restored snapshot first cladefs device is {root_id:?}; expected {:?}",
             checks::ROOT_TAG
-        ))
-    })?;
+        )));
+    }
     if live_root_tag != checks::ROOT_TAG {
         return Err(Status::failed_precondition(format!(
             "restored cladefs root device tag {live_root_tag:?} does not match {:?}",
@@ -2506,13 +2535,17 @@ fn validate_restored_vm_config(
     }
 
     let mut restored_extras = Vec::with_capacity(expected_extras.len());
-    for expected in expected_extras {
-        let (live, live_tag) = live_by_id.remove(expected.fc_id.as_str()).ok_or_else(|| {
-            Status::failed_precondition(format!(
-                "restored snapshot missing cladefs device {:?} (tag {:?})",
-                expected.fc_id, expected.tag
-            ))
-        })?;
+    for (idx, expected) in expected_extras.iter().enumerate() {
+        let (live_id, live, live_tag) = live_ordered[1 + idx];
+        if live_id != expected.fc_id {
+            return Err(Status::failed_precondition(format!(
+                "restored snapshot cladefs device at slot {} has id {live_id:?}; expected {:?} \
+                 (tag {:?})",
+                1 + idx,
+                expected.fc_id,
+                expected.tag
+            )));
+        }
         if live_tag != expected.tag {
             return Err(Status::failed_precondition(format!(
                 "restored cladefs device {:?} tag {live_tag:?} does not match expected {:?}",
@@ -2546,11 +2579,6 @@ fn validate_restored_vm_config(
             read_only: expected.read_only,
             dax_window_bytes: dax_bytes,
         });
-    }
-    if let Some((unexpected, _)) = live_by_id.into_iter().next() {
-        return Err(Status::failed_precondition(format!(
-            "restored snapshot contains unauthorized cladefs device {unexpected:?}"
-        )));
     }
 
     let vcpus = vm_cfg
@@ -3316,6 +3344,58 @@ mod tests {
             Code::FailedPrecondition
         );
 
+        // Weaker flush policy (`cache_type: "Unsafe"`) is refused (#3810); explicit `"Writeback"`
+        // succeeds.
+        let mut unsafe_cache = multi.clone();
+        unsafe_cache["cladefs"][1]["cache_type"] = json!("Unsafe");
+        assert_eq!(
+            validate_restored_vm_config(
+                &unsafe_cache,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
+        let mut explicit_wb = multi.clone();
+        explicit_wb["cladefs"][0]["cache_type"] = json!("Writeback");
+        explicit_wb["cladefs"][1]["cache_type"] = json!("Writeback");
+        assert!(
+            validate_restored_vm_config(
+                &explicit_wb,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .is_ok()
+        );
+
+        // Swapped PCI device attachment order in `/vm/config` is refused (#3809).
+        let mut swapped = multi.clone();
+        swapped["cladefs"].as_array_mut().unwrap().swap(1, 2);
+        assert_eq!(
+            validate_restored_vm_config(
+                &swapped,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
+
         let wrong_dax = std::collections::HashMap::from([("repo-main.1".to_owned(), 2048 << 20)]);
         assert_eq!(
             validate_restored_vm_config(
@@ -3411,6 +3491,13 @@ mod tests {
             ]
         );
         assert_eq!(dax.get("cache"), Some(&(64 << 20)));
+
+        // Reordered ordinal IDs in sidecar metadata are rejected (#3809).
+        let swapped_meta = vec![meta[1].clone(), meta[0].clone()];
+        assert_eq!(
+            resolve_restore_extra_disks(root, &swapped_meta, &req).unwrap_err().code(),
+            Code::FailedPrecondition
+        );
 
         // Mismatched read_only (attempting to widen RO to RW or mismatch tampered metadata) fails.
         let mut wrong_ro = req.clone();

@@ -322,25 +322,6 @@ fn make(
     })
 }
 
-fn check_regular_nonblock(label: &str, path: &Path) -> Result<(), Status> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| Status::failed_precondition(format!("{label} {}: {e}", path.display())))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| Status::failed_precondition(format!("{label} {}: {e}", path.display())))?;
-    if !meta.is_file() {
-        return Err(Status::invalid_argument(format!(
-            "{label} {} is not a regular file",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
 fn make_restore(
     start: &wire::Start,
     restore: &wire::Restore,
@@ -352,10 +333,6 @@ fn make_restore(
     let backend_sock =
         checks::optional_host_path("memory_backend_socket", &restore.memory_backend_socket)?;
     checks::vsock_ports(&restore.vsock_listen_ports)?;
-    check_regular_nonblock("snapshot_path", &snapshot_path)?;
-    if let Some(ref mem) = memory_path {
-        check_regular_nonblock("memory_path", mem)?;
-    }
     let snapshot = match (&memory_path, &backend_sock) {
         (Some(mem), None) => Snapshot::open_split(&snapshot_path, mem),
         (None, Some(_)) => Snapshot::open_without_ram(&snapshot_path),

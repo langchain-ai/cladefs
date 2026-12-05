@@ -115,6 +115,26 @@ pub(crate) fn ro_kernel_param(extra_disks: &[proto::ExtraDisk]) -> Option<String
     if tags.is_empty() { None } else { Some(format!("virtio_extent.ro={}", tags.join(","))) }
 }
 
+/// Rejects caller kernel arguments before `--` that try to override `virtio_extent.ro` (or
+/// `virtio-extent.ro`, since Linux matches `-` and `_` identically in module names), while
+/// preserving arbitrary init arguments after `--` (review 601 #3811).
+fn reject_reserved_kernel_args(cmdline: &str) -> Result<(), Status> {
+    for token in cmdline.split_ascii_whitespace() {
+        if token == "--" {
+            break;
+        }
+        let unquoted = token.trim_matches('"');
+        let name = unquoted.split_once('=').map_or(unquoted, |(k, _)| k);
+        if name == "virtio_extent.ro" || name == "virtio-extent.ro" {
+            return Err(invalid(
+                "command_line: virtio_extent.ro is reserved and managed by machined via \
+                 extra_disks[].read_only",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates `RestoreMachineRequest.extra_disks` at the RPC boundary: count, tag format and
 /// uniqueness, non-zero cell IDs, same tenant (when `root` is provided), no duplicate cells, and
 /// aligned optional `dax_window_bytes`.
@@ -668,6 +688,7 @@ mod platform {
                 "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
             )));
         }
+        reject_reserved_kernel_args(&boot.command_line)?;
         let kernel = image(images, "kernel", &boot.kernel)?;
         let initrd = match boot.initramfs.as_str() {
             "" => None,
@@ -851,6 +872,7 @@ mod platform {
                 "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
             )));
         }
+        reject_reserved_kernel_args(&boot.command_line)?;
         let kernel = image(images, "kernel", &boot.kernel)?;
         let initrd = match boot.initramfs.as_str() {
             "" => None,
@@ -974,12 +996,26 @@ mod platform {
         if !boot.command_line.trim().is_empty() {
             parts.push(boot.command_line.clone());
         }
+        let boot_args = parts.join(" ");
+        // Firecracker loads the final command line (plus its own ` virtio_extent.windows=0x...`
+        // suffix, 13 bytes per window in [512 GiB, 1 TiB)) into CMDLINE_MAX_SIZE (2048 bytes,
+        // NUL-terminated; review 601 #3812).
+        const FIRECRACKER_CMDLINE_MAX: usize = 2048;
+        let windows_reserve = " virtio_extent.windows=".len() + (1 + extra_disks.len()) * 13;
+        if boot_args.len().saturating_add(windows_reserve) >= FIRECRACKER_CMDLINE_MAX {
+            return Err(invalid(format!(
+                "effective boot command line ({} bytes + {windows_reserve} bytes reserved for DAX \
+                 windows) exceeds Firecracker's {}-byte limit",
+                boot_args.len(),
+                FIRECRACKER_CMDLINE_MAX - 1
+            )));
+        }
         Ok(Plan {
             vcpus,
             mem_size_mib,
             kernel,
             initrd,
-            boot_args: parts.join(" "),
+            boot_args,
             root,
             root_dax_window_bytes,
             extra_disks,
@@ -1425,9 +1461,44 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "case {idx}: {err}");
         }
 
-        // Combined DAX window budget enforcement.
+        // Caller kernel arguments before `--` cannot override `virtio_extent.ro`, while init
+        // arguments after `--` are preserved (review 601 #3811).
+        for bad_cmdline in [
+            "virtio_extent.ro=",
+            "quiet virtio_extent.ro=other",
+            "virtio-extent.ro=cache",
+            "\"virtio_extent.ro=none\"",
+        ] {
+            let mut bad = base_spec();
+            bad.boot.as_mut().unwrap().command_line = bad_cmdline.into();
+            assert_eq!(
+                plan(&images, &bad).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "cmdline {bad_cmdline:?} must be rejected"
+            );
+        }
+        let mut after_sep = base_spec();
+        after_sep.boot.as_mut().unwrap().command_line =
+            r#"init=/bin/sh -- -c "echo virtio_extent.ro=ok""#.into();
+        assert!(plan(&images, &after_sep).is_ok());
+
+        // Combined DAX window budget and Firecracker command-line budget enforcement.
         #[cfg(target_os = "linux")]
         {
+            let mut long_cmd = base_spec();
+            long_cmd.boot.as_mut().unwrap().command_line = "a".repeat(1900);
+            long_cmd.extra_disks = vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                tag: "cache-with-a-very-long-tag-name-0001".into(),
+                read_only: true,
+                ..Default::default()
+            }];
+            assert_eq!(
+                plan(&images, &long_cmd).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "effective boot_args exceeding Firecracker CMDLINE_MAX_SIZE must fail"
+            );
+
             let over = proto::MachineSpec {
                 root_dax_window_bytes: 300 << 30,
                 extra_disks: vec![proto::ExtraDisk {

@@ -1147,6 +1147,35 @@ done
     .await
     .unwrap();
 
+    // Omitting root on a multi-disk snapshot restore must be rejected (review 601 #3808).
+    let missing_root_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-extra-no-root".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            root: None,
+            extra_disks: vec![
+                proto::ExtraDisk {
+                    cell: Some(repo_proto),
+                    tag: "repo-main.1".into(),
+                    read_only: false,
+                    ..Default::default()
+                },
+                proto::ExtraDisk {
+                    cell: Some(cache_proto),
+                    tag: "cache".into(),
+                    read_only: true,
+                    ..Default::default()
+                },
+            ],
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_root_err.code(), tonic::Code::InvalidArgument);
+
     // Omitting extra_disks, mismatched read_only, or unknown extra disk tag on RestoreMachine
     // must all be rejected (review 593 #3777).
     let missing_err = client

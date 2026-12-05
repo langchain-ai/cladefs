@@ -1050,6 +1050,26 @@ impl std::fmt::Debug for Snapshot {
     }
 }
 
+/// Opens `path` read-only with `O_NONBLOCK` and verifies the open descriptor refers to a regular
+/// file (never a FIFO, socket, or device node) so snapshot/RAM opens cannot block indefinitely on
+/// nonregular paths or suffer check-then-reopen TOCTOU (review 601 #3807).
+fn open_regular_file(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let io = |source| Error::Io { path: path.to_owned(), source };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "snapshot path is not a regular file",
+        )));
+    }
+    Ok(file)
+}
+
 impl Snapshot {
     /// Opens the snapshot at `path` and checks it: its format version, its
     /// state's checksum, and that the file holds all of its RAM. One whose
@@ -1074,7 +1094,7 @@ impl Snapshot {
 
     fn open_parts(path: &Path, ram_path: RamPart<'_>) -> Result<Self> {
         let io = |source| Error::Io { path: path.to_owned(), source };
-        let mut file = File::open(path).map_err(io)?;
+        let mut file = open_regular_file(path)?;
         let mut header = [0u8; HEADER_LEN];
         file.read_exact(&mut header).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -1125,8 +1145,7 @@ impl Snapshot {
         let (ram, ram_path, regions) = match (inline, ram_path) {
             (true, RamPart::Inline) => (file, path, ram_offsets(&machine.layout, ram_offset)?),
             (false, RamPart::File(ram_path)) => {
-                let ram = File::open(ram_path)
-                    .map_err(|source| Error::Io { path: ram_path.to_owned(), source })?;
+                let ram = open_regular_file(ram_path)?;
                 (ram, ram_path, flat_offsets(&machine.layout)?)
             }
             (_, RamPart::Without) => {

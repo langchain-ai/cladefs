@@ -498,7 +498,9 @@ message RestoreMachineRequest {
   // guest RAM (mutually exclusive with `memory_path`).
   string memory_backend_socket = 4;
   // Replacement root cell on this host's cladefsd. Required on macOS whenever the snapshot has
-  // a root extent store device; on Linux, if unset, uses the cell recorded in the snapshot.
+  // a root extent store device, and required on Linux whenever the snapshot has secondary
+  // `extra_disks`; on Linux legacy root-only snapshots, if unset, uses the cell recorded in the
+  // snapshot.
   Cell root = 5;
   // Network egress policy for the restored machine. Required when the snapshotted machine had a
   // network; must be unset otherwise.
