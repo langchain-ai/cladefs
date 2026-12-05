@@ -1829,8 +1829,15 @@ impl Cas {
         }
         let mut missing: Vec<Digest> = missing.into_iter().map(|at| wanted[at]).collect();
         if !missing.is_empty() {
-            let refresh_err = self.refresher.refresh_manifests().await.err();
+            let mut refresh_err = self.refresher.refresh_manifests().await.err();
             {
+                let mut index = self.index.lock().unwrap();
+                missing.retain(|digest| !known(&mut index, digest));
+            }
+            // Match `get()`: discover packs uploaded after `flush_ms` before their host writes a
+            // periodic index manifest when a peer is unreachable or crashed (board 16031).
+            if !missing.is_empty() && refresh_err.is_none() {
+                refresh_err = self.refresher.refresh_packs().await.err();
                 let mut index = self.index.lock().unwrap();
                 missing.retain(|digest| !known(&mut index, digest));
             }

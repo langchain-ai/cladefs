@@ -1201,6 +1201,35 @@ async fn results_in_place_of_others_hold_the_flush() {
     assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
 }
 
+/// Board 16031: `find_missing` (for both `FindMissingBlobs` and `PutActionResult`) discovers a
+/// pack flushed to `_cas/packs/` before its uploader writes an index manifest, even when the
+/// uploading peer is gone / unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_missing_and_put_action_discover_flushed_pack_without_manifest() {
+    let cluster = Cluster::new();
+    let unmanifested = Settings {
+        flush: Duration::from_millis(20),
+        manifest_every: Duration::from_secs(3600),
+        ..settings()
+    };
+    let writer = cluster.node("writer", unmanifested.clone(), false);
+    let reader = cluster.node("reader", unmanifested, false);
+    let blob = noise(7, 2048);
+    writer.put(&[&blob]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.is_empty() {
+        assert!(Instant::now() < deadline, "pack never uploaded to _cas/packs/");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cluster.keys("_cas/index/").await.is_empty());
+    drop(writer);
+    let wanted = [digest(&blob)];
+    assert_eq!(reader.cas.find_missing(&wanted, false).await.unwrap(), Vec::<Digest>::new());
+    assert_eq!(reader.cas.find_missing(&wanted, true).await.unwrap(), Vec::<Digest>::new());
+    let action = format::sha256(b"action-on-unmanifested-pack");
+    reader.cas.put_action(action, b"ok".to_vec(), &wanted).await.unwrap();
+}
+
 /// Review 509 finding 3221: an output's place a read found gone after its result was kept is in
 /// no result written: the result waits, and is given up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
