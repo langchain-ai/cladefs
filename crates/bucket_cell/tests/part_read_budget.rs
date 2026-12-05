@@ -336,6 +336,43 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             steady_cache_max_alloc as f64 / (1024.0 * 1024.0),
         );
 
+        // 3b. Review 505 #3195: multi-part owned `read_local_cached` under the 1-part `PartMemory`
+        // must still recycle its spare unpack buffer between parts rather than retaining all
+        // slices until `to_vec()`.
+        rt.block_on(async {
+            let _ = fetcher.read(ext, loc, 0, PART, Priority::Demand).await.unwrap();
+        });
+        let gets_before = bucket.stats().requests(Request::GetRange);
+        let crc_before = extent_frame::crc_checks();
+        let start_off = (WARMUP as u64) * PART;
+        let ((), alloc_local_multi) = measure_allocs(|| {
+            rt.block_on(async {
+                let got = fetcher
+                    .read_local_cached(ext, loc, start_off, delivered)
+                    .await
+                    .unwrap()
+                    .expect("all parts must remain locally cached");
+                assert_eq!(got, expected[start_off as usize..(start_off + delivered) as usize]);
+            });
+        });
+        assert_eq!(
+            bucket.stats().requests(Request::GetRange) - gets_before,
+            0,
+            "{label} multipart read_local_cached must make 0 bucket GETs"
+        );
+        assert_eq!(
+            extent_frame::crc_checks() - crc_before,
+            PARTS as u64,
+            "{label} multipart read_local_cached must run CRC32 once per part"
+        );
+        assert!(
+            alloc_local_multi <= steady_cache_max_alloc,
+            "{label} multipart read_local_cached under 1-part PartMemory allocated {:.2} MiB for {:.2} MiB delivered (budget {:.2} MiB)",
+            alloc_local_multi as f64 / (1024.0 * 1024.0),
+            delivered as f64 / (1024.0 * 1024.0),
+            steady_cache_max_alloc as f64 / (1024.0 * 1024.0),
+        );
+
         // 4. Review 492 #3097: fresh default 64 MiB `Memory::default()` (where `take_spare_buf`
         // returns `None`) over the prewarmed `PartCache`, both single-part loop and single
         // multi-part `Fetcher::read` + `read_local_cached`, must stay within <= ~2 MiB/MiB.
@@ -418,16 +455,18 @@ fn part_read_allocations_and_crc_stay_within_budget() {
         for mode in [
             "cold-default-single-chunks",
             "cold-default-multipart-chunks",
+            "cold-default-ahead-chunks",
             "cold-default-read-into",
         ] {
             let cold_dir = tempfile::tempdir().unwrap();
             let cold_cache = Arc::new(Cache::open(cold_dir.path(), 64 * PART).unwrap());
-            let cold_mem = Arc::new(Memory::default());
+            let cold_parts = PartMemory::new(bucket_cell::fetch::RECENT);
+            let cold_mem = Memory::with_parts(cold_parts.clone());
             let _cold_hold = cold_mem.keys().hold(ring.clone());
             let cold_fetcher = Fetcher::new(
                 bucket.clone(),
                 Budget::new(limits),
-                cold_mem,
+                cold_mem.clone(),
                 Some(cold_cache.clone()),
             );
             // Warm only part 0 so the object tail is cached; parts WARMUP..(WARMUP + PARTS)
@@ -460,6 +499,18 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                         "cold-default-multipart-chunks" => {
                             let got = cold_fetcher
                                 .read_chunks(ext, loc, start_off, delivered, Priority::Demand)
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                got,
+                                &expected[start_off as usize..(start_off + delivered) as usize]
+                            );
+                        }
+                        "cold-default-ahead-chunks" => {
+                            // Review 505 #3196: relocation reads use `Priority::Ahead` with
+                            // `read_chunks` directly into aligned buffers (no intermediate Vec).
+                            let got = cold_fetcher
+                                .read_chunks(ext, loc, start_off, delivered, Priority::Ahead)
                                 .await
                                 .unwrap();
                             assert_eq!(
@@ -542,6 +593,53 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 "{label} {mode} hot PartMemory read_chunks allocated {} bytes (expected < 64 KiB)",
                 alloc_hot
             );
+
+            // Review 505 #3194: holding full-part `ReadChunks` across `evict_to(0)` must keep
+            // `PartMemory::bytes()` charging the live backing buffers until the handles drop,
+            // while holding 4 KiB subrange `ReadChunks` from all 8 parts must copy only the small
+            // 4 KiB slices (32 KiB total, never pinning 8 MiB of backing parts after eviction).
+            if mode == "cold-default-multipart-chunks" {
+                let held_full = rt.block_on(async {
+                    cold_fetcher
+                        .read_chunks(ext, loc, start_off, delivered, Priority::Demand)
+                        .await
+                        .unwrap()
+                });
+                let after_evict = cold_parts.evict_to(0);
+                assert_eq!(
+                    after_evict, delivered,
+                    "{label} full-part ReadChunks must remain charged in PartMemory after evict_to(0)"
+                );
+                assert_eq!(cold_mem.recent_bytes(), delivered);
+                drop(held_full);
+                assert_eq!(
+                    cold_mem.recent_bytes(),
+                    0,
+                    "{label} dropping last full-part ReadChunks must release PartMemory charge"
+                );
+
+                let held_small: Vec<_> = rt.block_on(async {
+                    let mut out = Vec::with_capacity(PARTS);
+                    for p in WARMUP..(WARMUP + PARTS) {
+                        let off = (p as u64) * PART;
+                        let got = cold_fetcher
+                            .read_chunks(ext, loc, off, 4096, Priority::Demand)
+                            .await
+                            .unwrap();
+                        assert_eq!(got, &expected[off as usize..off as usize + 4096]);
+                        out.push(got);
+                    }
+                    out
+                });
+                let small_expected = (PARTS as u64) * 4096;
+                assert_eq!(
+                    cold_parts.evict_to(0),
+                    small_expected,
+                    "{label} small 4 KiB ReadChunks must pin only their 4 KiB copies after evict_to(0), not full 1 MiB parts"
+                );
+                drop(held_small);
+                assert_eq!(cold_mem.recent_bytes(), 0);
+            }
         }
     }
 

@@ -190,7 +190,7 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
         .map(|(extent, from)| {
             let fetcher = &fetcher;
             async move {
-                match fetcher.read(extent, &from, 0, from.len, Priority::Ahead).await {
+                match fetcher.read_chunks(extent, &from, 0, from.len, Priority::Ahead).await {
                     Ok(data) => Ok(Some(Relocating { extent, from, data })),
                     // Freed, or relocated, since: the collector may have deleted its object.
                     Err(bucket_cell::Error::Lost(_)) => Ok(None),

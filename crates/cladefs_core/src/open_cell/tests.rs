@@ -450,7 +450,8 @@ async fn fetches_of_extents_relocated_meanwhile_read_where_they_went() {
         place => panic!("{extent:?} at {place:?}"),
     };
     let from = in_bucket();
-    let relocating = local_cell::Relocating { extent, from: from.clone(), data: pattern(6, BLOCK) };
+    let relocating =
+        local_cell::Relocating { extent, from: from.clone(), data: pattern(6, BLOCK).into() };
     assert_eq!(cell.local.relocate(vec![relocating]).await.unwrap().bytes, BLOCK as u64);
     cell.commit(None).await.unwrap();
     let to = in_bucket();

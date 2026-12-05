@@ -820,7 +820,13 @@ pub(super) async fn migrate_on(
                 if crate::drain::draining(daemon) {
                     return Err(draining_status());
                 }
-                return Err(control_errno(refusal(&refused)));
+                let errno = refusal(&refused);
+                let message = if refused.message().is_empty() {
+                    format!("{errno:?}")
+                } else {
+                    refused.message().chars().take(512).collect()
+                };
+                return Err(crate::control::saying(errno, message));
             }
         };
     if crate::drain::draining(daemon) {

@@ -348,7 +348,7 @@ async fn relocations_are_admitted_to_the_disk_as_writes_are() {
     let full = dir.footprint().bytes();
     dir.disk().disk().govern(full, 64 << 20, false);
     let relocating =
-        Relocating { extent: extent(0), from: from.clone(), data: pattern(0, 0, BLOCK) };
+        Relocating { extent: extent(0), from: from.clone(), data: pattern(0, 0, BLOCK).into() };
     let refused = cell.relocate(vec![relocating]).await.unwrap_err();
     assert!(refused.downcast_ref::<local_cell::footprint::DiskFull>().is_some(), "{refused:#}");
     assert_eq!(cell.place(extent(0)).unwrap(), Some(Place::Bucket(from)));
@@ -391,7 +391,7 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
     let relocating = |sequence: u64, from: &Location, len: usize| Relocating {
         extent: extent(sequence),
         from: from.clone(),
-        data: pattern(sequence as u8, 0, len),
+        data: pattern(sequence as u8, 0, len).into(),
     };
     let wrong = cell.relocate(vec![relocating(1, &at[1], 10)]).await;
     assert!(wrong.is_err(), "{wrong:?}");
@@ -451,7 +451,8 @@ async fn extents_the_cell_opened_with_relocate() {
     state.extents.insert(extent(5), location.clone());
     state.next_sequence = 6;
     let cell = created_on(MemDir::new(), 1 << 20, state, WRITER);
-    let relocating = Relocating { extent: extent(5), from: location, data: pattern(5, 0, BLOCK) };
+    let relocating =
+        Relocating { extent: extent(5), from: location, data: pattern(5, 0, BLOCK).into() };
     assert_eq!(cell.relocate(vec![relocating]).await.unwrap().bytes, BLOCK as u64);
     let place = cell.place(extent(5)).unwrap();
     assert_eq!(place, Some(Place::Run { cell: CELL.id, number: 0, offset: 0 }));
@@ -478,7 +479,7 @@ async fn frees_pending_across_a_relocation_are_the_next_commits() {
     cell.acknowledged(closed.number).await.unwrap();
     let Some(Place::Bucket(from)) = cell.place(extent(1)).unwrap() else { panic!("in the bucket") };
     cell.free(extent(0)).unwrap();
-    let relocating = Relocating { extent: extent(1), from, data: pattern(1, 0, BLOCK) };
+    let relocating = Relocating { extent: extent(1), from, data: pattern(1, 0, BLOCK).into() };
     assert_eq!(cell.relocate(vec![relocating]).await.unwrap().bytes, BLOCK as u64);
     assert!(cell.close_now().await.unwrap());
     let relocated = closed_one(&cell).await;
@@ -516,7 +517,7 @@ async fn relocations_leave_the_guests_writes_to_seal_in_place() {
     let relocating = |sequence: u64| Relocating {
         extent: extent(sequence),
         from: from(sequence),
-        data: pattern(sequence as u8, 0, BLOCK),
+        data: pattern(sequence as u8, 0, BLOCK).into(),
     };
     // An extent the guest has open, its run ended, which an extent it freed open wrote after.
     cell.write(extent(10), 0, &pattern(10, 0, BLOCK)).await.unwrap();
@@ -574,7 +575,7 @@ async fn relocations_failing_leave_the_cell_whole() {
         .map(|sequence| Relocating {
             extent: extent(sequence),
             from: from[sequence as usize].clone(),
-            data: pattern(sequence as u8, 0, BLOCK),
+            data: pattern(sequence as u8, 0, BLOCK).into(),
         })
         .collect();
     fail::cfg("relocate::write", "1*off->return").unwrap();

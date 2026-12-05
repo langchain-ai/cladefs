@@ -2655,61 +2655,110 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     // refused every migration (a check refusing every prepare, formats never matching) kept the
     // cell on host 1 throughout, and every round above went on as if refused rightly. No draw of
     // the seed's here, so that the rounds above draw as they did.
-    // Board 13812 / 15836: if a candidate target previously suffered an ambiguous bucket DELETE
-    // while retiring this child's reference during fault rounds, it permanently refuses reusing
-    // that reference key on this incarnation with `ENOTSUP`; try the other peer instead.
+    // Board 13812 / 15836 / review 505 #3193: keep `migrate_ephemeral_cell` and
+    // `hand_over_ephemeral_cell` separate and inspect the actual `tonic::Status` on prepare so
+    // only a confirmed tainted-reference refusal (`ENOTSUP` naming an ambiguous DELETE on that
+    // host) skips a candidate target; format/bucket `ENOTSUP` or any hand-over failure still fails
+    // immediately. If both other hosts confirmed taint during fault rounds, restart one after
+    // faults have healed so a real post-heal migration + hand-over always completes.
     let source = host as u8 + 1;
-    let mut final_target = None;
-    for offset in [1usize, 2usize] {
-        let candidate = (host + offset) % 3;
+    let try_final_migration = |candidate: usize| {
         let peer_addr = peer(candidate as u8 + 1).to_string();
-        let migrated = manager.spawn(async move {
+        manager.spawn(async move {
             let request = MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer_addr };
-            calling(source, || {
-                let request = request.clone();
-                async move { connect(source).await.migrate_ephemeral_cell(request).await }
-            })
-            .await?;
+            let mut prepared = None;
+            for _ in 0..100 {
+                match connect(source).await.migrate_ephemeral_cell(request.clone()).await {
+                    Ok(_) => {
+                        prepared = Some(Ok(()));
+                        break;
+                    }
+                    Err(status) => match cladefs::cladefsd::control::errno(&status) {
+                        Some(errno)
+                            if !matches!(errno, cladefs::Errno::ENOTCONN | cladefs::Errno::EIO) =>
+                        {
+                            prepared = Some(Err((errno, status.message().to_owned())));
+                            break;
+                        }
+                        errno => {
+                            log::info!("host {source}: {errno:?} {}", status.message());
+                            madsim::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    },
+                }
+            }
+            match prepared.expect("source host never answered migrate_ephemeral_cell") {
+                Ok(()) => {}
+                Err((cladefs::Errno::ENOTSUP, msg))
+                    if msg.contains("ambiguous outcome on this host") =>
+                {
+                    return Ok(false);
+                }
+                Err((errno, msg)) => {
+                    return Err(format!("prepare failed: {errno:?} ({msg})"));
+                }
+            }
             calling(source, || {
                 let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
                 async move { connect(source).await.hand_over_ephemeral_cell(request).await }
             })
             .await
-        });
-        match migrated.await.unwrap() {
-            Ok(_) => {
+            .map(|_| true)
+            .map_err(|errno| format!("hand-over failed: {errno:?}"))
+        })
+    };
+    let mut final_target = None;
+    let mut tainted_candidates = Vec::new();
+    for offset in [1usize, 2usize] {
+        let candidate = (host + offset) % 3;
+        match try_final_migration(candidate).await.unwrap() {
+            Ok(true) => {
                 final_target = Some(candidate);
                 break;
             }
-            Err(cladefs::Errno::ENOTSUP) => {
+            Ok(false) => {
                 log::info!(
-                    "healed migration from host {source} to host {} refused with ENOTSUP \
-                     (tainted reference key), trying next peer",
+                    "healed migration from host {source} to host {} confirmed tainted reference \
+                     key, trying next peer",
                     candidate + 1
                 );
+                tainted_candidates.push(candidate);
             }
-            Err(errno) => {
+            Err(why) => {
                 return Err(format!(
                     "the faults healed, the cell's migration from host {source} to host {} \
-                     failed: {errno:?}, {handed} of {tried} hand-overs accepted before",
+                     failed: {why}, {handed} of {tried} hand-overs accepted before",
                     candidate + 1
                 ));
             }
         }
     }
-    if let Some(target) = final_target {
-        host = target;
-        eprintln!("hand-overs accepted: {handed} of {tried}, then the last");
-    } else if handed > 0 {
-        eprintln!(
-            "hand-overs accepted: {handed} of {tried} (both other hosts tainted reference keys)"
-        );
-    } else {
-        return Err(format!(
-            "the faults healed, every peer refused migration from host {source} with ENOTSUP \
-             and 0 of {tried} hand-overs were accepted before"
-        ));
-    }
+    let target = match final_target {
+        Some(target) => target,
+        None => {
+            let candidate = tainted_candidates[0];
+            node_local::kill(nodes[candidate].id()).await;
+            node_local::restart(nodes[candidate].id()).await;
+            match try_final_migration(candidate).await.unwrap() {
+                Ok(true) => candidate,
+                Ok(false) => {
+                    return Err(format!(
+                        "restarted host {} still reported tainted reference key after faults healed",
+                        candidate + 1
+                    ));
+                }
+                Err(why) => {
+                    return Err(format!(
+                        "the faults healed, migration from host {source} to restarted host {} \
+                         failed: {why}, {handed} of {tried} hand-overs accepted before",
+                        candidate + 1
+                    ));
+                }
+            }
+        }
+    };
+    host = target;
+    eprintln!("hand-overs accepted: {handed} of {tried}, then the last");
     let expected = told.uploaded.lock().unwrap().clone();
     // Read on its host, again if the host's node starts anew meanwhile, as one whose boot failed on
     // a disk fault does, 1 to 10 s after (board 5721): the read's task goes with it, cancelled.

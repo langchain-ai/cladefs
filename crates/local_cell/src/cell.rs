@@ -1834,7 +1834,7 @@ impl std::fmt::Display for PartlyRelocated {
 pub struct Relocating {
     pub extent: ExtentId,
     pub from: Location,
-    pub data: Vec<u8>,
+    pub data: bucket_cell::fetch::ReadChunks,
 }
 
 fn bucket_layout_format(host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> u32 {
@@ -3584,7 +3584,8 @@ impl<D: Dir> LocalCell<D> {
                 break;
             }
             let mut aligned = Aligned::new(data.len());
-            aligned.as_mut_slice().copy_from_slice(&data);
+            let copied = data.copy_into(aligned.as_mut_slice());
+            debug_assert_eq!(copied, data.len());
             let piece = match self.copy_relocated(state, &aligned) {
                 Ok(piece) => piece,
                 Err(error) => {
