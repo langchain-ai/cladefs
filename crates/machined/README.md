@@ -42,6 +42,15 @@ CladeFS high-density stack out of the box:
   `ResumeMachine`, `SnapshotMachine` (persisting guest RAM directly into a `ServeMemory` memory
   cell or split flat file), `ReleaseMachineCells` / `ReopenMachineCells` (`PATCH /cladefs/root`),
   and `RestoreMachine`.
+- **Portable CPU templates (`MachineSpec.cpu_template`):** optional portable baselines (`"auto"`,
+  `"x86-64-v3"`, `"x86-64-v2"`, `"armv8.0"`, plus Firecracker static templates `T2A`/`T2CL`/
+  `T2S`/`T2`/`C3`/`V1N1`) applied via Firecracker `PUT /cpu-config` (or `PUT /machine-config`
+  for static templates). When unset (`""`), host passthrough binds snapshots strictly to the
+  source host's exact `vendor_id:cpu_family:model:stepping`. When set (e.g. `"auto"` ->
+  `"x86-64-v3"` on x86_64), `cpu_fingerprint` records
+  `linux-x86_64:vendor_id=<vendor>:template=<canonical_name>` (or
+  `linux-aarch64:template=<canonical_name>`), enabling live migration across heterogeneous CPU
+  generations of the same vendor (e.g. AMD Zen+ family 23 ↔ Zen 4 family 25 ↔ Zen 5 family 26).
 
 ## Running it
 
@@ -77,6 +86,18 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   (`ServeMemory`); `SnapshotMachine` writes `<snapshot_path>.machined-meta.json` beside
   `snapshot_path` so `RestoreMachine` enforces matching `cpu_fingerprint` and network contracts
   before resuming any vCPU.
+- **Portable CPU templates (`MachineSpec.cpu_template`, Linux Firecracker):** leave empty (`""`)
+  for raw host-passthrough (strict `vendor_id:cpu_family:model:stepping` match on restore), or set
+  `"auto"` (`"x86-64-v3"` on x86_64, `"armv8.0"` on aarch64), `"x86-64-v3"`, `"x86-64-v2"`,
+  `"armv8.0"`, or a Firecracker static template (`"T2A"`, `"T2CL"`, `"T2S"`, `"T2"`, `"C3"`,
+  `"V1N1"`). Custom portable baselines apply via Firecracker's `PUT /cpu-config` (masking
+  generation-specific CPUID leaves/features such as AVX-512, PCID, LA57, RDSEED, XSAVES/CET, and
+  clamping address widths to 42-bit phys / 48-bit virt) and emit a template-scoped fingerprint
+  (`linux-x86_64:vendor_id=<vendor>:template=<name>` or `linux-aarch64:template=<name>`). On
+  `RestoreMachine`, `machined` verifies the target host's KVM supports that template and preserves
+  the template fingerprint across multi-hop migrations; `vendor/firecracker` also skips unsupported
+  zero-valued MSRs (e.g. `MSR_IA32_SPEC_CTRL` `0x48` and `MSR_IA32_XSS` `0xda0` saved as `0` on
+  Zen 4/5 when restoring onto Zen+) while still failing hard on any non-zero unsupported MSR.
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`):
   its disks, bucket, KMS and memory budget. Unless given, one local disk in `<state>/cladefs`
   with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made
@@ -150,7 +171,7 @@ suspensions and balloon targets, which hotbed never called.
 | `src/checks.rs` | Every request's checks, once, where it enters |
 | `src/service.rs` | The gRPC service |
 | `src/machines.rs` | Machines by name: their lifecycle, state and console |
-| `src/vmm/` | The one seam over a machine's VM: Linux Firecracker (`firecracker.rs`, `fc_http.rs`, `cgroup.rs`, `net_linux.rs`) and macOS `machined-vm` helper (`hvf.rs`) |
+| `src/vmm/` | The one seam over a machine's VM: Linux Firecracker (`firecracker.rs`, `cpu_template.rs`, `fc_http.rs`, `cgroup.rs`, `net_linux.rs`) and macOS `machined-vm` helper (`hvf.rs`) |
 | `src/helper/` | The helper process (`src/bin/machined-vm.rs`): a machine's VM, its run thread, its vsock socket |
 | `src/vsock.rs` | The vsock socket, Firecracker's protocol |
 | `src/console.rs` | The console kept with offsets |

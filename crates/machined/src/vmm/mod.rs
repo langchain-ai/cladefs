@@ -21,6 +21,8 @@ use crate::proto;
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup;
 #[cfg(target_os = "linux")]
+pub(crate) mod cpu_template;
+#[cfg(target_os = "linux")]
 mod fc_http;
 #[cfg(target_os = "linux")]
 mod firecracker;

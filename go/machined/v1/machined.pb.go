@@ -300,8 +300,30 @@ type MachineSpec struct {
 	// Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
 	// machine's guest RAM. Empty uses anonymous host RAM.
 	MemoryBackendSocket string `protobuf:"bytes,11,opt,name=memory_backend_socket,json=memoryBackendSocket,proto3" json:"memory_backend_socket,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Optional portable CPU template applied to the guest vCPUs (Linux Firecracker only; empty ""
+	// uses host passthrough, which binds snapshots strictly to the source host's exact CPU model).
+	//
+	// Supported values on Linux Firecracker:
+	// - "": host passthrough (default; snapshots require identical host family/model/stepping).
+	// - "auto": selects the recommended portable baseline for the host architecture ("x86-64-v3" on
+	//   x86_64; "armv8.0" on aarch64).
+	// - "x86-64-v3": portable x86-64-v3 custom CPU template (`PUT /cpu-config`) compatible across
+	//   same-vendor x86_64 CPU generations (e.g., AMD Zen+ family 23 <-> Zen 2/3/4 family 25 <->
+	//   Zen 5 family 26, and Intel Haswell+).
+	// - "x86-64-v2": conservative portable x86-64-v2 custom CPU template (`PUT /cpu-config`) masking
+	//   AVX/AVX2/FMA/BMI1/BMI2 in addition to newer extensions.
+	// - "armv8.0": portable ARMv8.0-A custom CPU template (`PUT /cpu-config` on Linux aarch64).
+	// - "T2A", "T2CL", "T2S", "T2", "C3", "V1N1": Firecracker built-in static templates (note:
+	//   upstream Firecracker restricts static x86_64 templates to specific AWS EC2 CPU models).
+	//
+	// When a portable template is active, `Machine.cpu_fingerprint` and
+	// `SnapshotMachineResponse.cpu_fingerprint` record a template-scoped fingerprint
+	// (`linux-x86_64:vendor_id=<vendor>:template=<canonical_name>` on x86_64;
+	// `linux-aarch64:template=<canonical_name>` on aarch64), and `RestoreMachine` accepts any target
+	// host that supports that template instead of requiring identical host family/model/stepping.
+	CpuTemplate   string `protobuf:"bytes,12,opt,name=cpu_template,json=cpuTemplate,proto3" json:"cpu_template,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MachineSpec) Reset() {
@@ -407,6 +429,13 @@ func (x *MachineSpec) GetNestedVirtualization() bool {
 func (x *MachineSpec) GetMemoryBackendSocket() string {
 	if x != nil {
 		return x.MemoryBackendSocket
+	}
+	return ""
+}
+
+func (x *MachineSpec) GetCpuTemplate() string {
+	if x != nil {
+		return x.CpuTemplate
 	}
 	return ""
 }
@@ -740,9 +769,14 @@ type Machine struct {
 	// The process its VM runs in while it runs, a helper of machined's own (one per machine, its
 	// child, which ends with it): 0 while it doesn't run.
 	Pid uint32 `protobuf:"varint,5,opt,name=pid,proto3" json:"pid,omitempty"`
-	// The host Apple Silicon CPU fingerprint (lowercase hex SHA-256 of `hvf-arm64:<brand>`) while
-	// the machine has a live helper process; empty when created or stopped. Snapshots require a
-	// matching fingerprint on the target host.
+	// The machine's CPU compatibility fingerprint while it has a live VM/helper process; empty when
+	// created or stopped. For host passthrough, this is the exact host CPU fingerprint
+	// (`linux-x86_64:vendor_id=...:cpu_family=...:model=...:stepping=...`,
+	// `linux-aarch64:CPU_implementer=...`, or lowercase hex SHA-256 of `hvf-arm64:<brand>` on macOS).
+	// When booted with a portable `cpu_template`, this is template-scoped
+	// (`linux-x86_64:vendor_id=<vendor>:template=<canonical_name>` or
+	// `linux-aarch64:template=<canonical_name>`) and `RestoreMachine` accepts any target host that
+	// supports that template.
 	CpuFingerprint string `protobuf:"bytes,6,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -1782,7 +1816,8 @@ type SnapshotMachineResponse struct {
 	MemoryVersion uint64 `protobuf:"varint,3,opt,name=memory_version,json=memoryVersion,proto3" json:"memory_version,omitempty"`
 	// True if the memory cell was still ephemeral when persisted.
 	MemoryEphemeral bool `protobuf:"varint,4,opt,name=memory_ephemeral,json=memoryEphemeral,proto3" json:"memory_ephemeral,omitempty"`
-	// The host CPU fingerprint recorded in the snapshot.
+	// The CPU compatibility fingerprint recorded in the snapshot (exact host fingerprint for host
+	// passthrough, or template-scoped fingerprint when booted with a portable `cpu_template`).
 	CpuFingerprint string `protobuf:"bytes,5,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -2191,7 +2226,7 @@ var File_machined_v1_machined_proto protoreflect.FileDescriptor
 
 const file_machined_v1_machined_proto_rawDesc = "" +
 	"\n" +
-	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xa1\x04\n" +
+	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xc4\x04\n" +
 	"\vMachineSpec\x12\x14\n" +
 	"\x05vcpus\x18\x01 \x01(\rR\x05vcpus\x12!\n" +
 	"\fmemory_bytes\x18\x02 \x01(\x04R\vmemoryBytes\x12%\n" +
@@ -2204,7 +2239,8 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\aballoon\x18\t \x01(\bR\aballoon\x123\n" +
 	"\x15nested_virtualization\x18\n" +
 	" \x01(\bR\x14nestedVirtualization\x122\n" +
-	"\x15memory_backend_socket\x18\v \x01(\tR\x13memoryBackendSocket\x1a9\n" +
+	"\x15memory_backend_socket\x18\v \x01(\tR\x13memoryBackendSocket\x12!\n" +
+	"\fcpu_template\x18\f \x01(\tR\vcpuTemplate\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"_\n" +

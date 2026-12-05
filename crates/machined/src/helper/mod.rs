@@ -403,6 +403,7 @@ fn make_restore(
         balloon,
         nested_virtualization: false,
         memory_backend_socket: restore.memory_backend_socket.clone(),
+        cpu_template: String::new(),
     };
     Ok(Built {
         machine,

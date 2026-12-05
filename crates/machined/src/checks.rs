@@ -372,6 +372,12 @@ mod platform {
         labels(&spec.labels)?;
         nested_virtualization(spec.nested_virtualization)?;
         optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
+        if !spec.cpu_template.is_empty() {
+            return Err(Status::unimplemented(
+                "cpu_template is only supported on Linux Firecracker; leave cpu_template empty on \
+                 macOS HVF",
+            ));
+        }
         Ok(Plan {
             config: MachineConfig {
                 mem_size,
@@ -461,6 +467,7 @@ mod platform {
         pub(crate) network: Option<NetworkConfig>,
         pub(crate) balloon: bool,
         pub(crate) memory_backend_socket: Option<PathBuf>,
+        pub(crate) cpu_template: crate::vmm::cpu_template::CpuTemplate,
     }
 
     pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
@@ -522,6 +529,10 @@ mod platform {
         }
         let memory_backend_socket =
             optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
+        let cpu_template = crate::vmm::cpu_template::CpuTemplate::parse(&spec.cpu_template)?;
+        // Validate architecture compatibility up front on CreateMachine so wrong-arch templates
+        // fail immediately rather than waiting until StartMachine.
+        cpu_template.resolve_for_arch(std::env::consts::ARCH)?;
 
         let mut parts = vec![
             "console=ttyS0".to_owned(),
@@ -553,6 +564,7 @@ mod platform {
             network,
             balloon: spec.balloon,
             memory_backend_socket,
+            cpu_template,
         })
     }
 }

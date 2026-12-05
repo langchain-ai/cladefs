@@ -37,6 +37,10 @@ struct FakeState {
     /// Whether a start waits until it is cancelled, as one whose kernel reads it as it adds it,
     /// those reads waiting for object storage out of reach.
     stall_starts: bool,
+    /// Whether a start waits unconditionally (even after `starting.cancel()`), letting a test
+    /// hold `backend.start` pending until drain's initial `stop_reads` pass finishes (review 547
+    /// #3540).
+    hold_starts: bool,
     /// Starts under way.
     starting: usize,
     /// The devices whose start was cancelled.
@@ -139,7 +143,9 @@ impl Backend for FakeBackend {
         starting.on_cancel(Box::new(move || {
             fake.with(|state| state.cancelled.insert(id));
         }));
-        self.0.wait(|state| !state.stall_starts || state.cancelled.contains(&id));
+        self.0.wait(|state| {
+            (!state.stall_starts || state.cancelled.contains(&id)) && !state.hold_starts
+        });
         self.0.with(|state| {
             state.starting -= 1;
             state.attached.insert(id);
@@ -740,4 +746,67 @@ fn mounted_read_buffers_are_charged_to_in_flight_budget() {
 
     drop(source);
     assert_eq!(unmounted(&daemon, key, false), Ok(()));
+}
+
+/// When drain begins just as a mount's `backend.start` finishes (after drain's initial
+/// `stop_reads` pass already ran) while an ordinary unmount is queued behind the mount on the
+/// slot, `mount_held` cancels `starting` and stops reads before releasing the slot so the queued
+/// unmount does not stall in its claim and drain finishes cleanly (board 15972).
+#[test]
+fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    fake.with(|state| {
+        state.hold_starts = true;
+        state.stall_claims = true;
+    });
+
+    let mounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
+    });
+    fake.wait_until("the device starting", |state| state.starting == 1);
+
+    // Queue an ordinary (unforced) unmount behind the in-progress mount on the same slot.
+    let unmounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { unmount(&daemon, key, false).await }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while daemon.mounted.queued() == 0 {
+        assert!(Instant::now() < deadline, "the queued unmount never entered the slot queue");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Simulate the race where drain begins and its initial `stop_reads` pass runs BEFORE
+    // `backend.start` finishes attaching device 0 (`hold_starts` prevents `starting.cancel()`
+    // from attaching early; review 547 #3540); then release `hold_starts` so `start` completes
+    // after the initial `stop_reads` pass with `drain::draining` already true.
+    daemon.draining.send_replace(true);
+    stop_reads(&daemon);
+    fake.with(|state| {
+        assert!(
+            state.attached.is_empty() && state.stopping.is_empty(),
+            "device 0 was not attached yet when initial stop_reads ran"
+        );
+        state.hold_starts = false;
+    });
+
+    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
+    assert_eq!(
+        daemon
+            .block_on(async { tokio::time::timeout(PATIENCE, unmounting).await })
+            .expect("queued unmount must not stall on an unstopped queue")
+            .unwrap(),
+        Ok(())
+    );
+    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10))), Ok(()));
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.cancelled, BTreeSet::from([0]));
+        assert_eq!(state.stopping, BTreeSet::from([0]));
+        assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
 }

@@ -699,7 +699,13 @@ struct AttachmentInner {
     pending_commit_runs: Vec<(Range<u64>, Vec<u8>)>,
     /// Keyed by host-page index (`disk_off / host_ps`).
     pins: HashMap<u64, Vec<Arc<PlacedGuard>>>,
-    /// Estimated clean private 4 KiB pages accumulated since last reclaim.
+    /// Host pages made private via COW partial discard or in-place sub-page fault, tracked
+    /// independently from `V8StageState::private_hps` and `private_pages_est` so full unmaps or
+    /// limited reclaims of uncharged pages can never erase another page's budget charge
+    /// (review 549 #3544).
+    charged_private_hps: HashSet<u64>,
+    /// Estimated clean private 4 KiB pages from committed dirty writes accumulated since last
+    /// reclaim.
     private_pages_est: u64,
     /// End disk offset of the last demand-fault chunk populated (for sequential prefetch detection).
     last_fault_end: u64,
@@ -780,8 +786,30 @@ impl DaxAttachment {
         base_ptr: *mut u8,
         cfg: AttachConfig,
     ) -> Result<Arc<Self>> {
+        // SAFETY: Caller upholds all `DaxAttachment::new` invariants; `slabs::page_size()` is
+        // the real host OS page size.
+        unsafe { Self::new_with_host_ps(backend, base_ptr, cfg, slabs::page_size()) }
+    }
+
+    /// Internal constructor parameterized by `host_ps` so unit tests on 4 KiB hosts can also
+    /// exercise 16 KiB multi-subpage host pages (`sub_pages = 4`).
+    ///
+    /// # Safety
+    /// Same as [`Self::new`]; `host_ps` must be a non-zero multiple of both `DAX_PAGE_SIZE` and
+    /// `slabs::page_size()`.
+    unsafe fn new_with_host_ps(
+        backend: Arc<DiskBackend>,
+        base_ptr: *mut u8,
+        cfg: AttachConfig,
+        host_ps: u64,
+    ) -> Result<Arc<Self>> {
         ensure!(!base_ptr.is_null(), "WebAssembly.Memory backing pointer is null");
-        let host_ps = slabs::page_size();
+        ensure!(
+            host_ps >= DAX_PAGE_SIZE
+                && host_ps.is_multiple_of(DAX_PAGE_SIZE)
+                && host_ps.is_multiple_of(slabs::page_size()),
+            "host_ps ({host_ps}) must be a multiple of DAX_PAGE_SIZE and OS page size"
+        );
         ensure!(cfg.ram_limit.is_multiple_of(DAX_PAGE_SIZE), "ramLimit must be 4 KiB aligned");
         ensure!(
             cfg.phys_base.is_multiple_of(host_ps),
@@ -899,6 +927,7 @@ impl DaxAttachment {
                 pending_discards: Vec::new(),
                 pending_commit_runs: Vec::new(),
                 pins: HashMap::new(),
+                charged_private_hps: HashSet::new(),
                 private_pages_est: 0,
                 last_fault_end: 0,
                 prefetch_bytes: FAULT_CHUNK_BYTES.max(host_ps),
@@ -1047,20 +1076,83 @@ impl DaxAttachment {
         }
         if has_resident_sibling {
             let sub_off = (disk_off / DAX_PAGE_SIZE) * DAX_PAGE_SIZE;
-            if let Err(err) = self.populate_subpage_in_place(&inner, sub_off) {
-                log::error!("cladefs_node_dax: in-place subpage fault at {sub_off:#x}: {err:#}");
+            // Read from `BlockDevice` (potential external IPC) BEFORE acquiring the leaf
+            // `stage.state` lock so `stage.state` is never held across blocking IPC.
+            let pending_discard =
+                range_contained_in_any(&inner.pending_discards, sub_off..sub_off + DAX_PAGE_SIZE);
+            let read_bytes = if pending_discard {
+                None
+            } else {
+                let mut buf = vec![0u8; DAX_PAGE_SIZE as usize];
+                let read = match self.backend.blocks().read(sub_off, &mut buf) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        log::error!(
+                            "cladefs_node_dax: in-place subpage read at {sub_off:#x}: {err:#}"
+                        );
+                        return;
+                    }
+                };
+                if read < buf.len() {
+                    buf[read..].fill(0);
+                }
+                Some(buf)
+            };
+
+            if self.revoked.load(Ordering::Acquire) {
                 return;
             }
-            if is_write && let Some(stage) = self.custom_stage.get() {
-                stage.mark_private_hp(hp_start / host_ps);
+            let mut stage_state =
+                self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
+            if stage_state.as_ref().is_some_and(|s| s.released) {
+                return;
             }
-            let _ = self.state_table[fault_pfn].compare_exchange(
-                0,
-                1,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-            return;
+            // Revalidate under `stage.state` that `fault_pfn` is STILL `0`: a concurrent
+            // `STAGE_UNMAP(Keep)` may have transiently cleared this clean sub-page to `0` and
+            // restored it to `1` upon finding a dirty sibling, after which a peer could promote
+            // and write it before we took `stage.state` (review 551 #3551).
+            if self.state_table[fault_pfn].load(Ordering::Acquire) != 0 {
+                return;
+            }
+            // Revalidate under `stage.state` that a sibling sub-page is still resident
+            // (`STAGE_UNMAP` may have evicted all siblings to `PROT_NONE` before we acquired
+            // `stage.state`). If no sibling remains live, fall through to full-page populate.
+            let still_has_sibling = (0..sub_pages).any(|sub| {
+                let sib_pfn = self.disk_to_pfn(hp_start + sub * DAX_PAGE_SIZE);
+                sib_pfn != fault_pfn
+                    && sib_pfn < self.state_table.len()
+                    && self.state_table[sib_pfn].load(Ordering::Acquire) != 0
+            });
+            if still_has_sibling {
+                if let Err(err) = self.populate_subpage_in_place(sub_off, read_bytes.as_deref()) {
+                    log::error!(
+                        "cladefs_node_dax: in-place subpage fault at {sub_off:#x}: {err:#}"
+                    );
+                    return;
+                }
+                if pending_discard {
+                    self.counters.zero_pages.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters.read_copy_pages.fetch_add(1, Ordering::Relaxed);
+                }
+                // Writing into the sub-page breaks OS COW even on a read fault: always mark this
+                // host page private and record it in `charged_private_hps` so `STAGE_REMAP(Keep)`
+                // cannot restore discarded arena bytes and post-commit reclaim budgets it once
+                // (review 547 #3537/#3538, review 549 #3544).
+                self.mark_host_page_private_locked(
+                    &mut inner,
+                    stage_state.as_deref_mut(),
+                    hp_start / host_ps,
+                );
+                let _ = self.state_table[fault_pfn].compare_exchange(
+                    0,
+                    1,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                return;
+            }
+            drop(stage_state);
         }
 
         // Retry once if an asynchronous external `STAGE_UNMAP` evicted the faulting host page
@@ -1155,10 +1247,10 @@ impl DaxAttachment {
     }
 
     /// Populates a single 4 KiB sub-page inside an already-mapped host page without disturbing
-    /// resident sibling sub-pages.
-    fn populate_subpage_in_place(&self, inner: &AttachmentInner, sub_off: u64) -> Result<()> {
+    /// resident sibling sub-pages. Caller must hold `self.inner` and (when attached) leaf
+    /// `stage.state`, and must have verified a sibling sub-page is resident.
+    fn populate_subpage_in_place(&self, sub_off: u64, data: Option<&[u8]>) -> Result<()> {
         let dest = self.window_ptr(sub_off)?;
-        let len = DAX_PAGE_SIZE as usize;
         if self.read_only {
             let hp = (sub_off / self.host_ps) * self.host_ps;
             let hp_ptr = self.window_ptr(hp)?;
@@ -1172,45 +1264,60 @@ impl DaxAttachment {
                 )
             };
             ensure!(mp == 0, "mprotect(RW) failed for read-only subpage init");
-            let res = self.fill_subpage(inner, sub_off, dest, len);
+            // SAFETY: `dest` is a mapped writable 4 KiB sub-page inside our window reservation.
+            unsafe {
+                self.write_subpage_bytes(dest, data);
+            }
             // SAFETY: Restoring `PROT_READ` on the host page.
             unsafe {
                 let _ =
                     libc::mprotect(hp_ptr.cast::<c_void>(), self.host_ps as usize, libc::PROT_READ);
             }
-            res
+            Ok(())
         } else {
-            self.fill_subpage(inner, sub_off, dest, len)
+            // SAFETY: `dest` is a mapped writable 4 KiB sub-page inside our window reservation.
+            unsafe {
+                self.write_subpage_bytes(dest, data);
+            }
+            Ok(())
         }
     }
 
-    fn fill_subpage(
-        &self,
-        inner: &AttachmentInner,
-        sub_off: u64,
-        dest: *mut u8,
-        len: usize,
-    ) -> Result<()> {
-        if range_contained_in_any(&inner.pending_discards, sub_off..sub_off + DAX_PAGE_SIZE) {
-            // SAFETY: `dest` is a mapped writable 4 KiB sub-page whose `state_table` is 0.
-            unsafe {
-                ptr::write_bytes(dest, 0, len);
+    /// Writes `data` (or zeros when `None`) into a mapped writable 4 KiB sub-page at `dest`.
+    ///
+    /// # Safety
+    /// `[dest, dest + DAX_PAGE_SIZE)` must be mapped writable inside `self.base_ptr`'s window,
+    /// caller must hold `self.inner` and leaf `stage.state` (if attached), and no concurrent Wasm
+    /// access may be in flight on this sub-page (guaranteed because sub-host-page discards are
+    /// rejected on shared attachments and `state_table[pfn]` is `0` with no prior live reader).
+    unsafe fn write_subpage_bytes(&self, dest: *mut u8, data: Option<&[u8]>) {
+        let len = DAX_PAGE_SIZE as usize;
+        // SAFETY: Caller guarantees exclusive write access to `[dest, dest + len)`.
+        unsafe {
+            match data {
+                Some(src) => ptr::copy_nonoverlapping(src.as_ptr(), dest, len),
+                None => ptr::write_bytes(dest, 0, len),
             }
-            self.counters.zero_pages.fetch_add(1, Ordering::Relaxed);
-        } else {
-            // SAFETY: `dest` is a mapped writable 4 KiB sub-page whose `state_table` is 0.
-            let buf = unsafe { std::slice::from_raw_parts_mut(dest, len) };
-            let read = self
-                .backend
-                .blocks()
-                .read(sub_off, buf)
-                .with_context(|| format!("BlockDevice::read({sub_off:#x}, {len})"))?;
-            if read < buf.len() {
-                buf[read..].fill(0);
-            }
-            self.counters.read_copy_pages.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+    }
+
+    /// Marks `hp_idx` private (removing it from `mapped_hps` / `evicted_private_hps` when a
+    /// `V8CustomStage` is attached) and records `hp_idx` in `inner.charged_private_hps` so
+    /// budget-driven post-commit reclaim accounts for COW-broken host pages created by partial
+    /// discards or in-place sub-page faults without conflating them with uncharged stage-private
+    /// pages (review 547 #3538, review 549 #3544).
+    fn mark_host_page_private_locked(
+        &self,
+        inner: &mut AttachmentInner,
+        stage_state: Option<&mut V8StageState>,
+        hp_idx: u64,
+    ) {
+        if let Some(state) = stage_state {
+            state.mapped_hps.remove(&hp_idx);
+            state.evicted_private_hps.remove(&hp_idx);
+            state.private_hps.insert(hp_idx);
+        }
+        inner.charged_private_hps.insert(hp_idx);
     }
 
     #[cfg(test)]
@@ -1718,13 +1825,18 @@ impl DaxAttachment {
     }
 
     /// Re-arms dirty pages via `rearm_fn`, snapshots them into owned buffers, writes them to
-    /// `BlockDevice`, and flushes the cell. Restricted to single-threaded unit tests.
+    /// `BlockDevice`, and flushes the cell. Restricted to single-threaded unshared unit tests
+    /// (review 547 #3542).
     #[cfg(test)]
     pub fn commit_with_rearm<F>(&self, rearm_fn: F) -> Result<u64>
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
-        // SAFETY: Test-only single-threaded caller; no Wasm thread runs concurrently.
+        ensure!(
+            !self.is_shared,
+            "commit_with_rearm() without a quiesce barrier is forbidden on shared DAX attachments"
+        );
+        // SAFETY: Test-only unshared single-threaded caller; no Wasm thread runs concurrently.
         unsafe { self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ()) }
     }
 
@@ -1742,10 +1854,15 @@ impl DaxAttachment {
     /// already-rearmed dirty pages.
     ///
     /// # Safety
-    /// On unshared `memory64` attachments (`!self.is_shared`), the caller MUST execute this method
-    /// synchronously on the owning V8 isolate's thread (or otherwise guarantee that no Wasm stores
-    /// run on the backing memory during the snapshot copy). On shared attachments (`self.is_shared`),
-    /// relaxed byte-wide atomic loads are used so concurrent stores never cause Rust data-race UB.
+    /// - On unshared `memory64` attachments (`!self.is_shared`), the caller MUST execute this
+    ///   method synchronously on the owning V8 isolate's thread (or otherwise guarantee that no
+    ///   Wasm accesses run on the backing memory during the snapshot copy and any budget-driven
+    ///   reclaim).
+    /// - On shared attachments (`self.is_shared`), relaxed byte-wide atomic loads prevent Rust
+    ///   data-race UB during the snapshot copy, AND `quiesce_fn` MUST drain all in-flight
+    ///   shared-memory Wasm readers on peer isolates (e.g. via `node_wasm_dax_quiesce`) before
+    ///   returning so any budget-driven [`Self::reclaim_with_quiesce`] does not install
+    ///   `PROT_NONE` underneath an in-flight reader.
     ///
     /// Returns the number of 4 KiB dirty pages committed.
     pub unsafe fn commit_with_snapshot_and_quiesce<B, E, Q>(
@@ -1930,19 +2047,26 @@ impl DaxAttachment {
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
 
         let sub_pages = host_ps / DAX_PAGE_SIZE;
+        let charged_private_4k = (inner.charged_private_hps.len() as u64).saturating_mul(sub_pages);
         let evicted_private_4k = self
             .custom_stage
             .get()
             .map_or(0, |s| s.evicted_private_hps_len().saturating_mul(sub_pages));
         let over_budget = self.private_budget_pages > 0
-            && inner.private_pages_est.saturating_add(evicted_private_4k)
+            && inner
+                .private_pages_est
+                .saturating_add(charged_private_4k)
+                .saturating_add(evicted_private_4k)
                 > self.private_budget_pages;
         // Release `self.inner` BEFORE calling `reclaim_with_quiesce` so `quiesce_fn` can never
         // deadlock with a peer isolate blocked inside `handle_fault`.
         drop(inner);
 
         if over_budget {
-            let _ = self.reclaim_with_quiesce(None, quiesce_fn)?;
+            // SAFETY: Caller's `commit_with_snapshot_and_quiesce` safety contract guarantees
+            // `quiesce_fn` drains all peer shared-memory readers (or `!self.is_shared` runs
+            // synchronously on the owning isolate with no concurrent accesses).
+            let _ = unsafe { self.reclaim_with_quiesce(None, quiesce_fn) }?;
         }
 
         Ok(unique_pages)
@@ -1950,9 +2074,16 @@ impl DaxAttachment {
 
     /// Re-maps cold clean committed (and previously evicted clean private) host pages back to
     /// `PROT_NONE` + `state_table = 0` and drops their arena pins, delegating to
-    /// [`Self::reclaim_with_quiesce`] with a no-op quiesce hook (for single-threaded tests).
+    /// [`Self::reclaim_with_quiesce`] with a no-op quiesce hook. Restricted to single-threaded
+    /// unshared unit tests (board 15985).
+    #[cfg(test)]
     pub fn reclaim(&self, max_pages: Option<u64>) -> Result<u64> {
-        self.reclaim_with_quiesce(max_pages, || ())
+        ensure!(
+            !self.is_shared,
+            "reclaim() without a quiesce barrier is forbidden on shared DAX attachments"
+        );
+        // SAFETY: Test-only unshared single-threaded caller; no Wasm thread runs concurrently.
+        unsafe { self.reclaim_with_quiesce(max_pages, || ()) }
     }
 
     /// Two-phase reader-quiesced reclaim of cold clean committed host pages and clean private
@@ -1966,8 +2097,20 @@ impl DaxAttachment {
     ///    concurrently re-faulted), and installs `PROT_NONE` + drops pins + notifies `cladefsd`.
     ///
     /// Dirty uncommitted pages (`state == 2`) are NEVER touched.
+    ///
+    /// # Safety
+    /// - When `self.is_shared` is `true`, `quiesce_fn` MUST drain all in-flight shared-memory
+    ///   Wasm readers on peer isolates (e.g. via `node_wasm_dax_quiesce`) before returning so
+    ///   Phase 3 does not install `PROT_NONE` underneath a reader that already passed `state >= 1`.
+    /// - When `self.is_shared` is `false`, the caller MUST execute this method synchronously on
+    ///   the owning V8 isolate's thread with no concurrent Wasm memory accesses.
+    ///
     /// Returns the number of 4 KiB pages reclaimed.
-    pub fn reclaim_with_quiesce<Q>(&self, max_pages: Option<u64>, quiesce_fn: Q) -> Result<u64>
+    pub unsafe fn reclaim_with_quiesce<Q>(
+        &self,
+        max_pages: Option<u64>,
+        quiesce_fn: Q,
+    ) -> Result<u64>
     where
         Q: FnOnce(),
     {
@@ -2090,6 +2233,7 @@ impl DaxAttachment {
         // still all-`0` (not concurrently re-faulted during quiesce).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut reclaimed_4k = 0u64;
+        let mut reclaimed_uncharged_4k = 0u64;
         let mut reclaimed_runs: Vec<(u64, u64)> = Vec::new();
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
@@ -2107,6 +2251,9 @@ impl DaxAttachment {
                 continue;
             }
             inner.pins.remove(&hp_idx);
+            if !inner.charged_private_hps.remove(&hp_idx) {
+                reclaimed_uncharged_4k += sub_pages;
+            }
             reclaimed_4k += sub_pages;
             match run_start {
                 Some(start) if start + run_len == hp => run_len += host_ps,
@@ -2144,23 +2291,39 @@ impl DaxAttachment {
 
         if reclaimed_4k > 0 {
             inner.last_fault_end = 0;
-            inner.private_pages_est = inner.private_pages_est.saturating_sub(reclaimed_4k);
+            inner.private_pages_est =
+                inner.private_pages_est.saturating_sub(reclaimed_uncharged_4k);
             self.counters.reclaimed_pages.fetch_add(reclaimed_4k, Ordering::Relaxed);
         }
         Ok(reclaimed_4k)
     }
 
     /// Discards `[off, off + len)` in `BlockDevice`, zeroes/unmaps the window range, and resets
-    /// `state_table` cleanly, delegating to [`Self::unmap_with_quiesce`] with a no-op quiesce hook.
+    /// `state_table` cleanly, delegating to [`Self::unmap_with_quiesce`] with a no-op quiesce
+    /// hook. Restricted to single-threaded unshared unit tests (board 15985).
+    #[cfg(test)]
     pub fn unmap(&self, off: u64, len: u64) -> Result<()> {
-        self.unmap_with_quiesce(off, len, || ())
+        ensure!(
+            !self.is_shared,
+            "unmap() without a quiesce barrier is forbidden on shared DAX attachments"
+        );
+        // SAFETY: Test-only unshared single-threaded caller; no Wasm thread runs concurrently.
+        unsafe { self.unmap_with_quiesce(off, len, || ()) }
     }
 
     /// Discards `[off, off + len)` in `BlockDevice`, trims overlapping queued retry snapshots,
     /// zeroes partially-unmapped host pages in place (preserving live sibling 4 KiB pages on
     /// 16 KiB arm64 hosts), and quiesces peer V8 isolates via `quiesce_fn` BEFORE replacing full
     /// discarded host pages with `PROT_NONE` and dropping arena pins.
-    pub fn unmap_with_quiesce<Q>(&self, off: u64, len: u64, quiesce_fn: Q) -> Result<()>
+    ///
+    /// # Safety
+    /// - When `self.is_shared` is `true`, `quiesce_fn` MUST drain all in-flight shared-memory
+    ///   Wasm readers and writers on peer isolates (e.g. via `node_wasm_dax_quiesce`) before
+    ///   returning so Phase 3 does not zero partial host pages or install `PROT_NONE` underneath
+    ///   a peer access that already passed `state >= 1`.
+    /// - When `self.is_shared` is `false`, the caller MUST execute this method synchronously on
+    ///   the owning V8 isolate's thread with no concurrent Wasm memory accesses.
+    pub unsafe fn unmap_with_quiesce<Q>(&self, off: u64, len: u64, quiesce_fn: Q) -> Result<()>
     where
         Q: FnOnce(),
     {
@@ -2172,6 +2335,21 @@ impl DaxAttachment {
             off.is_multiple_of(DAX_PAGE_SIZE) && len.is_multiple_of(DAX_PAGE_SIZE),
             "unmap range ({off:#x}, {len:#x}) must be 4 KiB aligned"
         );
+        // On shared `memory64` attachments, peer isolates execute direct Wasm loads/stores on the
+        // window and V8's `fault_cb` cannot acknowledge `node_wasm_dax_quiesce` without deadlocking
+        // the quiesce barrier, so sub-host-page in-place zeroing cannot safely drain or exclude
+        // peer accesses on 16 KiB hosts (review 549 #3543). Require host-page alignment on shared
+        // attachments before discarding in `BlockDevice`.
+        if self.is_shared {
+            ensure!(
+                self.window_aligned_to_host_page()
+                    && off.is_multiple_of(self.host_ps)
+                    && len.is_multiple_of(self.host_ps),
+                "unmap range ({off:#x}, {len:#x}) on a shared DAX attachment must be aligned to \
+                 host page size ({})",
+                self.host_ps
+            );
+        }
         let end = off.checked_add(len).context("unmap off + len overflow")?;
 
         // Serialize against `commit_with_snapshot_and_quiesce` and `resize` without holding
@@ -2286,19 +2464,64 @@ impl DaxAttachment {
         // (#2709, #2804).
         quiesce_fn();
 
-        // Re-acquire `self.inner` and complete both partial-page zeroing (only for PFNs still at
-        // `state == 0` so any concurrent post-discard writer that faulted during quiescence keeps
-        // its dirty state intact) and full-host-page `PROT_NONE` replacement.
+        // Re-acquire `self.inner` and complete both partial-page zeroing (under the leaf
+        // `stage.state` lock so concurrent `STAGE_UNMAP(Keep)` / `force_cow_break` cannot race;
+        // board 15984, review 547 #3537/#3538) and full-host-page `PROT_NONE` replacement.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for (pfn, cur) in partial_zero_pages {
-            if self.state_table[pfn].load(Ordering::Acquire) == 0 {
-                let ptr = self.window_ptr(cur)?;
-                // SAFETY: Sibling 4 KiB pages keep this host page mapped RW, `state == 0`, and
-                // `quiesce_fn()` has already drained all pre-discard writers.
-                unsafe {
-                    ptr::write_bytes(ptr, 0, DAX_PAGE_SIZE as usize);
+        if !partial_zero_pages.is_empty() && !self.revoked.load(Ordering::Acquire) {
+            debug_assert!(
+                !self.is_shared,
+                "shared attachments enforce host-page-aligned unmap and never enter partial zeroing"
+            );
+            let mut stage_state =
+                self.custom_stage.get().map(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()));
+            let stage_released = stage_state.as_ref().is_some_and(|s| s.released);
+            if !stage_released {
+                for (pfn, cur) in partial_zero_pages {
+                    let st = self.state_table[pfn].load(Ordering::Acquire);
+                    if st == 2 {
+                        // A post-discard writer faulted and promoted 1 -> 2 during `quiesce_fn()`;
+                        // preserve its dirty bytes (`handle_fault` already marked its host page
+                        // private and recorded it in `charged_private_hps`).
+                        continue;
+                    }
+                    let hp_start = (cur / host_ps) * host_ps;
+                    let hp_idx = hp_start / host_ps;
+                    if st == 0 {
+                        // Revalidate that at least one sibling 4 KiB page inside this host page is
+                        // still live (`state != 0`), proving the host page was NOT evicted or
+                        // reclaimed to `PROT_NONE` during `quiesce_fn()`.
+                        let sibling_live = (0..sub_pages).any(|sub| {
+                            let sub_pfn = self.disk_to_pfn(hp_start + sub * DAX_PAGE_SIZE);
+                            sub_pfn != pfn
+                                && sub_pfn < self.state_table.len()
+                                && self.state_table[sub_pfn].load(Ordering::Acquire) != 0
+                        });
+                        if !sibling_live {
+                            continue;
+                        }
+                    } else if self.state_table[pfn]
+                        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        // Concurrent post-discard writer promoted 1 -> 2; keep its dirty bytes.
+                        continue;
+                    }
+                    let ptr = self.window_ptr(cur)?;
+                    // SAFETY: `!self.is_shared` guarantees no concurrent peer Wasm thread; holding
+                    // `commit_lock`, `inner`, and leaf `stage.state` serializes against concurrent
+                    // `STAGE_UNMAP(Keep)` / `force_cow_break`, `STAGE_MAP`, `commit`, and
+                    // `reclaim`; `st == 1` or `sibling_live` guarantees this host page is mapped RW.
+                    unsafe {
+                        self.write_subpage_bytes(ptr, None);
+                    }
+                    self.mark_host_page_private_locked(
+                        &mut inner,
+                        stage_state.as_deref_mut(),
+                        hp_idx,
+                    );
+                    self.state_table[pfn].store(1, Ordering::Release);
                 }
-                self.state_table[pfn].store(1, Ordering::Release);
             }
         }
 
@@ -2319,6 +2542,7 @@ impl DaxAttachment {
                 continue;
             }
             inner.pins.remove(&hp_idx);
+            inner.charged_private_hps.remove(&hp_idx);
             if let Some(stage) = self.custom_stage.get() {
                 stage.clear_private_range(hp, host_ps);
             }
@@ -2550,7 +2774,11 @@ impl DaxAttachment {
             }
         }
         // 4. Release all embedded arena slab pins and unregister exclusive backing ownership.
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pins.clear();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pins.clear();
+            inner.charged_private_hps.clear();
+        }
         ATTACHED_BACKING_PTRS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3384,7 +3612,11 @@ mod tests {
                 *b = ((i * 37) ^ 0xA5) as u8;
             }
         }
-        let committed = att.commit_with_rearm(|buf| emulate_rearm_dirty(&att, buf)).unwrap();
+        // SAFETY: Single-threaded test with no peer Wasm isolate accessing `mem`.
+        let committed = unsafe {
+            att.commit_with_snapshot_and_quiesce(|buf| emulate_rearm_dirty(&att, buf), || (), || ())
+        }
+        .unwrap();
         assert_eq!(committed, 2);
 
         drop(att);
@@ -3402,5 +3634,462 @@ mod tests {
             assert_eq!(b, ((i * 37) ^ 0xA5) as u8, "shared snapshot byte mismatch at {i}");
         }
         reopened.close().unwrap();
+    }
+
+    /// Partial-page discard Phase 3 must hold `stage.state` (preventing races with
+    /// `STAGE_UNMAP(Keep)`'s `force_cow_break` and promoting the COW-broken host page into
+    /// `private_hps`) and revalidate that the host page was not evicted/reclaimed to `PROT_NONE`
+    /// or released during `quiesce_fn()` (board 15984).
+    #[test]
+    fn partial_discard_phase3_serializes_with_stage_and_revalidates_mapping() {
+        use crate::daemon::create_disk_cell;
+        use std::io::Write as _;
+
+        let _daemon = test_daemon();
+        let host_ps = (16 * 1024u64).max(slabs::page_size());
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
+        assert!(sub_pages >= 4, "test requires >= 4 subpages per host page");
+        let disk_size = 4 * host_ps;
+        let window_len = 4 * host_ps;
+        let capacity = 4 * 1024 * 1024u64;
+
+        let backend = Arc::new(create_disk_cell(DEFAULT_TENANT, capacity, disk_size).unwrap());
+        let seed = vec![0xABu8; disk_size as usize];
+        backend.blocks().write(0, &seed).unwrap();
+        backend.blocks().flush().unwrap();
+
+        let ram_bytes = (4 * host_ps) as usize;
+        let phys_base = 4 * host_ps;
+        let total_bytes = (phys_base + window_len) as usize;
+        // Over-allocate by one 64 KiB Wasm page so we can align `aligned_mem` to `host_ps`
+        // (16 KiB) even on 4 KiB x86_64 hosts where `mmap` only guarantees 4 KiB alignment.
+        let reserve_bytes = total_bytes + 64 * 1024;
+        let mem = reserve_external_memory64(ram_bytes, reserve_bytes).unwrap();
+        let align_pad = ((host_ps - ((mem as usize as u64) % host_ps)) % host_ps) as usize;
+        // SAFETY: `align_pad < host_ps <= 64 KiB`, so `[aligned_mem, aligned_mem + total_bytes)`
+        // lies strictly inside the `reserve_bytes` allocation rooted at `mem`.
+        let aligned_mem = unsafe { mem.add(align_pad) };
+        // SAFETY: `aligned_mem` is a freshly reserved exclusive `total_bytes` slice aligned to
+        // `host_ps` kept alive until after `att` drops.
+        let att = unsafe {
+            DaxAttachment::new_with_host_ps(
+                Arc::clone(&backend),
+                aligned_mem,
+                AttachConfig {
+                    ram_limit: ram_bytes as u64,
+                    phys_base,
+                    window_len,
+                    total_bytes: total_bytes as u64,
+                    disk_size,
+                    read_only: false,
+                    is_shared: false,
+                    private_budget_bytes: host_ps,
+                    dirty_cap: None,
+                },
+                host_ps,
+            )
+        }
+        .unwrap();
+
+        // Attach a `V8CustomStage` backed by a real temporary arena file filled with `0xAB`.
+        let mut arena_file = tempfile::tempfile().unwrap();
+        arena_file.write_all(&seed).unwrap();
+        arena_file.flush().unwrap();
+        let arena_id = ArenaId(1);
+        let mut arenas = HashMap::new();
+        arenas.insert(arena_id, OwnedFd::from(arena_file));
+        let stage =
+            Arc::new(V8CustomStage::new(Arc::downgrade(&att), arenas, window_len, host_ps, false));
+        att.custom_stage.set(Arc::clone(&stage)).ok().expect("stage not previously set");
+
+        let map_clean_hp = |hp_idx: u64| {
+            let hp = hp_idx * host_ps;
+            stage.map(hp, PhysLocation { arena: arena_id, offset: hp }, host_ps).unwrap();
+            for sub in 0..sub_pages {
+                att.state_table[att.disk_to_pfn(hp + sub * DAX_PAGE_SIZE)]
+                    .store(1, Ordering::Release);
+            }
+        };
+
+        // Case 1: Normal partial discard of the first 4 KiB of host page 0 zeroes sub-page 0,
+        // preserves sibling sub-pages, and marks host page 0 private so a subsequent
+        // `STAGE_REMAP(Keep, Anew::Map)` cannot restore old `0xAB` arena bytes over the zeros.
+        map_clean_hp(0);
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe { att.unmap_with_quiesce(0, DAX_PAGE_SIZE, || ()) }.unwrap();
+        assert_eq!(att.state_table[att.disk_to_pfn(0)].load(Ordering::Acquire), 1);
+        assert_eq!(att.state_table[att.disk_to_pfn(DAX_PAGE_SIZE)].load(Ordering::Acquire), 1);
+        // SAFETY: Host page 0 is mapped RW with sub-page 0 zeroed and sibling sub-page 1 live.
+        let (p0, p1) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    aligned_mem.add(phys_base as usize),
+                    DAX_PAGE_SIZE as usize,
+                ),
+                std::slice::from_raw_parts(
+                    aligned_mem.add(phys_base as usize + DAX_PAGE_SIZE as usize),
+                    DAX_PAGE_SIZE as usize,
+                ),
+            )
+        };
+        assert!(p0.iter().all(|&b| b == 0), "discarded 4 KiB slice must be zeroed");
+        assert!(p1.iter().all(|&b| b == 0xAB), "live sibling 4 KiB slice must stay intact");
+        assert!(att.mapped_phys(0).is_none(), "COW-broken host page must leave mapped_hps");
+        stage
+            .remap(
+                0,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map {
+                    offset: 0,
+                    phys: PhysLocation { arena: arena_id, offset: 0 },
+                    len: host_ps,
+                }],
+            )
+            .unwrap();
+        // SAFETY: Host page 0 remains mapped RW after private remap preservation.
+        assert_eq!(
+            unsafe { *aligned_mem.add(phys_base as usize) },
+            0,
+            "STAGE_REMAP(Keep) must not resurrect discarded bytes over private zeroed slice"
+        );
+
+        // Case 2: Concurrent `STAGE_UNMAP(Keep)` + `reclaim_with_quiesce` runs during
+        // `quiesce_fn()` on host page 1, evicting all siblings and installing `PROT_NONE`.
+        // Phase 3 must revalidate and skip zeroing instead of SIGSEGVing or resurrecting state=1.
+        map_clean_hp(1);
+        let hp1 = host_ps;
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe {
+            att.unmap_with_quiesce(hp1, DAX_PAGE_SIZE, || {
+                stage.unmap(hp1, host_ps, Private::Keep).unwrap();
+                let reclaimed = att.reclaim_with_quiesce(None, || ()).unwrap();
+                assert!(
+                    reclaimed >= sub_pages,
+                    "evicted host page 1 must be reclaimed to PROT_NONE"
+                );
+            })
+        }
+        .unwrap();
+        assert_eq!(
+            att.state_table[att.disk_to_pfn(hp1)].load(Ordering::Acquire),
+            0,
+            "discarded sub-page on reclaimed host page must remain state 0"
+        );
+        // Re-faulting host page 1 loads zeros for discarded sub-page 0 and 0xAB for sibling 1.
+        att.handle_fault((phys_base - ram_bytes as u64) + hp1, 8, false);
+        // SAFETY: Host page 1 was just re-faulted RW.
+        unsafe {
+            assert_eq!(*aligned_mem.add(phys_base as usize + hp1 as usize), 0);
+            assert_eq!(
+                *aligned_mem.add(phys_base as usize + hp1 as usize + DAX_PAGE_SIZE as usize),
+                0xAB
+            );
+        }
+
+        // Case 3: `STAGE_UNMAP(Keep)` without reclaim runs during `quiesce_fn()`, evicting all
+        // siblings into `evicted_private_hps`. Phase 3 must leave state 0 so subsequent reclaim
+        // can release the evicted host page cleanly.
+        // SAFETY: Unshared single-threaded test attachment.
+        let _ = unsafe { att.reclaim_with_quiesce(None, || ()) }.unwrap();
+        map_clean_hp(1);
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe {
+            att.unmap_with_quiesce(hp1 + DAX_PAGE_SIZE, DAX_PAGE_SIZE, || {
+                stage.unmap(hp1, host_ps, Private::Keep).unwrap();
+            })
+        }
+        .unwrap();
+        assert_eq!(
+            att.state_table[att.disk_to_pfn(hp1 + DAX_PAGE_SIZE)].load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(stage.evicted_private_hps_len(), 1);
+        // SAFETY: Unshared single-threaded test attachment.
+        let reclaimed = unsafe { att.reclaim_with_quiesce(None, || ()) }.unwrap();
+        assert_eq!(reclaimed, sub_pages);
+        assert_eq!(stage.evicted_private_hps_len(), 0);
+
+        // Case 3b: A read refault during `quiesce_fn()` marks the host page private so a
+        // subsequent `STAGE_REMAP(Keep, Anew::Map)` cannot resurrect discarded bytes, AND Phase 3
+        // re-zeroes any stale pre-discard byte written before `quiesce_fn()` completed
+        // (review 547 #3537).
+        map_clean_hp(2);
+        let hp2 = 2 * host_ps;
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe {
+            att.unmap_with_quiesce(hp2, DAX_PAGE_SIZE, || {
+                // Peer read-faults the discarded sub-page mid-quiesce.
+                att.handle_fault((phys_base - ram_bytes as u64) + hp2, 8, false);
+                assert_eq!(att.state_table[att.disk_to_pfn(hp2)].load(Ordering::Acquire), 1);
+                assert!(
+                    att.mapped_phys(hp2).is_none(),
+                    "in-place read refault must mark COW-broken host page private"
+                );
+                // Simulate a draining pre-discard writer scribbling a stale byte before quiesce
+                // completes (without promoting state 1 -> 2).
+                *aligned_mem.add(phys_base as usize + hp2 as usize) = 0xEE;
+            })
+        }
+        .unwrap();
+        assert_eq!(att.state_table[att.disk_to_pfn(hp2)].load(Ordering::Acquire), 1);
+        // SAFETY: Host page 2 is mapped RW; Phase 3 must have wiped the stale pre-discard byte.
+        assert_eq!(
+            unsafe { *aligned_mem.add(phys_base as usize + hp2 as usize) },
+            0,
+            "Phase 3 must re-zero stale bytes after a mid-quiesce clean read refault"
+        );
+        stage
+            .remap(
+                hp2,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map {
+                    offset: hp2,
+                    phys: PhysLocation { arena: arena_id, offset: hp2 },
+                    len: host_ps,
+                }],
+            )
+            .unwrap();
+        // SAFETY: Host page 2 stays mapped RW and private.
+        assert_eq!(
+            unsafe { *aligned_mem.add(phys_base as usize + hp2 as usize) },
+            0,
+            "STAGE_REMAP(Keep) after mid-quiesce read refault must not restore discarded bytes"
+        );
+
+        // Case 3c: Partial discards charge each newly COW-broken host page once in
+        // `charged_private_hps` independently of `stage.private_hps`, so neither a repeated
+        // discard on the same host page, nor a full unmap of an unrelated uncharged read-copy
+        // page, nor a limited reclaim of an uncharged clean page can corrupt the budget
+        // (review 547 #3538, review 549 #3544).
+        assert_eq!(att.inner.lock().unwrap().charged_private_hps.len(), 1);
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe { att.unmap_with_quiesce(hp2 + DAX_PAGE_SIZE, DAX_PAGE_SIZE, || ()) }.unwrap();
+        assert_eq!(
+            att.inner.lock().unwrap().charged_private_hps.len(),
+            1,
+            "second partial discard on an already-charged host page must not double-charge budget"
+        );
+        map_clean_hp(3);
+        let hp3 = 3 * host_ps;
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe { att.unmap_with_quiesce(hp3, DAX_PAGE_SIZE, || ()) }.unwrap();
+        assert_eq!(att.inner.lock().unwrap().charged_private_hps.len(), 2);
+
+        // Simulate an uncharged read-copy private page on host page 0 (in `stage.private_hps`
+        // only, NOT in `charged_private_hps`): fully unmapping it must NOT retire hp 2 or hp 3's
+        // charge.
+        map_clean_hp(0);
+        stage.mark_private_range(0, host_ps);
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe { att.unmap_with_quiesce(0, host_ps, || ()) }.unwrap();
+        assert_eq!(
+            att.inner.lock().unwrap().charged_private_hps.len(),
+            2,
+            "full unmap of an uncharged stage-private page must not subtract charged pages"
+        );
+
+        // Limited reclaim of an uncharged clean page on host page 1 must also preserve the two
+        // charged pages on host pages 2 and 3.
+        map_clean_hp(1);
+        // SAFETY: Unshared single-threaded test attachment.
+        let limited = unsafe { att.reclaim_with_quiesce(Some(sub_pages), || ()) }.unwrap();
+        assert_eq!(limited, sub_pages);
+        assert_eq!(
+            att.inner.lock().unwrap().charged_private_hps.len(),
+            2,
+            "limited reclaim of an uncharged clean page must not retire charged pages"
+        );
+
+        let reclaimed_before_commit = att.stats().reclaimed_pages;
+        let committed = att.commit_with_rearm(|_| 0).unwrap();
+        assert_eq!(committed, 0);
+        assert!(
+            att.stats().reclaimed_pages > reclaimed_before_commit,
+            "zero-dirty commit must auto-reclaim private host pages created by partial discards"
+        );
+        assert!(att.inner.lock().unwrap().charged_private_hps.is_empty());
+
+        // Case 4: `on_daemon_lost()` runs during `quiesce_fn()`. Phase 3 sees `state.released`
+        // and does not resurrect `state_table = 1`.
+        map_clean_hp(1);
+        // SAFETY: Unshared single-threaded test attachment.
+        unsafe {
+            att.unmap_with_quiesce(hp1 + 2 * DAX_PAGE_SIZE, DAX_PAGE_SIZE, || {
+                stage.on_daemon_lost();
+            })
+        }
+        .unwrap();
+        assert_eq!(
+            att.state_table[att.disk_to_pfn(hp1 + 2 * DAX_PAGE_SIZE)].load(Ordering::Acquire),
+            0
+        );
+
+        att.revoke_window();
+        drop(att);
+        backend.close().unwrap();
+        drop(backend);
+        // SAFETY: Releasing external mmap reservation after `att` dropped.
+        unsafe {
+            external_memory_deleter(mem.cast(), reserve_bytes, reserve_bytes as *mut c_void);
+        }
+    }
+
+    /// Safe test helpers `reclaim()` and `unmap()` must refuse shared `DaxAttachment`s so no
+    /// shared caller can bypass the quiesce barrier, while `unsafe` `*_with_quiesce` invokes the
+    /// supplied barrier (board 15985).
+    #[test]
+    fn shared_attachment_rejects_no_barrier_reclaim_and_unmap() {
+        use crate::daemon::create_disk_cell;
+
+        let _daemon = test_daemon();
+        let disk_size = 256 * 1024u64;
+        let window_len = 256 * 1024u64;
+        let capacity = 4 * 1024 * 1024u64;
+        let backend = Arc::new(create_disk_cell(DEFAULT_TENANT, capacity, disk_size).unwrap());
+
+        let ram_bytes = 64 * 1024usize;
+        let phys_base = 64 * 1024u64;
+        let total_bytes = (phys_base + window_len) as usize;
+        let mem = reserve_external_memory64(ram_bytes, total_bytes).unwrap();
+        // SAFETY: `mem` is a freshly reserved exclusive `total_bytes` allocation kept alive until
+        // after `att` drops.
+        let att = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&backend),
+                mem,
+                AttachConfig {
+                    ram_limit: ram_bytes as u64,
+                    phys_base,
+                    window_len,
+                    total_bytes: total_bytes as u64,
+                    disk_size,
+                    read_only: false,
+                    is_shared: true,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        }
+        .unwrap();
+
+        att.handle_fault(0, 8, false);
+        assert!(
+            att.commit_with_rearm(|_| 0).is_err(),
+            "no-barrier commit_with_rearm() must refuse shared attachment"
+        );
+        assert!(att.reclaim(None).is_err(), "no-barrier reclaim() must refuse shared attachment");
+        assert!(
+            att.unmap(0, DAX_PAGE_SIZE).is_err(),
+            "no-barrier unmap() must refuse shared attachment"
+        );
+
+        let mut unmap_quiesced = false;
+        // SAFETY: Single-threaded test with no peer Wasm isolate accessing `mem`.
+        unsafe {
+            att.unmap_with_quiesce(0, slabs::page_size(), || {
+                unmap_quiesced = true;
+            })
+        }
+        .unwrap();
+        assert!(unmap_quiesced, "unmap_with_quiesce must invoke caller quiesce barrier");
+
+        att.handle_fault(slabs::page_size(), 8, false);
+        let mut reclaim_quiesced = false;
+        // SAFETY: Single-threaded test with no peer Wasm isolate accessing `mem`.
+        let reclaimed = unsafe {
+            att.reclaim_with_quiesce(None, || {
+                reclaim_quiesced = true;
+            })
+        }
+        .unwrap();
+        assert!(reclaim_quiesced, "reclaim_with_quiesce must invoke caller quiesce barrier");
+        assert!(reclaimed > 0);
+
+        att.revoke_window();
+        drop(att);
+        backend.close().unwrap();
+        drop(backend);
+        // SAFETY: Releasing external mmap reservation after `att` dropped.
+        unsafe {
+            external_memory_deleter(mem.cast(), total_bytes, total_bytes as *mut c_void);
+        }
+
+        // On a 16 KiB host, a shared attachment must reject sub-host-page unmaps before touching
+        // `BlockDevice` or `state_table` while still allowing host-page-aligned unmaps
+        // (review 549 #3543).
+        let host_ps = (16 * 1024u64).max(slabs::page_size());
+        let shared_disk_size = 4 * host_ps;
+        let shared_window_len = 4 * host_ps;
+        let shared_backend =
+            Arc::new(create_disk_cell(DEFAULT_TENANT, capacity, shared_disk_size).unwrap());
+        let seed = vec![0x5Du8; shared_disk_size as usize];
+        shared_backend.blocks().write(0, &seed).unwrap();
+        shared_backend.blocks().flush().unwrap();
+
+        let shared_ram = (4 * host_ps) as usize;
+        let shared_phys_base = 4 * host_ps;
+        let shared_total = (shared_phys_base + shared_window_len) as usize;
+        let shared_reserve = shared_total + 64 * 1024;
+        let raw_mem = reserve_external_memory64(shared_ram, shared_reserve).unwrap();
+        let pad = ((host_ps - ((raw_mem as usize as u64) % host_ps)) % host_ps) as usize;
+        // SAFETY: `pad < host_ps <= 64 KiB`, within `shared_reserve`.
+        let aligned = unsafe { raw_mem.add(pad) };
+        // SAFETY: `aligned` is an exclusive `host_ps`-aligned `shared_total` slice.
+        let shared_att = unsafe {
+            DaxAttachment::new_with_host_ps(
+                Arc::clone(&shared_backend),
+                aligned,
+                AttachConfig {
+                    ram_limit: shared_ram as u64,
+                    phys_base: shared_phys_base,
+                    window_len: shared_window_len,
+                    total_bytes: shared_total as u64,
+                    disk_size: shared_disk_size,
+                    read_only: false,
+                    is_shared: true,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+                host_ps,
+            )
+        }
+        .unwrap();
+
+        shared_att.handle_fault(0, 8, false);
+        // SAFETY: Single-threaded test with no peer isolate accessing `aligned`.
+        let sub_res = unsafe { shared_att.unmap_with_quiesce(0, DAX_PAGE_SIZE, || ()) };
+        assert!(
+            sub_res.is_err(),
+            "shared attachment must refuse sub-host-page unmap when host_ps > 4 KiB"
+        );
+        assert_eq!(shared_att.state_table[shared_att.disk_to_pfn(0)].load(Ordering::Acquire), 1);
+        let mut check_block = [0u8; 16];
+        shared_backend.blocks().read(0, &mut check_block).unwrap();
+        assert_eq!(
+            check_block, [0x5Du8; 16],
+            "rejected sub-host-page unmap must not discard bytes in BlockDevice"
+        );
+
+        let mut aligned_quiesced = false;
+        // SAFETY: Single-threaded test with no peer isolate accessing `aligned`.
+        unsafe {
+            shared_att.unmap_with_quiesce(0, host_ps, || {
+                aligned_quiesced = true;
+            })
+        }
+        .unwrap();
+        assert!(aligned_quiesced);
+        assert_eq!(shared_att.state_table[shared_att.disk_to_pfn(0)].load(Ordering::Acquire), 0);
+
+        shared_att.revoke_window();
+        drop(shared_att);
+        shared_backend.close().unwrap();
+        drop(shared_backend);
+        // SAFETY: Releasing external mmap reservation after `shared_att` dropped.
+        unsafe {
+            external_memory_deleter(raw_mem.cast(), shared_reserve, shared_reserve as *mut c_void);
+        }
     }
 }

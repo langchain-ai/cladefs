@@ -750,15 +750,18 @@ unsafe extern "C" fn js_disk_unmap(env: NapiEnv, info: NapiCallbackInfo) -> Napi
         let len = env.get_u64(argv[2], "len")?;
         if let Some(attached) = handle.attachment.as_ref() {
             let mem = attached.get_memory_value(env)?;
-            attached.dax.unmap_with_quiesce(off, len, || {
-                if attached.is_shared {
-                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                    // `PROT_NONE` on discarded full host pages.
-                    unsafe {
+            // SAFETY: Runs synchronously on the owning V8 isolate's JS thread; for shared
+            // memories, `node_wasm_dax_quiesce` drains all in-flight peer Wasm readers/writers
+            // before Phase 3 zeroes partial host pages or installs `PROT_NONE`.
+            unsafe {
+                attached.dax.unmap_with_quiesce(off, len, || {
+                    if attached.is_shared {
+                        // SAFETY: Drains in-flight shared-memory Wasm readers/writers before
+                        // zeroing partial host pages or installing `PROT_NONE` on full pages.
                         node_wasm_dax_quiesce(env.0, mem);
                     }
-                }
-            })?;
+                })?;
+            }
         } else {
             ensure!(!handle.read_only, "cannot unmap on a read-only DAX disk");
             let backend = handle.backend.as_ref().context("disk handle is closed")?;
@@ -807,15 +810,18 @@ unsafe extern "C" fn js_disk_reclaim(env: NapiEnv, info: NapiCallbackInfo) -> Na
         let reclaimed = match handle.attachment.as_ref() {
             Some(attached) => {
                 let mem = attached.get_memory_value(env)?;
-                attached.dax.reclaim_with_quiesce(max_pages, || {
-                    if attached.is_shared {
-                        // SAFETY: Drains in-flight shared-memory Wasm readers before installing
-                        // `PROT_NONE` on reclaimed host pages.
-                        unsafe {
+                // SAFETY: Runs synchronously on the owning V8 isolate's JS thread; for shared
+                // memories, `node_wasm_dax_quiesce` drains all in-flight peer Wasm readers before
+                // Phase 3 installs `PROT_NONE` on reclaimed host pages.
+                unsafe {
+                    attached.dax.reclaim_with_quiesce(max_pages, || {
+                        if attached.is_shared {
+                            // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                            // `PROT_NONE` on reclaimed host pages.
                             node_wasm_dax_quiesce(env.0, mem);
                         }
-                    }
-                })?
+                    })?
+                }
             }
             None => 0,
         };

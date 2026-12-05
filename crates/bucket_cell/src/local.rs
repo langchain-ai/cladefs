@@ -118,7 +118,14 @@ impl Local {
         };
         let run = move || {
             let _locked = take()?;
-            futures::executor::block_on(write(this))
+            #[cfg(madsim)]
+            {
+                futures::executor::block_on(write(this))
+            }
+            #[cfg(not(madsim))]
+            {
+                outside_tokio::run(move || futures::executor::block_on(write(this)))?
+            }
         };
         match runtime.spawn_blocking(run).await {
             Ok(done) => done,
@@ -282,6 +289,158 @@ async fn yield_now() {
 /// The bucket's failure, saying `why`.
 fn generic(why: String) -> object_store::Error {
     object_store::Error::Generic { store: "Local", source: why.into() }
+}
+
+/// Runs `Local::locked_write`'s body on a thread with no Tokio runtime entered (board 15997).
+///
+/// `Local::locked_write` holds its directory `flock` on a Tokio `spawn_blocking` thread so caller
+/// cancellation and runtime shutdown both wait for the in-flight write before releasing the lock
+/// (hotbed reviews 49, 51, board 9578). `object_store::local::LocalFileSystem`, however, calls
+/// `tokio::runtime::Handle::try_current().spawn_blocking(...)` whenever a Tokio runtime context is
+/// active on the current thread — which is true on Tokio's own blocking threads. When concurrent
+/// `locked_write` calls saturate `max_blocking_threads` (64 on `cladefs bucket`), every blocking
+/// thread parks inside `futures::executor::block_on` waiting for a nested `spawn_blocking` task
+/// that can never be scheduled. Running `write` on a plain OS worker thread ensures
+/// `Handle::try_current()` returns `Err`, so `LocalFileSystem` executes filesystem I/O inline on
+/// that worker without re-entering Tokio's blocking pool.
+#[cfg(not(madsim))]
+mod outside_tokio {
+    use super::{Result, generic};
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+    use std::time::Duration;
+
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct State {
+        queue: VecDeque<Job>,
+        idle: usize,
+        workers: usize,
+    }
+
+    struct Pool {
+        state: Mutex<State>,
+        wake: Condvar,
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+
+    fn pool() -> &'static Pool {
+        POOL.get_or_init(|| Pool {
+            state: Mutex::new(State { queue: VecDeque::new(), idle: 0, workers: 0 }),
+            wake: Condvar::new(),
+        })
+    }
+
+    struct WorkerGuard {
+        pool: &'static Pool,
+        finished: bool,
+    }
+
+    impl WorkerGuard {
+        fn new(pool: &'static Pool) -> Self {
+            Self { pool, finished: false }
+        }
+
+        fn finish(&mut self, state: &mut State) {
+            if !self.finished {
+                self.finished = true;
+                state.workers -= 1;
+                if state.workers == 0 {
+                    // No worker remains to drain queued jobs; drop them so waiters fail instead of
+                    // hanging.
+                    state.queue.clear();
+                }
+            }
+        }
+    }
+
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            if !self.finished {
+                let mut state = self.pool.state.lock().unwrap_or_else(|err| err.into_inner());
+                self.finish(&mut state);
+            }
+        }
+    }
+
+    fn worker(pool: &'static Pool) {
+        let mut guard = WorkerGuard::new(pool);
+        let mut state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(job) = state.queue.pop_front() {
+                drop(state);
+                job();
+                state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
+                continue;
+            }
+            state.idle += 1;
+            let (next, waited) = pool
+                .wake
+                .wait_timeout_while(state, IDLE_TIMEOUT, |state| state.queue.is_empty())
+                .unwrap_or_else(|err| err.into_inner());
+            state = next;
+            state.idle -= 1;
+            if let Some(job) = state.queue.pop_front() {
+                drop(state);
+                job();
+                state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
+                continue;
+            }
+            if waited.timed_out() {
+                guard.finish(&mut state);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn run<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> Result<R> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = tx.send(outcome);
+        });
+        let pool = pool();
+        let spawn = {
+            let mut state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.queue.push_back(job);
+            if state.idle >= state.queue.len() {
+                pool.wake.notify_one();
+                false
+            } else {
+                state.workers += 1;
+                true
+            }
+        };
+        let mut spawn_err = None;
+        if spawn
+            && let Err(err) = std::thread::Builder::new()
+                .name("cladefs local io".to_owned())
+                .spawn(move || worker(pool))
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.workers -= 1;
+            if state.workers == 0 {
+                // Drop unserviceable queued jobs so waiters fail instead of hanging, then fall
+                // through to `rx.recv()` in case an already-running worker completed this job
+                // before exiting (hotbed review 542, finding #3492).
+                state.queue.clear();
+                spawn_err = Some(err);
+            } else {
+                pool.wake.notify_one();
+            }
+        }
+        match rx.recv() {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => Err(generic(match spawn_err {
+                Some(err) => format!("spawning local bucket worker: {err}"),
+                None => "local bucket worker stopped before running write".to_owned(),
+            })),
+        }
+    }
 }
 
 impl fmt::Display for Local {
@@ -658,5 +817,73 @@ mod tests {
         assert_eq!(overwriting.join().unwrap(), [3]);
         lock.try_lock().unwrap();
         scenario.teardown();
+    }
+
+    /// Board 15997: `Local::locked_write` must not deadlock Tokio's blocking pool even when
+    /// `max_blocking_threads` is smaller than the number of concurrent writes (down to 1).
+    /// Previously, running `LocalFileSystem` inside `runtime.spawn_blocking` re-entered
+    /// `spawn_blocking` on the same runtime and deadlocked permanently once all blocking threads
+    /// were occupied.
+    #[cfg(not(madsim))]
+    #[test]
+    fn locked_writes_do_not_deadlock_a_small_blocking_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let timed = runtime.block_on(async {
+            let bucket = file(dir.path());
+            let mut keys = Vec::new();
+            for i in 0..16u32 {
+                let key = format!("dir-{i}/object");
+                let version =
+                    bucket.put(&key, b"init".to_vec().into(), PutMode::Create).await.unwrap();
+                keys.push((key, version));
+            }
+            let work = async {
+                let tasks = keys.into_iter().enumerate().map(|(i, (key, version))| {
+                    let bucket = bucket.clone();
+                    tokio::spawn(async move {
+                        bucket
+                            .put(
+                                &key,
+                                format!("v{i}").into_bytes().into(),
+                                PutMode::Update(version),
+                            )
+                            .await
+                            .unwrap();
+                        bucket
+                            .put(&key, format!("ov{i}").into_bytes().into(), PutMode::Overwrite)
+                            .await
+                            .unwrap();
+                        if i % 2 == 0 {
+                            bucket.delete(&key).await.unwrap();
+                        }
+                    })
+                });
+                futures::future::try_join_all(tasks).await.unwrap();
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(10), work).await.is_err() {
+                return Err("locked writes deadlocked a 1-thread Tokio blocking pool");
+            }
+            for i in 0..16u32 {
+                let key = format!("dir-{i}/object");
+                if i % 2 == 0 {
+                    assert_eq!(bucket.get(&key).await.err(), Some(Error::NotFound));
+                } else {
+                    assert_eq!(bucket.get(&key).await.unwrap().bytes, format!("ov{i}").as_bytes());
+                }
+            }
+            Ok(())
+        });
+        if let Err(msg) = timed {
+            // Bound runtime teardown on regression so a wedged blocking thread does not hang
+            // `Drop for Runtime` indefinitely (hotbed review 542, finding #3493).
+            runtime.shutdown_background();
+            panic!("{msg}");
+        }
     }
 }

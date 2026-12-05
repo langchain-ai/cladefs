@@ -25,13 +25,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guest_results import case_lines, case_logs  # noqa: E402
 
-CASES = ("cells-per-host", "cells-per-host-dax", "cells-per-host-dax-zygote")
+CASES = ("cells-per-host-dax", "cells-per-host-dax-zygote")
 
 # The fewest VMs each case may hold, by case: a run on the test host recorded (docs/measurements),
-# with a margin. cells-per-host-dax held 181 VMs in 16 GiB on ubu1 (r5649d, 2026-11-22,
-# docs/measurements/ubu1-cells-per-host-dax-2026-11-22.md), 180 and 181 again; 160 leaves runs'
-# spread and others' load. cells-per-host, without DAX, has none: DAX is what density is for.
-FLOORS = {"cells-per-host-dax": 160}
+# with a margin. On vultr-cdg-e019 in a 16 GiB cgroup with jailed Firecrackers and a release guest
+# kernel (2026-12-05, docs/measurements/vultr-cells-per-host-xfs-dax-2026-12-05.md),
+# cells-per-host-dax held 120–121 VMs (without VM cgroup reclaim; 175+ VMs on ubu1 with zram VM
+# reclaim) and cells-per-host-dax-zygote held 993 VMs cleanly (1,003 before ENOMEM). Floors of 105
+# and 850 leave ~13–14% margin for host/run spread.
+FLOORS = {
+    "cells-per-host-dax": 105,
+    "cells-per-host-dax-zygote": 850,
+}
 
 PREFIX = "cells-per-host: "
 FIELD = re.compile(r"(\w+)=(\S+)")
