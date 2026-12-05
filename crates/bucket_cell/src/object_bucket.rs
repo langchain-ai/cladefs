@@ -5061,8 +5061,15 @@ pub(crate) mod tests {
             ("my.bucket", "https://storage.googleapis.com/my%2Ebucket/cells/1"),
             ("team-data_01.prod", "https://storage.googleapis.com/team%2Ddata%5F01%2Eprod/cells/1"),
             ("my-bucket", "http://127.0.0.1:10000/devstoreaccount1/my%2Dbucket/cells/1"),
-            // Dotted S3 virtual-hosted-style bucket names.
+            // Dotted S3 virtual-hosted-style bucket names (including one sharing a prefix with
+            // regional STS, review 633 #3997) and trailing DNS root dot.
             ("my.bucket", "https://my.bucket.s3.us-east-1.amazonaws.com/cells/1"),
+            ("my.bucket", "https://my.bucket.s3.us-east-1.amazonaws.com./cells/1"),
+            ("sts.us-east-1", "https://sts.us-east-1.s3.us-east-1.amazonaws.com/cells/1"),
+            (
+                "my-bucket--use1-az4--x-s3",
+                "https://my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/cells/1",
+            ),
         ];
         let unnamed = [
             ("cladefs", "http://169.254.169.254/cladefs/meta-data/iam/security-credentials/"),
@@ -5072,8 +5079,19 @@ pub(crate) mod tests {
                 "metadata",
                 "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
             ),
+            (
+                "metadata",
+                "http://metadata.google.internal./computeMetadata/v1/instance/service-accounts/default/token",
+            ),
             ("cladefs", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts.us-east-1", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts.us-east-1", "https://sts.us-east-1.amazonaws.com./"),
+            ("sts-fips.us-east-1", "https://sts-fips.us-east-1.amazonaws.com/"),
+            ("oauth2", "https://oauth2.googleapis.com/token"),
+            ("oauth2", "https://oauth2.googleapis.com./token"),
             ("cladefs", "https://oauth2.googleapis.com/token"),
+            ("login", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
             ("cladefs", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
             ("cladefs", "https://storage.googleapis.com/a/b/cladefs"),
             ("my-bucket", "https://storage.googleapis.com/a/b/my%2Dbucket"),
