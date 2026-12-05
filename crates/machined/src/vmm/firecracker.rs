@@ -769,10 +769,25 @@ pub(crate) struct Vm {
     ended: watch::Receiver<Option<Ended>>,
 }
 
+/// Awaits `fut`, returning `Status::cancelled` immediately if `cancel` transitions to `true`
+/// (e.g. `DeleteMachine { force: true }` interrupting Linux `STARTING`; review 555 #3581).
+async fn or_cancelled<T>(
+    cancel: &mut watch::Receiver<bool>,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, Status> {
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|&c| c) => {
+            Err(Status::cancelled("machine start aborted by forced delete"))
+        }
+        res = fut => Ok(res),
+    }
+}
+
 impl Vm {
     /// Boots a Firecracker VM of `spec` (its kernel/initramfs resolved inside `ctx.images`).
     pub(crate) async fn start(
-        ctx: StartContext,
+        mut ctx: StartContext,
         spec: proto::MachineSpec,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
@@ -782,11 +797,10 @@ impl Vm {
         let plan = checks::plan(&ctx.images, &spec)?;
         let cpu_fingerprint = host_cpu_fingerprint()?;
         let root_cell = plan.root;
-        let cell_cap = ctx
-            .cladefs
-            .cell_capacity(root_cell)
-            .await
-            .map_err(|e| errno_status(&format!("inspecting root cell {root_cell}"), e))?;
+        let cell_cap =
+            or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(root_cell))
+                .await?
+                .map_err(|e| errno_status(&format!("inspecting root cell {root_cell}"), e))?;
         let dax_bytes = match plan.root_dax_window_bytes {
             Some(explicit) => {
                 if explicit < cell_cap {
@@ -861,18 +875,27 @@ impl Vm {
 
         // Scope Firecracker's cladefsd VM socket exclusively to this VM's authorized root cell
         // and own it `0600` by `(vm_uid, vm_gid)` inside the VM's jail.
-        let vm_cladefs_guard =
-            match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid).await {
-                Ok(g) => g,
-                Err(e) => {
-                    cleanup.jail = Some(jail);
-                    cleanup.finish(true).await;
-                    return Err(errno_status(
-                        &format!("serving cell-scoped cladefs socket for {root_cell}"),
-                        e,
-                    ));
-                }
-            };
+        let vm_cladefs_guard = match or_cancelled(
+            &mut ctx.cancel,
+            ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid),
+        )
+        .await
+        {
+            Ok(Ok(g)) => g,
+            Ok(Err(e)) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(errno_status(
+                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                    e,
+                ));
+            }
+            Err(cancelled) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(cancelled);
+            }
+        };
         cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
 
         // Bridge host vsock symlink and peer-checked port relays for `vsock_listen_ports`.
@@ -905,29 +928,45 @@ impl Vm {
                 }
             },
             None => {
-                let mem_cell = match ctx
-                    .cladefs
-                    .create_ephemeral_memory_cell(root_cell.tenant, memory_bytes)
-                    .await
+                let mem_cell = match or_cancelled(
+                    &mut ctx.cancel,
+                    ctx.cladefs.create_ephemeral_memory_cell(root_cell.tenant, memory_bytes),
+                )
+                .await
                 {
-                    Ok(c) => c,
-                    Err(e) => {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(errno_status("creating ephemeral memory cell", e));
                     }
+                    Err(cancelled) => {
+                        cleanup.jail = Some(jail);
+                        cleanup.finish(true).await;
+                        return Err(cancelled);
+                    }
                 };
                 let mem_sock = jail.host_mem_sock();
-                let served =
-                    match ctx.cladefs.serve_memory(mem_cell, &mem_sock, vm_uid, vm_gid).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = ctx.cladefs.delete_cell(mem_cell).await;
-                            cleanup.jail = Some(jail);
-                            cleanup.finish(true).await;
-                            return Err(errno_status("serving ephemeral memory cell", e));
-                        }
-                    };
+                let served = match or_cancelled(
+                    &mut ctx.cancel,
+                    ctx.cladefs.serve_memory(mem_cell, &mem_sock, vm_uid, vm_gid),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        cleanup.jail = Some(jail);
+                        cleanup.finish(true).await;
+                        return Err(errno_status("serving ephemeral memory cell", e));
+                    }
+                    Err(cancelled) => {
+                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        cleanup.jail = Some(jail);
+                        cleanup.finish(true).await;
+                        return Err(cancelled);
+                    }
+                };
                 cleanup.auto_mem =
                     Some(AutoMemCell { cladefs: ctx.cladefs.clone(), cell: mem_cell, served });
             }
@@ -964,13 +1003,20 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd).await {
-            Ok(c) => ChildKillOnDrop::new(c),
-            Err(e) => {
-                cleanup.finish(true).await;
-                return Err(e);
-            }
-        };
+        let mut child =
+            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
+                .await
+            {
+                Ok(Ok(c)) => ChildKillOnDrop::new(c),
+                Ok(Err(e)) => {
+                    cleanup.finish(true).await;
+                    return Err(e);
+                }
+                Err(cancelled) => {
+                    cleanup.finish(true).await;
+                    return Err(cancelled);
+                }
+            };
         let pid = child.as_ref().id();
 
         // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
@@ -996,7 +1042,7 @@ impl Vm {
         spawn_console_pump(stdout, console.clone());
         spawn_console_pump(stderr, console);
 
-        let setup_res: Result<(), Status> = async {
+        let setup_fut = async {
             wait_for_socket(&api_sock, child.as_mut()).await?;
 
             fc_http::request(
@@ -1120,9 +1166,12 @@ impl Vm {
             )
             .await?;
 
-            Ok(())
-        }
-        .await;
+            Ok::<(), Status>(())
+        };
+        let setup_res: Result<(), Status> = match or_cancelled(&mut ctx.cancel, setup_fut).await {
+            Ok(res) => res,
+            Err(cancelled) => Err(cancelled),
+        };
 
         if let Err(err) = setup_res {
             child.kill_and_wait().await;
@@ -1151,7 +1200,7 @@ impl Vm {
     /// Restores a Firecracker VM from a snapshot (`PUT /snapshot/load`), returning
     /// `(Vm, restored_spec)`.
     pub(crate) async fn restore(
-        ctx: StartContext,
+        mut ctx: StartContext,
         restore: RestoreSpec,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, proto::MachineSpec), Status> {
@@ -1297,18 +1346,27 @@ impl Vm {
         }
 
         // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
-        let vm_cladefs_guard =
-            match ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid).await {
-                Ok(g) => g,
-                Err(e) => {
-                    cleanup.jail = Some(jail);
-                    cleanup.finish(true).await;
-                    return Err(errno_status(
-                        &format!("serving cell-scoped cladefs socket for {root_cell}"),
-                        e,
-                    ));
-                }
-            };
+        let vm_cladefs_guard = match or_cancelled(
+            &mut ctx.cancel,
+            ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid),
+        )
+        .await
+        {
+            Ok(Ok(g)) => g,
+            Ok(Err(e)) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(errno_status(
+                    &format!("serving cell-scoped cladefs socket for {root_cell}"),
+                    e,
+                ));
+            }
+            Err(cancelled) => {
+                cleanup.jail = Some(jail);
+                cleanup.finish(true).await;
+                return Err(cancelled);
+            }
+        };
         cleanup.vm_cladefs_guard = Some(vm_cladefs_guard);
 
         let vsock_bridge = match VsockBridge::create(
@@ -1358,13 +1416,20 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd).await {
-            Ok(c) => ChildKillOnDrop::new(c),
-            Err(e) => {
-                cleanup.finish(true).await;
-                return Err(e);
-            }
-        };
+        let mut child =
+            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
+                .await
+            {
+                Ok(Ok(c)) => ChildKillOnDrop::new(c),
+                Ok(Err(e)) => {
+                    cleanup.finish(true).await;
+                    return Err(e);
+                }
+                Err(cancelled) => {
+                    cleanup.finish(true).await;
+                    return Err(cancelled);
+                }
+            };
         let pid = child.as_ref().id();
 
         let cgroup = match VmCgroup::attach(

@@ -3154,7 +3154,7 @@ mod linux_main {
                             break;
                         }
                     }
-                    ToVmm::Persisted { result } => {
+                    ToVmm::Persisted { result, .. } => {
                         let _ = persisted_tx.send(result);
                     }
                     ToVmm::Ready
@@ -3213,7 +3213,7 @@ mod linux_main {
             let _guard = vmm.send_lock.lock().expect("send_lock");
             mem_proto::send(
                 &vmm.stream,
-                &FromVmm::Persist { private: Some(pages) },
+                &FromVmm::Persist { id: None, private: Some(pages) },
                 &[priv_file.as_raw_fd()],
             )
         };

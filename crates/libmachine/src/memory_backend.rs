@@ -71,21 +71,28 @@ impl Tracked {
     }
 }
 
+type PendingPersist = Mutex<Option<(u64, mpsc::SyncSender<PersistedResult>)>>;
+
 /// Guest RAM served by `cladefsd`'s `ServeMemory` memory backend (`Mappings` protocol).
 pub struct MemoryBackend {
     ram: Arc<GuestRam>,
     writer: Arc<Mutex<UnixStream>>,
     tracked: Arc<Mutex<Tracked>>,
     lost: Arc<AtomicBool>,
-    /// Single-slot correlation for an in-flight `FromVmm::Persist` request; unsolicited or duplicate
-    /// `ToVmm::Persisted` replies see `None` and tear down the connection (review 550 #3564).
-    pending_persist: Arc<Mutex<Option<mpsc::SyncSender<PersistedResult>>>>,
+    /// Monotonic request ID assigned to each `FromVmm::Persist` so a delayed duplicate
+    /// `ToVmm::Persisted` from an earlier request can never satisfy a later snapshot (review 555
+    /// #3580).
+    next_persist_id: u64,
+    /// Single-slot `(expected_id, sender)` correlation for an in-flight `FromVmm::Persist`
+    /// request; unsolicited, duplicate, or mismatched-ID `ToVmm::Persisted` replies tear down the
+    /// connection (review 550 #3564, review 555 #3580).
+    pending_persist: Arc<PendingPersist>,
 }
 
 /// Clears `pending_persist` on exit from [`MemoryBackend::persist_within`] so no stale sender can
 /// outlive the call.
 struct PendingPersistGuard<'a> {
-    slot: &'a Mutex<Option<mpsc::SyncSender<PersistedResult>>>,
+    slot: &'a PendingPersist,
 }
 
 impl Drop for PendingPersistGuard<'_> {
@@ -384,8 +391,7 @@ impl MemoryBackend {
             stream.try_clone().map_err(|e| format!("cloning memory backend socket: {e}"))?,
         ));
         let lost = Arc::new(AtomicBool::new(false));
-        let pending_persist: Arc<Mutex<Option<mpsc::SyncSender<PersistedResult>>>> =
-            Arc::new(Mutex::new(None));
+        let pending_persist: Arc<PendingPersist> = Arc::new(Mutex::new(None));
         let reader_ram = Arc::clone(&ram);
         let reader_tracked = Arc::clone(&tracked);
         let reader_writer = Arc::clone(&writer);
@@ -416,15 +422,25 @@ impl MemoryBackend {
                                 break;
                             }
                         }
-                        ToVmm::Persisted { result } => {
+                        ToVmm::Persisted { id, result } => {
                             let pending =
                                 reader_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                            let Some(tx) = pending else {
+                            let Some((expected_id, tx)) = pending else {
                                 // Unsolicited or duplicate `Persisted` reply with no outstanding
                                 // persist request: treat as protocol violation and disconnect
                                 // (review 550 #3564).
                                 break;
                             };
+                            if id != Some(expected_id) {
+                                // Delayed duplicate or mismatched-ID reply from a prior persist:
+                                // fail the current persist as a protocol violation and tear down
+                                // the connection (review 555 #3580).
+                                let _ = tx.send(PersistedResult::ProtocolErr(format!(
+                                    "memory backend Persisted id mismatch: expected {expected_id}, \
+                                     got {id:?}"
+                                )));
+                                break;
+                            }
                             let parsed = parse_persisted(&result);
                             let protocol_err = matches!(parsed, PersistedResult::ProtocolErr(_));
                             if tx.send(parsed).is_err() || protocol_err {
@@ -447,7 +463,7 @@ impl MemoryBackend {
             })
             .map_err(|e| format!("spawning memory backend reader: {e}"))?;
 
-        Ok(Self { ram, writer, tracked, lost, pending_persist })
+        Ok(Self { ram, writer, tracked, lost, next_persist_id: 1, pending_persist })
     }
 
     /// The guest RAM mapped by this backend.
@@ -500,16 +516,21 @@ impl MemoryBackend {
                 })
             })
             .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        let req_id = self.next_persist_id;
+        self.next_persist_id = self
+            .next_persist_id
+            .checked_add(1)
+            .ok_or_else(|| "memory backend persist request ID space exhausted".to_owned())?;
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut slot = self.pending_persist.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_lost() {
                 return Err("the memory backend went".into());
             }
-            *slot = Some(tx);
+            *slot = Some((req_id, tx));
         }
         let _pending_guard = PendingPersistGuard { slot: &self.pending_persist };
-        let persist = FromVmm::Persist { private: Some(pages) };
+        let persist = FromVmm::Persist { id: Some(req_id), private: Some(pages) };
         let sent = protocol::send(
             &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
             &persist,
@@ -835,6 +856,7 @@ mod tests {
             protocol::send(
                 &stream,
                 &ToVmm::Persisted {
+                    id: None,
                     result: serde_json::json!({
                         "tenant": 1,
                         "cell": 2,
@@ -867,5 +889,76 @@ mod tests {
         assert!(err.contains("went"), "unexpected error: {err}");
         drop(backend);
         drop(server);
+    }
+
+    /// review 555 #3580: a delayed duplicate `ToVmm::Persisted` echoing an earlier persist's `id`
+    /// that arrives after a second `persist_within` starts must be rejected as a protocol error
+    /// instead of satisfying the second snapshot with the first snapshot's version.
+    #[test]
+    fn delayed_duplicate_persisted_with_stale_id_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("stale-id.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (_hs, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
+            // First persist succeeds cleanly with matching id.
+            let (FromVmm::Persist { id: id1, .. }, _) = protocol::recv::<FromVmm>(&stream).unwrap()
+            else {
+                panic!("expected Persist 1");
+            };
+            assert_eq!(id1, Some(1));
+            protocol::send(
+                &stream,
+                &ToVmm::Persisted {
+                    id: id1,
+                    result: serde_json::json!({
+                        "tenant": 1,
+                        "cell": 2,
+                        "version": 10,
+                        "ephemeral": false,
+                    }),
+                },
+                &[],
+            )
+            .unwrap();
+            // Second persist receives a stale duplicate reply echoing id 1.
+            let (FromVmm::Persist { id: id2, .. }, _) = protocol::recv::<FromVmm>(&stream).unwrap()
+            else {
+                panic!("expected Persist 2");
+            };
+            assert_eq!(id2, Some(2));
+            protocol::send(
+                &stream,
+                &ToVmm::Persisted {
+                    id: id1,
+                    result: serde_json::json!({
+                        "tenant": 1,
+                        "cell": 2,
+                        "version": 10,
+                        "ephemeral": false,
+                    }),
+                },
+                &[],
+            )
+            .unwrap();
+        });
+        let mut backend = MemoryBackend::connect_within(
+            &sock,
+            cladefs::pages::page_size() as usize,
+            Duration::from_secs(2),
+            || {},
+        )
+        .unwrap();
+        let first = backend.persist_within(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.version, 10);
+        let err = backend
+            .persist_within(Duration::from_secs(2))
+            .expect_err("stale duplicate Persisted id must be rejected");
+        assert!(err.contains("id mismatch"), "unexpected error: {err}");
+        assert!(backend.is_lost(), "backend must be marked lost on Persisted id mismatch");
+        drop(backend);
+        server.join().unwrap();
     }
 }

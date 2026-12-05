@@ -296,7 +296,7 @@ impl BackendMemory {
                                 break;
                             }
                         }
-                        ToVmm::Persisted { result } => {
+                        ToVmm::Persisted { result, .. } => {
                             if persisted_tx.send(result).is_err() {
                                 break;
                             }
@@ -375,7 +375,7 @@ impl BackendMemory {
         // #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
         // every page changed since the last file snapshot.
         self.diffs.record_persisted(persisted_runs);
-        let persist = FromVmm::Persist { private: Some(pages) };
+        let persist = FromVmm::Persist { id: None, private: Some(pages) };
         let sent = protocol::send(
             &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
             &persist,
@@ -1055,7 +1055,7 @@ mod tests {
         let peer_ram = ram.clone();
         let peer = std::thread::spawn(move || {
             let (msg, fds) = protocol::recv::<FromVmm>(&server).unwrap();
-            assert!(matches!(msg, FromVmm::Persist { private: Some(_) }));
+            assert!(matches!(msg, FromVmm::Persist { private: Some(_), .. }));
             assert_eq!(fds.len(), 1);
             let mut backing = tempfile::tempfile().unwrap();
             backing.write_all(&vec![0x5au8; p]).unwrap();

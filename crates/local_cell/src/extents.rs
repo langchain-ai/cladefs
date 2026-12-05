@@ -449,14 +449,43 @@ impl Extents {
     }
 
     /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
-    /// `sequence >= since`, for paginated wire enumeration (review 550 #3555).
+    /// `sequence >= since`, for paginated wire enumeration (review 550 #3555, review 555 #3579).
+    /// Bounds working memory strictly to `O(limit)` via a max-heap and stops scanning the persistent
+    /// bucket `BTreeMap` as soon as `extent.sequence` reaches the `limit`-th smallest sequence.
     pub fn live_since_page(&self, since: u64, limit: usize) -> Vec<u64> {
         if limit == 0 {
             return Vec::new();
         }
-        let mut seqs: Vec<u64> = self.live_since(since).into_iter().map(|e| e.sequence).collect();
-        seqs.truncate(limit);
-        seqs
+        let cell = self.cell.id;
+        let mut heap: std::collections::BinaryHeap<u64> =
+            std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
+        let push = |heap: &mut std::collections::BinaryHeap<u64>, seq: u64| {
+            if heap.len() < limit {
+                heap.push(seq);
+            } else if heap.peek().is_some_and(|&max| seq < max) {
+                heap.pop();
+                heap.push(seq);
+            }
+        };
+        for extent in self.own.keys() {
+            if extent.cell == cell && extent.sequence >= since {
+                push(&mut heap, extent.sequence);
+            }
+        }
+        for (extent, _) in self.bucket.range(ExtentId::new(cell, since)..) {
+            // `self.bucket` is ordered by `(sequence, cell)`: once `extent.sequence` is at or
+            // past the largest element of a full `limit`-element heap, no later entry can qualify.
+            if heap.len() == limit && heap.peek().is_some_and(|&max| extent.sequence >= max) {
+                break;
+            }
+            if extent.cell == cell
+                && !self.hidden.contains(extent)
+                && !self.own.contains_key(extent)
+            {
+                push(&mut heap, extent.sequence);
+            }
+        }
+        heap.into_sorted_vec()
     }
 
     /// The entries of the bucket's layer it holds there still.
@@ -745,7 +774,10 @@ mod tests {
                 ExtentId::new(own_cell.id, 120),
             ]
         );
+        assert_eq!(extents.live_since_page(100, 0), Vec::<u64>::new());
+        assert_eq!(extents.live_since_page(100, 1), vec![100]);
         assert_eq!(extents.live_since_page(100, 2), vec![100, 105]);
         assert_eq!(extents.live_since_page(106, 2), vec![115, 120]);
+        assert_eq!(extents.live_since_page(100, 10), vec![100, 105, 115, 120]);
     }
 }

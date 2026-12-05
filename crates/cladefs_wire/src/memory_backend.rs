@@ -70,8 +70,11 @@ pub enum FromVmm {
     /// A map refused, nothing of it applied.
     MapRefused { id: u64, error: String },
     /// Device state saved, the vCPUs paused: persist guest memory. From a VM process with no
-    /// userfaultfd, its private pages, in the file attached.
+    /// userfaultfd, its private pages, in the file attached. Optional `id` is echoed in
+    /// [`ToVmm::Persisted`] to correlate replies strictly with their request (review 555 #3580).
     Persist {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private: Option<PrivatePages>,
     },
@@ -248,8 +251,13 @@ pub enum ToVmm {
     Map { id: u64, region: usize, entries: Vec<Entry> },
     /// Every region mapped: the VM may start.
     Ready,
-    /// Guest memory persisted, as `result` says.
-    Persisted { result: serde_json::Value },
+    /// Guest memory persisted, as `result` says (echoing `id` from [`FromVmm::Persist`] when
+    /// supplied; review 555 #3580).
+    Persisted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        result: serde_json::Value,
+    },
     /// Answer to [`FromVmm::AttachCommitQueue`]: accepted.
     CommitQueueAttached { id: u64 },
     /// Answer to [`FromVmm::AttachCommitQueue`], [`FromVmm::SyncCommitQueue`], or
@@ -611,7 +619,7 @@ mod tests {
     #[test]
     fn persists_carry_private_pages() {
         let firecracker: FromVmm = serde_json::from_str(r#"{"type": "persist"}"#).unwrap();
-        assert_eq!(firecracker, FromVmm::Persist { private: None });
+        assert_eq!(firecracker, FromVmm::Persist { id: None, private: None });
         assert_eq!(serde_json::to_string(&firecracker).unwrap(), r#"{"type":"persist"}"#);
 
         let ps = 4096;
@@ -621,10 +629,10 @@ mod tests {
         let pages =
             write_private(&file, &runs, ps, |run| &memory[run.start as usize..run.end as usize])
                 .unwrap();
-        let persist = FromVmm::Persist { private: Some(pages) };
+        let persist = FromVmm::Persist { id: Some(7), private: Some(pages) };
         assert_eq!(
             serde_json::to_value(&persist).unwrap(),
-            serde_json::json!({"type": "persist", "private": {"runs": 2}})
+            serde_json::json!({"type": "persist", "id": 7, "private": {"runs": 2}})
         );
         let read = read_private_runs(&file, pages, ps, 8 * ps).unwrap();
         let at = private_bytes_at(2, ps);

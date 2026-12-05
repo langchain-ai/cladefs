@@ -422,7 +422,7 @@ impl FakeVmm {
             while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm.stream) {
                 match message {
                     ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
-                    ToVmm::Persisted { result } => persisted.send(result).unwrap(),
+                    ToVmm::Persisted { result, .. } => persisted.send(result).unwrap(),
                     ToVmm::CommitQueueAttached { .. }
                     | ToVmm::CommitQueueRefused { .. }
                     | ToVmm::CommitQueueState { .. } => {}
@@ -437,7 +437,8 @@ impl FakeVmm {
     /// paused: what it answers, which `results` (its [`FakeVmm::serve_maps`]) passes on.
     fn persist(&self, results: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
         if self.uffd.is_some() {
-            protocol::send(&self.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+            protocol::send(&self.stream, &FromVmm::Persist { id: None, private: None }, &[])
+                .unwrap();
             return results.recv().unwrap();
         }
         // Filled eagerly, it sends its private pages, as libmachine-firecracker does.
@@ -459,7 +460,7 @@ impl FakeVmm {
             }
         })
         .unwrap();
-        let persist = FromVmm::Persist { private: Some(pages) };
+        let persist = FromVmm::Persist { id: None, private: Some(pages) };
         protocol::send(&self.stream, &persist, &[file.as_raw_fd()]).unwrap();
         results.recv().unwrap()
     }
@@ -920,7 +921,7 @@ fn failed_eager_persist_does_not_leak_staged_writes() {
     let data_at = protocol::private_bytes_at(2, ps);
     bad.write_all_at(&vec![0xee; ps as usize], data_at).unwrap();
     bad.set_len(data_at + 2 * ps).unwrap();
-    let req = FromVmm::Persist { private: Some(protocol::PrivatePages { runs: 2 }) };
+    let req = FromVmm::Persist { id: None, private: Some(protocol::PrivatePages { runs: 2 }) };
     protocol::send(&a.stream, &req, &[bad.as_raw_fd()]).unwrap();
     let err = persisted.recv().unwrap();
     assert!(err.get("error").is_some(), "malformed persist succeeded: {err}");
@@ -1498,7 +1499,8 @@ fn child_vmm() {
             // A page of its own to persist, its fault served.
             vmm.store(0, &[1]);
             stalled.store(true, Ordering::Release);
-            protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+            protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[])
+                .unwrap();
             loop {
                 std::thread::park();
             }
@@ -1691,7 +1693,7 @@ fn persists_asked_as_a_map_waits_are_served_after_it() {
     let touched = std::thread::spawn(move || toucher.read(0, 1));
     let (map, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     vmm.apply(id, 0, &entries, &fds);
     let persisted = vmm.serve_maps();
     assert_eq!(touched.join().unwrap(), [image[0]]);
@@ -2403,7 +2405,7 @@ fn window_prefault_flood_must_not_starve_persist() {
     });
 
     std::thread::sleep(std::time::Duration::from_millis(20));
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     let got = persisted.recv_timeout(std::time::Duration::from_millis(500));
 
     stop.store(true, Ordering::Release);
@@ -2488,7 +2490,7 @@ fn persist_flood_must_not_starve_disk_commit() {
 
     // Start Persist #1 (dirtying node 0) and pause it at its `ToVmm::Map` reply.
     dirty_page_at(0, 0x11);
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     let (msg, fds1) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id: id1, region: reg1, entries: entries1 } = msg else {
         panic!("expected Persist #1 Map on region 0, got {msg:?}");
@@ -2505,14 +2507,14 @@ fn persist_flood_must_not_starve_disk_commit() {
     //    deterministically stashes Persist #2 in `self.persist_due` before Persist #1 returns.
     // 3. Poll `commit_dirty_sync` once so its `window::Request` is already in `self.windows`.
     dirty_page_at(SECOND_NODE_OFFSET, 0x22);
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     let mut commit_fut = Box::pin(window.commit_dirty_sync("extents", cell.clone(), vec![0..ps]));
     assert!(commit_fut.as_mut().poll(&mut cx).is_pending());
 
     // Release Persist #1 and observe its `Persisted` reply, WITHOUT answering Persist #2's map.
     protocol::send(&vmm.stream, &FromVmm::Mapped { id: id1 }, &[]).unwrap();
     let (msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-    let ToVmm::Persisted { result: res1 } = msg else {
+    let ToVmm::Persisted { result: res1, .. } = msg else {
         panic!("expected Persist #1 Persisted, got {msg:?}");
     };
     assert!(res1.get("error").is_none(), "Persist #1 failed: {res1}");
@@ -2535,7 +2537,7 @@ fn persist_flood_must_not_starve_disk_commit() {
     };
     vmm.apply(id2, reg2, &entries2, &fds2);
     let (msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-    let ToVmm::Persisted { result: res2 } = msg else {
+    let ToVmm::Persisted { result: res2, .. } = msg else {
         panic!("expected Persist #2 Persisted, got {msg:?}");
     };
     assert!(res2.get("error").is_none(), "Persist #2 failed: {res2}");
@@ -2581,7 +2583,7 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
         });
 
     let target = LAZY_BASE;
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     scan_entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("keep_private_pages did not start within 5s");
@@ -2665,7 +2667,7 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
     // Send a single valid `Persist` while the `Map` remains unanswered (not a second duplicate
     // `Persist` that would end the backend on a protocol error; review 281 finding 1618), then
     // verify `drain_daemon` completes promptly and `serving` exits specifically due to drain.
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     let drained = daemon
@@ -3944,7 +3946,7 @@ fn disk_detach_releases_open_cell_and_allows_reattach_and_persist() {
     assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
 
     // Persisting guest memory while the disk is attached succeeds and leaves disk pages intact.
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { id: None, private: None }, &[]).unwrap();
     let result = persisted.recv().unwrap();
     let version: Result<cladefs_core::CellVersion, _> = serde_json::from_value(result.clone());
     assert!(version.is_ok(), "persist failed with attached disk: {result}");

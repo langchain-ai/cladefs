@@ -338,7 +338,7 @@ mod imp {
             results: &mpsc::Receiver<Result<serde_json::Value, String>>,
         ) -> Result<serde_json::Value> {
             if self.uffd.is_some() {
-                protocol::send(&self.stream, &FromVmm::Persist { private: None }, &[])
+                protocol::send(&self.stream, &FromVmm::Persist { id: None, private: None }, &[])
                     .map_err(|err| anyhow::anyhow!("sending uffd Persist: {err}"))?;
             } else {
                 let ps = page_size();
@@ -372,7 +372,7 @@ mod imp {
                 .context("writing private pages file")?;
                 protocol::send(
                     &self.stream,
-                    &FromVmm::Persist { private: Some(pages) },
+                    &FromVmm::Persist { id: None, private: Some(pages) },
                     &[file.as_raw_fd()],
                 )
                 .map_err(|err| anyhow::anyhow!("sending eager Persist: {err}"))?;
@@ -513,7 +513,7 @@ mod imp {
                             break;
                         }
                     }
-                    Ok((ToVmm::Persisted { result }, _)) => {
+                    Ok((ToVmm::Persisted { result, .. }, _)) => {
                         if persisted_tx.send(Ok(result)).is_err() {
                             break;
                         }
@@ -858,23 +858,29 @@ mod imp {
                 // SAFETY: Newly created pipe fds owned by this function.
                 let _pipe_w = unsafe { File::from_raw_fd(pipe_fds[1]) };
                 // 1. Persist with runs=1 and pipe fd (non-regular)
-                let req_pipe =
-                    FromVmm::Persist { private: Some(protocol::PrivatePages { runs: 1 }) };
+                let req_pipe = FromVmm::Persist {
+                    id: None,
+                    private: Some(protocol::PrivatePages { runs: 1 }),
+                };
                 // Expect recoverable error reply or clean close.
                 let _ = protocol::send(&vmm.stream, &req_pipe, &[pipe_r.as_raw_fd()]);
                 // Drain error reply or EOF after hostile persist.
                 let _ = protocol::recv::<ToVmm>(&vmm.stream);
                 // 2. Persist with runs=u64::MAX and tiny regular memfd
                 let tiny = make_memfd(ps, false, true)?;
-                let req_max =
-                    FromVmm::Persist { private: Some(protocol::PrivatePages { runs: u64::MAX }) };
+                let req_max = FromVmm::Persist {
+                    id: None,
+                    private: Some(protocol::PrivatePages { runs: u64::MAX }),
+                };
                 // Expect recoverable error reply or clean close.
                 let _ = protocol::send(&vmm.stream, &req_max, &[tiny.as_raw_fd()]);
                 // Drain error reply or EOF after hostile persist.
                 let _ = protocol::recv::<ToVmm>(&vmm.stream);
                 // 3. Persist with runs=1 and NO fd attached
-                let req_nofd =
-                    FromVmm::Persist { private: Some(protocol::PrivatePages { runs: 1 }) };
+                let req_nofd = FromVmm::Persist {
+                    id: None,
+                    private: Some(protocol::PrivatePages { runs: 1 }),
+                };
                 // Expect clean refusal/close.
                 let _ = protocol::send(&vmm.stream, &req_nofd, &[]);
                 // Drain error reply or EOF after hostile persist.
@@ -1125,7 +1131,7 @@ mod imp {
         }
 
         fn send_uffd_persist(&self) -> Result<()> {
-            self.send_frame(&FromVmm::Persist { private: None }, &[])
+            self.send_frame(&FromVmm::Persist { id: None, private: None }, &[])
         }
     }
 
@@ -2226,7 +2232,7 @@ mod imp {
                                 break;
                             }
                         }
-                        Ok((ToVmm::Persisted { result }, _)) => {
+                        Ok((ToVmm::Persisted { result, .. }, _)) => {
                             if persisted_tx.send(Ok(result)).is_err() {
                                 break;
                             }
@@ -2360,8 +2366,10 @@ mod imp {
                 }
             })
             .context("writing eager private pages")?;
-            self.vmm
-                .send_frame(&FromVmm::Persist { private: Some(priv_pages) }, &[file.as_raw_fd()])?;
+            self.vmm.send_frame(
+                &FromVmm::Persist { id: None, private: Some(priv_pages) },
+                &[file.as_raw_fd()],
+            )?;
             persisted_rx
                 .recv_timeout(Duration::from_secs(10))
                 .context("waiting for eager ToVmm::Persisted")?

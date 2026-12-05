@@ -1619,8 +1619,12 @@ enum Filling {
     Eager,
 }
 
-/// A persist asked: with the private pages a VM process with no userfaultfd sent with it.
-type PersistAsked = Option<(PrivatePages, File)>;
+/// A persist asked: optional request correlation ID (review 555 #3580) plus the private pages a VM
+/// process with no userfaultfd sent with it.
+struct PersistAsked {
+    id: Option<u64>,
+    private: Option<(PrivatePages, File)>,
+}
 
 /// Outcome of a failed persist step: `Recoverable` rolls back `self.blocks` and reports an error
 /// JSON while keeping the VM running; `Fatal` tears down the backend so the VM cannot resume with
@@ -6827,7 +6831,8 @@ impl Vm {
     }
 
     fn persist_inner(&mut self, asked: PersistAsked) -> Result<(), String> {
-        let committed = self.keep_private(asked).and_then(|kept| {
+        let PersistAsked { id, private } = asked;
+        let committed = self.keep_private(private).and_then(|kept| {
             self.blocks().flush().map_err(|err| {
                 PersistError::Recoverable(format!("committing its image: {err:#}"))
             })?;
@@ -6872,13 +6877,13 @@ impl Vm {
                 serde_json::json!({ "error": err })
             }
         };
-        let persisted = ToVmm::Persisted { result };
+        let persisted = ToVmm::Persisted { id, result };
         protocol::send(&self.writer.lock().unwrap(), &persisted, &[]).map_err(|err| err.to_string())
     }
 
     /// Writes its private pages into its image ([`Kept`]): read here, from a VM process whose faults
     /// are served here; sent with the persist by one with no userfaultfd, which must send them.
-    fn keep_private(&mut self, asked: PersistAsked) -> Result<Kept, PersistError> {
+    fn keep_private(&mut self, asked: Option<(PrivatePages, File)>) -> Result<Kept, PersistError> {
         match (&self.filling, asked) {
             #[cfg(target_os = "linux")]
             (Filling::Faults(_), None) => self.keep_private_pages_serving_faults(),
@@ -10019,9 +10024,11 @@ fn read_on(
             let event = match message {
                 FromVmm::Mapped { id } => Event::Answer(id, Ok(())),
                 FromVmm::MapRefused { id, error } => Event::Answer(id, Err(error)),
-                FromVmm::Persist { private: None } if fds.is_empty() => Event::Persist(None),
-                FromVmm::Persist { private: Some(pages) } if fds.len() == 1 => {
-                    Event::Persist(Some((pages, fds.remove(0))))
+                FromVmm::Persist { id, private: None } if fds.is_empty() => {
+                    Event::Persist(PersistAsked { id, private: None })
+                }
+                FromVmm::Persist { id, private: Some(pages) } if fds.len() == 1 => {
+                    Event::Persist(PersistAsked { id, private: Some((pages, fds.remove(0))) })
                 }
                 FromVmm::Persist { .. } => {
                     log::error!("cladefsd: a VM's persist with {} descriptors", fds.len());
