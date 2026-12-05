@@ -363,7 +363,7 @@ async fn check_no_deleted_fast_wal(
 #[madsim::test]
 async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
     let (bucket, faults) = crate::world();
-    let fast = crate::fast_buckets_per_cell();
+    let fast = crate::fast_buckets();
     let (nodes, _roots) = crate::hosts_keeping(3, &bucket, crate::Kept::NONE, Some(fast.clone()));
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
     let manager = crate::manager();

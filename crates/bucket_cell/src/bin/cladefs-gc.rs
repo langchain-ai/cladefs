@@ -964,10 +964,9 @@ async fn dry_run_cells(
     if named.is_none() {
         for (url, fast) in fast_buckets {
             let streamed = collector
-                .dry_run_fast_bucket(bucket, true, own_num, url, &**fast, |cell_wal| {
-                    let extra = DryRun { fast_wal: cell_wal.to_vec(), ..DryRun::default() };
-                    write!(out, "{}", dry_lines(&extra)).map_err(|err| err.to_string())?;
-                    sum.add(&extra);
+                .dry_run_fast_bucket(bucket, true, own_num, url, &**fast, |extra| {
+                    write!(out, "{}", dry_lines(extra)).map_err(|err| err.to_string())?;
+                    sum.add(extra);
                     Ok::<_, String>(())
                 })
                 .await
@@ -1270,8 +1269,18 @@ fn dry_lines(found: &DryRun) -> String {
             meta.size,
         )
     };
+    let fast_compact_line = |(url, meta, retained): &(String, Meta, u64)| {
+        format!(
+            "{}/{} {} {} compact-to-{retained}\n",
+            url.trim_end_matches('/'),
+            meta.key,
+            layout::kind(&meta.key).name(),
+            meta.size.saturating_sub(*retained),
+        )
+    };
     (found.doomed.iter().map(|meta| line(meta, "delete")))
         .chain(found.fast_wal.iter().map(fast_line))
+        .chain(found.fast_wal_compacted.iter().map(fast_compact_line))
         .chain(found.retired.iter().map(|key| format!("{key} reference - retire\n")))
         .collect()
 }
@@ -1280,6 +1289,7 @@ fn dry_lines(found: &DryRun) -> String {
 #[derive(Default)]
 struct DrySum {
     doomed: Sum,
+    compacted: Sum,
     retired: u64,
     fenced: bool,
 }
@@ -1296,18 +1306,32 @@ impl DrySum {
             objects: found.fast_wal.len() as u64,
             bytes: found.fast_wal.iter().map(|(_, meta)| meta.size).sum(),
         };
+        self.compacted += Sum {
+            objects: found.fast_wal_compacted.len() as u64,
+            bytes: found
+                .fast_wal_compacted
+                .iter()
+                .map(|(_, meta, retained)| meta.size.saturating_sub(*retained))
+                .sum(),
+        };
         self.retired += found.retired.len() as u64;
         self.fenced |= found.fenced;
     }
 
     /// What a dry run says of them at its end, on standard error: their counts and bytes.
     fn line(&self) -> String {
-        let Self { doomed, retired, fenced } = self;
+        let Self { doomed, compacted, retired, fenced } = self;
         let mut line = format!(
             "cladefs-gc: dry run: a pass would delete {} objects ({} bytes), and retire {retired} \
              references",
             doomed.objects, doomed.bytes,
         );
+        if compacted.objects > 0 {
+            line += &format!(
+                ", and compact {} objects ({} bytes reclaimed)",
+                compacted.objects, compacted.bytes,
+            );
+        }
         if *fenced {
             line += "; a pass took a cell's collector lease meanwhile, deleting what this read may \
                      name: run it again";

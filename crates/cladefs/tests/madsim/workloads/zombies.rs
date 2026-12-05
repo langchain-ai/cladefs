@@ -446,10 +446,16 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
             .is_none(),
         "storage=4 must keep cell on per-cell v1 fast WAL"
     );
+    // Advance the bucket's storage ratchet from v4 -> v5 WHILE host 2's v4 writer is STILL ALIVE
+    // (writing the gate via `cold_inspect` so host 2's faulted cold path remains paused, `#4153`),
+    // then confirm acknowledged v4 commits are still absent from cold before killing host 2!
+    let next_gates = Gates { storage: 5, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::gates::ratchet(&*cold_inspect, Some(5), None).await.unwrap();
+    ratchet.advance(next_gates).unwrap();
     let v4_seqs: Vec<u64> = told.uploaded.lock().unwrap().keys().copied().collect();
     assert!(
         missing_in_cold(cid, v4_seqs).await > 0,
-        "v4 phase must leave acknowledged commits absent from cold before host 2 dies"
+        "v4 phase must leave acknowledged commits absent from cold after live ratchet and before host 2 dies"
     );
 
     // Kill host 2 and lose its disk BEFORE healing cold storage!
@@ -457,11 +463,8 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
     node_local::kill(nodes[1].id()).await;
     seeded.set(Odds::NONE);
 
-    // Ratchet the bucket from storage v4 -> v5, then host 1 takes over: MUST recover all v4
-    // per-cell WAL commits AND activate on a v5 shared stream!
-    let next_gates = Gates { storage: 5, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::gates::ratchet(&*bucket, Some(5), None).await.unwrap();
-    ratchet.advance(next_gates).unwrap();
+    // Host 1 takes over: MUST recover all v4 per-cell WAL commits AND activate on a v5 shared
+    // stream!
     manager
         .spawn(async move { crate::try_take(1, cell, crate::token_of(1)).await })
         .await

@@ -508,7 +508,28 @@ pub(crate) mod wire {
             )));
         }
         let prepend_header = start_offset == 0;
-        let mut out = Vec::new();
+        let mut exact_sizes: Vec<usize> = Vec::with_capacity(entries.len());
+        let mut exact_sizes_u64: Vec<u64> = Vec::with_capacity(entries.len());
+        for input in entries {
+            let exact = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .serialized_size(input.commits)
+                .map_err(|err| Error::Corrupt(format!("shared fast WAL size: {err}")))?;
+            let exact_usize = usize::try_from(exact).map_err(|_| {
+                Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
+            })?;
+            if exact_usize > MAX_RECORD_PAYLOAD {
+                return Err(Error::Corrupt(format!(
+                    "shared fast WAL entry exceeds limit: {exact} bytes"
+                )));
+            }
+            exact_sizes.push(exact_usize);
+            exact_sizes_u64.push(exact);
+        }
+        let exact_total = shared_batch_encoded_len(prepend_header, &exact_sizes_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::Corrupt("shared fast WAL batch total length overflow".into()))?;
+        let mut out = Vec::with_capacity(exact_total);
         if prepend_header {
             out.extend_from_slice(&encode_shared_header(header));
         }
@@ -517,7 +538,7 @@ pub(crate) mod wire {
         out.extend_from_slice(&SHARED_BATCH_MAGIC);
         out.extend_from_slice(&entry_count.to_le_bytes());
 
-        for input in entries {
+        for (input, exact) in entries.iter().zip(exact_sizes) {
             let entry_offset = start_offset
                 .checked_add(out.len() as u64)
                 .ok_or_else(|| Error::Corrupt("shared fast WAL entry offset overflow".into()))?;
@@ -530,18 +551,6 @@ pub(crate) mod wire {
                 &input.salt,
                 input.keys,
             )?;
-            let exact = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .serialized_size(input.commits)
-                .map_err(|err| Error::Corrupt(format!("shared fast WAL size: {err}")))?;
-            let exact = usize::try_from(exact).map_err(|_| {
-                Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
-            })?;
-            if exact > MAX_RECORD_PAYLOAD {
-                return Err(Error::Corrupt(format!(
-                    "shared fast WAL entry exceeds limit: {exact} bytes"
-                )));
-            }
             let ct_len = u32::try_from(exact).map_err(|_| {
                 Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
             })?;
@@ -2332,20 +2341,72 @@ impl SharedFastWalDriver {
         }
     }
 
+    /// Acquires an upload [`Budget`] slot while continuing to poll driver-owned background futures
+    /// (`large_uploads`, `reactivations`, `cold_checks`, `retry_timers`) so reconciliation can
+    /// NEVER self-deadlock on a slot held by an in-flight large upload (`#4146`).
+    async fn hold_upload_budget_polling(
+        &mut self,
+        budget: &Arc<Budget>,
+        bytes: u64,
+    ) -> bucket_cell::fetch::Slot {
+        let hold = budget.hold(Priority::Demand, bytes);
+        tokio::pin!(hold);
+        loop {
+            let large_fut = async {
+                if self.large_uploads.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.large_uploads.next().await
+                }
+            };
+            let react_fut = async {
+                if self.reactivations.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.reactivations.next().await
+                }
+            };
+            let check_fut = async {
+                if self.cold_checks.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.cold_checks.next().await
+                }
+            };
+            let retry_fut = async {
+                if self.retry_timers.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.retry_timers.next().await
+                }
+            };
+            tokio::select! {
+                permit = &mut hold => return permit,
+                Some(outcome) = large_fut => self.finish_large_upload(outcome),
+                Some(outcome) = react_fut => self.finish_reactivation(outcome),
+                Some(outcome) = check_fut => self.finish_cold_check(outcome),
+                Some(wake) = retry_fut => self.handle_retry_wake(wake),
+            }
+        }
+    }
+
     /// Bounded, memory-budgeted raw read of a fast WAL segment for `Precondition` reconciliation
-    /// (`#4063`), preserving raw `bucket::Error` visibility for the driver.
+    /// (`#4063`, `#4146`), preserving raw `bucket::Error` visibility for the driver and polling
+    /// background `large_uploads` while waiting for any upload-budget grant so the driver never
+    /// deadlocks itself.
     async fn read_segment_for_reconcile(
-        fast_bucket: &AnyBucket,
+        &mut self,
         key: &str,
         hot_budget: Option<Arc<HotBudget>>,
         upload_budget: Option<Arc<Budget>>,
     ) -> Result<(Vec<u8>, Holding), ReconcileReadError> {
-        let meta = fast_bucket.head(key).await.map_err(ReconcileReadError::Bucket)?;
+        let fast = self.fast_bucket.clone();
+        let meta = fast.head(key).await.map_err(ReconcileReadError::Bucket)?;
         if meta.size > MAX_RECOVERY_WAL_OBJECT_BYTES {
             return Err(ReconcileReadError::Oversize(meta.size));
         }
         let _upload_slot = match upload_budget {
-            Some(b) => Some(b.hold(Priority::Demand, meta.size).await),
+            Some(ref b) => Some(self.hold_upload_budget_polling(b, meta.size).await),
             None => None,
         };
         let mut holding = Holding::on(hot_budget);
@@ -2353,12 +2414,11 @@ impl SharedFastWalDriver {
         let bytes = if meta.size == 0 {
             Vec::new()
         } else {
-            fast_bucket
-                .get_range(key, ByteRange::Bounded(0..meta.size))
+            fast.get_range(key, ByteRange::Bounded(0..meta.size))
                 .await
                 .map_err(ReconcileReadError::Bucket)?
         };
-        let after = fast_bucket.head(key).await.map_err(ReconcileReadError::Bucket)?;
+        let after = fast.head(key).await.map_err(ReconcileReadError::Bucket)?;
         if after.version != meta.version
             || after.size != meta.size
             || bytes.len() as u64 != meta.size
@@ -2461,18 +2521,19 @@ impl SharedFastWalDriver {
             }
         };
         let mut start_offset = self.open.as_ref().expect("open shared segment").offset;
-        let mut payload = match Self::encode_cells(&header, start_offset, &encoded_cells, &salts) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                log::error!("cladefs: encoding shared fast WAL batch failed: {err}");
-                for ec in &encoded_cells {
-                    self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+        let (mut payload, payload_cap) =
+            match Self::encode_cells(&header, start_offset, &encoded_cells, &salts) {
+                Ok(encoded) => encoded,
+                Err(err) => {
+                    log::error!("cladefs: encoding shared fast WAL batch failed: {err}");
+                    for ec in &encoded_cells {
+                        self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                    }
+                    return true;
                 }
-                return true;
-            }
-        };
+            };
         let mut payload_holding = Holding::on(hot_budget.clone());
-        payload_holding.hold(payload.len() as u64);
+        payload_holding.hold(payload_cap);
         let mut payload_len = payload.len() as u64;
         debug_assert!(
             start_offset.saturating_add(payload_len) <= hard_limit,
@@ -2505,10 +2566,10 @@ impl SharedFastWalDriver {
                     };
                     start_offset = new_offset;
                     match Self::encode_cells(&header, start_offset, &encoded_cells, &salts) {
-                        Ok(bytes) => {
+                        Ok((bytes, cap)) => {
                             payload_len = bytes.len() as u64;
                             payload_holding = Holding::on(hot_budget.clone());
-                            payload_holding.hold(payload_len);
+                            payload_holding.hold(cap);
                             payload = bytes;
                         }
                         Err(_) => {
@@ -2520,13 +2581,9 @@ impl SharedFastWalDriver {
                 Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
                     // Reconcile lost-reply retry, transient 409 write-in-progress, or late
                     // timed-out batch before assuming a takeover fence (`#3937`, `#4063`, `#4067`).
-                    match Self::read_segment_for_reconcile(
-                        &self.fast_bucket,
-                        &key,
-                        hot_budget.clone(),
-                        upload_budget.clone(),
-                    )
-                    .await
+                    match self
+                        .read_segment_for_reconcile(&key, hot_budget.clone(), upload_budget.clone())
+                        .await
                     {
                         Ok((bytes, _read_holding)) => {
                             if bytes.len() == SHARED_TOMBSTONE_LEN {
@@ -2573,11 +2630,11 @@ impl SharedFastWalDriver {
                                                 &encoded_cells,
                                                 &salts,
                                             ) {
-                                                Ok(bytes) => {
+                                                Ok((bytes, cap)) => {
                                                     payload_len = bytes.len() as u64;
                                                     payload_holding =
                                                         Holding::on(hot_budget.clone());
-                                                    payload_holding.hold(payload_len);
+                                                    payload_holding.hold(cap);
                                                     payload = bytes;
                                                     continue;
                                                 }
@@ -2719,10 +2776,10 @@ impl SharedFastWalDriver {
                                         &encoded_cells,
                                         &salts,
                                     ) {
-                                        Ok(bytes) => {
+                                        Ok((bytes, cap)) => {
                                             payload_len = bytes.len() as u64;
                                             payload_holding = Holding::on(hot_budget.clone());
-                                            payload_holding.hold(payload_len);
+                                            payload_holding.hold(cap);
                                             payload = bytes;
                                         }
                                         Err(_) => {
@@ -2779,10 +2836,10 @@ impl SharedFastWalDriver {
                                             &encoded_cells,
                                             &salts,
                                         ) {
-                                            Ok(bytes) => {
+                                            Ok((bytes, cap)) => {
                                                 payload_len = bytes.len() as u64;
                                                 payload_holding = Holding::on(hot_budget.clone());
-                                                payload_holding.hold(payload_len);
+                                                payload_holding.hold(cap);
                                                 payload = bytes;
                                                 continue;
                                             }
@@ -2954,7 +3011,7 @@ impl SharedFastWalDriver {
         start_offset: u64,
         encoded_cells: &[EncodedCell],
         salts: &[extent_keys::Salt],
-    ) -> Result<Bytes, bucket_cell::Error> {
+    ) -> Result<(Bytes, u64), bucket_cell::Error> {
         let inputs: Vec<wire::SharedBatchInput<'_>> = encoded_cells
             .iter()
             .zip(salts)
@@ -2966,7 +3023,10 @@ impl SharedFastWalDriver {
                 commits: &ec.wire_commits,
             })
             .collect();
-        wire::encode_shared_batch(header, start_offset, &inputs).map(Bytes::from)
+        wire::encode_shared_batch(header, start_offset, &inputs).map(|buf| {
+            let cap = buf.capacity() as u64;
+            (Bytes::from(buf), cap)
+        })
     }
 
     fn record_append_success(
@@ -3121,13 +3181,13 @@ impl SharedFastWalDriver {
                         // Reconcile whether our `CFWS` roll already landed (lost reply) or a
                         // transient 409 write-in-progress occurred before assuming fence
                         // (`#3937`, `#4062`, `#4063`, `#4067`).
-                        match Self::read_segment_for_reconcile(
-                            &self.fast_bucket,
-                            &key,
-                            hot_budget.clone(),
-                            upload_budget.clone(),
-                        )
-                        .await
+                        match self
+                            .read_segment_for_reconcile(
+                                &key,
+                                hot_budget.clone(),
+                                upload_budget.clone(),
+                            )
+                            .await
                         {
                             Ok((bytes, _read_holding)) => {
                                 if bytes.len() == SHARED_TOMBSTONE_LEN {
