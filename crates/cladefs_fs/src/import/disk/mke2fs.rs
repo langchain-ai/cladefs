@@ -18,6 +18,7 @@ use cladefs_core::error::Errno;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -53,21 +54,29 @@ impl fmt::Display for Version {
     }
 }
 
+/// Which executable a path named when it was checked: its path, and the file's device, inode,
+/// modification time and size, which a package manager's upgrade or downgrade of it changes.
+type Identity = (PathBuf, u64, u64, i64, i64, u64);
+
 /// The path of the host's `mke2fs`, once it has shown that it builds an ext4 image from a tar on
 /// its standard input. The probe's image goes in a scratch directory under `scratch_parent` (the
 /// system's temporary directory if `None`).
 pub(super) fn checked(scratch_parent: Option<&Path>) -> anyhow::Result<PathBuf> {
-    // The `mke2fs`es that passed, by path: a fact of the host's, the process's, so that each is
-    // checked once. One that failed is checked again at the next import, which an upgrade of the
-    // host's e2fsprogs then serves without a restart.
-    static PASSED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    // The `mke2fs`es that passed: a fact of the host's, the process's, so that each is checked
+    // once. One replaced since (e2fsprogs downgraded in place) is another file, checked again; one
+    // that failed is checked again at the next import, which an upgrade then serves without a
+    // restart.
+    static PASSED: OnceLock<Mutex<BTreeSet<Identity>>> = OnceLock::new();
     let passed = PASSED.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mke2fs = find_tool("mke2fs")?;
-    if passed.lock().unwrap_or_else(PoisonError::into_inner).contains(&mke2fs) {
+    let meta = std::fs::metadata(&mke2fs).with_context(|| format!("{}", mke2fs.display()))?;
+    let identity =
+        (mke2fs.clone(), meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size());
+    if passed.lock().unwrap_or_else(PoisonError::into_inner).contains(&identity) {
         return Ok(mke2fs);
     }
     check(&mke2fs, scratch_parent)?;
-    passed.lock().unwrap_or_else(PoisonError::into_inner).insert(mke2fs.clone());
+    passed.lock().unwrap_or_else(PoisonError::into_inner).insert(identity);
     Ok(mke2fs)
 }
 
@@ -114,6 +123,16 @@ fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // e2fsprogs's `--without-libarchive` build says so: "you need to compile e2fsprogs without
+    // --without-libarchive".
+    if stderr.contains("--without-libarchive") {
+        return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+            "{} (e2fsprogs {version}) was built without libarchive and can't read a tar ({}): \
+             ext4 disk imports need an e2fsprogs built with it",
+            mke2fs.display(),
+            stderr.trim()
+        )));
+    }
     if stderr.contains("libarchive") {
         return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
             "{} (e2fsprogs {version}) can't read a tar without libarchive ({}): install \
@@ -247,6 +266,27 @@ mod tests {
                  you need libarchive to be able to process tarballs): install libarchive \
                  (Debian's and Ubuntu's libarchive13t64) for ext4 disk imports",
                 no_libarchive.display()
+            )
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let built_without = fake(
+            dir.path(),
+            "mke2fs 1.47.4 (6-Mar-2026)",
+            "__populate_fs_from_tar: you need to compile e2fsprogs without --without-libarchivebe \
+             able to process tarballs",
+            1,
+        );
+        let err = refusal(&built_without);
+        assert_eq!(err.downcast_ref::<Errno>(), Some(&Errno::ENOTSUP));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} (e2fsprogs 1.47.4) was built without libarchive and can't read a tar \
+                 (__populate_fs_from_tar: you need to compile e2fsprogs without \
+                 --without-libarchivebe able to process tarballs): ext4 disk imports need an \
+                 e2fsprogs built with it",
+                built_without.display()
             )
         );
 

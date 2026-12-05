@@ -602,9 +602,9 @@ e2fsprogs, streaming the image's tree as a tar into `mke2fs -d -`. That takes **
 or later**, the first whose `mke2fs` reads a tar, and **libarchive**, which `mke2fs` loads as it
 runs (`libarchive.so.13`: Debian's and Ubuntu's `libarchive13t64`, which their e2fsprogs only
 suggests). Ubuntu 24.04 has 1.47.0, too old; Debian 13 has 1.47.2. Before an ext4 import, the
-daemon checks the `mke2fs` on its `PATH` (then `/usr/sbin` and `/sbin`), once per daemon after it
-passes, and refuses the import with `ENOTSUP`, naming what the host lacks, where an older one
-would fail on its xattrs (board 16112). An XFS import takes xfsprogs (`mkfs.xfs`, `xfs_db`); a raw
+daemon checks the `mke2fs` on its `PATH` (then `/usr/sbin` and `/sbin`), again only once the file
+is replaced after it passed, and refuses the import with `ENOTSUP`, naming what the host lacks,
+where an older one would fail on its xattrs (board 16112). An XFS import takes xfsprogs (`mkfs.xfs`, `xfs_db`); a raw
 one, nothing.
 
 ## Access to userfaultfd
