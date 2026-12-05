@@ -834,17 +834,21 @@ pub(crate) async fn resolve_bucket_origins(
     let identity = bucket_cell::identity::get(bucket).await?;
     Ok(match identity {
         Some(id) => {
-            let current =
-                format!("identity:{}:{:016x}\nurl:{url}\nendpoint:{endpoint}", id.number, id.id);
-            let legacy = (legacy_endpoint != endpoint).then(|| {
-                format!(
-                    "identity:{}:{:016x}\nurl:{url}\nendpoint:{legacy_endpoint}",
-                    id.number, id.id
-                )
-            });
+            // Version-tag the new canonical cloud provenance encoding (`v2\n...`) so pre-upgrade
+            // unformatted `.origin` hashes can never collide with new effective destinations
+            // across path-style <-> virtual-host changes (review 605 #3827), while formatted
+            // buckets still recognize their verified pre-v2 marker and upgrade `.origin` in place.
+            let current = format!(
+                "v2\nidentity:{}:{:016x}\nurl:{url}\nendpoint:{endpoint}",
+                id.number, id.id
+            );
+            let legacy = Some(format!(
+                "identity:{}:{:016x}\nurl:{url}\nendpoint:{legacy_endpoint}",
+                id.number, id.id
+            ));
             (current, legacy)
         }
-        None => (format!("unformatted\nurl:{url}\nendpoint:{endpoint}"), None),
+        None => (format!("v2\nunformatted\nurl:{url}\nendpoint:{endpoint}"), None),
     })
 }
 
@@ -1419,10 +1423,17 @@ impl Cas {
             (removed, unverified.is_empty())
         };
         if let Some(pack) = removed {
-            // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
-            // `evictable` without any filesystem rename.
-            let _ = self.store.manifested(&pack);
-            self.evict_soon(self.settings.disk_bytes);
+            if pack.has_corrupt_local_table() {
+                local_cell::upload::blocking(|| {
+                    let _unlink = self.unlink_lock.lock().unwrap();
+                    self.store.discard(&pack);
+                });
+            } else {
+                // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
+                // `evictable` without any filesystem rename.
+                let _ = self.store.manifested(&pack);
+                self.evict_soon(self.settings.disk_bytes);
+            }
             if now_empty {
                 self.up_reconciled.send_replace(true);
             }
@@ -1439,13 +1450,22 @@ impl Cas {
             .collect()
     }
 
-    /// Retires a recovered `.up` pack whose bucket object is missing (`404`) or size-mismatched so
-    /// subsequent `FindMissingBlobs` / `PutBlob` / `PutActionResult` treat its blobs as absent and
-    /// write durably instead of trusting a dead remote key, and discards its local `.up` file and
-    /// `pending_manifest` pin (review 595 #3765/#3766/#3767).
-    pub(crate) fn retire_recovered_up(&self, key: &Arc<str>, pack: &Arc<store::Pack>) {
+    /// Discards a recovered `.up` pack whose bucket object is missing (`404`), corrupt, or
+    /// replaced with different content/size so subsequent `FindMissingBlobs` / `PutBlob` /
+    /// `PutActionResult` treat its blobs as absent locally and write durably. Only adds `key` to
+    /// `retired_packs` when `retire_remote_key` is `true` (missing or corrupt remote object), so a
+    /// valid replacement object at `key` stays discoverable (review 595 #3765/#3766/#3767, review
+    /// 605 #3831).
+    pub(crate) fn retire_recovered_up(
+        &self,
+        key: &Arc<str>,
+        pack: &Arc<store::Pack>,
+        retire_remote_key: bool,
+    ) {
         self.unverified_up.lock().unwrap().remove(key.as_ref());
-        self.retire_pack(key);
+        if retire_remote_key {
+            self.retire_pack(key);
+        }
         local_cell::upload::blocking(|| {
             let _unlink = self.unlink_lock.lock().unwrap();
             self.store.discard(pack);
@@ -1456,25 +1476,29 @@ impl Cas {
     /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: installs
     /// confirmed remote coordinates, removes them from `unverified_up` (preserving progress across
     /// retries while `pending_manifest` keeps their `.up` files pinned on disk until
-    /// `write_manifests` succeeds), and queues manifest publication (board 16051, review 595
-    /// #3765/#3766/#3767).
+    /// `write_manifests` succeeds), and queues lightweight pack references for manifest
+    /// publication (board 16051, review 595 #3765/#3766/#3767, review 605 #3832).
     pub(crate) fn enqueue_reconciled_up_batch(
         &self,
-        batch: Vec<(format::Listed, Arc<store::Pack>)>,
+        batch: Vec<(Arc<str>, Arc<store::Pack>, Option<format::Table>)>,
     ) {
         if batch.is_empty() {
             return;
         }
         {
             let mut unverified = self.unverified_up.lock().unwrap();
-            for (listed, pack) in &batch {
+            for (key, pack, _) in &batch {
                 pack.mark_verified_in_bucket();
-                unverified.remove(listed.key.as_ref());
+                unverified.remove(key.as_ref());
             }
         }
-        for (listed, _) in &batch {
-            for &(sha, stored) in &listed.table.entries {
-                self.confirm_remote(sha, Remote { key: Arc::clone(&listed.key), stored });
+        for (key, pack, override_table) in &batch {
+            let entries = match override_table {
+                Some(table) => table.entries.clone(),
+                None => pack.entries(),
+            };
+            for (sha, stored) in entries {
+                self.confirm_remote(sha, Remote { key: Arc::clone(key), stored });
             }
         }
         self.uploads.queue_pending_manifests(batch);
@@ -1486,12 +1510,13 @@ impl Cas {
         self.up_reconciled.send_replace(true);
     }
 
-    /// Effective live CAS disk cap for durable puts (`enforce_zero = true`) or best-effort cache
-    /// fills (`enforce_zero = false`, matching `Store::reserve_cache`/`cache_write_allowed` where
-    /// `disk_bytes == 0` disables the static cap and relies on `spare_for_cas()`).
-    fn write_disk_cap(&self, enforce_zero: bool) -> u64 {
+    /// Effective live CAS disk cap for durable puts (`enforce_zero = true, enforce_cas_cap = true`),
+    /// best-effort cache fills (`enforce_zero = false, enforce_cas_cap = true`), or corruption
+    /// repair repacks (`enforce_cas_cap = false`, which still enforces `spare_for_cas()`; review
+    /// 605 #3840).
+    fn write_disk_cap(&self, enforce_zero: bool, enforce_cas_cap: bool) -> u64 {
         let spare = self.store.disk().spare_for_cas();
-        if !enforce_zero && self.settings.disk_bytes == 0 {
+        if !enforce_cas_cap || (!enforce_zero && self.settings.disk_bytes == 0) {
             spare
         } else {
             self.settings.disk_bytes.min(spare)
@@ -1499,18 +1524,55 @@ impl Cas {
     }
 
     /// Whether physical disk commitment (`evictable_bytes + non_evictable`) currently exceeds the
-    /// live CAS disk cap (`disk_bytes.min(spare_for_cas())`) while evictable packs occupy disk
-    /// space (board 16099).
+    /// live CAS disk cap while evictable packs occupy disk space (board 16099).
     fn needs_evict_for_write(&self) -> bool {
-        self.needs_evict_for_write_with(true)
+        self.needs_evict_for_write_with(true, true)
     }
 
-    fn needs_evict_for_write_with(&self, enforce_zero: bool) -> bool {
+    fn needs_evict_for_write_with(&self, enforce_zero: bool, enforce_cas_cap: bool) -> bool {
         let (evictable, non_evictable) = self.store.committed_parts();
         if evictable == 0 {
             return false;
         }
-        evictable.saturating_add(non_evictable) > self.write_disk_cap(enforce_zero)
+        evictable.saturating_add(non_evictable) > self.write_disk_cap(enforce_zero, enforce_cas_cap)
+    }
+
+    /// Blocking implementation of write-time physical eviction shared by async puts/cache fills,
+    /// pack-rollover trailer reservations (review 605 #3835), and repair repacks (review 605
+    /// #3840).
+    pub(crate) fn evict_for_write_blocking(
+        &self,
+        enforce_zero: bool,
+        enforce_cas_cap: bool,
+    ) -> Result<(), Status> {
+        if !self.needs_evict_for_write_with(enforce_zero, enforce_cas_cap) {
+            return Ok(());
+        }
+        let _unlink = self.unlink_lock.lock().unwrap();
+        let mut failed_unlinks = 0usize;
+        loop {
+            let cap = self.write_disk_cap(enforce_zero, enforce_cas_cap);
+            let chosen = self.store.select_for_committed(cap);
+            if chosen.is_empty() {
+                break;
+            }
+            self.forget_local(&chosen);
+            failed_unlinks = self.store.remove(chosen);
+            if failed_unlinks > 0 {
+                break;
+            }
+        }
+        let (evictable, non_evictable) = self.store.committed_parts();
+        let live_cap = self.write_disk_cap(enforce_zero, enforce_cas_cap);
+        let total = evictable.saturating_add(non_evictable);
+        if failed_unlinks > 0 && evictable > 0 && total > live_cap {
+            Err(Status::resource_exhausted(format!(
+                "CAS failed to reclaim evictable packs to fit {total} committed bytes within \
+                 {live_cap} byte disk allowance ({evictable} evictable bytes remain on disk)"
+            )))
+        } else {
+            Ok(())
+        }
     }
 
     /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
@@ -1522,37 +1584,13 @@ impl Cas {
     }
 
     async fn evict_for_write_with(self: &Arc<Self>, enforce_zero: bool) -> Result<(), Status> {
-        if !self.needs_evict_for_write_with(enforce_zero) {
+        if !self.needs_evict_for_write_with(enforce_zero, true) {
             return Ok(());
         }
         let cas = Arc::clone(self);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.runtime.off_workers(move || {
-            let _unlink = cas.unlink_lock.lock().unwrap();
-            let mut failed_unlinks = 0usize;
-            loop {
-                let cap = cas.write_disk_cap(enforce_zero);
-                let chosen = cas.store.select_for_committed(cap);
-                if chosen.is_empty() {
-                    break;
-                }
-                cas.forget_local(&chosen);
-                failed_unlinks = cas.store.remove(chosen);
-                if failed_unlinks > 0 {
-                    break;
-                }
-            }
-            let (evictable, non_evictable) = cas.store.committed_parts();
-            let live_cap = cas.write_disk_cap(enforce_zero);
-            let total = evictable.saturating_add(non_evictable);
-            let outcome = if failed_unlinks > 0 && evictable > 0 && total > live_cap {
-                Err(Status::resource_exhausted(format!(
-                    "CAS failed to reclaim evictable packs to fit {total} committed bytes within \
-                     {live_cap} byte disk allowance ({evictable} evictable bytes remain on disk)"
-                )))
-            } else {
-                Ok(())
-            };
+            let outcome = cas.evict_for_write_blocking(enforce_zero, true);
             let _ = done_tx.send(outcome);
         });
         match done_rx.await {

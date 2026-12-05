@@ -848,7 +848,7 @@ impl<H: HostNet> Stack<H> {
             let handle = self.sockets.add(socket);
             let saved_rx = std::mem::replace(&mut self.phy.rx, VecDeque::from([syn]));
             self.phy.rx_budget = None;
-            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+            self.poll_iface(now);
             let unconsumed = self.phy.rx.pop_front();
             self.phy.rx = saved_rx;
             if let Some(syn) = unconsumed {
@@ -960,6 +960,35 @@ impl<H: HostNet> Stack<H> {
         }
     }
 
+    /// Polls smoltcp once and marks any open connection whose buffered guest `rx_buffer` was
+    /// discarded on transition to `Closed` (such as TIME-WAIT or retransmit timeout calling
+    /// `Socket::reset()`, review 605 #3834) as `guest_reset = true` so the relay never reports
+    /// truncated guest data as orderly EOF.
+    fn poll_iface(&mut self, now: Instant) {
+        let had_rx_queued: Vec<(u64, SocketHandle)> = self
+            .conns
+            .iter()
+            .filter_map(|(&id, conn)| {
+                let Phase::Open(handle) = conn.phase else {
+                    return None;
+                };
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                (socket.state() != tcp::State::Closed && socket.recv_queue() > 0)
+                    .then_some((id, handle))
+            })
+            .collect();
+        self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        for (id, handle) in had_rx_queued {
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            if socket.state() == tcp::State::Closed
+                && socket.recv_queue() == 0
+                && let Some(conn) = self.conns.get_mut(&id)
+            {
+                conn.guest_reset = true;
+            }
+        }
+    }
+
     /// Lets smoltcp take the guest's frames and make its own, answers DNS
     /// queries, and relays data between guest and host connections, until
     /// nothing moves (or a few rounds have passed).
@@ -984,7 +1013,7 @@ impl<H: HostNet> Stack<H> {
                             .then_some((id, handle))
                     });
                     self.phy.rx_budget = Some(1);
-                    self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                    self.poll_iface(now);
                     self.phy.rx_budget = None;
                     if let Some((id, handle)) = rst_target
                         && self.phy.rx.len() < before
@@ -1002,11 +1031,11 @@ impl<H: HostNet> Stack<H> {
                     }
                 }
                 if !self.phy.rx.is_empty() && self.phy.tx.len() < OUT_FRAMES {
-                    self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                    self.poll_iface(now);
                     self.prune_listeners();
                 }
             } else {
-                self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                self.poll_iface(now);
                 self.prune_listeners();
             }
             self.flow_dns();
@@ -2724,6 +2753,75 @@ mod tests {
             let st = state.borrow();
             assert!(st.reset, "guest RST in LAST-ACK must reset the host stream");
             assert!(!st.shut, "guest RST in LAST-ACK must never deliver orderly EOF");
+            assert!(s.connection_ids().is_empty());
+        }
+
+        // Part 4 (review 605 #3834): host half-closes first (FIN-WAIT-1), guest sends buffered
+        // data + FIN while host write stays backpressured -> socket enters TIME-WAIT with queued
+        // guest bytes. When TIME-WAIT expires, smoltcp calls `Socket::reset()` and clears
+        // `rx_buffer`; relay must reset the host stream and NEVER report truncated data as orderly
+        // EOF.
+        {
+            let state = Rc::new(RefCell::new(StreamState::default()));
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                RecordingHost { state: Rc::clone(&state) },
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(41004, one, 443));
+            s.poll(g.tick());
+            let id = s.connection_ids()[0];
+            s.host_event(id, Ready { readable: false, writable: true, closed: false });
+            s.poll(g.tick());
+            let ack = tcp_out(&mut s)[0].0.seq_number + 1;
+
+            // Complete handshake.
+            s.guest_frame(segment(41004, dst, TcpControl::None, 1, ack, &[]));
+            s.poll(g.tick());
+            let _ = tcp_out(&mut s);
+
+            // Host sends EOF first -> stack sends FIN (FinWait1).
+            state.borrow_mut().read_eof = true;
+            s.host_event(id, Ready { readable: true, writable: false, closed: false });
+            s.poll(g.tick());
+            let out = tcp_out(&mut s);
+            let fin_ack = out
+                .iter()
+                .find(|(r, _)| r.control == TcpControl::Fin)
+                .map(|(r, _)| r.seq_number + 1)
+                .expect("stack must send FIN after host EOF");
+
+            // Guest ACKs stack's FIN AND sends payload + FIN while host writes are backpressured
+            // -> socket enters TIME-WAIT with undelivered bytes in `rx_buffer`.
+            s.guest_frame(segment(41004, dst, TcpControl::Fin, 1, fin_ack, b"truncated-timewait"));
+            s.poll(g.tick());
+            let _ = tcp_out(&mut s);
+
+            // Advance clock past TIME-WAIT (2*MSL = 60s in smoltcp) so timer fires `reset()`.
+            let expired = g.now + Duration::from_secs(120);
+            s.poll(expired);
+
+            let st = state.borrow();
+            assert!(
+                st.written.is_empty(),
+                "host never drained bytes: {:?}",
+                String::from_utf8_lossy(&st.written)
+            );
+            assert!(
+                st.reset,
+                "TIME-WAIT expiry dropping buffered guest data must reset the host stream"
+            );
+            assert!(
+                !st.shut,
+                "TIME-WAIT expiry dropping buffered guest data must never send orderly EOF"
+            );
             assert!(s.connection_ids().is_empty());
         }
     }

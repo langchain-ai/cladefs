@@ -1528,10 +1528,11 @@ fn cloud<V: AsRef<str>>(
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(bucket_name);
                 // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination (including
-                // S3 Express AZ zone; board 16098, review 595 #3762/#3764) so changing endpoint,
-                // region, or virtual-host mode binds CAS `.origin` markers to the exact target store.
+                // S3 Express AZ zone and verbatim virtual-host endpoints; board 16098, review 595
+                // #3762/#3764, review 605 #3828) so changing endpoint, trailing slash, region, or
+                // virtual-host mode binds CAS `.origin` markers to the exact target store.
                 let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
-                    (Some(ep), _, true) => ep.trim_end_matches('/').to_owned(),
+                    (Some(ep), _, true) => ep,
                     (Some(ep), _, false) => {
                         format!("{}/{resolved_bucket}", ep.trim_end_matches('/'))
                     }
@@ -1654,13 +1655,13 @@ fn cloud<V: AsRef<str>>(
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or_default();
                 // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
-                // precedence: `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON
-                // `gcs_base_url` > default `https://storage.googleapis.com` (board 16098).
+                // precedence verbatim (preserving trailing slashes; board 16098, review 605 #3828):
+                // `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON `gcs_base_url` >
+                // default `https://storage.googleapis.com`.
                 let effective_sa_json =
                     service_account_key.as_deref().or(loaded_sa_json.as_deref());
                 let base_url = gcs_origin_base_url(gcs_base_url, effective_sa_json)?;
-                let origin_endpoint =
-                    format!("{}/{resolved_bucket}", base_url.trim_end_matches('/'));
+                let origin_endpoint = format!("{base_url}/{resolved_bucket}");
                 let (backend, pages) = paged(gcs);
                 let no_retry: Arc<dyn ObjectStore> =
                     Arc::new(make_gcs_builder()?.with_retry(no_retry_cfg()).build()?);
@@ -1695,12 +1696,15 @@ fn cloud<V: AsRef<str>>(
                 let legacy_origin_endpoint = explicit_endpoint.clone().unwrap_or_default();
                 let account_cfg =
                     builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
+                let (url_endpoint, url_fabric) = azure_url_overrides(&url);
+                let use_fabric = use_fabric || url_fabric;
+                let effective_endpoint = url_endpoint.or(explicit_endpoint);
                 let azure = builder.build()?;
                 let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
                 // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
-                // emulator URL + account + container, or explicit endpoint / default
+                // emulator URL + account + container, or URL-derived/explicit endpoint / default
                 // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
-                // container (board 16098, review 595 #3762).
+                // container (board 16098, review 595 #3762, review 605 #3829).
                 let origin_endpoint = if use_emulator {
                     let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
                         Ok(v) => v,
@@ -1712,22 +1716,20 @@ fn cloud<V: AsRef<str>>(
                             });
                         }
                     };
-                    format!(
-                        "emulator:{}|account={account}|container={container}",
-                        storage_url.trim_end_matches('/')
-                    )
+                    let parsed =
+                        url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
+                    format!("emulator:{parsed}|account={account}|container={container}")
                 } else {
-                    let storage_url = match explicit_endpoint {
+                    let storage_url = match effective_endpoint {
                         Some(ep) => ep,
                         None if use_fabric => {
                             format!("https://{account}.blob.fabric.microsoft.com")
                         }
                         None => format!("https://{account}.blob.core.windows.net"),
                     };
-                    format!(
-                        "{}|account={account}|container={container}",
-                        storage_url.trim_end_matches('/')
-                    )
+                    let parsed =
+                        url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
+                    format!("{parsed}|account={account}|container={container}")
                 };
                 let (backend, pages) = paged(azure);
                 let no_retry: Arc<dyn ObjectStore> = Arc::new(
@@ -1796,6 +1798,30 @@ fn gcs_origin_base_url(
         }
     }
     Ok(DEFAULT_GCS_BASE_URL.to_owned())
+}
+
+/// Extracts URL-driven `(endpoint_override, use_fabric)` implied by `MicrosoftAzureBuilder::parse_url`
+/// during `build()`, which overrides earlier config values for Fabric and Workspace Private Link
+/// URLs (review 605 #3829).
+fn azure_url_overrides(url: &url::Url) -> (Option<String>, bool) {
+    let Some(host) = url.host_str() else {
+        return (None, false);
+    };
+    let applies = match url.scheme() {
+        "az" | "abfs" | "abfss" => !url.username().is_empty(),
+        "https" => true,
+        _ => false,
+    };
+    if !applies {
+        return (None, false);
+    }
+    match host.split_once('.') {
+        Some((_, rest)) if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") => {
+            (Some(format!("https://{host}")), true)
+        }
+        Some((_, "dfs.fabric.microsoft.com" | "blob.fabric.microsoft.com")) => (None, true),
+        _ => (None, false),
+    }
 }
 
 /// Extracts `(account, container)` from `MicrosoftAzure`'s `Display` representation
@@ -6193,5 +6219,64 @@ pub(crate) mod tests {
             s3_express_default.origin_endpoint,
             "https://mybucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"
         );
+
+        // Review 605 #3828: trailing slashes on S3 virtual-host and GCS base URLs are significant
+        // in `object_store 0.14.2` and must remain distinct in `origin_endpoint`.
+        let s3_vhost_noslash = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_endpoint".to_owned(), "https://bucket.example".to_owned()),
+                ("aws_virtual_hosted_style_request".to_owned(), "true".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let s3_vhost_slash = reach(
+            "s3://same-bucket",
+            vec![
+                ("aws_endpoint".to_owned(), "https://bucket.example/".to_owned()),
+                ("aws_virtual_hosted_style_request".to_owned(), "true".to_owned()),
+                ("aws_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_ne!(s3_vhost_noslash.origin_endpoint, s3_vhost_slash.origin_endpoint);
+
+        let gcs_noslash = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_base_url".to_owned(), "https://gcs.example".to_owned()),
+                ("google_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        let gcs_slash = reach(
+            "gs://same-bucket",
+            vec![
+                ("google_base_url".to_owned(), "https://gcs.example/".to_owned()),
+                ("google_skip_signature".to_owned(), "true".to_owned()),
+            ],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert_ne!(gcs_noslash.origin_endpoint, gcs_slash.origin_endpoint);
+
+        // Review 605 #3829: URL-driven Azure Fabric hostnames (`az://container@account.blob.fabric.microsoft.com`)
+        // must record the Fabric endpoint rather than the public-cloud `blob.core.windows.net`.
+        let az_fabric_url = reach(
+            "az://same-container@accountalpha.blob.fabric.microsoft.com",
+            vec![("azure_storage_access_key".to_owned(), dummy_key.to_owned())],
+            &Client::DEFAULT,
+        )
+        .unwrap();
+        assert!(
+            az_fabric_url.origin_endpoint.contains("accountalpha.blob.fabric.microsoft.com"),
+            "{}",
+            az_fabric_url.origin_endpoint
+        );
+        assert_ne!(az_fabric_url.origin_endpoint, az_acct_a.origin_endpoint);
     }
 }

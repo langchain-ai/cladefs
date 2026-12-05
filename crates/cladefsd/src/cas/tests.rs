@@ -248,6 +248,10 @@ impl ObjectStore for Objects {
         match self.act(Op::List, &path) {
             Some(Act::Fail) => return Err(Self::failure()),
             Some(Act::Refuse) => return Err(Self::refusal()),
+            Some(Act::Hold(gate, held)) => {
+                held.notify_one();
+                gate.acquire().await.unwrap().forget();
+            }
             _ => {}
         }
         self.inner.list_with_delimiter(prefix).await
@@ -5348,7 +5352,7 @@ async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
     }
     let reader2 = cluster.node(
         "reader2",
-        Settings { index_entries: 1, memory_bytes: 0, manifest_every: NEVER, ..settings() },
+        Settings { index_entries: 1_024, memory_bytes: 0, manifest_every: NEVER, ..settings() },
         false,
     );
     reader2.cas.indexed().await;
@@ -5369,8 +5373,10 @@ async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
     );
 
     // Adding ONE late manifest with an early lexicographic key MUST invalidate the DayDigest and
-    // be discovered on the next read.
+    // be discovered SOLELY via `_cas/index/` (block `_cas/packs` LIST so pack discovery cannot
+    // mask a broken manifest fingerprint; review 605 #3839).
     cluster.objects.clear();
+    cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Refuse);
     let late_blob = noise(1098, 512);
     let late_rec = format::Record::of(format::sha256(&late_blob), &late_blob, 0);
     let late_pack_bytes = {
@@ -5390,6 +5396,63 @@ async fn bootstrap_prunes_historical_known_keys_and_bounds_discovery_state() {
     // Wait past empty-scan cooldown before fetching the newly added manifest.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(reader2.get(&late_blob).await.as_deref(), Ok(&late_blob[..]));
+    assert_eq!(
+        reader2.cas.counts.packs_discovered.load(Ordering::Relaxed),
+        0,
+        "late manifest must be discovered via _cas/index/ without scanning _cas/packs/"
+    );
+    cluster.objects.clear();
+
+    // Review 605 #3839: separately exercise the pack DayDigest (`Known.packs` > 1,024): an
+    // unchanged high-volume pack day must perform ZERO `_cas/packs/` suffix GETs, while adding ONE
+    // late unlisted pack with an early key invalidates the pack DayDigest and IS discovered.
+    let pack_cluster = Cluster::new();
+    for i in 100..1_200u64 {
+        let payload = format!("pack-digest-{i}").into_bytes();
+        let rec = format::Record::of(format::sha256(&payload), &payload, 0);
+        let mut pbytes = rec.encode();
+        let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+        pbytes.extend_from_slice(&table.encode(pbytes.len() as u64));
+        let pkey = format!("_cas/packs/{today}/{i:032x}.pack");
+        pack_cluster.raw.put(&pkey, pbytes.into(), PutMode::Create).await.unwrap();
+    }
+    let reader3 = pack_cluster.node(
+        "reader3",
+        Settings { index_entries: 1_024, memory_bytes: 0, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    reader3.cas.indexed().await;
+    pack_cluster.objects.rule(Op::Get, "_cas/packs/", u32::MAX, Act::Refuse);
+    let missing3 = reader3.cas.find_missing(&[absent], false).await.unwrap();
+    assert_eq!(
+        missing3,
+        vec![absent],
+        "unchanged high-volume pack day must not re-GET evicted pack suffixes"
+    );
+
+    pack_cluster.objects.clear();
+    let late_unlisted_blob = noise(1097, 512);
+    let late_unlisted_rec =
+        format::Record::of(format::sha256(&late_unlisted_blob), &late_unlisted_blob, 0);
+    let late_unlisted_bytes = {
+        let mut b = late_unlisted_rec.encode();
+        let table =
+            Table { entries: vec![(late_unlisted_rec.sha, late_unlisted_rec.stored_at(0))] };
+        b.extend_from_slice(&table.encode(b.len() as u64));
+        b
+    };
+    let late_unlisted_key = format!("_cas/packs/{today}/{:032x}.pack", 1u64);
+    pack_cluster
+        .raw
+        .put(&late_unlisted_key, late_unlisted_bytes.into(), PutMode::Create)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reader3.get(&late_unlisted_blob).await.as_deref(), Ok(&late_unlisted_blob[..]));
+    assert!(
+        reader3.cas.counts.packs_discovered.load(Ordering::Relaxed) >= 1,
+        "late unlisted pack must be discovered via invalidated pack DayDigest"
+    );
 }
 
 /// Board 16051 (review 562 #3616, review 595 #3774): a legacy `.up` pack recovered after upgrading
@@ -5594,8 +5657,8 @@ async fn missing_bucket_object_for_recovered_up_pack_retires_and_allows_reput() 
     assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
 }
 
-/// Review 595 #3768: an unrelated `_cas/packs/` listing outage during startup `bootstrap` must not
-/// block `Flush` once all recovered `.up` packs are confirmed in `_cas/index/` (or reconciled).
+/// Review 595 #3768 & review 605 #3833: a stalled/hung `_cas/packs` LIST during startup
+/// `bootstrap` must not delay manifest scanning, legacy `.up` reconciliation, or `Flush`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pack_list_outage_does_not_block_flush_for_reconciled_up_pack() {
     let cluster = Cluster::new();
@@ -5608,20 +5671,153 @@ async fn pack_list_outage_does_not_block_flush_for_reconciled_up_pack() {
     assert_eq!(cluster.keys("_cas/index/").await.len(), 1);
     drop(writer1);
 
-    // Fail ALL `_cas/packs` LIST calls (both root prefix and day subprefixes) permanently before
-    // restarting `writer`.
-    cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Fail);
+    // Hold `_cas/packs` LIST open indefinitely before restarting `writer`.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Hold(Arc::clone(&gate), held));
     let writer2 = cluster.node(
         "writer",
         Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
         false,
     );
     // `flush()` must succeed promptly once `_cas/index/` confirms the recovered `.up` pack,
-    // without waiting for the unrelated `_cas/packs/` outage to heal.
+    // even while `_cas/packs` LIST remains stalled open.
     tokio::time::timeout(Duration::from_secs(5), writer2.cas.flush())
         .await
-        .expect("flush must not hang on unrelated _cas/packs/ outage")
+        .expect("flush must not hang on stalled _cas/packs LIST")
         .unwrap();
+    gate.add_permits(8);
+}
+
+/// Review 605 #3830 & #3831:
+/// 1. A same-length replacement pack in the bucket with different records must NOT cause startup
+///    reconciliation to publish false manifest coordinates for the old local `.up` digest, and
+///    must leave the valid replacement pack discoverable.
+/// 2. A damaged local `.up` trailer must NOT erase the legacy manifest obligation: startup must
+///    keep it pinned, reconcile from the verified remote suffix table, publish its manifest, and
+///    discard the damaged local file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_length_replacement_pack_and_corrupt_local_up_reconcile_safely() {
+    // Part 1 (#3831): same-length replacement pack with different digest.
+    {
+        let cluster = Cluster::new();
+        let blob_a = noise(1110, 2048);
+        let blob_b = noise(1111, 2048);
+
+        let writer1 = cluster.node(
+            "writer",
+            Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+            false,
+        );
+        let cas_dir = writer1.dir.join("cas");
+        writer1.put(&[&blob_a]).await;
+        assert!(
+            eventually(|| writer1.cas.store.dirty() == 0).await
+                && !cluster.keys("_cas/packs/").await.is_empty()
+        );
+        let key = cluster.keys("_cas/packs/").await.pop().unwrap();
+        let orig_len = cluster.object(&key).await.len();
+        drop(writer1);
+
+        // Overwrite `key` with a valid pack of the EXACT same byte length containing `blob_b`.
+        let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+        let mut pack_b = rec_b.encode();
+        let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+        pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+        assert_eq!(pack_b.len(), orig_len, "replacement pack must match original length");
+        cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+
+        for entry in std::fs::read_dir(&cas_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+                std::fs::rename(&path, path.with_extension("up")).unwrap();
+            }
+        }
+
+        let writer2 = cluster.node(
+            "writer",
+            Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+            false,
+        );
+        writer2.cas.indexed().await;
+        writer2.flush().await;
+        assert!(
+            cluster.keys("_cas/index/").await.is_empty(),
+            "same-length replacement pack must not publish a false manifest for blob_a"
+        );
+        assert_eq!(
+            writer2.cas.find_missing(&[digest(&blob_a)], true).await.unwrap(),
+            vec![digest(&blob_a)],
+            "old blob_a must be reported missing after mismatching replacement pack"
+        );
+        assert_eq!(
+            writer2.get(&blob_b).await.as_deref(),
+            Ok(&blob_b[..]),
+            "valid replacement pack blob_b must remain discoverable (key not blacklisted)"
+        );
+    }
+
+    // Part 2 (#3830): corrupt local `.up` trailer reconciles from verified remote suffix table.
+    {
+        let cluster = Cluster::new();
+        let blob_c = noise(1112, 2048);
+
+        let reader = cluster.node(
+            "reader",
+            Settings { memory_bytes: 0, manifest_every: NEVER, ..settings() },
+            false,
+        );
+        reader.cas.indexed().await;
+
+        let writer1 = cluster.node(
+            "writer",
+            Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+            false,
+        );
+        let cas_dir = writer1.dir.join("cas");
+        writer1.put(&[&blob_c]).await;
+        assert!(
+            eventually(|| writer1.cas.store.dirty() == 0).await
+                && !cluster.keys("_cas/packs/").await.is_empty()
+        );
+        drop(writer1);
+
+        let mut up_path = None;
+        for entry in std::fs::read_dir(&cas_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+                let up = path.with_extension("up");
+                std::fs::rename(&path, &up).unwrap();
+                // Corrupt the trailer bytes at the end of the local `.up` file.
+                let mut bytes = std::fs::read(&up).unwrap();
+                let len = bytes.len();
+                for b in &mut bytes[len - 16..] {
+                    *b ^= 0xff;
+                }
+                std::fs::write(&up, &bytes).unwrap();
+                up_path = Some(up);
+            }
+        }
+        let up_path = up_path.expect("expected one .up file");
+
+        let writer2 = cluster.node(
+            "writer",
+            Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+            false,
+        );
+        writer2.flush().await;
+        assert_eq!(
+            cluster.keys("_cas/index/").await.len(),
+            1,
+            "corrupt local .up must still publish manifest from verified remote suffix table"
+        );
+        assert!(
+            !up_path.exists(),
+            "damaged local .up file must be discarded once its remote manifest is published"
+        );
+        cluster.objects.rule(Op::List, "_cas/packs", u32::MAX, Act::Refuse);
+        assert_eq!(reader.get(&blob_c).await.as_deref(), Ok(&blob_c[..]));
+    }
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
@@ -5710,17 +5906,42 @@ async fn formatted_bucket_legacy_origin_upgrade_preserves_dirty_packs() {
     });
 
     // Contrast: an unformatted bucket NEVER produces a legacy origin and MUST still refuse dirty
-    // packs if the endpoint changed.
+    // packs if the endpoint changed OR if the `.origin` marker came from the pre-v2 encoding
+    // (review 605 #3827: path-style custom endpoint `E` vs virtual-host `E`).
     let unformatted = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
     let (unfmt_cur, unfmt_legacy) = resolve_bucket_origins(
         &unformatted,
         "s3://unformatted-bucket",
-        "https://new-endpoint.example",
-        "https://legacy-endpoint.example",
+        "https://ep.example",
+        "https://ep.example",
     )
     .await
     .unwrap();
     assert!(unfmt_legacy.is_none(), "unformatted bucket must not allow legacy-origin upgrade");
+    let pre_v2_unfmt_dir = cluster.dir.path().join("pre-v2-unfmt");
+    std::fs::create_dir_all(&pre_v2_unfmt_dir).unwrap();
+    let pre_v2_cas_dir = pre_v2_unfmt_dir.join("cas");
+    let pre_v2_disk =
+        local_cell::upload::blocking(|| HostDisk::of_on(&cluster.host, &pre_v2_unfmt_dir)).unwrap();
+    local_cell::upload::blocking(|| {
+        let (cas, _tasks) = Cas::open(
+            Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
+            settings(),
+            Arc::clone(&unformatted),
+            "unformatted\nurl:s3://unformatted-bucket\nendpoint:https://ep.example",
+            None,
+            &pre_v2_cas_dir,
+            Arc::clone(&pre_v2_disk),
+            runtime.clone(),
+        )
+        .unwrap();
+        let blob = noise(1106, 4096);
+        let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+        let packed = store::packed_bytes(std::slice::from_ref(&rec));
+        let res = cas.store.admit(packed).unwrap();
+        let _pack = cas.store.pack_of(&[rec], res.total()).unwrap();
+        let _ = res.commit();
+    });
     let err = local_cell::upload::blocking(|| {
         Cas::open(
             Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) }),
@@ -5728,13 +5949,13 @@ async fn formatted_bucket_legacy_origin_upgrade_preserves_dirty_packs() {
             unformatted,
             &unfmt_cur,
             unfmt_legacy.as_deref(),
-            &cas_dir,
-            disk,
+            &pre_v2_cas_dir,
+            pre_v2_disk,
             runtime,
         )
     })
     .err()
-    .expect("unformatted bucket with mismatched .origin must refuse dirty packs");
+    .expect("unformatted v2 origin must refuse ambiguous pre-v2 .origin with dirty packs");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 

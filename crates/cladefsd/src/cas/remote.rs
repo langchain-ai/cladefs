@@ -1130,9 +1130,12 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
 }
 
 /// Reconciles any recovered legacy `.up` packs that were NOT listed in any durable bucket
-/// manifest during `bootstrap` (board 16051): verifies each still exists in the bucket with its
-/// expected size, enqueues verified packs in bounded batches (saving progress across transient
-/// retries), retires missing/mismatched packs so subsequent writes re-upload durably, and marks
+/// manifest during `bootstrap` (board 16051): verifies each still exists in the bucket AND its
+/// remote suffix table matches the recovered local table (or uses the verified remote suffix table
+/// when the local `.up` trailer was damaged; review 605 #3830/#3831), enqueues lightweight pack
+/// references in bounded batches (saving progress across transient retries without cloning full
+/// tables into `progress.listed`; review 595 #3767, review 605 #3832), retires missing/corrupt
+/// objects or discards mismatched local packs without blacklisting valid replacements, and marks
 /// reconciliation complete once every recovered `.up` pack is accounted for (review 595
 /// #3765/#3766/#3767/#3768).
 async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
@@ -1140,46 +1143,22 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         return Ok(());
     }
     let remaining = cas.unverified_up_packs();
-    let mut batch: Vec<(Listed, Arc<super::store::Pack>)> = Vec::new();
+    let mut batch: Vec<(Arc<str>, Arc<super::store::Pack>, Option<Table>)> = Vec::new();
     let mut batch_entries = 0u64;
     let max_packs = usize::try_from(format::MAX_MANIFEST_PACKS)
         .unwrap_or(RECONCILE_BATCH_PACKS)
         .min(RECONCILE_BATCH_PACKS);
     for (key, pack) in remaining {
         let head = tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await;
-        match head {
-            Ok(Ok(meta)) if meta.size == pack.size() => {
-                log::info!(
-                    "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
-                     publishing one"
-                );
-                let table = pack.table();
-                let entries = table.entries.len() as u64;
-                if !batch.is_empty()
-                    && (batch.len() >= max_packs
-                        || batch_entries.saturating_add(entries) > format::MAX_MANIFEST_ENTRIES)
-                {
-                    cas.enqueue_reconciled_up_batch(std::mem::take(&mut batch));
-                    batch_entries = 0;
-                }
-                batch_entries = batch_entries.saturating_add(entries);
-                batch.push((Listed { key, table }, pack));
-            }
-            Ok(Ok(meta)) => {
-                log::warn!(
-                    "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: \
-                     retiring local .up pack",
-                    meta.size,
-                    pack.size()
-                );
-                cas.retire_recovered_up(&key, &pack);
-            }
+        let meta = match head {
+            Ok(Ok(meta)) => meta,
             Ok(Err(Error::NotFound)) => {
                 log::info!(
                     "cladefsd: CAS: recovered {key} is no longer in the bucket: retiring local \
                      .up pack"
                 );
-                cas.retire_recovered_up(&key, &pack);
+                cas.retire_recovered_up(&key, &pack, true);
+                continue;
             }
             Ok(Err(err)) => {
                 cas.enqueue_reconciled_up_batch(batch);
@@ -1191,19 +1170,85 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                     "verifying recovered uploaded pack {key}: no answer within {DEADLINE:?}"
                 ));
             }
+        };
+        let corrupt_local = pack.has_corrupt_local_table();
+        if !corrupt_local && meta.size != pack.size() {
+            log::warn!(
+                "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: discarding \
+                 stale local .up pack",
+                meta.size,
+                pack.size()
+            );
+            // Do NOT blacklist `key` in `retired_packs`: a valid replacement pack may now live
+            // at `key` (review 605 #3831).
+            cas.retire_recovered_up(&key, &pack, false);
+            continue;
         }
+        // Verify the remote suffix table before publishing manifest coordinates so a same-length
+        // replacement pack with different records never gets false manifest entries, and so a
+        // damaged local `.up` trailer still reconciles from the verified bucket table (review 605
+        // #3830/#3831).
+        let remote_table = match read_table(cas, &key, meta.size).await {
+            Ok(table) => table,
+            Err(Unread::Corrupt(err)) => {
+                log::warn!(
+                    "cladefsd: CAS: recovered {key} remote table is corrupt ({err}): retiring \
+                     local .up pack"
+                );
+                cas.retire_recovered_up(&key, &pack, true);
+                continue;
+            }
+            Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
+                cas.enqueue_reconciled_up_batch(batch);
+                return Err(format!("verifying recovered uploaded pack {key} table: {err}"));
+            }
+        };
+        let (entries, override_table) = if corrupt_local {
+            log::info!(
+                "cladefsd: CAS: recovered damaged local .up {key} verified from remote suffix \
+                 table; publishing manifest"
+            );
+            (remote_table.entries.len() as u64, Some(remote_table))
+        } else {
+            let local_entries = pack.entries();
+            if remote_table.entries != local_entries {
+                log::warn!(
+                    "cladefsd: CAS: recovered {key} remote table differs from local .up table: \
+                     discarding stale local .up pack without publishing"
+                );
+                // Do NOT blacklist `key` in `retired_packs`: the replacement pack is valid and
+                // will be discovered via `_cas/packs/` (review 605 #3831).
+                cas.retire_recovered_up(&key, &pack, false);
+                continue;
+            }
+            log::info!(
+                "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
+                 publishing one"
+            );
+            (local_entries.len() as u64, None)
+        };
+        if !batch.is_empty()
+            && (batch.len() >= max_packs
+                || batch_entries.saturating_add(entries) > format::MAX_MANIFEST_ENTRIES)
+        {
+            cas.enqueue_reconciled_up_batch(std::mem::take(&mut batch));
+            batch_entries = 0;
+        }
+        batch_entries = batch_entries.saturating_add(entries);
+        batch.push((key, pack, override_table));
     }
     cas.enqueue_reconciled_up_batch(batch);
     cas.mark_up_reconciled();
     Ok(())
 }
 
-/// What the bucket holds of the CAS, as the daemon starts: every manifest and unlisted pack
-/// streamed day-by-day in ascending order so newest blobs stay hottest in `Cas::index` while
-/// historical discovery keys older than the active polling window are pruned immediately
-/// (board 15953), followed by legacy `.up` manifest reconciliation (board 16051). Unrelated
-/// `_cas/packs/` listing or suffix-read errors do not block manifest scanning or legacy `.up`
-/// reconciliation so `Flush` is never stalled by a pack-listing outage (review 595 #3768).
+/// What the bucket holds of the CAS, as the daemon starts:
+/// 1. Manifests streamed day-by-day in ascending order, followed immediately by legacy `.up`
+///    manifest reconciliation (board 16051) BEFORE any `_cas/packs/` listing or suffix read so a
+///    stalled or failing `_cas/packs/` endpoint never delays `Flush` (review 595 #3768, review
+///    605 #3833).
+/// 2. Unlisted packs streamed day-by-day in ascending order, pruning historical `< yesterday`
+///    discovery keys from `Known` once each historical day completes (board 15953).
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     // Record `yesterday` (the oldest day that can still accept unmanifested packs during `today`
     // under `upload.rs::is_recent_day`) so a late previous-day pack uploaded after `bootstrap` is
@@ -1211,50 +1256,40 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     let started_covered = format::date(cas.bucket_now().saturating_sub(86_400_000));
     let manifests_root = cas.settings.manifests();
     let packs_root = cas.settings.packs();
+
+    // Phase 1: scan all durable manifests and reconcile recovered `.up` packs completely
+    // independently of `_cas/packs/` (review 605 #3833).
     let manifest_days = list_day_prefixes(cas, &manifests_root).await?;
-    let (pack_days, mut first_pack_err) = match list_day_prefixes(cas, &packs_root).await {
-        Ok(days) => (days, None),
-        Err(err) => {
-            log::warn!("cladefsd: CAS: listing pack day prefixes during bootstrap: {err}");
-            (BTreeSet::new(), Some(err))
-        }
-    };
-    let all_days: BTreeSet<String> = manifest_days.union(&pack_days).cloned().collect();
     let mut manifests = 0usize;
+    for day in &manifest_days {
+        if known.bootstrap_done_through.as_deref().is_some_and(|done| day.as_str() <= done) {
+            continue;
+        }
+        let prefix = format!("{manifests_root}{day}/");
+        manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
+    }
+    reconcile_unverified_up(cas).await?;
+
+    // Phase 2: scan unlisted packs day-by-day and prune historical days once both manifests and
+    // packs for each day `< started_covered` are ingested (board 15953).
+    let pack_days = list_day_prefixes(cas, &packs_root).await?;
+    let all_days: BTreeSet<String> = manifest_days.union(&pack_days).cloned().collect();
     let mut packs_read = 0usize;
     for day in all_days {
         if known.bootstrap_done_through.as_deref().is_some_and(|done| day.as_str() <= done) {
             continue;
         }
-        if manifest_days.contains(&day) {
-            let prefix = format!("{manifests_root}{day}/");
-            manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
-        }
-        let mut day_pack_ok = true;
         if pack_days.contains(&day) {
             let prefix = format!("{packs_root}{day}/");
-            match read_unlisted_packs(cas, &prefix, known).await {
-                Ok(n) => packs_read = packs_read.saturating_add(n),
-                Err(err) => {
-                    log::warn!("cladefsd: CAS: reading unlisted packs under {prefix}: {err}");
-                    first_pack_err.get_or_insert(err);
-                    day_pack_ok = false;
-                }
-            }
+            packs_read = packs_read.saturating_add(read_unlisted_packs(cas, &prefix, known).await?);
         }
-        if first_pack_err.is_none()
-            && day_pack_ok
-            && day.len() == 8
+        if day.len() == 8
             && day.bytes().all(|b| b.is_ascii_digit())
             && day.as_str() < started_covered.as_str()
         {
             known.prune_through(&manifests_root, &packs_root, &day);
             known.bootstrap_done_through = Some(day);
         }
-    }
-    reconcile_unverified_up(cas).await?;
-    if let Some(err) = first_pack_err {
-        return Err(err);
     }
     known.manifests_covered_day = Some(started_covered.clone());
     known.packs_covered_day = Some(started_covered);

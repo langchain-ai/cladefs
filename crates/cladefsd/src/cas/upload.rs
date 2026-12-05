@@ -100,10 +100,15 @@ struct Flushing {
 }
 
 /// An uploaded pack whose durable index manifest has not yet been published in the bucket
-/// (board 15987): its local `.pack` file stays non-evictable until `write_manifests` succeeds.
+/// (board 15987): holds only a lightweight reference to `pack` (materializing its `Table` only
+/// when writing the current bounded manifest chunk so `progress.listed` never duplicates full
+/// tables during an index PUT outage; review 605 #3832). `override_table` is populated only when
+/// a recovered `.up` pack had a corrupt local table and its verified remote suffix table was
+/// fetched from the bucket (review 605 #3830).
 struct PendingManifest {
-    listed: Listed,
+    key: Arc<str>,
     pack: Arc<Pack>,
+    override_table: Option<Table>,
 }
 
 /// What was handed to the uploader, and how far it got.
@@ -623,15 +628,16 @@ impl Uploads {
     }
 
     /// Enqueues recovered legacy `.up` packs that lack a durable bucket manifest and requests an
-    /// immediate manifest write so peerless readers and `Flush` observe them (board 16051).
-    pub(crate) fn queue_pending_manifests(&self, items: Vec<(Listed, Arc<Pack>)>) {
+    /// immediate manifest write so peerless readers and `Flush` observe them (board 16051, review
+    /// 605 #3832).
+    pub(crate) fn queue_pending_manifests(&self, items: Vec<(Arc<str>, Arc<Pack>, Option<Table>)>) {
         if items.is_empty() {
             return;
         }
         {
             let mut progress = self.progress.lock().unwrap();
-            for (listed, pack) in items {
-                progress.listed.push(PendingManifest { listed, pack });
+            for (key, pack, override_table) in items {
+                progress.listed.push(PendingManifest { key, pack, override_table });
             }
             progress.manifests_asked = progress.manifests_asked.saturating_add(1);
         }
@@ -981,6 +987,10 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
                 .store
                 .admit_repack(admitted)
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
+            // Reclaim evictable packs so the temporary repair replacement stays within physical
+            // managed-disk `spare_for_cas()` headroom before writing (review 605 #3840).
+            cas.evict_for_write_blocking(false, false)
+                .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
             let pack = cas.store.pack_of(records, reservation.total())?;
             let _ = reservation.commit();
             cas.learn_pack(&pack);
@@ -1163,7 +1173,7 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
         if !manifested {
             let kick = {
                 let mut progress = cas.uploads.progress.lock().unwrap();
-                progress.listed.push(PendingManifest { listed: Listed { key, table }, pack });
+                progress.listed.push(PendingManifest { key, pack, override_table: None });
                 manifest_pressure(cas, &progress.listed)
             };
             if kick {
@@ -1349,7 +1359,11 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
         while let Some(next) = left.peek() {
-            let more = next.listed.table.entries.len() as u64;
+            let more = next
+                .override_table
+                .as_ref()
+                .map_or_else(|| next.pack.entry_count(), |t| t.entries.len())
+                as u64;
             if !chunk.is_empty()
                 && (chunk.len() as u64 >= format::MAX_MANIFEST_PACKS
                     || entries.saturating_add(more) > format::MAX_MANIFEST_ENTRIES)
@@ -1362,8 +1376,8 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let manifest_entries: Vec<Listed> = chunk
             .iter()
             .map(|item| Listed {
-                key: Arc::clone(&item.listed.key),
-                table: item.listed.table.clone(),
+                key: Arc::clone(&item.key),
+                table: item.override_table.clone().unwrap_or_else(|| item.pack.table()),
             })
             .collect();
         if let Err(err) = super::remote::write_manifest(cas, &manifest_entries).await {
@@ -1377,8 +1391,13 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         }
         for item in &chunk {
             let pack = Arc::clone(&item.pack);
-            let key = Arc::clone(&item.listed.key);
-            if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+            let key = Arc::clone(&item.key);
+            if pack.has_corrupt_local_table() {
+                local_cell::upload::blocking(|| {
+                    let _unlink = cas.unlink_lock.lock().unwrap();
+                    cas.store.discard(&pack);
+                });
+            } else if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
                 log::warn!(
                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
                 );

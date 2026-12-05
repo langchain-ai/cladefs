@@ -208,6 +208,10 @@ pub(crate) struct Pack {
     /// disk on `Own` packs or written on `Cache` packs), guarding `lookup_local_batch` from
     /// exposing uncommitted `pack_of` entries before `seal` succeeds (review 562 #3605).
     durable: AtomicBool,
+    /// Whether this recovered `.up` pack had an unreadable/corrupt local table on disk and must
+    /// reconcile from the verified remote suffix table then be discarded locally (review 605
+    /// #3830).
+    corrupt_local_table: AtomicBool,
     entries: Mutex<Vec<(Sha, Stored)>>,
     /// Specific `(Sha, Stored)` coordinates in this pack whose local bytes failed checksum/digest
     /// verification: excluded from local lookups and `Cas::place` revalidation while keeping
@@ -342,6 +346,16 @@ impl Pack {
     /// #3766).
     pub(crate) fn is_manifested(&self) -> bool {
         self.manifested.load(Ordering::Acquire)
+    }
+
+    /// Whether a recovered `.up` pack had a damaged local table on disk (review 605 #3830).
+    pub(crate) fn has_corrupt_local_table(&self) -> bool {
+        self.corrupt_local_table.load(Ordering::Acquire)
+    }
+
+    /// Number of blob entries in this pack without cloning its entry list (review 605 #3832).
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.lock().unwrap().len()
     }
 
     /// Its blobs, as its table says.
@@ -667,6 +681,7 @@ impl Store {
             // manifest obligation (board 16051, review 595 #3765).
             manifested: AtomicBool::new(false),
             durable: AtomicBool::new(true),
+            corrupt_local_table: AtomicBool::new(false),
             entries: Mutex::default(),
             corrupt: Mutex::default(),
             size: AtomicU64::new(0),
@@ -682,11 +697,32 @@ impl Store {
             _ => match read_table(&file, size) {
                 Ok(table) => Some(table),
                 Err(err) if kind == Kind::Own && state == State::Sealed => {
+                    if err.kind() != io::ErrorKind::InvalidData {
+                        return Err(err);
+                    }
                     log::error!(
                         "cladefsd: CAS: {}: {err}: closing it again from its records",
                         path.display()
                     );
                     None
+                }
+                Err(err) if kind == Kind::Own && state == State::Uploaded => {
+                    // Propagate transient I/O errors (e.g. EIO) without deleting the `.up` file so
+                    // startup preserves the legacy manifest obligation (review 605 #3830).
+                    if err.kind() != io::ErrorKind::InvalidData {
+                        return Err(err);
+                    }
+                    // Damaged local `.up` table: keep pinned in `pending_manifest` with
+                    // `durable = false` so local reads never use it while startup reconciliation
+                    // verifies and publishes its remote suffix table (review 605 #3830).
+                    log::warn!(
+                        "cladefsd: CAS: {}: local .up table unreadable ({err}): deferring \
+                         reconciliation to bucket suffix table",
+                        path.display()
+                    );
+                    pack.durable.store(false, Ordering::Release);
+                    pack.corrupt_local_table.store(true, Ordering::Release);
+                    Some(Table { entries: Vec::new() })
                 }
                 Err(err) => {
                     log::warn!("cladefsd: CAS: {}: {err}: dropped, a cache's", path.display());
@@ -998,6 +1034,7 @@ impl Store {
             verified_in_bucket: AtomicBool::new(false),
             manifested: AtomicBool::new(false),
             durable: AtomicBool::new(false),
+            corrupt_local_table: AtomicBool::new(false),
             entries: Mutex::default(),
             corrupt: Mutex::default(),
             size: AtomicU64::new(0),
@@ -1843,6 +1880,13 @@ fn append_own_chunk(
         }
         if let Some(first) = reservations.first_mut() {
             first.trailer_bytes = first.trailer_bytes.saturating_add(extra);
+        }
+        // Synchronously reclaim sealed evictable packs if the extra rollover trailer pushed
+        // `evictable_bytes + non_evictable` past the physical disk cap (review 605 #3835).
+        if let Err(status) =
+            local_cell::upload::blocking(|| cas.evict_for_write_blocking(true, true))
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, status.message().to_owned()));
         }
     }
     let mut current = match packing.own.take() {

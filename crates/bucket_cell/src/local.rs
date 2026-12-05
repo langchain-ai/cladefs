@@ -82,12 +82,15 @@ pub struct Local {
 }
 
 impl Local {
-    /// The objects under `dir`, which is made if missing.
+    /// The objects under `dir`, which is made if missing. Canonicalizes `dir` once at open so
+    /// paginated listings and `LocalFileSystem` reads always resolve the exact same directory even
+    /// if a symlink component in `dir` is retargeted later (review 605 #3836).
     pub fn new(dir: &std::path::Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let files = LocalFileSystem::new_with_prefix(dir).map_err(std::io::Error::other)?;
+        let canonical = std::fs::canonicalize(dir)?;
+        let files = LocalFileSystem::new_with_prefix(&canonical).map_err(std::io::Error::other)?;
         let files = files.with_fsync(true).with_automatic_cleanup(true);
-        Ok(Self { files: Arc::new(files), dir: Arc::from(dir) })
+        Ok(Self { files: Arc::new(files), dir: Arc::from(canonical) })
     }
 
     /// Runs `write`, a write under the locks `locks` ([`lock_of`]), taken in their names' order,
@@ -208,9 +211,6 @@ impl Local {
             let Ok(file_name) = entry.file_name().into_string() else {
                 continue;
             };
-            if dir_path_obj.as_ref().is_empty() && file_name.starts_with(LOCK) {
-                continue;
-            }
             if !name_prefix.is_empty() && !file_name.starts_with(name_prefix) {
                 continue;
             }
@@ -229,13 +229,31 @@ impl Local {
                 match std::fs::metadata(entry.path()) {
                     Ok(meta) if meta.is_dir() => true,
                     Ok(meta) if meta.is_file() => false,
-                    // Broken symlinks or symlinks to special files (FIFOs, sockets, devices) are
-                    // skipped so listing never blocks opening a special file (review 595 #3771).
-                    _ => continue,
+                    // Symlinks to special files (FIFOs, sockets, devices) are skipped so listing
+                    // never blocks opening a special file (review 595 #3771).
+                    Ok(_) => continue,
+                    // Broken symlinks are skipped, while I/O or permission errors propagate so
+                    // listings never silently omit objects (review 605 #3837).
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(generic(format!("stat {}: {err}", entry.path().display())));
+                    }
                 }
             } else {
                 continue;
             };
+            // Hide root lock files only (not directories starting with `LOCK`), matching
+            // `Local::is_object` (review 605 #3838).
+            if !is_dir && dir_path_obj.as_ref().is_empty() && file_name.starts_with(LOCK) {
+                continue;
+            }
             if !is_dir && !Self::is_valid_file_name(&file_name) {
                 continue;
             }
@@ -1227,6 +1245,52 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(&got[..], b"hash-body");
+
+            // Review 605 #3838: a directory whose name starts with `LOCK` must remain visible as
+            // a common prefix (only root lock files are hidden, matching `Local::is_object`).
+            let lock_dir_key = format!("{LOCK}archive/child");
+            bucket.put(&lock_dir_key, b"nested".to_vec().into(), PutMode::Create).await.unwrap();
+            let root3 = bucket
+                .list_delimited("", crate::bucket::Page { after: None, max: 20 })
+                .await
+                .unwrap();
+            assert!(
+                root3.prefixes.iter().any(|p| p == &format!("{LOCK}archive/")),
+                "directory starting with LOCK must not be hidden: {:?}",
+                root3.prefixes
+            );
+        });
+    }
+
+    /// Review 605 #3836: opening `Local` through a symlink must canonicalize its root once so
+    /// retargeting the symlink does not split paginated listings from `LocalFileSystem` reads.
+    #[cfg(unix)]
+    #[test]
+    fn list_paginated_uses_canonical_root_after_symlink_retarget() {
+        let base = tempfile::tempdir().unwrap();
+        let target_a = base.path().join("a");
+        let target_b = base.path().join("b");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+        let link = base.path().join("root-link");
+        std::os::unix::fs::symlink(&target_a, &link).unwrap();
+
+        let bucket = file(&link);
+        futures::executor::block_on(async {
+            bucket.put("only-a", b"from-a".to_vec().into(), PutMode::Create).await.unwrap();
+            std::fs::write(target_b.join("only-b"), b"from-b").unwrap();
+
+            // Retarget symlink from A -> B while `bucket` is open.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&target_b, &link).unwrap();
+
+            let listed = bucket
+                .list_delimited("", crate::bucket::Page { after: None, max: 10 })
+                .await
+                .unwrap();
+            let keys: Vec<&str> = listed.objects.iter().map(|m| m.key.as_str()).collect();
+            assert_eq!(keys, vec!["only-a"]);
+            assert_eq!(bucket.get("only-a").await.unwrap().bytes, b"from-a");
         });
     }
 
