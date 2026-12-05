@@ -102,6 +102,9 @@ enum Act {
     Collide,
     /// Held until the semaphore lets it go, the notify told as it is.
     Hold(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
+    /// Held until the semaphore lets it go, then returns a non-retryable bucket refusal so the
+    /// caller observes `Err` immediately (`action_failed`).
+    HoldRefuse(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>),
 }
 
 /// The bucket's objects, in memory, as [`Rule`]s say.
@@ -171,6 +174,11 @@ impl ObjectStore for Objects {
             Some(Act::Hold(gate, held)) => {
                 held.notify_one();
                 gate.acquire().await.unwrap().forget();
+            }
+            Some(Act::HoldRefuse(gate, held)) => {
+                held.notify_one();
+                gate.acquire().await.unwrap().forget();
+                return Err(Self::refusal());
             }
             _ => {}
         }
@@ -252,6 +260,10 @@ struct Shared {
     unreachable: Mutex<HashSet<String>>,
     /// What every `CasLocate` is answered, if anything: a hostile peer's answer.
     locate_answer: Mutex<Option<peer_proto::CasLocateResponse>>,
+    /// Optional callback fired right before dispatching a peer call `(address, what)`.
+    on_call: Mutex<Option<Box<dyn FnMut(&str, &'static str) + Send>>>,
+    /// Optional one-shot hold gate `(what, gate, held)` for pausing a peer RPC mid-flight.
+    hold_call: Mutex<Option<(&'static str, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// A host's peers, as its CAS asks them: the other hosts' handlers called directly.
@@ -264,6 +276,9 @@ impl FakeMesh {
     /// The CAS at `address`, a call of `what` noted.
     fn to(&self, address: &str, what: &'static str) -> Result<Arc<Cas>, CallError> {
         self.shared.calls.lock().unwrap().push((address.to_owned(), what));
+        if let Some(cb) = self.shared.on_call.lock().unwrap().as_mut() {
+            cb(address, what);
+        }
         if self.shared.unreachable.lock().unwrap().contains(address) {
             return Err(CallError::Transient(format!("{address}: unreachable")));
         }
@@ -272,6 +287,17 @@ impl FakeMesh {
             .get(address)
             .cloned()
             .ok_or_else(|| CallError::Transient(format!("{address}: no such host")))
+    }
+
+    async fn maybe_hold(&self, what: &'static str) {
+        let hold = {
+            let mut slot = self.shared.hold_call.lock().unwrap();
+            if slot.as_ref().is_some_and(|(w, _, _)| *w == what) { slot.take() } else { None }
+        };
+        if let Some((_, gate, held)) = hold {
+            held.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
     }
 }
 
@@ -310,6 +336,7 @@ impl Mesh for FakeMesh {
         address: &str,
         request: peer_proto::CasLocateRequest,
     ) -> Result<peer_proto::CasLocateResponse, CallError> {
+        self.maybe_hold("locate").await;
         if let Some(answer) = self.shared.locate_answer.lock().unwrap().clone() {
             return Ok(answer);
         }
@@ -321,6 +348,7 @@ impl Mesh for FakeMesh {
         address: &str,
         request: peer_proto::CasAnnounceRequest,
     ) -> Result<(), CallError> {
+        self.maybe_hold("announce").await;
         peer::serve_announce(&*self.to(address, "announce")?, request).map(drop).map_err(said)
     }
 
@@ -329,6 +357,7 @@ impl Mesh for FakeMesh {
         address: &str,
         request: peer_proto::CasGetActionRequest,
     ) -> Result<peer_proto::CasGetActionResponse, CallError> {
+        self.maybe_hold("get_action").await;
         peer::serve_get_action(&*self.to(address, "get_action")?, request).map_err(said)
     }
 
@@ -337,6 +366,7 @@ impl Mesh for FakeMesh {
         address: &str,
         request: peer_proto::CasPutActionRequest,
     ) -> Result<(), CallError> {
+        self.maybe_hold("put_action").await;
         peer::serve_put_action(&*self.to(address, "put_action")?, request).map(drop).map_err(said)
     }
 }
@@ -1769,6 +1799,360 @@ async fn results_replacing_each_other_hold_one_number() {
     assert_eq!(failed.code(), tonic::Code::FailedPrecondition, "{failed:?}");
     assert_eq!(node.cas.uploads.outstanding(), 0);
     assert_eq!(cluster.keys("_cas/ac/").await, Vec::<String>::new());
+}
+
+/// Board 15983: if a peer is removed from `SetPeers` while the first chunk of a multi-chunk
+/// `announce`, `read_from`, `locate`, or `confirm_held` batch is in flight, later chunks must
+/// never be sent to the removed peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_peer_receives_no_later_chunks() {
+    let cluster = Cluster::new();
+    let a = cluster.node("a", settings(), true);
+    let _b = cluster.node("b", settings(), true);
+    cluster.members(&["a", "b"]);
+    let b_addr = Cluster::address("b");
+
+    let remove_b_on_first_call = |shared: &Arc<Shared>, target: String| {
+        let members = Arc::clone(shared);
+        *shared.on_call.lock().unwrap() = Some(Box::new(move |addr, _| {
+            if addr == target {
+                members.members.lock().unwrap().retain(|m| m != &target);
+            }
+        }));
+    };
+    let restore_b = |cluster: &Cluster| {
+        *cluster.shared.on_call.lock().unwrap() = None;
+        cluster.shared.calls.lock().unwrap().clear();
+        cluster.members(&["a", "b"]);
+    };
+    let calls_to_b = |shared: &Arc<Shared>, kind: &str| {
+        shared
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(addr, w)| *addr == b_addr && *w == kind)
+            .count()
+    };
+
+    // 1. `peer::announce`: > MOST_PEER_DIGESTS locations split across 2 chunks.
+    restore_b(&cluster);
+    remove_b_on_first_call(&cluster.shared, b_addr.clone());
+    let locations: Vec<peer_proto::CasLocation> = (0..(MOST_PEER_DIGESTS + 16))
+        .map(|i| {
+            let d = Digest { sha: format::sha256(&(i as u64).to_le_bytes()), size: 8 };
+            peer::location(&d, None, None)
+        })
+        .collect();
+    let err = peer::announce(&a.cas, &b_addr, locations).await.unwrap_err();
+    assert_eq!(err, CallError::Removed);
+    assert_eq!(calls_to_b(&cluster.shared, "announce"), 1);
+
+    // 2. `Cas::fetch_from` (`read_from`): > MOST_PEER_DIGESTS digests split across 2 chunks.
+    restore_b(&cluster);
+    remove_b_on_first_call(&cluster.shared, b_addr.clone());
+    let digests: Vec<Digest> = (0..(MOST_PEER_DIGESTS + 16))
+        .map(|i| Digest { sha: format::sha256(&(i as u64).to_le_bytes()), size: 8 })
+        .collect();
+    let _ = a.cas.fetch_from(&b_addr, &digests).await;
+    assert_eq!(calls_to_b(&cluster.shared, "read"), 1);
+    assert_eq!(a.cas.counts.peer_fast_fails.load(Ordering::Relaxed), 0);
+
+    // 3. `Cas::locate`: > MOST_PEER_DIGESTS digests owned by "b" split across 2 chunks.
+    restore_b(&cluster);
+    let members = vec![Cluster::address("a"), b_addr.clone()];
+    let mut owned_by_b = Vec::with_capacity(MOST_PEER_DIGESTS + 16);
+    let mut seed = 0u64;
+    while owned_by_b.len() < MOST_PEER_DIGESTS + 16 {
+        let sha = format::sha256(&seed.to_le_bytes());
+        seed += 1;
+        if Cas::owner_of(&members, &sha) == Some(b_addr.as_str()) {
+            owned_by_b.push(sha);
+        }
+    }
+    remove_b_on_first_call(&cluster.shared, b_addr.clone());
+    let _ = a.cas.locate(owned_by_b.clone()).await;
+    assert_eq!(calls_to_b(&cluster.shared, "locate"), 1);
+
+    // 4. `Cas::confirm_held`: > MOST_PEER_DIGESTS shas held by "b" split across 2 chunks.
+    restore_b(&cluster);
+    remove_b_on_first_call(&cluster.shared, b_addr.clone());
+    let holder: Arc<str> = Arc::from(b_addr.as_str());
+    let held: Vec<(Sha, Vec<Arc<str>>)> =
+        owned_by_b.into_iter().map(|sha| (sha, vec![Arc::clone(&holder)])).collect();
+    let _ = a.cas.confirm_held(&held).await;
+    assert_eq!(calls_to_b(&cluster.shared, "locate"), 1);
+}
+
+/// Board 15995: when `check_actions` snapshots an expired action `seq 1`, awaits peer discovery,
+/// and `seq 2` replaces `seq 1` (inheriting `earliest = 1`) before discovery returns, expiring
+/// stale `seq 1` must NOT remove marker `1` or release a `Flush` barrier waiting for `seq 2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_expiry_does_not_release_replacement_flush_barrier() {
+    let cluster = Cluster::new();
+    let impatient = Settings { action_patience: Duration::from_millis(300), ..settings() };
+    let a = cluster.node("a", impatient, true);
+    let _b = cluster.node("b", settings(), true);
+    cluster.members(&["a", "b"]);
+    let b_addr = Cluster::address("b");
+
+    let members = vec![Cluster::address("a"), b_addr.clone()];
+    let find_b_owned = |mut seed: u64| loop {
+        let data = noise(seed, 64);
+        seed += 1;
+        let sha = format::sha256(&data);
+        if Cas::owner_of(&members, &sha) == Some(b_addr.as_str()) {
+            return (seed, data, sha);
+        }
+    };
+    let (next_seed, blob1, sha1) = find_b_owned(100);
+    let (_, blob2, sha2) = find_b_owned(next_seed);
+    let out1 = Output { sha: sha1, size: blob1.len() as u64, at: None };
+    let out2 = Output { sha: sha2, size: blob2.len() as u64, at: None };
+    let action = format::sha256(b"board-15995-action");
+
+    let gate1 = Arc::new(tokio::sync::Semaphore::new(0));
+    let held1 = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&gate1), Arc::clone(&held1)));
+
+    // Enqueue seq 1; uploader's `check_actions` snapshots seq 1 and pauses in `peer::locate`.
+    a.cas
+        .uploads
+        .publish(action, Arc::new(ActionResult { result: b"v1".to_vec(), outputs: vec![out1] }));
+    tokio::time::timeout(PATIENCE, held1.notified()).await.unwrap();
+
+    // Let seq 1 pass `action_patience` while check_actions #1 is paused.
+    tokio::time::sleep(Duration::from_millis(340)).await;
+
+    // Replace seq 1 with seq 2 (which inherits `earliest = 1` and gets a fresh `since`) and start
+    // a Flush waiting for seq 2.
+    a.cas
+        .uploads
+        .publish(action, Arc::new(ActionResult { result: b"v2".to_vec(), outputs: vec![out2] }));
+    let flush_cas = Arc::clone(&a.cas);
+    let mut flush_task = tokio::spawn(async move { flush_cas.uploads.flush().wait().await });
+
+    // Install a second hold on `locate` so we know deterministically when check_actions #1 has
+    // finished running the stale expiry branch and check_actions #2 has started for seq 2.
+    let gate2 = Arc::new(tokio::sync::Semaphore::new(0));
+    let held2 = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&gate2), Arc::clone(&held2)));
+    gate1.add_permits(1);
+    tokio::time::timeout(PATIENCE, held2.notified()).await.unwrap();
+
+    // Stale expiry of seq 1 must NOT have released marker 1, raised `published`, bumped
+    // `actions_given_up`, or allowed `flush_task` to finish early.
+    assert_eq!(a.cas.uploads.outstanding(), 1);
+    assert_eq!(a.cas.uploads.published_mark(), 0);
+    assert_eq!(a.cas.counts.actions_given_up.load(Ordering::Relaxed), 0);
+    assert!(!flush_task.is_finished(), "Flush returned early after stale seq 1 expiry");
+
+    // Now make seq 2's output durable in the bucket, release gate2 so uploader finishes, and
+    // verify `flush_task` resolves Ok once seq 2 publishes.
+    a.put(&[&blob2]).await;
+    gate2.add_permits(1);
+    a.flush().await;
+    let flush_res = tokio::time::timeout(PATIENCE, &mut flush_task).await.unwrap().unwrap();
+    flush_res.unwrap();
+    assert_eq!(a.cas.uploads.outstanding(), 0);
+    assert_eq!(cluster.keys("_cas/ac/").await.len(), 1);
+}
+
+/// Board 15996: retiring a pack must prevent publishing an action that referenced it across all
+/// three windows, even after bounded-index churn evicts `entry.retired`:
+/// (a) mid-`check_actions` peer-discovery await,
+/// (b) while an in-flight bucket write (`writing == true`) fails and retries, and
+/// (c) during `Cas::put_action`'s peer-await window between `resolve()` and enqueue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_output_not_published_across_await_retry_or_admission() {
+    let cluster = Cluster::new();
+    let tiny_index = Settings { index_entries: 16, ..settings() };
+    let a = cluster.node("a", tiny_index, true);
+    let _b = cluster.node("b", settings(), true);
+    cluster.members(&["a", "b"]);
+    let b_addr = Cluster::address("b");
+
+    let churn_index = |cas: &Cas, base: u64| {
+        for i in 0..32u64 {
+            let sha = format::sha256(&(base + i).to_le_bytes());
+            let remote = Remote {
+                key: Arc::from("_cas/packs/2026-01-01/churn.pack"),
+                stored: format::Stored {
+                    offset: 0,
+                    len: 16,
+                    raw_len: 16,
+                    encoding: format::Encoding::Raw,
+                    crc: 0,
+                },
+            };
+            cas.confirm_remote(sha, remote);
+        }
+    };
+
+    let members = vec![Cluster::address("a"), b_addr.clone()];
+    let find_b_owned_sha = |mut seed: u64| loop {
+        let sha = format::sha256(&seed.to_le_bytes());
+        seed += 1;
+        if Cas::owner_of(&members, &sha) == Some(b_addr.as_str()) {
+            return (seed, sha);
+        }
+    };
+
+    // --- Gap A: retired + index-evicted while `check_actions` awaits peer discovery ---
+    let blob_a = noise(10, 512);
+    a.put(&[&blob_a]).await;
+    a.flush().await;
+    let remote_a = a.entry(&blob_a).unwrap().remote.unwrap();
+    let (next_seed, pre_b_sha) = find_b_owned_sha(500);
+    let (_, missing_b_sha) = find_b_owned_sha(next_seed);
+
+    // Pause uploader in `check_actions #0` so both `act_wait` and `act_a` are queued before
+    // `check_actions #1` snapshots them together.
+    let pre_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let pre_held = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&pre_gate), Arc::clone(&pre_held)));
+    a.cas.uploads.publish(
+        format::sha256(b"board-15996-pre"),
+        Arc::new(ActionResult {
+            result: b"pre".to_vec(),
+            outputs: vec![Output { sha: pre_b_sha, size: 64, at: None }],
+        }),
+    );
+    tokio::time::timeout(PATIENCE, pre_held.notified()).await.unwrap();
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&gate), Arc::clone(&held)));
+
+    let act_a = format::sha256(b"board-15996-gap-a");
+    let act_wait = format::sha256(b"board-15996-gap-a-waiter");
+    a.cas.uploads.publish(
+        act_wait,
+        Arc::new(ActionResult {
+            result: b"wait".to_vec(),
+            outputs: vec![Output { sha: missing_b_sha, size: 64, at: None }],
+        }),
+    );
+    a.cas.uploads.publish(
+        act_a,
+        Arc::new(ActionResult {
+            result: b"a".to_vec(),
+            outputs: vec![Output {
+                sha: format::sha256(&blob_a),
+                size: blob_a.len() as u64,
+                at: Some((Arc::clone(&remote_a.key), remote_a.stored)),
+            }],
+        }),
+    );
+    pre_gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, held.notified()).await.unwrap();
+
+    // Delete the pack, retire `remote_a`, and churn the bounded index so `entry.retired` is
+    // evicted before `check_actions #1` resumes.
+    cluster.raw.delete(&remote_a.key).await.unwrap();
+    a.cas.retire(&format::sha256(&blob_a), &remote_a);
+    churn_index(&a.cas, 10_000);
+    assert!(a.entry(&blob_a).is_none(), "index churn must evict entry.retired");
+
+    let gate_done = Arc::new(tokio::sync::Semaphore::new(0));
+    let held_done = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("locate", Arc::clone(&gate_done), Arc::clone(&held_done)));
+    gate.add_permits(1);
+    a.cas.uploads.kick();
+    tokio::time::timeout(PATIENCE, held_done.notified()).await.unwrap();
+    a.cas.uploads.clear_waiting();
+    gate_done.add_permits(1);
+    assert_eq!(
+        cluster.keys("_cas/ac/").await,
+        Vec::<String>::new(),
+        "Gap A published retired pack"
+    );
+
+    // --- Gap B: retired + index-evicted while `waiting.writing == true`, then write fails ---
+    let blob_b = noise(20, 512);
+    a.put(&[&blob_b]).await;
+    a.flush().await;
+    let remote_b = a.entry(&blob_b).unwrap().remote.unwrap();
+
+    let put_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let put_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/ac/",
+        1,
+        Act::HoldRefuse(Arc::clone(&put_gate), Arc::clone(&put_held)),
+    );
+    let act_b = format::sha256(b"board-15996-gap-b");
+    a.cas.uploads.publish(
+        act_b,
+        Arc::new(ActionResult {
+            result: b"b".to_vec(),
+            outputs: vec![Output {
+                sha: format::sha256(&blob_b),
+                size: blob_b.len() as u64,
+                at: Some((Arc::clone(&remote_b.key), remote_b.stored)),
+            }],
+        }),
+    );
+    tokio::time::timeout(PATIENCE, put_held.notified()).await.unwrap();
+
+    // Delete pack, retire while `writing == true`, churn index, then fail the write so it retries.
+    cluster.raw.delete(&remote_b.key).await.unwrap();
+    a.cas.retire(&format::sha256(&blob_b), &remote_b);
+    churn_index(&a.cas, 20_000);
+    assert!(a.entry(&blob_b).is_none());
+    put_gate.add_permits(1);
+
+    // Wait past the 200ms retry backoff and kick `check_actions`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.cas.uploads.kick();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        cluster.keys("_cas/ac/").await,
+        Vec::<String>::new(),
+        "Gap B published retired pack on retry"
+    );
+    a.cas.uploads.clear_waiting();
+
+    // --- Gap C: retired + index-evicted during `Cas::put_action` peer await before enqueue ---
+    let blob_c = noise(30, 512);
+    a.put(&[&blob_c]).await;
+    a.flush().await;
+    let remote_c = a.entry(&blob_c).unwrap().remote.unwrap();
+    let (_, act_c) = find_b_owned_sha(900);
+
+    let adm_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let adm_held = Arc::new(tokio::sync::Notify::new());
+    *cluster.shared.hold_call.lock().unwrap() =
+        Some(("put_action", Arc::clone(&adm_gate), Arc::clone(&adm_held)));
+
+    let cas_c = Arc::clone(&a.cas);
+    let digest_c = digest(&blob_c);
+    let put_task =
+        tokio::spawn(async move { cas_c.put_action(act_c, b"c".to_vec(), &[digest_c]).await });
+    tokio::time::timeout(PATIENCE, adm_held.notified()).await.unwrap();
+
+    // Delete pack, retire `remote_c`, and evict `entry.retired` while `put_action` awaits peer
+    // delivery.
+    cluster.raw.delete(&remote_c.key).await.unwrap();
+    a.cas.retire(&format::sha256(&blob_c), &remote_c);
+    churn_index(&a.cas, 30_000);
+    assert!(a.entry(&blob_c).is_none());
+
+    adm_gate.add_permits(1);
+    put_task.await.unwrap().unwrap();
+    a.cas.uploads.kick();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        cluster.keys("_cas/ac/").await,
+        Vec::<String>::new(),
+        "Gap C published retired pack admitted before retirement"
+    );
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the

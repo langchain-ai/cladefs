@@ -45,6 +45,18 @@ pub(crate) enum CallError {
     /// Same-site peer has `[cas]` disabled: cool down CAS calls without marking it foreign for
     /// `GetPart`.
     Disabled(String),
+    /// Peer was removed from active membership before this outgoing RPC was sent (board 15983).
+    Removed,
+}
+
+/// Verifies `address` is still an active member of this host's peer ring at the outgoing RPC
+/// boundary so later chunks of a multi-RPC batch never contact a peer removed mid-request
+/// (board 15983).
+fn ensure_member(cas: &Cas, address: &str) -> Result<(), CallError> {
+    match cas.is_peer(address) {
+        true => Ok(()),
+        false => Err(CallError::Removed),
+    }
 }
 
 /// The most bytes of small blobs one announcement carries.
@@ -337,6 +349,7 @@ pub(crate) async fn read(
     address: &str,
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Arc<[u8]>)>, CallError> {
+    ensure_member(cas, address)?;
     let request = proto::CasReadRequest {
         asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
@@ -360,6 +373,7 @@ pub(crate) async fn locate(
     address: &str,
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Located)>, CallError> {
+    ensure_member(cas, address)?;
     let asker = cas.mesh.asker()?;
     let expected_site = asker.site.clone();
     let request = proto::CasLocateRequest {
@@ -411,6 +425,7 @@ pub(crate) async fn announce(
     let asker = cas.mesh.asker()?;
     let mut left = locations.into_iter().peekable();
     while left.peek().is_some() {
+        ensure_member(cas, address)?;
         let mut chunk = Vec::new();
         let mut bytes = 0usize;
         while let Some(next) = left.peek() {
@@ -435,6 +450,7 @@ pub(crate) async fn get_action(
     address: &str,
     action: &Sha,
 ) -> Result<Option<ActionResult>, CallError> {
+    ensure_member(cas, address)?;
     let request =
         proto::CasGetActionRequest { asker: Some(cas.mesh.asker()?), action: action.to_vec() };
     let answer = cas.mesh.get_action(address, request).await?;
@@ -455,6 +471,7 @@ pub(crate) async fn put_action(
     action: &Sha,
     kept: &ActionResult,
 ) -> Result<(), CallError> {
+    ensure_member(cas, address)?;
     let request = proto::CasPutActionRequest {
         asker: Some(cas.mesh.asker()?),
         action: action.to_vec(),

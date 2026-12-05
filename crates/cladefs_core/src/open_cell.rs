@@ -217,6 +217,10 @@ impl Admitted<'_> {
     }
 }
 
+/// A copying DAX window prepared by [`OpenCell::prepare_copying_dax_window`] and not yet
+/// installed on the open cell; dropping it discards the window cleanly without mutating the cell.
+pub struct PreparedDax(Dax);
+
 /// An open cell: the extent store a guest's filesystem lives on. See the module docs.
 pub struct OpenCell {
     /// cladefs: the host context this open cell runs on (board 10962).
@@ -1722,8 +1726,38 @@ impl OpenCell {
         size: u64,
         second_stage: Arc<dyn SecondStage>,
     ) -> Result<DaxWindow, Error> {
+        let (prepared, window) = self.prepare_copying_dax_window(size, second_stage)?;
+        self.install_prepared_dax(prepared)?;
+        Ok(window)
+    }
+
+    /// Validates and constructs a copying DAX window without installing it on `self.dax` yet, so
+    /// callers can finish fallible setup (such as macOS DAX disk attachment) before publishing
+    /// and drop the [`PreparedDax`] cleanly on error for a retry (board 16002).
+    pub fn prepare_copying_dax_window(
+        &self,
+        size: u64,
+        second_stage: Arc<dyn SecondStage>,
+    ) -> Result<(PreparedDax, DaxWindow), Error> {
         let _admitted = self.admit(Changing::Contents)?;
-        self.install_dax(|| Ok(Dax::copying_on(&self.host, self.arenas.own(), size, second_stage)?))
+        let dax = self.dax.lock(&self.halt)?;
+        if dax.is_some() {
+            return Err(Errno::EEXIST.into());
+        }
+        drop(dax);
+        let (new, window) = Dax::copying_on(&self.host, self.arenas.own(), size, second_stage)?;
+        Ok((PreparedDax(new), window))
+    }
+
+    /// Installs a previously prepared copying DAX window from [`Self::prepare_copying_dax_window`].
+    pub fn install_prepared_dax(&self, prepared: PreparedDax) -> Result<(), Error> {
+        let _admitted = self.admit(Changing::Contents)?;
+        let mut dax = self.dax.lock(&self.halt)?;
+        if dax.is_some() {
+            return Err(Errno::EEXIST.into());
+        }
+        *dax = Some(prepared.0);
+        Ok(())
     }
 
     fn install_dax(

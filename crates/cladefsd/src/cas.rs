@@ -161,6 +161,20 @@ impl CircuitGuard {
 
     fn failed(mut self, cas: &Cas, err: peer::CallError) {
         self.settled = true;
+        if matches!(err, peer::CallError::Removed) {
+            // Peer was removed from the active ring mid-batch; release any probe slot without
+            // tripping or penalizing its circuit state (board 15983).
+            if self.probing {
+                let mut inner = self.circuits.lock().unwrap();
+                if let Some(state) = inner.states.get_mut(&self.address)
+                    && state.member_id == self.member_id
+                    && state.epoch == self.state_epoch
+                {
+                    state.probing = false;
+                }
+            }
+            return;
+        }
         let now = Instant::now();
         let mut inner = self.circuits.lock().unwrap();
         let matches = inner
@@ -180,6 +194,7 @@ impl CircuitGuard {
         // address is re-verified before receiving payloads (review 526 finding 3384).
         state.verified_site = false;
         match err {
+            peer::CallError::Removed => unreachable!("handled above"),
             peer::CallError::Foreign(why) => {
                 let newly_foreign = !state.foreign;
                 state.foreign = true;
@@ -788,6 +803,14 @@ impl Cas {
         self.mesh.members()
     }
 
+    /// Whether `address` is currently an active member of this host's peer ring (and not this
+    /// host itself; board 15983).
+    pub(crate) fn is_peer(&self, address: &str) -> bool {
+        self.peers().is_some_and(|(me, addresses)| {
+            address != me && addresses.iter().any(|known| known == address)
+        })
+    }
+
     /// Prunes circuit breaker state for peers removed by `SetPeers` / `SetScopedPeers` at ring
     /// generation `peer_gen`.
     pub(crate) fn prune_peers(&self, active: &[String], peer_gen: u64) {
@@ -932,7 +955,8 @@ impl Cas {
     /// (review 501 finding 3162); noted so, so that no word but a read's says it is again
     /// (review 509 finding 3224).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
-        if let Some(entry) = self.index.lock().unwrap().map.peek_mut(sha) {
+        let mut index = self.index.lock().unwrap();
+        if let Some(entry) = index.map.peek_mut(sha) {
             if entry.remote.as_ref() == Some(remote) {
                 entry.remote = None;
             }
@@ -941,8 +965,9 @@ impl Cas {
             }
             entry.retired = Some(remote.clone());
         }
-        // And of the results waiting to be written, which outlive the index's note of it (review
-        // 527 finding 3395).
+        // Hold `index` across `uploads.retire` so clearing `index` and invalidating waiting /
+        // in-flight action admissions happen atomically under strict `index` -> `progress` lock
+        // order (review 527 finding 3395, board 15996).
         self.uploads.retire(sha, remote);
     }
 
@@ -1269,7 +1294,9 @@ impl Cas {
             };
             let has_inline = located.iter().any(|(_, loc)| loc.has_data);
             if has_inline && let Err(err) = self.ensure_peer_site(owner, &mut guard).await {
-                self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                if !matches!(err, peer::CallError::Removed) {
+                    self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                }
                 let foreign = matches!(err, peer::CallError::Foreign(_));
                 guard.failed(self, err);
                 if !foreign {
@@ -1281,7 +1308,9 @@ impl Cas {
             match peer::announce(self, owner, locations).await {
                 Ok(()) => guard.succeeded(),
                 Err(err) => {
-                    self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                    if !matches!(err, peer::CallError::Removed) {
+                        self.counts.announces_failed.fetch_add(1, Ordering::Relaxed);
+                    }
                     let foreign = matches!(err, peer::CallError::Foreign(_));
                     guard.failed(self, err);
                     if !foreign {
@@ -1944,6 +1973,9 @@ impl Cas {
         result: Vec<u8>,
         outputs: &[Digest],
     ) -> Result<(), Status> {
+        // Track retirements that land between `resolve` and enqueue so a pack retired during the
+        // peer await (and evicted from `index`) can never be published as durable (board 15996).
+        let admission = self.uploads.begin_publish();
         let outputs = self.resolve(outputs).await?;
         let kept = Arc::new(ActionResult { result, outputs });
         self.actions.lock().unwrap().insert(action, Arc::clone(&kept));
@@ -1958,7 +1990,7 @@ impl Cas {
                 Err(err) => guard.failed(self, err),
             }
         }
-        self.uploads.publish(action, kept);
+        admission.publish(action, kept);
         Ok(())
     }
 

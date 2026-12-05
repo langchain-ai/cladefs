@@ -24,7 +24,7 @@ use super::{Cas, Digest, Remote, peer};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +41,14 @@ const ACTIONS_EVERY: Duration = Duration::from_secs(1);
 /// How many bytes of a pack in the bucket are read at once, to compare with the one this host
 /// uploads under its key.
 const COMPARED_AT_ONCE: u64 = 8 << 20;
+
+/// Maximum retirements retained while `put_action` admissions are in flight before falling back
+/// to clearing all pre-resolved `output.at` hints on those admissions (board 15996).
+const MAX_RETIRE_LOG: usize = 16_384;
+
+/// Maximum consecutive retries in `check_actions` when concurrent retirements race with claiming
+/// a single waiting action before yielding back to the uploader loop (board 15996).
+const MAX_CLAIM_RETRIES: usize = 8;
 
 /// An action result waiting for its outputs to be in the bucket.
 struct Waiting {
@@ -105,9 +113,32 @@ struct Progress {
     unreported: Lost,
     listed: Vec<Listed>,
     manifests_asked: u64,
+    /// Monotonic counter incremented on every [`Uploads::retire`], used to detect concurrent
+    /// retirements between reading a queued action's outputs and claiming it for write, and to
+    /// tag retirements against in-flight `put_action` admissions (board 15996).
+    retire_gen: u64,
+    /// Reference counts of in-flight `put_action` admissions keyed by the `retire_gen` they
+    /// sampled before `Cas::resolve`.
+    admissions: BTreeMap<u64, usize>,
+    /// Retirements `(gen, sha, remote)` recorded while at least one admission is in flight.
+    retired_since: VecDeque<(u64, Sha, Remote)>,
+    /// If `retired_since` ever hit [`MAX_RETIRE_LOG`], the `retire_gen` of the overflow: any
+    /// admission with `gen < retired_overflow_gen` clears all pre-resolved `output.at` fields.
+    retired_overflow_gen: u64,
 }
 
 impl Progress {
+    /// Drops `retired_since` entries no active admission can observe.
+    fn prune_retired(&mut self) {
+        let Some(&oldest_gen) = self.admissions.keys().next() else {
+            self.retired_since.clear();
+            return;
+        };
+        while self.retired_since.front().is_some_and(|(rgen, _, _)| *rgen <= oldest_gen) {
+            self.retired_since.pop_front();
+        }
+    }
+
     /// Pack `seq` is done with: in the bucket, but for `lost`'s count of its blobs, dropped as
     /// damaged, and why; told every flush waiting for it, and kept for the next to return.
     fn pack_done(&mut self, seq: u64, lost: Option<(u64, &str)>) {
@@ -123,16 +154,78 @@ impl Progress {
 
     /// Action result `seq` is done with, and every earlier one of its action whose place it took:
     /// in the bucket, or given up (`failed` says why), told every flush waiting for one of them.
-    fn action_done(&mut self, seq: u64, failed: Option<&str>) {
-        let at = self.waiting.iter().position(|waiting| waiting.seq == seq);
-        let done = at.and_then(|at| self.waiting.remove(at));
-        let earliest = done.map_or(seq, |done| done.earliest);
-        self.actions_left.remove(&earliest);
-        let Some(why) = failed else { return };
-        for flushing in &mut self.flushing {
-            if earliest <= flushing.actions {
-                flushing.results.add(1, why);
+    /// Returns `false` without altering `actions_left` or `flushing` when `seq` is no longer in
+    /// `waiting` (e.g. a stale expiry after replacement; board 15995).
+    fn action_done(&mut self, seq: u64, failed: Option<&str>, require_idle: bool) -> bool {
+        let Some(at) = self
+            .waiting
+            .iter()
+            .position(|waiting| waiting.seq == seq && (!require_idle || !waiting.writing))
+        else {
+            return false;
+        };
+        let done = self.waiting.remove(at).expect("checked index");
+        self.actions_left.remove(&done.earliest);
+        if let Some(why) = failed {
+            for flushing in &mut self.flushing {
+                if done.earliest <= flushing.actions {
+                    flushing.results.add(1, why);
+                }
             }
+        }
+        true
+    }
+}
+
+/// Clears any `output.at` matching `(sha, remote)` in `kept` using copy-on-write.
+fn strip_retired_output(kept: &mut Arc<ActionResult>, sha: &Sha, remote: &Remote) {
+    let names = |output: &format::Output| {
+        output.sha == *sha
+            && output
+                .at
+                .as_ref()
+                .is_some_and(|(key, stored)| **key == *remote.key && *stored == remote.stored)
+    };
+    if kept.outputs.iter().any(names) {
+        let kept = Arc::make_mut(kept);
+        for output in &mut kept.outputs {
+            if names(&*output) {
+                output.at = None;
+            }
+        }
+    }
+}
+
+/// Tracks an in-flight `Cas::put_action` admission so retirements occurring between `Cas::resolve`
+/// and `Uploads::publish` are stripped from the action's pre-resolved outputs before enqueue
+/// (board 15996).
+pub(crate) struct PublishAdmission<'a> {
+    uploads: &'a Uploads,
+    retire_gen: u64,
+    active: bool,
+}
+
+impl PublishAdmission<'_> {
+    /// Enqueues `action`'s `kept` result after stripping any output retired since this admission
+    /// began.
+    pub(crate) fn publish(mut self, action: Sha, kept: Arc<ActionResult>) {
+        self.active = false;
+        self.uploads.publish_with_gen(Some(self.retire_gen), action, kept);
+    }
+}
+
+impl Drop for PublishAdmission<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut progress) = self.uploads.progress.lock()
+        {
+            if let Some(count) = progress.admissions.get_mut(&self.retire_gen) {
+                *count -= 1;
+                if *count == 0 {
+                    progress.admissions.remove(&self.retire_gen);
+                }
+            }
+            progress.prune_retired();
         }
     }
 }
@@ -199,12 +292,53 @@ impl Uploads {
         let _ = self.handing.send((seq, pack));
     }
 
+    /// Begins tracking an action admission before `Cas::resolve` so concurrent pack retirements
+    /// during peer awaits are stripped on [`PublishAdmission::publish`] (board 15996).
+    pub(crate) fn begin_publish(&self) -> PublishAdmission<'_> {
+        let mut progress = self.progress.lock().unwrap();
+        let retire_gen = progress.retire_gen;
+        *progress.admissions.entry(retire_gen).or_default() += 1;
+        PublishAdmission { uploads: self, retire_gen, active: true }
+    }
+
     /// Hands it the result of `action`, to write to the bucket once its outputs are there: in
     /// place of those of the action handed before and not being written, done as it is (review
     /// 509 finding 3235), and after one being written (review 501 finding 3154), so that the last
     /// handed is the one the bucket keeps.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish(&self, action: Sha, kept: Arc<ActionResult>) {
+        self.publish_with_gen(None, action, kept);
+    }
+
+    fn publish_with_gen(
+        &self,
+        admission_gen: Option<u64>,
+        action: Sha,
+        mut kept: Arc<ActionResult>,
+    ) {
         let mut progress = self.progress.lock().unwrap();
+        if let Some(admitted) = admission_gen {
+            if let Some(count) = progress.admissions.get_mut(&admitted) {
+                *count -= 1;
+                if *count == 0 {
+                    progress.admissions.remove(&admitted);
+                }
+            }
+            if admitted < progress.retired_overflow_gen {
+                if kept.outputs.iter().any(|output| output.at.is_some()) {
+                    for output in &mut Arc::make_mut(&mut kept).outputs {
+                        output.at = None;
+                    }
+                }
+            } else {
+                for (rgen, sha, remote) in &progress.retired_since {
+                    if *rgen > admitted {
+                        strip_retired_output(&mut kept, sha, remote);
+                    }
+                }
+            }
+            progress.prune_retired();
+        }
         progress.actions = progress.actions.saturating_add(1);
         let seq = progress.actions;
         // At most one waits idle of an action: this one takes its place, and its earliest number.
@@ -251,25 +385,22 @@ impl Uploads {
         Flush { uploads: self, id, actions }
     }
 
-    /// Forgets that the blob `sha` is at `remote` in every result waiting that says so: a read
-    /// found it isn't (review 527 finding 3395), which the index may forget before the result is
-    /// written ([`super::Cas::outputs_known`]).
+    /// Forgets that the blob `sha` is at `remote` in every queued result (including ones currently
+    /// being written, in case they fail and retry) and records the retirement for any in-flight
+    /// `put_action` admission (review 527 finding 3395, board 15996).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut progress = self.progress.lock().unwrap();
-        for waiting in progress.waiting.iter_mut().filter(|waiting| !waiting.writing) {
-            let names = |output: &format::Output| {
-                output.sha == *sha
-                    && output.at.as_ref().is_some_and(|(key, stored)| {
-                        **key == *remote.key && *stored == remote.stored
-                    })
-            };
-            if waiting.kept.outputs.iter().any(names) {
-                let kept = Arc::make_mut(&mut waiting.kept);
-                for output in &mut kept.outputs {
-                    if names(&*output) {
-                        output.at = None;
-                    }
-                }
+        progress.retire_gen = progress.retire_gen.saturating_add(1);
+        let rgen = progress.retire_gen;
+        for waiting in &mut progress.waiting {
+            strip_retired_output(&mut waiting.kept, sha, remote);
+        }
+        if !progress.admissions.is_empty() {
+            if progress.retired_since.len() >= MAX_RETIRE_LOG {
+                progress.retired_since.clear();
+                progress.retired_overflow_gen = rgen;
+            } else {
+                progress.retired_since.push_back((rgen, *sha, remote.clone()));
             }
         }
     }
@@ -281,6 +412,23 @@ impl Uploads {
         self.progress.lock().unwrap().actions_left.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn published_mark(&self) -> u64 {
+        *self.published.borrow()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kick(&self) {
+        self.kicked.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_waiting(&self) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.waiting.clear();
+        progress.actions_left.clear();
+    }
+
     /// Pack `seq` is in the bucket, or no blob of it is left to be, as [`Progress::pack_done`]
     /// says.
     fn pack_done(&self, seq: u64, lost: Option<(u64, &str)>) {
@@ -290,10 +438,24 @@ impl Uploads {
     }
 
     /// Action result `seq` is done with, as [`Progress::action_done`] says.
-    fn action_done(&self, seq: u64, failed: Option<&str>) {
+    fn action_done(&self, seq: u64, failed: Option<&str>) -> bool {
         let mut progress = self.progress.lock().unwrap();
-        progress.action_done(seq, failed);
-        self.mark(&progress);
+        let removed = progress.action_done(seq, failed, false);
+        if removed {
+            self.mark(&progress);
+        }
+        removed
+    }
+
+    /// Expires idle action result `seq` if it is still queued and not currently being written
+    /// (board 15995). Returns `false` if `seq` was already replaced or completed.
+    fn expire_action(&self, seq: u64, why: &str) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        let removed = progress.action_done(seq, Some(why), true);
+        if removed {
+            self.mark(&progress);
+        }
+        removed
     }
 
     /// Writing action result `seq` failed, as `why` says: tried again later, unless a later one of
@@ -748,40 +910,72 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             cas.check_hints(&unknown).await;
         }
     }
-    for (seq, action, kept, since) in waiting {
-        let outputs = cas.outputs_known(&kept.outputs);
-        if unplaced(&outputs).is_empty() {
-            {
-                let mut progress = cas.uploads.progress.lock().unwrap();
-                match progress.waiting.iter_mut().find(|waiting| waiting.seq == seq) {
-                    Some(waiting) => waiting.writing = true,
+    for (seq, action, _, since) in waiting {
+        for attempt in 0..MAX_CLAIM_RETRIES {
+            let (current_kept, gen_before) = {
+                let progress = cas.uploads.progress.lock().unwrap();
+                match progress.waiting.iter().find(|waiting| waiting.seq == seq && !waiting.writing)
+                {
+                    Some(waiting) => (Arc::clone(&waiting.kept), progress.retire_gen),
                     // Its place taken meanwhile.
-                    None => continue,
+                    None => break,
                 }
-            }
-            let publishing = ActionResult { result: kept.result.clone(), outputs };
-            let writing = Arc::clone(cas);
-            cas.spawn(async move {
-                match super::remote::put_action(&writing, &action, &publishing).await {
-                    Ok(()) => {
-                        bucket_cell::buggify::probe("cas_action_published");
-                        writing.counts.actions_published.fetch_add(1, Ordering::Relaxed);
-                        writing.uploads.action_done(seq, None);
+            };
+            let outputs = cas.outputs_known(&current_kept.outputs);
+            if unplaced(&outputs).is_empty() {
+                let claimed = {
+                    let mut progress = cas.uploads.progress.lock().unwrap();
+                    let retired = progress.retire_gen != gen_before;
+                    let Some(waiting) =
+                        progress.waiting.iter_mut().find(|w| w.seq == seq && !w.writing)
+                    else {
+                        // Its place taken meanwhile.
+                        break;
+                    };
+                    if retired {
+                        // A pack retirement landed while we evaluated `outputs_known`: re-read
+                        // the current `waiting.kept` before publishing (board 15996).
+                        false
+                    } else {
+                        waiting.writing = true;
+                        true
                     }
-                    Err(err) => writing.uploads.action_failed(seq, &err),
+                };
+                if !claimed {
+                    if attempt + 1 == MAX_CLAIM_RETRIES {
+                        cas.uploads.kicked.notify_one();
+                    }
+                    continue;
                 }
-            });
-        } else if since.elapsed() > cas.settings.action_patience {
-            bucket_cell::buggify::probe("cas_action_given_up");
-            cas.counts.actions_given_up.fetch_add(1, Ordering::Relaxed);
-            let why = format!(
-                "the result of {}: its outputs not in the bucket after {:?}: kept by its owner \
-                 alone",
-                format::hex(&action),
-                cas.settings.action_patience
-            );
-            log::warn!("cladefsd: CAS: {why}");
-            cas.uploads.action_done(seq, Some(why.as_str()));
+                let publishing = ActionResult { result: current_kept.result.clone(), outputs };
+                let writing = Arc::clone(cas);
+                cas.spawn(async move {
+                    match super::remote::put_action(&writing, &action, &publishing).await {
+                        Ok(()) => {
+                            bucket_cell::buggify::probe("cas_action_published");
+                            writing.counts.actions_published.fetch_add(1, Ordering::Relaxed);
+                            writing.uploads.action_done(seq, None);
+                        }
+                        Err(err) => writing.uploads.action_failed(seq, &err),
+                    }
+                });
+                break;
+            } else if since.elapsed() > cas.settings.action_patience {
+                let why = format!(
+                    "the result of {}: its outputs not in the bucket after {:?}: kept by its \
+                     owner alone",
+                    format::hex(&action),
+                    cas.settings.action_patience
+                );
+                if cas.uploads.expire_action(seq, why.as_str()) {
+                    bucket_cell::buggify::probe("cas_action_given_up");
+                    cas.counts.actions_given_up.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("cladefsd: CAS: {why}");
+                }
+                break;
+            } else {
+                break;
+            }
         }
     }
 }

@@ -284,6 +284,64 @@ impl Drop for Admitted {
     }
 }
 
+/// Next step for `Request::Window` after acquiring `disk_resizing` to coordinate macOS DAX disk
+/// attachment with a concurrent or already-started `GuestStream` (boards 16001, 16002).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DaxWindowAction {
+    /// A pmem stream window is already present or starting; reject with `EEXIST`.
+    RejectConflict,
+    /// A DAX disk stream (`F_DISK` without a pmem stream window) is active; attach `dax_disk`
+    /// before installing the window so attachment failure stays cleanly retryable.
+    AttachDiskThenPublish,
+    /// Either no disk stream is active or one is still `Starting` behind `disk_resizing`; publish
+    /// the window now so any starting/future disk stream sees it and performs the attachment.
+    PublishNow,
+}
+
+/// Shared setup state guarded by `Connection::guest_stream`, serializing `GuestStream` lifecycle
+/// transitions against `Request::Window` (review 268 #1474, boards 16001, 16002).
+#[derive(Default)]
+pub(super) struct GuestStreamState {
+    pub(super) stream: GuestStream,
+    /// True while `Request::Window` is coordinating macOS DAX disk attachment before publishing
+    /// `Connection::window`.
+    pub(super) window_attaching: bool,
+}
+
+impl GuestStreamState {
+    /// Whether an in-flight `GuestStream` carries a pmem stream window name.
+    pub(super) fn has_stream_window(&self) -> bool {
+        matches!(self.stream, GuestStream::Starting { has_stream_window: true, .. })
+    }
+
+    /// Whether `Request::Window` must coordinate with an active or starting `F_DISK` DAX stream
+    /// under `disk_resizing` before publishing `Connection::window` (board 16001).
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn needs_dax_disk_coordination(&self) -> bool {
+        matches!(
+            self.stream,
+            GuestStream::Starting { disk: true, has_stream_window: false }
+                | GuestStream::Listening { disk: true, .. }
+        )
+    }
+
+    /// Action `Request::Window` must take after acquiring `disk_resizing` (boards 16001, 16002).
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn dax_window_action(&self, has_published_stream_window: bool) -> DaxWindowAction {
+        if has_published_stream_window || self.has_stream_window() {
+            return DaxWindowAction::RejectConflict;
+        }
+        match self.stream {
+            GuestStream::Listening { disk: true, .. } => DaxWindowAction::AttachDiskThenPublish,
+            GuestStream::Starting { .. }
+            | GuestStream::Unstarted
+            | GuestStream::Listening { disk: false, .. }
+            | GuestStream::Stopped => DaxWindowAction::PublishNow,
+        }
+    }
+}
+
 /// A connection's guest's stream: none yet; preparing window/disk setup before publishing;
 /// accepted on the VM process's listener, and the streams it accepted, which a stop shuts down; or
 /// stopped as the connection ends, after which none starts (board 15314).
@@ -293,13 +351,19 @@ pub(super) enum GuestStream {
     Unstarted,
     /// `serve_guest_stream` is running fallible window/disk setup before publishing the listener
     /// and spawning the accept thread.
-    Starting,
+    Starting {
+        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        disk: bool,
+        has_stream_window: bool,
+    },
     Listening {
         listener: Arc<OwnedFd>,
         /// Dropping `_stop` wakes the async `accept_streams` task immediately on both Linux and
         /// macOS without allocating a per-VM wakeup pipe or OS thread.
         _stop: oneshot::Sender<()>,
         streams: Streams,
+        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        disk: bool,
     },
     Stopped,
 }
@@ -823,8 +887,8 @@ impl Connection {
                 if self.armed {
                     let mut state =
                         self.conn.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-                    if matches!(*state, GuestStream::Starting) {
-                        *state = GuestStream::Unstarted;
+                    if matches!(state.stream, GuestStream::Starting { .. }) {
+                        state.stream = GuestStream::Unstarted;
                     }
                 }
             }
@@ -863,17 +927,19 @@ impl Connection {
             // exclusion with `Request::Window` under `guest_stream` -> `window` lock order
             // (review 268 finding 1474).
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-            match *state {
+            match state.stream {
                 GuestStream::Unstarted => {}
-                GuestStream::Starting | GuestStream::Listening { .. } => {
+                GuestStream::Starting { .. } | GuestStream::Listening { .. } => {
                     return Err(Errno::EEXIST);
                 }
                 GuestStream::Stopped => return Err(Errno::EBADF),
             }
-            if window.is_some() && self.window.with(Mutex::lock).is_some() {
+            if window.is_some()
+                && (state.window_attaching || self.window.with(Mutex::lock).is_some())
+            {
                 return Err(Errno::EEXIST);
             }
-            *state = GuestStream::Starting;
+            state.stream = GuestStream::Starting { disk, has_stream_window: window.is_some() };
             Ok((listener, stop_rx, stop_tx))
         });
 
@@ -912,9 +978,12 @@ impl Connection {
                         let published = {
                             let mut state =
                                 self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-                            match *state {
-                                GuestStream::Starting => {
-                                    if window.is_some() && self.window.with(Mutex::lock).is_some() {
+                            match state.stream {
+                                GuestStream::Starting { .. } => {
+                                    if window.is_some()
+                                        && (state.window_attaching
+                                            || self.window.with(Mutex::lock).is_some())
+                                    {
                                         Err(Errno::EEXIST)
                                     } else {
                                         let streams = Arc::new(Mutex::new(Vec::new()));
@@ -958,10 +1027,11 @@ impl Connection {
                                                     self.notified_disk_size
                                                         .store(size, Ordering::Release);
                                                 }
-                                                *state = GuestStream::Listening {
+                                                state.stream = GuestStream::Listening {
                                                     listener,
                                                     _stop: stop_tx,
                                                     streams,
+                                                    disk,
                                                 };
                                                 guard.armed = false;
                                                 Ok(())
@@ -994,6 +1064,10 @@ impl Connection {
                                      {err}"
                                 );
                             }
+                        }
+                        #[cfg(target_os = "macos")]
+                        if published.is_err() && window.is_none() && disk {
+                            self.detach_disk().await;
                         }
                         drop(resizing);
                         if published.is_err()
@@ -1030,7 +1104,7 @@ impl Connection {
     ) {
         let stopped = || {
             matches!(
-                *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
+                self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner).stream,
                 GuestStream::Stopped
             )
         };
@@ -1221,7 +1295,7 @@ impl Connection {
             let mut open = reading.streams.lock().unwrap_or_else(PoisonError::into_inner);
             // Recorded under the lock the stop takes, or shut down here, the stop past.
             if !matches!(
-                *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
+                self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner).stream,
                 GuestStream::Listening { .. }
             ) {
                 return None;
@@ -1371,10 +1445,10 @@ impl Connection {
     pub(super) fn stop_guest_stream(&self) {
         let stopped = {
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *state, GuestStream::Stopped)
+            std::mem::replace(&mut state.stream, GuestStream::Stopped)
         };
         self.streaming.stop();
-        if let GuestStream::Listening { listener, _stop, streams } = stopped {
+        if let GuestStream::Listening { listener, _stop, streams, .. } = stopped {
             // Drop `_stop` first so `accept_streams` wakes immediately on both Linux and macOS.
             drop(_stop);
             // SAFETY: Shuts down a listener this holds.
@@ -2793,6 +2867,100 @@ fn apply_dirty_disk_file(
         done = done.checked_add(1).ok_or(Errno::EIO)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dax_window_coordination_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn listening(disk: bool) -> GuestStream {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        GuestStream::Listening {
+            listener: Arc::new(OwnedFd::from(listener)),
+            _stop: stop_tx,
+            streams: Arc::new(Mutex::new(Vec::new())),
+            disk,
+        }
+    }
+
+    /// Board 16001: `GuestStreamState` coordinates concurrent `GuestStream(F_DISK)` and
+    /// `Request::Window` so neither ordering can skip `dax_disk` attachment.
+    #[test]
+    fn guest_stream_state_coordinates_dax_disk_window_transitions() {
+        let mut state = GuestStreamState::default();
+        // Unstarted: fast path publishes window immediately; later GuestStream attaches disk.
+        assert!(!state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
+
+        // GuestStream(F_DISK, no stream_window) in Starting: Request::Window must coordinate
+        // under `disk_resizing`. If Window beats GuestStream to `disk_resizing`, state is still
+        // `Starting` so Window publishes now and GuestStream observes `self.window` when it enters
+        // `disk_resizing`.
+        state.stream = GuestStream::Starting { disk: true, has_stream_window: false };
+        assert!(state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
+
+        // Once GuestStream finishes before Window acquires `disk_resizing`, state is
+        // `Listening { disk: true }`, so Window must attach `dax_disk` before publishing.
+        state.stream = listening(true);
+        assert!(state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::AttachDiskThenPublish);
+
+        // If a pmem stream window is present or starting, Window rejects with conflict.
+        assert_eq!(state.dax_window_action(true), DaxWindowAction::RejectConflict);
+        state.stream = GuestStream::Starting { disk: true, has_stream_window: true };
+        assert!(state.has_stream_window());
+        assert!(!state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::RejectConflict);
+
+        // Non-disk stream or stopped connection needs no DAX disk attach.
+        state.stream = listening(false);
+        assert!(!state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
+        state.stream = GuestStream::Stopped;
+        assert!(!state.needs_dax_disk_coordination());
+        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
+    }
+
+    /// Board 16002: dropping a `PreparedDax` after a fallible setup step (such as a failed macOS
+    /// DAX disk attach) leaves `OpenCell` clean so retrying `prepare_copying_dax_window` +
+    /// `install_prepared_dax` succeeds instead of returning `EEXIST`.
+    #[tokio::test]
+    async fn prepared_dax_window_rolls_back_cleanly_for_retry() {
+        struct NoopStage;
+        impl cladefs_core::SecondStage for NoopStage {
+            fn map(&self, _: u64, _: cladefs_core::slabs::PhysLocation, _: u64) {}
+            fn unmap(&self, _: u64, _: u64, _: cladefs_core::Private) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit = cladefs_core::dax::map_unit();
+        let window_size = 4 * unit;
+        let open_cell =
+            cladefs_core::open_cell::OpenCell::create(&dir.path().join("cell"), window_size)
+                .await
+                .unwrap();
+
+        // First attempt prepares the copying window, then drops it (simulating failed disk attach).
+        let (prepared, window) =
+            open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage)).unwrap();
+        assert_eq!(open_cell.window_len().unwrap(), None);
+        drop(prepared);
+        drop(window);
+
+        // Retry succeeds cleanly and installs the window.
+        let (prepared, _window) =
+            open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage)).unwrap();
+        open_cell.install_prepared_dax(prepared).unwrap();
+        assert_eq!(open_cell.window_len().unwrap(), Some(window_size));
+
+        // Subsequent Window request now sees EEXIST.
+        let dup = open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage));
+        assert_eq!(dup.err().and_then(|err| err.errno()), Some(Errno::EEXIST));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

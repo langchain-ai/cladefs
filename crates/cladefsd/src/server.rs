@@ -1898,7 +1898,7 @@ pub(super) struct Connection {
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
     /// board 14663), until stopped as the connection ends.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    guest_stream: Mutex<stream::GuestStream>,
+    guest_stream: Mutex<stream::GuestStreamState>,
     /// cladefs: its guest's streams' requests in flight, from their reading to their replies'
     /// writing, which a stream superseding others waits on (board 14663).
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -2769,21 +2769,7 @@ impl Connection {
             }
             // No larger than the daemon makes room for, the codec has it (TASK-150.3).
             Request::Window { size, copying, budget } => {
-                let window_size = {
-                    // Serialize against `serve_guest_stream` under the same lock order
-                    // (`guest_stream` -> `window`) so a legacy DAX window and a pmem stream window
-                    // can never both attach concurrently (review 268 finding 1474). Dropped before
-                    // any `.await` below so the future stays `Send`.
-                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                    let _stream_guard =
-                        self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                    if self.stream_window.get().is_some() {
-                        return Err(Errno::EEXIST);
-                    }
-                    if self.window.with(Mutex::lock).is_some() {
-                        return Err(Errno::EEXIST);
-                    }
+                let make_window = || {
                     let (sender, acks) = (self.peer.sender.clone(), self.peer.acks.clone());
                     let stage = Arc::new(VmProcessStage {
                         sender,
@@ -2791,36 +2777,151 @@ impl Connection {
                         vm: self.peer.id,
                         change: SharedLock::new("stage change", Mutex::default()),
                     });
-                    // cladefs: a writer's copies on write (backlog doc-13), in its VM process (doc-26).
+                    // cladefs: a writer's copies on write (backlog doc-13), in its VM process
+                    // (doc-26).
                     if !*copying || self.hold().is_none() {
                         return Err(Errno::EINVAL);
                     }
-                    let window = open_cell.create_copying_dax_window(*size, stage);
-                    let window = window.map_err(|err| {
+                    open_cell.prepare_copying_dax_window(*size, stage).map_err(|err| {
                         log::warn!("cladefsd: creating a window: {err:#}");
                         // cladefs: no memory for it, or a cell that takes none, say so.
                         match err.errno() {
                             Some(errno @ (Errno::ENOMEM | Errno::EROFS | Errno::EPERM)) => errno,
                             _ => Errno::EINVAL,
                         }
-                    })?;
-                    // cladefs: its mappings' reply, as many as it may have, its VM process's credit
-                    // holds (TASK-79.43).
-                    self.peer.set_window(window.size());
-                    // cladefs: its gauges, and its runs' budget, as its VM process says (TASK-111.5).
-                    self.report.windowed(window.gauges(), *budget);
-                    let window_size = window.size();
-                    *self.window.with(Mutex::lock) = Some(window);
-                    window_size
+                    })
                 };
+                let publish_window = |prepared: cladefs_core::PreparedDax,
+                                      window: cladefs_core::DaxWindow|
+                 -> Result<(), Errno> {
+                    open_cell.install_prepared_dax(prepared).map_err(|err| {
+                        log::warn!("cladefsd: installing a window: {err:#}");
+                        match err.errno() {
+                            Some(
+                                errno @ (Errno::EEXIST
+                                | Errno::ENOMEM
+                                | Errno::EROFS
+                                | Errno::EPERM
+                                | Errno::EIO),
+                            ) => errno,
+                            _ => Errno::EINVAL,
+                        }
+                    })?;
+                    // cladefs: its mappings' reply, as many as it may have, its VM process's
+                    // credit holds (TASK-79.43).
+                    self.peer.set_window(window.size());
+                    // cladefs: its gauges, and its runs' budget, as its VM process says
+                    // (TASK-111.5).
+                    self.report.windowed(window.gauges(), *budget);
+                    *self.window.with(Mutex::lock) = Some(window);
+                    Ok(())
+                };
+
                 #[cfg(all(target_os = "macos", not(madsim)))]
-                if self.is_disk() && self.stream_window.get().is_none() {
-                    let resizing = self.disk_resizing.lock().await;
-                    self.attach_dax_disk_locked(open_cell, window_size, &resizing).await?;
+                {
+                    struct WindowAttachingGuard<'a> {
+                        conn: &'a Connection,
+                        armed: bool,
+                    }
+                    impl Drop for WindowAttachingGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut state = self
+                                    .conn
+                                    .guest_stream
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                state.window_attaching = false;
+                            }
+                        }
+                    }
+
+                    let pending = {
+                        // Serialize against `serve_guest_stream` under `guest_stream` -> `window`
+                        // lock order so a legacy DAX window and a pmem stream window never both
+                        // attach concurrently, and concurrent macOS `GuestStream` + `Window`
+                        // setup never skips `dax_disk` attachment (review 268 #1474, boards
+                        // 16001, 16002). Dropped before any `.await` below so the future stays
+                        // `Send`.
+                        let mut state =
+                            self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                        if self.stream_window.get().is_some()
+                            || state.has_stream_window()
+                            || state.window_attaching
+                            || self.window.with(Mutex::lock).is_some()
+                        {
+                            return Err(Errno::EEXIST);
+                        }
+                        let (prepared, window) = make_window()?;
+                        if state.needs_dax_disk_coordination() {
+                            state.window_attaching = true;
+                            Some((prepared, window))
+                        } else {
+                            publish_window(prepared, window)?;
+                            None
+                        }
+                    };
+                    if let Some((prepared, window)) = pending {
+                        let mut guard = WindowAttachingGuard { conn: self, armed: true };
+                        let resizing = self.disk_resizing.lock().await;
+                        {
+                            let mut state =
+                                self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                            match state.dax_window_action(self.stream_window.get().is_some()) {
+                                stream::DaxWindowAction::RejectConflict => {
+                                    state.window_attaching = false;
+                                    guard.armed = false;
+                                    return Err(Errno::EEXIST);
+                                }
+                                stream::DaxWindowAction::AttachDiskThenPublish => {}
+                                stream::DaxWindowAction::PublishNow => {
+                                    let res = publish_window(prepared, window);
+                                    state.window_attaching = false;
+                                    guard.armed = false;
+                                    return res;
+                                }
+                            }
+                        }
+                        // Attach DAX disk while holding `resizing` BEFORE installing the window
+                        // on `open_cell`/`Connection`/`Peer`/`Report` so a transient attach
+                        // error leaves the connection pristine for a retry (board 16002).
+                        self.attach_dax_disk_locked(open_cell, window.size(), &resizing).await?;
+                        let published = {
+                            let mut state =
+                                self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                            let res = publish_window(prepared, window);
+                            state.window_attaching = false;
+                            guard.armed = false;
+                            res
+                        };
+                        if let Err(errno) = published {
+                            self.detach_disk().await;
+                            return Err(errno);
+                        }
+                    }
+                    Ok(())
                 }
                 #[cfg(not(all(target_os = "macos", not(madsim))))]
-                let _ = window_size;
-                Ok(())
+                {
+                    // Serialize against `serve_guest_stream` under the same lock order
+                    // (`guest_stream` -> `window`) so a legacy DAX window and a pmem stream window
+                    // can never both attach concurrently (review 268 finding 1474).
+                    #[cfg(all(target_os = "linux", not(madsim)))]
+                    let _stream_guard =
+                        self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(all(target_os = "linux", not(madsim)))]
+                    if self.stream_window.get().is_some()
+                        || _stream_guard.has_stream_window()
+                        || _stream_guard.window_attaching
+                    {
+                        return Err(Errno::EEXIST);
+                    }
+                    if self.window.with(Mutex::lock).is_some() {
+                        return Err(Errno::EEXIST);
+                    }
+                    let (prepared, window) = make_window()?;
+                    publish_window(prepared, window)
+                }
             }
             Request::Resized { capacity, took } => {
                 self.shrinking.answered(*capacity, *took);
