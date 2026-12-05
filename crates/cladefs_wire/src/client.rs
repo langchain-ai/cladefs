@@ -536,6 +536,34 @@ impl CellClient {
         no_restore: bool,
         listener: BorrowedFd<'_>,
     ) -> Result<()> {
+        self.guest_stream_with_dax_window(
+            ordered_only,
+            frozen,
+            token,
+            window,
+            disk,
+            no_restore,
+            0,
+            listener,
+        )
+    }
+
+    /// Like [`CellClient::guest_stream`], carrying `dax_window_size` (bytes) for an `F_DAX` +
+    /// `F_DISK` device whose DAX window will be created at activation so the daemon can validate a
+    /// persisted image and report the effective logical disk size before guest config space is
+    /// exposed (board 15963).
+    #[allow(clippy::too_many_arguments)]
+    pub fn guest_stream_with_dax_window(
+        &self,
+        ordered_only: bool,
+        frozen: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+        window: Option<&str>,
+        disk: bool,
+        no_restore: bool,
+        dax_window_size: u64,
+        listener: BorrowedFd<'_>,
+    ) -> Result<()> {
         let listener = crate::codec::Area(listener);
         let request = Request::GuestStream {
             ordered_only,
@@ -544,6 +572,7 @@ impl CellClient {
             window,
             disk,
             no_restore,
+            dax_window_size,
             listener,
         };
         let reply = self.client.request_blocking(&request)?;

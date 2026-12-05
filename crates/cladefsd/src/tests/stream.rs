@@ -1172,3 +1172,87 @@ fn delayed_older_socket_cannot_supersede_replacement_stream() {
     rig.finish();
     crate::server::stream::test_hooks::unregister(token);
 }
+
+/// Board 15963 / review 536 #3437 & #3438: `dax_disk_initial_capacity` derives uninitialized
+/// `F_DAX` + `F_DISK` capacity from the live cell quota capped to `dax_window_size` (rounded down
+/// to the map unit), returns persisted logical `BlockDevice` size for initialized disks, and
+/// rejects oversized or misaligned persisted images with `EINVAL` rather than clipping them.
+#[test]
+fn dax_disk_initial_capacity_validates_persisted_and_uninitialized_cells() {
+    use crate::server::stream::dax_disk_initial_capacity;
+    use bucket_cell::cell::Kind;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::new();
+    let unit = 4096u64;
+
+    // 1. Uninitialized disk cell: 8 MiB quota with 2 MiB DAX window clamps to 2 MiB; growing the
+    //    cell to 16 MiB with a 32 MiB window picks up the live 16 MiB quota immediately.
+    let uninit = dir.path().join("uninit-dax-disk");
+    daemon.block_on(async {
+        crate::cells::create(
+            &daemon,
+            uninit.clone(),
+            8 << 20,
+            cladefs_core::CellId { tenant: 0, id: 0 },
+            (None, Kind::Disk, None, None, true),
+        )
+        .await
+        .unwrap();
+        let open = cladefs_core::OpenCell::open_with(
+            &uninit,
+            cladefs_core::Opening::here_on(daemon.host.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dax_disk_initial_capacity(&open, 2 << 20, unit), Ok(2 << 20));
+        assert_eq!(dax_disk_initial_capacity(&open, 2048, unit), Err(Errno::EINVAL));
+        open.set_capacity(16 << 20).await.unwrap();
+        assert_eq!(dax_disk_initial_capacity(&open, 32 << 20, unit), Ok(16 << 20));
+        open.close().await;
+    });
+
+    // 2. Initialized 4 MiB disk cell (quota padded to disk_cell_capacity(4 MiB)): fits in 8 MiB
+    //    window, returns logical 4 MiB (not padded quota), and rejects a 2 MiB window with EINVAL
+    //    rather than clipping the persisted image.
+    let init = dir.path().join("init-dax-disk");
+    let logical_size = 4 << 20;
+    let padded_cap = cladefs_core::memory::disk_cell_capacity(logical_size);
+    daemon.block_on(async {
+        crate::cells::create(
+            &daemon,
+            init.clone(),
+            padded_cap,
+            cladefs_core::CellId { tenant: 0, id: 0 },
+            (None, Kind::Disk, None, None, true),
+        )
+        .await
+        .unwrap();
+        let open = std::sync::Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &init,
+                cladefs_core::Opening::here_on(daemon.host.clone()).unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let open_bg = std::sync::Arc::clone(&open);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                Default::default(),
+            )
+            .unwrap();
+            blocks.resize(logical_size).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(dax_disk_initial_capacity(&open, 8 << 20, unit), Ok(logical_size));
+        assert_eq!(dax_disk_initial_capacity(&open, 2 << 20, unit), Err(Errno::EINVAL));
+        assert_eq!(dax_disk_initial_capacity(&open, 8 << 20, 8 << 20), Err(Errno::EINVAL));
+        cladefs_core::open_cell::release(open).await;
+    });
+}

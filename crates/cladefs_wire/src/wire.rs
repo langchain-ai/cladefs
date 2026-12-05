@@ -367,6 +367,17 @@ pub struct TransferBody {
     pub len: u64,
 }
 
+/// Inline body of [`GUEST_STREAM`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct GuestStreamBody {
+    /// Expected DAX window length (bytes) for `F_DAX` + `F_DISK` (macOS HVF) when `window` is
+    /// empty and `GUEST_STREAM_DISK` is set, or 0 otherwise (board 15963, review 536 #3437/#3438).
+    pub dax_window_size: u64,
+}
+
 /// Inline body of [`STATS`] and [`STATS_ASK`].
 #[repr(C)]
 #[derive(
@@ -629,7 +640,10 @@ const _: () = {
 /// synchronously on cell release, and [`GUEST_STREAM_NO_RESTORE`] resets a restored pmem window
 /// instead of replaying an older memory-cell window record so the VMM can install migration
 /// mappings via [`MAP`].
-pub const VERSION: u64 = 35;
+/// Version 36: [`GUEST_STREAM`] carries [`GuestStreamBody::dax_window_size`] so `F_DAX` +
+/// `F_DISK` (macOS HVF) validates persisted image size and computes uninitialized disk capacity
+/// authoritatively during the stream handshake before guest config space is read (board 15963).
+pub const VERSION: u64 = 36;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -2187,8 +2201,7 @@ mod tests {
             // the declared payload before checking `MAX_REFUSED_REASON`, this would block forever.
             peer.write_all(header.as_bytes()).unwrap();
             let mut receiver = Receiver::new(ours);
-            let err =
-                receiver.receive(|| MAX_PAYLOAD).err().expect("invalid refused len rejected");
+            let err = receiver.receive(|| MAX_PAYLOAD).err().expect("invalid refused len rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bad_len={bad_len}");
             drop(peer);
         }

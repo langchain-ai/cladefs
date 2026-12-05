@@ -2445,11 +2445,19 @@ impl Connection {
                 window,
                 disk,
                 no_restore,
+                dax_window_size,
                 listener,
             }) => match listener.0.try_clone_to_owned() {
                 Ok(listener) => {
-                    let stream =
-                        stream::Started { ordered_only, frozen, token, window, disk, no_restore };
+                    let stream = stream::Started {
+                        ordered_only,
+                        frozen,
+                        token,
+                        window,
+                        disk,
+                        no_restore,
+                        dax_window_size,
+                    };
                     self.serve_guest_stream(stream, listener, answer).await
                 }
                 Err(err) => {

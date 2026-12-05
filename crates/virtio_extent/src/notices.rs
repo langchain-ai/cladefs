@@ -89,6 +89,14 @@ impl Resizing {
         self.capacity.store(capacity, Ordering::Release);
     }
 
+    /// Initializes the cell's capacity to `capacity` only if no `CAPACITY` callback has already
+    /// populated a newer value (review 536 #3437).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn opened_if_unset(&self, capacity: u64) {
+        // An existing non-zero value came from a newer `changed()` callback; keep it.
+        let _ = self.capacity.compare_exchange(0, capacity, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Has `interrupt` tell the guest of changes from here on.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<dyn ConfigInterrupt>>) {
