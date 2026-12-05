@@ -124,6 +124,7 @@ const (
 	Cladefsd_SetDiskWeight_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/SetDiskWeight"
 	Cladefsd_GetTenantDisk_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/GetTenantDisk"
 	Cladefsd_SetPeers_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/SetPeers"
+	Cladefsd_SetScopedPeers_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/SetScopedPeers"
 	Cladefsd_ShredCell_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ShredCell"
 	Cladefsd_ForgetTenantKeys_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ForgetTenantKeys"
 	Cladefsd_ShredTenant_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ShredTenant"
@@ -296,7 +297,16 @@ type CladefsdClient interface {
 	// down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
 	// without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
 	// HOST:PORT.
+	// Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
+	// not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
+	// `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
+	// use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
+	// interpreting an empty `addresses` list as clearing bucket-wide peers.
 	SetPeers(ctx context.Context, in *SetPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error)
+	// Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
+	// without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
+	// reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+	SetScopedPeers(ctx context.Context, in *SetScopedPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error)
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
 	// takes it again; then forgets what this host holds of its keys, as ForgetTenantKeys does for a
@@ -737,6 +747,16 @@ func (c *cladefsdClient) SetPeers(ctx context.Context, in *SetPeersRequest, opts
 	return out, nil
 }
 
+func (c *cladefsdClient) SetScopedPeers(ctx context.Context, in *SetScopedPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetPeersResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_SetScopedPeers_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *cladefsdClient) ShredCell(ctx context.Context, in *ShredCellRequest, opts ...grpc.CallOption) (*ShredCellResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ShredCellResponse)
@@ -1069,7 +1089,16 @@ type CladefsdServer interface {
 	// down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
 	// without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
 	// HOST:PORT.
+	// Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
+	// not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
+	// `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
+	// use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
+	// interpreting an empty `addresses` list as clearing bucket-wide peers.
 	SetPeers(context.Context, *SetPeersRequest) (*SetPeersResponse, error)
+	// Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
+	// without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
+	// reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+	SetScopedPeers(context.Context, *SetScopedPeersRequest) (*SetPeersResponse, error)
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
 	// takes it again; then forgets what this host holds of its keys, as ForgetTenantKeys does for a
@@ -1299,6 +1328,9 @@ func (UnimplementedCladefsdServer) GetTenantDisk(context.Context, *GetTenantDisk
 }
 func (UnimplementedCladefsdServer) SetPeers(context.Context, *SetPeersRequest) (*SetPeersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetPeers not implemented")
+}
+func (UnimplementedCladefsdServer) SetScopedPeers(context.Context, *SetScopedPeersRequest) (*SetPeersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetScopedPeers not implemented")
 }
 func (UnimplementedCladefsdServer) ShredCell(context.Context, *ShredCellRequest) (*ShredCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ShredCell not implemented")
@@ -1915,6 +1947,24 @@ func _Cladefsd_SetPeers_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Cladefsd_SetScopedPeers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetScopedPeersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).SetScopedPeers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_SetScopedPeers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).SetScopedPeers(ctx, req.(*SetScopedPeersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Cladefsd_ShredCell_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ShredCellRequest)
 	if err := dec(in); err != nil {
@@ -2365,6 +2415,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SetPeers",
 			Handler:    _Cladefsd_SetPeers_Handler,
+		},
+		{
+			MethodName: "SetScopedPeers",
+			Handler:    _Cladefsd_SetScopedPeers_Handler,
 		},
 		{
 			MethodName: "ShredCell",

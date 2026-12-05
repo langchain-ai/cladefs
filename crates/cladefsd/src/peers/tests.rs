@@ -803,18 +803,18 @@ fn set_generation_ignores_stale_peer_list() {
 
     assert_eq!(
         super::set_generation_on(&daemon, 1, 2, vec!["127.0.0.1:9002".into()]),
-        Ok(true),
+        Ok(super::ApplyGeneration::Applied),
         "generation 2 should apply"
     );
     assert_eq!(
         super::set_generation_on(&daemon, 1, 1, vec!["127.0.0.1:9001".into()]),
-        Ok(false),
+        Ok(super::ApplyGeneration::Stale),
         "stale generation 1 must be ignored"
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9002".to_owned()]);
     assert_eq!(
         super::set_generation_on(&daemon, 1, 3, vec!["127.0.0.1:9003".into()]),
-        Ok(true),
+        Ok(super::ApplyGeneration::Applied),
         "newer generation 3 should apply"
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9003".to_owned()]);
@@ -1395,17 +1395,20 @@ fn scoped_set_peers_filters_by_site_and_blocks_legacy_events_clobber() {
     assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned(), "10.1.0.20:9185".to_owned()]);
 
     // Legacy unscoped `events` update must be ignored once scoped peers are installed.
+    assert!(super::is_scoped_governed(&daemon));
     assert_eq!(
         super::set_generation_on(&daemon, 1, 99, vec!["100.73.156.10:9185".into()]),
-        Ok(false)
+        Ok(super::ApplyGeneration::Scoped)
     );
     assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned(), "10.1.0.20:9185".to_owned()]);
 
-    // `scoped = true` with empty `peers` clears remote peers cleanly.
-    let (cleared, publish) =
-        super::resolve_set_peers(&daemon, Vec::new(), Vec::new(), true).unwrap();
-    assert!(!publish);
+    // Dedicated `SetScopedPeers` resolution filters cleanly and clears when empty.
+    let cleared = super::resolve_scoped_peers(&daemon, Vec::new()).unwrap();
     assert!(cleared.is_empty());
     super::set_local_on(&daemon, cleared).unwrap();
     assert_eq!(peers.addresses(), vec!["10.1.0.19:9185".to_owned()]);
+
+    // Overlong site validation diagnostic must not echo unbounded input (review 517 #3321).
+    let overlong_err = super::check_site(&"z".repeat(4096)).unwrap_err();
+    assert!(overlong_err.len() < 128, "error echoed unbounded site: {overlong_err}");
 }

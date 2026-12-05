@@ -175,6 +175,9 @@ message MigratePrepareResponse {
   // This host's token for its take of the migration, new to it, which the hand-over must name
   // (specs/ephemeral, boundToPrepare).
   uint64 token = 2;
+  // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
+  // target enforced intra-site admission even during rolling upgrades against older daemons.
+  string site = 3;
 }
 
 // A range of a file.
@@ -376,6 +379,9 @@ message CasLocateRequest {
 message CasLocateResponse {
   // Each of those asked it knows of.
   repeated CasLocation locations = 1;
+  // This responder's peer site (`[peers].site`), echoed so site-scoped clients can verify a peer's
+  // site before transferring blob or action payloads even during rolling upgrades.
+  string site = 2;
 }
 
 // Blobs a host holds, told to their owner.

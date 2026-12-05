@@ -793,7 +793,7 @@ pub(super) async fn migrate_on(
         bucket_backed: false,
         site: crate::peers::site_on(daemon).to_owned(),
     };
-    let MigratePrepareResponse { incarnation, token } =
+    let MigratePrepareResponse { incarnation, token, site: target_site } =
         match prepare_retrying(daemon, &mut client, prepare).await {
             PrepareOutcome::Prepared(prepared) => prepared,
             PrepareOutcome::Draining { attempted } => {
@@ -830,6 +830,21 @@ pub(super) async fn migrate_on(
                 return Err(crate::control::saying(errno, message));
             }
         };
+    let our_site = crate::peers::site_on(daemon);
+    if !our_site.is_empty() && target_site != our_site {
+        // Older targets ignore `MigratePrepareRequest.site` and return an empty `site` field;
+        // abort before transferring any cell data (review 517 finding 3317).
+        log::warn!(
+            "cladefsd: migration {migration:x} to {peer}: target did not confirm matching peer site; aborting"
+        );
+        if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
+            log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
+        }
+        count(&COUNTS.aborted, 1);
+        return Err(Status::failed_precondition(
+            "migration target did not confirm matching peer site (older daemon or foreign site)",
+        ));
+    }
     if crate::drain::draining(daemon) {
         log::info!(
             "cladefsd: migration {migration:x} to {peer} prepared after drain started; aborting"
@@ -2584,6 +2599,7 @@ pub(super) mod target {
                      /snapshot/load, then DropCell on source",
                 ));
             }
+            crate::peers::check_site(&site).map_err(Status::invalid_argument)?;
             if site != crate::peers::site_on(daemon) {
                 return Err(Status::failed_precondition(format!(
                     "migration {migration:x}: source site {site:?} is not this host's: live \

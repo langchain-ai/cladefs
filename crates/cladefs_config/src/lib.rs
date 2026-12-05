@@ -444,7 +444,7 @@ pub fn validate_site_label(site: &str) -> Result<(), String> {
     }
     if site.len() > MAX_PEER_SITE_LEN {
         return Err(format!(
-            "peer site {site:?}: {} bytes, past the {MAX_PEER_SITE_LEN}-byte limit",
+            "peer site: {} bytes, past the {MAX_PEER_SITE_LEN}-byte limit",
             site.len()
         ));
     }

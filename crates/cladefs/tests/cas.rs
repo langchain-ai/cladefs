@@ -505,7 +505,7 @@ fn cross_dc_peerless_sharing_over_bucket() {
 ///   once flushed.
 #[test]
 fn site_scoped_peering_isolates_dcs_and_prevents_events_clobber() {
-    use cladefs::cladefsd::control::proto::{PeerEndpoint, SetPeersRequest};
+    use cladefs::cladefsd::control::proto::{PeerEndpoint, SetScopedPeersRequest};
     use cladefs::testing::Control;
 
     let dir = tempfile::tempdir().unwrap();
@@ -533,17 +533,17 @@ fn site_scoped_peering_isolates_dcs_and_prevents_events_clobber() {
         PeerEndpoint { address: addrs[3].clone(), site: "vultr-cdg".into() },
     ];
     for host in [&h0, &h1, &v0, &v1] {
-        let req = SetPeersRequest { addresses: Vec::new(), peers: fleet.clone(), scoped: true };
+        let req = SetScopedPeersRequest { peers: fleet.clone() };
         Control::connect(&host.control)
             .unwrap()
-            .call(async |client| client.set_peers(req).await)
+            .call(async |client| client.set_scoped_peers(req).await)
             .unwrap();
     }
-    // Standalone node (no `[peers].address`, zero ingress) refuses SetPeers with ENOTSUP.
-    let req = SetPeersRequest { addresses: Vec::new(), peers: fleet, scoped: true };
+    // Standalone node (no `[peers].address`, zero ingress) refuses SetScopedPeers with ENOTSUP.
+    let req = SetScopedPeersRequest { peers: fleet };
     let err = Control::connect(&standalone.control)
         .unwrap()
-        .call(async |client| client.set_peers(req).await)
+        .call(async |client| client.set_scoped_peers(req).await)
         .unwrap_err();
     assert_eq!(err.errno(), Some(cladefs::Errno::ENOTSUP));
 
@@ -566,32 +566,20 @@ fn site_scoped_peering_isolates_dcs_and_prevents_events_clobber() {
     }
     assert_eq!(get(&h0.cas(), &vultr_blobs[0], &addrs[2]), Err(Code::NotFound));
 
-    // Once flushed, every site (and standalone zero-ingress node) reads from the bucket promptly
-    // once any prior empty-refresh cooldown (500 ms) elapses, without waiting for
-    // `manifest_secs = 3600`.
+    // Once flushed, every site (and standalone zero-ingress node) reads from the bucket on the
+    // very first GetBlob call (linearizable even inside an empty-scan cooldown; review 517 #3314),
+    // without waiting for `manifest_secs = 3600`.
     flush(&h0.cas());
     flush(&v0.cas());
-    let wait_get = |host: &Daemon, blob: &[u8]| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match get(&host.cas(), blob, "") {
-                Ok(data) => return data,
-                Err(Code::NotFound) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(code) => panic!("expected blob after flush, got {code:?}"),
-            }
-        }
-    };
     for blob in &home_blobs {
-        assert_eq!(wait_get(&v0, blob), *blob);
-        assert_eq!(wait_get(&standalone, blob), *blob);
+        assert_eq!(get(&v0.cas(), blob, "").as_deref(), Ok(&blob[..]));
+        assert_eq!(get(&standalone.cas(), blob, "").as_deref(), Ok(&blob[..]));
     }
     for blob in &vultr_blobs {
-        assert_eq!(wait_get(&h0, blob), *blob);
+        assert_eq!(get(&h0.cas(), blob, "").as_deref(), Ok(&blob[..]));
     }
-    // Bucket `events` was never polluted by scoped SetPeers.
-    assert!(!bucket.join("events").exists(), "scoped SetPeers must not write flat bucket events");
+    // Bucket `events` was never polluted by SetScopedPeers.
+    assert!(!bucket.join("events").exists(), "SetScopedPeers must not write flat bucket events");
 }
 
 /// An unreachable/wedged same-DC peer (accepts TCP but never answers TLS/HTTP2) fails within the

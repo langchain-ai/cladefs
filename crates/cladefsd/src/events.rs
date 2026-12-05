@@ -283,14 +283,17 @@ impl Applied {
                     peers.generation,
                     peers.addresses.clone(),
                 ) {
-                    Ok(true) => {
+                    Ok(crate::peers::ApplyGeneration::Applied) => {
                         log::info!(
                             "cladefsd: updated peers for bucket {my_bucket} to generation {} ({} addresses)",
                             peers.generation,
                             peers.addresses.len()
                         );
                     }
-                    Ok(false) => {}
+                    Ok(
+                        crate::peers::ApplyGeneration::Stale
+                        | crate::peers::ApplyGeneration::Scoped,
+                    ) => {}
                     Err(errno) => {
                         log::warn!(
                             "cladefsd: ignoring peers generation {} for bucket {my_bucket}: {errno:?}",
@@ -808,7 +811,7 @@ mod tests {
             // A stale racing provisional bucket 0 update must not overwrite formatted bucket 1.
             assert_eq!(
                 crate::peers::set_generation_on(&daemon, 0, 99, vec!["127.0.0.1:9999".into()]),
-                Ok(false)
+                Ok(crate::peers::ApplyGeneration::Stale)
             );
             assert_eq!(
                 peers.addresses(),

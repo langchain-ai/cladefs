@@ -407,10 +407,55 @@ pub(super) fn check_on(daemon: &Daemon, addresses: &[String]) -> Result<(), clad
 /// Validates a `SetPeers` RPC against `daemon`'s peer site and returns `(same_site_addresses,
 /// publish_to_bucket_events)`.
 ///
-/// - When `peers` is non-empty or `scoped` is true, `addresses` must be empty (`EINVAL`), every
-///   endpoint's address and site is validated (`EINVAL`), only endpoints whose `site` matches
-///   `site_on(daemon)` are kept, and `publish_to_bucket_events` is `false` so multi-site clusters
-///   sharing a bucket never clobber each other through the flat bucket-global `events` log.
+/// Outcome of applying a bucket-global `events` peer generation on a daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyGeneration {
+    /// The generation was newer and installed on the local peer ring.
+    Applied,
+    /// A newer or equal generation was already installed locally.
+    Stale,
+    /// Ignored because this daemon is governed by scoped peer updates ([`PeerGeneration::Scoped`]).
+    Scoped,
+}
+
+/// Validates and filters a `SetScopedPeers` request into the local daemon's same-site peer
+/// addresses (`EINVAL` on any invalid address or site label, `ENOTSUP` if peering is disabled).
+pub(super) fn resolve_scoped_peers(
+    daemon: &Daemon,
+    peers: Vec<crate::control::proto::PeerEndpoint>,
+) -> Result<Vec<String>, cladefs_core::Errno> {
+    let _peers =
+        cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
+    let my_site = site_on(daemon);
+    let mut filtered = Vec::new();
+    for endpoint in peers {
+        if let Err(err) = check_address(&endpoint.address) {
+            log::warn!("cladefsd: SetScopedPeers: {err}");
+            return Err(cladefs_core::Errno::EINVAL);
+        }
+        if let Err(err) = check_site(&endpoint.site) {
+            log::warn!("cladefsd: SetScopedPeers: {err}");
+            return Err(cladefs_core::Errno::EINVAL);
+        }
+        if endpoint.site == my_site {
+            filtered.push(endpoint.address);
+        }
+    }
+    Ok(filtered)
+}
+
+/// Whether `daemon`'s peer membership is currently governed by scoped local updates rather than
+/// bucket-global `events` (review 517 finding 3315).
+pub(super) fn is_scoped_governed(daemon: &Daemon) -> bool {
+    *daemon.peers_generation.lock().unwrap() == PeerGeneration::Scoped
+}
+
+/// Resolves a `SetPeers` request into `(local_addresses, publish_to_bucket_events)`:
+///
+/// - When `peers` is non-empty or `scoped` is true (deprecated in favor of `SetScopedPeers`),
+///   `addresses` must be empty (`EINVAL`), every endpoint's address and site is validated, only
+///   endpoints whose `site` matches `site_on(daemon)` are kept, and `publish_to_bucket_events` is
+///   `false`.
 /// - Legacy flat `addresses` calls validate every `HOST:PORT`, publish to `events` only on
 ///   unscoped daemons (`site_on(daemon).is_empty()`), and apply locally on site-scoped daemons.
 pub(super) fn resolve_set_peers(
@@ -427,20 +472,7 @@ pub(super) fn resolve_set_peers(
             log::warn!("cladefsd: SetPeers: both addresses and peers/scoped were set");
             return Err(cladefs_core::Errno::EINVAL);
         }
-        let mut filtered = Vec::new();
-        for endpoint in peers {
-            if let Err(err) = check_address(&endpoint.address) {
-                log::warn!("cladefsd: SetPeers: {err}");
-                return Err(cladefs_core::Errno::EINVAL);
-            }
-            if let Err(err) = check_site(&endpoint.site) {
-                log::warn!("cladefsd: SetPeers: {err}");
-                return Err(cladefs_core::Errno::EINVAL);
-            }
-            if endpoint.site == my_site {
-                filtered.push(endpoint.address);
-            }
-        }
+        let filtered = resolve_scoped_peers(daemon, peers)?;
         return Ok((filtered, false));
     }
     check_on(daemon, &addresses)?;
@@ -481,20 +513,20 @@ pub(super) fn set_generation_on(
     bucket: u32,
     generation: u64,
     addresses: Vec<String>,
-) -> Result<bool, cladefs_core::Errno> {
+) -> Result<ApplyGeneration, cladefs_core::Errno> {
     check_on(daemon, &addresses)?;
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
     let cur = match *current {
-        PeerGeneration::Scoped => return Ok(false),
+        PeerGeneration::Scoped => return Ok(ApplyGeneration::Scoped),
         PeerGeneration::Events(cur) => cur,
     };
     if let Some((cur_bucket, cur_gen)) = cur {
         if cur_bucket != 0 && bucket == 0 {
-            return Ok(false);
+            return Ok(ApplyGeneration::Stale);
         }
         if cur_bucket == bucket && generation > 0 && generation <= cur_gen {
-            return Ok(false);
+            return Ok(ApplyGeneration::Stale);
         }
     }
     log::info!("cladefsd: peers: {}", addresses.join(","));
@@ -510,7 +542,7 @@ pub(super) fn set_generation_on(
         _ => generation,
     };
     *current = PeerGeneration::Events(Some((bucket, next_gen)));
-    Ok(true)
+    Ok(ApplyGeneration::Applied)
 }
 
 /// Whether `address` is a host's `HOST:PORT`, as a peer is reached at.
@@ -1195,6 +1227,7 @@ impl Server {
     /// (INVALID_ARGUMENT); FAILED_PRECONDITION if this host keeps no blobs.
     fn cas(&self, asker: Option<&proto::CasAsker>) -> Result<Arc<crate::cas::Cas>, Status> {
         let asker = asker.ok_or_else(|| Status::invalid_argument("no asker"))?;
+        check_site(&asker.site).map_err(Status::invalid_argument)?;
         let home = u16::try_from(asker.home)
             .map_err(|_| Status::invalid_argument(format!("home {}: past a u16", asker.home)))?;
         let theirs = (asker.root != 0).then_some(Region { home, root: asker.root });
@@ -1264,7 +1297,11 @@ impl proto::peer_server::Peer for Server {
     ) -> Result<Response<proto::MigratePrepareResponse>, Status> {
         let (incarnation, token) =
             crate::migration::target::prepare(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigratePrepareResponse { incarnation, token }))
+        Ok(Response::new(proto::MigratePrepareResponse {
+            incarnation,
+            token,
+            site: self.site.clone(),
+        }))
     }
 
     async fn migrate_file(
@@ -1313,6 +1350,7 @@ impl proto::peer_server::Peer for Server {
         request: Request<GetPartRequest>,
     ) -> Result<Response<GetPartResponse>, Status> {
         let GetPartRequest { bucket, key, part, home, root, ahead, site } = request.into_inner();
+        check_site(&site).map_err(Status::invalid_argument)?;
         // A home is a u16 (`Region`): one past it means nothing, refused as it comes in (board
         // 14354), never taken for no region's, which the bucket's URL alone would admit.
         let home = u16::try_from(home)

@@ -228,7 +228,16 @@ service Cladefsd {
   // down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
   // without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
   // HOST:PORT.
+  // Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
+  // not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
+  // `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
+  // use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
+  // interpreting an empty `addresses` list as clearing bucket-wide peers.
   rpc SetPeers(SetPeersRequest) returns (SetPeersResponse);
+  // Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
+  // without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
+  // reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+  rpc SetScopedPeers(SetScopedPeersRequest) returns (SetPeersResponse);
   // Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
   // daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
   // takes it again; then forgets what this host holds of its keys, as ForgetTenantKeys does for a
@@ -1396,21 +1405,27 @@ message PeerEndpoint {
   string site = 2;
 }
 
-// The hosts sharing the daemon's bucket (or peer site).
+// The hosts sharing the daemon's bucket (legacy flat RPC).
 message SetPeersRequest {
   // Legacy flat list of `HOST:PORT` addresses, each as it serves its peers (`[peers].address`),
   // spelled as every host spells it: this host's among them or not. On an unscoped daemon
   // (`[peers].site` unset), also published to the bucket's global `events` object so other
   // unscoped daemons converge. Must be empty when `peers` is non-empty or `scoped` is true.
   repeated string addresses = 1;
-  // Topology-aware peer list (`address` + `site`). When non-empty or when `scoped` is true,
-  // the daemon keeps only entries whose `site` matches its own `[peers].site` and applies them
-  // locally without overwriting the bucket's global unscoped `events` peer list.
-  repeated PeerEndpoint peers = 2;
-  // When true, replace the daemon's peer list from `peers` even when `peers` is empty (clearing
-  // all same-site peers without falling back to `addresses`), applying locally without publishing
-  // to the bucket's global unscoped `events` object.
-  bool scoped = 3;
+  // Deprecated: use `SetScopedPeers` (`SetScopedPeersRequest`) for rolling-upgrade safety so older
+  // daemons reject topology-scoped updates with UNIMPLEMENTED instead of clearing global peers.
+  repeated PeerEndpoint peers = 2 [deprecated = true];
+  // Deprecated: use `SetScopedPeers` (`SetScopedPeersRequest`) instead.
+  bool scoped = 3 [deprecated = true];
+}
+
+// Topology-aware same-site peer list (`SetScopedPeers`, board 15899).
+message SetScopedPeersRequest {
+  // Topology-aware peer endpoints (`address` + `site`). The daemon keeps only entries whose `site`
+  // matches its own `[peers].site` (or `""` if unset) and applies them locally without publishing
+  // to the bucket's global unscoped `events` object. An empty list clears all remote peers on this
+  // daemon.
+  repeated PeerEndpoint peers = 1;
 }
 
 // The peers are set.

@@ -142,12 +142,24 @@ pub(crate) trait Mesh: Send + Sync {
     /// among them: none if it asks no peers.
     fn members(&self) -> Option<(String, Vec<String>)>;
 
+    /// Same as [`Mesh::members`], paired with a monotonic ring generation so stale RPC failures
+    /// cannot mark a replacement member foreign (review 517 finding 3318).
+    fn members_with_gen(&self) -> Option<(String, Vec<String>, u64)> {
+        self.members().map(|(me, addresses)| (me, addresses, 0))
+    }
+
+    /// This host's peer site label (`""` for the default unscoped site).
+    fn site(&self) -> String {
+        String::new()
+    }
+
     /// Who this host is, as its calls say it.
     fn asker(&self) -> Result<proto::CasAsker, CallError>;
 
-    /// Marks `address` foreign on the underlying peer ring so neither `GetPart` nor CAS calls ask
-    /// it again until `SetPeers` replaces the peer list.
-    fn mark_foreign(&self, _address: &str, _why: &str) {}
+    /// Marks `address` foreign on the underlying peer ring only if the ring is still at
+    /// `generation`, so stale async failures cannot poison a replacement member (review 517
+    /// finding 3318).
+    fn mark_foreign(&self, _generation: u64, _address: &str, _why: &str) {}
 
     async fn read(
         &self,
@@ -227,9 +239,19 @@ async fn answered<T>(
 #[async_trait::async_trait]
 impl Mesh for DaemonMesh {
     fn members(&self) -> Option<(String, Vec<String>)> {
+        let (me, addresses, _) = self.members_with_gen()?;
+        Some((me, addresses))
+    }
+
+    fn members_with_gen(&self) -> Option<(String, Vec<String>, u64)> {
         let daemon = self.0.upgrade()?;
         let peers = cladefs_core::bucket::peers_on(&daemon.host)?;
-        Some((peers.me().to_owned(), peers.active_addresses()))
+        let (addresses, generation) = peers.active_snapshot();
+        Some((peers.me().to_owned(), addresses, generation))
+    }
+
+    fn site(&self) -> String {
+        self.0.upgrade().map(|daemon| crate::peers::site_on(&daemon).to_owned()).unwrap_or_default()
     }
 
     fn asker(&self) -> Result<proto::CasAsker, CallError> {
@@ -253,11 +275,11 @@ impl Mesh for DaemonMesh {
         })
     }
 
-    fn mark_foreign(&self, address: &str, why: &str) {
+    fn mark_foreign(&self, generation: u64, address: &str, why: &str) {
         if let Some(daemon) = self.0.upgrade()
             && let Some(peers) = cladefs_core::bucket::peers_on(&daemon.host)
         {
-            peers.mark_foreign(address, why);
+            peers.mark_foreign_if(generation, address, why);
         }
     }
 
@@ -335,11 +357,21 @@ pub(crate) async fn locate(
     address: &str,
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Located)>, CallError> {
+    let asker = cas.mesh.asker()?;
+    let expected_site = asker.site.clone();
     let request = proto::CasLocateRequest {
-        asker: Some(cas.mesh.asker()?),
+        asker: Some(asker),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
     let answer = cas.mesh.locate(address, request).await?;
+    // A site-scoped daemon requires the responder to echo the same site (catching older daemons
+    // that ignore `CasAsker.site` as well as cross-site peers; review 517 finding 3317).
+    if !expected_site.is_empty() && answer.site != expected_site {
+        return Err(CallError::Foreign(
+            "peer did not confirm matching peer site on CasLocate (older daemon or foreign site)"
+                .to_owned(),
+        ));
+    }
     let known: Vec<String> = cas.peers().map(|(_, addresses)| addresses).unwrap_or_default();
     let mut located = Vec::with_capacity(answer.locations.len());
     for location in answer.locations {
@@ -477,7 +509,7 @@ pub(crate) fn serve_locate(
             data: data.map(|data| data.to_vec()).unwrap_or_default(),
         });
     }
-    Ok(proto::CasLocateResponse { locations })
+    Ok(proto::CasLocateResponse { locations, site: cas.mesh.site() })
 }
 
 /// Serves a peer's `CasAnnounce`: each blob noted as held by the asker, where in the bucket it

@@ -260,7 +260,16 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                 None => handed_open = false,
             },
             Some((seq, pack)) = uploading.next(), if !uploading.is_empty() => {
+                // If a recovered/delayed pack's creation date falls outside the today/yesterday
+                // on-demand pack discovery window, publish a current-day index manifest right away
+                // so peerless readers in other DCs can discover it immediately (review 517 finding
+                // 3322).
+                let old_date =
+                    pack.as_ref().is_some_and(|pack| !super::remote::is_recent_day(&cas, pack.date()));
                 uploaded(&cas, seq, pack);
+                if old_date && !write_manifests(&cas).await {
+                    manifest_due = Instant::now().checked_add(ACTIONS_EVERY);
+                }
                 check_actions(&cas, false).await;
             }
             _ = actions.tick() => {

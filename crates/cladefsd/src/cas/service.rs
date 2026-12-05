@@ -158,7 +158,7 @@ impl cas_server::Cas for Service {
             .iter()
             .map(|digest| Digest::of(Some(digest)))
             .collect::<Result<_, _>>()?;
-        let missing = self.cas.find_missing(&wanted, false).await;
+        let missing = self.cas.find_missing(&wanted, false).await?;
         let missing = missing.into_iter().map(Digest::proto).collect();
         Ok(Response::new(proto::FindMissingBlobsResponse { missing }))
     }

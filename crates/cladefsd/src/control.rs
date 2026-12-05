@@ -2140,10 +2140,23 @@ impl Cladefsd for Control {
         reply(disk::set_weight_on(&self.daemon, tenant, weight).map(|()| SetDiskWeightResponse {}))
     }
 
+    async fn set_scoped_peers(
+        &self,
+        request: Request<SetScopedPeersRequest>,
+    ) -> Result<Response<SetPeersResponse>, Status> {
+        let SetScopedPeersRequest { peers } = request.into_inner();
+        let resolved = match crate::peers::resolve_scoped_peers(&self.daemon, peers) {
+            Ok(resolved) => resolved,
+            Err(errno) => return reply(Err(errno)),
+        };
+        reply(crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}))
+    }
+
     async fn set_peers(
         &self,
         request: Request<SetPeersRequest>,
     ) -> Result<Response<SetPeersResponse>, Status> {
+        #[allow(deprecated)]
         let SetPeersRequest { addresses, peers, scoped } = request.into_inner();
         let (resolved, publish_events) =
             match crate::peers::resolve_set_peers(&self.daemon, addresses, peers, scoped) {
@@ -2154,6 +2167,13 @@ impl Cladefsd for Control {
             return reply(
                 crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}),
             );
+        }
+        // Refuse legacy flat `SetPeers` on a daemon already switched to scoped governance before
+        // touching the bucket-global `events` log (review 517 finding 3315).
+        if crate::peers::is_scoped_governed(&self.daemon) {
+            return Err(Status::failed_precondition(
+                "this daemon's peer list is governed by SetScopedPeers; use SetScopedPeers instead",
+            ));
         }
         // cladefs: thin v1 gRPC shim over global `events` (board 11711): for unscoped single-site
         // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
@@ -2185,10 +2205,15 @@ impl Cladefsd for Control {
             }
         };
         let generation = log.peers_for(number).map_or(0, |peers| peers.generation);
-        reply(
-            crate::peers::set_generation_on(&self.daemon, number, generation, resolved)
-                .map(|_| SetPeersResponse {}),
-        )
+        match crate::peers::set_generation_on(&self.daemon, number, generation, resolved) {
+            Ok(crate::peers::ApplyGeneration::Scoped) => Err(Status::failed_precondition(
+                "this daemon's peer list switched to SetScopedPeers concurrently; use SetScopedPeers instead",
+            )),
+            Ok(crate::peers::ApplyGeneration::Applied | crate::peers::ApplyGeneration::Stale) => {
+                Ok(Response::new(SetPeersResponse {}))
+            }
+            Err(errno) => reply(Err(errno)),
+        }
     }
 
     async fn shred_cell(

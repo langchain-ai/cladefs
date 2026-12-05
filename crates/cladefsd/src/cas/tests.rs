@@ -88,6 +88,7 @@ struct Rule {
 enum Op {
     Put,
     Get,
+    List,
 }
 
 #[derive(Clone)]
@@ -205,6 +206,16 @@ impl ObjectStore for Objects {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let path = prefix.cloned().unwrap_or_default();
+        match self.act(Op::List, &path) {
+            Some(Act::Fail) => {
+                return futures::stream::once(async { Err(Self::failure()) }).boxed();
+            }
+            Some(Act::Refuse) => {
+                return futures::stream::once(async { Err(Self::refusal()) }).boxed();
+            }
+            _ => {}
+        }
         self.inner.list(prefix)
     }
 
@@ -678,7 +689,8 @@ async fn blobs_wanted_twice_are_found_twice() {
         .collect();
     assert_eq!(got, vec![Ok(blob.clone()), Ok(blob.clone())]);
     let other = noise(99, 1000);
-    let missing = b.cas.find_missing(&[digest(&other), digest(&blob), digest(&blob)], false).await;
+    let missing =
+        b.cas.find_missing(&[digest(&other), digest(&blob), digest(&blob)], false).await.unwrap();
     assert_eq!(missing, vec![digest(&other)]);
 }
 
@@ -892,7 +904,7 @@ async fn places_the_bucket_denies_are_forgotten() {
     writer.put(&[&blob]).await;
     writer.flush().await;
     let cold = cluster.node("cold", settings(), false);
-    assert!(cold.cas.find_missing(&[digest(&blob)], false).await.is_empty());
+    assert!(cold.cas.find_missing(&[digest(&blob)], false).await.unwrap().is_empty());
     cluster.objects.rule(Op::Get, "_cas/packs/", 1, Act::Fail);
     assert_eq!(cold.get(&blob).await, Err(tonic::Code::Unavailable));
     assert!(cold.entry(&blob).unwrap().remote.is_some(), "kept, the bucket saying nothing");
@@ -902,7 +914,7 @@ async fn places_the_bucket_denies_are_forgotten() {
     bytes[100] ^= 0x10;
     cluster.raw.put(key, bytes.into(), PutMode::Overwrite).await.unwrap();
     assert_eq!(cold.get(&blob).await, Err(tonic::Code::NotFound));
-    assert_eq!(cold.cas.find_missing(&[digest(&blob)], false).await, vec![digest(&blob)]);
+    assert_eq!(cold.cas.find_missing(&[digest(&blob)], false).await.unwrap(), vec![digest(&blob)]);
     cold.put(&[&blob]).await;
     assert_eq!(cold.cas.counts.kept_already.load(Ordering::Relaxed), 0);
     cold.flush().await;
@@ -1058,7 +1070,7 @@ async fn places_noted_are_of_packs_held() {
 
 /// Verifies `PeerCircuits` transitions: Closed -> Open (exponential backoff) -> Half-Open
 /// (single concurrent probe, others fast-fail; dropped/cancelled probe releases slot) ->
-/// Closed on success, and `prune` clears removed peers.
+/// Closed on success, stale-guard epoch/ring isolation (review 517 #3318), and `prune`.
 #[test]
 fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
     let circuits = PeerCircuits::default();
@@ -1066,49 +1078,137 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
     let t0 = Instant::now();
 
     // Closed state admits concurrent calls.
-    let g1 = circuits.acquire_at(peer, t0).expect("closed admits first");
-    let g2 = circuits.acquire_at(peer, t0).expect("closed admits concurrent");
+    let stale_closed = circuits.acquire_at(peer, 1, t0).expect("closed admits first");
+    let g2 = circuits.acquire_at(peer, 1, t0).expect("closed admits concurrent");
     drop(g2);
 
-    // Simulate transient failure directly on state and verify Open fast-fail.
-    drop(g1);
+    // Transition to Open (bumping state epoch) while `stale_closed` is still in flight.
     {
-        let mut states = circuits.states.lock().unwrap();
-        let st = states.entry(peer.to_owned()).or_default();
+        let mut inner = circuits.inner.lock().unwrap();
+        inner.next_state_epoch += 1;
+        let epoch = inner.next_state_epoch;
+        let st = inner.states.entry(peer.to_owned()).or_default();
+        st.epoch = epoch;
         st.failures = 1;
         st.open_until = Some(t0 + CIRCUIT_BASE);
     }
     assert!(
-        circuits.acquire_at(peer, t0 + Duration::from_secs(1)).is_none(),
+        circuits.acquire_at(peer, 1, t0 + Duration::from_secs(1)).is_none(),
         "open circuit must fast-fail"
     );
 
     // Half-open after backoff expiry: admits ONE probe, rejects concurrent callers.
     let half_open = t0 + CIRCUIT_BASE;
-    let probe = circuits.acquire_at(peer, half_open).expect("half-open admits single probe");
+    let probe = circuits.acquire_at(peer, 1, half_open).expect("half-open admits single probe");
+    // Review 517 #3318: stale Closed guard finishing `Ok` must NOT clear the active Half-Open probe.
+    stale_closed.succeeded();
     assert!(
-        circuits.acquire_at(peer, half_open).is_none(),
-        "half-open must fast-fail concurrent callers while probe is in flight"
+        circuits.acquire_at(peer, 1, half_open).is_none(),
+        "half-open must still reject concurrent callers after stale Closed success"
     );
 
     // Dropping the probe without settling (cancellation) must release the probe slot.
     drop(probe);
-    let probe2 =
-        circuits.acquire_at(peer, half_open).expect("cancelled probe must release half-open slot");
+    let probe2 = circuits
+        .acquire_at(peer, 1, half_open)
+        .expect("cancelled probe must release half-open slot");
     probe2.succeeded();
 
     // Back to Closed: admits concurrent calls again.
-    assert!(circuits.acquire_at(peer, half_open).is_some());
-    assert!(circuits.acquire_at(peer, half_open).is_some());
+    let pre_prune = circuits.acquire_at(peer, 1, half_open).expect("closed admits");
+    assert!(circuits.acquire_at(peer, 1, half_open).is_some());
 
-    // Foreign peers are rejected until pruned by SetPeers.
+    // Foreign peers are rejected until pruned by SetPeers, and stale pre-prune guards cannot
+    // alter the new ring's circuit state.
     {
-        let mut states = circuits.states.lock().unwrap();
-        states.entry(peer.to_owned()).or_default().foreign = true;
+        let mut inner = circuits.inner.lock().unwrap();
+        inner.states.entry(peer.to_owned()).or_default().foreign = true;
     }
-    assert!(circuits.acquire_at(peer, half_open + Duration::from_secs(3600)).is_none());
+    assert!(circuits.acquire_at(peer, 1, half_open + Duration::from_secs(3600)).is_none());
     circuits.prune(&[]);
-    assert!(circuits.acquire_at(peer, half_open).is_some());
+    pre_prune.succeeded();
+    assert!(circuits.acquire_at(peer, 2, half_open).is_some());
+}
+
+/// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
+/// from `GetBlob` and `FindMissingBlobs` rather than falsely reporting durable blobs missing,
+/// while preserving successful per-digest reads in the same batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_outage_returns_unavailable_not_not_found() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", Settings { manifest_every: NEVER, ..settings() }, false);
+    let reader = cluster.node("reader", Settings { manifest_every: NEVER, ..settings() }, false);
+    let present = noise(10, 4096);
+    let newer = noise(11, 4096);
+    writer.put(&[&present]).await;
+    writer.flush().await;
+    assert_eq!(reader.get(&present).await.as_deref(), Ok(&present[..]));
+
+    // Upload a second blob, then inject LIST errors on `_cas/index/` so discovery fails immediately
+    // (ObjectBucket retries 503 internally; 403 surfaces without retry).
+    writer.put(&[&newer]).await;
+    writer.flush().await;
+    cluster.objects.rule(Op::List, "_cas/index/", 4, Act::Refuse);
+
+    let batch = reader.cas.get(&[digest(&present), digest(&newer)], "").await;
+    assert_eq!(batch[0].as_deref().ok(), Some(&present[..]), "already-known blob still succeeds");
+    assert_eq!(
+        batch[1].as_ref().unwrap_err().code(),
+        tonic::Code::Unavailable,
+        "unresolved blob during discovery outage must be UNAVAILABLE, not NOT_FOUND"
+    );
+
+    cluster.objects.clear();
+    cluster.objects.rule(Op::List, "_cas/index/", 4, Act::Refuse);
+    let fm_err = reader.cas.find_missing(&[digest(&newer)], false).await.unwrap_err();
+    assert_eq!(fm_err.code(), tonic::Code::Unavailable);
+
+    // Once bucket recovers, immediate retry discovers and reads the durable blob.
+    cluster.objects.clear();
+    assert!(reader.cas.find_missing(&[digest(&newer)], false).await.unwrap().is_empty());
+    assert_eq!(reader.get(&newer).await.as_deref(), Ok(&newer[..]));
+}
+
+/// Review 517 #3314: an empty-scan cooldown must not cause a stale `NOT_FOUND` on the first read
+/// after another DC's `Flush` completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_flush_read_is_linearizable_inside_empty_cooldown() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", Settings { manifest_every: NEVER, ..settings() }, false);
+    let reader = cluster.node("reader", Settings { manifest_every: NEVER, ..settings() }, false);
+    let blob = noise(20, 4096);
+
+    // Prime an empty-scan cooldown on `reader`.
+    assert_eq!(reader.get(&blob).await, Err(tonic::Code::NotFound));
+    // Immediately write + flush on `writer` inside the 250ms cooldown window.
+    writer.put(&[&blob]).await;
+    writer.flush().await;
+    // The VERY FIRST read after Flush must succeed (linearizable, no stale NOT_FOUND).
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Review 517 #3320: a stale/deleted peer coordinate hint must be retired on read failure and
+/// immediately fall through to on-demand R2 discovery of a valid pack on the same `GetBlob` call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_peer_hint_falls_through_to_r2_discovery() {
+    let cluster = Cluster::new();
+    let writer = cluster.node("writer", Settings { manifest_every: NEVER, ..settings() }, false);
+    let reader = cluster.node("reader", Settings { manifest_every: NEVER, ..settings() }, false);
+    let blob = noise(30, 4096);
+
+    // Seed a bogus peer hint pointing to a nonexistent pack on `reader`.
+    let bogus = Remote {
+        key: "_cas/packs/20261204/deadbeefdeadbeefdeadbeefdeadbeef.pack".into(),
+        stored: format::Record::of(format::sha256(&blob), &blob, 3).stored_at(0),
+    };
+    reader.cas.learn_hint(format::sha256(&blob), bogus);
+
+    // Writer uploads the real pack in another DC.
+    writer.put(&[&blob]).await;
+    writer.flush().await;
+
+    // Single GetBlob retires the stale hint and discovers + reads the real pack from R2.
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
