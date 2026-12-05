@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 mod common;
 
-use cladefsd::control::proto::{CellKind, CreateCellRequest};
+use cladefsd::control::proto::{
+    CellKind, CreateCellRequest, ImportFilesystem, ImportImageRequest, StatCellRequest,
+};
 use machined::client::{MachinedClient, connect_unix};
 use machined::proto;
 use tonic::Code;
@@ -378,6 +380,82 @@ async fn linux_api_validation_mtls_and_drain() {
             "unexpected non-root isolation error: {max_err}"
         );
     }
+
+    // 4c. Board 15947: initialized Kind::Disk cells whose OpenCell quota was expanded by
+    // `disk_cell_capacity` (> 512 GiB for a 256 GiB virtual disk) must infer/validate root DAX
+    // window size from the logical BlockDevice size (256 GiB), not the 9x CoW OpenCell quota.
+    let disk_256g: u64 = 256 << 30;
+    let raw_256g = dir.path().join("disk-256g.raw");
+    std::fs::File::create(&raw_256g).unwrap().set_len(disk_256g).unwrap();
+    let imported_256g = cfs
+        .import_image(ImportImageRequest {
+            tenant: 0,
+            capacity: disk_256g,
+            image: raw_256g.to_string_lossy().into_owned(),
+            filesystem: ImportFilesystem::Raw.into(),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let stat_256g = cfs
+        .stat_cell(StatCellRequest { tenant: imported_256g.tenant, cell: imported_256g.cell })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        stat_256g.capacity > (512 << 30),
+        "expected CoW-padded OpenCell quota > 512 GiB for 256 GiB disk, got {}",
+        stat_256g.capacity
+    );
+
+    for (name, dax_window) in [("cow-256g-inferred", 0u64), ("cow-256g-explicit", disk_256g)] {
+        client
+            .create_machine(proto::CreateMachineRequest {
+                name: name.into(),
+                spec: Some(proto::MachineSpec {
+                    root: Some(proto::Cell {
+                        tenant: imported_256g.tenant,
+                        cell: imported_256g.cell,
+                    }),
+                    root_dax_window_bytes: dax_window,
+                    ..boot("vmlinux")
+                }),
+            })
+            .await
+            .unwrap();
+        let err = client
+            .start_machine(proto::StartMachineRequest { name: name.into() })
+            .await
+            .unwrap_err();
+        assert_ne!(
+            err.code(),
+            Code::InvalidArgument,
+            "{name}: CoW-padded 256 GiB disk cell must not be rejected as oversized DAX: {err}"
+        );
+    }
+
+    // Verify `cell_capacity` returns the exact 256 GiB logical BlockDevice size (not a smaller
+    // guess and not the 9x CoW quota): 256 GiB - 2 MiB must be rejected naming exact `disk_256g`.
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "cow-256g-too-small".into(),
+            spec: Some(proto::MachineSpec {
+                root: Some(proto::Cell { tenant: imported_256g.tenant, cell: imported_256g.cell }),
+                root_dax_window_bytes: disk_256g - (2 << 20),
+                ..boot("vmlinux")
+            }),
+        })
+        .await
+        .unwrap();
+    let too_small_err = client
+        .start_machine(proto::StartMachineRequest { name: "cow-256g-too-small".into() })
+        .await
+        .unwrap_err();
+    assert_eq!(too_small_err.code(), Code::InvalidArgument, "{too_small_err}");
+    let want_msg = format!("smaller than root cell capacity ({disk_256g})");
+    assert!(too_small_err.message().contains(&want_msg), "want {want_msg:?} in {too_small_err}");
 
     // 5. Linux does not expose a shared wildcard default-tenant VM socket (each VM receives a
     // cell-scoped socket), and shutdown still drains embedded cladefsd even if machined's Unix

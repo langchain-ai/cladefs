@@ -208,7 +208,7 @@ func (*PutBlobResponse) Descriptor() ([]byte, []int) {
 // Blobs to keep.
 type BatchPutBlobsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Each, as PutBlob takes it: their bytes together 48 MiB at most.
+	// Each, as PutBlob takes it: 16384 at most, their bytes together 48 MiB at most.
 	Blobs         []*PutBlobRequest `protobuf:"bytes,1,rep,name=blobs,proto3" json:"blobs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

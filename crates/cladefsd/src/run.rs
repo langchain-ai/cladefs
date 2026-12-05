@@ -122,6 +122,53 @@ fn for_good(err: &std::io::Error) -> bool {
     )
 }
 
+/// cladefs: where a part of the daemon runs the tasks it starts as it goes, and the work of theirs
+/// that blocks on the host's disk: on the daemon's runtime and its blocking threads (outside madsim),
+/// or as tasks of the simulated node's, the disk's work inline (the CAS's, board 15894).
+#[derive(Clone)]
+pub(super) struct Runtime {
+    #[cfg(not(madsim))]
+    handle: tokio::runtime::Handle,
+}
+
+impl Runtime {
+    /// `daemon`'s.
+    pub(super) fn of(daemon: &Daemon) -> Self {
+        #[cfg(madsim)]
+        let _ = daemon;
+        Self {
+            #[cfg(not(madsim))]
+            handle: daemon.runtime().handle().clone(),
+        }
+    }
+
+    /// The runtime this is called on: a test's.
+    #[cfg(test)]
+    pub(super) fn current() -> Self {
+        Self {
+            #[cfg(not(madsim))]
+            handle: tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// Runs `future` as long as it takes.
+    pub(super) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        #[cfg(not(madsim))]
+        drop(self.handle.spawn(future));
+        #[cfg(madsim)]
+        drop(tokio::spawn(future));
+    }
+
+    /// Runs `work`, which blocks on the host's disk, off the runtime's workers, as long as it
+    /// takes.
+    pub(super) fn off_workers(&self, work: impl FnOnce() + Send + 'static) {
+        #[cfg(not(madsim))]
+        drop(self.handle.spawn_blocking(move || host_fs::may_block(work)));
+        #[cfg(madsim)]
+        drop(tokio::spawn(async move { host_fs::may_block(work) }));
+    }
+}
+
 /// Runs `turn` now and every `period` after, until it says to stop (false), named `name`: on a
 /// thread of its own ([`thread`]), which `wait` has wait `period` between turns (a sleep, or a wait something
 /// may end early); under madsim, a task that sleeps `period` on the simulation's clock.

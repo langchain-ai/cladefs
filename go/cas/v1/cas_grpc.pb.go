@@ -78,7 +78,8 @@ type CasClient interface {
 	PutBlob(ctx context.Context, in *PutBlobRequest, opts ...grpc.CallOption) (*PutBlobResponse, error)
 	// Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
 	BatchPutBlobs(ctx context.Context, in *BatchPutBlobsRequest, opts ...grpc.CallOption) (*BatchPutBlobsResponse, error)
-	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere.
+	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere,
+	// UNAVAILABLE if the bucket may hold it and doesn't answer.
 	GetBlob(ctx context.Context, in *GetBlobRequest, opts ...grpc.CallOption) (*GetBlobResponse, error)
 	// The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
 	// 48 MiB at most (OUT_OF_RANGE past it, asking for none).
@@ -95,6 +96,9 @@ type CasClient interface {
 	PutActionResult(ctx context.Context, in *PutActionResultRequest, opts ...grpc.CallOption) (*PutActionResultResponse, error)
 	// Returns once every blob this host was given before the call, and every action result whose
 	// outputs those are, is in the bucket: packs closed and uploaded now, not at their interval.
+	// UNAVAILABLE if a pack of them fails to close on the host's disk (tried again, and by the next
+	// flush); FAILED_PRECONDITION if an action result kept before the call was given up, its outputs
+	// never in the bucket. A bucket out of reach is waited for.
 	Flush(ctx context.Context, in *FlushRequest, opts ...grpc.CallOption) (*FlushResponse, error)
 }
 
@@ -198,7 +202,8 @@ type CasServer interface {
 	PutBlob(context.Context, *PutBlobRequest) (*PutBlobResponse, error)
 	// Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
 	BatchPutBlobs(context.Context, *BatchPutBlobsRequest) (*BatchPutBlobsResponse, error)
-	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere.
+	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere,
+	// UNAVAILABLE if the bucket may hold it and doesn't answer.
 	GetBlob(context.Context, *GetBlobRequest) (*GetBlobResponse, error)
 	// The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
 	// 48 MiB at most (OUT_OF_RANGE past it, asking for none).
@@ -215,6 +220,9 @@ type CasServer interface {
 	PutActionResult(context.Context, *PutActionResultRequest) (*PutActionResultResponse, error)
 	// Returns once every blob this host was given before the call, and every action result whose
 	// outputs those are, is in the bucket: packs closed and uploaded now, not at their interval.
+	// UNAVAILABLE if a pack of them fails to close on the host's disk (tried again, and by the next
+	// flush); FAILED_PRECONDITION if an action result kept before the call was given up, its outputs
+	// never in the bucket. A bucket out of reach is waited for.
 	Flush(context.Context, *FlushRequest) (*FlushResponse, error)
 	mustEmbedUnimplementedCasServer()
 }

@@ -559,7 +559,8 @@ pub struct CasConfig {
     /// MiB).
     #[serde(default)]
     pub pack_bytes: Option<ByteSize>,
-    /// A pack is closed and uploaded at most this long after its first blob (default 2000 ms).
+    /// A pack is closed and uploaded at most this long after its first blob (default 2000 ms; a
+    /// day at most).
     #[serde(default)]
     pub flush_ms: Option<u64>,
     /// Blobs of this many bytes or more are packs of their own, uploaded at once (default 2 MiB).
@@ -573,7 +574,7 @@ pub struct CasConfig {
     #[serde(default)]
     pub index_entries: Option<u64>,
     /// How often the daemon writes the index manifest of the packs it uploaded since its last
-    /// (default 30 s).
+    /// (default 30 s; a day at most).
     #[serde(default)]
     pub manifest_secs: Option<u64>,
 }
@@ -581,6 +582,17 @@ pub struct CasConfig {
 impl CasConfig {
     /// The prefix of the home bucket the CAS's objects go under unless `prefix` says another.
     pub const DEFAULT_PREFIX: &'static str = "_cas/";
+
+    /// The longest prefix it takes: its packs' keys, `<prefix>packs/<yyyymmdd>/<32 hex>.pack`,
+    /// within the 512 bytes the CAS's formats name a key in (cladefsd's `cas::format::MAX_KEY`,
+    /// which asserts it; review 501 finding 3173).
+    pub const MAX_PREFIX: usize = 460;
+
+    /// The longest `flush_ms` and `manifest_secs` it takes: a day. Another host reads the
+    /// manifests of today and yesterday alone as it keeps up; and a deadline this far off is one
+    /// a clock holds (review 501 finding 3179).
+    pub const MAX_FLUSH_MS: u64 = 86_400_000;
+    pub const MAX_MANIFEST_SECS: u64 = 86_400;
 
     /// The prefix its objects go under.
     pub fn prefix(&self) -> &str {
@@ -595,6 +607,7 @@ impl CasConfig {
             return Ok(());
         }
         if prefix.len() < 2
+            || prefix.len() > Self::MAX_PREFIX
             || !prefix.ends_with('/')
             || prefix.starts_with('/')
             || !prefix.bytes().all(allowed)
@@ -603,7 +616,8 @@ impl CasConfig {
         {
             return Err(format!(
                 "cas.prefix {prefix:?}: a relative key prefix ending with `/`, of letters, digits, \
-                 `_`, `-`, `.` and `/` alone"
+                 `_`, `-`, `.` and `/` alone, of {} bytes at most",
+                Self::MAX_PREFIX
             ));
         }
         // What cladefs keeps at the bucket's root (`bucket_cell::layout`): its tenants' cells, its
@@ -625,11 +639,11 @@ impl CasConfig {
         bytes("pack_bytes", self.pack_bytes, (1 << 20, 256 << 20))?;
         bytes("large_blob_bytes", self.large_blob_bytes, (64 << 10, 48 << 20))?;
         bytes("push_below_bytes", self.push_below_bytes, (0, 1 << 20))?;
-        if let Some(0) = self.flush_ms {
-            return Err("cas.flush_ms must be positive".to_owned());
+        if self.flush_ms.is_some_and(|ms| !(1..=Self::MAX_FLUSH_MS).contains(&ms)) {
+            return Err(format!("cas.flush_ms must be 1 to {}", Self::MAX_FLUSH_MS));
         }
-        if let Some(0) = self.manifest_secs {
-            return Err("cas.manifest_secs must be positive".to_owned());
+        if self.manifest_secs.is_some_and(|secs| !(1..=Self::MAX_MANIFEST_SECS).contains(&secs)) {
+            return Err(format!("cas.manifest_secs must be 1 to {}", Self::MAX_MANIFEST_SECS));
         }
         if self.index_entries.is_some_and(|entries| entries < 1024) {
             return Err("cas.index_entries must be 1024 or more".to_owned());
@@ -1339,11 +1353,20 @@ disk_private_bytes = "0"
             "large_blob_bytes = 50331649",
             "disk_bytes = 67108863",
             "flush_ms = 0",
+            "flush_ms = 86400001",
+            "flush_ms = 18446744073709551615",
             "manifest_secs = 0",
+            "manifest_secs = 86401",
+            "manifest_secs = 18446744073709551615",
             "index_entries = 1023",
         ] {
             assert!(with(refused).and_then(|cfg| cfg.validate()).is_err(), "{refused}");
         }
+        // A prefix one byte past the longest, whose packs' keys no reader would take.
+        let longest = format!("{}/", "p".repeat(CasConfig::MAX_PREFIX - 1));
+        let past = format!("{}/", "p".repeat(CasConfig::MAX_PREFIX));
+        assert!(with(&format!("prefix = {past:?}")).and_then(|cfg| cfg.validate()).is_err());
+        with(&format!("prefix = {longest:?}")).unwrap().validate().unwrap();
         for taken in [
             "",
             "prefix = \"_cas/\"",
@@ -1353,6 +1376,8 @@ disk_private_bytes = "0"
             "large_blob_bytes = 50331648",
             "push_below_bytes = 0",
             "index_entries = 1024",
+            "flush_ms = 86400000",
+            "manifest_secs = 86400",
         ] {
             let cfg = with(taken).unwrap();
             cfg.validate().unwrap_or_else(|err| panic!("{taken}: {err}"));

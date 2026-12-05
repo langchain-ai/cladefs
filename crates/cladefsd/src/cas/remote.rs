@@ -14,6 +14,9 @@
 //!   its index bounding how many.
 //! - `ac/<sha256>`: action results, each wrapped with where its outputs are (`format`), written
 //!   once they are in the bucket ([`super::upload`]), the newest kept.
+//!
+//! What is read of manifests and actions' wrappers is bounded by their formats' largest
+//! ([`format::MAX_MANIFEST_BYTES`], [`format::MAX_ACTION_BYTES`]), whatever the object is.
 
 use super::format::{self, ActionResult, Listed, Sha, Table};
 use super::{Cas, Digest, Remote};
@@ -185,13 +188,19 @@ impl Refresher {
 }
 
 /// The blob `digest` from the bucket at `remote`, checked: none if it isn't there, or isn't the
-/// blob (counted as corrupt, and said).
-pub(crate) async fn read(cas: &Cas, digest: &Digest, remote: &Remote) -> Option<Arc<[u8]>> {
+/// blob (counted as corrupt, and said), that place then forgotten (review 501 finding 3162); the
+/// place noted as the bucket's own say-so once the blob read there is checked. An error if the
+/// bucket doesn't answer, which says nothing of what it holds.
+pub(crate) async fn read(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+) -> Result<Option<Arc<[u8]>>, String> {
     let stored = remote.stored;
     if stored.raw_len != digest.size {
-        return None;
+        return Ok(None);
     }
-    let end = stored.offset.checked_add(stored.len)?;
+    let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
     // An empty blob stores no bytes: none read, as no backend reads an empty range.
     let read = match stored.len {
         0 => Ok(Ok(Vec::new())),
@@ -203,21 +212,14 @@ pub(crate) async fn read(cas: &Cas, digest: &Digest, remote: &Remote) -> Option<
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
-            log::warn!("cladefsd: CAS: {} not in the bucket, as was said", remote.key);
-            return None;
+            log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
+            cas.retire(&digest.sha, remote);
+            return Ok(None);
         }
         Ok(Err(err)) => {
-            log::warn!(
-                "cladefsd: CAS: reading {} of {}: {err}",
-                format::hex(&digest.sha),
-                remote.key
-            );
-            return None;
+            return Err(format!("reading {} of {}: {err}", format::hex(&digest.sha), remote.key));
         }
-        Err(_) => {
-            log::warn!("cladefsd: CAS: reading {}: no answer within {DEADLINE:?}", remote.key);
-            return None;
-        }
+        Err(_) => return Err(format!("reading {}: no answer within {DEADLINE:?}", remote.key)),
     };
     let unpack = || stored.unpack(&digest.sha, &bytes);
     let unpacked = match stored.len >= 1 << 20 {
@@ -227,37 +229,71 @@ pub(crate) async fn read(cas: &Cas, digest: &Digest, remote: &Remote) -> Option<
     match unpacked {
         Ok(blob) => {
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            Some(blob.into())
+            cas.learn_remote(digest.sha, remote.clone());
+            Ok(Some(blob.into()))
         }
         Err(err) => {
             cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-            log::error!("cladefsd: CAS: {} at {}: {err}", format::hex(&digest.sha), remote.key);
-            None
+            log::error!(
+                "cladefsd: CAS: {} at {}: {err}: forgotten",
+                format::hex(&digest.sha),
+                remote.key
+            );
+            cas.retire(&digest.sha, remote);
+            Ok(None)
         }
     }
 }
 
-enum TableError {
-    Bucket(String),
+/// Why a pack's table, or a manifest, was not read.
+enum Unread {
+    /// What the bucket holds is not one: passed over.
     Corrupt(String),
+    /// The bucket didn't answer: read again later (review 501 finding 3167).
+    Unavailable(String),
 }
 
 /// The table of the pack at `key`, of `size` bytes, read from its suffix: checked.
-async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, TableError> {
+async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, Unread> {
     let suffix = |len: u64| async move {
         let read = cas.bucket.get_range(key, ByteRange::Suffix(len)).await;
-        read.map_err(|err| TableError::Bucket(format!("reading the end of {key}: {err}")))
+        read.map_err(|err| Unread::Unavailable(format!("reading the end of {key}: {err}")))
     };
+    let corrupt = |err: format::Corrupt| Unread::Corrupt(format!("{key}: {err}"));
     let first = suffix(size.min(FIRST_SUFFIX)).await?;
     let trailer_at = first.len().saturating_sub(format::TRAILER as usize);
     let trailer = first.get(trailer_at..).unwrap_or_default();
-    let len = Table::suffix_len(trailer, size)
-        .map_err(|err| TableError::Corrupt(format!("{key}: {err}")))?;
+    let len = Table::suffix_len(trailer, size).map_err(corrupt)?;
     let bytes = match len <= first.len() as u64 {
         true => first,
         false => suffix(len).await?,
     };
-    Table::decode(&bytes, size).map_err(|err| TableError::Corrupt(format!("{key}: {err}")))
+    Table::decode(&bytes, size).map_err(corrupt)
+}
+
+/// The object at `key`, if any, read no further than one byte past `most`, whatever it is:
+/// refused, as corrupt, if longer (review 501 finding 3157).
+async fn read_bounded(cas: &Cas, key: &str, most: u64) -> Result<Option<Vec<u8>>, Unread> {
+    let range = ByteRange::Bounded(0..most.saturating_add(1));
+    let bytes = match tokio::time::timeout(DEADLINE, cas.bucket.get_range(key, range)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(Error::NotFound)) => return Ok(None),
+        // No byte of an empty object is a range's: its size says it is one.
+        Ok(Err(err)) => match cas.bucket.head(key).await {
+            Ok(meta) if meta.size == 0 => Vec::new(),
+            Err(Error::NotFound) => return Ok(None),
+            _ => return Err(Unread::Unavailable(format!("reading {key}: {err}"))),
+        },
+        Err(_) => {
+            return Err(Unread::Unavailable(format!(
+                "reading {key}: no answer within {DEADLINE:?}"
+            )));
+        }
+    };
+    if bytes.len() as u64 > most {
+        return Err(Unread::Corrupt(format!("{key}: more than {most} bytes")));
+    }
+    Ok(Some(bytes))
 }
 
 /// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says.
@@ -274,7 +310,8 @@ struct Known {
     packs: HashSet<Arc<str>>,
 }
 
-/// Reads the manifests under `prefix` not read yet, concurrently up to [`READS_AT_ONCE`].
+/// Reads the manifests under `prefix` not read yet, concurrently up to [`READS_AT_ONCE`],
+/// each bounded by [`format::MAX_MANIFEST_BYTES`] (review 501 finding 3157).
 async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let listed = bucket_cell::bucket::list(&*cas.bucket, prefix)
         .await
@@ -289,9 +326,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     }
     let reads = futures::stream::iter(new)
         .map(|key| async move {
-            let res = bucket_cell::bucket::get(&*cas.bucket, &key)
-                .await
-                .map_err(|err| format!("reading {key}: {err}"));
+            let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
             (key, res)
         })
         .buffer_unordered(READS_AT_ONCE)
@@ -301,9 +336,9 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     let mut first_err: Option<String> = None;
     for (key, res) in reads {
         match res {
-            Ok(Some(object)) => {
+            Ok(Some(bytes)) => {
                 known.manifests.insert(key.clone());
-                match format::decode_manifest(&object.bytes, &cas.settings.packs()) {
+                match format::decode_manifest(&bytes, &cas.settings.packs()) {
                     Ok(listed) => {
                         for Listed { key, table } in listed {
                             learn(cas, &key, table);
@@ -318,12 +353,17 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                 }
             }
             Ok(None) => {
+                // Deleted since it was listed: what it listed is read as packs are.
                 known.manifests.insert(key);
             }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            Err(Unread::Corrupt(err)) => {
+                known.manifests.insert(key);
+                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                log::error!("cladefsd: CAS: {err}: skipped");
+            }
+            Err(Unread::Unavailable(err)) => {
+                // Not known: read again on the next poll or bootstrap retry.
+                first_err.get_or_insert(err);
             }
         }
     }
@@ -348,7 +388,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if unlisted.is_empty() {
         return Ok(0);
     }
-    let read: Vec<(Arc<str>, Result<Table, TableError>)> = futures::stream::iter(unlisted)
+    let read: Vec<(Arc<str>, Result<Table, Unread>)> = futures::stream::iter(unlisted)
         .map(|(key, size)| async move {
             let table = read_table(cas, &key, size).await;
             (key, table)
@@ -365,16 +405,15 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                 known.packs.insert(key);
                 learned += 1;
             }
-            Err(TableError::Corrupt(err)) => {
+            Err(Unread::Corrupt(err)) => {
                 cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                 log::error!("cladefsd: CAS: {err}: its blobs not found through it");
                 known.packs.insert(key);
             }
-            Err(TableError::Bucket(err)) => {
+            // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
+            Err(Unread::Unavailable(err)) => {
                 log::warn!("cladefsd: CAS: {err}: will retry");
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+                first_err.get_or_insert(err);
             }
         }
     }
@@ -507,17 +546,15 @@ pub(crate) async fn put_action(cas: &Cas, action: &Sha, kept: &ActionResult) -> 
 /// none if what is there is no result (said).
 pub(crate) async fn get_action(cas: &Cas, action: &Sha) -> Result<Option<ActionResult>, Status> {
     let key = cas.settings.action_key(action);
-    let object = match tokio::time::timeout(DEADLINE, cas.bucket.get(&key)).await {
-        Ok(Ok(object)) => object,
-        Ok(Err(Error::NotFound)) => return Ok(None),
-        Ok(Err(err)) => return Err(Status::unavailable(format!("reading {key}: {err}"))),
-        Err(_) => {
-            return Err(Status::unavailable(format!(
-                "reading {key}: no answer within {DEADLINE:?}"
-            )));
+    let decoded = match read_bounded(cas, &key, format::MAX_ACTION_BYTES).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(bytes)) => {
+            ActionResult::decode(&bytes, &cas.settings.packs()).map_err(|err| err.to_string())
         }
+        Err(Unread::Corrupt(why)) => Err(why),
+        Err(Unread::Unavailable(why)) => return Err(Status::unavailable(why)),
     };
-    match ActionResult::decode(&object.bytes, &cas.settings.packs()) {
+    match decoded {
         Ok(kept) => Ok(Some(kept)),
         Err(err) => {
             cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);

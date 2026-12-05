@@ -309,3 +309,47 @@ fn dates_are_civil() {
         assert_eq!(super::date(millis), date, "{millis}");
     }
 }
+
+/// Review 501 finding 3173: a pack's key under the longest prefix `[cas]` takes is one a manifest
+/// and an action's result name, read back as written; one byte longer, refused, as the
+/// configuration refuses its prefix.
+#[test]
+fn keys_of_the_longest_prefix_are_read_back() {
+    let (_, table, _) = pack_of(&blobs());
+    let prefix = format!("{}/", "p".repeat(cladefs_config::CasConfig::MAX_PREFIX - 1));
+    let packs = format!("{prefix}packs/");
+    let key: Arc<str> = format!("{packs}20261204/0123456789abcdef0123456789abcdef.pack").into();
+    assert_eq!(key.len(), MAX_KEY);
+    let listed = vec![Listed { key: Arc::clone(&key), table: table.clone() }];
+    assert_eq!(decode_manifest(&encode_manifest(&listed), &packs), Ok(listed));
+    let (sha, stored) = table.entries[0];
+    let kept = ActionResult {
+        result: Vec::new(),
+        outputs: vec![Output { sha, size: stored.raw_len, at: Some((key, stored)) }],
+    };
+    assert_eq!(ActionResult::decode(&kept.encode(), &packs), Ok(kept));
+    let longer = format!("q{packs}");
+    let key: Arc<str> = format!("{longer}20261204/0123456789abcdef0123456789abcdef.pack").into();
+    let listed = vec![Listed { key, table }];
+    assert!(decode_manifest(&encode_manifest(&listed), &longer).is_err());
+}
+
+/// Review 501 finding 3156: records are scanned a record at a time, at most a table's worth:
+/// what a reader is asked for is one record's at most, however long the file.
+#[test]
+fn scans_read_a_record_at_a_time() {
+    let blobs = blobs();
+    let (pack, table, end) = pack_of(&blobs);
+    let mut largest = 0;
+    let read = |at: u64, len: usize| -> Result<Vec<u8>, ()> {
+        largest = largest.max(len);
+        let start = (at as usize).min(pack.len());
+        Ok(pack[start..(start + len).min(end as usize)].to_vec())
+    };
+    let size = 10u64 << 30;
+    assert_eq!(scan_with(size, read), Ok((table.entries.clone(), end)));
+    let biggest = blobs.iter().map(Vec::len).max().unwrap();
+    assert!(largest <= biggest.max(HEADER as usize), "{largest}");
+    // A reader's error is returned, not taken for a torn record.
+    assert_eq!(scan_with(size, |_, _| Err::<Vec<u8>, _>("failing")), Err("failing"));
+}

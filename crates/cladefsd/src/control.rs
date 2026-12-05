@@ -1126,15 +1126,16 @@ impl Daemon {
             .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
     }
 
-    /// Returns the logical capacity (in bytes) of the existing managed cell `cell`.
+    /// Returns the logical capacity (in bytes) of the existing managed cell `cell`: for
+    /// initialized `Kind::Disk` cells, the persisted `BlockDevice` size rather than the CoW-padded
+    /// `OpenCell` quota (`disk_cell_capacity`, board 15947).
     pub async fn cell_capacity(self: &Arc<Self>, cell: cladefs_core::CellId) -> Result<u64, Errno> {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
         let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
         let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let state = cells::stat(self, cell_dir).await?;
-        Ok(state.info.capacity)
+        cells::logical_capacity(self, cell_dir).await
     }
 
     /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under

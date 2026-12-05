@@ -7,7 +7,8 @@
 //! <id>.pack`), its state:
 //!
 //! - `open`: the pack blobs given are appended to, by the writer task alone ([`write`]): each
-//!   batch of them written, then synced once, before any of their puts answers (group commit).
+//!   batch of them written, then synced once, before any of their puts answers (group commit);
+//!   its name synced as it is made.
 //! - `pack`: closed, its table appended and synced, renamed so: waiting to be uploaded.
 //! - `up`: uploaded; kept as a cache, given back first (oldest first) past `[cas].disk_bytes`,
 //!   or all as the disk governor urges.
@@ -22,16 +23,16 @@
 //! As the daemon starts ([`Store::open`]), an `open` pack a crash left is read up to its first
 //! torn record, cut there, and closed: every blob whose put answered was synced, and is in it.
 
-use super::format::{self, Record, Sha, Stored, Table};
+use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
 use super::{Cas, Settings};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
@@ -47,7 +48,7 @@ pub(crate) enum Kind {
     Cache,
 }
 
-/// Where a pack is in its life.
+/// Where a pack is in its life, as its file's name says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Open,
@@ -66,19 +67,26 @@ fn extension(kind: Kind, state: State) -> &'static str {
     }
 }
 
-/// A pack on the host's disk.
+/// A pack on the host's disk. It holds no descriptor of its file: each read opens it
+/// ([`Pack::open`]), so that the descriptors the CAS holds are its writer's few, however many packs
+/// it keeps (review 501 finding 3168).
 pub(crate) struct Pack {
     pub id: PackId,
     date: String,
     kind: Kind,
     dir: PathBuf,
-    file: host_fs::File,
-    state: Mutex<State>,
+    /// The state its file's name says, changed as it is renamed, under this lock.
+    named: Mutex<State>,
+    /// Whether it is in the bucket: so as its upload answers, its file renamed so after
+    /// ([`Store::uploaded`]).
+    in_bucket: AtomicBool,
     entries: Mutex<Vec<(Sha, Stored)>>,
     /// Its file's length.
     size: AtomicU64,
     /// The bytes of the blobs given it, as admitted ([`Store::admit`]).
     admitted: AtomicU64,
+    /// Whether giving it back failed already, said once.
+    unremoved: AtomicBool,
 }
 
 impl Pack {
@@ -89,7 +97,46 @@ impl Pack {
 
     /// Its file's path now.
     fn path(&self) -> PathBuf {
-        self.dir.join(self.name(*self.state.lock().unwrap()))
+        self.dir.join(self.name(*self.named.lock().unwrap()))
+    }
+
+    /// Renames its file to `to`'s name, if not so already: its name's state changed only once it
+    /// is (review 501 finding 3169), under its lock, so that [`Pack::open`] meets one or the
+    /// other.
+    fn rename(&self, to: State) -> io::Result<()> {
+        let mut named = self.named.lock().unwrap();
+        if *named != to {
+            host_fs::rename(self.dir.join(self.name(*named)), self.dir.join(self.name(to)))?;
+            *named = to;
+        }
+        Ok(())
+    }
+
+    /// Its file, opened (to write too, if `write`), bypassing the host's page cache; renamed as it
+    /// was opened, opened again by its new name.
+    fn open(&self, write: bool) -> io::Result<host_fs::File> {
+        let mut tries = 0;
+        loop {
+            let path = self.path();
+            match host_fs::OpenOptions::new().read(true).write(write).open(&path) {
+                Ok(file) => {
+                    direct::bypass(&file, &path)?;
+                    return Ok(file);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound && tries < 3 => {
+                    if self.path() == path {
+                        return Err(err);
+                    }
+                    tries += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// What it is of.
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
     }
 
     /// Its key in the bucket.
@@ -99,12 +146,14 @@ impl Pack {
 
     /// Its key in the bucket, if it is there.
     pub(crate) fn uploaded_key(&self, settings: &Settings) -> Option<Arc<str>> {
-        (*self.state.lock().unwrap() == State::Uploaded).then(|| self.key(settings).into())
+        self.in_bucket.load(Ordering::Acquire).then(|| self.key(settings).into())
     }
 
     /// Whether it is closed and not yet uploaded.
     pub(crate) fn waits_for_upload(&self) -> bool {
-        self.kind == Kind::Own && *self.state.lock().unwrap() == State::Sealed
+        self.kind == Kind::Own
+            && !self.in_bucket.load(Ordering::Acquire)
+            && *self.named.lock().unwrap() == State::Sealed
     }
 
     /// Its blobs, as its table says.
@@ -122,11 +171,9 @@ impl Pack {
         self.size.load(Ordering::Relaxed)
     }
 
-    /// Its file's bytes, whole: what is uploaded.
-    pub(crate) fn bytes(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; usize::try_from(self.size()).map_err(io::Error::other)?];
-        direct::read_at(&self.file, &mut bytes, 0)?;
-        Ok(bytes)
+    /// The bytes of the blobs given it.
+    pub(crate) fn admitted(&self) -> u64 {
+        self.admitted.load(Ordering::Relaxed)
     }
 }
 
@@ -144,19 +191,23 @@ struct Packs {
     by_id: HashMap<PackId, Arc<Pack>>,
     /// Those that may be given back, oldest first: uploaded, or caches closed.
     evictable: VecDeque<PackId>,
-    /// What all of them take.
+    /// What all of them take, those being given back among them until their files are gone.
     bytes: u64,
     /// What the blobs given and not yet uploaded take, as admitted.
     dirty: u64,
+    /// Those uploaded whose files' renaming failed, to rename again ([`Store::rename_uploaded`]).
+    misnamed: Vec<Arc<Pack>>,
 }
 
 impl Store {
     /// The packs in `dir`, on `disk`, made if it isn't there: an open one a crash left closed,
-    /// a cache's open one dropped. Those kept, the oldest first.
+    /// a cache's open one dropped. Those kept, the oldest first. Refused, the directory untouched,
+    /// if two files hold packs of one ID (review 501 finding 3170): which is the pack is the
+    /// operator's to say.
     pub(crate) fn open(
         dir: &Path,
         disk: Arc<HostDisk>,
-        settings: &Settings,
+        most: u64,
     ) -> io::Result<(Self, Vec<Arc<Pack>>)> {
         host_fs::create_dir_all_durably(dir)?;
         let mut names: Vec<String> = Vec::new();
@@ -169,17 +220,33 @@ impl Store {
             }
         }
         names.sort();
-        let store =
-            Self { dir: dir.to_owned(), disk, most: settings.disk_bytes, packs: Mutex::default() };
-        let mut kept = Vec::new();
+        let mut found: Vec<(String, PackId)> = Vec::with_capacity(names.len());
+        let mut seen: HashMap<PackId, String> = HashMap::new();
         for name in names {
-            let Some((date, id, ext)) = parse_name(&name) else {
+            let Some((_, id, _)) = parse_name(&name) else {
                 log::warn!(
                     "cladefsd: CAS: {}: not a pack's file: left as it is",
                     dir.join(&name).display()
                 );
                 continue;
             };
+            if let Some(other) = seen.insert(id, name.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: pack {id:032x} is in {other} and {name} both: neither touched; \
+                         remove the one that is not it",
+                        dir.display()
+                    ),
+                ));
+            }
+            found.push((name, id));
+        }
+        let store = Self { dir: dir.to_owned(), disk, most, packs: Mutex::default() };
+        let mut kept = Vec::new();
+        for (name, _) in found {
+            // Parsed above.
+            let Some((date, id, ext)) = parse_name(&name) else { continue };
             if let Some(pack) = store.recover(&name, date, id, ext)? {
                 kept.push(pack);
             }
@@ -208,23 +275,24 @@ impl Store {
                 return Ok(None);
             }
         };
-        let file = host_fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        direct::bypass(&file, &path)?;
-        let size = file.metadata()?.len();
         let pack = Pack {
             id,
             date: date.to_owned(),
             kind,
             dir: self.dir.clone(),
-            file,
-            state: Mutex::new(state),
+            named: Mutex::new(state),
+            in_bucket: AtomicBool::new(state == State::Uploaded),
             entries: Mutex::default(),
-            size: AtomicU64::new(size),
+            size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
+            unremoved: AtomicBool::new(false),
         };
+        let file = pack.open(true)?;
+        let size = file.metadata()?.len();
+        pack.size.store(size, Ordering::Relaxed);
         let table = match state {
             State::Open => None,
-            _ => match read_table(&pack.file, size) {
+            _ => match read_table(&file, size) {
                 Ok(table) => Some(table),
                 Err(err) if kind == Kind::Own && state == State::Sealed => {
                     log::error!(
@@ -235,6 +303,7 @@ impl Store {
                 }
                 Err(err) => {
                     log::warn!("cladefsd: CAS: {}: {err}: dropped, a cache's", path.display());
+                    drop(file);
                     host_fs::remove_file(&path)?;
                     return Ok(None);
                 }
@@ -243,24 +312,27 @@ impl Store {
         let table = match table {
             Some(table) => table,
             None => {
-                // Its records, up to the first torn one: closed anew there.
-                let bytes = pack.bytes()?;
-                let (entries, end) = format::scan(&bytes);
+                // Its records, up to the first torn one, read a record at a time: closed anew
+                // there.
+                let (entries, end) = format::scan_with(size, |at, len| {
+                    let len = len.min(usize::try_from(size.saturating_sub(at)).unwrap_or(len));
+                    let mut bytes = vec![0; len];
+                    direct::read_at(&file, &mut bytes, at)?;
+                    Ok::<_, io::Error>(bytes)
+                })?;
                 if entries.is_empty() {
                     log::info!("cladefsd: CAS: {}: no blobs: dropped", path.display());
+                    drop(file);
                     host_fs::remove_file(&path)?;
                     return Ok(None);
                 }
                 let table = Table { entries };
-                pack.file.set_len(end)?;
+                file.set_len(end)?;
                 let tail = table.encode(end);
-                direct::write_at(&pack.file, &mut direct::Tail::default(), &tail, end)?;
-                pack.file.sync_data()?;
+                direct::write_at(&file, &mut direct::Tail::default(), &tail, end)?;
+                file.sync_data()?;
                 pack.size.store(end.saturating_add(tail.len() as u64), Ordering::Relaxed);
-                if state == State::Open {
-                    *pack.state.lock().unwrap() = State::Sealed;
-                    host_fs::rename(&path, pack.path())?;
-                }
+                pack.rename(State::Sealed)?;
                 log::info!(
                     "cladefsd: CAS: {}: closed, {} blobs, as a crash left it",
                     path.display(),
@@ -269,6 +341,7 @@ impl Store {
                 table
             }
         };
+        drop(file);
         let raw: u64 = table.entries.iter().map(|(_, stored)| stored.raw_len).sum();
         pack.admitted.store(raw, Ordering::Relaxed);
         *pack.entries.lock().unwrap() = table.entries;
@@ -299,6 +372,21 @@ impl Store {
         self.packs.lock().unwrap().dirty
     }
 
+    /// Whether it holds the pack `id`: none given back, or being given back.
+    pub(crate) fn holds(&self, id: PackId) -> bool {
+        self.packs.lock().unwrap().by_id.contains_key(&id)
+    }
+
+    /// The blobs of its packs of blobs given this host not yet in the bucket: those found through
+    /// it alone.
+    pub(crate) fn dirty_entries(&self) -> Vec<(Sha, Stored)> {
+        let packs: Vec<Arc<Pack>> = self.packs.lock().unwrap().by_id.values().cloned().collect();
+        let dirty = packs
+            .iter()
+            .filter(|pack| pack.kind == Kind::Own && !pack.in_bucket.load(Ordering::Acquire));
+        dirty.flat_map(|pack| pack.entries()).collect()
+    }
+
     /// Admits `bytes` of blobs given: RESOURCE_EXHAUSTED while those not yet uploaded take
     /// `[cas].disk_bytes`, the bucket behind.
     pub(crate) fn admit(&self, bytes: u64) -> Result<(), Status> {
@@ -320,86 +408,108 @@ impl Store {
         packs.dirty = packs.dirty.saturating_sub(bytes);
     }
 
-    /// A new pack of `kind`, open, empty.
-    fn make(&self, kind: Kind) -> io::Result<Arc<Pack>> {
+    /// A new pack of `kind`, open, empty, and its file, for its writer alone. Its name made
+    /// durable at once if its blobs are given this host (review 501 finding 3147): its first
+    /// blobs' puts answer once synced in it, and the file a crash leaves is found by its name.
+    fn make(&self, kind: Kind) -> io::Result<(Arc<Pack>, host_fs::File)> {
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
-        let id: PackId = rand::random();
-        let date = format::date(millis);
-        let path = self.dir.join(format!("{date}-{id:032x}.{}", extension(kind, State::Open)));
-        let file =
-            host_fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-        direct::bypass(&file, &path)?;
         let pack = Arc::new(Pack {
-            id,
-            date,
+            id: rand::random(),
+            date: format::date(millis),
             kind,
             dir: self.dir.clone(),
-            file,
-            state: Mutex::new(State::Open),
+            named: Mutex::new(State::Open),
+            in_bucket: AtomicBool::new(false),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
+            unremoved: AtomicBool::new(false),
         });
-        self.packs.lock().unwrap().by_id.insert(id, Arc::clone(&pack));
-        Ok(pack)
-    }
-
-    /// `pack` grew by `bytes` of its file, `admitted` of them blobs given.
-    fn grew(&self, pack: &Pack, bytes: u64, admitted: u64) {
-        pack.size.fetch_add(bytes, Ordering::Relaxed);
-        pack.admitted.fetch_add(admitted, Ordering::Relaxed);
-        let mut packs = self.packs.lock().unwrap();
-        packs.bytes = packs.bytes.saturating_add(bytes);
-    }
-
-    /// Closes `pack`, whose records end at `end`: its table appended, synced if its blobs are
-    /// given this host, and its file renamed so.
-    fn seal(&self, pack: &Pack, tail: &mut direct::Tail, end: u64) -> io::Result<()> {
-        let table = pack.table().encode(end);
-        direct::write_at(&pack.file, tail, &table, end)?;
-        if pack.kind == Kind::Own {
-            pack.file.sync_data()?;
+        let path = pack.path();
+        let file =
+            host_fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        let made = direct::bypass(&file, &path).and_then(|()| match kind {
+            Kind::Own => host_fs::sync_dir(&self.dir),
+            Kind::Cache => Ok(()),
+        });
+        if let Err(err) = made {
+            drop(file);
+            if let Err(removing) = host_fs::remove_file(&path) {
+                log::warn!("cladefsd: CAS: removing {}: {removing}", path.display());
+            }
+            return Err(err);
         }
-        let from = pack.path();
-        *pack.state.lock().unwrap() = State::Sealed;
-        host_fs::rename(&from, pack.path())?;
+        self.packs.lock().unwrap().by_id.insert(pack.id, Arc::clone(&pack));
+        Ok((pack, file))
+    }
+
+    /// `pack`'s file is `size` bytes long now.
+    fn resized(&self, pack: &Pack, size: u64) {
+        let was = pack.size.swap(size, Ordering::Relaxed);
+        let mut packs = self.packs.lock().unwrap();
+        packs.bytes = packs.bytes.saturating_sub(was).saturating_add(size);
+    }
+
+    /// Closes `pack`, whose records end at `end`, writing `file`: what a failed write left past
+    /// them cut, its table appended, synced if its blobs are given this host, its file renamed so
+    /// and that made durable. Tried again after a failure, it goes on from where it failed.
+    fn seal(
+        &self,
+        pack: &Pack,
+        file: &host_fs::File,
+        tail: &mut direct::Tail,
+        end: u64,
+    ) -> io::Result<()> {
+        if *pack.named.lock().unwrap() == State::Open {
+            file.set_len(end)?;
+            self.resized(pack, end);
+            let table = pack.table().encode(end);
+            direct::write_at(file, tail, &table, end)?;
+            if pack.kind == Kind::Own {
+                file.sync_data()?;
+            }
+            self.resized(pack, end.saturating_add(table.len() as u64));
+            pack.rename(State::Sealed)?;
+            if pack.kind == Kind::Cache {
+                self.packs.lock().unwrap().evictable.push_back(pack.id);
+            }
+        }
         if pack.kind == Kind::Own {
             host_fs::sync_dir(&self.dir)?;
-        }
-        self.grew(pack, table.len() as u64, 0);
-        if pack.kind == Kind::Cache {
-            self.packs.lock().unwrap().evictable.push_back(pack.id);
         }
         Ok(())
     }
 
-    /// A pack of its own of `record`, a large blob's, `admitted` bytes of it: written, closed and
-    /// synced, waiting to be uploaded.
-    pub(crate) fn standalone(
-        &self,
-        record: &Record,
-        admitted: u64,
-        _settings: &Settings,
-    ) -> io::Result<Arc<Pack>> {
-        let pack = self.make(Kind::Own)?;
+    /// A pack of blobs given this host of `records`, `admitted` bytes of them: written, closed and
+    /// synced, waiting to be uploaded. A large blob's, or the blobs of a pack that could not be
+    /// uploaded as it was ([`super::upload`]).
+    pub(crate) fn pack_of(&self, records: &[Record], admitted: u64) -> io::Result<Arc<Pack>> {
+        let (pack, file) = self.make(Kind::Own)?;
         let written = (|| {
-            let bytes = record.encode();
+            let mut bytes = Vec::new();
+            let mut entries = Vec::with_capacity(records.len());
+            for record in records {
+                entries.push((record.sha, record.stored_at(bytes.len() as u64)));
+                bytes.extend_from_slice(&record.encode());
+            }
             let mut tail = direct::Tail::default();
-            direct::write_at(&pack.file, &mut tail, &bytes, 0)?;
-            pack.entries.lock().unwrap().push((record.sha, record.stored_at(0)));
-            self.grew(&pack, bytes.len() as u64, admitted);
-            self.seal(&pack, &mut tail, bytes.len() as u64)
+            direct::write_at(&file, &mut tail, &bytes, 0)?;
+            *pack.entries.lock().unwrap() = entries;
+            pack.admitted.store(admitted, Ordering::Relaxed);
+            self.resized(&pack, bytes.len() as u64);
+            self.seal(&pack, &file, &mut tail, bytes.len() as u64)
         })();
         if let Err(err) = written {
+            drop(file);
             self.drop_pack(&pack);
             return Err(err);
         }
         Ok(pack)
     }
 
-    /// Forgets `pack`, which failed as it was made, and removes its file.
+    /// Forgets `pack`, which failed as it was made or holds nothing, and removes its file.
     fn drop_pack(&self, pack: &Pack) {
         let mut packs = self.packs.lock().unwrap();
         packs.by_id.remove(&pack.id);
@@ -411,16 +521,63 @@ impl Store {
         }
     }
 
-    /// `pack` is in the bucket: renamed so, what it was admitted for given back, and kept as a
-    /// cache, given back first.
-    pub(crate) fn uploaded(&self, pack: &Pack) -> io::Result<()> {
-        let from = pack.path();
-        *pack.state.lock().unwrap() = State::Uploaded;
-        host_fs::rename(&from, pack.path())?;
+    /// Takes `bytes` of blobs given as admitted, whatever is: those of a pack made again of
+    /// another's ([`Store::discard`]), which gave back at least as many.
+    pub(crate) fn readmit(&self, bytes: u64) {
         let mut packs = self.packs.lock().unwrap();
-        packs.dirty = packs.dirty.saturating_sub(pack.admitted.load(Ordering::Relaxed));
-        packs.evictable.push_back(pack.id);
-        Ok(())
+        packs.dirty = packs.dirty.saturating_add(bytes);
+    }
+
+    /// Forgets `pack`, of blobs given this host and never uploaded, as made again of its blobs
+    /// that were whole, or as none: what it was admitted for given back, its file removed as
+    /// one given back is ([`Store::remove`]).
+    pub(crate) fn discard(&self, pack: &Arc<Pack>) {
+        {
+            let mut packs = self.packs.lock().unwrap();
+            if packs.by_id.remove(&pack.id).is_none() {
+                return;
+            }
+            packs.dirty = packs.dirty.saturating_sub(pack.admitted());
+        }
+        self.remove(vec![Arc::clone(pack)]);
+    }
+
+    /// `pack` is in the bucket: what it was admitted for given back, kept as a cache, given back
+    /// first, whatever becomes of its file's renaming (review 501 finding 3169); then renamed so.
+    /// A renaming that fails is tried again ([`Store::rename_uploaded`]): the file named so is
+    /// uploaded again, as the same object, if the daemon starts again first.
+    pub(crate) fn uploaded(&self, pack: &Arc<Pack>) -> io::Result<()> {
+        if pack.in_bucket.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        {
+            let mut packs = self.packs.lock().unwrap();
+            packs.dirty = packs.dirty.saturating_sub(pack.admitted());
+            if packs.by_id.contains_key(&pack.id) {
+                packs.evictable.push_back(pack.id);
+            }
+        }
+        pack.rename(State::Uploaded).inspect_err(|_| {
+            self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
+        })
+    }
+
+    /// Renames again the files of packs uploaded whose renaming failed: whether any is left.
+    pub(crate) fn rename_uploaded(&self) -> bool {
+        let misnamed = std::mem::take(&mut self.packs.lock().unwrap().misnamed);
+        if misnamed.is_empty() {
+            return false;
+        }
+        let mut left = Vec::new();
+        for pack in misnamed {
+            if let Err(err) = pack.rename(State::Uploaded) {
+                log::warn!("cladefsd: CAS: renaming {} uploaded: {err}", pack.path().display());
+                left.push(pack);
+            }
+        }
+        let mut packs = self.packs.lock().unwrap();
+        packs.misnamed.extend(left);
+        !packs.misnamed.is_empty()
     }
 
     /// The stored bytes of blob `sha` in pack `id` at `stored`, unpacked and checked: none if the
@@ -436,32 +593,77 @@ impl Store {
         };
         let len = usize::try_from(stored.len).map_err(io::Error::other)?;
         let unpacked = local_cell::upload::blocking(|| {
-            direct::read_at_with(&pack.file, stored.offset, len, |bytes| stored.unpack(sha, bytes))
+            let file = match pack.open(false) {
+                Ok(file) => file,
+                // Given back since.
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !self.holds(id) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            direct::read_at_with(&file, stored.offset, len, |bytes| stored.unpack(sha, bytes))
+                .map(Some)
         })?;
-        unpacked.map(Some).map_err(io::Error::other)
+        unpacked.map(|blob| blob.map_err(io::Error::other)).transpose()
     }
 
-    /// Gives back packs that may be, oldest first, until all take `most` at most: the blobs of
-    /// each given back.
-    pub(crate) fn evict_to(&self, most: u64) -> Vec<(PackId, Vec<Sha>)> {
-        let mut evicted = Vec::new();
+    /// `pack`'s file's bytes, whole: what is uploaded.
+    pub(crate) fn bytes_of(&self, pack: &Pack) -> io::Result<Vec<u8>> {
+        let size = pack.size();
+        if size > format::MAX_PACK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} bytes, past the largest pack", size),
+            ));
+        }
+        let mut bytes = vec![0; usize::try_from(size).map_err(io::Error::other)?];
+        direct::read_at(&pack.open(false)?, &mut bytes, 0)?;
+        Ok(bytes)
+    }
+
+    /// Packs to give back, oldest first, until all take `most` at most: out of the store, so that
+    /// nothing reads them or is placed in them, but counted until their files are gone
+    /// ([`Store::remove`], review 501 finding 3177).
+    pub(crate) fn select(&self, most: u64) -> Vec<Arc<Pack>> {
         let mut packs = self.packs.lock().unwrap();
-        while packs.bytes > most {
+        let mut freed = 0u64;
+        let mut chosen = Vec::new();
+        while packs.bytes.saturating_sub(freed) > most {
             let Some(id) = packs.evictable.pop_front() else { break };
             let Some(pack) = packs.by_id.remove(&id) else { continue };
-            packs.bytes = packs.bytes.saturating_sub(pack.size());
-            let path = pack.path();
-            if let Err(err) = host_fs::remove_file(&path) {
-                log::warn!("cladefsd: CAS: giving back {}: {err}", path.display());
-            }
-            evicted.push((id, pack.entries().into_iter().map(|(sha, _)| sha).collect()));
+            freed = freed.saturating_add(pack.size());
+            chosen.push(pack);
         }
-        evicted
+        chosen
     }
 
-    /// Gives back what takes more than `[cas].disk_bytes`.
-    pub(crate) fn evict(&self) -> Vec<(PackId, Vec<Sha>)> {
-        self.evict_to(self.most)
+    /// Removes the files of `chosen` ([`Store::select`]'s), with no lock held: each counted no
+    /// more once its file is gone; one whose removal failed put back, given back first, to be
+    /// tried again as the next eviction goes.
+    pub(crate) fn remove(&self, chosen: Vec<Arc<Pack>>) {
+        for pack in chosen {
+            let path = pack.path();
+            match host_fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    log::warn!("cladefsd: CAS: giving back {}: gone already", path.display());
+                }
+                Err(err) => {
+                    if !pack.unremoved.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "cladefsd: CAS: giving back {}: {err}: kept, counted, and tried again",
+                            path.display()
+                        );
+                    }
+                    let mut packs = self.packs.lock().unwrap();
+                    packs.evictable.push_front(pack.id);
+                    packs.by_id.insert(pack.id, pack);
+                    continue;
+                }
+            }
+            let mut packs = self.packs.lock().unwrap();
+            packs.bytes = packs.bytes.saturating_sub(pack.size());
+        }
     }
 }
 
@@ -499,8 +701,9 @@ enum Command {
     Append(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>),
     /// Append a blob read from elsewhere, as a cache.
     Cache(Record, oneshot::Sender<io::Result<(PackId, Stored)>>),
-    /// Close the open pack, if it holds anything, sending it to be uploaded before it answers.
-    Seal(oneshot::Sender<()>),
+    /// Close the open pack, and every one that failed to close before, sending each to be
+    /// uploaded before it answers: an error if one still fails to.
+    Seal(oneshot::Sender<io::Result<()>>),
 }
 
 /// What asks the writer task.
@@ -534,19 +737,19 @@ impl Writer {
         answered.await.map_err(|_| gone())?
     }
 
-    /// Closes the open pack, which is sent to be uploaded before this returns.
-    pub(crate) async fn seal(&self) {
+    /// Closes the open pack, and those that failed to close before, each sent to be uploaded
+    /// before this returns: the error of one that fails to close still (review 501 finding 3149).
+    pub(crate) async fn seal(&self) -> io::Result<()> {
         let (answer, answered) = oneshot::channel();
-        if self.0.send(Command::Seal(answer)).is_ok() {
-            // The writer gone, the daemon is: nothing is left to close.
-            let _ = answered.await;
-        }
+        self.0.send(Command::Seal(answer)).map_err(|_| gone())?;
+        answered.await.map_err(|_| gone())?
     }
 }
 
-/// A pack the writer appends to.
+/// A pack the writer appends to, and its file.
 struct Open {
     pack: Arc<Pack>,
+    file: host_fs::File,
     tail: direct::Tail,
     /// Where its records end.
     end: u64,
@@ -554,26 +757,73 @@ struct Open {
     since: Instant,
 }
 
-/// The most bytes of blobs given one batch of appends writes.
+impl Open {
+    /// How many more records it holds.
+    fn room(open: &Option<Self>) -> usize {
+        let held = open.as_ref().map_or(0, |open| open.pack.entries.lock().unwrap().len());
+        usize::try_from(MAX_ENTRIES).unwrap_or(usize::MAX).saturating_sub(held)
+    }
+}
+
+/// What the writer task holds: its open packs, its own and its cache's, and those of its own that
+/// failed to close, tried again every [`RETRY`].
+struct Packing {
+    own: Option<Open>,
+    cache: Option<Open>,
+    unsealed: Vec<Open>,
+    retry: Option<Instant>,
+}
+
+impl Packing {
+    /// The open pack of `kind`, if any.
+    fn slot(&mut self, kind: Kind) -> &mut Option<Open> {
+        match kind {
+            Kind::Own => &mut self.own,
+            Kind::Cache => &mut self.cache,
+        }
+    }
+}
+
+/// How long after a pack failed to close it is tried again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The most bytes of blobs given, as their records, one batch of appends writes.
 const BATCH_BYTES: usize = 16 << 20;
 
+/// The bytes of `records` in a pack.
+fn encoded(records: &[Record]) -> usize {
+    records.iter().map(|record| record.stored.len().saturating_add(format::HEADER as usize)).sum()
+}
+
 /// The writer task of `cas`: appends what `writing` asks to its open packs, its own and its
-/// cache's, and closes each at `[cas].pack_bytes`, and its own `[cas].flush_ms` after its first
-/// blob.
+/// cache's, and closes each at `[cas].pack_bytes` or [`MAX_ENTRIES`] records, and its own
+/// `[cas].flush_ms` after its first blob.
 pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
-    let mut own: Option<Open> = None;
-    let mut cache: Option<Open> = None;
+    let mut packing = Packing { own: None, cache: None, unsealed: Vec::new(), retry: None };
     let mut waiting: VecDeque<Command> = VecDeque::new();
     loop {
         let command = match waiting.pop_front() {
             Some(command) => command,
             None => {
-                let due = own.as_ref().map(|open| open.since + cas.settings.flush);
+                let due = packing
+                    .own
+                    .as_ref()
+                    .and_then(|open| open.since.checked_add(cas.settings.flush));
+                let due = [due, packing.retry].into_iter().flatten().min();
                 let received = match due {
                     Some(due) => tokio::select! {
                         received = asked.recv() => received,
                         () = tokio::time::sleep_until(due.into()) => {
-                            seal(&cas, &mut own);
+                            if packing.retry.is_some_and(|retry| retry <= Instant::now()) {
+                                // Said as it failed; tried again on the next.
+                                let _ = retry_unsealed(&cas, &mut packing);
+                            }
+                            let flush = cas.settings.flush;
+                            if packing.own.as_ref().is_some_and(|open| {
+                                open.since.checked_add(flush).is_some_and(|due| due <= Instant::now())
+                            }) {
+                                seal(&cas, &mut packing, Kind::Own);
+                            }
                             continue;
                         }
                     },
@@ -582,7 +832,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 // Every writer gone, the CAS is: what is open is closed, and recovered as the
                 // daemon starts again if not.
                 let Some(command) = received else {
-                    seal(&cas, &mut own);
+                    seal(&cas, &mut packing, Kind::Own);
                     return;
                 };
                 command
@@ -590,13 +840,12 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
         };
         match command {
             Command::Append(records, answer) => {
+                let mut bytes = encoded(&records);
                 let mut batch = vec![(records, answer)];
-                let mut bytes: usize = batch[0].0.iter().map(|r| r.stored.len()).sum();
                 while bytes < BATCH_BYTES {
                     match asked.try_recv() {
                         Ok(Command::Append(records, answer)) => {
-                            bytes +=
-                                records.iter().map(|record| record.stored.len()).sum::<usize>();
+                            bytes = bytes.saturating_add(encoded(&records));
                             batch.push((records, answer));
                         }
                         Ok(other) => {
@@ -606,87 +855,110 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                         Err(_) => break,
                     }
                 }
-                append_own(&cas, &mut own, batch);
+                append_own(&cas, &mut packing, batch);
             }
             Command::Cache(record, answer) => {
-                let placed = append(&cas, &mut cache, Kind::Cache, vec![record]);
+                let placed = append(&cas, &mut packing, Kind::Cache, &[record]);
                 drop(answer.send(placed.map(|mut placed| placed.remove(0))));
-                if cache.as_ref().is_some_and(|open| open.end >= cas.settings.pack_bytes) {
-                    seal(&cas, &mut cache);
-                }
             }
             Command::Seal(answer) => {
-                seal(&cas, &mut own);
+                let retried = retry_unsealed(&cas, &mut packing);
+                seal(&cas, &mut packing, Kind::Own);
+                let sealed = match packing.unsealed.first() {
+                    None => Ok(()),
+                    Some(open) => retried.and(Err(io::Error::other(format!(
+                        "closing {}: failed, tried again every {RETRY:?}",
+                        open.pack.path().display()
+                    )))),
+                };
                 // Its asker gone, nothing waits for the answer.
-                let _ = answer.send(());
+                let _ = answer.send(sealed);
             }
         }
-        let evicted = cas.store.evict();
-        cas.forget_local(&evicted);
+        cas.evict_soon(cas.settings.disk_bytes);
     }
 }
 
-/// Appends the blobs of `batch`, each answered where it is once all are synced.
+/// Appends the blobs of `batch`, each asker's answered where its are once they are synced: as
+/// many askers' at once as the open pack has room for, a pack holding [`MAX_ENTRIES`] at most
+/// (review 501 finding 3172).
 fn append_own(
     cas: &Arc<Cas>,
-    own: &mut Option<Open>,
+    packing: &mut Packing,
     batch: Vec<(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>)>,
 ) {
-    let counts: Vec<usize> = batch.iter().map(|(records, _)| records.len()).collect();
-    let (records, answers): (Vec<Vec<Record>>, Vec<_>) = batch.into_iter().unzip();
-    let placed = append(cas, own, Kind::Own, records.into_iter().flatten().collect());
-    match placed {
-        Ok(placed) => {
-            let mut placed = placed.into_iter();
-            for (count, answer) in counts.into_iter().zip(answers) {
-                drop(answer.send(Ok(placed.by_ref().take(count).collect())));
+    let mut batch = batch.into_iter().peekable();
+    while batch.peek().is_some() {
+        let room = Open::room(&packing.own);
+        let mut records = Vec::new();
+        let mut answers = Vec::new();
+        while let Some((next, _)) = batch.peek() {
+            if !answers.is_empty() && records.len().saturating_add(next.len()) > room {
+                break;
+            }
+            let Some((next, answer)) = batch.next() else { break };
+            answers.push((next.len(), answer));
+            records.extend(next);
+        }
+        match append(cas, packing, Kind::Own, &records) {
+            Ok(placed) => {
+                let mut placed = placed.into_iter();
+                for (count, answer) in answers {
+                    drop(answer.send(Ok(placed.by_ref().take(count).collect())));
+                }
+            }
+            Err(err) => {
+                for (_, answer) in answers {
+                    drop(answer.send(Err(io::Error::new(err.kind(), err.to_string()))));
+                }
             }
         }
-        Err(err) => {
-            for answer in answers {
-                drop(answer.send(Err(io::Error::new(err.kind(), err.to_string()))));
-            }
-        }
-    }
-    if own.as_ref().is_some_and(|open| open.end >= cas.settings.pack_bytes) {
-        seal(cas, own);
     }
 }
 
-/// Appends `records` to `open`, a pack of `kind` (made if there is none), in one write, synced if
-/// its blobs are given: where each is. Failing, the pack is closed at its last record that was
-/// whole, so that every blob whose put answered goes to the bucket.
+/// Appends `records` to the open pack of `kind` (a new one made if there is none, or the one open
+/// has no room for them), in one write, synced if its blobs are given: where each is. Failing, the
+/// pack is closed at its last record that was whole, so that every blob whose put answered goes to
+/// the bucket. A pack is closed once it reaches `[cas].pack_bytes`.
 fn append(
     cas: &Arc<Cas>,
-    open: &mut Option<Open>,
+    packing: &mut Packing,
     kind: Kind,
-    records: Vec<Record>,
+    records: &[Record],
 ) -> io::Result<Vec<(PackId, Stored)>> {
+    if records.len() as u64 > MAX_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} blobs at once, past a pack's {MAX_ENTRIES}", records.len()),
+        ));
+    }
+    if Open::room(packing.slot(kind)) < records.len() {
+        seal(cas, packing, kind);
+    }
     let store = &cas.store;
-    let current = match open.take() {
+    let mut current = match packing.slot(kind).take() {
         Some(current) => current,
         None => {
-            let pack = local_cell::upload::blocking(|| store.make(kind))?;
-            Open { pack, tail: direct::Tail::default(), end: 0, since: Instant::now() }
+            let (pack, file) = local_cell::upload::blocking(|| store.make(kind))?;
+            Open { pack, file, tail: direct::Tail::default(), end: 0, since: Instant::now() }
         }
     };
-    let mut current = current;
     if current.end == 0 {
         current.since = Instant::now();
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(encoded(records));
     let mut placed = Vec::with_capacity(records.len());
     let mut admitted = 0u64;
-    for record in &records {
+    for record in records {
         let at = current.end.saturating_add(bytes.len() as u64);
         placed.push((record.sha, record.stored_at(at)));
         admitted = admitted.saturating_add(record.raw_len);
         bytes.extend_from_slice(&record.encode());
     }
     let written = local_cell::upload::blocking(|| {
-        direct::write_at(&current.pack.file, &mut current.tail, &bytes, current.end)?;
+        direct::write_at(&current.file, &mut current.tail, &bytes, current.end)?;
         if kind == Kind::Own {
-            current.pack.file.sync_data()?;
+            current.file.sync_data()?;
         }
         Ok::<_, io::Error>(())
     });
@@ -695,40 +967,85 @@ fn append(
             "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",
             current.pack.path().display()
         );
-        let mut failed = Some(current);
-        seal(cas, &mut failed);
+        *packing.slot(kind) = Some(current);
+        seal(cas, packing, kind);
         return Err(err);
     }
-    store.grew(&current.pack, bytes.len() as u64, if kind == Kind::Own { admitted } else { 0 });
+    store.resized(&current.pack, current.end.saturating_add(bytes.len() as u64));
+    if kind == Kind::Own {
+        current.pack.admitted.fetch_add(admitted, Ordering::Relaxed);
+    }
     current.end = current.end.saturating_add(bytes.len() as u64);
     current.pack.entries.lock().unwrap().extend(placed.iter().copied());
     let id = current.pack.id;
-    *open = Some(current);
+    let full = current.end >= cas.settings.pack_bytes;
+    *packing.slot(kind) = Some(current);
+    if full {
+        seal(cas, packing, kind);
+    }
     Ok(placed.into_iter().map(|(_, stored)| (id, stored)).collect())
 }
 
-/// Closes `open`, if it holds anything, and sends it to be uploaded if its blobs are given this
-/// host. Failing, it is left open on the host's disk, its blobs read from there, and closed and
-/// uploaded as the daemon starts again.
-fn seal(cas: &Arc<Cas>, open: &mut Option<Open>) {
-    let Some(mut current) = open.take() else { return };
+/// Closes the open pack of `kind`, if it holds anything, and sends it to be uploaded if its blobs
+/// are given this host. One of its own failing is kept, its blobs read from its file still, and
+/// tried again every [`RETRY`] and on each flush, which fails meanwhile (review 501 finding
+/// 3149); a cache's is dropped.
+fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
+    let Some(current) = packing.slot(kind).take() else { return };
+    if let Err((current, err)) = close(cas, current) {
+        log::error!(
+            "cladefsd: CAS: closing {}: {err}: tried again every {RETRY:?}",
+            current.pack.path().display()
+        );
+        packing.unsealed.push(current);
+        packing.retry = Some(Instant::now() + RETRY);
+    }
+}
+
+/// Closes again the packs that failed to close: the first error of one that fails again.
+fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
+    let mut failed = None;
+    for current in std::mem::take(&mut packing.unsealed) {
+        if let Err((current, err)) = close(cas, current) {
+            failed.get_or_insert(err);
+            packing.unsealed.push(current);
+        }
+    }
+    packing.retry = (!packing.unsealed.is_empty()).then(|| Instant::now() + RETRY);
+    failed.map_or(Ok(()), Err)
+}
+
+/// Closes `current`: dropped if it holds nothing, or a cache's that fails to close; sent to be
+/// uploaded once closed if its blobs are given this host. Given back if one of those fails.
+fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Open, io::Error)> {
+    let store = &cas.store;
     if current.end == 0 && current.pack.entries.lock().unwrap().is_empty() {
-        // Nothing appended: its file goes.
-        cas.store.drop_pack(&current.pack);
-        return;
+        let Open { pack, file, .. } = current;
+        drop(file);
+        local_cell::upload::blocking(|| store.drop_pack(&pack));
+        return Ok(());
     }
     let sealed = local_cell::upload::blocking(|| {
-        // What a failed append left past its last whole record is cut first.
-        current.pack.file.set_len(current.end)?;
-        cas.store.seal(&current.pack, &mut current.tail, current.end)
+        store.seal(&current.pack, &current.file, &mut current.tail, current.end)
     });
-    match sealed {
-        Ok(()) if current.pack.kind == Kind::Own => cas.uploads.sealed(current.pack),
-        Ok(()) => {}
-        Err(err) => log::error!(
-            "cladefsd: CAS: closing {}: {err}: left as it is, to close as the daemon starts again",
-            current.pack.path().display()
-        ),
+    match (sealed, current.pack.kind) {
+        (Ok(()), Kind::Own) => {
+            cas.uploads.sealed(current.pack);
+            Ok(())
+        }
+        (Ok(()), Kind::Cache) => Ok(()),
+        (Err(err), Kind::Cache) => {
+            log::warn!(
+                "cladefsd: CAS: closing {}: {err}: dropped, a cache's",
+                current.pack.path().display()
+            );
+            let Open { pack, file, .. } = current;
+            drop(file);
+            local_cell::upload::blocking(|| store.drop_pack(&pack));
+            cas.forget_local(&[pack]);
+            Ok(())
+        }
+        (Err(err), Kind::Own) => Err((current, err)),
     }
 }
 

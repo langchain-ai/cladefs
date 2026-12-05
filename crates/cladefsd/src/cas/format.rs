@@ -74,9 +74,10 @@ pub(crate) const VERSION: u32 = 1;
 /// past this, a table read is refused before it is held.
 pub(crate) const MAX_ENTRIES: u64 = 1 << 20;
 
-/// The most packs one manifest lists, and entries in all.
-pub(crate) const MAX_MANIFEST_PACKS: u64 = 1 << 16;
-pub(crate) const MAX_MANIFEST_ENTRIES: u64 = 1 << 22;
+/// The most packs one manifest lists, and entries in all: what the uploader writes in one
+/// ([`super::upload`]), so that what a reader holds of one is bounded by [`MAX_MANIFEST_BYTES`].
+pub(crate) const MAX_MANIFEST_PACKS: u64 = 1 << 12;
+pub(crate) const MAX_MANIFEST_ENTRIES: u64 = 1 << 20;
 
 /// The largest pack: its records' end bounds the entries of a table a manifest or an action's
 /// wrapper lists, whose pack's size they don't say.
@@ -85,11 +86,32 @@ pub(crate) const MAX_PACK: u64 = 1 << 30;
 /// The longest key a manifest or an action's wrapper names.
 pub(crate) const MAX_KEY: usize = 512;
 
+/// What a pack's key holds past the CAS's prefix: `packs/<yyyymmdd>/<32 hex>.pack`.
+pub(crate) const PACK_KEY_TAIL: usize = "packs/".len() + 8 + 1 + 32 + ".pack".len();
+
+// The longest prefix `[cas]` takes leaves its packs' keys within what this module's decoders read
+// (review 501 finding 3173): a writer's own manifests and actions' wrappers read back.
+const _: () = assert!(cladefs_config::CasConfig::MAX_PREFIX + PACK_KEY_TAIL <= MAX_KEY);
+
 /// The largest action result kept.
 pub(crate) const MAX_RESULT: u64 = 8 << 20;
 
 /// The most outputs an action's result names.
 pub(crate) const MAX_OUTPUTS: u64 = 1 << 16;
+
+/// A key's bytes as a manifest or an action's wrapper writes it: its length, then it.
+const KEYED: u64 = 2 + MAX_KEY as u64;
+
+/// The largest index manifest read: its magic, version and count, each pack's key and count, every
+/// entry, its CRC. What a reader of the bucket reads of one at most, whatever the object is
+/// (review 501 finding 3157).
+pub(crate) const MAX_MANIFEST_BYTES: u64 =
+    8 + 4 + 4 + MAX_MANIFEST_PACKS * (KEYED + 4) + MAX_MANIFEST_ENTRIES * ENTRY + 4;
+
+/// The largest action result's wrapper read: its magic, version, result, and each output's
+/// SHA-256, length, key and entry, then its CRC.
+pub(crate) const MAX_ACTION_BYTES: u64 =
+    8 + 4 + 4 + MAX_RESULT + 4 + MAX_OUTPUTS * (SHA_LEN as u64 + 8 + KEYED + ENTRY) + 4;
 
 /// How a blob's bytes are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -289,24 +311,69 @@ impl Record {
 /// The records of a pack's bytes as written on the host's disk, from its start: each whole one,
 /// its SHA-256 and where its stored bytes are, up to the first that isn't (torn by a crash, or
 /// zeros past what was written), and where that one began: where the next record goes. Bytes read
-/// back from the host's disk, checked.
+/// back from the host's disk, checked: [`scan_with`] of bytes in memory, as tests hold a pack.
+#[cfg(test)]
 pub(crate) fn scan(bytes: &[u8]) -> (Vec<(Sha, Stored)>, u64) {
-    let mut found = Vec::new();
-    let mut at = 0u64;
-    let mut cursor = Cursor::new(bytes);
-    while let Some((sha, stored)) = record_at(&mut cursor, at) {
-        found.push((sha, stored));
-        let Some(next) = stored.offset.checked_add(stored.len) else { break };
-        at = next;
+    let read = |at: u64, len: usize| -> Result<Vec<u8>, std::convert::Infallible> {
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(bytes.get(start..end).unwrap_or_default().to_vec())
+    };
+    match scan_with(bytes.len() as u64, read) {
+        Ok(scanned) => scanned,
+        Err(never) => match never {},
     }
-    (found, at)
 }
 
-/// The record at `cursor`, which is at `at` of its pack, if it is whole and its CRCs hold.
-fn record_at(cursor: &mut Cursor<'_>, at: u64) -> Option<(Sha, Stored)> {
-    let mut read = *cursor;
-    let (checked, header_crc) = read.take(HEADER as usize)?.split_last_chunk::<4>()?;
-    if crc(checked) != u32::from_le_bytes(*header_crc) {
+/// [`scan`] of a pack of `size` bytes read through `read` (the `len` bytes at an offset, fewer
+/// past its end), a record at a time: what it holds at once is a record's, [`MAX_BLOB`] at most,
+/// whatever the file's length (review 501 finding 3156); and [`MAX_ENTRIES`] records at most, as
+/// many as its table may name. An error of `read`'s is returned as it is: a disk failing is no
+/// torn record, which the pack would be cut at.
+pub(crate) fn scan_with<E>(
+    size: u64,
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
+) -> Result<(Vec<(Sha, Stored)>, u64), E> {
+    let mut found = Vec::new();
+    let mut at = 0u64;
+    while (found.len() as u64) < MAX_ENTRIES {
+        let Some(header_end) = at.checked_add(HEADER).filter(|end| *end <= size) else { break };
+        let Some(header) = parse_header(&read(at, HEADER as usize)?) else { break };
+        let Some(end) = header_end.checked_add(header.len).filter(|end| *end <= size) else {
+            break;
+        };
+        let Ok(len) = usize::try_from(header.len) else { break };
+        let stored = read(header_end, len)?;
+        if stored.len() != len || crc(&stored) != header.crc {
+            break;
+        }
+        let stored = Stored {
+            offset: header_end,
+            len: header.len,
+            raw_len: header.raw_len,
+            encoding: header.encoding,
+            crc: header.crc,
+        };
+        found.push((header.sha, stored));
+        at = end;
+    }
+    Ok((found, at))
+}
+
+/// A record's header, as [`parse_header`] reads it.
+struct Header {
+    sha: Sha,
+    raw_len: u64,
+    len: u64,
+    encoding: Encoding,
+    crc: u32,
+}
+
+/// The header of a record, its first [`HEADER`] bytes, if they are one: its CRC holding, its
+/// fields of a blob a pack may hold.
+fn parse_header(bytes: &[u8]) -> Option<Header> {
+    let (checked, header_crc) = bytes.split_last_chunk::<4>()?;
+    if bytes.len() != HEADER as usize || crc(checked) != u32::from_le_bytes(*header_crc) {
         return None;
     }
     let mut fields = Cursor::new(checked);
@@ -320,17 +387,11 @@ fn record_at(cursor: &mut Cursor<'_>, at: u64) -> Option<(Sha, Stored)> {
     let raw_len = fields.u64()?;
     let len = fields.u64()?;
     let sha = fields.array::<SHA_LEN>()?;
-    let stored_crc = fields.u32()?;
+    let crc = fields.u32()?;
     if !fields.is_empty() || !Stored::plausible(len, raw_len, encoding) {
         return None;
     }
-    let stored = read.take(usize::try_from(len).ok()?)?;
-    if crc(stored) != stored_crc {
-        return None;
-    }
-    *cursor = read;
-    let offset = at.checked_add(HEADER)?;
-    Some((sha, Stored { offset, len, raw_len, encoding, crc: stored_crc }))
+    Some(Header { sha, raw_len, len, encoding, crc })
 }
 
 /// A pack's table: its blobs, in their records' order.

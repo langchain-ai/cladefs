@@ -570,6 +570,17 @@ impl Root {
         Ok(Self::decode_with_version(bytes)?.map(|(_, root)| root))
     }
 
+    /// Decodes only the persisted logical size (in bytes) from a committed `BlockDevice` root
+    /// buffer, returning `Ok(None)` when `bytes` is empty (uninitialized image) or does not hold a
+    /// `CLADEBLK` root (board 15947).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn image_size(bytes: &[u8]) -> Result<Option<u64>, Error> {
+        if !bytes.starts_with(ROOT_MAGIC) {
+            return Ok(None);
+        }
+        Ok(Self::decode(bytes)?.map(|root| root.tree.size))
+    }
+
     /// Like [`Root::decode`], also returning the persisted root format version (`2` or `3`) so
     /// writable opens never downgrade a v3 image back to a v2 root header (review 453 #2894).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]

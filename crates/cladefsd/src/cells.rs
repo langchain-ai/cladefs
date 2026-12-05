@@ -3523,6 +3523,51 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
     listed
 }
 
+/// Returns the logical capacity (in bytes) of an already-open cell synchronously: for initialized
+/// `Kind::Disk` cells, decodes the persisted `BlockDevice` size directly from the committed
+/// `CLADEBLK` root rather than returning the CoW-padded `OpenCell` quota (`disk_cell_capacity`,
+/// board 15833 / board 15947). Reads `info().capacity` before `root()` so a concurrent first-attach
+/// `flush_with_capacity` (which commits the `CLADEBLK` root and padded quota atomically together)
+/// can never leave this lookup observing an empty root paired with the padded quota (review 510
+/// #3238), and avoids spawning blocking work that outlives a cancelled `Hold` (review 510 #3239).
+fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
+    let quota_cap = open_cell.info()?.capacity;
+    if open_cell.kind() == Some(Kind::Disk) {
+        let root = open_cell.root().inspect_err(|&err| {
+            log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+        })?;
+        if let Some(disk_size) = block_device::root_image_size(&root).map_err(|err| {
+            log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", open_cell.cell());
+            Errno::EIO
+        })? && disk_size > 0
+        {
+            return Ok(disk_size);
+        }
+    }
+    Ok(quota_cap)
+}
+
+/// Returns the logical capacity (in bytes) of the cell at `path` on `daemon`: for initialized
+/// `Kind::Disk` cells, the persisted `BlockDevice` image size rather than the CoW-padded
+/// `OpenCell` quota (board 15947).
+pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Result<u64, Errno> {
+    if let Some(open_cell) = open_by_connection(daemon, &path) {
+        return inspect(daemon, open_cell, logical_capacity_of);
+    }
+    let held = hold(daemon, &path).await?;
+    if let Some(open_cell) = held.instance() {
+        let here = Here::of(daemon, open_cell, Some(held));
+        let cap = logical_capacity_of(&here.held().open_cell);
+        return finish_here(here, cap).await;
+    }
+    if !local_cell::upload::blocking(|| exists(&path))? {
+        return Err(Errno::ENOENT);
+    }
+    let here = Here::open(daemon, &path, held).await?;
+    let cap = logical_capacity_of(&here.held().open_cell);
+    finish_here(here, cap).await
+}
+
 /// What the cell at `path` on `daemon` is, and holds.
 pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellState, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
