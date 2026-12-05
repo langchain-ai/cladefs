@@ -33,8 +33,62 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tonic::Status;
+
+/// Local cache-directory marker binding cached `.up`/`.cache` packs to their originating bucket
+/// and CAS prefix (board 15950).
+const ORIGIN_FILE: &str = ".origin";
+const ORIGIN_TMP: &str = ".origin.tmp";
+
+/// Exact physical bytes occupied on disk by `records` in a sealed pack (record headers, stored
+/// payloads, table entries, and pack trailer; board 15951).
+pub(crate) fn packed_bytes(records: &[Record]) -> u64 {
+    records.iter().fold(format::TRAILER, |acc, record| {
+        acc.saturating_add(format::HEADER)
+            .saturating_add(record.stored.len() as u64)
+            .saturating_add(format::ENTRY)
+    })
+}
+
+fn origin_marker(origin_bucket: &str, prefix: &str) -> (String, String) {
+    let bucket_hash = format::hex(&format::sha256(origin_bucket.as_bytes()));
+    let content = format!("bucket={bucket_hash}\nprefix={prefix}\n");
+    (bucket_hash, content)
+}
+
+fn read_origin(dir: &Path) -> io::Result<Option<(String, String)>> {
+    let path = dir.join(ORIGIN_FILE);
+    let raw = match host_fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut bucket = None;
+    let mut prefix = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("bucket=") {
+            bucket = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("prefix=") {
+            prefix = Some(rest.to_owned());
+        }
+    }
+    Ok(bucket.zip(prefix))
+}
+
+fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
+    let tmp = dir.join(ORIGIN_TMP);
+    let dst = dir.join(ORIGIN_FILE);
+    {
+        use std::io::Write as _;
+        let mut file =
+            host_fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_data()?;
+    }
+    host_fs::rename(&tmp, &dst)?;
+    Ok(())
+}
 
 /// A pack's ID: random, its key's in the bucket.
 pub(crate) type PackId = u128;
@@ -285,10 +339,18 @@ impl Store {
     /// a cache's open one dropped. Those kept, the oldest first. Refused, the directory untouched,
     /// if two files hold packs of one ID (review 501 finding 3170): which is the pack is the
     /// operator's to say.
+    ///
+    /// Binds cached `.up`/`.cache` packs to `(origin_bucket, prefix)` via a local `.origin` marker
+    /// (board 15950): if the bucket or prefix changed (or `.origin` is absent), cached `.up` and
+    /// `.cache` packs are purged so old-prefix `.up` files are never treated as uploaded under a
+    /// new prefix; if the bucket changed while un-uploaded dirty `.open`/`.pack` files exist,
+    /// opening fails with `InvalidData` without touching any file.
     pub(crate) fn open(
         dir: &Path,
         disk: Arc<HostDisk>,
         most: u64,
+        origin_bucket: &str,
+        prefix: &str,
     ) -> io::Result<(Self, Vec<Arc<Pack>>)> {
         host_fs::create_dir_all_durably(dir)?;
         let mut names: Vec<String> = Vec::new();
@@ -297,6 +359,9 @@ impl Store {
             if entry.file_type()?.is_file()
                 && let Ok(name) = entry.file_name().into_string()
             {
+                if name == ORIGIN_FILE || name == ORIGIN_TMP {
+                    continue;
+                }
                 names.push(name);
             }
         }
@@ -323,14 +388,46 @@ impl Store {
             }
             found.push((name, id));
         }
+        let (expected_bucket, expected_marker) = origin_marker(origin_bucket, prefix);
+        let existing_origin = read_origin(dir)?;
+        let origin_matches = existing_origin
+            .as_ref()
+            .is_some_and(|(b, p)| *b == expected_bucket && p.as_str() == prefix);
+        let bucket_changed = existing_origin.as_ref().is_some_and(|(b, _)| *b != expected_bucket);
+        if bucket_changed {
+            let dirty = found.iter().any(|(name, _)| {
+                parse_name(name).is_some_and(|(_, _, ext)| matches!(ext, "open" | "pack"))
+            });
+            if dirty {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: un-uploaded CAS packs belong to a different bucket; refuse to upload \
+                         them into another bucket",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
         let store = Self { dir: dir.to_owned(), disk, most, packs: Mutex::default() };
         let mut kept = Vec::new();
         for (name, _) in found {
             // Parsed above.
             let Some((date, id, ext)) = parse_name(&name) else { continue };
+            if !origin_matches && matches!(ext, "up" | "cache" | "copen") {
+                log::info!(
+                    "cladefsd: CAS: {}: dropping cached pack from previous bucket/prefix",
+                    dir.join(&name).display()
+                );
+                host_fs::remove_file(dir.join(&name))?;
+                continue;
+            }
             if let Some(pack) = store.recover(&name, date, id, ext)? {
                 kept.push(pack);
             }
+        }
+        if !origin_matches {
+            write_origin(dir, &expected_marker)?;
         }
         host_fs::sync_dir(dir)?;
         Ok((store, kept))
@@ -435,14 +532,16 @@ impl Store {
             }
         };
         drop(file);
-        let raw: u64 = table.entries.iter().map(|(_, stored)| stored.raw_len).sum();
-        pack.admitted.store(raw, Ordering::Relaxed);
+        // Charge actual physical sealed file size (headers + stored payloads + TOC + trailer)
+        // rather than raw payload sum (board 15951).
+        let physical = pack.size();
+        pack.admitted.store(physical, Ordering::Relaxed);
         *pack.entries.lock().unwrap() = table.entries;
         let pack = Arc::new(pack);
         let mut packs = self.packs.lock().unwrap();
-        packs.bytes = packs.bytes.saturating_add(pack.size());
+        packs.bytes = packs.bytes.saturating_add(physical);
         if pack.waits_for_upload() {
-            packs.dirty = packs.dirty.saturating_add(raw);
+            packs.dirty = packs.dirty.saturating_add(physical);
         } else {
             packs.evictable.push_back(pack.id);
         }
@@ -486,17 +585,48 @@ impl Store {
         dirty.flat_map(|pack| pack.entries()).collect()
     }
 
-    /// Admits `bytes` of blobs given: RESOURCE_EXHAUSTED while dirty + pending-manifest packs take
-    /// `[cas].disk_bytes`, the bucket or manifest writer behind (review 562 #3604).
+    /// Fast-fails before compressing payloads if the managed disk is read-only or offline (board
+    /// 15951).
+    pub(crate) fn check_writable(&self) -> Result<(), Status> {
+        if !self.disk.accepts_writes() {
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(Status::resource_exhausted(
+                "the CAS's managed disk is read-only or offline",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether best-effort disk cache fills may write `bytes` to this managed disk without
+    /// violating its write policy, pressure state, or spare allowance (board 15951).
+    pub(crate) fn can_cache(&self, bytes: u64) -> bool {
+        self.disk.accepts_writes() && !self.disk.under_pressure() && self.disk.spare() >= bytes
+    }
+
+    /// Admits `bytes` of physical pack space (record headers, stored payloads, table entries, and
+    /// trailer): RESOURCE_EXHAUSTED if the managed disk rejects writes (read-only/offline), if
+    /// dirty + pending-manifest space exceeds `[cas].disk_bytes`, or if non-evictable CAS space
+    /// plus `bytes` exceeds the managed disk's spare allowance (`HostDisk::spare`, board 15951,
+    /// review 562 #3604).
     pub(crate) fn admit(&self, bytes: u64) -> Result<(), Status> {
+        self.check_writable()?;
         let mut packs = self.packs.lock().unwrap();
         let reserved = packs.dirty.saturating_add(packs.pending_manifest).saturating_add(bytes);
         if reserved > self.most {
             bucket_cell::buggify::probe("cas_disk_admit_exhausted");
             return Err(Status::resource_exhausted(format!(
-                "the host's disk holds {} bytes of blobs not yet in the bucket and {} bytes \
+                "the host's disk holds {} bytes of packs not yet in the bucket and {} bytes \
                  awaiting manifest publication, of {} it may",
                 packs.dirty, packs.pending_manifest, self.most
+            )));
+        }
+        let disk_spare = self.disk.spare();
+        if reserved > disk_spare {
+            self.disk.wake_governor();
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(Status::resource_exhausted(format!(
+                "the CAS's managed disk has {disk_spare} spare bytes available, short of \
+                 {reserved} required non-evictable CAS bytes"
             )));
         }
         packs.dirty = packs.dirty.saturating_add(bytes);
@@ -933,10 +1063,22 @@ fn read_table(file: &host_fs::File, size: u64) -> io::Result<Table> {
     Table::decode(&suffix(len)?, size).map_err(corrupt)
 }
 
+/// Converts a byte count into 1 KiB semaphore permits (minimum 1) so `u32` semaphore permits
+/// represent multi-gigabyte memory budgets cleanly without overflow.
+fn bytes_to_kib(bytes: u64) -> u32 {
+    u32::try_from(bytes.saturating_add(1023) / 1024).unwrap_or(u32::MAX).max(1)
+}
+
 /// What the writer task is asked.
 enum Command {
-    /// Append blobs given, synced before it answers where each is.
-    Append(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>),
+    /// Append blobs given, synced before it answers where each is, carrying its physical admitted
+    /// byte reservation and bounded writer-backlog memory permit (boards 15951, 15952).
+    Append(
+        Vec<Record>,
+        u64,
+        OwnedSemaphorePermit,
+        oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>,
+    ),
     /// Append a blob read from elsewhere, as a cache.
     Cache(Record, oneshot::Sender<io::Result<(PackId, Stored)>>),
     /// Close the open pack, and every one that failed to close before, sending each to be
@@ -944,8 +1086,13 @@ enum Command {
     Seal(oneshot::Sender<io::Result<()>>),
 }
 
-/// What asks the writer task.
-pub(crate) struct Writer(mpsc::UnboundedSender<Command>);
+/// What asks the writer task, bounding foreground append backlog bytes so a slow disk cannot grow
+/// resident memory without limit while keeping `Seal` unblocked (board 15952).
+pub(crate) struct Writer {
+    tx: mpsc::UnboundedSender<Command>,
+    append_kib: Arc<Semaphore>,
+    append_limit_kib: u32,
+}
 
 /// What the writer task is asked, as it reads it.
 pub(crate) struct Writing(mpsc::UnboundedReceiver<Command>);
@@ -956,22 +1103,46 @@ fn gone() -> io::Error {
 }
 
 impl Writer {
-    pub(crate) fn new() -> (Self, Writing) {
+    pub(crate) fn with_limit(limit_bytes: u64) -> (Self, Writing) {
         let (sending, receiving) = mpsc::unbounded_channel();
-        (Self(sending), Writing(receiving))
+        let append_limit_kib = bytes_to_kib(limit_bytes);
+        (
+            Self {
+                tx: sending,
+                append_kib: Arc::new(Semaphore::new(append_limit_kib as usize)),
+                append_limit_kib,
+            },
+            Writing(receiving),
+        )
     }
 
-    /// Appends `records`, blobs given, to the open pack, synced: where each is.
-    pub(crate) async fn append(&self, records: Vec<Record>) -> io::Result<Vec<(PackId, Stored)>> {
+    /// Appends `records`, blobs given with `admitted` physical disk bytes reserved, to the open
+    /// pack, synced: where each is. Returns `WouldBlock` if the writer's in-memory backlog exceeds
+    /// its configured byte cap (board 15952).
+    pub(crate) async fn append(
+        &self,
+        records: Vec<Record>,
+        admitted: u64,
+    ) -> io::Result<Vec<(PackId, Stored)>> {
+        let needed_kib = bytes_to_kib(encoded(&records) as u64);
+        if needed_kib > self.append_limit_kib {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "CAS writer backlog memory limit exceeded",
+            ));
+        }
+        let permit = self.append_kib.clone().try_acquire_many_owned(needed_kib).map_err(|_| {
+            io::Error::new(io::ErrorKind::WouldBlock, "CAS writer backlog memory limit exceeded")
+        })?;
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Append(records, answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Append(records, admitted, permit, answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
     }
 
     /// Appends `record`, of a blob read from elsewhere, to the open cache pack: where it is.
     pub(crate) async fn cache(&self, record: Record) -> io::Result<(PackId, Stored)> {
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Cache(record, answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Cache(record, answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
     }
 
@@ -979,7 +1150,7 @@ impl Writer {
     /// before this returns: the error of one that fails to close still (review 501 finding 3149).
     pub(crate) async fn seal(&self) -> io::Result<()> {
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Seal(answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Seal(answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
     }
 }
@@ -1087,14 +1258,14 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
             }
         };
         match command {
-            Command::Append(records, answer) => {
+            Command::Append(records, admitted, permit, answer) => {
                 let mut bytes = encoded(&records);
-                let mut batch = vec![(records, answer)];
+                let mut batch = vec![(records, admitted, permit, answer)];
                 while bytes < BATCH_BYTES {
                     match asked.try_recv() {
-                        Ok(Command::Append(records, answer)) => {
+                        Ok(Command::Append(records, admitted, permit, answer)) => {
                             bytes = bytes.saturating_add(encoded(&records));
-                            batch.push((records, answer));
+                            batch.push((records, admitted, permit, answer));
                         }
                         Ok(other) => {
                             waiting.push_back(other);
@@ -1106,7 +1277,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 append_own(&cas, &mut packing, batch);
             }
             Command::Cache(record, answer) => {
-                let placed = append(&cas, &mut packing, Kind::Cache, &[record]);
+                let placed = append(&cas, &mut packing, Kind::Cache, &[record], 0);
                 drop(answer.send(placed.map(|mut placed| placed.remove(0))));
             }
             Command::Seal(answer) => {
@@ -1130,25 +1301,38 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
 /// Appends the blobs of `batch`, each asker's answered where its are once they are synced: as
 /// many askers' at once as the open pack has room for, a pack holding [`MAX_ENTRIES`] at most
 /// (review 501 finding 3172).
+#[allow(clippy::type_complexity)]
 fn append_own(
     cas: &Arc<Cas>,
     packing: &mut Packing,
-    batch: Vec<(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>)>,
+    batch: Vec<(
+        Vec<Record>,
+        u64,
+        OwnedSemaphorePermit,
+        oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>,
+    )>,
 ) {
     let mut batch = batch.into_iter().peekable();
     while batch.peek().is_some() {
         let room = Open::room(&packing.own);
         let mut records = Vec::new();
+        let mut admitted = 0u64;
+        let mut permits = Vec::new();
         let mut answers = Vec::new();
-        while let Some((next, _)) = batch.peek() {
+        while let Some((next, _, _, _)) = batch.peek() {
             if !answers.is_empty() && records.len().saturating_add(next.len()) > room {
                 break;
             }
-            let Some((next, answer)) = batch.next() else { break };
+            let Some((next, next_admitted, permit, answer)) = batch.next() else { break };
+            admitted = admitted.saturating_add(next_admitted);
+            permits.push(permit);
             answers.push((next.len(), answer));
             records.extend(next);
         }
-        match append(cas, packing, Kind::Own, &records) {
+        let res = append(cas, packing, Kind::Own, &records, admitted);
+        // Release writer-backlog memory permits as soon as this batch has been written/attempted.
+        drop(permits);
+        match res {
             Ok(placed) => {
                 let mut placed = placed.into_iter();
                 for (count, answer) in answers {
@@ -1173,6 +1357,7 @@ fn append(
     packing: &mut Packing,
     kind: Kind,
     records: &[Record],
+    admitted: u64,
 ) -> io::Result<Vec<(PackId, Stored)>> {
     if records.len() as u64 > MAX_ENTRIES {
         return Err(io::Error::new(
@@ -1196,11 +1381,9 @@ fn append(
     }
     let mut bytes = Vec::with_capacity(encoded(records));
     let mut placed = Vec::with_capacity(records.len());
-    let mut admitted = 0u64;
     for record in records {
         let at = current.end.saturating_add(bytes.len() as u64);
         placed.push((record.sha, record.stored_at(at)));
-        admitted = admitted.saturating_add(record.raw_len);
         bytes.extend_from_slice(&record.encode());
     }
     let written = local_cell::upload::blocking(|| {

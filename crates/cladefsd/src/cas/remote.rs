@@ -289,6 +289,40 @@ struct ScanProgress {
     discovered: Option<Remote>,
 }
 
+/// Maximum number of day prefixes buffered during resumable root enumeration (`~180 years` of
+/// daily prefixes; board 16064). Exceeding this cap returns an explicit error instead of silently
+/// truncating or exhausting memory.
+const MAX_DAY_PREFIXES: usize = 65_536;
+
+/// Lifetime of a completed root day-prefix listing reused across consecutive `UNAVAILABLE`
+/// retries of an active evicted scan (board 16064).
+const ROOT_ENUM_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct RootEnum {
+    prefixes: Vec<String>,
+    next_token: Option<String>,
+    started_at: Option<Instant>,
+    complete_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct RootEnumCache {
+    manifests: RootEnum,
+    packs: RootEnum,
+}
+
+impl RootEnumCache {
+    fn slot(&mut self, packs: bool) -> &mut RootEnum {
+        if packs { &mut self.packs } else { &mut self.manifests }
+    }
+
+    fn clear(&mut self) {
+        self.manifests = RootEnum::default();
+        self.packs = RootEnum::default();
+    }
+}
+
 pub(crate) struct Refresher {
     state: Mutex<RefreshState>,
     kick: Notify,
@@ -301,6 +335,11 @@ pub(crate) struct Refresher {
     /// #3636). Leaf lock: never acquire `Cas::index`, `retired`, `retired_packs`, or `state` while
     /// holding this mutex.
     evicted_progress: Mutex<super::Bounded<Digest, ScanProgress>>,
+    /// Resumable root day-prefix enumeration state for Phase 1 (`_cas/index/`) and Phase 2
+    /// (`_cas/packs/`) so root listings exceeding `max_pages` or the per-call deadline make
+    /// forward progress across retries (board 16064). Leaf lock, only accessed under
+    /// `evicted_gate`.
+    root_enum: Mutex<RootEnumCache>,
     /// Fast lock-free flag avoiding `evicted_progress` lock in `remote::learn` when empty.
     has_evicted_progress: AtomicBool,
     /// Lock-free filter of every digest observed in the bucket; queried only once `bloom_complete`
@@ -316,6 +355,7 @@ impl Refresher {
             kick: Notify::new(),
             evicted_gate: Semaphore::new(1),
             evicted_progress: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
+            root_enum: Mutex::default(),
             has_evicted_progress: AtomicBool::new(false),
             bucket_bloom: BucketBloom::new(),
             bloom_complete: AtomicBool::new(false),
@@ -1089,7 +1129,12 @@ pub(crate) async fn lookup_evicted_with_budget(
             for digest in found.keys() {
                 progress.remove(digest);
             }
-            cas.refresher.has_evicted_progress.store(!progress.is_empty(), Ordering::Release);
+            let empty = progress.is_empty();
+            cas.refresher.has_evicted_progress.store(!empty, Ordering::Release);
+            drop(progress);
+            if empty {
+                cas.refresher.root_enum.lock().unwrap().clear();
+            }
         }
         return (found, None);
     }
@@ -1198,10 +1243,14 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
+    /// Enumerates day prefixes under `root`, preserving partial pagination state in
+    /// `cas.refresher.root_enum` across `max_pages`/deadline retries so large root prefix trees
+    /// always make forward progress instead of restarting from `after = None` (board 16064).
     #[allow(clippy::too_many_arguments)]
     async fn list_day_prefixes(
         cas: &Cas,
         root: &str,
+        packs_phase: bool,
         budget: EvictedBudget,
         scan_deadline: Instant,
         pages_used: &mut usize,
@@ -1209,8 +1258,20 @@ pub(crate) async fn lookup_evicted_with_budget(
         io_err: &mut bool,
         first_err: &mut Option<String>,
     ) -> Vec<String> {
-        let mut day_prefixes = Vec::new();
-        let mut after: Option<String> = None;
+        let (mut day_prefixes, mut after, started_at) = {
+            let mut cache = cas.refresher.root_enum.lock().unwrap();
+            let slot = cache.slot(packs_phase);
+            if slot.complete_at.is_some_and(|at| at.elapsed() < ROOT_ENUM_TTL) {
+                return slot.prefixes.clone();
+            }
+            if slot.complete_at.is_some()
+                || slot.started_at.is_some_and(|at| at.elapsed() >= ROOT_ENUM_TTL)
+            {
+                *slot = RootEnum::default();
+            }
+            let started = slot.started_at.unwrap_or_else(Instant::now);
+            (std::mem::take(&mut slot.prefixes), slot.next_token.take(), started)
+        };
         loop {
             let Some(listing) = list_page(
                 cas,
@@ -1225,13 +1286,35 @@ pub(crate) async fn lookup_evicted_with_budget(
             )
             .await
             else {
-                return day_prefixes;
+                if after.is_some() {
+                    let mut cache = cas.refresher.root_enum.lock().unwrap();
+                    let slot = cache.slot(packs_phase);
+                    slot.prefixes = day_prefixes;
+                    slot.next_token = after;
+                    slot.started_at = Some(started_at);
+                    slot.complete_at = None;
+                }
+                return Vec::new();
             };
+            if day_prefixes.len().saturating_add(listing.prefixes.len()) > MAX_DAY_PREFIXES {
+                *io_err = true;
+                first_err.get_or_insert_with(|| {
+                    format!("listing {root}: exceeded {MAX_DAY_PREFIXES} day prefixes")
+                });
+                return Vec::new();
+            }
             day_prefixes.extend(listing.prefixes);
             match listing.next {
                 Some(next) => after = Some(next),
                 None => {
                     day_prefixes.sort_unstable_by(|a, b| b.cmp(a));
+                    day_prefixes.dedup();
+                    let mut cache = cas.refresher.root_enum.lock().unwrap();
+                    let slot = cache.slot(packs_phase);
+                    slot.prefixes = day_prefixes.clone();
+                    slot.next_token = None;
+                    slot.started_at = Some(started_at);
+                    slot.complete_at = Some(Instant::now());
                     return day_prefixes;
                 }
             }
@@ -1285,6 +1368,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         let manifest_days = list_day_prefixes(
             cas,
             &cas.settings.manifests(),
+            false,
             budget,
             phase1_deadline,
             &mut phase1_pages,
@@ -1519,6 +1603,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         let pack_days = list_day_prefixes(
             cas,
             &packs_root,
+            true,
             budget,
             scan_deadline,
             &mut phase2_pages,
@@ -1726,16 +1811,18 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
-    // Persist monotonic continuation for any digest whose scan did not finish both phases; clear
-    // digests proved absent across both phases. Advance ONLY digests whose prior cursor matches
-    // the exact selected `p1_start`/`p2_start` cursor (including `covered_key` and `page_token`),
-    // so independent listings across a mutable day can never skip keys by sharing an equal page
-    // number (review 566 #3637, #3640, review 568 #3650). If the overall call will still return
-    // an error (`UNAVAILABLE`), retain `found` coordinates in `evicted_progress` so retries of a
-    // multi-digest batch never lose partial hits when `index_entries < wanted.len()` (review 567
-    // #3644).
+    // Persist monotonic continuation for any digest whose scan did not finish both phases.
+    // Advance ONLY digests whose prior cursor matches the exact selected `p1_start`/`p2_start`
+    // cursor (including `covered_key` and `page_token`), so independent listings across a mutable
+    // day can never skip keys by sharing an equal page number (review 566 #3637, #3640, review 568
+    // #3650). While the overall call will still return an error (`UNAVAILABLE`), retain BOTH
+    // partial `found` hits AND proved-absent `done_absent` entries in `evicted_progress` (still
+    // receiving `capture_discovered` on any concurrent upload) so multi-digest batches converge
+    // instead of losing partial hits or cycling between completed digests (review 567 #3644, board
+    // 16065 / review 569 #3653). Clear all resolved entries once the call succeeds (`!returning_err`).
     let mut any_incomplete = false;
-    {
+    let mut done_absent: Vec<(Digest, PhaseProgress, PhaseProgress)> = Vec::new();
+    let progress_empty = {
         let mut progress = cas.refresher.evicted_progress.lock().unwrap();
         for &digest in wanted {
             if found.contains_key(&digest) {
@@ -1755,7 +1842,7 @@ pub(crate) async fn lookup_evicted_with_budget(
             let done = next_m == PhaseProgress::Complete
                 && (budget.max_packs == 0 || next_p == PhaseProgress::Complete);
             if done {
-                progress.remove(&digest);
+                done_absent.push((digest, next_m, next_p));
             } else {
                 any_incomplete = true;
                 let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
@@ -1775,12 +1862,26 @@ pub(crate) async fn lookup_evicted_with_budget(
                     },
                 );
             }
+            for (digest, next_m, next_p) in done_absent {
+                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
+                progress
+                    .insert(digest, ScanProgress { manifests: next_m, packs: next_p, discovered });
+            }
         } else {
             for digest in found.keys() {
                 progress.remove(digest);
             }
+            for (digest, _, _) in done_absent {
+                progress.remove(&digest);
+            }
         }
-        cas.refresher.has_evicted_progress.store(!progress.is_empty(), Ordering::Release);
+        let empty = progress.is_empty();
+        cas.refresher.has_evicted_progress.store(!empty, Ordering::Release);
+        empty
+    };
+
+    if progress_empty || (found.len() == wanted.len()) || (!any_incomplete && first_err.is_none()) {
+        cas.refresher.root_enum.lock().unwrap().clear();
     }
 
     if found.len() == wanted.len() {

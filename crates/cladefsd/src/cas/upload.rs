@@ -25,7 +25,7 @@ use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
@@ -33,6 +33,9 @@ use tonic::Status;
 
 /// How many packs are uploaded at once.
 const AT_ONCE: usize = 4;
+
+/// Maximum number of ready action-result bucket PUTs running concurrently (board 15952).
+pub(crate) const ACTION_WRITES_AT_ONCE: usize = 16;
 
 /// How often the action results waiting are looked at, and their outputs' owners asked; and how
 /// soon a manifest that failed to be written is tried again.
@@ -137,6 +140,12 @@ struct Progress {
     /// attaches durable bucket coordinates directly in O(1) even when `index_entries` evicts
     /// earlier outputs before the action's last output uploads (review 563 #3620).
     unplaced_by_sha: HashMap<Sha, HashMap<u64, Vec<usize>>>,
+    /// Total weighted memory bytes of `ActionResult`s held across `pending` and `waiting`
+    /// (board 15952).
+    pending_bytes: u64,
+    /// Number of `waiting` entries currently executing `remote::put_action` (bounded by
+    /// [`ACTION_WRITES_AT_ONCE`]; board 15952).
+    writing_count: usize,
 }
 
 impl Progress {
@@ -199,6 +208,10 @@ impl Progress {
             return false;
         };
         let done = self.waiting.remove(&entry_id).expect("checked entry_id");
+        self.pending_bytes = self.pending_bytes.saturating_sub(super::action_weight(&done.kept));
+        if done.writing {
+            self.writing_count = self.writing_count.saturating_sub(1);
+        }
         self.unindex_outputs(done.id, &done.kept);
         self.actions_left.remove(&done.earliest);
         if let Some(why) = failed {
@@ -235,6 +248,8 @@ impl Drop for PublishAdmission<'_> {
             && let Ok(mut progress) = self.uploads.progress.lock()
             && let Some(kept) = progress.pending.remove(&self.entry_id)
         {
+            progress.pending_bytes =
+                progress.pending_bytes.saturating_sub(super::action_weight(&kept));
             progress.unindex_outputs(self.entry_id, &kept);
         }
     }
@@ -244,6 +259,9 @@ impl Drop for PublishAdmission<'_> {
 pub(crate) struct Uploads {
     handing: mpsc::UnboundedSender<(u64, Arc<Pack>)>,
     progress: Mutex<Progress>,
+    /// Maximum total weighted bytes of pending/waiting action results admitted outside the
+    /// trimmable action LRU (board 15952).
+    max_action_bytes: AtomicU64,
     /// Every pack numbered up to this is in the bucket.
     uploaded: watch::Sender<u64>,
     /// Every action result numbered up to this is done with.
@@ -271,17 +289,33 @@ fn raise(mark: &watch::Sender<u64>, to: u64) {
 }
 
 impl Uploads {
-    pub(crate) fn new() -> (Self, Uploading) {
+    pub(crate) fn new(max_action_bytes: u64) -> (Self, Uploading) {
         let (handing, handed) = mpsc::unbounded_channel();
         let uploads = Self {
             handing,
             progress: Mutex::default(),
+            max_action_bytes: AtomicU64::new(max_action_bytes),
             uploaded: watch::channel(0).0,
             published: watch::channel(0).0,
             manifests: watch::channel(0).0,
             kicked: Notify::new(),
         };
         (uploads, Uploading(handed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_action_bytes(&self, bytes: u64) {
+        self.max_action_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_action_bytes(&self) -> u64 {
+        self.progress.lock().unwrap().pending_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writing_actions(&self) -> usize {
+        self.progress.lock().unwrap().writing_count
     }
 
     /// Says how far packs and results are done, as `progress`, whose lock its caller holds, says:
@@ -304,14 +338,27 @@ impl Uploads {
 
     /// Registers a resolved [`ActionResult`] in `pending` and indexes its placed outputs under
     /// `by_sha` while the caller holds `Cas::index` (strict `index` -> `progress` lock order;
-    /// board 15996, review 554 #3575/#3578).
-    pub(crate) fn admit_resolved(&self, kept: Arc<ActionResult>) -> PublishAdmission<'_> {
+    /// board 15996, review 554 #3575/#3578). Rejects with `RESOURCE_EXHAUSTED` when outstanding
+    /// pending/waiting action bytes exceed `max_action_bytes` (board 15952).
+    pub(crate) fn admit_resolved(
+        &self,
+        kept: Arc<ActionResult>,
+    ) -> Result<PublishAdmission<'_>, Status> {
+        let weight = super::action_weight(&kept);
+        let cap = self.max_action_bytes.load(Ordering::Relaxed);
         let mut progress = self.progress.lock().unwrap();
+        if progress.pending_bytes.saturating_add(weight) > cap {
+            return Err(Status::resource_exhausted(format!(
+                "CAS pending action backlog holds {} bytes (limit {cap})",
+                progress.pending_bytes
+            )));
+        }
+        progress.pending_bytes = progress.pending_bytes.saturating_add(weight);
         progress.next_entry_id = progress.next_entry_id.saturating_add(1);
         let entry_id = progress.next_entry_id;
         progress.index_outputs(entry_id, &kept);
         progress.pending.insert(entry_id, kept);
-        PublishAdmission { uploads: self, entry_id, active: true }
+        Ok(PublishAdmission { uploads: self, entry_id, active: true })
     }
 
     /// Hands it the result of `action`, to write to the bucket once its outputs are there: in
@@ -320,7 +367,7 @@ impl Uploads {
     /// handed is the one the bucket keeps.
     #[cfg(test)]
     pub(crate) fn publish(&self, action: Sha, kept: Arc<ActionResult>) {
-        let admission = self.admit_resolved(kept);
+        let admission = self.admit_resolved(kept).expect("test action admission within cap");
         admission.publish(action);
     }
 
@@ -339,6 +386,8 @@ impl Uploads {
             .map(|(&id, _)| id);
         let earliest = match replaced_id.and_then(|id| progress.waiting.remove(&id)) {
             Some(replaced) => {
+                progress.pending_bytes =
+                    progress.pending_bytes.saturating_sub(super::action_weight(&replaced.kept));
                 progress.unindex_outputs(replaced.id, &replaced.kept);
                 replaced.earliest
             }
@@ -583,10 +632,16 @@ impl Uploads {
 
     /// Action result `seq` is done with, as [`Progress::action_done`] says.
     fn action_done(&self, seq: u64, failed: Option<&str>) -> bool {
-        let mut progress = self.progress.lock().unwrap();
-        let removed = progress.action_done(seq, failed, false);
-        if removed {
-            self.mark(&progress);
+        let (removed, more) = {
+            let mut progress = self.progress.lock().unwrap();
+            let removed = progress.action_done(seq, failed, false);
+            if removed {
+                self.mark(&progress);
+            }
+            (removed, !progress.waiting.is_empty())
+        };
+        if removed && more {
+            self.kicked.notify_one();
         }
         removed
     }
@@ -605,43 +660,63 @@ impl Uploads {
     /// Writing action result `seq` failed, as `why` says: tried again later, unless a later one of
     /// its action was handed meanwhile, which goes in its place, done as that one is.
     fn action_failed(&self, seq: u64, why: &str) {
-        let mut progress = self.progress.lock().unwrap();
-        let Some(&entry_id) =
-            progress.waiting.iter().find(|(_, waiting)| waiting.seq == seq).map(|(id, _)| id)
-        else {
-            return;
-        };
-        let action = progress.waiting[&entry_id].action;
-        let later_id = progress
-            .waiting
-            .iter()
-            .filter(|(_, waiting)| waiting.action == action && waiting.seq > seq)
-            .max_by_key(|(_, waiting)| waiting.seq)
-            .map(|(&id, _)| id);
-        if let Some(later_id) = later_id {
-            let Some(failed) = progress.waiting.remove(&entry_id) else { return };
-            progress.unindex_outputs(failed.id, &failed.kept);
-            let Some(taking) = progress.waiting.get_mut(&later_id) else {
+        let kick = {
+            let mut progress = self.progress.lock().unwrap();
+            let Some(&entry_id) =
+                progress.waiting.iter().find(|(_, waiting)| waiting.seq == seq).map(|(id, _)| id)
+            else {
                 return;
             };
-            // The failed one's earliest number is the earlier: the one left outstanding.
-            let theirs = std::mem::replace(&mut taking.earliest, failed.earliest);
-            if theirs != failed.earliest {
-                progress.actions_left.remove(&theirs);
+            let action = progress.waiting[&entry_id].action;
+            let later_id = progress
+                .waiting
+                .iter()
+                .filter(|(_, waiting)| waiting.action == action && waiting.seq > seq)
+                .max_by_key(|(_, waiting)| waiting.seq)
+                .map(|(&id, _)| id);
+            if let Some(later_id) = later_id {
+                let Some(failed) = progress.waiting.remove(&entry_id) else { return };
+                progress.pending_bytes =
+                    progress.pending_bytes.saturating_sub(super::action_weight(&failed.kept));
+                if failed.writing {
+                    progress.writing_count = progress.writing_count.saturating_sub(1);
+                }
+                progress.unindex_outputs(failed.id, &failed.kept);
+                let Some(taking) = progress.waiting.get_mut(&later_id) else {
+                    return;
+                };
+                // The failed one's earliest number is the earlier: the one left outstanding.
+                let theirs = std::mem::replace(&mut taking.earliest, failed.earliest);
+                if theirs != failed.earliest {
+                    progress.actions_left.remove(&theirs);
+                }
+                true
+            } else {
+                let was_writing = {
+                    let waiting = progress.waiting.get_mut(&entry_id).expect("checked entry_id");
+                    let was = waiting.writing;
+                    waiting.writing = false;
+                    waiting.failures = waiting.failures.saturating_add(1);
+                    let backoff = Duration::from_millis(100u64 << waiting.failures.min(6));
+                    waiting.retry = Some(Instant::now() + backoff);
+                    if waiting.failures.is_power_of_two() {
+                        log::warn!(
+                            "cladefsd: CAS: writing the result of {} ({} failures): {why}: tried \
+                             again",
+                            format::hex(&action),
+                            waiting.failures
+                        );
+                    }
+                    was
+                };
+                if was_writing {
+                    progress.writing_count = progress.writing_count.saturating_sub(1);
+                }
+                was_writing && progress.waiting.len() > 1
             }
-            return;
-        }
-        let waiting = progress.waiting.get_mut(&entry_id).expect("checked entry_id");
-        waiting.writing = false;
-        waiting.failures = waiting.failures.saturating_add(1);
-        let backoff = Duration::from_millis(100u64 << waiting.failures.min(6));
-        waiting.retry = Some(Instant::now() + backoff);
-        if waiting.failures.is_power_of_two() {
-            log::warn!(
-                "cladefsd: CAS: writing the result of {} ({} failures): {why}: tried again",
-                format::hex(&action),
-                waiting.failures
-            );
+        };
+        if kick {
+            self.kicked.notify_one();
         }
     }
 }
@@ -877,7 +952,7 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
     let pack = match records.is_empty() {
         true => None,
         false => {
-            let admitted = records.iter().map(|record| record.raw_len).sum();
+            let admitted = super::store::packed_bytes(records);
             let pack = cas.store.pack_of(records, admitted)?;
             cas.store.readmit(admitted);
             cas.learn_pack(&pack);
@@ -1144,31 +1219,51 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             };
             let outputs = cas.outputs_known(&current_kept.outputs);
             if unplaced(&outputs).is_empty() {
-                let claimed = {
+                enum Claim {
+                    Claimed,
+                    Retry,
+                    AtCap,
+                    Gone,
+                }
+                let claim = {
                     let mut progress = cas.uploads.progress.lock().unwrap();
                     let retired = progress.retire_gen != gen_before;
-                    let Some(waiting) = progress
+                    if progress.writing_count >= ACTION_WRITES_AT_ONCE {
+                        Claim::AtCap
+                    } else if retired {
+                        if progress
+                            .waiting
+                            .get(&entry_id)
+                            .is_some_and(|waiting| waiting.seq == seq && !waiting.writing)
+                        {
+                            // A pack retirement landed while we evaluated `outputs_known`: re-read
+                            // the current `waiting.kept` before publishing (board 15996).
+                            Claim::Retry
+                        } else {
+                            Claim::Gone
+                        }
+                    } else if let Some(waiting) = progress
                         .waiting
                         .get_mut(&entry_id)
                         .filter(|waiting| waiting.seq == seq && !waiting.writing)
-                    else {
-                        // Its place taken meanwhile.
-                        break;
-                    };
-                    if retired {
-                        // A pack retirement landed while we evaluated `outputs_known`: re-read
-                        // the current `waiting.kept` before publishing (board 15996).
-                        false
-                    } else {
+                    {
                         waiting.writing = true;
-                        true
+                        progress.writing_count = progress.writing_count.saturating_add(1);
+                        Claim::Claimed
+                    } else {
+                        // Its place taken meanwhile.
+                        Claim::Gone
                     }
                 };
-                if !claimed {
-                    if attempt + 1 == MAX_CLAIM_RETRIES {
-                        cas.uploads.kicked.notify_one();
+                match claim {
+                    Claim::Claimed => {}
+                    Claim::Retry => {
+                        if attempt + 1 == MAX_CLAIM_RETRIES {
+                            cas.uploads.kicked.notify_one();
+                        }
+                        continue;
                     }
-                    continue;
+                    Claim::AtCap | Claim::Gone => break,
                 }
                 let publishing = ActionResult { result: current_kept.result.clone(), outputs };
                 let writing = Arc::clone(cas);

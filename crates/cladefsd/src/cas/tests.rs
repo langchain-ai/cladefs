@@ -591,6 +591,44 @@ impl Cluster {
         Node { cas, dir, tasks }
     }
 
+    /// Host `name`'s CAS with custom origin bucket and memory backlog limits (boards 15950, 15952).
+    fn node_with_limits(
+        &self,
+        name: &str,
+        settings: Settings,
+        peer: bool,
+        origin_bucket: &str,
+        writer_queue_bytes: u64,
+        max_pending_action_bytes: u64,
+        cache_fill_bytes: u64,
+    ) -> Node {
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = if peer { Self::address(name) } else { String::new() };
+        let mesh = Arc::new(FakeMesh { me: me.clone(), shared: Arc::clone(&self.shared) });
+        let (cas, tasks) = self
+            .open_with_origin_and_limits(
+                &dir,
+                mesh,
+                settings,
+                origin_bucket,
+                writer_queue_bytes,
+                max_pending_action_bytes,
+                cache_fill_bytes,
+            )
+            .unwrap();
+        if peer {
+            self.shared.hosts.lock().unwrap().insert(me, Arc::clone(&cas));
+        }
+        let Tasks { writing, uploading } = tasks;
+        let tasks = vec![
+            tokio::spawn(store::write(Arc::clone(&cas), writing)),
+            tokio::spawn(upload::run(Arc::clone(&cas), uploading)),
+            tokio::spawn(remote::keep_up(Arc::clone(&cas))),
+        ];
+        Node { cas, dir, tasks }
+    }
+
     /// A CAS of the packs in `dir`, as [`Cas::open`] opens it.
     fn open(
         &self,
@@ -605,9 +643,40 @@ impl Cluster {
                 mesh,
                 settings,
                 bucket,
+                "memory:///test-bucket",
                 &dir.join("cas"),
                 disk,
                 crate::run::Runtime::current(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_origin_and_limits(
+        &self,
+        dir: &Path,
+        mesh: Arc<dyn Mesh>,
+        settings: Settings,
+        origin_bucket: &str,
+        writer_queue_bytes: u64,
+        max_pending_action_bytes: u64,
+        cache_fill_bytes: u64,
+    ) -> std::io::Result<(Arc<Cas>, Tasks)> {
+        let bucket = Arc::clone(&self.bucket);
+        let origin = origin_bucket.to_owned();
+        local_cell::upload::blocking(|| {
+            let disk = HostDisk::of_on(&self.host, dir)?;
+            Cas::open_with_limits(
+                mesh,
+                settings,
+                bucket,
+                &origin,
+                &dir.join("cas"),
+                disk,
+                crate::run::Runtime::current(),
+                writer_queue_bytes,
+                max_pending_action_bytes,
+                cache_fill_bytes,
             )
         })
     }
@@ -677,6 +746,7 @@ impl Node {
         let mut names: Vec<String> = std::fs::read_dir(self.dir.join("cas"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != ".origin" && name != ".origin.tmp")
             .collect();
         names.sort();
         names
@@ -1207,7 +1277,10 @@ async fn recovery_holds_a_record_at_a_time() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, vec!["20261204-2123456789abcdef0123456789abcdef.pack".to_owned()]);
+    assert_eq!(
+        names,
+        vec![".origin".to_owned(), "20261204-2123456789abcdef0123456789abcdef.pack".to_owned()]
+    );
     assert!(cas_opened.index.lock().unwrap().peek(&format::sha256(&blob)).is_some());
 }
 
@@ -3455,6 +3528,383 @@ async fn evicted_scan_equal_page_numbers_on_mutable_day_never_skip_blobs() {
     assert!(!found.contains_key(&d_a), "absent digest A must be proved absent");
 }
 
+/// Board 16065 / review 569 #3653: two absent, Bloom-positive digests that independently scan
+/// across a mutable day (257 manifests + 260 unlisted packs + 32 earlier packs) must converge to
+/// proving both absent instead of discarding completed progress on retry and cycling indefinitely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_scan_two_absent_digests_on_mutable_day_converge_without_cycling() {
+    let cluster = Cluster::new();
+    let day = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+
+    // 257 manifests referencing packs distinct from the 260 unlisted packs.
+    for i in 0..257u64 {
+        let blob = noise(9000 + i, 64);
+        let (_, table) = encode_single_blob_pack(&blob);
+        let pack_key = format!("_cas/packs/{day}/1{:031x}.pack", i);
+        let manifest_bytes =
+            format::encode_manifest(&[format::Listed { key: Arc::from(pack_key), table }]);
+        let manifest_key = format!("_cas/index/{day}/{i:016x}-0000000000000001.idx");
+        cluster.raw.put(&manifest_key, manifest_bytes.into(), PutMode::Create).await.unwrap();
+    }
+    // 260 unlisted packs starting at key index 32..292.
+    for i in 32..292u64 {
+        let (bytes, _) = encode_single_blob_pack(&noise(9500 + i, 64));
+        let key = format!("_cas/packs/{day}/2{:031x}.pack", i);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(9999, 64)]).await;
+
+    let d_a = digest(&noise(10_001, 64));
+    let d_b = digest(&noise(10_002, 64));
+    let empty_exclude = HashSet::new();
+    let budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 16,
+        max_manifests: 256,
+        max_packs: 256,
+        max_seen_packs: 512,
+    };
+
+    // Scan A alone (1 attempt -> manifests=1, packs=1_A), insert 32 earlier unlisted packs, then
+    // scan B alone (1 attempt -> manifests=1, packs=1_B != 1_A).
+    let (_, err_a) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([d_a]),
+        &empty_exclude,
+        budget,
+    )
+    .await;
+    assert!(err_a.is_some());
+
+    for i in 0..32u64 {
+        let (bytes, _) = encode_single_blob_pack(&noise(10_100 + i, 64));
+        let key = format!("_cas/packs/{day}/2{:031x}.pack", i);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+
+    let (_, err_b) = remote::lookup_evicted_with_budget(
+        &reader.cas,
+        &HashSet::from([d_b]),
+        &empty_exclude,
+        budget,
+    )
+    .await;
+    assert!(err_b.is_some());
+
+    // Combined retry of `[d_a, d_b]` on the now-stationary bucket must terminate cleanly in <= 4
+    // attempts instead of repeating the 6-state cycle indefinitely!
+    let both = HashSet::from([d_a, d_b]);
+    let mut converged = false;
+    for _ in 0..4 {
+        let (found, err) =
+            remote::lookup_evicted_with_budget(&reader.cas, &both, &empty_exclude, budget).await;
+        if err.is_none() {
+            assert!(found.is_empty(), "both digests are absent: {found:?}");
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "two absent digests must converge cleanly without cycling (board 16065)");
+}
+
+/// Board 16064 / review 567 #3649: when root day-prefix enumeration exceeds `max_pages` per call,
+/// retries must preserve root pagination progress instead of restarting from `after = None`, and
+/// recover durable blobs stored in the oldest day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_scan_root_day_enumeration_resumes_past_page_budget() {
+    let cluster = Cluster::new_opaque();
+    let days = ["20261201", "20261202", "20261203", "20261204", "20261205", "20261206"];
+    let mut oldest_blob = Vec::new();
+    let mut oldest_key = String::new();
+    for (idx, day) in days.iter().enumerate() {
+        let blob = noise(11_000 + idx as u64, 64);
+        let (bytes, _) = encode_single_blob_pack(&blob);
+        let key = format!("_cas/packs/{day}/{:032x}.pack", idx as u64 + 1);
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+        if idx == 0 {
+            oldest_blob = blob;
+            oldest_key = key;
+        }
+    }
+
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    reader.put(&[&noise(11_999, 64)]).await;
+
+    // 6 day prefixes with `list_page = 2` takes 3 root pages, exceeding `max_pages = 2`!
+    let target = digest(&oldest_blob);
+    let wanted = HashSet::from([target]);
+    let empty_exclude = HashSet::new();
+    let tight_root_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 2,
+        max_pages: 2,
+        max_manifests: 16,
+        max_packs: 16,
+        max_seen_packs: 64,
+    };
+    let mut resolved = None;
+    for _ in 0..8 {
+        let (found, err) = remote::lookup_evicted_with_budget(
+            &reader.cas,
+            &wanted,
+            &empty_exclude,
+            tight_root_budget,
+        )
+        .await;
+        if err.is_none() {
+            resolved = Some(found);
+            break;
+        }
+    }
+    let found =
+        resolved.expect("root day-prefix enumeration must resume and converge (board 16064)");
+    assert_eq!(found.get(&target).map(|r| r.key.as_ref()), Some(oldest_key.as_str()));
+}
+
+/// Board 15950: local `.up` and `.cache` packs are bound to their originating bucket and CAS
+/// prefix via `.origin`. Restarting with a different `cas.prefix` purges stale `.up` packs so
+/// deduplication and action publication never claim blobs exist under the new prefix; restarting
+/// against a different bucket while un-uploaded dirty packs exist refuses with `InvalidData`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovered_packs_reject_wrong_prefix_and_bucket_origin() {
+    let cluster = Cluster::new();
+    let blob = noise(12_001, 2048);
+
+    // 1. Put and flush under `_cas/` so a `.up` pack and `.origin` exist on disk.
+    let node_v1 = cluster.node("host", settings(), false);
+    node_v1.put(&[&blob]).await;
+    node_v1.flush().await;
+    assert!(node_v1.files().iter().any(|n| n.ends_with(".up")));
+    drop(node_v1);
+
+    // 2. Restart the same local directory with a new `cas.prefix = "_cas_v2/"`: old `.up` pack
+    //    must be purged, `FindMissingBlobs` must report `blob` missing, and `PutBlob` + `Flush`
+    //    must re-upload `blob` under `_cas_v2/`.
+    let v2_settings = Settings { prefix: "_cas_v2/".to_owned(), ..settings() };
+    let node_v2 = cluster.node("host", v2_settings.clone(), false);
+    node_v2.cas.indexed().await;
+    assert!(
+        node_v2.files().is_empty(),
+        "stale .up packs from old prefix must be purged on restart: {:?}",
+        node_v2.files()
+    );
+    assert_eq!(
+        node_v2.cas.find_missing(&[digest(&blob)], true).await.unwrap(),
+        vec![digest(&blob)],
+        "blob must NOT appear present under new prefix _cas_v2/"
+    );
+    node_v2.put(&[&blob]).await;
+    node_v2.flush().await;
+    let cold_v2 = cluster.node("cold_v2", v2_settings.clone(), false);
+    assert_eq!(cold_v2.get(&blob).await.as_deref(), Ok(&blob[..]));
+    drop(cold_v2);
+
+    // 3. Leave a dirty un-uploaded `.open` pack on disk, then attempt to open the same directory
+    //    against a DIFFERENT bucket origin: must fail with `InvalidData` without deleting the pack.
+    let dirty_blob = noise(12_002, 2048);
+    node_v2.put(&[&dirty_blob]).await;
+    assert!(node_v2.files().iter().any(|n| n.ends_with(".open")));
+    let dir = node_v2.dir.clone();
+    drop(node_v2);
+
+    let mesh = Arc::new(FakeMesh { me: String::new(), shared: Arc::clone(&cluster.shared) });
+    let err = cluster
+        .open_with_origin_and_limits(
+            &dir,
+            mesh,
+            v2_settings,
+            "memory:///different-bucket",
+            64 << 20,
+            ACTIONS_BYTES,
+            4 << 20,
+        )
+        .err()
+        .expect("opening dirty CAS packs against a different bucket must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+}
+
+/// Board 15951: disk admission must reserve physical pack bytes (record headers, stored payload,
+/// TOC entries, and trailer) and consult the managed `HostDisk`'s write policy (`ReadOnly`) and
+/// spare allowance (`HostDisk::govern`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_admission_accounts_for_packed_size_and_disk_policy() {
+    let cluster = Cluster::new();
+    // 1. Tiny 1-byte blobs with uploads blocked: each single-blob put takes 1 + 64 + 64 + 32 = 161
+    //    physical bytes, so `disk_bytes = 512` admits at most 3 puts (483 B) and rejects the 4th
+    //    (644 > 512) with `RESOURCE_EXHAUSTED`, instead of allowing 512 tiny packs!
+    let tiny_writer = cluster.node(
+        "tiny",
+        Settings { disk_bytes: 512, pack_bytes: 1, flush: NEVER, ..settings() },
+        false,
+    );
+    cluster.objects.rule(Op::Put, "_cas/packs/", 100, Act::Refuse);
+    let mut admitted = 0usize;
+    let mut refused = false;
+    for i in 0u64..8 {
+        let b = vec![(i as u8).wrapping_add(1)];
+        let res = tiny_writer.cas.put(vec![(digest(&b), b)]).await;
+        match &res[0] {
+            Ok(()) => admitted += 1,
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(refused, "tiny blobs must hit physical packed-size disk_bytes cap");
+    assert!(
+        admitted <= 3,
+        "512 B disk_bytes must admit at most 3 tiny packs (161 B each), got {admitted}"
+    );
+    cluster.objects.clear();
+
+    // 2. Managed disk marked `ReadOnly` must refuse `PutBlob` with `RESOURCE_EXHAUSTED` and skip
+    //    best-effort disk cache fills.
+    let ro_node = cluster.node("ro", settings(), false);
+    let disk = ro_node.cas.store.disk().clone();
+    disk.set_placement(bucket_cell::host_disk::DiskPlacement::ReadOnly);
+    let b = noise(13_001, 1024);
+    let ro_res = ro_node.cas.put(vec![(digest(&b), b.clone())]).await;
+    assert_eq!(
+        ro_res[0].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "ReadOnly managed disk must refuse CAS puts"
+    );
+    disk.set_placement(bucket_cell::host_disk::DiskPlacement::ReadWrite);
+
+    // 3. Managed disk spare allowance below physical packed size must refuse `PutBlob` with
+    //    `RESOURCE_EXHAUSTED`, and succeed once allowance is restored.
+    disk.govern(512, 0, false);
+    let big = noise(13_002, 1024);
+    let cap_res = ro_node.cas.put(vec![(digest(&big), big.clone())]).await;
+    assert_eq!(
+        cap_res[0].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "managed disk spare allowance below packed size must refuse CAS puts"
+    );
+    disk.govern(u64::MAX, 0, false);
+    ro_node.put(&[&big]).await;
+}
+
+/// Board 15952: pending action bytes, concurrent action bucket writes, writer queue backlog bytes,
+/// and detached `Cas::cache` memory fills are all bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn action_writer_and_cache_backlogs_respect_memory_and_concurrency_caps() {
+    let cluster = Cluster::new();
+
+    // 1. Pending action byte cap: tighten cap to 4 KiB while pack uploads are blocked so queued
+    //    actions wait for their output. Submitting 2 KiB actions hits `RESOURCE_EXHAUSTED` once
+    //    over 4 KiB, then recovers cleanly once actions drain.
+    let node = cluster.node_with_limits(
+        "bounded",
+        Settings { manifest_every: NEVER, flush: NEVER, ..settings() },
+        false,
+        "memory:///test-bucket",
+        4 << 10, // writer_queue_bytes = 4 KiB
+        4 << 10, // max_pending_action_bytes = 4 KiB
+        4 << 10, // cache_fill_bytes = 4 KiB
+    );
+    let out_blob = noise(14_001, 512);
+    node.put(&[&out_blob]).await;
+    let out_d = digest(&out_blob);
+    let mut act_exhausted = false;
+    for i in 0u64..8 {
+        let action = format::sha256(&i.to_le_bytes());
+        let res = node.cas.put_action(action, vec![0xab; 2048], &[out_d]).await;
+        if let Err(status) = res {
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+            act_exhausted = true;
+            break;
+        }
+    }
+    assert!(act_exhausted, "pending action backlog must reject past max_pending_action_bytes");
+    node.flush().await;
+    assert_eq!(
+        node.cas.uploads.pending_action_bytes(),
+        0,
+        "pending_action_bytes must drain cleanly to 0 after flush"
+    );
+
+    // 2. Writer queue byte cap (`4 KiB`): an 8 KiB foreground append exceeds the 4 KiB writer
+    //    backlog cap, returning `RESOURCE_EXHAUSTED` while releasing its disk admission (`dirty == 0`).
+    let oversized_small = noise(14_002, 8192);
+    let w_res = node.cas.put(vec![(digest(&oversized_small), oversized_small)]).await;
+    assert_eq!(
+        w_res[0].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "writer queue byte cap must reject oversized append backlog"
+    );
+    assert_eq!(node.cas.store.dirty(), 0, "rejected append must release its disk admission");
+
+    // 3. Detached `Cas::cache` byte cap (`4 KiB`): reading a 16 KiB remote blob returns the blob
+    //    to the caller while skipping the oversized detached disk cache fill.
+    let writer = cluster.node("writer", settings(), false);
+    let remote_blob = noise(14_003, 16 << 10);
+    writer.put(&[&remote_blob]).await;
+    writer.flush().await;
+    assert_eq!(node.get(&remote_blob).await.as_deref(), Ok(&remote_blob[..]));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        node.cas.counts.cached.load(Ordering::Relaxed),
+        0,
+        "detached cache fill exceeding cache_fill_bytes must be skipped"
+    );
+
+    // 4. Action publisher concurrency cap (`ACTION_WRITES_AT_ONCE = 16`): hold `_cas/ac/` PUTs
+    //    while 24 ready actions are queued and verify `writing_actions()` never exceeds 16, then
+    //    release and verify all 24 publish cleanly.
+    node.cas.uploads.set_max_action_bytes(ACTIONS_BYTES);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(Op::Put, "_cas/ac/", 24, Act::Hold(Arc::clone(&gate), Arc::clone(&held)));
+    for i in 100u64..124 {
+        let action = format::sha256(&i.to_le_bytes());
+        node.cas.put_action(action, vec![0xcd; 64], &[out_d]).await.unwrap();
+    }
+    held.notified().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let in_flight = node.cas.uploads.writing_actions();
+    assert!(in_flight > 0, "at least one action write must be in flight");
+    assert!(
+        in_flight <= upload::ACTION_WRITES_AT_ONCE,
+        "concurrent action writes ({in_flight}) must not exceed ACTION_WRITES_AT_ONCE ({})",
+        upload::ACTION_WRITES_AT_ONCE
+    );
+    gate.add_permits(24);
+    node.flush().await;
+    assert_eq!(node.cas.uploads.writing_actions(), 0);
+    assert_eq!(node.cas.uploads.pending_action_bytes(), 0);
+}
+
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE
 /// from `GetBlob` and `FindMissingBlobs` rather than falsely reporting durable blobs missing,
 /// while preserving successful per-digest reads in the same batch.
@@ -4308,7 +4758,7 @@ mod disk {
         let (injector, runtime) = rig(&[&renaming]);
         runtime.block_on(async {
             let cluster = Cluster::new();
-            let node = cluster.node("a", Settings { disk_bytes: 1000, ..settings() }, false);
+            let node = cluster.node("a", Settings { disk_bytes: 1200, ..settings() }, false);
             node.put(&[&noise(1, 1000)]).await;
             let (gate, held) = hold(&cluster, "_cas/packs/");
             let cas = Arc::clone(&node.cas);
@@ -4317,6 +4767,7 @@ mod disk {
             let window = injector.fault(renaming.clone());
             gate.add_permits(1);
             flushing.await.unwrap().unwrap();
+            node.cas.evict_soon(0);
             assert!(eventually(|| node.files().is_empty()).await, "{:?}", node.files());
             assert!(window.end().total() > 0);
             assert!(
