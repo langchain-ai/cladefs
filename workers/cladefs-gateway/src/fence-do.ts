@@ -521,7 +521,11 @@ export class CellFenceCoordinator extends DurableObject {
 			return json(resp, 200);
 		}
 
-		if (request.method === "POST" && url.pathname === "/activate") {
+		if (
+			request.method === "POST" &&
+			(url.pathname === "/activate" || url.pathname === "/internal-activate")
+		) {
+			const isInternal = url.pathname === "/internal-activate";
 			const body = (await request.json()) as Partial<ActivateRequest>;
 			const holder = parseU64Decimal(body.holder);
 			const token = parseU64Decimal(body.token);
@@ -565,7 +569,10 @@ export class CellFenceCoordinator extends DurableObject {
 				state.pending.token === token.toString()
 					? state.pending
 					: null;
-			const isAdminOrInternal = body.isAdmin === true || body.internalFromHeadPut === true;
+			// Only the server-only `/internal-activate` path (called exclusively after a validated
+			// `PUT .../head` takeover) or an authenticated admin may bypass claimSecret verification
+			// (review 533 #3413; review 535 #3429).
+			const isAdminOrInternal = body.isAdmin === true || isInternal;
 			if (!isAdminOrInternal) {
 				// Non-admin activation MUST authenticate against either an active pending claim OR
 				// the already-active writer's claim secret; never reactivate a released (holder,

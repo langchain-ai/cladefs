@@ -741,7 +741,7 @@ describe("Review 522 security, durability, fencing & unkernel regressions (#3334
 	it("restricts foreign shared reads to checkpoint liveKeys (#3334) and keeps completed forks readable after parent unshare (#3335)", async () => {
 		const admin = makeClient();
 		const parentCell = "p/1";
-		const forkCell = "q/1";
+		const forkCell = "q/10";
 
 		const parent = await CladefsBlockDevice.create({
 			gateway: admin,
@@ -958,7 +958,7 @@ describe("Review 522 security, durability, fencing & unkernel regressions (#3334
 	it("covers Round 3 fixes: pinned fork reads after unshare (#3417), RO latest snapshotState gen (#3418), delayed activate after release (#3413), and own-child ref read (#3416)", async () => {
 		const admin = makeClient();
 		const parentCell = "p/2";
-		const forkCell = "q/2";
+		const forkCell = "q/20";
 
 		const parent = await CladefsBlockDevice.create({
 			gateway: admin,
@@ -1011,7 +1011,7 @@ describe("Review 522 security, durability, fencing & unkernel regressions (#3334
 		});
 
 		// #3416: Tenant q can read its OWN child's reference on parent p/2 (for retry confirmation).
-		const ownRefKey = `tenants/000000000000p/cells/0000000000002/refs/${String(pVer.at).padStart(13, "0")}/000000000000q.0000000000002`;
+		const ownRefKey = `tenants/000000000000p/cells/0000000000002/refs/${String(pVer.at).padStart(13, "0")}/000000000000q.0000000000020`;
 		const ownRefResp = await SELF.fetch(`${BASE_URL}/v1/objects/${ownRefKey}`, {
 			headers: { authorization: `Bearer ${qToken}` },
 		});
@@ -1027,14 +1027,20 @@ describe("Review 522 security, durability, fencing & unkernel regressions (#3334
 		const childToken = childW.token!;
 		await childW.close();
 
-		// #3413: Delayed /activate for the just-released (holder, token) MUST fail with 409!
-		const reactivateResp = await SELF.fetch(`${BASE_URL}/v1/cells/q/2/activate`, {
+		// #3413 & #3429: Delayed /activate for the just-released (holder, token) MUST fail with
+		// 409 even if the caller attempts to inject `internalFromHeadPut: true` or `isAdmin: true`!
+		const reactivateResp = await SELF.fetch(`${BASE_URL}/v1/cells/q/20/activate`, {
 			method: "POST",
 			headers: {
 				authorization: `Bearer ${qToken}`,
 				"content-type": "application/json",
 			},
-			body: JSON.stringify({ holder: childHolder, token: childToken }),
+			body: JSON.stringify({
+				holder: childHolder,
+				token: childToken,
+				internalFromHeadPut: true,
+				isAdmin: true,
+			}),
 		});
 		expect(reactivateResp.status).toBe(409);
 

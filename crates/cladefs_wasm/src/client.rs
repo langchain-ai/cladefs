@@ -515,6 +515,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         version_id: u64,
         child: CellId,
     ) -> Result<HeadSummary, AnyError> {
+        ensure!(
+            parent.id != child.id,
+            "fork child {child} must have a distinct numeric cell ID from parent {parent}"
+        );
         let Some(parent_head) = head::get(&**bucket, parent).await.map_err(|e| anyhow!("{e}"))?
         else {
             return Err(anyhow!(Error::NoCell));
@@ -909,6 +913,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     ) -> Result<KernelSnapshotInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("begin_kernel_snapshot")?;
+        // Flush any earlier acknowledged ordinary writes first so an abort of this snapshot
+        // transaction never rolls back prior block writes (review 535 #3434).
+        self.blocks.flush_async().await?;
         match self.stage_snapshot_header_and_meta(metadata_json, ram_len).await {
             Ok((info, dirty)) => {
                 *self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1033,6 +1040,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     ) -> Result<KernelSnapshotInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("save_kernel_snapshot")?;
+        // Flush any earlier acknowledged ordinary writes first so a failed save's rollback never
+        // discards prior block writes (review 535 #3434).
+        self.blocks.flush_async().await?;
         let result: Result<KernelSnapshotInfo, AnyError> = async {
             let (mut info, mut dirty) =
                 self.stage_snapshot_header_and_meta(metadata_json, ram.len() as u64).await?;

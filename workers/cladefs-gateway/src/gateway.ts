@@ -311,11 +311,15 @@ async function readHeadSummaryByCanonicalCell(
 	return { head, etag: obj.etag ?? null, modifiedMs: obj.uploaded.getTime() };
 }
 
+interface ForkHop {
+	parent: string;
+	at: number;
+	epoch: number;
+}
+
 interface VerifiedForkLineage {
-	/** Direct parent of the caller's child cell (the checkpoint that bounds all inherited extents). */
-	directParent: string;
-	directAt: number;
-	directEpoch: number;
+	/** Every hop from the caller's child up to `targetCell` (inclusive), for hop-by-hop intersection (#3431). */
+	hops: ForkHop[];
 	/** Matched hop pointing directly at `targetCell`. */
 	targetAt: number;
 	targetEpoch: number;
@@ -325,7 +329,7 @@ interface VerifiedForkLineage {
 /**
  * Verifies whether `forkCellHeader` names a live, caller-authorized completed fork cell whose
  * durable lineage (with verified R2 `refs/<at>/<child>` objects at every hop) reaches `targetCell`
- * (review 522 #3335, #3363; review 533 #3409).
+ * (review 522 #3335, #3363; review 533 #3409; review 535 #3431).
  */
 async function resolveForkLineage(
 	env: GatewayEnv,
@@ -345,7 +349,7 @@ async function resolveForkLineage(
 
 	let cur = canonicalFork;
 	const visited = new Set<string>([cur]);
-	let firstHop: { parent: string; at: number; epoch: number } | null = null;
+	const hops: ForkHop[] = [];
 	for (let depth = 0; depth < MAX_FORK_LINEAGE_DEPTH; depth++) {
 		const info = await readHeadSummaryByCanonicalCell(env.BUCKET, cur, headCache);
 		const h = info?.head;
@@ -359,14 +363,10 @@ async function resolveForkLineage(
 		const refMeta = await env.BUCKET.head(refKey);
 		if (!refMeta) return null;
 
-		if (!firstHop) {
-			firstHop = { parent: h.originParent, at: h.originAt, epoch: h.originEpoch };
-		}
+		hops.push({ parent: h.originParent, at: h.originAt, epoch: h.originEpoch });
 		if (h.originParent === targetCell) {
 			return {
-				directParent: firstHop.parent,
-				directAt: firstHop.at,
-				directEpoch: firstHop.epoch,
+				hops,
 				targetAt: h.originAt,
 				targetEpoch: h.originEpoch,
 				isDirectParent: depth === 0,
@@ -381,6 +381,22 @@ async function resolveForkLineage(
 		cur = h.originParent;
 	}
 	return null;
+}
+
+function intersectByteSpans(a: readonly ByteSpan[], b: readonly ByteSpan[]): ByteSpan[] {
+	const out: ByteSpan[] = [];
+	let i = 0;
+	let j = 0;
+	while (i < a.length && j < b.length) {
+		const start = Math.max(a[i].start, b[j].start);
+		const end = Math.min(a[i].end, b[j].end);
+		if (end > start) {
+			out.push({ start, end });
+		}
+		if (a[i].end < b[j].end) i++;
+		else j++;
+	}
+	return out;
 }
 
 function mergeByteSpans(a: ByteSpan[], b: ByteSpan[]): ByteSpan[] {
@@ -445,8 +461,10 @@ async function resolveForeignReadScope(
 	forkCellHeader: string | null | undefined,
 	headCache?: Map<string, HeadSummary | null>,
 	scopeCache?: Map<string, ForeignReadScope>,
+	onlyKey?: string,
+	needDekCap = false,
 ): Promise<ForeignReadScope> {
-	const cacheKey = `${targetCell}|${forkCellHeader ?? ""}`;
+	const cacheKey = `${targetCell}|${forkCellHeader ?? ""}|${onlyKey ?? "*"}|${needDekCap ? "1" : "0"}`;
 	const cached = scopeCache?.get(cacheKey);
 	if (cached) return cached;
 
@@ -462,10 +480,6 @@ async function resolveForeignReadScope(
 	const canPublic = canProbeForeignSharedBase(auth, targetCell);
 
 	const pointMap = new Map<string, { at: number; epoch: number }>();
-	// For a direct child fork, authorize the parent's exact cut `(targetAt, targetEpoch)`. For a
-	// nested fork (`child -> mid -> targetCell`), DO NOT authorize `targetCell`'s earlier whole
-	// checkpoint — instead intersect via `child`'s direct origin checkpoint on `mid` so data
-	// removed by `mid` before `child`'s cut is never exposed (review 533 #3409).
 	if (forkLineage?.isDirectParent) {
 		pointMap.set(`${forkLineage.targetAt}:${forkLineage.targetEpoch}`, {
 			at: forkLineage.targetAt,
@@ -485,8 +499,9 @@ async function resolveForeignReadScope(
 	const liveObjects = new Map<string, LiveObjectScope>();
 	let maxDekGen: number | null = null;
 
-	// MAC-authenticate every checkpoint under `CLADEFS_MASTER_KEY` before trusting its live keys,
-	// byte ranges, or DEK generation cap (review 533 #3408, #3410, #3411).
+	// MAC-authenticate checkpoints under `CLADEFS_MASTER_KEY` with O(1) bounded R2 subrequests
+	// (`onlyKey` restricts tail inspection to the single requested object; review 533 #3408-#3411;
+	// review 535 #3431, #3435, #3436).
 	if (env.CLADEFS_MASTER_KEY && (!targetHead.defaultTenant || !canPublic)) {
 		ensureWasmSync();
 		const bridge = createR2Bridge(env.BUCKET);
@@ -505,8 +520,13 @@ async function resolveForeignReadScope(
 						targetCell,
 						p.at,
 						bytes,
+						onlyKey,
+						needDekCap,
 					),
 				) as CheckpointScope;
+				for (const k of parsed.liveKeys) {
+					liveKeys.add(k);
+				}
 				for (const item of parsed.liveObjects) {
 					addLiveObjectScope(liveKeys, liveObjects, item);
 				}
@@ -519,36 +539,82 @@ async function resolveForeignReadScope(
 			}
 		}
 
-		// 2. Nested fork (`child -> mid -> targetCell`): inspect ONLY `child`'s direct origin
-		//    checkpoint on `mid` and grant ONLY `targetCell` objects that actually survived into
-		//    `child`'s cut (review 533 #3409).
+		// 2. Nested fork (`child -> mid -> ... -> targetCell`): intersect BOTH live keys AND per-
+		//    object byte spans across EVERY hop's MAC-authenticated checkpoint so neither an
+		//    intermediate signer nor an earlier ancestor cut can widen grants (review 533 #3409;
+		//    review 535 #3431).
 		if (forkLineage && !forkLineage.isDirectParent) {
-			const directCkptKey = checkpointKey(
-				forkLineage.directParent,
-				forkLineage.directAt,
-				forkLineage.directEpoch,
-			);
-			const obj = await env.BUCKET.get(directCkptKey);
-			if (obj) {
+			let intersectedKeys: Set<string> | null = null;
+			let intersectedObj: LiveObjectScope | null = null;
+			let hopFailed = false;
+
+			for (const hop of forkLineage.hops) {
+				const hopCkptKey = checkpointKey(hop.parent, hop.at, hop.epoch);
+				const obj = await env.BUCKET.get(hopCkptKey);
+				if (!obj) {
+					hopFailed = true;
+					break;
+				}
 				try {
 					const bytes = new Uint8Array(await obj.arrayBuffer());
 					const parsed = JSON.parse(
 						await inspectAuthenticatedCheckpointScope(
 							bridge,
 							env.CLADEFS_MASTER_KEY,
-							forkLineage.directParent,
-							forkLineage.directAt,
+							hop.parent,
+							hop.at,
 							bytes,
+							onlyKey,
+							false,
 						),
 					) as CheckpointScope;
-					for (const item of parsed.liveObjects) {
-						const itemClass = classify(item.key);
-						if (itemClass.cell === targetCell) {
-							addLiveObjectScope(liveKeys, liveObjects, item);
+					const hopKeys = new Set<string>(
+						parsed.liveKeys.filter((k) => classify(k).cell === targetCell),
+					);
+					if (intersectedKeys === null) {
+						intersectedKeys = hopKeys;
+					} else {
+						for (const k of intersectedKeys) {
+							if (!hopKeys.has(k)) intersectedKeys.delete(k);
+						}
+					}
+					if (onlyKey) {
+						const matched = parsed.liveObjects.find((item) => item.key === onlyKey) ?? null;
+						if (!matched) {
+							intersectedObj = null;
+							hopFailed = true;
+							break;
+						}
+						if (intersectedObj === null) {
+							intersectedObj = {
+								...matched,
+								allowedRanges: matched.allowedRanges.map((r) => ({ ...r })),
+							};
+						} else {
+							intersectedObj = {
+								key: matched.key,
+								fullObject: intersectedObj.fullObject && matched.fullObject,
+								tailStart: matched.tailStart,
+								tailEnd: matched.tailEnd,
+								allowedRanges: intersectByteSpans(
+									intersectedObj.allowedRanges,
+									matched.allowedRanges,
+								),
+							};
 						}
 					}
 				} catch {
-					// Fail closed on unauthenticated or mismatched checkpoints.
+					hopFailed = true;
+					break;
+				}
+			}
+
+			if (!hopFailed && intersectedKeys) {
+				for (const k of intersectedKeys) {
+					liveKeys.add(k);
+				}
+				if (intersectedObj && intersectedObj.allowedRanges.length > 0) {
+					addLiveObjectScope(liveKeys, liveObjects, intersectedObj);
 				}
 			}
 		}
@@ -601,6 +667,8 @@ async function authorizeObjectWithScope(
 		}
 		const headInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
 		if (!headInfo) return { allowed: false };
+		const onlyKey =
+			classified.kind === "segment" || classified.kind === "extent" ? objectKey : undefined;
 		const scope = await resolveForeignReadScope(
 			env,
 			auth,
@@ -609,6 +677,8 @@ async function authorizeObjectWithScope(
 			forkCellHeader,
 			headCache,
 			scopeCache,
+			onlyKey,
+			false,
 		);
 		const allowed = authorizeForeignSharedRead(auth, headInfo.head, classified, objectKey, scope);
 		if (!allowed) return { allowed: false };
@@ -847,17 +917,17 @@ async function handleHeadPut(
 		);
 	}
 
-	// If this CAS established a new active writer epoch in R2, promote the DO active holder
-	// immediately so displaced tabs see fencing right away (review 514 #3278; review 522 #3337).
+	// If this CAS established a new active writer epoch in R2, promote the DO active holder via
+	// the server-only `/internal-activate` endpoint so public `/activate` can never forge this
+	// privilege (review 514 #3278; review 522 #3337; review 535 #3429).
 	if (transition.isTakeover && transition.nextHolder !== "0") {
-		await stub.fetch("https://fence.internal/activate", {
+		await stub.fetch("https://fence.internal/internal-activate", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
 				holder: transition.nextHolder,
 				token: transition.nextToken,
 				claimSecret: claimSecret ?? undefined,
-				internalFromHeadPut: true,
 				observedHeadToken: transition.nextToken,
 				observedHeadHolder: transition.nextHolder,
 			}),
@@ -1423,6 +1493,10 @@ async function handleKms(
 			canonicalCell,
 			headSummary,
 			forkCellHeader,
+			undefined,
+			undefined,
+			undefined,
+			true,
 		);
 		if (!authorizeForeignSharedRead(auth, headSummary, undefined, undefined, foreignScope)) {
 			return jsonResponse(env, { error: "foreign cell has no authorized shared versions" }, 403);
@@ -1584,13 +1658,19 @@ async function handleCellAction(
 	const observedHeadToken = headInfo?.head.token;
 	const observedHeadHolder = headInfo?.head.holder;
 
+	// Strictly allowlist public request fields forwarded to `CELL_FENCE` so callers can NEVER
+	// smuggle privileged flags (`isAdmin`, `internalFromHeadPut`, `observedHead*`; review 535
+	// #3429).
 	const stub = env.CELL_FENCE.get(env.CELL_FENCE.idFromName(canonicalCell));
 	const claimSecret =
 		typeof parsed.value.claimSecret === "string"
 			? parsed.value.claimSecret
 			: (request.headers.get("x-cladefs-claim-secret") ?? undefined);
 	const forwarded = {
-		...parsed.value,
+		holder: parsed.value.holder,
+		token: parsed.value.token,
+		softTtlMs: parsed.value.softTtlMs,
+		force: parsed.value.force,
 		claimSecret,
 		isAdmin: auth.admin,
 		observedHeadToken,

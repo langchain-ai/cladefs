@@ -445,18 +445,22 @@ fn merge_spans(mut spans: Vec<(u64, u64)>) -> Vec<ByteSpan> {
 }
 
 /// Authenticates `checkpoint_bytes` against `target_cell`'s live R2 `head` and KMS ring via
-/// `checkpoint::decode_under`, requires `state.through == Some(expected_at)`, and computes BOTH:
-/// - exact `max_live_dek_gen` from the authenticated tails of `target_cell`'s live data objects
-///   (never trusting an unauthenticated header or a newer rotated private DEK; review 533 #3410,
-///   #3411), and
-/// - exact stored part + tail byte ranges per live object so discarded parts in packed segments
-///   are denied to foreign readers (review 533 #3408).
+/// `checkpoint::decode_under`, requires `state.through == Some(expected_at)`, and bounds R2
+/// subrequests to O(1) (review 533 #3408, #3410, #3411; review 535 #3435, #3436):
+/// - When `only_key` is `Some(k)`: inspects `object::tail` ONLY for `k` (1 R2 subrequest) and
+///   validates every live extent's `[offset, offset + len)` against `parts.frame.data_len` with
+///   checked arithmetic before expanding part indices.
+/// - When `only_key` is `None`: returns `live_keys` from `state.extents` with zero tail fetches,
+///   and when `need_dek_cap` is true resolves `max_live_dek_gen` in O(1) (directly from head when
+///   `deks.len() == 1`, or by probing up to 8 newest own-cell live objects + checkpoint signer).
 pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
     bucket: Arc<B>,
     master_keys: MasterKeys,
     target_cell: CellId,
     expected_at: u64,
     checkpoint_bytes: &[u8],
+    only_key: Option<&str>,
+    need_dek_cap: bool,
 ) -> Result<CheckpointScope, Error> {
     let Some(target_head) = head::get(&*bucket, target_cell).await? else {
         return Err(Error::NoCell);
@@ -492,74 +496,119 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
         )));
     }
 
-    // Group live plaintext extent intervals `[offset, offset + len)` by storage object key.
+    // Group live plaintext extent intervals `[offset, offset + len)` by storage object key,
+    // rejecting arithmetic overflow up front (review 535 #3435).
     let mut by_key: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     for loc in state.extents.values() {
-        let end = loc.offset.saturating_add(loc.len);
+        let end = loc.offset.checked_add(loc.len).ok_or_else(|| {
+            Error::Corrupt(format!("checkpoint extent range overflow on {}", loc.key))
+        })?;
         by_key.entry(loc.key.to_string()).or_default().push((loc.offset, end));
     }
 
     let mut max_live_dek_gen: Option<u32> = None;
-    let mut live_objects = Vec::with_capacity(by_key.len());
+    let mut live_objects = Vec::new();
 
-    for (key, intervals) in &by_key {
-        let Some(owner) = layout::owner(key) else { continue };
-        let Some(tail) = object::tail(&*bucket, key).await? else { continue };
+    // O(1) single-object inspection path for GET/HEAD/batch (review 535 #3436).
+    if let Some(req_key) = only_key
+        && let Some(intervals) = by_key.get(req_key)
+    {
+        let owner = layout::owner(req_key)
+            .ok_or_else(|| Error::Corrupt(format!("checkpoint live key {req_key} has no owner")))?;
+        let Some(tail) = object::tail(&*bucket, req_key).await? else {
+            return Err(Error::Lost(req_key.to_string()));
+        };
         let parts = tail.open(&ring.of(owner.id))?;
-        let obj_dek_gen = parts.frame.encryption.keyed().0.generation;
-        if owner == target_cell {
-            max_live_dek_gen = Some(max_live_dek_gen.map_or(obj_dek_gen, |g| g.max(obj_dek_gen)));
-        }
         let tail_span = parts.frame.tail();
-        let is_own_extent = matches!(layout::kind(key), layout::Kind::Extent { .. });
-        if is_own_extent {
+        let data_len = parts.frame.data_len;
+        let total_parts = parts.frame.parts();
+
+        // Validate every extent interval against authenticated `data_len` BEFORE expanding part
+        // indices so malformed checkpoints cannot OOM or spoof `all_parts_live` (review 535 #3435).
+        for &(start, end) in intervals {
+            if end > data_len {
+                return Err(Error::Corrupt(format!(
+                    "checkpoint extent {start}..{end} exceeds authenticated data_len {data_len} on {req_key}"
+                )));
+            }
+        }
+
+        if matches!(layout::kind(req_key), layout::Kind::Extent { .. }) {
             live_objects.push(LiveObjectScope {
-                key: key.clone(),
+                key: req_key.to_string(),
                 full_object: true,
                 tail_start: tail_span.start,
                 tail_end: tail_span.end,
                 allowed_ranges: vec![ByteSpan { start: 0, end: tail_span.end }],
             });
-            continue;
-        }
-
-        // Packed segment: include ONLY the stored part byte ranges overlapping at least one live
-        // extent, plus the authenticated tail (review 533 #3408).
-        let mut live_part_indices = BTreeSet::new();
-        for &(start, end) in intervals {
-            if end <= start {
-                continue;
+        } else {
+            let mut live_part_indices = BTreeSet::new();
+            for &(start, end) in intervals {
+                if end <= start {
+                    continue;
+                }
+                for p_idx in parts.frame.parts_of(start..end) {
+                    if p_idx >= total_parts {
+                        return Err(Error::Corrupt(format!(
+                            "checkpoint extent part index {p_idx} >= total parts {total_parts} on {req_key}"
+                        )));
+                    }
+                    live_part_indices.insert(p_idx);
+                }
             }
-            for p_idx in parts.frame.parts_of(start..end) {
-                live_part_indices.insert(p_idx);
+            let all_parts_live = total_parts > 0 && live_part_indices.len() as u64 == total_parts;
+            let mut raw_spans = Vec::with_capacity(live_part_indices.len() + 1);
+            for p_idx in live_part_indices {
+                let part = parts.part(p_idx)?;
+                let p_end = part.stored.offset.checked_add(part.stored.len).ok_or_else(|| {
+                    Error::Corrupt(format!("stored part range overflow on {req_key}"))
+                })?;
+                raw_spans.push((part.stored.offset, p_end));
             }
+            raw_spans.push((tail_span.start, tail_span.end));
+            live_objects.push(LiveObjectScope {
+                key: req_key.to_string(),
+                full_object: all_parts_live,
+                tail_start: tail_span.start,
+                tail_end: tail_span.end,
+                allowed_ranges: merge_spans(raw_spans),
+            });
         }
-        let total_parts = parts.frame.parts();
-        let all_parts_live = total_parts > 0 && live_part_indices.len() as u64 == total_parts;
-        let mut raw_spans = Vec::with_capacity(live_part_indices.len() + 1);
-        for p_idx in live_part_indices {
-            if let Ok(part) = parts.part(p_idx) {
-                raw_spans
-                    .push((part.stored.offset, part.stored.offset.saturating_add(part.stored.len)));
-            }
-        }
-        raw_spans.push((tail_span.start, tail_span.end));
-        let allowed_ranges = merge_spans(raw_spans);
-        live_objects.push(LiveObjectScope {
-            key: key.clone(),
-            full_object: all_parts_live,
-            tail_start: tail_span.start,
-            tail_end: tail_span.end,
-            allowed_ranges,
-        });
     }
 
-    // If `target_cell` has no own live objects in this version (e.g. empty cut or pure inherited
-    // pass-through), fall back to the authenticated checkpoint's own signing DEK generation.
-    if max_live_dek_gen.is_none()
-        && let Ok(frame) = extent_frame::Frame::of(checkpoint_bytes)
-    {
-        max_live_dek_gen = Some(frame.encryption.keyed().0.generation);
+    // O(1) DEK cap resolution for `/v1/kms/unwrap` (review 535 #3436).
+    if need_dek_cap {
+        if target_head.deks.len() == 1 {
+            max_live_dek_gen = Some(target_head.deks[0].generation);
+        } else {
+            let mut own_keys: Vec<(u64, &String)> = by_key
+                .keys()
+                .filter_map(|k| {
+                    if layout::owner(k) != Some(target_cell) {
+                        return None;
+                    }
+                    let seg = match layout::kind(k) {
+                        layout::Kind::Segment { segment, .. }
+                        | layout::Kind::Extent { segment, .. } => segment,
+                        _ => 0,
+                    };
+                    Some((seg, k))
+                })
+                .collect();
+            own_keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+            for &(_, key) in own_keys.iter().take(8) {
+                if let Some(tail) = object::tail(&*bucket, key).await? {
+                    let parts = tail.open(&ring.of(target_cell.id))?;
+                    let g = parts.frame.encryption.keyed().0.generation;
+                    max_live_dek_gen = Some(max_live_dek_gen.map_or(g, |cur| cur.max(g)));
+                }
+            }
+            if max_live_dek_gen.is_none()
+                && let Ok(frame) = extent_frame::Frame::of(checkpoint_bytes)
+            {
+                max_live_dek_gen = Some(frame.encryption.keyed().0.generation);
+            }
+        }
     }
 
     Ok(CheckpointScope {
@@ -727,6 +776,18 @@ pub fn validate_head_transition(
                         next.epoch
                     )));
                 }
+            }
+            // When `end` advances, every newly acknowledged segment (`prev.end..next.end`) MUST
+            // map to `next.epoch` — preventing a writer from omitting its new run and extending a
+            // fenced writer's previous run (review 535 #3433).
+            if next.end > prev.end && next.epoch_of(prev.end) != Some(next.epoch) {
+                return Err(Error::Corrupt(format!(
+                    "head advancing end {}..{} must map new segments to current epoch {} (got {:?})",
+                    prev.end,
+                    next.end,
+                    next.epoch,
+                    next.epoch_of(prev.end)
+                )));
             }
             if next.swaps < prev.swaps {
                 return Err(Error::Corrupt(format!(

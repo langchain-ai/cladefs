@@ -909,15 +909,24 @@ pub async fn inspect_authenticated_checkpoint_scope_js(
     target_cell: &str,
     expected_at: f64,
     checkpoint_bytes: &[u8],
+    only_key: Option<String>,
+    need_dek_cap: bool,
 ) -> Result<String, JsValue> {
     let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
     let master_keys = MasterKeys::parse(master_keys_text, "CLADEFS_MASTER_KEY").map_err(js_err)?;
     let cell = parse_cell(target_cell)?;
     let at_u64 = parse_js_u64("expected_at", expected_at)?;
-    let scope =
-        inspect_authenticated_checkpoint_scope(bucket, master_keys, cell, at_u64, checkpoint_bytes)
-            .await
-            .map_err(js_err)?;
+    let scope = inspect_authenticated_checkpoint_scope(
+        bucket,
+        master_keys,
+        cell,
+        at_u64,
+        checkpoint_bytes,
+        only_key.as_deref(),
+        need_dek_cap,
+    )
+    .await
+    .map_err(js_err)?;
     serde_json::to_string(&scope).map_err(js_err)
 }
 

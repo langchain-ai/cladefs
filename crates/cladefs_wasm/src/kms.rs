@@ -139,6 +139,13 @@ pub async fn resolve_ring_bounded(
             encrypting = Some(KeyId { cell: cell.id, generation });
         }
         for inherited in &head.inherited {
+            // Reject numeric cell-ID collisions between child and ancestor (review 533/535 #3432).
+            if inherited.cell.id == cell.id {
+                return Err(Error::Corrupt(format!(
+                    "cell {cell}: inherited DEK for {} collides with own numeric cell ID {}",
+                    inherited.cell, cell.id
+                )));
+            }
             let kek = cell_keks.get(&inherited.dek.kek).ok_or_else(|| {
                 Error::Corrupt(format!(
                     "cell {cell}'s inherited DEK for {} names missing KEK generation {}",
@@ -306,15 +313,13 @@ pub async fn prepare_fork_keys(
 
     let mut inherited = Vec::new();
     for (ancestor, generation, secret) in parent_ring.clone_deks() {
-        if ancestor != child {
-            inherited.push(wrap_inherited(
-                (&kek_secret, FIRST),
-                child,
-                ancestor,
-                generation,
-                &secret,
-            ));
+        if ancestor.id == child.id {
+            return Err(Error::Corrupt(format!(
+                "fork child {child} collides with ancestor {ancestor}'s numeric cell ID {}",
+                child.id
+            )));
         }
+        inherited.push(wrap_inherited((&kek_secret, FIRST), child, ancestor, generation, &secret));
     }
     Ok((vec![kek], vec![dek], inherited))
 }
