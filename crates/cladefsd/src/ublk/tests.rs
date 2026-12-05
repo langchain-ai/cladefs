@@ -10,7 +10,6 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 
 /// A host's ublk as a test scripts it.
-#[derive(Default)]
 struct Scripted {
     /// What it was asked, in order: `"<command> <id>"`.
     asked: Mutex<Vec<String>>,
@@ -23,10 +22,25 @@ struct Scripted {
     leftovers: Arc<Leftovers>,
     /// A device's queue's, whose reads stopping or not each `stop` says, as it is asked.
     watching: Mutex<Option<Arc<Shared>>>,
-    /// Optional scripted kernel `(major, minor)` release.
+    /// Optional scripted kernel `(major, minor)` release (defaults to 6.11+).
     release: Mutex<Option<(u32, u32)>>,
     /// Optional `ublks_max` slot cap; `add` fails with `EACCES` when `devices.len() >= cap`.
     max_devices: Mutex<Option<usize>>,
+}
+
+impl Default for Scripted {
+    fn default() -> Self {
+        Self {
+            asked: Mutex::default(),
+            failing: Mutex::default(),
+            devices: Mutex::default(),
+            claimed: Mutex::default(),
+            leftovers: Arc::default(),
+            watching: Mutex::default(),
+            release: Mutex::new(Some(MIN_ASYNC_DELETE_KERNEL)),
+            max_devices: Mutex::default(),
+        }
+    }
 }
 
 impl Scripted {
@@ -236,19 +250,25 @@ fn a_kernel_without_unwaited_deletes_mounts_nothing() {
     assert_eq!(parse_kernel_release("not-a-release"), None);
     assert_eq!(parse_kernel_release(""), None);
 
-    // Pre-6.11 kernels fail immediately without calling ADD_DEV or waiting DEL_DEV (board 15973).
-    for old in [(5, 15), (6, 8), (6, 9), (6, 10)] {
+    // Pre-6.11 or unknown kernel releases fail immediately without calling ADD_DEV or waiting
+    // DEL_DEV (board 15973, review 547 #3539).
+    for old in [None, Some((5, 15)), Some((6, 8)), Some((6, 9)), Some((6, 10))] {
         let (kernel, probed) = (Scripted::default(), Probed::default());
-        *kernel.release.lock().unwrap() = Some(old);
+        *kernel.release.lock().unwrap() = old;
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{old:?}");
-        assert_eq!(kernel.asked(), Vec::<String>::new(), "pre-6.11 must not add/delete a probe");
+        assert_eq!(
+            kernel.asked(),
+            Vec::<String>::new(),
+            "pre-6.11/unknown must not add/delete a probe"
+        );
         assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{old:?}");
         assert_eq!(kernel.asked(), Vec::<String>::new());
     }
 
-    // Even on >= 6.11 (or unknown release), a `delete_async` refusal never issues a waiting
-    // `DEL_DEV`; it records the probe ID in `leftovers` and caches `ENOTSUP`.
+    // Even on a downstream >= 6.11 kernel lacking `DEL_DEV_ASYNC`, a `delete_async` refusal
+    // never issues a waiting `DEL_DEV` and does not record an un-deletable leftover; it caches
+    // `ENOTSUP`.
     for refusal in [enotsupp, Errno::ENOTSUP, Errno::EINVAL] {
         let (kernel, probed) = (Scripted::default(), Probed::default());
         *kernel.release.lock().unwrap() = Some((6, 11));
@@ -256,7 +276,7 @@ fn a_kernel_without_unwaited_deletes_mounts_nothing() {
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
         let probing = ["exclusive 0", "add 7", "delete_async 7"];
         assert_eq!(kernel.asked(), probing, "{refusal}");
-        assert_eq!(kernel.leftovers.ids(), BTreeSet::from([7]), "probe device recorded");
+        assert_eq!(kernel.leftovers.ids(), BTreeSet::new(), "no un-deletable leftover recorded");
         assert_eq!(probed.check(&kernel), Err(Errno::ENOTSUP), "{refusal}");
         assert_eq!(kernel.asked(), Vec::<String>::new(), "probed again");
     }
@@ -434,13 +454,35 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
     assert_eq!(ublk.probed.check(&kernel), Ok(()));
     assert_eq!(kernel.asked(), ["exclusive 0", "add 7", "delete_async 7"]);
 
-    // Pre-6.11 kernels are rejected on sweep too without inspecting or deleting devices.
-    let old_kernel = Scripted::default();
-    *old_kernel.release.lock().unwrap() = Some((6, 9));
-    old_kernel.hold(0, owner_flags(dead));
-    let old_ublk = Ublk::default();
-    assert_eq!(old_ublk.sweep_on_kernel(&old_kernel, own, |pid| pid == own), Err(Errno::ENOTSUP));
-    assert_eq!(old_kernel.asked(), Vec::<String>::new());
+    // Pre-6.11 or unknown kernels are rejected on sweep too without inspecting or deleting devices.
+    for old in [None, Some((6, 9))] {
+        let old_kernel = Scripted::default();
+        *old_kernel.release.lock().unwrap() = old;
+        old_kernel.hold(0, owner_flags(dead));
+        let old_ublk = Ublk::default();
+        assert_eq!(
+            old_ublk.sweep_on_kernel(&old_kernel, own, |pid| pid == own),
+            Err(Errno::ENOTSUP)
+        );
+        assert_eq!(old_kernel.asked(), Vec::<String>::new());
+    }
+
+    // On a downstream >= 6.11 kernel lacking `DEL_DEV_ASYNC`, restarting with an existing orphan
+    // observes `ENOTSUP` during sweep and caches it so `probed.check` never leaks another probe
+    // device (review 547 #3539).
+    for refusal in [Errno::from_raw(sys::ENOTSUPP), Errno::ENOTSUP, Errno::EINVAL] {
+        let kernel = Scripted::default();
+        kernel.hold(0, owner_flags(dead));
+        kernel.fail("delete_async", [refusal]);
+        let ublk = Ublk::default();
+        assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Err(Errno::ENOTSUP));
+        assert_eq!(
+            kernel.asked(),
+            ["exclusive 0", "devices 0", "info2 0", "stop 0", "delete_async 0"]
+        );
+        assert_eq!(ublk.probed.check(&kernel), Err(Errno::ENOTSUP));
+        assert_eq!(kernel.asked(), Vec::<String>::new(), "must not allocate another probe");
+    }
 }
 
 /// A queue whose start finishes after drain's `stop_reads` pass stops its reads immediately on

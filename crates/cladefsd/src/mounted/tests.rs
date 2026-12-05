@@ -37,6 +37,10 @@ struct FakeState {
     /// Whether a start waits until it is cancelled, as one whose kernel reads it as it adds it,
     /// those reads waiting for object storage out of reach.
     stall_starts: bool,
+    /// Whether a start waits unconditionally (even after `starting.cancel()`), letting a test
+    /// hold `backend.start` pending until drain's initial `stop_reads` pass finishes (review 547
+    /// #3540).
+    hold_starts: bool,
     /// Starts under way.
     starting: usize,
     /// The devices whose start was cancelled.
@@ -139,7 +143,9 @@ impl Backend for FakeBackend {
         starting.on_cancel(Box::new(move || {
             fake.with(|state| state.cancelled.insert(id));
         }));
-        self.0.wait(|state| !state.stall_starts || state.cancelled.contains(&id));
+        self.0.wait(|state| {
+            (!state.stall_starts || state.cancelled.contains(&id)) && !state.hold_starts
+        });
         self.0.with(|state| {
             state.starting -= 1;
             state.attached.insert(id);
@@ -752,7 +758,7 @@ fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
     let (daemon, fake) = daemon(dir.path());
     let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
     fake.with(|state| {
-        state.stall_starts = true;
+        state.hold_starts = true;
         state.stall_claims = true;
     });
 
@@ -774,16 +780,17 @@ fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
     }
 
     // Simulate the race where drain begins and its initial `stop_reads` pass runs BEFORE
-    // `backend.start` finishes attaching device 0; then release `stall_starts` so `start`
-    // completes with `drain::draining` already true.
+    // `backend.start` finishes attaching device 0 (`hold_starts` prevents `starting.cancel()`
+    // from attaching early; review 547 #3540); then release `hold_starts` so `start` completes
+    // after the initial `stop_reads` pass with `drain::draining` already true.
     daemon.draining.send_replace(true);
     stop_reads(&daemon);
     fake.with(|state| {
         assert!(
-            state.stopping.is_empty(),
+            state.attached.is_empty() && state.stopping.is_empty(),
             "device 0 was not attached yet when initial stop_reads ran"
         );
-        state.stall_starts = false;
+        state.hold_starts = false;
     });
 
     assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));

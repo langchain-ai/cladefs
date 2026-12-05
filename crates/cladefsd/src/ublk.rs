@@ -314,7 +314,9 @@ impl Ublk {
 
     /// Reclaims orphaned devices through `kernel` without allocating a probe device first, so a
     /// full ublk host (`ublks_max` occupied by dead daemons) can free slots before probing
-    /// (board 15971).
+    /// (board 15971). If sweeping an existing orphan proves `DEL_DEV_ASYNC` is unsupported, caches
+    /// `ENOTSUP` in [`Self::probed`] so subsequent starts do not allocate another probe device
+    /// (review 547 #3539).
     fn sweep_on_kernel<K: Kernel>(
         &self,
         kernel: &K,
@@ -325,7 +327,11 @@ impl Ublk {
         if let Some(Err(errno)) = self.probed.known() {
             return Err(errno);
         }
-        sweep_on(kernel, own, alive)
+        let res = sweep_on(kernel, own, alive);
+        if res == Err(Errno::ENOTSUP) {
+            self.probed.record_unsupported();
+        }
+        res
     }
 }
 
@@ -377,25 +383,51 @@ impl Probed {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Rejects kernels whose `uname` release predates Linux 6.11 (`DEL_DEV_ASYNC`) without
-    /// allocating a probe device or calling waiting `DEL_DEV` (board 15973).
+    /// Records that `DEL_DEV_ASYNC` is unsupported (e.g. observed while sweeping an existing
+    /// orphan after restart; review 547 #3539).
+    fn record_unsupported(&self) {
+        let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        probed.get_or_insert(Err(Errno::ENOTSUP));
+    }
+
+    /// Rejects kernels whose `uname` release is unknown or predates Linux 6.11 (`DEL_DEV_ASYNC`)
+    /// without allocating a probe device or calling waiting `DEL_DEV` (board 15973, review 547
+    /// #3539).
     fn reject_unsupported_release<K: Kernel>(&self, kernel: &K) -> Result<(), Errno> {
         let mut probed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = *probed {
             return found;
         }
-        if let Some((major, minor)) = kernel.release()
-            && (major, minor) < MIN_ASYNC_DELETE_KERNEL
-        {
-            log::error!(
-                "cladefsd: Linux {major}.{minor} predates {}.{} (DEL_DEV_ASYNC): mounting no disks",
-                MIN_ASYNC_DELETE_KERNEL.0,
-                MIN_ASYNC_DELETE_KERNEL.1,
-            );
-            *probed = Some(Err(Errno::ENOTSUP));
-            return Err(Errno::ENOTSUP);
+        Self::check_release_locked(kernel, &mut probed)
+    }
+
+    fn check_release_locked<K: Kernel>(
+        kernel: &K,
+        probed: &mut Option<Result<(), Errno>>,
+    ) -> Result<(), Errno> {
+        match kernel.release() {
+            Some(version) if version >= MIN_ASYNC_DELETE_KERNEL => Ok(()),
+            Some((major, minor)) => {
+                log::error!(
+                    "cladefsd: Linux {major}.{minor} predates {}.{} (DEL_DEV_ASYNC): mounting no \
+                     disks",
+                    MIN_ASYNC_DELETE_KERNEL.0,
+                    MIN_ASYNC_DELETE_KERNEL.1,
+                );
+                *probed = Some(Err(Errno::ENOTSUP));
+                Err(Errno::ENOTSUP)
+            }
+            None => {
+                log::error!(
+                    "cladefsd: cannot determine Linux kernel release ({}.{}+ required for \
+                     DEL_DEV_ASYNC): mounting no disks",
+                    MIN_ASYNC_DELETE_KERNEL.0,
+                    MIN_ASYNC_DELETE_KERNEL.1,
+                );
+                *probed = Some(Err(Errno::ENOTSUP));
+                Err(Errno::ENOTSUP)
+            }
         }
-        Ok(())
     }
 
     /// What the probe through `kernel` found: probed now if it wasn't, or failed otherwise than
@@ -405,17 +437,7 @@ impl Probed {
         if let Some(found) = *probed {
             return found;
         }
-        if let Some((major, minor)) = kernel.release()
-            && (major, minor) < MIN_ASYNC_DELETE_KERNEL
-        {
-            log::error!(
-                "cladefsd: Linux {major}.{minor} predates {}.{} (DEL_DEV_ASYNC): mounting no disks",
-                MIN_ASYNC_DELETE_KERNEL.0,
-                MIN_ASYNC_DELETE_KERNEL.1,
-            );
-            *probed = Some(Err(Errno::ENOTSUP));
-            return Err(Errno::ENOTSUP);
-        }
+        Self::check_release_locked(kernel, &mut probed)?;
         let found = probe(kernel);
         if matches!(found, Ok(()) | Err(Errno::ENOTSUP)) {
             *probed = Some(found);
@@ -427,9 +449,10 @@ impl Probed {
 /// Probes through `kernel` whether its kernel deletes a device without waiting for its last
 /// opener: adds a device, never started, and deletes it with `DEL_DEV_ASYNC`. Never issues a
 /// waiting `DEL_DEV` (which in Linux 6.9 releases `ublk_ctl_mutex` and waits on IDR freedom,
-/// stalling indefinitely if a co-resident ublk service reuses the ID; board 15973): pre-6.11
-/// kernels are rejected up front via [`Kernel::release`], and any unexpected `DEL_DEV_ASYNC`
-/// refusal records the probe device in `leftovers` and returns `ENOTSUP` without waiting.
+/// stalling indefinitely if a co-resident ublk service reuses the ID; board 15973): pre-6.11 or
+/// unknown releases are rejected up front via [`Kernel::release`], and any unexpected
+/// `DEL_DEV_ASYNC` refusal returns `ENOTSUP` without waiting (or recording an un-deletable
+/// leftover; review 547 #3539).
 fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
     let info = sys::DevInfo {
         nr_hw_queues: 1,
@@ -454,7 +477,6 @@ fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
                 "cladefsd: the kernel deletes no ublk device without waiting for its last opener \
                  ({errno}; Linux 6.11+ does): mounting no disks"
             );
-            kernel.leftovers().insert(id);
             Err(Errno::ENOTSUP)
         }
         Err(errno) => {
@@ -532,9 +554,9 @@ trait Kernel {
 /// whose dispatch compares its whole encoding with its number, hotbed review 507 #3202) refuses
 /// mounts for ([`probe`]); its own `ENOTSUPP` said `ENOTSUP`.
 fn delete<K: Kernel>(kernel: &K, id: u32) -> Result<(), Errno> {
-    kernel.delete_async(id).map_err(|errno| match errno.raw() {
-        sys::ENOTSUPP => Errno::ENOTSUP,
-        _ => errno,
+    kernel.delete_async(id).map_err(|errno| match unsupported(errno) {
+        true => Errno::ENOTSUP,
+        false => errno,
     })
 }
 
