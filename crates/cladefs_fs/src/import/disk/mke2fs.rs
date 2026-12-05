@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The host's `mke2fs`, checked before an ext4 disk import first uses it (board 16112).
+//! The host's `mke2fs`, checked before each ext4 disk import uses it (board 16112).
 //!
 //! An ext4 import streams a tar into `mke2fs -d -`. `mke2fs` reads a tar there only from
 //! e2fsprogs 1.47.1 on, and only when it can load libarchive as it runs (it `dlopen`s
@@ -10,18 +10,17 @@
 //! `mke2fs` takes `-` for a directory's path and fails on its xattrs ("set_inode_xattr: No such
 //! file or directory while listing attributes of "-""); a newer one without libarchive says
 //! "you need libarchive". [`checked`] refuses either before an import starts, naming what the
-//! host lacks, with `ENOTSUP`.
+//! host lacks, with `ENOTSUP`. Each import checks again, a few milliseconds of an import's seconds:
+//! what passed once may not later, the package downgraded or libarchive removed with the
+//! executable unchanged (review 632).
 
 use super::{MIN_EXT4_BYTES, ScratchDir, find_tool};
 use anyhow::{Context as _, bail};
 use cladefs_core::error::Errno;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The oldest e2fsprogs whose `mke2fs -d` reads a tar archive (its release notes: "Mke2fs -d
 /// can now support an input tar file if the libarchive library is available").
@@ -54,29 +53,12 @@ impl fmt::Display for Version {
     }
 }
 
-/// Which executable a path named when it was checked: its path, and the file's device, inode,
-/// modification time and size, which a package manager's upgrade or downgrade of it changes.
-type Identity = (PathBuf, u64, u64, i64, i64, u64);
-
 /// The path of the host's `mke2fs`, once it has shown that it builds an ext4 image from a tar on
 /// its standard input. The probe's image goes in a scratch directory under `scratch_parent` (the
 /// system's temporary directory if `None`).
 pub(super) fn checked(scratch_parent: Option<&Path>) -> anyhow::Result<PathBuf> {
-    // The `mke2fs`es that passed: a fact of the host's, the process's, so that each is checked
-    // once. One replaced since (e2fsprogs downgraded in place) is another file, checked again; one
-    // that failed is checked again at the next import, which an upgrade then serves without a
-    // restart.
-    static PASSED: OnceLock<Mutex<BTreeSet<Identity>>> = OnceLock::new();
-    let passed = PASSED.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mke2fs = find_tool("mke2fs")?;
-    let meta = std::fs::metadata(&mke2fs).with_context(|| format!("{}", mke2fs.display()))?;
-    let identity =
-        (mke2fs.clone(), meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size());
-    if passed.lock().unwrap_or_else(PoisonError::into_inner).contains(&identity) {
-        return Ok(mke2fs);
-    }
     check(&mke2fs, scratch_parent)?;
-    passed.lock().unwrap_or_else(PoisonError::into_inner).insert(identity);
     Ok(mke2fs)
 }
 
