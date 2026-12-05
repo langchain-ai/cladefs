@@ -866,6 +866,12 @@ impl ReplacedPacks {
 /// intact copy (review 562 #3608).
 const MAX_EVICTED_RETRIES: usize = 4;
 
+#[derive(Default)]
+struct ConflictQuarantine {
+    next_gen: u64,
+    keys: HashMap<Arc<str>, u64>,
+}
+
 /// The daemon's CAS. See the module docs.
 pub(crate) struct Cas {
     /// Itself, for the work it spawns.
@@ -902,10 +908,11 @@ pub(crate) struct Cas {
     pending_reconcile_packs: Mutex<HashSet<Arc<str>>>,
     /// Pack keys quarantined because two manifests disagreed on their table fingerprint while live
     /// bucket verification failed transiently: tracked independently of the bounded `known.packs`
-    /// LRU so fingerprint eviction can never strand a quarantined pack without reconciling it
-    /// (board 16174, review 630 #3992). Lock order: acquired strictly after
+    /// LRU with a monotonic generation counter so fingerprint eviction or a delayed upload
+    /// verification can never strand or prematurely clear a newer quarantine (board 16174,
+    /// review 630 #3992, review 645 #4047/#4048). Lock order: acquired strictly after
     /// `pending_reconcile_packs` and before `uploads.progress`.
-    conflict_quarantined_packs: Mutex<HashSet<Arc<str>>>,
+    conflict_quarantined_packs: Mutex<ConflictQuarantine>,
     memory: Mutex<Bounded<Sha, Arc<[u8]>>>,
     actions: Mutex<Bounded<Sha, Arc<ActionResult>>>,
     /// Per-peer circuit breakers (Closed / Open with backoff / Half-Open single probe / Foreign).
@@ -1167,7 +1174,7 @@ impl Cas {
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             replaced_packs: Mutex::new(ReplacedPacks::new()),
             pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
-            conflict_quarantined_packs: Mutex::new(HashSet::new()),
+            conflict_quarantined_packs: Mutex::new(ConflictQuarantine::default()),
             memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
                 (blob.len() as u64).saturating_add(64)
             })),
@@ -1418,25 +1425,47 @@ impl Cas {
         self.pending_reconcile_packs.lock().unwrap().contains(pack_key)
     }
 
+    /// Current monotonic quarantine generation: capture BEFORE starting a live bucket read so
+    /// [`Self::replace_pack_entries_if_current`], [`Self::retire_pack_if_current`], and
+    /// [`Self::clear_pending_reconcile_if_current`] can detect and reject results superseded by a
+    /// newer manifest conflict quarantine (review 645 #4048).
+    pub(crate) fn quarantine_gen(&self) -> u64 {
+        self.conflict_quarantined_packs.lock().unwrap().next_gen
+    }
+
     /// Whether `pack_key` is currently quarantined due to a manifest fingerprint conflict whose live
     /// bucket verification has not yet succeeded (board 16174, review 630 #3992).
     pub(crate) fn is_conflict_quarantined(&self, pack_key: &str) -> bool {
-        self.conflict_quarantined_packs.lock().unwrap().contains(pack_key)
+        self.conflict_quarantined_packs.lock().unwrap().keys.contains_key(pack_key)
     }
 
     /// Snapshot of all pack keys currently in `conflict_quarantined_packs` so discovery retries
     /// reconcile them independently of day digests or deleted manifests (review 641 #4033).
     pub(crate) fn conflict_quarantined_snapshot(&self) -> Vec<Arc<str>> {
-        self.conflict_quarantined_packs.lock().unwrap().iter().cloned().collect()
+        self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
     }
 
     /// Releases `pack_key` from `pending_reconcile_packs` once its manifest is published or the
-    /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910). Preserves
-    /// the exclusion if a concurrent manifest conflict quarantined `pack_key` so a recovered upload
-    /// can never clear an active conflict quarantine (review 641 #4032).
+    /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910). Returns
+    /// `false` without clearing if an active conflict quarantine is held on `pack_key` or if a
+    /// newer quarantine arrived after `seen_gen` (review 641 #4032, review 645 #4047/#4048).
+    pub(crate) fn clear_pending_reconcile_if_current(&self, pack_key: &str, seen_gen: u64) -> bool {
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.contains_key(pack_key) || quarantined.next_gen > seen_gen {
+            return false;
+        }
+        pending.remove(pack_key);
+        true
+    }
+
+    /// Test helper releasing `pack_key` from `pending_reconcile_packs` when no conflict quarantine
+    /// is active on `pack_key`.
+    #[cfg(test)]
     pub(crate) fn clear_pending_reconcile(&self, pack_key: &str) {
         let mut pending = self.pending_reconcile_packs.lock().unwrap();
-        if !self.conflict_quarantined_packs.lock().unwrap().contains(pack_key) {
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if !quarantined.keys.contains_key(pack_key) {
             pending.remove(pack_key);
         }
     }
@@ -1453,29 +1482,50 @@ impl Cas {
     /// under strict `index -> retired_packs -> replaced_packs -> pending_reconcile_packs ->
     /// progress` lock order (review 563 #3623, review 564 #3628).
     pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
+        let _ = self.retire_pack_if_current(pack_key, u64::MAX);
+    }
+
+    /// Generation-checked variant of [`Self::retire_pack`]: refuses to clear a conflict quarantine
+    /// that started after `seen_gen` (review 645 #4048).
+    pub(crate) fn retire_pack_if_current(&self, pack_key: &Arc<str>, seen_gen: u64) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
         let _index = self.index.lock().unwrap();
-        self.retired_packs.lock().unwrap().insert(Arc::clone(pack_key), ());
-        self.replaced_packs.lock().unwrap().remove(pack_key);
-        self.pending_reconcile_packs.lock().unwrap().remove(pack_key.as_ref());
-        self.conflict_quarantined_packs.lock().unwrap().remove(pack_key.as_ref());
+        let mut retired_packs = self.retired_packs.lock().unwrap();
+        let mut replaced_packs = self.replaced_packs.lock().unwrap();
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen) {
+            return false;
+        }
+        retired_packs.insert(Arc::clone(pack_key), ());
+        replaced_packs.remove(pack_key);
+        pending.remove(pack_key.as_ref());
+        quarantined.keys.remove(pack_key.as_ref());
         self.uploads.retire_pack(pack_key);
+        true
     }
 
     /// Quarantines `pack_key` immediately when a manifest table-fingerprint conflict is observed
-    /// (BEFORE awaiting live bucket verification): adds `pack_key` to `pending_reconcile_packs`,
-    /// strips cached `entry.remote` and `entry.hinted` coordinates pointing at `pack_key` (without
+    /// (BEFORE awaiting live bucket verification): atomically inserts `pack_key` into both
+    /// `pending_reconcile_packs` and `conflict_quarantined_packs` with a fresh monotonic
+    /// generation under strict `index -> retired_packs -> replaced_packs ->
+    /// pending_reconcile_packs -> conflict_quarantined_packs -> progress` lock order, strips
+    /// cached `entry.remote` and `entry.hinted` coordinates pointing at `pack_key` (without
     /// permanently inserting them into `retired`), and strips queued/waiting action outputs
-    /// referencing `pack_key` under strict `index -> retired_packs -> replaced_packs ->
-    /// pending_reconcile_packs -> progress` lock order so a transient `HEAD` failure during
-    /// conflict resolution cannot let `PutBlob` deduplicate against stale indexed entries
-    /// (board 16174, review 626 #3957).
-    pub(crate) fn quarantine_pack(&self, pack_key: &Arc<str>) {
+    /// referencing `pack_key` (board 16174, review 626 #3957, review 645 #4047/#4048).
+    pub(crate) fn quarantine_pack(&self, pack_key: &Arc<str>) -> u64 {
         let mut index = self.index.lock().unwrap();
         let _retired_packs = self.retired_packs.lock().unwrap();
         let _replaced_packs = self.replaced_packs.lock().unwrap();
-        self.pending_reconcile_packs.lock().unwrap().insert(Arc::clone(pack_key));
-        self.conflict_quarantined_packs.lock().unwrap().insert(Arc::clone(pack_key));
+        let q_gen = {
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+            let q_gen = quarantined.next_gen;
+            pending.insert(Arc::clone(pack_key));
+            quarantined.keys.insert(Arc::clone(pack_key), q_gen);
+            q_gen
+        };
         let affected: Vec<Sha> = index
             .map
             .iter_lru()
@@ -1491,6 +1541,7 @@ impl Cas {
             entry.hinted.take_if(|r| r.key == *pack_key);
         }
         self.uploads.retire_pack(pack_key);
+        q_gen
     }
 
     /// Invalidates cached remote or hinted coordinates pointing at `pack_key` whose `(sha, stored)`
@@ -1501,13 +1552,30 @@ impl Cas {
     /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922, board
     /// 16175 / review 626 #3958).
     pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+        let _ = self.replace_pack_entries_if_current(pack_key, replacement, u64::MAX);
+    }
+
+    /// Generation-checked variant of [`Self::replace_pack_entries`]: if a newer conflict
+    /// quarantine arrived on `pack_key` after `seen_gen`, leaves the quarantine intact without
+    /// installing `replacement` and returns `false` (review 645 #4048).
+    pub(crate) fn replace_pack_entries_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+        seen_gen: u64,
+    ) -> bool {
         let installed_exact = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
             let mut replaced = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen) {
+                return false;
+            }
             let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
-            self.pending_reconcile_packs.lock().unwrap().remove(pack_key.as_ref());
-            self.conflict_quarantined_packs.lock().unwrap().remove(pack_key.as_ref());
+            pending.remove(pack_key.as_ref());
+            quarantined.keys.remove(pack_key.as_ref());
             let stale_shas: Vec<Sha> = index
                 .map
                 .iter_lru()
@@ -1563,6 +1631,7 @@ impl Cas {
                 self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
             }
         }
+        true
     }
 
     pub(crate) fn forget_local_pack(&self, pack: &Arc<store::Pack>) {
@@ -1776,7 +1845,8 @@ impl Cas {
         if let Some(pack) = removed {
             {
                 let mut pending = self.pending_reconcile_packs.lock().unwrap();
-                if !self.conflict_quarantined_packs.lock().unwrap().contains(key) {
+                let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+                if !quarantined.keys.contains_key(key) {
                     pending.remove(key);
                 }
             }
@@ -1831,7 +1901,8 @@ impl Cas {
         self.unverified_up.lock().unwrap().remove(key.as_ref());
         {
             let mut pending = self.pending_reconcile_packs.lock().unwrap();
-            if !self.conflict_quarantined_packs.lock().unwrap().contains(key.as_ref()) {
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if !quarantined.keys.contains_key(key.as_ref()) {
                 pending.remove(key.as_ref());
             }
         }

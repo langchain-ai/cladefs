@@ -6675,13 +6675,26 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
         "known.packs must reach its 1,024-entry cap and evict key's fingerprint"
     );
 
-    // Review 641 #4032: a concurrent recovered-upload `clear_pending_reconcile` must NOT clear
-    // `pending_reconcile_packs` or let `confirm_remote` reinstall stale `blob_a` while conflict
-    // quarantine is active.
+    // Review 641 #4032 & review 645 #4047/#4048: a concurrent recovered-upload
+    // `clear_pending_reconcile` or a stale generation-checked `replace_pack_entries_if_current` /
+    // `retire_pack_if_current` captured BEFORE the quarantine must NOT clear the active conflict
+    // quarantine or reinstall stale `blob_a`.
     node.cas.clear_pending_reconcile(&key);
     assert!(
         node.cas.is_pending_reconcile(&key),
         "clear_pending_reconcile must preserve active conflict quarantine"
+    );
+    assert!(
+        !node.cas.replace_pack_entries_if_current(&key, &table_a, 0),
+        "stale replace_pack_entries_if_current must be rejected while newer quarantine is active"
+    );
+    assert!(
+        !node.cas.retire_pack_if_current(&key, 0),
+        "stale retire_pack_if_current must be rejected while newer quarantine is active"
+    );
+    assert!(
+        node.cas.is_conflict_quarantined(&key) && node.cas.is_pending_reconcile(&key),
+        "rejected stale observations must leave conflict quarantine intact"
     );
     node.cas
         .confirm_remote(rec_a.sha, Remote { key: Arc::clone(&key), stored: rec_a.stored_at(0) });

@@ -1410,11 +1410,23 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         while let Some(mut item) = chunk_iter.next() {
             let table = match item.source {
                 PendingSource::ReconciledUp { size, table_fp, manifest_published, .. } => {
+                    let q_gen = cas.quarantine_gen();
                     match super::remote::read_reconciled_table(cas, &item.key, size, table_fp).await
                     {
                         Ok(super::remote::ReconciledTable::Matched(table)) => table,
                         Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
-                            cas.retire_pack(&item.key);
+                            if !cas.retire_pack_if_current(&item.key, q_gen) {
+                                // A newer manifest conflict quarantine superseded this read: retry
+                                // rather than clearing the newer quarantine (review 645 #4048).
+                                let mut progress = cas.uploads.progress.lock().unwrap();
+                                let later = std::mem::take(&mut progress.listed);
+                                progress.listed.extend(published_items);
+                                progress.listed.push(item);
+                                progress.listed.extend(chunk_iter);
+                                progress.listed.extend(left);
+                                progress.listed.extend(later);
+                                return false;
+                            }
                             local_cell::upload::blocking(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
                                 cas.store.discard(&item.pack);
@@ -1426,7 +1438,20 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                             size: rep_size,
                             table: replacement,
                         }) => {
-                            cas.replace_pack_entries(&item.key, &replacement);
+                            if !cas.replace_pack_entries_if_current(&item.key, &replacement, q_gen)
+                            {
+                                // A newer manifest conflict quarantine arrived while our read was
+                                // in flight: do not overwrite it with a stale observation
+                                // (review 645 #4048).
+                                let mut progress = cas.uploads.progress.lock().unwrap();
+                                let later = std::mem::take(&mut progress.listed);
+                                progress.listed.extend(published_items);
+                                progress.listed.push(item);
+                                progress.listed.extend(chunk_iter);
+                                progress.listed.extend(left);
+                                progress.listed.extend(later);
+                                return false;
+                            }
                             local_cell::upload::blocking(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
                                 cas.store.discard(&item.pack);
@@ -1539,9 +1564,35 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             };
             let pack = Arc::clone(&item.pack);
             let key = Arc::clone(&item.key);
+            let q_gen = cas.quarantine_gen();
             match super::remote::read_reconciled_table(cas, &key, size, table_fp).await {
                 Ok(super::remote::ReconciledTable::Matched(_)) => {
-                    cas.clear_pending_reconcile(&key);
+                    if !cas.clear_pending_reconcile_if_current(&key, q_gen) {
+                        // A manifest conflict quarantined `key` concurrently with post-PUT
+                        // verification: keep `manifest_published = true` and retry rather than
+                        // confirming stale coordinates (review 645 #4047/#4048).
+                        if let PendingSource::ReconciledUp { manifest_published, .. } =
+                            &mut item.source
+                        {
+                            *manifest_published = true;
+                        }
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        let later = std::mem::take(&mut progress.listed);
+                        progress.listed.push(item);
+                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
+                            |(mut it, _)| {
+                                if let PendingSource::ReconciledUp { manifest_published, .. } =
+                                    &mut it.source
+                                {
+                                    *manifest_published = true;
+                                }
+                                it
+                            },
+                        ));
+                        progress.listed.extend(left);
+                        progress.listed.extend(later);
+                        return false;
+                    }
                     for (sha, stored) in &listed.table.entries {
                         cas.confirm_remote(*sha, Remote { key: Arc::clone(&key), stored: *stored });
                     }
@@ -1568,7 +1619,31 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                 }) => {
                     let rep_fp = super::remote::table_fingerprint(&replacement);
                     let rep_count = replacement.entries.len() as u64;
-                    cas.replace_pack_entries(&key, &replacement);
+                    if !cas.replace_pack_entries_if_current(&key, &replacement, q_gen) {
+                        // A newer conflict quarantine superseded this replacement observation:
+                        // re-queue with `manifest_published = true` and retry (review 645 #4048).
+                        if let PendingSource::ReconciledUp { manifest_published, .. } =
+                            &mut item.source
+                        {
+                            *manifest_published = true;
+                        }
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        let later = std::mem::take(&mut progress.listed);
+                        progress.listed.push(item);
+                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
+                            |(mut it, _)| {
+                                if let PendingSource::ReconciledUp { manifest_published, .. } =
+                                    &mut it.source
+                                {
+                                    *manifest_published = true;
+                                }
+                                it
+                            },
+                        ));
+                        progress.listed.extend(left);
+                        progress.listed.extend(later);
+                        return false;
+                    }
                     local_cell::upload::blocking(|| {
                         let _unlink = cas.unlink_lock.lock().unwrap();
                         cas.store.discard(&pack);
@@ -1617,7 +1692,29 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                     }
                 }
                 Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
-                    cas.retire_pack(&key);
+                    if !cas.retire_pack_if_current(&key, q_gen) {
+                        if let PendingSource::ReconciledUp { manifest_published, .. } =
+                            &mut item.source
+                        {
+                            *manifest_published = true;
+                        }
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        let later = std::mem::take(&mut progress.listed);
+                        progress.listed.push(item);
+                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
+                            |(mut it, _)| {
+                                if let PendingSource::ReconciledUp { manifest_published, .. } =
+                                    &mut it.source
+                                {
+                                    *manifest_published = true;
+                                }
+                                it
+                            },
+                        ));
+                        progress.listed.extend(left);
+                        progress.listed.extend(later);
+                        return false;
+                    }
                     local_cell::upload::blocking(|| {
                         let _unlink = cas.unlink_lock.lock().unwrap();
                         cas.store.discard(&pack);

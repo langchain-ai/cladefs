@@ -1163,16 +1163,36 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                         // let `PutBlob` deduplicate against stale indexed entries
                                         // (board 16140, review 623 #3928, board 16174 / review
                                         // 626 #3957).
-                                        cas.quarantine_pack(&pack_key);
+                                        let q_gen = cas.quarantine_pack(&pack_key);
                                         match read_table_stable(cas, &pack_key).await {
                                             Ok(StableTable::Present { table: actual, .. }) => {
                                                 let actual_fp = table_fingerprint(&actual);
-                                                cas.replace_pack_entries(&pack_key, &actual);
-                                                known.packs.insert(pack_key, Some(actual_fp));
+                                                if cas.replace_pack_entries_if_current(
+                                                    &pack_key, &actual, q_gen,
+                                                ) {
+                                                    known.packs.insert(pack_key, Some(actual_fp));
+                                                } else {
+                                                    first_err.get_or_insert_with(|| {
+                                                        format!(
+                                                            "reconcile of {pack_key} superseded by \
+                                                             newer quarantine"
+                                                        )
+                                                    });
+                                                    manifest_ok = false;
+                                                }
                                             }
                                             Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
-                                                cas.retire_pack(&pack_key);
-                                                known.packs.insert(pack_key, None);
+                                                if cas.retire_pack_if_current(&pack_key, q_gen) {
+                                                    known.packs.insert(pack_key, None);
+                                                } else {
+                                                    first_err.get_or_insert_with(|| {
+                                                        format!(
+                                                            "retire of {pack_key} superseded by \
+                                                             newer quarantine"
+                                                        )
+                                                    });
+                                                    manifest_ok = false;
+                                                }
                                             }
                                             Err(err) => {
                                                 first_err.get_or_insert(err);
@@ -1235,16 +1255,27 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
     let mut learned = 0usize;
     let mut first_err: Option<String> = None;
     for key in keys {
+        let q_gen = cas.quarantine_gen();
         match read_table_stable(cas, &key).await {
             Ok(StableTable::Present { table: actual, .. }) => {
                 let actual_fp = table_fingerprint(&actual);
-                cas.replace_pack_entries(&key, &actual);
-                known.packs.insert(key, Some(actual_fp));
-                learned = learned.saturating_add(1);
+                if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                    known.packs.insert(key, Some(actual_fp));
+                    learned = learned.saturating_add(1);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("reconcile of quarantined {key} superseded by newer quarantine")
+                    });
+                }
             }
             Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
-                cas.retire_pack(&key);
-                known.packs.insert(key, None);
+                if cas.retire_pack_if_current(&key, q_gen) {
+                    known.packs.insert(key, None);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of quarantined {key} superseded by newer quarantine")
+                    });
+                }
             }
             Err(err) => {
                 log::warn!("cladefsd: CAS: reconciling quarantined {key}: {err}: will retry");
