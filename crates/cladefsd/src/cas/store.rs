@@ -33,8 +33,116 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tonic::Status;
+
+/// Local cache-directory marker binding cached `.up`/`.cache` packs to their originating bucket
+/// and CAS prefix (board 15950).
+const ORIGIN_FILE: &str = ".origin";
+const ORIGIN_TMP: &str = ".origin.tmp";
+
+/// Exact physical bytes occupied on disk by `records` excluding the per-pack trailer: record
+/// headers, stored payloads, and table entries (board 15951, review 570 #3659).
+pub(crate) fn records_disk_bytes(records: &[Record]) -> u64 {
+    records.iter().fold(0u64, |acc, record| {
+        acc.saturating_add(format::HEADER)
+            .saturating_add(record.stored.len() as u64)
+            .saturating_add(format::ENTRY)
+    })
+}
+
+/// Exact physical bytes occupied on disk by a standalone sealed pack of `records` (record headers,
+/// stored payloads, table entries, and one pack trailer; board 15951).
+pub(crate) fn packed_bytes(records: &[Record]) -> u64 {
+    records_disk_bytes(records).saturating_add(format::TRAILER)
+}
+
+/// Maximum encoded length of `.origin`: `bucket=<64 hex>\nprefix=<up to MAX_PREFIX>\n`.
+const MAX_ORIGIN_BYTES: usize = 7 + 64 + 1 + 7 + cladefs_config::CasConfig::MAX_PREFIX + 1;
+
+enum Origin {
+    Missing,
+    Valid { bucket: String, prefix: String },
+    Corrupt(String),
+}
+
+fn origin_marker(origin_bucket: &str, prefix: &str) -> (String, String) {
+    let bucket_hash = format::hex(&format::sha256(origin_bucket.as_bytes()));
+    let content = format!("bucket={bucket_hash}\nprefix={prefix}\n");
+    (bucket_hash, content)
+}
+
+fn read_origin(dir: &Path) -> io::Result<Origin> {
+    use std::io::Read as _;
+    let path = dir.join(ORIGIN_FILE);
+    let file = match host_fs::OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Origin::Missing),
+        Err(err) => return Err(err),
+    };
+    // Bound reads to `MAX_ORIGIN_BYTES + 1` so an oversized/sparse `.origin` cannot exhaust
+    // memory during startup (review 571 #3670).
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_ORIGIN_BYTES + 1) as u64).read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() > MAX_ORIGIN_BYTES {
+        return Ok(Origin::Corrupt(format!(
+            "{}: exceeds maximum .origin size ({MAX_ORIGIN_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let Ok(raw) = String::from_utf8(raw_bytes) else {
+        return Ok(Origin::Corrupt(format!("{}: non-UTF-8 .origin contents", path.display())));
+    };
+    let mut bucket = None;
+    let mut prefix = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("bucket=") {
+            if bucket.is_some()
+                || rest.len() != 64
+                || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Ok(Origin::Corrupt(format!("{}: malformed bucket line", path.display())));
+            }
+            bucket = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("prefix=") {
+            if prefix.is_some() || cladefs_config::CasConfig::validate_prefix(rest).is_err() {
+                return Ok(Origin::Corrupt(format!("{}: malformed prefix line", path.display())));
+            }
+            prefix = Some(rest.to_owned());
+        } else if !line.is_empty() {
+            return Ok(Origin::Corrupt(format!("{}: unexpected line {line:?}", path.display())));
+        }
+    }
+    match (bucket, prefix) {
+        (Some(bucket), Some(prefix)) => Ok(Origin::Valid { bucket, prefix }),
+        _ => Ok(Origin::Corrupt(format!("{}: missing bucket or prefix field", path.display()))),
+    }
+}
+
+fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
+    let tmp = dir.join(ORIGIN_TMP);
+    let dst = dir.join(ORIGIN_FILE);
+    {
+        use std::io::Write as _;
+        let mut file =
+            host_fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_data()?;
+    }
+    host_fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_origin_for_test(
+    dir: &Path,
+    origin_bucket: &str,
+    prefix: &str,
+) -> io::Result<()> {
+    let (_, content) = origin_marker(origin_bucket, prefix);
+    write_origin(dir, &content)?;
+    host_fs::sync_dir(dir)
+}
 
 /// A pack's ID: random, its key's in the bucket.
 pub(crate) type PackId = u128;
@@ -261,7 +369,72 @@ pub(crate) struct Store {
     disk: Arc<HostDisk>,
     /// `[cas].disk_bytes`.
     most: u64,
-    packs: Mutex<Packs>,
+    packs: Arc<Mutex<Packs>>,
+}
+
+/// RAII reservation of dirty physical pack bytes (`records_bytes + trailer_bytes`) on [`Store`]:
+/// automatically releases `Packs::dirty` and `HostDisk::cas_pinned` on drop if the caller cancels
+/// or the append fails (board 15951, review 570 #3659/#3664).
+pub(crate) struct DirtyReservation {
+    packs: Arc<Mutex<Packs>>,
+    disk: Arc<HostDisk>,
+    records_bytes: u64,
+    trailer_bytes: u64,
+}
+
+impl DirtyReservation {
+    pub(crate) fn total(&self) -> u64 {
+        self.records_bytes.saturating_add(self.trailer_bytes)
+    }
+
+    fn disarm(&mut self) -> (u64, u64) {
+        let r = std::mem::take(&mut self.records_bytes);
+        let t = std::mem::take(&mut self.trailer_bytes);
+        (r, t)
+    }
+
+    /// Transfers this reservation permanently onto `pack` (used after `pack_of` succeeds).
+    pub(crate) fn commit(mut self) -> u64 {
+        let (r, t) = self.disarm();
+        r.saturating_add(t)
+    }
+}
+
+impl Drop for DirtyReservation {
+    fn drop(&mut self) {
+        let total = self.records_bytes.saturating_add(self.trailer_bytes);
+        if total > 0
+            && let Ok(mut packs) = self.packs.lock()
+        {
+            packs.dirty = packs.dirty.saturating_sub(total);
+            packs.sync_disk(&self.disk);
+        }
+    }
+}
+
+/// RAII reservation of non-evictable cache-fill disk bytes (queued fills and open `.copen` cache
+/// packs; board 15951, review 570 #3660/#3661).
+pub(crate) struct CacheReservation {
+    packs: Arc<Mutex<Packs>>,
+    disk: Arc<HostDisk>,
+    bytes: u64,
+}
+
+impl CacheReservation {
+    fn disarm(&mut self) -> u64 {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for CacheReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0
+            && let Ok(mut packs) = self.packs.lock()
+        {
+            packs.cache_pinned = packs.cache_pinned.saturating_sub(self.bytes);
+            packs.sync_disk(&self.disk);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -276,8 +449,27 @@ struct Packs {
     /// What uploaded packs awaiting durable manifest publication still pin on disk, as admitted
     /// (non-evictable until `manifested`; review 562 #3604).
     pending_manifest: u64,
+    /// Aggregate bytes pinned by queued `Cas::cache` fills and any currently open (un-evictable)
+    /// `.copen` cache pack (review 570 #3660).
+    cache_pinned: u64,
+    /// Snapshot of the currently open `Kind::Own` pack so subsequent small puts sharing that pack
+    /// do not each reserve an extra `format::TRAILER` (review 570 #3659).
+    open_own_trailer_held: bool,
+    open_own_entries: usize,
+    open_own_end: u64,
     /// Those uploaded whose files' renaming failed, to rename again ([`Store::rename_uploaded`]).
     misnamed: Vec<Arc<Pack>>,
+}
+
+impl Packs {
+    fn non_evictable(&self) -> u64 {
+        self.dirty.saturating_add(self.pending_manifest).saturating_add(self.cache_pinned)
+    }
+
+    fn sync_disk(&self, disk: &HostDisk) {
+        disk.cas.set(self.bytes);
+        disk.cas_pinned.set(self.non_evictable());
+    }
 }
 
 impl Store {
@@ -285,10 +477,21 @@ impl Store {
     /// a cache's open one dropped. Those kept, the oldest first. Refused, the directory untouched,
     /// if two files hold packs of one ID (review 501 finding 3170): which is the pack is the
     /// operator's to say.
+    ///
+    /// Binds local packs to `(origin_bucket, prefix)` via a local `.origin` marker (board 15950,
+    /// review 570 #3654/#3655):
+    /// - Malformed `.origin` fails with `InvalidData` without touching any file.
+    /// - Missing `.origin` or a different `bucket` with un-uploaded dirty `.open`/`.pack` files
+    ///   fails with `InvalidData` without touching any file.
+    /// - On prefix/origin mismatch with no unverified dirty packs, cached `.up`/`.cache`/`.copen`
+    ///   files are unlinked and `sync_dir`'d BEFORE renaming the new `.origin` marker so a crash
+    ///   cannot preserve the new `.origin` alongside a resurrected stale `.up`.
     pub(crate) fn open(
         dir: &Path,
         disk: Arc<HostDisk>,
         most: u64,
+        origin_bucket: &str,
+        prefix: &str,
     ) -> io::Result<(Self, Vec<Arc<Pack>>)> {
         host_fs::create_dir_all_durably(dir)?;
         let mut names: Vec<String> = Vec::new();
@@ -297,6 +500,9 @@ impl Store {
             if entry.file_type()?.is_file()
                 && let Ok(name) = entry.file_name().into_string()
             {
+                if name == ORIGIN_FILE || name == ORIGIN_TMP {
+                    continue;
+                }
                 names.push(name);
             }
         }
@@ -323,14 +529,68 @@ impl Store {
             }
             found.push((name, id));
         }
-        let store = Self { dir: dir.to_owned(), disk, most, packs: Mutex::default() };
+        let (expected_bucket, expected_marker) = origin_marker(origin_bucket, prefix);
+        let has_dirty = found.iter().any(|(name, _)| {
+            parse_name(name).is_some_and(|(_, _, ext)| matches!(ext, "open" | "pack"))
+        });
+        let origin_matches = match read_origin(dir)? {
+            Origin::Corrupt(why) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{why}: refuse to adopt CAS directory with corrupt .origin"),
+                ));
+            }
+            Origin::Missing => {
+                if has_dirty {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: un-uploaded CAS packs lack .origin provenance; refuse to upload \
+                             them into an unverified bucket",
+                            dir.display()
+                        ),
+                    ));
+                }
+                false
+            }
+            Origin::Valid { bucket, prefix: stored_prefix } => {
+                let matches = bucket == expected_bucket && stored_prefix == prefix;
+                if !matches && has_dirty {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: un-uploaded CAS packs belong to a different bucket or CAS prefix; \
+                             refuse to upload them into another namespace",
+                            dir.display()
+                        ),
+                    ));
+                }
+                matches
+            }
+        };
+        let store = Self { dir: dir.to_owned(), disk, most, packs: Arc::default() };
         let mut kept = Vec::new();
         for (name, _) in found {
             // Parsed above.
             let Some((date, id, ext)) = parse_name(&name) else { continue };
+            if !origin_matches && matches!(ext, "up" | "cache" | "copen") {
+                log::info!(
+                    "cladefsd: CAS: {}: dropping cached pack from previous bucket/prefix",
+                    dir.join(&name).display()
+                );
+                host_fs::remove_file(dir.join(&name))?;
+                continue;
+            }
             if let Some(pack) = store.recover(&name, date, id, ext)? {
                 kept.push(pack);
             }
+        }
+        if !origin_matches {
+            // Unconditionally sync the directory BEFORE replacing `.origin` so stale-pack
+            // removals from this startup OR an interrupted earlier startup are durable before the
+            // new marker is renamed into place (review 570 #3654, review 571 #3667).
+            host_fs::sync_dir(dir)?;
+            write_origin(dir, &expected_marker)?;
         }
         host_fs::sync_dir(dir)?;
         Ok((store, kept))
@@ -435,18 +695,21 @@ impl Store {
             }
         };
         drop(file);
-        let raw: u64 = table.entries.iter().map(|(_, stored)| stored.raw_len).sum();
-        pack.admitted.store(raw, Ordering::Relaxed);
+        // Charge actual physical sealed file size (headers + stored payloads + TOC + trailer)
+        // rather than raw payload sum (board 15951).
+        let physical = pack.size();
+        pack.admitted.store(physical, Ordering::Relaxed);
         *pack.entries.lock().unwrap() = table.entries;
         let pack = Arc::new(pack);
         let mut packs = self.packs.lock().unwrap();
-        packs.bytes = packs.bytes.saturating_add(pack.size());
+        packs.bytes = packs.bytes.saturating_add(physical);
         if pack.waits_for_upload() {
-            packs.dirty = packs.dirty.saturating_add(raw);
+            packs.dirty = packs.dirty.saturating_add(physical);
         } else {
             packs.evictable.push_back(pack.id);
         }
         packs.by_id.insert(pack.id, Arc::clone(&pack));
+        packs.sync_disk(&self.disk);
         Ok(Some(pack))
     }
 
@@ -486,27 +749,184 @@ impl Store {
         dirty.flat_map(|pack| pack.entries()).collect()
     }
 
-    /// Admits `bytes` of blobs given: RESOURCE_EXHAUSTED while dirty + pending-manifest packs take
-    /// `[cas].disk_bytes`, the bucket or manifest writer behind (review 562 #3604).
-    pub(crate) fn admit(&self, bytes: u64) -> Result<(), Status> {
-        let mut packs = self.packs.lock().unwrap();
-        let reserved = packs.dirty.saturating_add(packs.pending_manifest).saturating_add(bytes);
-        if reserved > self.most {
+    /// Fast-fails before compressing payloads if the managed disk is read-only or offline (board
+    /// 15951).
+    pub(crate) fn check_writable(&self) -> Result<(), Status> {
+        if !self.disk.accepts_writes() {
             bucket_cell::buggify::probe("cas_disk_admit_exhausted");
-            return Err(Status::resource_exhausted(format!(
-                "the host's disk holds {} bytes of blobs not yet in the bucket and {} bytes \
-                 awaiting manifest publication, of {} it may",
-                packs.dirty, packs.pending_manifest, self.most
-            )));
+            return Err(Status::resource_exhausted(
+                "the CAS's managed disk is read-only or offline",
+            ));
         }
-        packs.dirty = packs.dirty.saturating_add(bytes);
         Ok(())
     }
 
-    /// Gives back `bytes` admitted: not kept after all, or uploaded.
-    pub(crate) fn release(&self, bytes: u64) {
+    /// What open `.copen` packs and queued cache fills currently pin on disk (review 571 #3672).
+    pub(crate) fn cache_pinned(&self) -> u64 {
+        self.packs.lock().unwrap().cache_pinned
+    }
+
+    /// Whether any sealed cache or uploaded packs are currently available for eviction (review 578
+    /// #3718).
+    pub(crate) fn has_evictable(&self) -> bool {
+        !self.packs.lock().unwrap().evictable.is_empty()
+    }
+
+    /// Revalidates whether currently reserved non-evictable CAS bytes (including an already
+    /// admitted `CacheReservation`) still fit within the managed disk's write policy, pressure
+    /// state, `disk_bytes`, and live `spare_for_cas()` (review 570 #3660, review 571 #3677).
+    pub(crate) fn cache_write_allowed(&self) -> bool {
+        if !self.disk.accepts_writes() || self.disk.under_pressure() {
+            return false;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let packs = self.packs.lock().unwrap();
+        let pinned = packs.non_evictable();
+        (self.most == 0 || pinned <= self.most) && pinned <= self.disk.spare_for_cas()
+    }
+
+    /// Reserves aggregate disk space for a best-effort `Cas::cache` fill against both the CAS
+    /// `disk_bytes` cap (`self.most`) and the managed disk's write policy, pressure state, and
+    /// spare allowance using Dekker publish-before-check ordering against concurrent cell and
+    /// part-cache admissions (board 15951, review 570 #3660/#3661, review 571 #3672/#3673).
+    pub(crate) fn reserve_cache(&self, bytes: u64) -> Option<CacheReservation> {
+        if !self.disk.accepts_writes() || self.disk.under_pressure() {
+            return None;
+        }
         let mut packs = self.packs.lock().unwrap();
-        packs.dirty = packs.dirty.saturating_sub(bytes);
+        if self.most > 0 && packs.non_evictable().saturating_add(bytes) > self.most {
+            return None;
+        }
+        packs.cache_pinned = packs.cache_pinned.saturating_add(bytes);
+        packs.sync_disk(&self.disk);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if packs.non_evictable() > self.disk.spare_for_cas() {
+            packs.cache_pinned = packs.cache_pinned.saturating_sub(bytes);
+            packs.sync_disk(&self.disk);
+            return None;
+        }
+        Some(CacheReservation {
+            packs: Arc::clone(&self.packs),
+            disk: Arc::clone(&self.disk),
+            bytes,
+        })
+    }
+
+    /// Admits a standalone pack of `bytes` physical bytes (`records + trailer`) for large blobs,
+    /// returning an RAII [`DirtyReservation`] (board 15951, review 570 #3661/#3664).
+    pub(crate) fn admit(&self, bytes: u64) -> Result<DirtyReservation, Status> {
+        self.admit_parts(bytes, 0, true)
+    }
+
+    /// Admits `records_bytes` for a small-blob batch destined for the open `Kind::Own` pack,
+    /// reserving `format::TRAILER` ONLY when no open own pack with a claimed trailer has room to
+    /// take the batch (review 570 #3659/#3661/#3664, review 571 #3673).
+    pub(crate) fn admit_for_open(
+        &self,
+        records_bytes: u64,
+        record_count: usize,
+        pack_bytes: u64,
+    ) -> Result<DirtyReservation, Status> {
+        self.check_writable()?;
+        let mut packs = self.packs.lock().unwrap();
+        let shares_open = packs.open_own_trailer_held
+            && packs.open_own_end < pack_bytes
+            && packs.open_own_entries.saturating_add(record_count) <= MAX_ENTRIES as usize;
+        let trailer_bytes = if shares_open { 0 } else { format::TRAILER };
+        let total = records_bytes.saturating_add(trailer_bytes);
+        // Include non-evictable `cache_pinned` bytes in the CAS `disk_bytes` check so durable
+        // puts that need space pinned by partial `.copen` packs trigger reclaim instead of
+        // exceeding `disk_bytes` (review 578 #3717).
+        let cas_reserved = packs.non_evictable().saturating_add(total);
+        if cas_reserved > self.most {
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(Status::resource_exhausted(format!(
+                "the host's disk holds {} bytes of non-evictable CAS packs (dirty {}, pending \
+                 manifest {}, pinned cache {}), of {} it may",
+                packs.non_evictable(),
+                packs.dirty,
+                packs.pending_manifest,
+                packs.cache_pinned,
+                self.most
+            )));
+        }
+        // Publish `cas_pinned` BEFORE reading `cells.charged()` / `cache` so concurrent cell and
+        // part-cache admissions cannot both observe stale counters (review 571 #3673/#3674).
+        packs.dirty = packs.dirty.saturating_add(total);
+        packs.sync_disk(&self.disk);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let disk_spare = self.disk.spare_for_cas();
+        let disk_reserved = packs.non_evictable();
+        if disk_reserved > disk_spare {
+            packs.dirty = packs.dirty.saturating_sub(total);
+            packs.sync_disk(&self.disk);
+            self.disk.wake_governor();
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(Status::resource_exhausted(format!(
+                "the CAS's managed disk has {disk_spare} spare bytes available, short of \
+                 {disk_reserved} required non-evictable CAS bytes"
+            )));
+        }
+        Ok(DirtyReservation {
+            packs: Arc::clone(&self.packs),
+            disk: Arc::clone(&self.disk),
+            records_bytes,
+            trailer_bytes,
+        })
+    }
+
+    /// Reserves temporary physical space for repacking an existing dirty pack (checking managed
+    /// disk write policy and `HostDisk::spare_for_cas` BEFORE writing the replacement file; review
+    /// 570 #3662).
+    pub(crate) fn admit_repack(&self, bytes: u64) -> Result<DirtyReservation, Status> {
+        self.admit_parts(bytes, 0, false)
+    }
+
+    fn admit_parts(
+        &self,
+        records_bytes: u64,
+        trailer_bytes: u64,
+        enforce_cas_cap: bool,
+    ) -> Result<DirtyReservation, Status> {
+        self.check_writable()?;
+        let total = records_bytes.saturating_add(trailer_bytes);
+        let mut packs = self.packs.lock().unwrap();
+        if enforce_cas_cap {
+            let cas_reserved = packs.non_evictable().saturating_add(total);
+            if cas_reserved > self.most {
+                bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+                return Err(Status::resource_exhausted(format!(
+                    "the host's disk holds {} bytes of non-evictable CAS packs (dirty {}, pending \
+                     manifest {}, pinned cache {}), of {} it may",
+                    packs.non_evictable(),
+                    packs.dirty,
+                    packs.pending_manifest,
+                    packs.cache_pinned,
+                    self.most
+                )));
+            }
+        }
+        packs.dirty = packs.dirty.saturating_add(total);
+        packs.sync_disk(&self.disk);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let disk_spare = self.disk.spare_for_cas();
+        let disk_reserved = packs.non_evictable();
+        if disk_reserved > disk_spare {
+            packs.dirty = packs.dirty.saturating_sub(total);
+            packs.sync_disk(&self.disk);
+            self.disk.wake_governor();
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(Status::resource_exhausted(format!(
+                "the CAS's managed disk has {disk_spare} spare bytes available, short of \
+                 {disk_reserved} required non-evictable CAS bytes"
+            )));
+        }
+        Ok(DirtyReservation {
+            packs: Arc::clone(&self.packs),
+            disk: Arc::clone(&self.disk),
+            records_bytes,
+            trailer_bytes,
+        })
     }
 
     /// A new pack of `kind`, open, empty, and its file, for its writer alone. Its name made
@@ -555,6 +975,7 @@ impl Store {
         let was = pack.size.swap(size, Ordering::Relaxed);
         let mut packs = self.packs.lock().unwrap();
         packs.bytes = packs.bytes.saturating_sub(was).saturating_add(size);
+        packs.sync_disk(&self.disk);
     }
 
     /// Closes `pack`, whose records end at `end`, writing `file`: what a failed write left past
@@ -578,7 +999,11 @@ impl Store {
             self.resized(pack, end.saturating_add(table.len() as u64));
             pack.rename(State::Sealed)?;
             if pack.kind == Kind::Cache {
-                self.packs.lock().unwrap().evictable.push_back(pack.id);
+                let mut packs = self.packs.lock().unwrap();
+                let pinned = pack.admitted.swap(0, Ordering::Relaxed);
+                packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+                packs.evictable.push_back(pack.id);
+                packs.sync_disk(&self.disk);
             }
         }
         if pack.kind == Kind::Own {
@@ -621,17 +1046,15 @@ impl Store {
         let mut packs = self.packs.lock().unwrap();
         packs.by_id.remove(&pack.id);
         packs.bytes = packs.bytes.saturating_sub(pack.size());
+        if pack.kind == Kind::Cache {
+            let pinned = pack.admitted.swap(0, Ordering::Relaxed);
+            packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+        }
+        packs.sync_disk(&self.disk);
         drop(packs);
         if let Err(err) = pack.unlink() {
             log::warn!("cladefsd: CAS: removing {}: {err}", pack.path().display());
         }
-    }
-
-    /// Takes `bytes` of blobs given as admitted, whatever is: those of a pack made again of
-    /// another's ([`Store::discard`]), which gave back at least as many.
-    pub(crate) fn readmit(&self, bytes: u64) {
-        let mut packs = self.packs.lock().unwrap();
-        packs.dirty = packs.dirty.saturating_add(bytes);
     }
 
     /// Forgets `pack`, of blobs given this host and never uploaded, as made again of its blobs
@@ -652,6 +1075,7 @@ impl Store {
                     packs.dirty = packs.dirty.saturating_sub(admitted);
                 }
             }
+            packs.sync_disk(&self.disk);
         }
         self.remove(vec![Arc::clone(pack)]);
     }
@@ -673,6 +1097,7 @@ impl Store {
             pack.pending_bytes.store(pinned, Ordering::Release);
             packs.pending_manifest = packs.pending_manifest.saturating_add(pinned);
         }
+        packs.sync_disk(&self.disk);
     }
 
     /// A durable bucket index manifest now lists `pack`: releases its disk admission reservation
@@ -696,6 +1121,7 @@ impl Store {
             if packs.by_id.contains_key(&pack.id) {
                 packs.evictable.push_back(pack.id);
             }
+            packs.sync_disk(&self.disk);
         }
         pack.rename(State::Uploaded).inspect_err(|_| {
             self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
@@ -901,6 +1327,7 @@ impl Store {
             }
             let mut packs = self.packs.lock().unwrap();
             packs.bytes = packs.bytes.saturating_sub(pack.size());
+            packs.sync_disk(&self.disk);
         }
     }
 }
@@ -933,19 +1360,40 @@ fn read_table(file: &host_fs::File, size: u64) -> io::Result<Table> {
     Table::decode(&suffix(len)?, size).map_err(corrupt)
 }
 
-/// What the writer task is asked.
-enum Command {
-    /// Append blobs given, synced before it answers where each is.
-    Append(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>),
-    /// Append a blob read from elsewhere, as a cache.
-    Cache(Record, oneshot::Sender<io::Result<(PackId, Stored)>>),
-    /// Close the open pack, and every one that failed to close before, sending each to be
-    /// uploaded before it answers: an error if one still fails to.
-    Seal(oneshot::Sender<io::Result<()>>),
+/// Converts a byte count into 1 KiB semaphore permits (minimum 1) so `u32` semaphore permits
+/// represent multi-gigabyte memory budgets cleanly without overflow.
+fn bytes_to_kib(bytes: u64) -> u32 {
+    u32::try_from(bytes.saturating_add(1023) / 1024).unwrap_or(u32::MAX).max(1)
 }
 
-/// What asks the writer task.
-pub(crate) struct Writer(mpsc::UnboundedSender<Command>);
+/// What the writer task is asked.
+enum Command {
+    /// Append blobs given, synced before it answers where each is, transferring ownership of its
+    /// RAII [`DirtyReservation`] (released automatically if append fails or caller cancels; review
+    /// 570 #3664) and bounded writer-backlog memory permit (boards 15951, 15952).
+    Append(
+        Vec<Record>,
+        DirtyReservation,
+        OwnedSemaphorePermit,
+        oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>,
+    ),
+    /// Append a blob read from elsewhere, as a cache, carrying its aggregate [`CacheReservation`].
+    Cache(Record, CacheReservation, oneshot::Sender<io::Result<(PackId, Stored)>>),
+    /// Close the open pack, and every one that failed to close before, sending each to be
+    /// uploaded before it answers: an error if one still fails to. Also seals any open cache pack
+    /// so its space becomes evictable (review 571 #3672).
+    Seal(oneshot::Sender<io::Result<()>>),
+    /// Close the open `.copen` cache pack so its pinned bytes become evictable (review 571 #3672).
+    ReclaimCache(Option<oneshot::Sender<()>>),
+}
+
+/// What asks the writer task, bounding foreground append backlog bytes so a slow disk cannot grow
+/// resident memory without limit while keeping `Seal` unblocked (board 15952).
+pub(crate) struct Writer {
+    tx: mpsc::UnboundedSender<Command>,
+    append_kib: Arc<Semaphore>,
+    append_limit_kib: u32,
+}
 
 /// What the writer task is asked, as it reads it.
 pub(crate) struct Writing(mpsc::UnboundedReceiver<Command>);
@@ -956,22 +1404,59 @@ fn gone() -> io::Error {
 }
 
 impl Writer {
-    pub(crate) fn new() -> (Self, Writing) {
+    pub(crate) fn with_limit(limit_bytes: u64) -> (Self, Writing) {
         let (sending, receiving) = mpsc::unbounded_channel();
-        (Self(sending), Writing(receiving))
+        let append_limit_kib = bytes_to_kib(limit_bytes);
+        (
+            Self {
+                tx: sending,
+                append_kib: Arc::new(Semaphore::new(append_limit_kib as usize)),
+                append_limit_kib,
+            },
+            Writing(receiving),
+        )
     }
 
-    /// Appends `records`, blobs given, to the open pack, synced: where each is.
-    pub(crate) async fn append(&self, records: Vec<Record>) -> io::Result<Vec<(PackId, Stored)>> {
+    /// Reserves `retained_bytes` of writer-backlog memory permits upfront so callers never wait on
+    /// the writer (including `reclaim_cache` or `append`) while holding uncharged payload buffers
+    /// (board 15952, review 570 #3663, review 578 #3716).
+    pub(crate) fn try_reserve_memory(
+        &self,
+        retained_bytes: u64,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        let needed_kib = bytes_to_kib(retained_bytes);
+        if needed_kib > self.append_limit_kib {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "CAS writer backlog memory limit exceeded",
+            ));
+        }
+        self.append_kib.clone().try_acquire_many_owned(needed_kib).map_err(|_| {
+            io::Error::new(io::ErrorKind::WouldBlock, "CAS writer backlog memory limit exceeded")
+        })
+    }
+
+    /// Appends `records`, blobs given with owned `reservation` and pre-acquired memory `permit`
+    /// transferred to the writer, to the open pack, synced: where each is.
+    pub(crate) async fn append_with_permit(
+        &self,
+        records: Vec<Record>,
+        reservation: DirtyReservation,
+        permit: OwnedSemaphorePermit,
+    ) -> io::Result<Vec<(PackId, Stored)>> {
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Append(records, answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Append(records, reservation, permit, answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
     }
 
     /// Appends `record`, of a blob read from elsewhere, to the open cache pack: where it is.
-    pub(crate) async fn cache(&self, record: Record) -> io::Result<(PackId, Stored)> {
+    pub(crate) async fn cache(
+        &self,
+        record: Record,
+        reservation: CacheReservation,
+    ) -> io::Result<(PackId, Stored)> {
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Cache(record, answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Cache(record, reservation, answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
     }
 
@@ -979,8 +1464,24 @@ impl Writer {
     /// before this returns: the error of one that fails to close still (review 501 finding 3149).
     pub(crate) async fn seal(&self) -> io::Result<()> {
         let (answer, answered) = oneshot::channel();
-        self.0.send(Command::Seal(answer)).map_err(|_| gone())?;
+        self.tx.send(Command::Seal(answer)).map_err(|_| gone())?;
         answered.await.map_err(|_| gone())?
+    }
+
+    /// Fire-and-forget request to seal any open `.copen` cache pack so its bytes become evictable
+    /// during disk pressure or eviction (review 571 #3672).
+    pub(crate) fn seal_cache_soon(&self) {
+        let _ = self.tx.send(Command::ReclaimCache(None));
+    }
+
+    /// Seals any open `.copen` cache pack and waits for the writer to release its `cache_pinned`
+    /// reservation so a durable `PutBlob` can reclaim space occupied by partial cache packs
+    /// (review 571 #3672).
+    pub(crate) async fn reclaim_cache(&self) {
+        let (answer, answered) = oneshot::channel();
+        if self.tx.send(Command::ReclaimCache(Some(answer))).is_ok() {
+            let _ = answered.await;
+        }
     }
 }
 
@@ -993,6 +1494,9 @@ struct Open {
     end: u64,
     /// When its first record was appended.
     since: Instant,
+    /// Whether this open `Kind::Own` pack has already claimed its single `format::TRAILER`
+    /// reservation in `pack.admitted` (review 570 #3659).
+    trailer_claimed: bool,
 }
 
 impl Open {
@@ -1087,14 +1591,14 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
             }
         };
         match command {
-            Command::Append(records, answer) => {
+            Command::Append(records, reservation, permit, answer) => {
                 let mut bytes = encoded(&records);
-                let mut batch = vec![(records, answer)];
+                let mut batch = vec![(records, reservation, permit, answer)];
                 while bytes < BATCH_BYTES {
                     match asked.try_recv() {
-                        Ok(Command::Append(records, answer)) => {
+                        Ok(Command::Append(records, reservation, permit, answer)) => {
                             bytes = bytes.saturating_add(encoded(&records));
-                            batch.push((records, answer));
+                            batch.push((records, reservation, permit, answer));
                         }
                         Ok(other) => {
                             waiting.push_back(other);
@@ -1105,13 +1609,28 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 }
                 append_own(&cas, &mut packing, batch);
             }
-            Command::Cache(record, answer) => {
-                let placed = append(&cas, &mut packing, Kind::Cache, &[record]);
-                drop(answer.send(placed.map(|mut placed| placed.remove(0))));
+            Command::Cache(record, mut reservation, answer) => {
+                // Revalidate managed-disk write policy, pressure, `disk_bytes`, and live
+                // `spare_for_cas()` right before writing so a queued cache fill never writes after
+                // a policy/cap reduction (review 570 #3660, review 571 #3677).
+                if !cas.store.cache_write_allowed() {
+                    drop(reservation);
+                    if packing.cache.is_some() && !cas.store.cache_write_allowed() {
+                        seal(&cas, &mut packing, Kind::Cache);
+                    }
+                    drop(answer.send(Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "managed disk no longer accepts cache fills",
+                    ))));
+                } else {
+                    let placed = append_cache(&cas, &mut packing, record, &mut reservation);
+                    drop(answer.send(placed));
+                }
             }
             Command::Seal(answer) => {
                 let retried = retry_unsealed(&cas, &mut packing);
                 seal(&cas, &mut packing, Kind::Own);
+                seal(&cas, &mut packing, Kind::Cache);
                 let sealed = match packing.unsealed.first() {
                     None => Ok(()),
                     Some(unsealed) => retried.and(Err(io::Error::other(format!(
@@ -1122,6 +1641,12 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 // Its asker gone, nothing waits for the answer.
                 let _ = answer.send(sealed);
             }
+            Command::ReclaimCache(done) => {
+                seal(&cas, &mut packing, Kind::Cache);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
         }
         cas.evict_soon(cas.settings.disk_bytes);
     }
@@ -1129,26 +1654,41 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
 
 /// Appends the blobs of `batch`, each asker's answered where its are once they are synced: as
 /// many askers' at once as the open pack has room for, a pack holding [`MAX_ENTRIES`] at most
-/// (review 501 finding 3172).
+/// (review 501 finding 3172). Any failed append drops its [`DirtyReservation`]s automatically so
+/// canceled callers never leak disk admission (review 570 #3664).
+#[allow(clippy::type_complexity)]
 fn append_own(
     cas: &Arc<Cas>,
     packing: &mut Packing,
-    batch: Vec<(Vec<Record>, oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>)>,
+    batch: Vec<(
+        Vec<Record>,
+        DirtyReservation,
+        OwnedSemaphorePermit,
+        oneshot::Sender<io::Result<Vec<(PackId, Stored)>>>,
+    )>,
 ) {
     let mut batch = batch.into_iter().peekable();
     while batch.peek().is_some() {
         let room = Open::room(&packing.own);
         let mut records = Vec::new();
+        let mut reservations = Vec::new();
+        let mut permits = Vec::new();
         let mut answers = Vec::new();
-        while let Some((next, _)) = batch.peek() {
+        while let Some((next, _, _, _)) = batch.peek() {
             if !answers.is_empty() && records.len().saturating_add(next.len()) > room {
                 break;
             }
-            let Some((next, answer)) = batch.next() else { break };
+            let Some((next, reservation, permit, answer)) = batch.next() else { break };
+            reservations.push(reservation);
+            permits.push(permit);
             answers.push((next.len(), answer));
             records.extend(next);
         }
-        match append(cas, packing, Kind::Own, &records) {
+        let res = append_own_chunk(cas, packing, &records, &mut reservations);
+        // Release writer-backlog memory permits and any uncommitted reservations immediately.
+        drop(reservations);
+        drop(permits);
+        match res {
             Ok(placed) => {
                 let mut placed = placed.into_iter();
                 for (count, answer) in answers {
@@ -1164,15 +1704,11 @@ fn append_own(
     }
 }
 
-/// Appends `records` to the open pack of `kind` (a new one made if there is none, or the one open
-/// has no room for them), in one write, synced if its blobs are given: where each is. Failing, the
-/// pack is closed at its last record that was whole, so that every blob whose put answered goes to
-/// the bucket. A pack is closed once it reaches `[cas].pack_bytes`.
-fn append(
+fn append_own_chunk(
     cas: &Arc<Cas>,
     packing: &mut Packing,
-    kind: Kind,
     records: &[Record],
+    reservations: &mut [DirtyReservation],
 ) -> io::Result<Vec<(PackId, Stored)>> {
     if records.len() as u64 > MAX_ENTRIES {
         return Err(io::Error::new(
@@ -1180,15 +1716,63 @@ fn append(
             format!("{} blobs at once, past a pack's {MAX_ENTRIES}", records.len()),
         ));
     }
-    if Open::room(packing.slot(kind)) < records.len() {
-        seal(cas, packing, kind);
-    }
     let store = &cas.store;
-    let mut current = match packing.slot(kind).take() {
+    if !store.disk.accepts_writes() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the CAS's managed disk is read-only or offline",
+        ));
+    }
+    if Open::room(&packing.own) < records.len() {
+        seal(cas, packing, Kind::Own);
+    }
+    // If all queued reservations assumed they would share the previous open pack, and a flush or
+    // rollover sealed that pack before this chunk ran, reserve the new pack's single trailer
+    // upfront against both `store.most` and `disk.spare_for_cas()` before opening a new file
+    // (review 570 #3659).
+    let needs_trailer = !packing.own.as_ref().is_some_and(|open| open.trailer_claimed);
+    let queued_trailers: u64 =
+        reservations.iter().fold(0u64, |acc, res| acc.saturating_add(res.trailer_bytes));
+    if needs_trailer && queued_trailers < format::TRAILER {
+        let extra = format::TRAILER.saturating_sub(queued_trailers);
+        let mut packs = store.packs.lock().unwrap();
+        let cas_reserved = packs.non_evictable().saturating_add(extra);
+        if cas_reserved > store.most {
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "CAS disk allowance exceeded after pack rollover",
+            ));
+        }
+        packs.dirty = packs.dirty.saturating_add(extra);
+        packs.sync_disk(&store.disk);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if packs.non_evictable() > store.disk.spare_for_cas() {
+            packs.dirty = packs.dirty.saturating_sub(extra);
+            packs.sync_disk(&store.disk);
+            store.disk.wake_governor();
+            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "CAS disk allowance exceeded after pack rollover",
+            ));
+        }
+        if let Some(first) = reservations.first_mut() {
+            first.trailer_bytes = first.trailer_bytes.saturating_add(extra);
+        }
+    }
+    let mut current = match packing.own.take() {
         Some(current) => current,
         None => {
-            let (pack, file) = local_cell::upload::blocking(|| store.make(kind))?;
-            Open { pack, file, tail: direct::Tail::default(), end: 0, since: Instant::now() }
+            let (pack, file) = local_cell::upload::blocking(|| store.make(Kind::Own))?;
+            Open {
+                pack,
+                file,
+                tail: direct::Tail::default(),
+                end: 0,
+                since: Instant::now(),
+                trailer_claimed: false,
+            }
         }
     };
     if current.end == 0 {
@@ -1196,18 +1780,14 @@ fn append(
     }
     let mut bytes = Vec::with_capacity(encoded(records));
     let mut placed = Vec::with_capacity(records.len());
-    let mut admitted = 0u64;
     for record in records {
         let at = current.end.saturating_add(bytes.len() as u64);
         placed.push((record.sha, record.stored_at(at)));
-        admitted = admitted.saturating_add(record.raw_len);
         bytes.extend_from_slice(&record.encode());
     }
     let written = local_cell::upload::blocking(|| {
         direct::write_at(&current.file, &mut current.tail, &bytes, current.end)?;
-        if kind == Kind::Own {
-            current.file.sync_data()?;
-        }
+        current.file.sync_data()?;
         Ok::<_, io::Error>(())
     });
     if let Err(err) = written {
@@ -1215,25 +1795,140 @@ fn append(
             "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",
             current.pack.path().display()
         );
-        *packing.slot(kind) = Some(current);
-        seal(cas, packing, kind);
+        packing.own = Some(current);
+        seal(cas, packing, Kind::Own);
         return Err(err);
     }
     store.resized(&current.pack, current.end.saturating_add(bytes.len() as u64));
-    if kind == Kind::Own {
-        current.pack.admitted.fetch_add(admitted, Ordering::Relaxed);
+    // Reconcile per-pack trailer reservation so every open own pack holds EXACTLY one
+    // `format::TRAILER` (32 B) in `pack.admitted` and `packs.dirty`, releasing any surplus
+    // trailer reservations from concurrent callers sharing the same pack (review 570 #3659).
+    let mut batch_records = 0u64;
+    let mut batch_trailers = 0u64;
+    for res in reservations.iter_mut() {
+        let (r, t) = res.disarm();
+        batch_records = batch_records.saturating_add(r);
+        batch_trailers = batch_trailers.saturating_add(t);
     }
+    let claimed_trailer = if current.trailer_claimed {
+        0
+    } else {
+        current.trailer_claimed = true;
+        format::TRAILER
+    };
+    current
+        .pack
+        .admitted
+        .fetch_add(batch_records.saturating_add(claimed_trailer), Ordering::Relaxed);
     current.end = current.end.saturating_add(bytes.len() as u64);
-    current.pack.entries.lock().unwrap().extend(placed.iter().copied());
+    let total_entries = {
+        let mut entries = current.pack.entries.lock().unwrap();
+        entries.extend(placed.iter().copied());
+        entries.len()
+    };
     current.pack.durable.store(true, Ordering::Release);
+    {
+        let mut packs = store.packs.lock().unwrap();
+        if batch_trailers > claimed_trailer {
+            packs.dirty = packs.dirty.saturating_sub(batch_trailers - claimed_trailer);
+        } else if claimed_trailer > batch_trailers {
+            packs.dirty = packs.dirty.saturating_add(claimed_trailer - batch_trailers);
+        }
+        packs.open_own_trailer_held = true;
+        packs.open_own_entries = total_entries;
+        packs.open_own_end = current.end;
+        packs.sync_disk(&store.disk);
+    }
     let id = current.pack.id;
     let full = current.end >= cas.settings.pack_bytes;
-    *packing.slot(kind) = Some(current);
+    packing.own = Some(current);
     if full {
         bucket_cell::buggify::probe("cas_pack_rolled_size");
-        seal(cas, packing, kind);
+        seal(cas, packing, Kind::Own);
     }
     Ok(placed.into_iter().map(|(_, stored)| (id, stored)).collect())
+}
+
+fn append_cache(
+    cas: &Arc<Cas>,
+    packing: &mut Packing,
+    record: Record,
+    reservation: &mut CacheReservation,
+) -> io::Result<(PackId, Stored)> {
+    if Open::room(&packing.cache) < 1 {
+        seal(cas, packing, Kind::Cache);
+    }
+    let store = &cas.store;
+    let mut current = match packing.cache.take() {
+        Some(current) => current,
+        None => {
+            let (pack, file) = local_cell::upload::blocking(|| store.make(Kind::Cache))?;
+            Open {
+                pack,
+                file,
+                tail: direct::Tail::default(),
+                end: 0,
+                since: Instant::now(),
+                trailer_claimed: false,
+            }
+        }
+    };
+    if current.end == 0 {
+        current.since = Instant::now();
+    }
+    let at = current.end;
+    let stored = record.stored_at(at);
+    let bytes = record.encode();
+    let written = local_cell::upload::blocking(|| {
+        direct::write_at(&current.file, &mut current.tail, &bytes, current.end)?;
+        Ok::<_, io::Error>(())
+    });
+    if let Err(err) = written {
+        log::error!(
+            "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",
+            current.pack.path().display()
+        );
+        packing.cache = Some(current);
+        seal(cas, packing, Kind::Cache);
+        return Err(err);
+    }
+    store.resized(&current.pack, current.end.saturating_add(bytes.len() as u64));
+    // Reconcile the conservative uncompressed upper-bound reservation down to the actual physical
+    // bytes added to this open `.copen` pack so `packs.cache_pinned` tracks exact physical pinned
+    // space until `seal` converts it into an evictable `.cache` pack (review 570 #3660).
+    let reserved = reservation.disarm();
+    let claimed_trailer = if current.trailer_claimed {
+        0
+    } else {
+        current.trailer_claimed = true;
+        format::TRAILER
+    };
+    let actual_pinned =
+        (bytes.len() as u64).saturating_add(format::ENTRY).saturating_add(claimed_trailer);
+    let kept_pinned = actual_pinned.min(reserved);
+    let surplus = reserved.saturating_sub(kept_pinned);
+    current.pack.admitted.fetch_add(kept_pinned, Ordering::Relaxed);
+    if surplus > 0 {
+        let mut packs = store.packs.lock().unwrap();
+        packs.cache_pinned = packs.cache_pinned.saturating_sub(surplus);
+        packs.sync_disk(&store.disk);
+    }
+    current.end = current.end.saturating_add(bytes.len() as u64);
+    current.pack.entries.lock().unwrap().push((record.sha, stored));
+    current.pack.durable.store(true, Ordering::Release);
+    let id = current.pack.id;
+    let cache_target = if cas.settings.disk_bytes > 0 {
+        cas.settings.pack_bytes.min(cas.settings.disk_bytes)
+    } else {
+        cas.settings.pack_bytes
+    };
+    let full = current.end >= cache_target;
+    packing.cache = Some(current);
+    if full {
+        bucket_cell::buggify::probe("cas_pack_rolled_size");
+        seal(cas, packing, Kind::Cache);
+    }
+    Ok((id, stored))
 }
 
 /// Closes the open pack of `kind`, if it holds anything, and sends it to be uploaded if its blobs
@@ -1242,6 +1937,12 @@ fn append(
 /// 3149); a cache's is dropped.
 fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
     let Some(current) = packing.slot(kind).take() else { return };
+    if kind == Kind::Own {
+        let mut packs = cas.store.packs.lock().unwrap();
+        packs.open_own_trailer_held = false;
+        packs.open_own_entries = 0;
+        packs.open_own_end = 0;
+    }
     if let Err((unsealed, err)) = close(cas, current) {
         log::error!(
             "cladefsd: CAS: closing {}: {err}: tried again every {RETRY:?}",
@@ -1261,7 +1962,10 @@ fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
         let closed = match reopened {
             Ok(file) => {
                 let tail = direct::Tail::default();
-                close(cas, Open { pack, file, tail, end, since: Instant::now() })
+                close(
+                    cas,
+                    Open { pack, file, tail, end, since: Instant::now(), trailer_claimed: true },
+                )
             }
             Err(err) => Err((Unsealed { pack, end }, err)),
         };

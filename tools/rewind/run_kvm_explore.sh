@@ -226,15 +226,20 @@ else
     USE_UV=1
 fi
 
-# 4. Build x86_64 SanCov EROFS rootfs locally (skipping RustFS; suites use FAST_S3=1).
+# 4. Build x86_64 RewindVM EROFS rootfs locally (skipping RustFS; suites use FAST_S3=1).
+SANCOV="${SANCOV:-0}"
 ARTIFACTS_DIR="$REPO_ROOT/target/rewind-artifacts"
-ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
+if [ "$SANCOV" = "1" ]; then
+    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
+else
+    ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-rewind-x86_64.erofs"
+fi
 mkdir -p "$ARTIFACTS_DIR"
 
 if [ "$SKIP_ROOTFS_BUILD" != "1" ] || [ ! -f "$ROOTFS" ]; then
     TARGET_ARCH=x86_64 \
     LOCAL_BUILD=1 \
-    SANCOV=1 \
+    SANCOV="$SANCOV" \
     SKIP_RUSTFS=1 \
     REWIND_INITRD="$REWIND_INITRD" \
     OUT_DIR="$ARTIFACTS_DIR" \

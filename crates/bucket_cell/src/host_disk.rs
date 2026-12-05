@@ -113,6 +113,12 @@ impl Count {
         self.0.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Sets the count directly (used by single-owner stores such as CAS that track exact totals
+    /// under their own mutex; review 570 #3661).
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
+
     /// Counts `bytes` fewer, which it counts: a count gone below zero is an accounting's bug,
     /// which a test's build fails on.
     pub fn sub(&self, bytes: u64) {
@@ -140,6 +146,10 @@ pub struct Tally {
     reserve: Count,
     cells: Count,
     pledged: Count,
+    /// Coherent single-atomic aggregate of `bytes + reserve + RESERVE_PER_STORE * cells + pledged`
+    /// so concurrent disk-admission readers never observe a torn transfer between `pledged` and
+    /// `bytes` as a cell write lands (review 578 #3722).
+    charged: Count,
 }
 
 impl Tally {
@@ -152,6 +162,7 @@ impl Tally {
             reserve: Count::new(),
             cells: Count::new(),
             pledged: Count::new(),
+            charged: Count::new(),
         }
     }
 
@@ -195,11 +206,12 @@ impl Tally {
     /// What its cells are charged: what they take, reserve and hold admitted, which an admission
     /// weighs a write against, and the allowance, limits and shares they are held to.
     pub fn charged(&self) -> u64 {
-        self.bytes() + self.reserved() + self.pledged()
+        self.charged.get()
     }
 
     /// Counts `bytes` more, `unframed` if so.
     pub fn charge(&self, bytes: u64, unframed: bool) {
+        self.charged.add(bytes);
         self.bytes.add(bytes);
         if unframed {
             self.unframed.add(bytes);
@@ -212,6 +224,7 @@ impl Tally {
         if unframed {
             self.unframed.sub(bytes);
         }
+        self.charged.sub(bytes);
     }
 
     /// Counts `bytes` of those counted unframed, if `unframed`, or framed: counted either way.
@@ -233,24 +246,44 @@ impl Tally {
     /// Counts a cell's reserve as `now` where it was `was`.
     pub fn reserving(&self, was: u64, now: u64) {
         match now >= was {
-            true => self.reserve.add(now - was),
-            false => self.reserve.sub(was - now),
+            true => {
+                let delta = now - was;
+                self.charged.add(delta);
+                self.reserve.add(delta);
+            }
+            false => {
+                let delta = was - now;
+                self.reserve.sub(delta);
+                self.charged.sub(delta);
+            }
         }
     }
 
     /// Counts a cell opened, or closed, if not `open`.
     pub fn cell(&self, open: bool) {
         match open {
-            true => self.cells.add(1),
-            false => self.cells.sub(1),
+            true => {
+                self.charged.add(RESERVE_PER_STORE);
+                self.cells.add(1);
+            }
+            false => {
+                self.cells.sub(1);
+                self.charged.sub(RESERVE_PER_STORE);
+            }
         }
     }
 
     /// Counts `bytes` more pledged, or fewer, if not `more`.
     pub fn pledge(&self, bytes: u64, more: bool) {
         match more {
-            true => self.pledged.add(bytes),
-            false => self.pledged.sub(bytes),
+            true => {
+                self.charged.add(bytes);
+                self.pledged.add(bytes);
+            }
+            false => {
+                self.pledged.sub(bytes);
+                self.charged.sub(bytes);
+            }
         }
     }
 }
@@ -283,6 +316,13 @@ pub struct HostDisk {
     /// cladefs: of `cells`, the bytes of their data files' pages held dirty in the cell page cache,
     /// counted as written but not yet written back to the filesystem (board 5995).
     pub dirty: Count,
+    /// Total on-disk bytes held by CAS packs on this disk (dirty, pending-manifest, and cached;
+    /// board 15951, review 570 #3661).
+    pub cas: Count,
+    /// Non-evictable CAS bytes reserved on this disk (dirty packs, pending-manifest packs, open
+    /// cache packs, and queued cache fills) so the disk governor and CAS never double-spend the
+    /// same allowance (board 15951, review 570 #3661).
+    pub cas_pinned: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
     allowance: AtomicU64,
@@ -388,6 +428,8 @@ impl HostDisk {
             cache: Count::default(),
             cache_writing: Count::default(),
             dirty: Count::default(),
+            cas: Count::default(),
+            cas_pinned: Count::default(),
             allowance: AtomicU64::new(u64::MAX),
             headroom: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
@@ -470,9 +512,9 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells' and its part cache's.
+    /// What the daemon keeps on it: its cells', its part cache's, and its CAS packs'.
     pub fn held(&self) -> u64 {
-        self.cells.bytes() + self.cache.get()
+        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.cas.get())
     }
 
     /// What the governor allows the daemon to keep on it: `u64::MAX` while none looks at it.
@@ -643,14 +685,32 @@ impl HostDisk {
         }
     }
 
-    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
-    pub fn spare(&self) -> u64 {
+    /// Effective governed allowance taking any per-disk hard cap into account immediately.
+    pub fn effective_allowance(&self) -> u64 {
         let allowance = self.allowance();
-        let effective = match self.cap() {
+        match self.cap() {
             Some(cap) => allowance.min(cap),
             None => allowance,
-        };
-        effective.saturating_sub(self.cells.charged())
+        }
+    }
+
+    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
+    pub fn spare(&self) -> u64 {
+        self.effective_allowance().saturating_sub(self.cells.charged())
+    }
+
+    /// Bytes of spare capacity available to CAS non-evictable space after subtracting both cell
+    /// charges and currently held part-cache bytes so CAS and the part cache never double-spend
+    /// the same disk allowance or cap (board 15951, review 570 #3661).
+    pub fn spare_for_cas(&self) -> u64 {
+        self.spare().saturating_sub(self.cache.get())
+    }
+
+    /// Bytes of spare capacity available to the part cache after subtracting cell charges and the
+    /// live CAS footprint (`max(cas, cas_pinned)`) so part-cache fills cannot double-spend
+    /// allowance already held or reserved by CAS between governor ticks (review 571 #3674).
+    pub fn spare_for_part_cache(&self) -> u64 {
+        self.spare().saturating_sub(self.cas.get().max(self.cas_pinned.get()))
     }
 
     /// Whether new cells may be placed on this disk (`Online` and `ReadWrite`).
@@ -799,5 +859,27 @@ mod tests {
         assert_eq!(fs_disk.cached_sample(), None, "cold FS disk must not statvfs on scrape");
         let sampled = fs_disk.sample().unwrap();
         assert_eq!(fs_disk.cached_sample(), Some(sampled));
+    }
+
+    /// Review 578 #3722: `Tally::charged()` is a coherent single-atomic aggregate that never drops
+    /// below the live commitment while a cell write transfers from `pledged` to `bytes`.
+    #[test]
+    fn tally_charged_stays_coherent_across_pledge_to_bytes_transfer() {
+        let tally = Tally::new();
+        tally.cell(true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE);
+        tally.reserving(0, 8192);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192);
+        tally.pledge(65536, true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 65536);
+        // Landing transfer: charge written bytes BEFORE releasing pledge; charged never dips.
+        tally.charge(65536, true);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 131072);
+        tally.pledge(65536, false);
+        assert_eq!(tally.charged(), RESERVE_PER_STORE + 8192 + 65536);
+        tally.discharge(65536, true);
+        tally.reserving(8192, 0);
+        tally.cell(false);
+        assert_eq!(tally.charged(), 0);
     }
 }

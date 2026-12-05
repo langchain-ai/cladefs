@@ -11,10 +11,16 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/scripts/lib/rustfs.sh"
+# The prefixes of their own that tests made under the bucket's (crates/cladefs/tests/cells.rs's
+# s3_url), one URL a line: each a bucket the collector visits too (board 16092).
+urls=$(mktemp)
 rustfs_start
-trap rustfs_stop EXIT
-CLADEFS_S3_URL=s3://cladefs/test cargo nextest run --manifest-path "$root/Cargo.toml" \
-    -p bucket_cell -p cladefs --run-ignored only -E 'test(/rustfs/)' "$@"
+trap 'rustfs_stop; rm -f "$urls"' EXIT
+CLADEFS_S3_URL=s3://cladefs/test CLADEFS_S3_URLS=$urls cargo nextest run \
+    --manifest-path "$root/Cargo.toml" -p bucket_cell -p cladefs --run-ignored only \
+    -E 'test(/rustfs/)' "$@"
 # The collector, over what the tests left: it holds no key (doc-27).
-cargo run --quiet --manifest-path "$root/Cargo.toml" -p bucket_cell --bin cladefs-gc -- \
-    s3://cladefs/test
+mapfile -t logged < "$urls"
+for url in s3://cladefs/test "${logged[@]}"; do
+    cargo run --quiet --manifest-path "$root/Cargo.toml" -p bucket_cell --bin cladefs-gc -- "$url"
+done

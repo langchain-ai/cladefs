@@ -1138,18 +1138,22 @@ pub enum DiskFull {
 }
 
 /// Whether `disk` has no room for what is pledged on it: its cells' bytes, reserves and pledges,
-/// and its part cache past a band of it, which the governor evicts at once, past its allowance.
+/// non-evictable CAS bytes, and its part cache past a band of it, which the governor evicts at
+/// once, past its allowance.
 fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
     if !disk.accepts_writes() {
         return Some(DiskFull::Disk);
     }
-    let (allowance, cache) = (disk.allowance(), disk.cache.get());
-    let charged = disk.cells.charged();
-    if charged.saturating_add(cache) > allowance {
+    // Order `Pledge::new`'s `cells.pledged` store before reading `cas_pinned` / `cache` so
+    // concurrent cell and CAS admissions cannot both observe stale counters (review 571 #3673).
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let (allowance, cache) = (disk.effective_allowance(), disk.cache.get());
+    let committed = disk.cells.charged().saturating_add(disk.cas_pinned.get());
+    if committed.saturating_add(cache) > allowance {
         disk.wake_governor();
     }
     let band = disk.headroom() / 4;
-    (charged.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
+    (committed.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
 }
 
 /// A write admitted ([`Footprint::admit`]): what it holds of its cell's disk, allotment and every

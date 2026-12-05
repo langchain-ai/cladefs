@@ -89,6 +89,9 @@ pub struct ObjectBucket {
     parts: std::sync::Mutex<std::collections::HashMap<Path, u32>>,
     /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
     ratchet: Arc<formats::Ratchet>,
+    /// Effective custom cloud endpoint resolved when opening this bucket (empty for default cloud
+    /// endpoints, memory, and file buckets; board 15950, review 578 #3719).
+    origin_endpoint: String,
 }
 
 /// cladefs: how a bucket performs offset-checked appends ([`Bucket::append`], doc-29).
@@ -689,7 +692,14 @@ impl ObjectBucket {
             max_parts: None,
             parts: Default::default(),
             ratchet: Arc::new(formats::Ratchet::current()),
+            origin_endpoint: String::new(),
         }
+    }
+
+    /// Effective custom cloud endpoint resolved when opening this bucket (empty if default or
+    /// non-cloud; board 15950, review 578 #3719).
+    pub fn origin_endpoint(&self) -> &str {
+        &self.origin_endpoint
     }
 
     /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
@@ -700,14 +710,23 @@ impl ObjectBucket {
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
     /// backend needs.
     fn reached(reached: Reached) -> Self {
-        let Reached { objects, no_retry, pages, prefix, rewrite_every, clock, appends } = reached;
+        let Reached {
+            objects,
+            no_retry,
+            pages,
+            prefix,
+            rewrite_every,
+            clock,
+            appends,
+            origin_endpoint,
+        } = reached;
         let bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
         #[cfg(any(test, feature = "testing"))]
         let no_retry = no_retry.map(|store| {
             Arc::new(test_hooks::HookedObjectStore::new(store, &bucket.prefix))
                 as Arc<dyn ObjectStore>
         });
-        Self { no_retry, clock, appends, ..bucket }
+        Self { no_retry, clock, appends, origin_endpoint, ..bucket }
     }
 
     /// cladefs: the same bucket, each write of a key at least `every` after the last of it was
@@ -883,6 +902,8 @@ pub(crate) struct Reached {
     pub clock: Clock,
     /// cladefs: how it performs offset-checked appends (doc-29).
     pub appends: Appends,
+    /// Effective custom cloud endpoint resolved by the builder (review 578 #3719).
+    pub origin_endpoint: String,
 }
 
 /// Whether `name` (case-insensitive) is a configuration option recognized by one of the cloud
@@ -1238,13 +1259,14 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, no_retry, pages, path, clock, appends): (
+    let (backend, no_retry, pages, path, clock, appends, origin_endpoint): (
         Arc<dyn ObjectStore>,
         Option<Arc<dyn ObjectStore>>,
         _,
         Path,
         _,
         _,
+        String,
     ) = match url.scheme() {
         // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
         "file" => {
@@ -1252,7 +1274,7 @@ pub(crate) fn reach<V: AsRef<str>>(
             let local =
                 crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
             let appends = Appends::Local(local.clone());
-            (Arc::new(local), None, None, Path::default(), Clock::Host, appends)
+            (Arc::new(local), None, None, Path::default(), Clock::Host, appends, String::new())
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
@@ -1288,11 +1310,12 @@ pub(crate) fn reach<V: AsRef<str>>(
         None => (backend, no_retry, pages, appends),
     };
     let prefix = path.as_ref().to_owned();
-    Ok(Reached { objects, no_retry, pages, prefix, rewrite_every, clock, appends })
+    Ok(Reached { objects, no_retry, pages, prefix, rewrite_every, clock, appends, origin_endpoint })
 }
 
 /// cladefs: what [`cloud`] reaches.
-type Cloud = (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, Appends);
+type Cloud =
+    (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, Appends, String);
 
 /// The backend of a URL of a cloud's, or of memory, the same backend as it lists a level of keys a
 /// page a request, if it does, the path it names in it, as `object_store::parse_url_opts` makes
@@ -1358,7 +1381,7 @@ fn cloud<V: AsRef<str>>(
         (built.clone() as Arc<dyn ObjectStore>, Some(built as Arc<dyn PaginatedListStore>))
     }
     let no_retry_cfg = || object_store::RetryConfig { max_retries: 0, ..Default::default() };
-    let (backend, no_retry, pages, clock, appends) = match scheme {
+    let (backend, no_retry, pages, clock, appends, origin_endpoint) = match scheme {
         Scheme::Memory => {
             // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
             // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
@@ -1371,7 +1394,7 @@ fn cloud<V: AsRef<str>>(
                 (Arc::new(object_store::memory::InMemory::new()), Arc::default())
             });
             let appends = Appends::InProcess(appending);
-            (memory, None, None, Clock::Host, appends)
+            (memory, None, None, Clock::Host, appends, String::new())
         }
         Scheme::AmazonS3 => {
             let allow_http = options.iter().any(|(k, v)| {
@@ -1430,6 +1453,9 @@ fn cloud<V: AsRef<str>>(
             let region = builder
                 .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
                 .unwrap_or_else(|| "us-east-1".to_owned());
+            let origin_endpoint = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                .unwrap_or_default();
             let s3 = Arc::new(builder.build()?);
             let s3_no_retry: Arc<dyn ObjectStore> =
                 Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
@@ -1452,10 +1478,18 @@ fn cloud<V: AsRef<str>>(
                 s3_express,
                 skip_signature,
             };
-            (backend, Some(s3_no_retry), pages, Clock::Served(served), appends)
+            (backend, Some(s3_no_retry), pages, Clock::Served(served), appends, origin_endpoint)
         }
         Scheme::GoogleCloudStorage => {
             let builder = configured!(object_store::gcp::GoogleCloudStorageBuilder);
+            let origin_endpoint = options
+                .iter()
+                .rev()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("google_endpoint") || k.eq_ignore_ascii_case("endpoint")
+                })
+                .map(|(_, v)| v.as_ref().to_owned())
+                .unwrap_or_default();
             let (backend, pages) = paged(builder.build()?);
             let no_retry: Arc<dyn ObjectStore> = Arc::new(
                 configured!(object_store::gcp::GoogleCloudStorageBuilder)
@@ -1466,10 +1500,13 @@ fn cloud<V: AsRef<str>>(
                 "GCS Rapid Storage requires gRPC BidiWriteObject appendable writes, which are not \
                  yet implemented",
             );
-            (backend, Some(no_retry), pages, Clock::Served(served), appends)
+            (backend, Some(no_retry), pages, Clock::Served(served), appends, origin_endpoint)
         }
         Scheme::MicrosoftAzure => {
             let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
+            let origin_endpoint = builder
+                .get_config_value(&object_store::azure::AzureConfigKey::Endpoint)
+                .unwrap_or_default();
             let (backend, pages) = paged(builder.build()?);
             let no_retry: Arc<dyn ObjectStore> = Arc::new(
                 configured!(object_store::azure::MicrosoftAzureBuilder)
@@ -1478,14 +1515,14 @@ fn cloud<V: AsRef<str>>(
             );
             let appends =
                 Appends::Refused("Azure Blob Storage does not support cladefs fast WAL appends");
-            (backend, Some(no_retry), pages, Clock::Served(served), appends)
+            (backend, Some(no_retry), pages, Clock::Served(served), appends, origin_endpoint)
         }
         other => {
             let source = format!("no buckets of {other:?}").into();
             return Err(object_store::Error::Generic { store: "cladefs", source });
         }
     };
-    Ok((backend, no_retry, pages, path, clock, appends))
+    Ok((backend, no_retry, pages, path, clock, appends, origin_endpoint))
 }
 
 /// What a request's failure means to cells. Failures other than the ones the protocol answers

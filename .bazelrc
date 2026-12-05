@@ -58,16 +58,23 @@ build:musl-x86_64 --platforms=//tools/platforms:linux_x86_64_musl
 build:musl-aarch64 --config=release
 build:musl-aarch64 --platforms=//tools/platforms:linux_aarch64_musl
 
-# RewindVM coverage-guided exploration build: musl-aarch64 + debug assertions + failpoints + SanCov into /dev/rewind-cov.
-build:rewind-sancov --config=musl-aarch64
-build:rewind-sancov --//tools/bazel:rewind_cov=true
-build:rewind-sancov --//tools/bazel:failpoints=true
-build:rewind-sancov --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+# RewindVM probe-guided exploration build: musl + debug assertions + failpoints + /dev/rewind-cov BUGGIFY & probes (no LLVM SanCov).
+build:rewind --config=musl-aarch64
+build:rewind --//tools/bazel:rewind_cov=true
+build:rewind --//tools/bazel:failpoints=true
+build:rewind --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
-build:rewind-sancov-x86_64 --config=musl-x86_64
-build:rewind-sancov-x86_64 --//tools/bazel:rewind_cov=true
-build:rewind-sancov-x86_64 --//tools/bazel:failpoints=true
-build:rewind-sancov-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:rewind-x86_64 --config=musl-x86_64
+build:rewind-x86_64 --//tools/bazel:rewind_cov=true
+build:rewind-x86_64 --//tools/bazel:failpoints=true
+build:rewind-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+
+# Opt-in LLVM SanCov basic-block edge counters on top of --config=rewind.
+build:rewind-sancov --config=rewind
+build:rewind-sancov --//tools/bazel:rewind_sancov=true
+
+build:rewind-sancov-x86_64 --config=rewind-x86_64
+build:rewind-sancov-x86_64 --//tools/bazel:rewind_sancov=true
 
 # Clippy static analysis matching scripts/test.sh and clippy.toml.
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect

@@ -1260,7 +1260,25 @@ impl Window {
             };
             match step {
                 ResolveStep::Direct { source, src_page, mapped } => {
-                    waited |= source.clone().bring_in(src_page).await?;
+                    match source.clone().bring_in(src_page).await {
+                        Ok(brought) => waited |= brought,
+                        Err(err) => {
+                            let state = self.state.with(Mutex::lock);
+                            if state.has_pte(offset) {
+                                return Ok(waited);
+                            }
+                            let same = matches!(
+                                self.host_page_plan(&state, offset),
+                                HostPagePlan::Direct { source: ref now, src_page: now_page }
+                                    if source_identity(now) == source_identity(&source)
+                                        && now_page == src_page
+                            );
+                            if !same {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
                     let mut state = self.state.with(Mutex::lock);
                     if state.has_pte(offset) {
                         return Ok(waited);
@@ -1283,12 +1301,27 @@ impl Window {
                     // outside `Window::state` so concurrent faults and evictions are not blocked.
                     let (buf, deps, arena) = match read_composed_slices(&slices, self.arena)? {
                         Some(composed) => composed,
-                        None => {
-                            let (composed, slice_waited) =
-                                assemble_composed_slices(&slices, self.arena).await?;
-                            waited |= slice_waited;
-                            composed
-                        }
+                        None => match assemble_composed_slices(&slices, self.arena).await {
+                            Ok((composed, slice_waited)) => {
+                                waited |= slice_waited;
+                                composed
+                            }
+                            Err(err) => {
+                                let state = self.state.with(Mutex::lock);
+                                if state.has_pte(offset) {
+                                    return Ok(waited);
+                                }
+                                let same = matches!(
+                                    self.host_page_plan(&state, offset),
+                                    HostPagePlan::Composed(ref now)
+                                        if same_compose_slices(&slices, now)
+                                );
+                                if !same {
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                        },
                     };
                     let slab = match self.slabs.alloc(arena, 1, crate::slabs::Wait::No) {
                         Ok(slab) => slab,
@@ -1692,6 +1725,28 @@ impl Window {
         drop(dropped);
         self.install_eager_composed(pending_composed);
         ranges
+    }
+
+    /// Returns the sorted, coalesced window byte ranges currently mapped to any extent in
+    /// `extents` (O(1 + matches) per extent via [`WindowState::by_extent`]; board 16110).
+    fn mapped_ranges_of_extents(&self, extents: &[ExtentId]) -> Vec<Range<u64>> {
+        if extents.is_empty() {
+            return Vec::new();
+        }
+        let state = self.state.with(Mutex::lock);
+        if state.by_extent.is_empty() {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        for extent in extents {
+            let Some(sources) = state.by_extent.get(extent) else { continue };
+            for source in sources {
+                if let Some(starts) = state.by_source.get(source) {
+                    ranges.extend(starts.iter().map(|start| *start..state.mappings[start].end));
+                }
+            }
+        }
+        coalesce_ranges(ranges)
     }
 
     /// The window's mappings, in order, as a snapshot of its VM records them, to map them again
@@ -2461,6 +2516,12 @@ impl Dax {
     /// Rebinds any mapping of `from` in this window to `to` (hotbed review 408 #2496).
     pub fn rebind(&mut self, from: &Arc<dyn Source>, to: Arc<dyn Source>) {
         self.window.rebind(from, to);
+    }
+
+    /// Returns the sorted, coalesced window byte ranges currently mapped to any extent in
+    /// `extents` (board 16110).
+    pub fn mapped_ranges_of_extents(&self, extents: &[ExtentId]) -> Vec<Range<u64>> {
+        self.window.mapped_ranges_of_extents(extents)
     }
 
     /// The window's mappings, in order, as a snapshot of its VM records them.
@@ -3807,5 +3868,49 @@ pub mod tests {
         // SAFETY: Host page 0 is mapped after fault.
         let lazy_byte = unsafe { *window.host_base() };
         assert_eq!(lazy_byte, 1);
+    }
+
+    /// Board 16110: `Dax::mapped_ranges_of_extents` returns sorted, coalesced window byte ranges
+    /// for any direct, sub-page, or rebound mappings of the queried extents.
+    #[test]
+    fn mapped_ranges_of_extents_tracks_direct_subpage_and_rebound_mappings() {
+        let ps = page_size();
+        let unit = map_unit();
+        let a_old = TestSource::numbered(2, 0x10);
+        let a_new = TestSource::numbered(2, 0x20);
+        let b = TestSource::numbered(2, 0x30);
+        let ext_a = match a_old.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        let ext_a_new = match a_new.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        let ext_b = match b.source().origin() {
+            Origin::Extent(id) => id,
+            Origin::Zeros => unreachable!(),
+        };
+        let ext_unmapped = ExtentId::new(99, 99);
+
+        let stage = Arc::new(Recorded::default());
+        let (mut dax, _window) = Dax::copying(5 * ps, stage).unwrap();
+        dax.map(0, &a_old.source(), 0, ps);
+        dax.map(ps, &b.source(), 0, unit);
+        dax.map(3 * ps, &a_old.source(), 0, ps);
+        dax.map_zeros(4 * ps, ps);
+
+        assert_eq!(dax.mapped_ranges_of_extents(&[ext_unmapped]), Vec::<Range<u64>>::new());
+        assert_eq!(dax.mapped_ranges_of_extents(&[ext_a]), vec![0..ps, 3 * ps..4 * ps]);
+        assert_eq!(dax.mapped_ranges_of_extents(&[ext_b]), vec![ps..ps + unit]);
+        assert_eq!(
+            dax.mapped_ranges_of_extents(&[ext_a, ext_b]),
+            vec![0..ps + unit, 3 * ps..4 * ps]
+        );
+
+        // After rebinding `a_old` to `a_new`, only `ext_a_new` matches.
+        dax.rebind(&a_old.source(), a_new.source());
+        assert_eq!(dax.mapped_ranges_of_extents(&[ext_a]), Vec::<Range<u64>>::new());
+        assert_eq!(dax.mapped_ranges_of_extents(&[ext_a_new]), vec![0..ps, 3 * ps..4 * ps]);
     }
 }

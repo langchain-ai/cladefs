@@ -462,8 +462,10 @@ fn govern_disks(
         let headroom_spec = disk.policy_headroom().or(config.headroom);
         let fs_headroom = crate::governor::disk_headroom(sample.size, headroom_spec);
         // What it counts that its filesystem doesn't hold yet: this disk's cells' pages dirty in
-        // the cell page cache (board 5995), and the cache's fills in flight.
-        let in_flight = disk.dirty.get() + disk.cache_writing.get();
+        // the cell page cache (board 5995) and the part cache's fills in flight. Unwritten CAS
+        // reservations live in `cas_pinned` (not `disk.held()`), so they are NOT subtracted here
+        // to avoid double-deducting them from `allowance` (review 571 #3675).
+        let in_flight = disk.dirty.get().saturating_add(disk.cache_writing.get());
         let fs_allowance =
             crate::governor::disk_allowance(disk.held(), sample.free, in_flight, fs_headroom);
         // Per-disk cap applies independently on top of filesystem free space, and when a cap is
@@ -479,16 +481,24 @@ fn govern_disks(
         let effective_size = disk.effective_capacity(sample.size);
         let cap_headroom = crate::governor::disk_headroom(effective_size, headroom_spec);
         let headroom = fs_headroom.min(cap_headroom);
-        let spare = allowance.saturating_sub(disk.cells.charged());
-        // Derived first: each part cache shard on this disk keeps what the cells leave (capped by
-        // any per-disk `cache_cap`), down a band below it once it must give back, so that it
-        // doesn't evict at every look.
+        // Reserve non-evictable CAS space out of the shared disk allowance for pressure, and
+        // subtract full live CAS usage (`max(cas, cas_pinned)`) when sizing the part cache so
+        // evictable CAS packs + part cache never exceed the shared disk cap (board 15951, review
+        // 570 #3661, review 571 #3674).
+        let spare =
+            allowance.saturating_sub(disk.cells.charged()).saturating_sub(disk.cas_pinned.get());
+        let cas_used = disk.cas.get().max(disk.cas_pinned.get());
+        let part_cache_spare =
+            allowance.saturating_sub(disk.cells.charged()).saturating_sub(cas_used);
+        // Derived first: each part cache shard on this disk keeps what the cells and CAS leave
+        // (capped by any per-disk `cache_cap`), down a band below it once it must give back, so
+        // that it doesn't evict at every look.
         if let Some(cache) = &cache
             && let Some(held) = cache.bytes_on(disk)
         {
-            let limit = match held > spare {
-                true => spare.saturating_sub(headroom / 4),
-                false => spare,
+            let limit = match held > part_cache_spare {
+                true => part_cache_spare.saturating_sub(headroom / 4),
+                false => part_cache_spare,
             };
             if let Err(err) = cache.set_limit_on(disk, limit, sample.size) {
                 log::warn!(
@@ -500,6 +510,14 @@ fn govern_disks(
         let pressure = crate::governor::pressured(was, spare, headroom);
         disk.govern(allowance, headroom, pressure);
         share(daemon, disk, allowance, pressure);
+        // Trim evictable CAS packs on this disk when a lowered cap/allowance or part-cache usage
+        // leaves total CAS bytes above `spare_for_cas()` (review 571 #3674).
+        if let Some(cas) = daemon.cas.get()
+            && cas.uses_disk(disk)
+            && disk.cas.get() > disk.spare_for_cas()
+        {
+            cas.trim_disk();
+        }
         // Urged as it begins: each urging closes the cells' open segments, however little they
         // hold.
         if pressure && !was {
@@ -683,7 +701,8 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
-    let others = disk.cells.charged().saturating_sub(allotted);
+    let others =
+        disk.cells.charged().saturating_sub(allotted).saturating_add(disk.cas_pinned.get());
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {
@@ -1113,5 +1132,32 @@ mod tests {
             weak_group.upgrade().is_some(),
             weak_allotment.upgrade().is_some()
         );
+    }
+
+    /// Review 571 #3674 & #3675: unwritten CAS reservations (`cas_pinned > cas`) must NOT be
+    /// deducted inside `disk_allowance` (which would double-count them when cells/CAS/part-cache
+    /// subtract `cas_pinned` from `allowance`), and live CAS footprint subtracts from
+    /// `spare_for_part_cache()`.
+    #[test]
+    fn governor_does_not_double_deduct_unwritten_cas_reservations() {
+        use bucket_cell::host_disk::{HostDisk, Sample};
+
+        let daemon = Daemon::new();
+        let free = 1024 * MIB;
+        let headroom = 64 * MIB;
+        let disk = HostDisk::in_memory(move || Sample { size: 2048 * MIB, free, used: 1024 * MIB });
+        // 600 MiB unwritten CAS reservation (0 bytes written on disk yet).
+        disk.cas_pinned.set(600 * MIB);
+        disk.cas.set(0);
+
+        super::govern_disks(
+            &daemon,
+            std::slice::from_ref(&disk),
+            super::DiskConfig { headroom: Some(super::DiskHeadroom::Bytes(headroom)), fixed: None },
+            &mut Default::default(),
+        );
+        // Allowance must remain `free - headroom` = 960 MiB (NOT 360 MiB!).
+        assert_eq!(disk.allowance(), free - headroom);
+        assert_eq!(disk.spare_for_part_cache(), (free - headroom) - 600 * MIB);
     }
 }

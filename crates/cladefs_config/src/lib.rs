@@ -606,13 +606,10 @@ impl CasConfig {
         self.prefix.as_deref().unwrap_or(Self::DEFAULT_PREFIX)
     }
 
-    /// Checks what it says, if enabled.
-    fn validate(&self) -> Result<(), String> {
-        let prefix = self.prefix();
+    /// Validates a CAS key prefix against the full config grammar (also reused when decoding
+    /// persisted `.origin` markers; review 578 #3720).
+    pub fn validate_prefix(prefix: &str) -> Result<(), String> {
         let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
-        if !self.enabled {
-            return Ok(());
-        }
         if prefix.len() < 2
             || prefix.len() > Self::MAX_PREFIX
             || !prefix.ends_with('/')
@@ -635,6 +632,15 @@ impl CasConfig {
         if ours.contains(&first) || first.starts_with("ephemeral") {
             return Err(format!("cas.prefix {prefix:?}: cladefs's own objects are under {first}/"));
         }
+        Ok(())
+    }
+
+    /// Checks what it says, if enabled.
+    fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        Self::validate_prefix(self.prefix())?;
         let bytes = |name: &str, value: Option<ByteSize>, (least, most): (u64, u64)| match value {
             Some(value) if !(least..=most).contains(&value.bytes()) => {
                 Err(format!("cas.{name} must be {least} to {most} bytes, got {}", value.bytes()))

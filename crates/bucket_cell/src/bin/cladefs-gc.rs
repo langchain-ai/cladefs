@@ -1530,13 +1530,12 @@ fn main() -> Result<(), String> {
         _ => cores.min(4),
     }
     .max(1);
-    let blocking = workers.clamp(4, 16);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .max_blocking_threads(blocking)
-        .enable_all()
-        .build()
-        .map_err(|err| format!("a runtime: {err}"))?;
+    let mut building = tokio::runtime::Builder::new_multi_thread();
+    building.worker_threads(workers).enable_all();
+    // madsim's runtime starts no threads of its own, and has no blocking pool to cap (TASK-685.1).
+    #[cfg(not(madsim))]
+    building.max_blocking_threads(workers.clamp(4, 16));
+    let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
         let own = bucket.own();
         let own_num = match &command {
