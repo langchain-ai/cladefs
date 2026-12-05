@@ -26,6 +26,10 @@ struct Fake {
 
 #[derive(Default)]
 struct FakeState {
+    /// Whether sweeps wait until released.
+    hold_sweeps: bool,
+    /// Sweeps under way.
+    sweeping: usize,
     /// What its sweeps answer next, in turn: then `Ok(0)`.
     sweeps: VecDeque<Result<usize, Errno>>,
     /// The sweeps asked.
@@ -34,6 +38,8 @@ struct FakeState {
     left: bool,
     /// The devices started: the next one's ID.
     started: u32,
+    /// What its starts fail with next, in turn: then they succeed.
+    start_errors: VecDeque<Errno>,
     /// Whether a start waits until it is cancelled, as one whose kernel reads it as it adds it,
     /// those reads waiting for object storage out of reach.
     stall_starts: bool,
@@ -110,7 +116,10 @@ impl Backend for FakeBackend {
     }
 
     fn sweep(&self) -> Result<usize, Errno> {
+        self.0.with(|state| state.sweeping += 1);
+        self.0.wait(|state| !state.hold_sweeps);
         self.0.with(|state| {
+            state.sweeping -= 1;
             state.swept += 1;
             let swept = state.sweeps.pop_front().unwrap_or(Ok(0));
             state.left &= swept.is_err();
@@ -134,6 +143,9 @@ impl Backend for FakeBackend {
         source: Arc<dyn Source>,
         starting: &Starting,
     ) -> Result<Box<dyn Device>, Errno> {
+        if let Some(errno) = self.0.with(|state| state.start_errors.pop_front()) {
+            return Err(errno);
+        }
         let id = self.0.with(|state| {
             state.starting += 1;
             state.started += 1;
@@ -141,7 +153,10 @@ impl Backend for FakeBackend {
         });
         let fake = Arc::clone(&self.0);
         starting.on_cancel(Box::new(move || {
-            fake.with(|state| state.cancelled.insert(id));
+            fake.with(|state| {
+                state.cancelled.insert(id);
+                state.stopping.insert(id);
+            });
         }));
         self.0.wait(|state| {
             (!state.stall_starts || state.cancelled.contains(&id)) && !state.hold_starts
@@ -807,6 +822,267 @@ fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
         assert_eq!(state.cancelled, BTreeSet::from([0]));
         assert_eq!(state.stopping, BTreeSet::from([0]));
         assert_eq!(state.detached, BTreeSet::from([0]));
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// Helper: creates a cell version of arbitrary `kind` and optional raw `root` bytes in `dir/name`.
+fn raw_cell_version(
+    daemon: &Arc<Daemon>,
+    dir: &Path,
+    name: &str,
+    kind: bucket_cell::cell::Kind,
+    root: Option<&[u8]>,
+) -> Key {
+    let path = dir.join(name);
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let opening = cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone());
+    daemon.block_on(async {
+        let cell = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path,
+            (16 << 20, cladefs_core::CellOf::New(0), None),
+            kind,
+            keeping,
+        )
+        .await
+        .unwrap();
+        let open = Arc::new(cladefs_core::OpenCell::open_with(&path, opening).await.unwrap());
+        if let Some(root) = root {
+            open.commit(Some(root)).await.unwrap();
+        }
+        let version = open.make_version(None).await.unwrap();
+        open.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(open).await;
+        (cell, version)
+    })
+}
+
+/// Board 16011: if a drain begins while `mount_now` is still sweeping or opening the version
+/// (before `backend.start`), `mount_now` returns `EBUSY` without ever starting a kernel device.
+#[test]
+fn drain_before_backend_start_does_not_start_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+
+    fake.with(|state| state.hold_sweeps = true);
+    let mounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
+    });
+    fake.wait_until("sweep under way", |state| state.sweeping == 1);
+
+    // Begin drain while `mount_now` is paused inside `sweep`, then release `sweep`.
+    let draining = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { drain_daemon(&daemon, Duration::from_secs(10)).await }
+    });
+    wait_for("daemon draining", || crate::drain::draining(&daemon));
+    fake.with(|state| state.hold_sweeps = false);
+
+    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
+    assert_eq!(daemon.block_on(draining).unwrap(), Ok(()));
+    assert_eq!(fake.with(|state| state.started), 0, "no device started during drain");
+    assert_eq!(count(&daemon), 0);
+}
+
+/// Board 16011: a mount finishing `backend.start` right as drain begins, with an unforced unmount
+/// queued behind it on the same slot (under `calls_work`) and `stall_claims` active, still cancels
+/// `starting` so the queued unforced unmount does not block drain until timeout.
+#[test]
+fn drain_racing_with_mount_and_queued_unforced_unmount_does_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+
+    fake.with(|state| {
+        state.stall_starts = true;
+        state.stall_claims = true;
+    });
+    let mounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
+    });
+    fake.wait_until("mount starting", |state| state.starting == 1);
+
+    // Queue an unforced unmount behind the mount, tracked in `calls_work` just like a gRPC call.
+    let call_guard = daemon.calls_work.begin(&daemon).expect("not draining yet");
+    let unmounting = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _call = call_guard;
+            unmount(&daemon, key, false).await
+        }
+    });
+    wait_for("unmount queued behind mount", || daemon.mounted.queued() == 1);
+
+    // Unblock start right as drain runs so `start` can race with `drain::started`.
+    let draining = daemon.spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { drain_daemon(&daemon, Duration::from_secs(10)).await }
+    });
+    fake.with(|state| state.stall_starts = false);
+
+    assert_eq!(daemon.block_on(draining).unwrap(), Ok(()));
+    let _ = daemon.block_on(mounting).unwrap();
+    let _ = daemon.block_on(unmounting).unwrap();
+    assert_eq!(count(&daemon), 0);
+    fake.with(|state| {
+        assert_eq!(state.attached, BTreeSet::new());
+        assert_eq!(state.dropped_attached, BTreeSet::new());
+    });
+}
+
+/// Non-`Kind::Disk` cells, unwritten disk cells (missing `CLADEBLK`), and corrupt `CLADEBLK`
+/// disk images are all refused cleanly without starting any device or leaking slots/pins.
+#[test]
+fn invalid_cells_and_corrupt_disk_images_are_refused_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+
+    let mem_key =
+        raw_cell_version(&daemon, dir.path(), "mem", bucket_cell::cell::Kind::Memory, None);
+    assert_eq!(mounted(&daemon, mem_key), Err(Errno::EINVAL));
+
+    let unwritten_key =
+        raw_cell_version(&daemon, dir.path(), "unwritten", bucket_cell::cell::Kind::Disk, None);
+    assert_eq!(mounted(&daemon, unwritten_key), Err(Errno::EINVAL));
+
+    let corrupt_key = raw_cell_version(
+        &daemon,
+        dir.path(),
+        "corrupt",
+        bucket_cell::cell::Kind::Disk,
+        Some(b"CLADEBLKthis-is-not-a-valid-superblock"),
+    );
+    assert_eq!(mounted(&daemon, corrupt_key), Err(Errno::EIO));
+
+    assert_eq!(fake.with(|state| state.started), 0);
+    assert_eq!(count(&daemon), 0);
+    assert_eq!(list(&daemon), vec![]);
+    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10))), Ok(()));
+}
+
+/// Boundary reads (zero-length aligned/unaligned, past-end zeros, unaligned multi-block spanning
+/// data and holes, and `u64::MAX` overflows) return exact bytes/errors and leave zero budget held.
+#[test]
+fn read_boundary_edge_cases_and_budget_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let size = 1 << 20;
+    let (key, _) = disk_version(&daemon, dir.path(), size);
+    mounted(&daemon, key).unwrap();
+
+    let source = fake.with(|state| Arc::clone(&state.sources[&0]));
+    let budget = crate::memory::total_in_flight_on(&daemon);
+    let read = |offset: u64, len: u32| {
+        daemon.block_on(Arc::clone(&source).read(offset, len)).map(|data| data.to_vec())
+    };
+
+    // Zero-length reads (aligned and unaligned) return empty slices and release budget.
+    assert_eq!(read(0, 0), Ok(vec![]));
+    assert_eq!(read(4096, 0), Ok(vec![]));
+    assert_eq!(read(512, 0), Ok(vec![]));
+    assert_eq!(budget.held(), 0);
+
+    // Past-end reads return zeros.
+    assert_eq!(read(size, 4096), Ok(vec![0; 4096]));
+    assert_eq!(read(size - 512, 1024), Ok(vec![0; 1024]));
+    assert_eq!(budget.held(), 0);
+
+    // Overflowing offset+len or block rounding past u64::MAX returns EINVAL.
+    assert_eq!(read(u64::MAX, 1), Err(Errno::EINVAL));
+    assert_eq!(read(u64::MAX - 4095, 512), Err(Errno::EINVAL));
+    assert_eq!(read(u64::MAX - 511, 512), Err(Errno::EINVAL));
+    assert_eq!(budget.held(), 0);
+
+    drop(source);
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+}
+
+/// A backend `start` error cleans up the slot and unpins the version so a subsequent mount
+/// succeeds and drain completes cleanly.
+#[test]
+fn backend_start_failure_cleans_slot_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+
+    fake.with(|state| state.start_errors.extend([Errno::EMFILE, Errno::EIO]));
+    assert_eq!(mounted(&daemon, key), Err(Errno::EMFILE));
+    assert_eq!(count(&daemon), 0);
+    assert_eq!(mounted(&daemon, key), Err(Errno::EIO));
+    assert_eq!(count(&daemon), 0);
+
+    let disk = mounted(&daemon, key).unwrap();
+    assert_eq!(list(&daemon), vec![disk]);
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
+    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10))), Ok(()));
+}
+
+/// Adversarial concurrency stress: 18 tasks hammer concurrent `mount`, `unmount` (forced and
+/// unforced), and `list` across 3 versions with injected transient detach failures, asserting zero
+/// leaked slots, zero dropped-attached devices, and a clean drain.
+#[test]
+fn concurrent_mount_unmount_stress_across_same_and_distinct_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let keys: Vec<Key> = (0..3)
+        .map(|i| {
+            let sub = dir.path().join(format!("v{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            disk_version(&daemon, &sub, 1 << 20).0
+        })
+        .collect();
+
+    fake.with(|state| {
+        state.detach_errors.extend([
+            Failing::Before(Errno::EBUSY),
+            Failing::After(Errno::EMFILE),
+            Failing::Before(Errno::EBUSY),
+            Failing::After(Errno::EMFILE),
+        ]);
+    });
+
+    let mut handles = Vec::new();
+    for worker in 0..18usize {
+        let task_daemon = Arc::clone(&daemon);
+        let keys = keys.clone();
+        handles.push(daemon.spawn(async move {
+            for iter in 0..12usize {
+                let key = keys[(worker + iter) % keys.len()];
+                match (worker + iter) % 4 {
+                    0 | 1 => {
+                        let res = mount(&task_daemon, key).await;
+                        if let Ok(m) = res {
+                            assert_eq!(m.key, key);
+                            assert_eq!(m.size, 1 << 20);
+                        }
+                    }
+                    2 => {
+                        let _ = unmount(&task_daemon, key, false).await;
+                    }
+                    _ => {
+                        let _ = list(&task_daemon);
+                        let _ = unmount(&task_daemon, key, true).await;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    for handle in handles {
+        daemon.block_on(handle).unwrap();
+    }
+
+    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(15))), Ok(()));
+    assert_eq!(count(&daemon), 0);
+    assert_eq!(list(&daemon), vec![]);
+    assert_eq!(daemon.mounted.queued(), 0);
+    fake.with(|state| {
+        assert_eq!(state.attached, BTreeSet::new());
         assert_eq!(state.dropped_attached, BTreeSet::new());
     });
 }

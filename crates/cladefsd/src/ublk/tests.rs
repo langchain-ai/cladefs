@@ -26,6 +26,10 @@ struct Scripted {
     release: Mutex<Option<(u32, u32)>>,
     /// Optional `ublks_max` slot cap; `add` fails with `EACCES` when `devices.len() >= cap`.
     max_devices: Mutex<Option<usize>>,
+    /// Optional flag mask cleared from `DevInfo::flags` when `add` creates a device.
+    drop_add_flags: Mutex<u64>,
+    /// Snapshot of `leftovers` observed when `set_params` is called.
+    leftovers_at_set_params: Mutex<Option<BTreeSet<u32>>>,
 }
 
 impl Default for Scripted {
@@ -39,6 +43,8 @@ impl Default for Scripted {
             watching: Mutex::default(),
             release: Mutex::new(Some(MIN_ASYNC_DELETE_KERNEL)),
             max_devices: Mutex::default(),
+            drop_add_flags: Mutex::default(),
+            leftovers_at_set_params: Mutex::default(),
         }
     }
 }
@@ -100,7 +106,8 @@ impl Kernel for Scripted {
         if full {
             return Err(Errno::EACCES);
         }
-        let made = sys::DevInfo { dev_id: id, ..info };
+        let drop_flags = *self.drop_add_flags.lock().unwrap();
+        let made = sys::DevInfo { dev_id: id, flags: info.flags & !drop_flags, ..info };
         self.devices.lock().unwrap().insert(id, made);
         Ok(made)
     }
@@ -116,6 +123,7 @@ impl Kernel for Scripted {
     }
 
     fn set_params(&self, id: u32, _: sys::Params) -> Result<(), Errno> {
+        *self.leftovers_at_set_params.lock().unwrap() = Some(self.leftovers.ids());
         self.ask("set_params", id)
     }
 
@@ -505,7 +513,7 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
 }
 
 /// A queue whose start finishes after drain's `stop_reads` pass stops its reads immediately on
-/// registration so a queued unmount cannot block behind it (board 15972).
+/// registration so a queued unmount cannot block behind it (board 15972, board 16011).
 #[test]
 fn a_queue_registered_after_stop_reads_stops_immediately() {
     let ublk = Ublk::default();
@@ -520,4 +528,256 @@ fn a_queue_registered_after_stop_reads_stops_immediately() {
 
     ublk.register(&after);
     assert!(after.stopping.load(Ordering::Acquire));
+}
+
+/// Board 16008: when the kernel reallocates a device ID that was previously recorded in
+/// `Leftovers`, `Device::start_on` and `probe` clear that ID from `Leftovers` before releasing
+/// `exclusive`, so a subsequent `sweep_on` cannot mistake the daemon's own live device for the
+/// old leftover and delete it.
+#[test]
+fn reusing_a_leftover_device_id_is_not_deleted_by_sweep() {
+    let kernel = Scripted::default();
+    let own = std::process::id();
+    let starting = Starting::default();
+
+    // Seed leftover ID 7 (the ID `Scripted::add` will reallocate next) and let `start_on` reach
+    // `set_params`, which records `leftovers` right after `add` released `exclusive`.
+    kernel.leftovers.insert(7);
+    kernel.fail("set_params", [Errno::EIO]);
+    let source = Arc::new(Image(4096));
+    let res = on_runtime(|| Device::start_on(&kernel, source, &starting));
+    assert_eq!(res.err(), Some(Errno::EIO));
+    assert_eq!(
+        *kernel.leftovers_at_set_params.lock().unwrap(),
+        Some(BTreeSet::new()),
+        "start_on must clear reused ID from leftovers inside exclusive"
+    );
+    assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+
+    // Simulate the live device 7 staying attached after `add` cleared it from `leftovers`, and
+    // verify `sweep_on` does not touch it.
+    kernel.hold(7, owner_flags(own));
+    assert_eq!(sweep_on(&kernel, own, |_| true), Ok(0));
+    assert!(kernel.device(7).is_ok(), "live device reusing ID 7 must not be deleted by sweep");
+
+    // `probe` must also clear a reused leftover ID on `add`.
+    let kernel = Scripted::default();
+    kernel.leftovers.insert(7);
+    assert_eq!(probe(&kernel), Ok(()));
+    assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+}
+
+/// Board 16009: if the kernel reports `ENODEV`/`ENOENT` during `detach_on` (because the device was
+/// already deleted externally or asynchronously), `detach_on` joins the queue thread, marks the
+/// device stopped/deleted, and returns `Ok(())` rather than permanently wedging the version slot.
+#[test]
+fn detaching_an_already_gone_device_succeeds_and_joins_queue() {
+    // Case 1: `stop` returns `ENODEV` — queue thread is joined and `delete_async` is skipped.
+    let kernel = Scripted::default();
+    let mut device = started(&kernel, 7);
+    let shared_for_thread = Arc::clone(&device.shared);
+    let joined = Arc::new(AtomicBool::new(false));
+    let joined_flag = Arc::clone(&joined);
+    device.queue = Some(std::thread::spawn(move || {
+        while !shared_for_thread.leaving.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        joined_flag.store(true, Ordering::Release);
+    }));
+    kernel.fail("stop", [Errno::ENODEV]);
+    assert_eq!(device.detach_on(&kernel, true), Ok(()));
+    assert!(joined.load(Ordering::Acquire), "queue thread must be joined when stop returns ENODEV");
+    assert!(device.stopped && device.deleted);
+    assert_eq!(kernel.asked(), ["stop 7, its reads stopped"]);
+
+    // Case 2: `stop` succeeds and `delete_async` returns `ENODEV`.
+    let kernel = Scripted::default();
+    let mut device = started(&kernel, 8);
+    kernel.fail("delete_async", [Errno::ENODEV]);
+    assert_eq!(device.detach_on(&kernel, true), Ok(()));
+    assert!(device.stopped && device.deleted);
+    assert_eq!(kernel.asked(), ["stop 8, its reads stopped", "delete_async 8"]);
+
+    // Case 3: `start_on` rollback seeing `ENODEV` from `delete_async` must not pollute `leftovers`.
+    let kernel = Scripted::default();
+    let starting = Starting::default();
+    kernel.fail("set_params", [Errno::EIO]);
+    kernel.fail("delete_async", [Errno::ENODEV]);
+    let failed = on_runtime(|| Device::start_on(&kernel, Arc::new(Image(4096)), &starting));
+    assert_eq!(failed.err(), Some(Errno::EIO));
+    assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+}
+
+/// Board 16010: `Shared::stop_reads` drains buffered `ReadData` immediately and `Shared::finish_read`
+/// drops late-completing `ReadData` without pushing, releasing `InFlight` memory reservations so a
+/// failed or stopped device cannot leak daemon budget.
+#[test]
+fn stop_reads_drains_buffered_and_late_read_data_releasing_in_flight_budget() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap();
+    let budget = Arc::new(crate::memory::InFlight::made(
+        crate::memory::DefaultBudget::Fixed(64 << 10),
+        None,
+    ));
+    let shared = Shared::new().unwrap();
+
+    // Buffered ReadData before stop_reads is drained and its reservation released immediately.
+    let data = runtime.block_on(ReadData::reserved(Arc::clone(&budget), vec![0u8; 4096]));
+    assert_eq!(budget.held(), 4096);
+    shared.finish_read(0, 1, Ok(data));
+    assert_eq!(shared.done.lock().unwrap().len(), 1);
+    assert_eq!(budget.held(), 4096);
+
+    shared.stop_reads();
+    assert!(shared.done.lock().unwrap().is_empty());
+    assert_eq!(budget.held(), 0, "stop_reads must release buffered ReadData budget immediately");
+
+    // Late ReadData completing after stop_reads is dropped immediately without entering `done`.
+    let late = runtime.block_on(ReadData::reserved(Arc::clone(&budget), vec![0u8; 8192]));
+    assert_eq!(budget.held(), 8192);
+    shared.finish_read(1, 2, Ok(late));
+    assert!(shared.done.lock().unwrap().is_empty());
+    assert_eq!(
+        budget.held(),
+        0,
+        "late finish_read after stop_reads must drop ReadData immediately"
+    );
+}
+
+/// Board 16010: a panicking `Source::read` task still completes its tag with `EIO` instead of
+/// leaving the kernel block request hung forever, a short read maps to `EIO`, and concurrent reads
+/// racing with `stop_reads` release 100% of their `InFlight` budget.
+#[test]
+fn spawn_read_handles_panic_short_read_and_concurrent_stop_without_budget_leak() {
+    struct PanickingSource;
+    impl Source for PanickingSource {
+        fn size(&self) -> u64 {
+            4096
+        }
+        fn read(
+            self: Arc<Self>,
+            _: u64,
+            _: u32,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<ReadData, Errno>> + Send>> {
+            Box::pin(async move {
+                panic!("simulated panic in mounted disk read");
+            })
+        }
+    }
+
+    struct ReservedSource {
+        budget: Arc<crate::memory::InFlight>,
+        reply_len: usize,
+    }
+    impl Source for ReservedSource {
+        fn size(&self) -> u64 {
+            64 << 10
+        }
+        fn read(
+            self: Arc<Self>,
+            _: u64,
+            _: u32,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<ReadData, Errno>> + Send>> {
+            let budget = Arc::clone(&self.budget);
+            let len = self.reply_len;
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(ReadData::reserved(budget, vec![0xab; len]).await)
+            })
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).build().unwrap();
+    let handle = runtime.handle();
+
+    // 1. Panicking read completes tag with EIO via CompleteOnDrop.
+    let shared = Shared::new().unwrap();
+    let _abort = spawn_read(handle, Arc::new(PanickingSource), Arc::clone(&shared), 5, 99, 0, 4096);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let result = loop {
+        if let Some(entry) = shared.done.lock().unwrap().pop() {
+            break entry;
+        }
+        assert!(std::time::Instant::now() < deadline, "panicking read hung tag");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!((result.0, result.1, result.2.unwrap_err()), (5, 99, Errno::EIO));
+
+    // 2. Short read maps to EIO and releases its reservation.
+    let budget = Arc::new(crate::memory::InFlight::made(
+        crate::memory::DefaultBudget::Fixed(64 << 10),
+        None,
+    ));
+    let shared = Shared::new().unwrap();
+    let short = Arc::new(ReservedSource { budget: Arc::clone(&budget), reply_len: 512 });
+    let _abort = spawn_read(handle, short, Arc::clone(&shared), 2, 7, 0, 4096);
+    let result = loop {
+        if let Some(entry) = shared.done.lock().unwrap().pop() {
+            break entry;
+        }
+        assert!(std::time::Instant::now() < deadline, "short read timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!((result.0, result.1, result.2.unwrap_err()), (2, 7, Errno::EIO));
+    assert_eq!(budget.held(), 0);
+
+    // 3. Concurrent reads racing with `stop_reads` leak zero bytes of budget.
+    for round in 0..16u64 {
+        let shared = Shared::new().unwrap();
+        let src: Arc<dyn Source> =
+            Arc::new(ReservedSource { budget: Arc::clone(&budget), reply_len: 4096 });
+        let mut aborts = Vec::new();
+        for tag in 0..32u16 {
+            aborts.push(spawn_read(
+                handle,
+                Arc::clone(&src),
+                Arc::clone(&shared),
+                tag,
+                round * 100 + u64::from(tag),
+                0,
+                4096,
+            ));
+        }
+        if round % 2 == 0 {
+            std::thread::yield_now();
+        }
+        shared.stop_reads();
+        for abort in aborts {
+            abort.abort();
+        }
+        // Wait for all spawned tasks to finish unwinding/dropping their guards.
+        let settle = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while budget.held() != 0 {
+            assert!(
+                std::time::Instant::now() < settle,
+                "round {round}: leaked {} bytes in InFlight budget",
+                budget.held()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(shared.done.lock().unwrap().is_empty());
+    }
+}
+
+/// Adding a device on a kernel without `F_USER_COPY` (flag dropped by kernel) fails with `ENOTSUP`
+/// and deletes the device cleanly; `io_buf` offsets for all tags are disjoint and non-negative.
+#[test]
+fn user_copy_unsupported_cleans_up_and_io_buf_offsets_are_valid() {
+    let kernel = Scripted::default();
+    *kernel.drop_add_flags.lock().unwrap() = sys::F_USER_COPY;
+    let starting = Starting::default();
+    let res = on_runtime(|| Device::start_on(&kernel, Arc::new(Image(4096)), &starting));
+    assert_eq!(res.err(), Some(Errno::ENOTSUP));
+    assert_eq!(kernel.asked(), ["exclusive 0", "add 7", "delete_async 7"]);
+    assert_eq!(kernel.leftovers.ids(), BTreeSet::new());
+
+    let stride = 1u64 << sys::IO_BUF_BITS;
+    let mut prev = None;
+    for tag in 0..DEPTH {
+        let off = sys::io_buf(0, tag);
+        assert!(off < i64::MAX as u64, "offset for tag {tag} overflows off_t");
+        if let Some(p) = prev {
+            assert_eq!(off - p, stride);
+        }
+        prev = Some(off);
+    }
 }

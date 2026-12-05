@@ -92,6 +92,16 @@ pub(crate) struct ReadData {
     _reservation: Option<InFlightGuard>,
 }
 
+impl ReadData {
+    /// Constructs a `ReadData` carrying a real `InFlightGuard` reservation for tests.
+    #[cfg(test)]
+    pub(crate) async fn reserved(budget: Arc<crate::memory::InFlight>, bytes: Vec<u8>) -> Self {
+        let len = bytes.len() as u64;
+        let reservation = InFlightGuard::take(budget, len).await;
+        Self { bytes, _reservation: Some(reservation) }
+    }
+}
+
 impl std::ops::Deref for ReadData {
     type Target = [u8];
 
@@ -777,6 +787,11 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
         size,
         in_flight: Arc::clone(crate::memory::total_in_flight_on(daemon)),
     });
+    // Avoid starting a new kernel device if a drain began while sweeping or opening the version
+    // (board 16011).
+    if crate::drain::draining(daemon) {
+        return Err(Errno::EBUSY.into());
+    }
     let starting = Arc::new(Starting::default());
     let start = cells::blocking({
         let (image, starting) = (Arc::clone(&image), Arc::clone(&starting));
@@ -785,7 +800,8 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
     tokio::pin!(start);
     // A drain begun meanwhile stops it: its reads fail, so that the kernel's reading of it as it
     // adds it ends, whatever they waited for (object storage out of reach), and the drain, which
-    // waits for this mount, goes on (hotbed review 500 #3137).
+    // waits for this mount, goes on (hotbed review 500 #3137). If `start` wins `select!` right as
+    // a drain begins, still cancel `starting` so no device enters its slot unstopped (board 16011).
     let device = tokio::select! {
         biased;
         () = crate::drain::started(daemon) => {

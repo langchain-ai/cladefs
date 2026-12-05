@@ -302,7 +302,7 @@ pub(crate) struct Ublk {
 
 impl Ublk {
     /// Registers `shared` with this backend, immediately stopping its reads if drain has already
-    /// invoked [`Self::stop_reads`] (board 15972).
+    /// invoked [`Self::stop_reads`] (board 15972, board 16011).
     fn register(&self, shared: &Arc<Shared>) {
         let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
         serving.queues.retain(|kept| kept.strong_count() > 0);
@@ -468,11 +468,14 @@ fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
     };
     let id = {
         let _exclusive = kernel.exclusive()?;
-        kernel.add(info).inspect_err(|errno| {
+        let info = kernel.add(info).inspect_err(|errno| {
             log::warn!("cladefsd: adding a ublk device to probe the kernel: {errno}");
-        })?
-    }
-    .dev_id;
+        })?;
+        // The kernel only allocates a free ID: any earlier leftover under it is already gone
+        // (board 16008).
+        kernel.leftovers().remove(info.dev_id);
+        info.dev_id
+    };
     match kernel.delete_async(id) {
         Ok(()) => Ok(()),
         Err(errno) if unsupported(errno) => {
@@ -483,8 +486,10 @@ fn probe<K: Kernel>(kernel: &K) -> Result<(), Errno> {
             Err(Errno::ENOTSUP)
         }
         Err(errno) => {
-            log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
-            kernel.leftovers().insert(id);
+            if !gone(errno) {
+                log::warn!("cladefsd: deleting ublk device {id}, never started: {errno}");
+                kernel.leftovers().insert(id);
+            }
             Err(errno)
         }
     }
@@ -649,9 +654,32 @@ impl Shared {
         }
     }
 
-    /// Fails what is in flight, and what comes: the device stopping.
+    /// Publishes a completed read to the queue unless reads are already stopping, in which case
+    /// `read` (and any in-flight memory reservation it holds) is dropped immediately rather than
+    /// lingering in `done` after the queue stops or exits (board 16010).
+    fn finish_read(&self, tag: u16, generation: u64, read: Result<ReadData, Errno>) {
+        let pushed = {
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.stopping.load(Ordering::Acquire) {
+                false
+            } else {
+                done.push((tag, generation, read));
+                true
+            }
+        };
+        if pushed {
+            self.wake();
+        }
+    }
+
+    /// Fails what is in flight, and what comes: the device stopping. Any buffered `ReadData` (and
+    /// its in-flight memory reservation) is drained and dropped immediately outside the lock
+    /// (board 16010).
     fn stop_reads(&self) {
         self.stopping.store(true, Ordering::Release);
+        let dropped =
+            std::mem::take(&mut *self.done.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(dropped);
         self.wake();
     }
 
@@ -1040,9 +1068,14 @@ impl Device {
         };
         let info = {
             let _exclusive = kernel.exclusive()?;
-            kernel.add(info).inspect_err(|errno| {
+            let info = kernel.add(info).inspect_err(|errno| {
                 log::warn!("cladefsd: adding a ublk device: {errno}");
-            })?
+            })?;
+            // The kernel only allocates a free ID: any earlier leftover under `info.dev_id` is
+            // already gone, so clear it while `exclusive` is held lest a later sweep mistake this
+            // live device for it (board 16008).
+            kernel.leftovers().remove(info.dev_id);
+            info
         };
         let id = info.dev_id;
         let started = (|| {
@@ -1104,7 +1137,9 @@ impl Device {
                 }
             }
             None => {
-                if let Err(err) = delete(kernel, id) {
+                if let Err(err) = delete(kernel, id)
+                    && !gone(err)
+                {
                     log::warn!("cladefsd: deleting ublk device {id}: {err}");
                     kernel.leftovers().insert(id);
                 }
@@ -1128,18 +1163,46 @@ impl Device {
                 false => Some(kernel.claim(self.id)?.ok_or(Errno::EBUSY)?),
             };
             self.shared.stop_reads();
-            kernel.stop(self.id).inspect_err(|errno| {
-                log::warn!("cladefsd: stopping ublk device {}: {errno}", self.id);
-            })?;
-            drop(claim);
-            self.leave();
-            self.stopped = true;
+            match kernel.stop(self.id) {
+                Ok(()) => {
+                    drop(claim);
+                    self.leave();
+                    self.stopped = true;
+                }
+                // Already deleted from the kernel (e.g. external `ublk del`): join our queue and
+                // finish detaching so the version slot is not permanently wedged (board 16009).
+                Err(errno) if gone(errno) => {
+                    log::warn!(
+                        "cladefsd: stopping ublk device {}: already gone ({errno})",
+                        self.id
+                    );
+                    drop(claim);
+                    self.leave();
+                    self.stopped = true;
+                    self.deleted = true;
+                    return Ok(());
+                }
+                Err(errno) => {
+                    log::warn!("cladefsd: stopping ublk device {}: {errno}", self.id);
+                    return Err(errno);
+                }
+            }
         }
         if !self.deleted {
-            delete(kernel, self.id).inspect_err(|errno| {
-                log::warn!("cladefsd: deleting ublk device {}: {errno}", self.id);
-            })?;
-            self.deleted = true;
+            match delete(kernel, self.id) {
+                Ok(()) => self.deleted = true,
+                Err(errno) if gone(errno) => {
+                    log::warn!(
+                        "cladefsd: deleting ublk device {}: already gone ({errno})",
+                        self.id
+                    );
+                    self.deleted = true;
+                }
+                Err(errno) => {
+                    log::warn!("cladefsd: deleting ublk device {}: {errno}", self.id);
+                    return Err(errno);
+                }
+            }
         }
         Ok(())
     }
@@ -1155,7 +1218,7 @@ impl Device {
 
     /// Has its queue's thread leave, and waits for it.
     fn leave(&mut self) {
-        self.shared.stopping.store(true, Ordering::Release);
+        self.shared.stop_reads();
         self.shared.leaving.store(true, Ordering::Release);
         self.shared.wake();
         if let Some(queue) = self.queue.take()
@@ -1329,14 +1392,23 @@ impl Queue {
         loop {
             if self.shared.leaving.load(Ordering::Acquire) && !self.in_flight() {
                 // What it answered last goes before its ring closes.
-                if let Err(err) = self.ring.submit() {
-                    log::warn!("cladefsd: ublk device {}'s ring: {err}", self.id);
+                if let Err(errno) = self.submit_all() {
+                    log::warn!("cladefsd: ublk device {}'s ring: {errno}", self.id);
                 }
                 break;
             }
             match self.ring.submit_and_wait(1) {
                 Ok(_) => {}
-                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    ) =>
+                {
+                    if self.ring.completion().is_empty() {
+                        continue;
+                    }
+                }
                 Err(err) => {
                     log::error!("cladefsd: ublk device {}'s ring: {err}", self.id);
                     self.fail(errno_of(&err));
@@ -1349,6 +1421,10 @@ impl Queue {
                 match data {
                     WAKE => self.woken(result),
                     tag => self.taken(tag as u16, result),
+                }
+                // A command refused or full ring failed it: leave without copying further reads.
+                if self.shared.failed.load(Ordering::Acquire) != 0 {
+                    break;
                 }
             }
             // A command refused failed it: it leaves its ring, as one whose ring fails.
@@ -1364,7 +1440,7 @@ impl Queue {
     /// aborted (hotbed review 500 #3139); the kernel fails the requests it has as its thread goes.
     fn fail(&mut self, errno: Errno) {
         self.shared.failed.store(errno.raw().max(1), Ordering::Release);
-        self.shared.stopping.store(true, Ordering::Release);
+        self.shared.stop_reads();
         self.abort_reads();
     }
 
@@ -1380,14 +1456,37 @@ impl Queue {
         self.tags.iter().any(|tag| matches!(tag, Tag::Reading(_)))
     }
 
-    /// Pushes `entry` to the ring: there is room for each tag's and the eventfd's.
+    /// Submits every pending SQE on the queue's ring, retrying `EINTR` and partial submits
+    /// (board 16012).
+    fn submit_all(&mut self) -> Result<(), Errno> {
+        while !self.ring.submission().is_empty() {
+            match self.ring.submit() {
+                Ok(0) if !self.ring.submission().is_empty() => return Err(Errno::EIO),
+                Ok(_) => {}
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err) => return Err(errno_of(&err)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes `entry` to the ring: flushes pending submissions if full, and fails the queue if an
+    /// entry still cannot be queued rather than silently dropping a tag or wake poll (board 16012).
     fn push(&mut self, entry: squeue::Entry) {
         // SAFETY: No entry of the queue's points at memory of this process's: a tag's commands
         // copy their data with `pwrite` (user copy), and the eventfd's poll has no buffer.
-        let pushed = unsafe { self.ring.submission().push(&entry) };
-        if pushed.is_err() {
-            // The ring holds a tag's command and the eventfd's poll at most at once.
+        if unsafe { self.ring.submission().push(&entry) }.is_ok() {
+            return;
+        }
+        if let Err(errno) = self.submit_all() {
+            log::error!("cladefsd: ublk device {}'s ring full and submit failed: {errno}", self.id);
+            self.fail(errno);
+            return;
+        }
+        // SAFETY: Same as above; pending SQEs were just submitted.
+        if unsafe { self.ring.submission().push(&entry) }.is_err() {
             log::error!("cladefsd: ublk device {}'s ring full", self.id);
+            self.fail(Errno::EIO);
         }
     }
 
@@ -1417,20 +1516,20 @@ impl Queue {
             self.push(entry);
         }
         self.poll_wake();
-        self.ring.submit().map_err(|err| {
-            log::warn!("cladefsd: ublk device {}'s fetches: {err}", self.id);
-            errno_of(&err)
+        let failed = self.shared.failed.load(Ordering::Acquire);
+        if failed != 0 {
+            return Err(Errno::from_raw(failed));
+        }
+        self.submit_all().inspect_err(|errno| {
+            log::warn!("cladefsd: ublk device {}'s fetches: {errno}", self.id);
         })?;
         // A fetch refused completes as it is submitted; one taken, only with its request.
         let refused = self.ring.completion().map(|cqe| cqe.result()).find(|result| *result < 0);
         match refused {
             Some(result) => {
-                log::warn!(
-                    "cladefsd: ublk device {}'s fetch refused: {}",
-                    self.id,
-                    Errno::from_raw(-result)
-                );
-                Err(Errno::from_raw(-result))
+                let errno = Errno::from_raw(result.saturating_neg());
+                log::warn!("cladefsd: ublk device {}'s fetch refused: {errno}", self.id);
+                Err(errno)
             }
             None => Ok(()),
         }
@@ -1440,7 +1539,11 @@ impl Queue {
     /// it again.
     fn woken(&mut self, result: i32) {
         if result < 0 {
-            log::warn!("cladefsd: ublk device {}'s eventfd: {}", self.id, Errno::from_raw(-result));
+            log::warn!(
+                "cladefsd: ublk device {}'s eventfd: {}",
+                self.id,
+                Errno::from_raw(result.saturating_neg())
+            );
         }
         self.shared.woken();
         let done =
@@ -1554,28 +1657,16 @@ impl Queue {
                 self.generation += 1;
                 let generation = self.generation;
                 self.tags[usize::from(tag)] = Tag::Reading(generation);
-                let (source, shared) = (Arc::clone(&self.source), Arc::clone(&self.shared));
-                let read = self.runtime.spawn(async move {
-                    let read = source.read(offset, len as u32).await.and_then(|data| {
-                        match data.len() as u64 == len {
-                            true => Ok(data),
-                            false => {
-                                log::error!(
-                                    "cladefsd: a mounted disk read {} bytes of {len}",
-                                    data.len()
-                                );
-                                Err(Errno::EIO)
-                            }
-                        }
-                    });
-                    shared
-                        .done
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((tag, generation, read));
-                    shared.wake();
-                });
-                self.reads[usize::from(tag)] = Some(read.abort_handle());
+                let abort = spawn_read(
+                    &self.runtime,
+                    Arc::clone(&self.source),
+                    Arc::clone(&self.shared),
+                    tag,
+                    generation,
+                    offset,
+                    len,
+                );
+                self.reads[usize::from(tag)] = Some(abort);
             }
             sys::IO_OP_FLUSH => self.answer(tag, 0),
             sys::IO_OP_WRITE
@@ -1587,10 +1678,55 @@ impl Queue {
     }
 }
 
+/// Runs a single ublk read request on `runtime` and publishes its outcome to `shared`. A drop guard
+/// ensures an unwinding panic still completes the tag with `EIO` instead of hanging the kernel's
+/// block request forever, while `Shared::finish_read` drops `ReadData` immediately if reads have
+/// already been stopped (board 16010).
+fn spawn_read(
+    runtime: &tokio::runtime::Handle,
+    source: Arc<dyn Source>,
+    shared: Arc<Shared>,
+    tag: u16,
+    generation: u64,
+    offset: u64,
+    len: u64,
+) -> tokio::task::AbortHandle {
+    struct CompleteOnDrop {
+        shared: Arc<Shared>,
+        tag: u16,
+        generation: u64,
+        armed: bool,
+    }
+    impl Drop for CompleteOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.shared.finish_read(self.tag, self.generation, Err(Errno::EIO));
+            }
+        }
+    }
+    let read = runtime.spawn(async move {
+        let mut guard =
+            CompleteOnDrop { shared: Arc::clone(&shared), tag, generation, armed: true };
+        let read =
+            source.read(offset, len as u32).await.and_then(|data| match data.len() as u64 == len {
+                true => Ok(data),
+                false => {
+                    log::error!("cladefsd: a mounted disk read {} bytes of {len}", data.len());
+                    Err(Errno::EIO)
+                }
+            });
+        guard.armed = false;
+        shared.finish_read(tag, generation, read);
+    });
+    read.abort_handle()
+}
+
 impl Drop for Queue {
     fn drop(&mut self) {
         // Their answers taken by nothing, whichever way the queue goes: a dropped handle cancels
-        // no task (hotbed review 500 #3139).
+        // no task (hotbed review 500 #3139), and buffered reads must release their in-flight
+        // reservations rather than lingering while `Device` keeps `Shared` alive (board 16010).
+        self.shared.stop_reads();
         self.abort_reads();
     }
 }

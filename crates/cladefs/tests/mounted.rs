@@ -269,3 +269,65 @@ fn the_drain_detaches_mounted_disks() {
     assert_eq!(ublk_held(), (vec![], vec![]));
     run("umount", &[mnt.to_str().unwrap()]);
 }
+
+/// Repeated mount/unmount cycles of the same version and simultaneous mounts of distinct versions
+/// leak no ublk devices, io_uring FDs, or queue threads, and a forced unmount while EROFS is still
+/// mounted detaches cleanly and allows immediate remount of the same version.
+#[test]
+#[ignore = "root's: serves a ublk device and mounts an EROFS on it (scripts/test-mounted-disks.sh)"]
+fn repeated_and_concurrent_mounts_and_forced_unmount_remount_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    shared_bucket(dir.path());
+    let files_a = vec![("a.txt", b"disk-a-payload\n".to_vec()), ("bin", common::pattern(11))];
+    let files_b = vec![("b.txt", b"disk-b-payload\n".to_vec()), ("bin", common::pattern(29))];
+    let dir_a = dir.path().join("img-a");
+    let dir_b = dir.path().join("img-b");
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&dir_b).unwrap();
+    let image_a = erofs_image(&dir_a, &files_a);
+    let image_b = erofs_image(&dir_b, &files_b);
+
+    let host = dir.path().join("host");
+    std::fs::create_dir(&host).unwrap();
+    let mut daemon = Daemon::cold(&host);
+    let ver_a = import(&mut daemon, &image_a);
+    let ver_b = import(&mut daemon, &image_b);
+
+    // 1. Repeated mount/unmount cycles leak zero FDs, threads, or device nodes.
+    for _ in 0..5 {
+        let mounted = mount_disk(&mut daemon, ver_a);
+        assert!(Path::new(&mounted.device).exists());
+        unmount_disk(&mut daemon, ver_a, false).unwrap();
+        assert!(!Path::new(&mounted.device).exists());
+        assert_eq!(ublk_held(), (vec![], vec![]));
+    }
+
+    // 2. Two distinct versions mounted simultaneously serve independent EROFS filesystems.
+    let m_a = mount_disk(&mut daemon, ver_a);
+    let m_b = mount_disk(&mut daemon, ver_b);
+    assert_ne!(m_a.device, m_b.device);
+    let mnt_a = dir.path().join("mnt-a");
+    let mnt_b = dir.path().join("mnt-b");
+    std::fs::create_dir(&mnt_a).unwrap();
+    std::fs::create_dir(&mnt_b).unwrap();
+    run("mount", &["-t", "erofs", "-o", "ro", &m_a.device, mnt_a.to_str().unwrap()]);
+    run("mount", &["-t", "erofs", "-o", "ro", &m_b.device, mnt_b.to_str().unwrap()]);
+    assert_eq!(std::fs::read(mnt_a.join("a.txt")).unwrap(), files_a[0].1);
+    assert_eq!(std::fs::read(mnt_b.join("b.txt")).unwrap(), files_b[0].1);
+
+    // 3. Forced unmount while EROFS is still mounted detaches immediately and lets the same
+    //    version be remounted cleanly on a new ublk device.
+    unmount_disk(&mut daemon, ver_a, true).unwrap();
+    let m_a2 = mount_disk(&mut daemon, ver_a);
+    let mnt_a2 = dir.path().join("mnt-a2");
+    std::fs::create_dir(&mnt_a2).unwrap();
+    run("mount", &["-t", "erofs", "-o", "ro", &m_a2.device, mnt_a2.to_str().unwrap()]);
+    assert_eq!(std::fs::read(mnt_a2.join("bin")).unwrap(), files_a[1].1);
+
+    run("umount", &[mnt_a2.to_str().unwrap()]);
+    run("umount", &[mnt_b.to_str().unwrap()]);
+    run("umount", &[mnt_a.to_str().unwrap()]);
+    unmount_disk(&mut daemon, ver_a, false).unwrap();
+    unmount_disk(&mut daemon, ver_b, false).unwrap();
+    assert_eq!(ublk_held(), (vec![], vec![]));
+}
