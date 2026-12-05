@@ -1264,3 +1264,44 @@ fn payload_control_commands_reclaim_and_bound_rings_on_enter_errors() {
     assert_eq!(leftovers.ids(), BTreeSet::from([40]));
     assert_eq!(drops.load(Ordering::SeqCst), 33 + control::MAX_ABANDONED);
 }
+
+/// Review 562 #3613: `Control::verify_claimed_control` refuses a recreated or bind-mounted control
+/// FD whose inode differs from the cached `OwnerId`, and propagates transient `/proc` lookup
+/// errors (`EMFILE`) instead of mutating or taking `flock` on an unverified FD.
+#[test]
+fn control_verify_claimed_inode_rejects_mismatch_and_transient_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path().join("ctrl"))
+        .unwrap();
+    let leftovers = Arc::new(Leftovers::default());
+    let claimed = OwnerId { shared_ino: Some(42), token: 7 };
+
+    let matched = Control {
+        file: file.try_clone().unwrap(),
+        shared_ino: Ok(42),
+        leftovers: Arc::clone(&leftovers),
+        owner: Some(claimed),
+    };
+    assert_eq!(matched.verify_claimed_control(), Ok(42));
+
+    let mismatched = Control {
+        file: file.try_clone().unwrap(),
+        shared_ino: Ok(99),
+        leftovers: Arc::clone(&leftovers),
+        owner: Some(claimed),
+    };
+    assert_eq!(mismatched.verify_claimed_control(), Err(Errno::EXDEV));
+    assert_eq!(mismatched.exclusive().err(), Some(Errno::EXDEV));
+    assert_eq!(mismatched.add(sys::DevInfo::default()).err(), Some(Errno::EXDEV));
+
+    let transient =
+        Control { file, shared_ino: Err(Errno::EMFILE), leftovers, owner: Some(claimed) };
+    assert_eq!(transient.verify_claimed_control(), Err(Errno::EMFILE));
+    assert_eq!(transient.exclusive().err(), Some(Errno::EMFILE));
+    assert_eq!(transient.add(sys::DevInfo::default()).err(), Some(Errno::EMFILE));
+}

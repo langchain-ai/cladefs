@@ -27,7 +27,7 @@ use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
 use super::{Cas, Settings};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,6 +92,10 @@ pub(crate) struct Pack {
     /// renamed `.pack -> .up` and eligible for cache eviction so a crash before manifest
     /// publication re-publishes it on recovery (board 15987).
     manifested: AtomicBool,
+    /// Whether every entry currently in `entries` has crossed its durability boundary (synced to
+    /// disk on `Own` packs or written on `Cache` packs), guarding `lookup_local_batch` from
+    /// exposing uncommitted `pack_of` entries before `seal` succeeds (review 562 #3605).
+    durable: AtomicBool,
     entries: Mutex<Vec<(Sha, Stored)>>,
     /// Its file's length.
     size: AtomicU64,
@@ -260,6 +264,9 @@ struct Packs {
     bytes: u64,
     /// What the blobs given and not yet uploaded take, as admitted.
     dirty: u64,
+    /// What uploaded packs awaiting durable manifest publication still pin on disk, as admitted
+    /// (non-evictable until `manifested`; review 562 #3604).
+    pending_manifest: u64,
     /// Those uploaded whose files' renaming failed, to rename again ([`Store::rename_uploaded`]).
     misnamed: Vec<Arc<Pack>>,
 }
@@ -348,6 +355,7 @@ impl Store {
             named: Mutex::new(Named { state, removed: false }),
             in_bucket: AtomicBool::new(state == State::Uploaded),
             manifested: AtomicBool::new(state == State::Uploaded),
+            durable: AtomicBool::new(true),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
@@ -446,6 +454,12 @@ impl Store {
         self.packs.lock().unwrap().dirty
     }
 
+    /// What uploaded packs awaiting durable manifest publication still pin on disk (review 562
+    /// #3604).
+    pub(crate) fn pending_manifest(&self) -> u64 {
+        self.packs.lock().unwrap().pending_manifest
+    }
+
     /// Whether it holds the pack `id`: none given back, or being given back.
     pub(crate) fn holds(&self, id: PackId) -> bool {
         self.packs.lock().unwrap().by_id.contains_key(&id)
@@ -461,19 +475,20 @@ impl Store {
         dirty.flat_map(|pack| pack.entries()).collect()
     }
 
-    /// Admits `bytes` of blobs given: RESOURCE_EXHAUSTED while those not yet uploaded take
-    /// `[cas].disk_bytes`, the bucket behind.
+    /// Admits `bytes` of blobs given: RESOURCE_EXHAUSTED while dirty + pending-manifest packs take
+    /// `[cas].disk_bytes`, the bucket or manifest writer behind (review 562 #3604).
     pub(crate) fn admit(&self, bytes: u64) -> Result<(), Status> {
         let mut packs = self.packs.lock().unwrap();
-        let dirty = packs.dirty.saturating_add(bytes);
-        if dirty > self.most {
+        let reserved = packs.dirty.saturating_add(packs.pending_manifest).saturating_add(bytes);
+        if reserved > self.most {
             bucket_cell::buggify::probe("cas_disk_admit_exhausted");
             return Err(Status::resource_exhausted(format!(
-                "the host's disk holds {} bytes of blobs not yet in the bucket, of {} it may",
-                packs.dirty, self.most
+                "the host's disk holds {} bytes of blobs not yet in the bucket and {} bytes \
+                 awaiting manifest publication, of {} it may",
+                packs.dirty, packs.pending_manifest, self.most
             )));
         }
-        packs.dirty = dirty;
+        packs.dirty = packs.dirty.saturating_add(bytes);
         Ok(())
     }
 
@@ -498,6 +513,7 @@ impl Store {
             named: Mutex::new(Named { state: State::Open, removed: false }),
             in_bucket: AtomicBool::new(false),
             manifested: AtomicBool::new(false),
+            durable: AtomicBool::new(false),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
@@ -582,6 +598,7 @@ impl Store {
             self.drop_pack(&pack);
             return Err(err);
         }
+        pack.durable.store(true, Ordering::Release);
         bucket_cell::buggify::probe("cas_pack_large_blob");
         Ok(pack)
     }
@@ -613,33 +630,51 @@ impl Store {
             if packs.by_id.remove(&pack.id).is_none() {
                 return;
             }
-            packs.dirty = packs.dirty.saturating_sub(pack.admitted());
+            let admitted = pack.admitted();
+            if !pack.manifested.load(Ordering::Acquire) {
+                if pack.in_bucket.load(Ordering::Acquire) {
+                    packs.pending_manifest = packs.pending_manifest.saturating_sub(admitted);
+                } else {
+                    packs.dirty = packs.dirty.saturating_sub(admitted);
+                }
+            }
         }
         self.remove(vec![Arc::clone(pack)]);
     }
 
-    /// `pack` is in the bucket (`PUT` succeeded): release its dirty-admission budget immediately
-    /// while keeping the `.pack` file non-evictable on disk until [`Store::manifested`] confirms
-    /// a durable index manifest lists it (board 15987).
+    /// `pack` is in the bucket (`PUT` succeeded): moves its admitted reservation from `dirty` to
+    /// `pending_manifest` so non-evictable `.pack` files stay bounded by `disk_bytes` even under an
+    /// index-only bucket outage until [`Store::manifested`] confirms a durable index manifest lists
+    /// it (board 15987, review 562 #3604).
     pub(crate) fn in_bucket(&self, pack: &Arc<Pack>) {
+        let mut packs = self.packs.lock().unwrap();
         if pack.in_bucket.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut packs = self.packs.lock().unwrap();
-        packs.dirty = packs.dirty.saturating_sub(pack.admitted());
+        let admitted = pack.admitted();
+        packs.dirty = packs.dirty.saturating_sub(admitted);
+        if !pack.manifested.load(Ordering::Acquire) {
+            packs.pending_manifest = packs.pending_manifest.saturating_add(admitted);
+        }
     }
 
-    /// A durable bucket index manifest now lists `pack`: release its dirty budget if not already
-    /// released, mark it evictable as a cache (oldest first, whatever becomes of renaming; review
-    /// 501 finding 3169), and rename `.pack` -> `.up`. A renaming that fails is retried by
-    /// [`Store::rename_uploaded`] (board 15987).
+    /// A durable bucket index manifest now lists `pack`: releases its disk admission reservation
+    /// (`pending_manifest` if already uploaded, or `dirty` otherwise), marks it evictable as a
+    /// cache (oldest first, whatever becomes of renaming; review 501 finding 3169), and renames
+    /// `.pack` -> `.up`. A renaming that fails is retried by [`Store::rename_uploaded`] (board
+    /// 15987, review 562 #3604).
     pub(crate) fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
-        self.in_bucket(pack);
-        if pack.manifested.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
         {
             let mut packs = self.packs.lock().unwrap();
+            if pack.manifested.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
+            let admitted = pack.admitted();
+            if pack.in_bucket.swap(true, Ordering::AcqRel) {
+                packs.pending_manifest = packs.pending_manifest.saturating_sub(admitted);
+            } else {
+                packs.dirty = packs.dirty.saturating_sub(admitted);
+            }
             if packs.by_id.contains_key(&pack.id) {
                 packs.evictable.push_back(pack.id);
             }
@@ -649,28 +684,66 @@ impl Store {
         })
     }
 
-    /// Scans live local packs' in-memory tables for `sha` when the bounded digest index has
-    /// evicted its entry (boards 15954, 15979). Prefers `Kind::Own` packs over `Kind::Cache`.
-    pub(crate) fn lookup_local(
+    /// Removes a proven-corrupt entry for `sha` from pack `id`'s in-memory table so subsequent
+    /// local lookups never restore an invalidated local coordinate (review 562 #3606).
+    pub(crate) fn forget_entry(&self, id: PackId, sha: &Sha) {
+        let pack = self.packs.lock().unwrap().by_id.get(&id).cloned();
+        if let Some(pack) = pack {
+            pack.entries.lock().unwrap().retain(|(entry_sha, _)| entry_sha != sha);
+        }
+    }
+
+    /// Scans live durable local packs' in-memory tables in ONE pass for all digests in `wanted`
+    /// when the bounded digest index has evicted entries (boards 15954, 15979, review 562
+    /// #3605/#3610). Skips uncommitted packs whose durability boundary has not yet completed and
+    /// prefers `Kind::Own` packs over `Kind::Cache`.
+    pub(crate) fn lookup_local_batch(
         &self,
-        sha: &Sha,
+        wanted: &HashSet<Sha>,
         settings: &Settings,
-    ) -> Option<(PackId, Stored, bool, Option<Arc<str>>)> {
-        let packs: Vec<Arc<Pack>> = self.packs.lock().unwrap().by_id.values().cloned().collect();
-        let mut cached: Option<(PackId, Stored, bool, Option<Arc<str>>)> = None;
+    ) -> HashMap<Sha, (PackId, Stored, bool, Option<Arc<str>>)> {
+        let mut found: HashMap<Sha, (PackId, Stored, bool, Option<Arc<str>>)> = HashMap::new();
+        if wanted.is_empty() {
+            return found;
+        }
+        let packs: Vec<Arc<Pack>> = self
+            .packs
+            .lock()
+            .unwrap()
+            .by_id
+            .values()
+            .filter(|pack| pack.durable.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        let mut own_hits = 0usize;
         for pack in packs {
-            let found =
-                pack.entries.lock().unwrap().iter().find(|(s, _)| s == sha).map(|(_, st)| *st);
-            if let Some(stored) = found {
-                let own = pack.kind == Kind::Own;
-                let hit = (pack.id, stored, own, pack.uploaded_key(settings));
-                if own {
-                    return Some(hit);
+            if own_hits == wanted.len() {
+                break;
+            }
+            let own = pack.kind == Kind::Own;
+            let remote_key = pack.uploaded_key(settings);
+            let entries = pack.entries.lock().unwrap();
+            for &(sha, stored) in entries.iter() {
+                if !wanted.contains(&sha) {
+                    continue;
                 }
-                cached.get_or_insert(hit);
+                match found.get_mut(&sha) {
+                    Some(existing) if existing.2 => {}
+                    Some(existing) if own => {
+                        *existing = (pack.id, stored, true, remote_key.clone());
+                        own_hits += 1;
+                    }
+                    Some(_) => {}
+                    None => {
+                        found.insert(sha, (pack.id, stored, own, remote_key.clone()));
+                        if own {
+                            own_hits += 1;
+                        }
+                    }
+                }
             }
         }
-        cached
+        found
     }
 
     /// Renames again the files of packs uploaded whose renaming failed: whether any is left. One
@@ -1107,6 +1180,7 @@ fn append(
     }
     current.end = current.end.saturating_add(bytes.len() as u64);
     current.pack.entries.lock().unwrap().extend(placed.iter().copied());
+    current.pack.durable.store(true, Ordering::Release);
     let id = current.pack.id;
     let full = current.end >= cas.settings.pack_bytes;
     *packing.slot(kind) = Some(current);

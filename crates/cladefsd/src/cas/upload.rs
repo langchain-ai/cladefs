@@ -606,9 +606,12 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
             }
             _ = actions.tick() => {
                 check_actions(&cas, true).await;
-                let outstanding = cas.uploads.progress.lock().unwrap().manifests_asked
-                    > *cas.uploads.manifests.borrow();
-                if outstanding || manifest_due.is_some_and(|due| Instant::now() >= due) {
+                let needs_manifest = {
+                    let progress = cas.uploads.progress.lock().unwrap();
+                    progress.manifests_asked > *cas.uploads.manifests.borrow()
+                        || manifest_pressure(&cas, &progress.listed)
+                };
+                if needs_manifest || manifest_due.is_some_and(|due| Instant::now() >= due) {
                     manifest_due = match write_manifests(&cas).await {
                         true => Instant::now().checked_add(cas.settings.manifest_every),
                         false => Instant::now().checked_add(ACTIONS_EVERY),
@@ -626,8 +629,11 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                     progress.manifests_asked > *cas.uploads.manifests.borrow()
                         || manifest_pressure(&cas, &progress.listed)
                 };
-                if needs_manifest && !write_manifests(&cas).await {
-                    manifest_due = Instant::now().checked_add(ACTIONS_EVERY);
+                if needs_manifest {
+                    manifest_due = match write_manifests(&cas).await {
+                        true => Instant::now().checked_add(cas.settings.manifest_every),
+                        false => Instant::now().checked_add(ACTIONS_EVERY),
+                    };
                 }
             }
         }
@@ -858,6 +864,9 @@ fn manifest_pressure(cas: &Cas, listed: &[PendingManifest]) -> bool {
     let threshold = cas.settings.disk_bytes / 4;
     if threshold == 0 {
         return false;
+    }
+    if cas.store.pending_manifest() >= threshold {
+        return true;
     }
     let bytes: u64 = listed.iter().fold(0u64, |acc, item| acc.saturating_add(item.pack.size()));
     bytes >= threshold

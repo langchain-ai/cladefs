@@ -235,6 +235,12 @@ impl ObjectStore for Objects {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> object_store::Result<ListResult> {
+        let path = prefix.cloned().unwrap_or_default();
+        match self.act(Op::List, &path) {
+            Some(Act::Fail) => return Err(Self::failure()),
+            Some(Act::Refuse) => return Err(Self::refusal()),
+            _ => {}
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -356,12 +362,14 @@ impl Mesh for FakeMesh {
         address: &str,
         peer_gen: u64,
         request: peer_proto::CasLocateRequest,
-    ) -> Result<peer_proto::CasLocateResponse, CallError> {
+    ) -> Result<(peer_proto::CasLocateResponse, Option<u64>), CallError> {
         self.maybe_hold("locate").await;
         if let Some(answer) = self.shared.locate_answer.lock().unwrap().clone() {
-            return Ok(answer);
+            return Ok((answer, Some(0)));
         }
-        peer::serve_locate(&*self.to_at(address, peer_gen, "locate")?, request).map_err(said)
+        peer::serve_locate(&*self.to_at(address, peer_gen, "locate")?, request)
+            .map(|resp| (resp, Some(0)))
+            .map_err(said)
     }
 
     async fn announce(
@@ -1545,7 +1553,7 @@ async fn repeated_answers_are_one() {
     *cluster.shared.locate_answer.lock().unwrap() =
         Some(peer_proto::CasLocateResponse { locations, site: String::new() });
     let holders = vec![Arc::<str>::from(b.as_str()), Arc::from(c.as_str())];
-    let answers = peer::locate(&a.cas, &b, a.cas.peer_gen(), &[sha]).await.unwrap();
+    let (answers, _) = peer::locate(&a.cas, &b, a.cas.peer_gen(), &[sha]).await.unwrap();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].1.holders, holders);
     let located = a.cas.locate(vec![sha; 3]).await;
@@ -1693,12 +1701,17 @@ async fn writer_crash_before_manifest_preserves_pack_across_date_rollover() {
     let writer1 = cluster.node("writer", unmanifested.clone(), false);
     writer1.put(&[&blob]).await;
     let deadline = Instant::now() + PATIENCE;
-    while cluster.keys("_cas/packs/").await.is_empty() {
-        assert!(Instant::now() < deadline, "pack never uploaded to _cas/packs/");
+    while cluster.keys("_cas/packs/").await.is_empty() || writer1.cas.store.dirty() != 0 {
+        assert!(Instant::now() < deadline, "pack never finished uploading and releasing dirty");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(cluster.keys("_cas/index/").await.is_empty(), "manifest must not have published yet");
     assert_eq!(writer1.cas.store.dirty(), 0, "dirty budget must be released after PUT");
+    assert_eq!(
+        writer1.cas.store.pending_manifest(),
+        blob.len() as u64,
+        "unmanifested pack must stay charged to pending_manifest until manifest lands"
+    );
     // The local file must STILL be `.pack` (NOT `.up`) because its manifest is not yet durable!
     let files_before_crash = writer1.files();
     assert_eq!(files_before_crash.len(), 1, "{files_before_crash:?}");
@@ -1832,6 +1845,255 @@ async fn evicted_index_entries_remain_discoverable_on_get_and_find_missing() {
     cluster.objects.rule(Op::List, "_cas/index/", 8, Act::Refuse);
     let err = cold_tiny.get(&b1).await.unwrap_err();
     assert_eq!(err, tonic::Code::Unavailable, "outage during evicted scan must be UNAVAILABLE");
+}
+
+/// Review 562 #3604: when pack PUTs succeed but `_cas/index/` manifest PUTs fail (index-only
+/// outage), non-evictable `.pack` files stay bounded by `disk_bytes` via `pending_manifest`
+/// admission, returning `RESOURCE_EXHAUSTED` instead of filling the host filesystem, and recover
+/// cleanly once manifest PUTs succeed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_only_outage_bounds_pending_manifest_disk_admission() {
+    let cluster = Cluster::new();
+    let tight = Settings {
+        disk_bytes: 2048,
+        large_blob_bytes: 1024,
+        flush: Duration::from_millis(20),
+        manifest_every: Duration::from_millis(50),
+        ..settings()
+    };
+    let writer = cluster.node("writer", tight, false);
+    // Refuse every manifest PUT while letting pack PUTs succeed.
+    cluster.objects.rule(Op::Put, "_cas/index/", 100, Act::Refuse);
+
+    let b1 = noise(201, 1024);
+    let b2 = noise(202, 1024);
+    let b3 = noise(203, 1024);
+    writer.put(&[&b1]).await;
+    writer.put(&[&b2]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.len() < 2 || writer.cas.store.dirty() != 0 {
+        assert!(Instant::now() < deadline, "packs never uploaded under index-only outage");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(writer.cas.store.pending_manifest(), 2048);
+
+    // Third put MUST be rejected with RESOURCE_EXHAUSTED because 2048 bytes are pinned awaiting
+    // manifest publication.
+    let res = writer.cas.put(vec![(digest(&b3), b3.clone())]).await;
+    assert_eq!(
+        res[0].as_ref().unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "pending manifests must count against disk_bytes admission"
+    );
+
+    // Clear the index outage: periodic/kicked manifest publication drains `pending_manifest` and
+    // admits `b3`.
+    cluster.objects.clear();
+    let deadline = Instant::now() + PATIENCE;
+    while writer.cas.store.pending_manifest() != 0 {
+        assert!(Instant::now() < deadline, "pending_manifest never drained after outage cleared");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    writer.put(&[&b3]).await;
+    writer.flush().await;
+    assert_eq!(writer.get(&b3).await.as_deref(), Ok(&b3[..]));
+}
+
+/// Review 562 #3606: after `GetBlob` detects a corrupt local-only blob and forgets it via
+/// `forget_placed`, `FindMissingBlobs` must NOT resurrect the corrupt coordinate from `Pack.entries`
+/// even after index eviction, and a repair `PutBlob` must write a fresh readable copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_local_blob_not_resurrected_by_evicted_local_lookup() {
+    let cluster = Cluster::new();
+    let local_only = Settings {
+        index_entries: 1,
+        memory_bytes: 0,
+        flush: NEVER,
+        manifest_every: NEVER,
+        ..settings()
+    };
+    let node = cluster.node("node", local_only, false);
+    let b1 = noise(211, 2048);
+    let b2 = noise(212, 2048);
+    node.put(&[&b1]).await;
+    node.put(&[&b2]).await;
+    assert!(node.cas.index_has_evictions());
+
+    // Corrupt `b1`'s bytes inside the local `.open` pack on disk (keeping `b2` intact).
+    let pack_name = node.files().into_iter().find(|n| n.ends_with(".open")).unwrap();
+    let pack_path = node.dir.join("cas").join(pack_name);
+    let mut raw = std::fs::read(&pack_path).unwrap();
+    // Flip a byte inside record 0 (`b1` starts right after the 64-byte record header).
+    raw[80] ^= 0xff;
+    std::fs::write(&pack_path, &raw).unwrap();
+
+    // `GetBlob(b1)` detects corruption and removes `(b1)` from both `index` and `Pack.entries`.
+    assert_eq!(node.get(&b1).await, Err(tonic::Code::NotFound));
+    // `FindMissingBlobs` must report `b1` missing (never restored by `lookup_local_batch`).
+    assert_eq!(
+        node.cas.find_missing(&[digest(&b1), digest(&b2)], true).await.unwrap(),
+        vec![digest(&b1)]
+    );
+    // Repair `PutBlob(b1)` must NOT deduplicate against the corrupt copy; reading it back succeeds.
+    node.put(&[&b1]).await;
+    assert_eq!(node.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert_eq!(node.get(&b2).await.as_deref(), Ok(&b2[..]));
+}
+
+/// Review 562 #3607 & #3608 & #3609 & #3611:
+/// - Retired bucket coordinates survive `index_entries = 1` eviction so old manifests never
+///   resurrect a deleted pack in `FindMissingBlobs`.
+/// - When a newer manifest's pack is deleted while an older manifest's pack still holds an intact
+///   copy, evicted `GetBlob` retires the dead copy, resumes the scan, and returns the intact blob.
+/// - Exhausting `EvictedBudget` reports an error (surfaced as `UNAVAILABLE`), never silent miss.
+/// - `PutActionResult` + `Flush` on a peerless host succeeds even when `outputs.len() > index_entries`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_retirement_fallback_budget_and_action_flush() {
+    let cluster = Cluster::new();
+    let tiny = Settings {
+        index_entries: 1,
+        memory_bytes: 0,
+        flush: Duration::from_millis(20),
+        manifest_every: NEVER,
+        ..settings()
+    };
+
+    // 1. Write `b1` on both `writer` and `writer_dup` before either flushes so both deterministically
+    //    produce distinct packs (`pack1` in older manifest 1, `pack2` in strictly newer manifest 2;
+    //    #3608), then write `b2` in pack 3 + manifest 3.
+    let writer = cluster.node("writer", tiny.clone(), false);
+    let writer_dup = cluster.node("writer_dup", tiny.clone(), false);
+    let b1 = noise(221, 2048);
+    let b2 = noise(222, 2048);
+    writer.put(&[&b1]).await;
+    writer_dup.put(&[&b1]).await;
+    writer.flush().await;
+    let pack1 = cluster.keys("_cas/packs/").await.into_iter().next().unwrap();
+    // Ensure manifest 2 has a strictly larger millisecond prefix than manifest 1.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    writer_dup.flush().await;
+    let packs_after_dup = cluster.keys("_cas/packs/").await;
+    assert_eq!(packs_after_dup.len(), 2);
+    let pack2 = packs_after_dup.into_iter().find(|k| k != &pack1).unwrap();
+
+    writer.put(&[&b2]).await;
+    writer.flush().await;
+
+    // 2. Delete newer `pack2` while keeping older `pack1` intact (#3608).
+    use bucket_cell::bucket::Bucket as _;
+    cluster.raw.delete(&pack2).await.unwrap();
+    let reader = cluster.node("reader", tiny.clone(), false);
+    reader.cas.indexed().await;
+    // Touch `b2` so `b1` is evicted from the 1-entry index.
+    assert_eq!(reader.get(&b2).await.as_deref(), Ok(&b2[..]));
+    assert!(reader.cas.index_has_evictions());
+    // `GetBlob(b1)` must retire dead `pack2`, resume `lookup_evicted`, find `pack1`, and succeed!
+    assert_eq!(reader.get(&b1).await.as_deref(), Ok(&b1[..]));
+
+    // 3. Now delete `pack1` too (#3607): read `b1` (retires `pack1`), touch `b2` (evicts `b1` from
+    //    `index`), then `FindMissingBlobs(b1)` MUST report `b1` missing rather than resurrecting
+    //    `pack1` or `pack2` from the old manifests!
+    cluster.raw.delete(&pack1).await.unwrap();
+    let reader2 = cluster.node("reader2", tiny.clone(), false);
+    reader2.cas.indexed().await;
+    assert_eq!(reader2.get(&b1).await, Err(tonic::Code::NotFound));
+    assert_eq!(reader2.get(&b2).await.as_deref(), Ok(&b2[..]));
+    assert_eq!(
+        reader2.cas.find_missing(&[digest(&b1)], true).await.unwrap(),
+        vec![digest(&b1)],
+        "evicted retirement must prevent old manifests from resurrecting deleted packs"
+    );
+
+    // 4. Budget exhaustion in `lookup_evicted_with_budget` (#3609) returns an error when the scan
+    //    budget is too small to exhaust the corpus for an unresolved digest.
+    let absent = noise(223, 512);
+    let wanted = HashSet::from([digest(&absent).sha]);
+    let empty_exclude = HashSet::new();
+    let tiny_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 1,
+        max_pages: 1,
+        max_manifests: 1,
+        max_packs: 1,
+        max_seen_packs: 8,
+    };
+    let (found, err) =
+        remote::lookup_evicted_with_budget(&reader2.cas, &wanted, &empty_exclude, tiny_budget)
+            .await;
+    assert!(found.is_empty());
+    assert!(
+        err.is_some(),
+        "exhausting evicted-scan budget with unresolved digests must return an error"
+    );
+
+    // 5. `PutActionResult` + `Flush` with `outputs.len() > index_entries` on a peerless host
+    //    (#3611): put 2 fresh durable outputs `o1` & `o2`, then publish an action referencing BOTH
+    //    on a fresh peerless node with `index_entries = 1` and verify `Flush` succeeds!
+    let o1 = noise(224, 1024);
+    let o2 = noise(225, 1024);
+    writer.put(&[&o1]).await;
+    writer.flush().await;
+    writer.put(&[&o2]).await;
+    writer.flush().await;
+    let action_node = cluster.node("action_node", tiny, false);
+    action_node.cas.indexed().await;
+    assert!(action_node.cas.index_has_evictions());
+    let action_sha = format::sha256(b"action-with-two-evicted-outputs");
+    action_node
+        .cas
+        .put_action(action_sha, b"ok-result".to_vec(), &[digest(&o1), digest(&o2)])
+        .await
+        .expect("put_action must admit outputs exceeding index_entries");
+    action_node.flush().await;
+    let got = action_node.cas.get_action(action_sha).await.unwrap().expect("action must persist");
+    assert_eq!(got.result, b"ok-result");
+}
+
+/// Review 562 #3612: a peer holding local-only blobs with `memory_bytes = 0` and `index_entries = 1`
+/// must still serve evicted local-only blobs on both `CasRead` (hinted read) and `CasLocate`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_reads_and_locate_serve_evicted_local_only_blobs() {
+    let cluster = Cluster::new();
+    let tiny_local = Settings {
+        index_entries: 1,
+        memory_bytes: 0,
+        flush: NEVER,
+        manifest_every: NEVER,
+        ..settings()
+    };
+    let holder = cluster.node("holder", tiny_local.clone(), true);
+    let requester = cluster.node("requester", tiny_local, true);
+    cluster.members(&["holder", "requester"]);
+
+    let b1 = noise(231, 2048);
+    let b2 = noise(232, 2048);
+    holder.put(&[&b1]).await;
+    holder.put(&[&b2]).await;
+    assert!(holder.cas.index_has_evictions());
+
+    // Direct hinted peer read (`CasRead` -> `Cas::held`) serves evicted `b1`.
+    let holder_addr = Cluster::address("holder");
+    let got = requester.cas.get(&[digest(&b1)], &holder_addr).await;
+    assert_eq!(got[0].as_deref().ok(), Some(&b1[..]));
+
+    // `CasLocate` on `holder` directly also reports `b1` with `holder` listed as a peer holder.
+    let loc_resp = peer::serve_locate(
+        &holder.cas,
+        peer_proto::CasLocateRequest {
+            asker: Some(peer_proto::CasAsker {
+                bucket: "test".to_owned(),
+                home: 0,
+                root: 0,
+                address: Cluster::address("requester"),
+                site: String::new(),
+            }),
+            digests: vec![digest(&b1).sha.to_vec()],
+        },
+    )
+    .unwrap();
+    assert_eq!(loc_resp.locations.len(), 1);
+    assert_eq!(loc_resp.locations[0].size, b1.len() as u64);
+    assert!(loc_resp.locations[0].peers.iter().any(|p| p == &holder_addr));
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE

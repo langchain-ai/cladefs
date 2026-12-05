@@ -195,7 +195,7 @@ pub(crate) trait Mesh: Send + Sync {
         address: &str,
         peer_gen: u64,
         request: proto::CasLocateRequest,
-    ) -> Result<proto::CasLocateResponse, CallError>;
+    ) -> Result<(proto::CasLocateResponse, Option<u64>), CallError>;
 
     async fn announce(
         &self,
@@ -402,19 +402,23 @@ impl Mesh for DaemonMesh {
         address: &str,
         peer_gen: u64,
         request: proto::CasLocateRequest,
-    ) -> Result<proto::CasLocateResponse, CallError> {
+    ) -> Result<(proto::CasLocateResponse, Option<u64>), CallError> {
         let (daemon, channel) = self.channel_at(address, peer_gen)?;
         let verify_epoch = channel.verify_epoch();
         let expected_site = crate::peers::site_on(&daemon).to_owned();
         let mut client =
             Self::connect_client(&daemon, address, METADATA_DEADLINE, &channel).await?;
         let res = answered(METADATA_DEADLINE, client.cas_locate(request)).await;
+        let mut verified_inc = None;
         match &res {
             Ok(resp) if expected_site.is_empty() || resp.site == expected_site => {
                 if let Some(peers) = cladefs_core::bucket::peers_on(&daemon.host)
                     && peers.active_snapshot().1 == peer_gen
                 {
                     channel.mark_site_verified(peer_gen, verify_epoch);
+                    if channel.is_site_verified(peer_gen) {
+                        verified_inc = Some(channel.incarnation());
+                    }
                 }
             }
             Ok(_) => {
@@ -422,7 +426,7 @@ impl Mesh for DaemonMesh {
             }
             Err(_) => {}
         }
-        Self::finish_call(&daemon, address, &channel, res)
+        Self::finish_call(&daemon, address, &channel, res).map(|resp| (resp, verified_inc))
     }
 
     async fn announce(
@@ -493,15 +497,16 @@ pub(crate) async fn read(
 }
 
 /// What the host at `address` knows of where each of `shas` is: each it knows of, once, of those
-/// asked alone (review 509 finding 3237). Where in the bucket it says one is is its say-so, a hint,
-/// until read; its holders are those of the hosts sharing the bucket now alone, each once, a few
-/// at most.
+/// asked alone (review 509 finding 3237), paired with the exact responding transport incarnation
+/// whose site verification succeeded (review 562 #3614). Where in the bucket it says one is is its
+/// say-so, a hint, until read; its holders are those of the hosts sharing the bucket now alone,
+/// each once, a few at most.
 pub(crate) async fn locate(
     cas: &Cas,
     address: &str,
     peer_gen: u64,
     shas: &[Sha],
-) -> Result<Vec<(Sha, Located)>, CallError> {
+) -> Result<(Vec<(Sha, Located)>, Option<u64>), CallError> {
     ensure_member(cas, address, peer_gen)?;
     let asker = cas.mesh.asker()?;
     let expected_site = asker.site.clone();
@@ -509,7 +514,7 @@ pub(crate) async fn locate(
         asker: Some(asker),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
     };
-    let answer = cas.mesh.locate(address, peer_gen, request).await?;
+    let (answer, verified_inc) = cas.mesh.locate(address, peer_gen, request).await?;
     // A site-scoped daemon requires the responder to echo the same site (catching older daemons
     // that ignore `CasAsker.site` as well as cross-site peers; review 517 finding 3317).
     if !expected_site.is_empty() && answer.site != expected_site {
@@ -542,7 +547,7 @@ pub(crate) async fn locate(
         let data = location.has_data.then(|| Arc::<[u8]>::from(location.data));
         located.push((sha, Located { size: location.size, data, remote, holders }));
     }
-    Ok(located)
+    Ok((located, verified_inc))
 }
 
 /// Tells the owner at `address` what `locations` say: blobs this host holds.
@@ -664,13 +669,48 @@ pub(crate) fn serve_locate(
     admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
     let me = cas.peers().map(|(me, _)| me);
+    let mut local_fallback = std::collections::HashMap::new();
+    if cas.index_has_evictions() {
+        let missed: HashSet<Sha> = shas
+            .iter()
+            .copied()
+            .filter(|sha| cas.located_here(sha).is_none() || !cas.holds(sha))
+            .collect();
+        if !missed.is_empty() {
+            local_fallback = cas.store.lookup_local_batch(&missed, &cas.settings);
+        }
+    }
     let mut locations = Vec::new();
     let mut data_bytes = 0usize;
     for sha in shas {
-        let Some(known) = cas.located_here(&sha) else { continue };
+        let local_hit = local_fallback.get(&sha);
+        let known = match cas.located_here(&sha) {
+            Some(mut known) => {
+                if known.remote.is_none()
+                    && let Some((_, stored, _, Some(key))) = local_hit
+                {
+                    let remote = Remote { key: Arc::clone(key), stored: *stored };
+                    if !cas.is_retired(&sha, &remote) {
+                        known.remote = Some(remote);
+                    }
+                }
+                known
+            }
+            None => match local_hit {
+                Some((_, stored, _, remote_key)) => {
+                    let remote = remote_key
+                        .as_ref()
+                        .map(|key| Remote { key: Arc::clone(key), stored: *stored })
+                        .filter(|remote| !cas.is_retired(&sha, remote));
+                    Located { size: stored.raw_len, data: None, remote, holders: Vec::new() }
+                }
+                None => continue,
+            },
+        };
         let mut peers: Vec<String> = known.holders.iter().map(ToString::to_string).collect();
-        if cas.holds(&sha)
+        if (cas.holds(&sha) || local_hit.is_some())
             && let Some(me) = &me
+            && !peers.iter().any(|p| p == me)
         {
             peers.insert(0, me.clone());
         }

@@ -1408,6 +1408,19 @@ impl Control {
         Ok(Self { file, shared_ino, leftovers: Arc::clone(leftovers), owner })
     }
 
+    /// Verifies that this command FD points at the verified shared `devtmpfs` `/dev/ublk-control`
+    /// inode and matches the cached `owner` claim (if any), refusing recreated/bind-mounted
+    /// aliases with `EXDEV` and propagating transient `/proc` errors (review 562 #3613).
+    fn verify_claimed_control(&self) -> Result<u32, Errno> {
+        let ino = self.shared_ino?;
+        if let Some(own) = self.owner
+            && own.shared_ino != Some(ino)
+        {
+            return Err(Errno::EXDEV);
+        }
+        Ok(ino)
+    }
+
     /// Sends the command `op` of the device `id`, with no payload.
     fn bare(&self, op: u32, id: u32) -> Result<(), Errno> {
         control::command(&self.file, op, control::of(id), Vec::new()).map(drop)
@@ -1424,10 +1437,12 @@ impl Kernel for Control {
     }
 
     fn exclusive(&self) -> Result<impl Sized + '_, Errno> {
+        self.verify_claimed_control()?;
         exclusive(&self.file)
     }
 
     fn add(&self, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
+        self.verify_claimed_control()?;
         let cmd = sys::CtrlCmd { dev_id: u32::MAX, queue_id: u16::MAX, ..Default::default() };
         let payload = info.as_bytes().to_vec();
         let (_, made) = control::command_with_leftovers(

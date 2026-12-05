@@ -114,7 +114,7 @@ pub(crate) const MAX_ACTION_BYTES: u64 =
     8 + 4 + 4 + MAX_RESULT + 4 + MAX_OUTPUTS * (SHA_LEN as u64 + 8 + KEYED + ENTRY) + 4;
 
 /// How a blob's bytes are stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Encoding {
     /// As they are.
     Raw,
@@ -180,7 +180,7 @@ pub(crate) fn hex(sha: &Sha) -> String {
 }
 
 /// Where a blob's stored bytes are in a pack, and how.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Stored {
     /// Where they start.
     pub offset: u64,

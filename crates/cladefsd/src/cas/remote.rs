@@ -20,7 +20,7 @@
 
 use super::format::{self, ActionResult, Listed, Sha, Table};
 use super::{Cas, Digest, Remote};
-use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
+use bucket_cell::bucket::{Bucket as _, ByteRange, Error, Listing, Page, PutMode};
 use futures::StreamExt as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -341,17 +341,31 @@ enum Unread {
 /// for a trailer is none, read of nothing (review 509 finding 3229): a backend refuses a range of
 /// no bytes as it fails out of reach.
 async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, Unread> {
+    read_table_within(cas, key, size, DEADLINE).await
+}
+
+async fn read_table_within(
+    cas: &Cas,
+    key: &str,
+    size: u64,
+    deadline: Duration,
+) -> Result<Table, Unread> {
     if size < format::TRAILER {
         return Err(Unread::Corrupt(format!("{key}: {size} bytes, short of a pack's trailer")));
     }
+    let started = Instant::now();
     let suffix = |len: u64| async move {
-        match tokio::time::timeout(DEADLINE, cas.bucket.get_range(key, ByteRange::Suffix(len)))
-            .await
-        {
+        let left = deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(Unread::Unavailable(format!(
+                "reading the end of {key}: no answer within {deadline:?}"
+            )));
+        }
+        match tokio::time::timeout(left, cas.bucket.get_range(key, ByteRange::Suffix(len))).await {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(err)) => Err(Unread::Unavailable(format!("reading the end of {key}: {err}"))),
             Err(_) => Err(Unread::Unavailable(format!(
-                "reading the end of {key}: no answer within {DEADLINE:?}"
+                "reading the end of {key}: no answer within {deadline:?}"
             ))),
         }
     };
@@ -370,19 +384,40 @@ async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, Unread> {
 /// The object at `key`, if any, read no further than one byte past `most`, whatever it is:
 /// refused, as corrupt, if longer (review 501 finding 3157).
 async fn read_bounded(cas: &Cas, key: &str, most: u64) -> Result<Option<Vec<u8>>, Unread> {
+    read_bounded_within(cas, key, most, DEADLINE).await
+}
+
+async fn read_bounded_within(
+    cas: &Cas,
+    key: &str,
+    most: u64,
+    deadline: Duration,
+) -> Result<Option<Vec<u8>>, Unread> {
+    if deadline.is_zero() {
+        return Err(Unread::Unavailable(format!("reading {key}: no answer within {deadline:?}")));
+    }
+    let started = Instant::now();
     let range = ByteRange::Bounded(0..most.saturating_add(1));
-    let bytes = match tokio::time::timeout(DEADLINE, cas.bucket.get_range(key, range)).await {
+    let bytes = match tokio::time::timeout(deadline, cas.bucket.get_range(key, range)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => return Ok(None),
         // No byte of an empty object is a range's: its size says it is one.
-        Ok(Err(err)) => match cas.bucket.head(key).await {
-            Ok(meta) if meta.size == 0 => Vec::new(),
-            Err(Error::NotFound) => return Ok(None),
-            _ => return Err(Unread::Unavailable(format!("reading {key}: {err}"))),
-        },
+        Ok(Err(err)) => {
+            let left = deadline.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(Unread::Unavailable(format!(
+                    "reading {key}: no answer within {deadline:?}"
+                )));
+            }
+            match tokio::time::timeout(left, cas.bucket.head(key)).await {
+                Ok(Ok(meta)) if meta.size == 0 => Vec::new(),
+                Ok(Err(Error::NotFound)) => return Ok(None),
+                _ => return Err(Unread::Unavailable(format!("reading {key}: {err}"))),
+            }
+        }
         Err(_) => {
             return Err(Unread::Unavailable(format!(
-                "reading {key}: no answer within {DEADLINE:?}"
+                "reading {key}: no answer within {deadline:?}"
             )));
         }
     };
@@ -634,39 +669,78 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
     }
 }
 
+/// Total time, pagination, object, and working-memory bounds for an on-demand evicted-index scan
+/// (review 562 #3609). Exceeding any budget while digests remain unresolved returns an error
+/// (surfaced as `UNAVAILABLE`) rather than stalling the gate or falsely claiming `NOT_FOUND`.
+#[derive(Clone, Copy)]
+pub(crate) struct EvictedBudget {
+    pub deadline: Duration,
+    pub list_page: usize,
+    pub max_pages: usize,
+    pub max_manifests: usize,
+    pub max_packs: usize,
+    pub max_seen_packs: usize,
+}
+
+const EVICTED_BUDGET: EvictedBudget = EvictedBudget {
+    deadline: Duration::from_secs(10),
+    list_page: 128,
+    max_pages: 64,
+    max_manifests: 256,
+    max_packs: 256,
+    max_seen_packs: 16_384,
+};
+
 /// Bounded, targeted on-demand coordinate recovery for digests that may have been evicted from the
-/// bounded in-memory digest index (boards 15954, 15979).
+/// bounded in-memory digest index (boards 15954, 15979, review 562 #3607/#3608/#3609).
 ///
-/// Unlike incremental `read_manifests`/`read_unlisted_packs`, this scans previously-seen bucket
-/// manifests (newest first) and then unlisted pack suffix tables (newest first), stopping as soon
-/// as every requested digest is found and returning only coordinates for `wanted` so unrelated
-/// entries can never evict requested digests even when `wanted.len() > index_entries`.
+/// Unlike incremental `read_manifests`/`read_unlisted_packs`, this paginates day prefixes
+/// newest-first with strict total wall-clock, page, object, and memory bounds, skips retired and
+/// already-tried coordinates (`exclude`), stops as soon as every requested digest is found, and
+/// returns only coordinates for `wanted` so unrelated entries never evict requested digests even
+/// when `wanted.len() > index_entries`.
 pub(crate) async fn lookup_evicted(
     cas: &Cas,
     wanted: &HashSet<Sha>,
+    exclude: &HashSet<(Sha, Remote)>,
+) -> (HashMap<Sha, Remote>, Option<String>) {
+    lookup_evicted_with_budget(cas, wanted, exclude, EVICTED_BUDGET).await
+}
+
+pub(crate) async fn lookup_evicted_with_budget(
+    cas: &Cas,
+    wanted: &HashSet<Sha>,
+    exclude: &HashSet<(Sha, Remote)>,
+    budget: EvictedBudget,
 ) -> (HashMap<Sha, Remote>, Option<String>) {
     let mut found: HashMap<Sha, Remote> = HashMap::new();
     if wanted.is_empty() {
         return (found, None);
     }
-    let _permit = match tokio::time::timeout(REFRESH_WAIT, cas.refresher.evicted_gate.acquire())
-        .await
-    {
+    let wait = budget.deadline.min(REFRESH_WAIT);
+    let _permit = match tokio::time::timeout(wait, cas.refresher.evicted_gate.acquire()).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => return (found, Some("CAS evicted lookup gate closed".to_owned())),
         Err(_) => {
             return (
                 found,
-                Some(format!("recovering evicted coordinates timed out after {REFRESH_WAIT:?}")),
+                Some(format!("recovering evicted coordinates timed out after {wait:?}")),
             );
         }
     };
+
+    let acceptable = |sha: &Sha, remote: &Remote| -> bool {
+        !exclude.contains(&(*sha, remote.clone())) && !cas.is_retired(sha, remote)
+    };
+
     // Re-check the in-memory index after acquiring the gate in case an overlapping scan just
     // warmed some or all of `wanted`.
     {
         let index = cas.index.lock().unwrap();
         for &sha in wanted {
-            if let Some(remote) = index.peek(&sha).and_then(|entry| entry.remote.clone()) {
+            if let Some(remote) = index.peek(&sha).and_then(|entry| entry.remote.clone())
+                && acceptable(&sha, &remote)
+            {
                 found.insert(sha, remote);
             }
         }
@@ -675,32 +749,151 @@ pub(crate) async fn lookup_evicted(
         return (found, None);
     }
 
-    let is_retired = |sha: &Sha, remote: &Remote| -> bool {
-        cas.index.lock().unwrap().peek(sha).is_some_and(|e| e.retired.as_ref() == Some(remote))
-    };
-
+    let scan_deadline = Instant::now() + budget.deadline;
+    let remaining = || scan_deadline.saturating_duration_since(Instant::now());
+    let mut pages_used = 0usize;
+    let mut manifests_read = 0usize;
+    let mut packs_read = 0usize;
+    let mut budget_exhausted = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
 
-    // Phase 1: stream all manifests newest-first in bounded batches of `MANIFEST_READS_AT_ONCE`.
-    let manifests_prefix = cas.settings.manifests();
-    match tokio::time::timeout(DEADLINE, bucket_cell::bucket::list(&*cas.bucket, &manifests_prefix))
-        .await
-    {
-        Ok(Ok(listed)) => {
-            let mut keys: Vec<String> = listed
+    // Lists one delimited page under `prefix`, respecting total scan deadline and page budget.
+    #[allow(clippy::too_many_arguments)]
+    async fn list_page(
+        cas: &Cas,
+        prefix: &str,
+        after: Option<&str>,
+        budget: EvictedBudget,
+        scan_deadline: Instant,
+        pages_used: &mut usize,
+        budget_exhausted: &mut bool,
+        first_err: &mut Option<String>,
+    ) -> Option<Listing> {
+        if *pages_used >= budget.max_pages {
+            *budget_exhausted = true;
+            return None;
+        }
+        let left = scan_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            *budget_exhausted = true;
+            return None;
+        }
+        *pages_used += 1;
+        let page = Page { after, max: budget.list_page.max(1) };
+        match tokio::time::timeout(left, cas.bucket.list_delimited(prefix, page)).await {
+            Ok(Ok(listing)) => Some(listing),
+            Ok(Err(err)) => {
+                first_err.get_or_insert_with(|| format!("listing {prefix}: {err}"));
+                None
+            }
+            Err(_) => {
+                *budget_exhausted = true;
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_day_prefixes(
+        cas: &Cas,
+        root: &str,
+        budget: EvictedBudget,
+        scan_deadline: Instant,
+        pages_used: &mut usize,
+        budget_exhausted: &mut bool,
+        first_err: &mut Option<String>,
+    ) -> Vec<String> {
+        let mut day_prefixes = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let Some(listing) = list_page(
+                cas,
+                root,
+                after.as_deref(),
+                budget,
+                scan_deadline,
+                pages_used,
+                budget_exhausted,
+                first_err,
+            )
+            .await
+            else {
+                return day_prefixes;
+            };
+            day_prefixes.extend(listing.prefixes);
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => {
+                    day_prefixes.sort_unstable_by(|a, b| b.cmp(a));
+                    return day_prefixes;
+                }
+            }
+        }
+    }
+
+    // Phase 1: stream manifests day-by-day (newest day first), page-by-page, within total bounds.
+    let manifest_days = list_day_prefixes(
+        cas,
+        &cas.settings.manifests(),
+        budget,
+        scan_deadline,
+        &mut pages_used,
+        &mut budget_exhausted,
+        &mut first_err,
+    )
+    .await;
+
+    'manifest_days: for day_prefix in manifest_days {
+        if found.len() == wanted.len() || budget_exhausted {
+            break;
+        }
+        let mut after: Option<String> = None;
+        loop {
+            if found.len() == wanted.len() || budget_exhausted {
+                break 'manifest_days;
+            }
+            let Some(listing) = list_page(
+                cas,
+                &day_prefix,
+                after.as_deref(),
+                budget,
+                scan_deadline,
+                &mut pages_used,
+                &mut budget_exhausted,
+                &mut first_err,
+            )
+            .await
+            else {
+                break 'manifest_days;
+            };
+            let mut keys: Vec<String> = listing
+                .objects
                 .into_iter()
                 .map(|meta| meta.key)
                 .filter(|key| key.ends_with(".idx"))
                 .collect();
-            keys.sort_unstable_by(|a, b| b.cmp(a));
+            // Newest-first within the bounded page.
+            keys.reverse();
+            let room = budget.max_manifests.saturating_sub(manifests_read);
+            if keys.len() > room {
+                keys.truncate(room);
+                budget_exhausted = true;
+            }
             for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
                 if found.len() == wanted.len() {
-                    break;
+                    break 'manifest_days;
                 }
+                let left = remaining();
+                if left.is_zero() {
+                    budget_exhausted = true;
+                    break 'manifest_days;
+                }
+                manifests_read += batch.len();
                 let mut reads = futures::stream::iter(batch.iter().cloned())
                     .map(|key| async move {
-                        let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
+                        let res =
+                            read_bounded_within(cas, &key, format::MAX_MANIFEST_BYTES, left).await;
                         (key, res)
                     })
                     .buffer_unordered(MANIFEST_READS_AT_ONCE);
@@ -710,12 +903,14 @@ pub(crate) async fn lookup_evicted(
                             match format::decode_manifest(&bytes, &cas.settings.packs()) {
                                 Ok(entries) => {
                                     for Listed { key: pack_key, table } in entries {
-                                        seen_packs.insert(Arc::clone(&pack_key));
+                                        if seen_packs.len() < budget.max_seen_packs {
+                                            seen_packs.insert(Arc::clone(&pack_key));
+                                        }
                                         for (sha, stored) in table.entries {
                                             if wanted.contains(&sha) && !found.contains_key(&sha) {
                                                 let remote =
                                                     Remote { key: Arc::clone(&pack_key), stored };
-                                                if !is_retired(&sha, &remote) {
+                                                if acceptable(&sha, &remote) {
                                                     found.insert(sha, remote);
                                                 }
                                             }
@@ -739,14 +934,14 @@ pub(crate) async fn lookup_evicted(
                     }
                 }
             }
-        }
-        Ok(Err(err)) => {
-            first_err.get_or_insert_with(|| format!("listing {manifests_prefix}: {err}"));
-        }
-        Err(_) => {
-            first_err.get_or_insert_with(|| {
-                format!("listing {manifests_prefix}: no answer within {DEADLINE:?}")
-            });
+            match listing.next {
+                Some(next) if !budget_exhausted => after = Some(next),
+                Some(_) => {
+                    budget_exhausted = true;
+                    break 'manifest_days;
+                }
+                None => break,
+            }
         }
     }
 
@@ -754,60 +949,114 @@ pub(crate) async fn lookup_evicted(
         return (found, None);
     }
 
-    // Phase 2: stream pack suffix tables not covered by any manifest, newest-first in bounded
-    // batches of `READS_AT_ONCE`.
-    let packs_root = cas.settings.packs();
-    match tokio::time::timeout(DEADLINE, bucket_cell::bucket::list(&*cas.bucket, &packs_root)).await
-    {
-        Ok(Ok(listed)) => {
-            let mut unlisted: Vec<(Arc<str>, u64)> = listed
-                .into_iter()
-                .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
-                .filter(|meta| !seen_packs.contains(meta.key.as_str()))
-                .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-                .collect();
-            unlisted.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for batch in unlisted.chunks(READS_AT_ONCE) {
-                if found.len() == wanted.len() {
-                    break;
+    // Phase 2: stream pack suffix tables not seen in Phase 1, newest day first, page-by-page,
+    // strictly within the remaining time and work budgets.
+    if !budget_exhausted {
+        let packs_root = cas.settings.packs();
+        let pack_days = list_day_prefixes(
+            cas,
+            &packs_root,
+            budget,
+            scan_deadline,
+            &mut pages_used,
+            &mut budget_exhausted,
+            &mut first_err,
+        )
+        .await;
+
+        'pack_days: for day_prefix in pack_days {
+            if found.len() == wanted.len() || budget_exhausted {
+                break;
+            }
+            let mut after: Option<String> = None;
+            loop {
+                if found.len() == wanted.len() || budget_exhausted {
+                    break 'pack_days;
                 }
-                let mut reads = futures::stream::iter(batch.iter().cloned())
-                    .map(|(key, size)| async move {
-                        let table = read_table(cas, &key, size).await;
-                        (key, table)
-                    })
-                    .buffer_unordered(READS_AT_ONCE);
-                while let Some((key, table)) = reads.next().await {
-                    match table {
-                        Ok(table) => {
-                            for (sha, stored) in table.entries {
-                                if wanted.contains(&sha) && !found.contains_key(&sha) {
-                                    let remote = Remote { key: Arc::clone(&key), stored };
-                                    if !is_retired(&sha, &remote) {
-                                        found.insert(sha, remote);
+                let Some(listing) = list_page(
+                    cas,
+                    &day_prefix,
+                    after.as_deref(),
+                    budget,
+                    scan_deadline,
+                    &mut pages_used,
+                    &mut budget_exhausted,
+                    &mut first_err,
+                )
+                .await
+                else {
+                    break 'pack_days;
+                };
+                let mut unlisted: Vec<(Arc<str>, u64)> = listing
+                    .objects
+                    .into_iter()
+                    .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
+                    .filter(|meta| !seen_packs.contains(meta.key.as_str()))
+                    .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+                    .collect();
+                unlisted.reverse();
+                let room = budget.max_packs.saturating_sub(packs_read);
+                if unlisted.len() > room {
+                    unlisted.truncate(room);
+                    budget_exhausted = true;
+                }
+                for batch in unlisted.chunks(READS_AT_ONCE) {
+                    if found.len() == wanted.len() {
+                        break 'pack_days;
+                    }
+                    let left = remaining();
+                    if left.is_zero() {
+                        budget_exhausted = true;
+                        break 'pack_days;
+                    }
+                    packs_read += batch.len();
+                    let mut reads = futures::stream::iter(batch.iter().cloned())
+                        .map(|(key, size)| async move {
+                            let table = read_table_within(cas, &key, size, left).await;
+                            (key, table)
+                        })
+                        .buffer_unordered(READS_AT_ONCE);
+                    while let Some((key, table)) = reads.next().await {
+                        match table {
+                            Ok(table) => {
+                                for (sha, stored) in table.entries {
+                                    if wanted.contains(&sha) && !found.contains_key(&sha) {
+                                        let remote = Remote { key: Arc::clone(&key), stored };
+                                        if acceptable(&sha, &remote) {
+                                            found.insert(sha, remote);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(Unread::Corrupt(err)) => {
-                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                            log::error!("cladefsd: CAS: {err}: skipped");
-                        }
-                        Err(Unread::Unavailable(err)) => {
-                            first_err.get_or_insert(err);
+                            Err(Unread::Corrupt(err)) => {
+                                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                log::error!("cladefsd: CAS: {err}: skipped");
+                            }
+                            Err(Unread::Unavailable(err)) => {
+                                first_err.get_or_insert(err);
+                            }
                         }
                     }
                 }
+                match listing.next {
+                    Some(next) if !budget_exhausted => after = Some(next),
+                    Some(_) => {
+                        budget_exhausted = true;
+                        break 'pack_days;
+                    }
+                    None => break,
+                }
             }
         }
-        Ok(Err(err)) => {
-            first_err.get_or_insert_with(|| format!("listing {packs_root}: {err}"));
-        }
-        Err(_) => {
-            first_err.get_or_insert_with(|| {
-                format!("listing {packs_root}: no answer within {DEADLINE:?}")
-            });
-        }
+    }
+
+    if found.len() < wanted.len() && budget_exhausted {
+        first_err.get_or_insert_with(|| {
+            format!(
+                "evicted coordinate scan exceeded budget ({pages_used} pages, \
+                 {manifests_read} manifests, {packs_read} packs)"
+            )
+        });
     }
 
     (found, first_err)

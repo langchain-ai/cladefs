@@ -477,7 +477,7 @@ pub(crate) fn sha_of(bytes: &[u8]) -> Result<Sha, Status> {
 }
 
 /// Where a blob is in the bucket: its pack's key and its stored bytes' place there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Remote {
     pub key: Arc<str>,
     pub stored: Stored,
@@ -678,6 +678,16 @@ struct Announcing {
     running: AtomicBool,
 }
 
+/// Maximum number of retired `(Sha, Remote)` bucket coordinates retained across digest-index
+/// evictions so old manifests cannot resurrect coordinates proved corrupt or missing (review 562
+/// #3607).
+const RETIRED_LIMIT: u64 = 65_536;
+
+/// Maximum bounded re-scan rounds in `Cas::get` when an evicted coordinate returned by
+/// `lookup_evicted` turns out to be stale/missing while an older manifest/pack still holds an
+/// intact copy (review 562 #3608).
+const MAX_EVICTED_RETRIES: usize = 4;
+
 /// The daemon's CAS. See the module docs.
 pub(crate) struct Cas {
     /// Itself, for the work it spawns.
@@ -691,6 +701,10 @@ pub(crate) struct Cas {
     writer: store::Writer,
     uploads: upload::Uploads,
     index: Mutex<Bounded<Sha, Entry>>,
+    /// Retired `(Sha, Remote)` coordinates preserved independently of `index` capacity so
+    /// `index_entries` evictions never resurrect coordinates proved missing or corrupt (strict
+    /// `index` -> `retired` -> `uploads.progress` lock order; review 562 #3607).
+    retired: Mutex<Bounded<(Sha, Remote), ()>>,
     memory: Mutex<Bounded<Sha, Arc<[u8]>>>,
     actions: Mutex<Bounded<Sha, Arc<ActionResult>>>,
     /// Per-peer circuit breakers (Closed / Open with backoff / Half-Open single probe / Foreign).
@@ -801,6 +815,7 @@ impl Cas {
             writer,
             uploads,
             index: Mutex::new(Bounded::new(index_entries, |_| 1)),
+            retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
                 (blob.len() as u64).saturating_add(64)
             })),
@@ -929,14 +944,13 @@ impl Cas {
         if guard.is_site_verified(before_inc) {
             return Ok(());
         }
-        peer::locate(self, address, guard.peer_gen(), &[]).await?;
-        let after_inc = self.mesh.transport_incarnation(address, guard.peer_gen());
-        if before_inc.is_none() || after_inc != before_inc {
+        let (_, verified_inc) = peer::locate(self, address, guard.peer_gen(), &[]).await?;
+        let Some(verified_inc) = verified_inc else {
             return Err(peer::CallError::Transient(
                 "peer transport incarnation rotated during site check".to_owned(),
             ));
-        }
-        guard.mark_site_verified(after_inc);
+        };
+        guard.mark_site_verified(Some(verified_inc));
         Ok(())
     }
 
@@ -982,11 +996,22 @@ impl Cas {
         });
     }
 
+    /// Whether `(sha, remote)` has been retired by a failed/corrupt bucket read, checked across
+    /// digest-index evictions (review 562 #3607).
+    pub(crate) fn is_retired(&self, sha: &Sha, remote: &Remote) -> bool {
+        self.retired.lock().unwrap().peek(&(*sha, remote.clone())).is_some()
+    }
+
     /// Notes that the blob `sha` is in the bucket at `remote`, as the bucket says: a manifest, a
     /// pack's table, an action's wrapper. Not a place a read found it isn't at since (review 509
-    /// finding 3224), nor one of a length other than what this host knows (finding 3225).
+    /// finding 3224, review 562 #3607), nor one of a length other than what this host knows
+    /// (finding 3225).
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
-        self.index.lock().unwrap().update(sha, |entry| {
+        let mut index = self.index.lock().unwrap();
+        if self.is_retired(&sha, &remote) {
+            return;
+        }
+        index.update(sha, |entry| {
             if entry.retired.as_ref() == Some(&remote) || !entry.sized(remote.stored.raw_len) {
                 return;
             }
@@ -1000,7 +1025,9 @@ impl Cas {
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
     /// this host's upload of it, says.
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
-        self.index.lock().unwrap().update(sha, |entry| {
+        let mut index = self.index.lock().unwrap();
+        self.retired.lock().unwrap().remove(&(sha, remote.clone()));
+        index.update(sha, |entry| {
             if entry.retired.as_ref() == Some(&remote) {
                 entry.retired = None;
             }
@@ -1014,7 +1041,11 @@ impl Cas {
 
     /// Notes that a peer says the blob `sha` is in the bucket at `remote`.
     fn learn_hint(&self, sha: Sha, remote: Remote) {
-        self.index.lock().unwrap().update(sha, |entry| {
+        let mut index = self.index.lock().unwrap();
+        if self.is_retired(&sha, &remote) {
+            return;
+        }
+        index.update(sha, |entry| {
             if entry.sized(remote.stored.raw_len) {
                 entry.hint(remote);
             }
@@ -1022,8 +1053,8 @@ impl Cas {
     }
 
     /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
-    /// (review 501 finding 3162); noted so, so that no word but a read's says it is again
-    /// (review 509 finding 3224).
+    /// (review 501 finding 3162); noted so in both `index` and `retired` so that eviction cannot
+    /// resurrect it from old manifests (review 509 finding 3224, review 562 #3607).
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut index = self.index.lock().unwrap();
         if let Some(entry) = index.map.peek_mut(sha) {
@@ -1035,9 +1066,10 @@ impl Cas {
             }
             entry.retired = Some(remote.clone());
         }
-        // Hold `index` across `uploads.retire` so clearing `index` and invalidating waiting /
-        // in-flight action admissions happen atomically under strict `index` -> `progress` lock
-        // order (review 527 finding 3395, board 15996).
+        self.retired.lock().unwrap().insert((*sha, remote.clone()), ());
+        // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
+        // waiting / in-flight action admissions happen atomically under strict
+        // `index` -> `retired` -> `progress` lock order (review 527 finding 3395, board 15996).
         self.uploads.retire(sha, remote);
     }
 
@@ -1063,7 +1095,10 @@ impl Cas {
     }
 
     /// Forgets that the blob `sha` is on this host's disk in pack `pack`: it isn't the blob there.
+    /// Also removes `(sha, _)` from `pack`'s in-memory table so evicted-index local lookup never
+    /// resurrects the proven-corrupt coordinate (review 562 #3606).
     fn forget_placed(&self, sha: &Sha, pack: store::PackId) {
+        self.store.forget_entry(pack, sha);
         let mut index = self.index.lock().unwrap();
         let Some(entry) = index.map.peek_mut(sha) else { return };
         if entry.local.is_some_and(|local| local.pack == pack) {
@@ -1158,17 +1193,41 @@ impl Cas {
             || self.index.lock().unwrap().peek(sha).is_some_and(|entry| entry.local.is_some())
     }
 
-    /// The blob `sha` from this host alone, whatever its length.
+    /// The blob `sha` from this host alone, whatever its length, falling back to durable local
+    /// pack tables when the bounded digest index has evicted its entry (review 562 #3612).
     async fn held(&self, sha: &Sha) -> Option<Arc<[u8]>> {
-        let size = match self.memory.lock().unwrap().peek(sha) {
-            Some(blob) => blob.len() as u64,
-            None => self.index.lock().unwrap().peek(sha).filter(|e| e.local.is_some())?.size,
+        let mem_size = self.memory.lock().unwrap().peek(sha).map(|blob| blob.len() as u64);
+        let (size, fallback) = if let Some(size) = mem_size {
+            (size, None)
+        } else {
+            let (indexed_size, has_evictions) = {
+                let index = self.index.lock().unwrap();
+                let size = index.peek(sha).filter(|e| e.local.is_some()).map(|e| e.size);
+                (size, index.evictions() > 0)
+            };
+            if let Some(size) = indexed_size {
+                (size, None)
+            } else if has_evictions {
+                let wanted = HashSet::from([*sha]);
+                let hits = local_cell::upload::blocking(|| {
+                    self.store.lookup_local_batch(&wanted, &self.settings)
+                });
+                let &(pack, stored, own, ref remote_key) = hits.get(sha)?;
+                self.place(*sha, stored.raw_len, pack, stored, own);
+                if let Some(key) = remote_key {
+                    self.learn_remote(*sha, Remote { key: Arc::clone(key), stored });
+                }
+                (stored.raw_len, Some(Local { pack, stored, own }))
+            } else {
+                return None;
+            }
         };
-        self.here(&Digest { sha: *sha, size }).await
+        self.here_with(&Digest { sha: *sha, size }, fallback).await
     }
 
-    /// The blob `digest` from this host alone: its memory, then its disk, checked.
-    async fn here(&self, digest: &Digest) -> Option<Arc<[u8]>> {
+    /// The blob `digest` from this host alone: its memory, then its disk (`index`, or `fallback`
+    /// from a batched local pack-table scan), checked.
+    async fn here_with(&self, digest: &Digest, fallback: Option<Local>) -> Option<Arc<[u8]>> {
         if let Some(blob) = self.memory.lock().unwrap().get(&digest.sha) {
             if blob.len() as u64 == digest.size {
                 bucket_cell::buggify::probe("cas_hit_memory");
@@ -1177,20 +1236,13 @@ impl Cas {
             }
             return None;
         }
-        let local = self.index.lock().unwrap().get(&digest.sha).and_then(|entry| entry.local);
-        let local = match local {
-            Some(local) => local,
-            None if self.index_has_evictions() => {
-                let (pack, stored, own, remote_key) =
-                    self.store.lookup_local(&digest.sha, &self.settings)?;
-                self.place(digest.sha, stored.raw_len, pack, stored, own);
-                if let Some(key) = remote_key {
-                    self.learn_remote(digest.sha, Remote { key, stored });
-                }
-                Local { pack, stored, own }
-            }
-            None => return None,
-        };
+        let local = self
+            .index
+            .lock()
+            .unwrap()
+            .get(&digest.sha)
+            .and_then(|entry| entry.local)
+            .or(fallback)?;
         if local.stored.raw_len != digest.size {
             return None;
         }
@@ -1457,9 +1509,36 @@ impl Cas {
         for digest in wanted {
             let blob = match digest.intrinsic() {
                 true => Some(Arc::from(Vec::new())),
-                false => self.here(digest).await,
+                false => self.here_with(digest, None).await,
             };
             found.push(blob);
+        }
+        // If any digests missed memory and the bounded index and evictions have occurred, scan
+        // durable local pack tables in ONE batched pass off the async runtime worker (review 562
+        // #3605/#3610).
+        if self.index_has_evictions() && found.iter().any(Option::is_none) {
+            let missed: HashSet<Sha> = (0..wanted.len())
+                .filter(|at| found[*at].is_none())
+                .map(|at| wanted[at].sha)
+                .collect();
+            let hits = local_cell::upload::blocking(|| {
+                self.store.lookup_local_batch(&missed, &self.settings)
+            });
+            if !hits.is_empty() {
+                for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
+                    self.place(sha, stored.raw_len, pack, stored, own);
+                    if let Some(key) = remote_key {
+                        self.learn_remote(sha, Remote { key: Arc::clone(key), stored });
+                    }
+                }
+                for (at, digest) in wanted.iter().enumerate() {
+                    if found[at].is_none()
+                        && let Some(&(pack, stored, own, _)) = hits.get(&digest.sha)
+                    {
+                        found[at] = self.here_with(digest, Some(Local { pack, stored, own })).await;
+                    }
+                }
+            }
         }
         // The hinted peer, if one of the active same-site hosts sharing the bucket, and not this
         // one (`read_from` enforces membership and circuit breaking via `admit_peer`).
@@ -1578,31 +1657,47 @@ impl Cas {
                 self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
             }
             // If the bounded digest index has evicted entries, previously-read manifests/packs
-            // skipped by incremental refresh may hold unresolved digests: run a targeted, bounded
-            // on-demand scan for ONLY the still-missing digests (boards 15954, 15979).
+            // skipped by incremental refresh may hold unresolved digests: run a bounded, targeted
+            // on-demand scan for ONLY the still-missing digests, retrying up to
+            // `MAX_EVICTED_RETRIES` times if a newer manifest's candidate was stale/retired so an
+            // older intact copy is still discovered (boards 15954, 15979, review 562
+            // #3607/#3608/#3609).
             if discovery_err.is_none()
                 && needs_discovery(&found, &unavailable)
                 && self.index_has_evictions()
             {
-                let still_wanted: HashSet<Sha> = (0..wanted.len())
-                    .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
-                    .map(|at| wanted[at].sha)
-                    .collect();
-                let (recovered, err) = remote::lookup_evicted(self, &still_wanted).await;
-                if let Some(err) = err {
-                    discovery_err.get_or_insert(err);
+                let mut tried: HashSet<(Sha, Remote)> = HashSet::new();
+                for _ in 0..MAX_EVICTED_RETRIES {
+                    if discovery_err.is_some() || !needs_discovery(&found, &unavailable) {
+                        break;
+                    }
+                    let still_wanted: HashSet<Sha> = (0..wanted.len())
+                        .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                        .map(|at| wanted[at].sha)
+                        .collect();
+                    let (recovered, err) =
+                        remote::lookup_evicted(self, &still_wanted, &tried).await;
+                    if let Some(err) = err {
+                        discovery_err.get_or_insert(err);
+                    }
+                    for (sha, remote) in &recovered {
+                        self.learn_remote(*sha, remote.clone());
+                    }
+                    let reads: Vec<(usize, Remote)> = (0..wanted.len())
+                        .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                        .filter_map(|at| {
+                            let remote = recovered.get(&wanted[at].sha)?;
+                            (remote.stored.raw_len == wanted[at].size).then(|| (at, remote.clone()))
+                        })
+                        .collect();
+                    if reads.is_empty() {
+                        break;
+                    }
+                    for (at, remote) in &reads {
+                        tried.insert((wanted[*at].sha, remote.clone()));
+                    }
+                    self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
                 }
-                for (sha, remote) in &recovered {
-                    self.learn_remote(*sha, remote.clone());
-                }
-                let reads: Vec<(usize, Remote)> = (0..wanted.len())
-                    .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
-                    .filter_map(|at| {
-                        let remote = recovered.get(&wanted[at].sha)?;
-                        (remote.stored.raw_len == wanted[at].size).then(|| (at, remote.clone()))
-                    })
-                    .collect();
-                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
             }
         }
         found
@@ -1794,9 +1889,10 @@ impl Cas {
             let mut answers = Vec::new();
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
                 match peer::locate(self, &owner, guard.peer_gen(), chunk).await {
-                    Ok(found) => {
-                        let inc = self.mesh.transport_incarnation(&owner, guard.peer_gen());
-                        guard.mark_site_verified(inc);
+                    Ok((found, verified_inc)) => {
+                        if verified_inc.is_some() {
+                            guard.mark_site_verified(verified_inc);
+                        }
                         answers.extend(found);
                     }
                     Err(err) => {
@@ -1880,22 +1976,49 @@ impl Cas {
         wanted: &[Digest],
         confirm: bool,
     ) -> Result<Vec<Digest>, Status> {
-        let known = |index: &mut Bounded<Sha, Entry>, digest: &Digest| {
-            digest.intrinsic()
-                || index.get(&digest.sha).is_some_and(|entry| {
-                    entry.size == digest.size
-                        && match confirm {
-                            false => entry.anywhere(),
-                            true => entry.local.is_some() || entry.remote.is_some(),
-                        }
-                })
+        self.find_missing_with_remotes(wanted, confirm).await.map(|(missing, _)| missing)
+    }
+
+    /// Implementation of [`Self::find_missing`] that also returns any authoritative bucket
+    /// coordinates recovered directly during this call so [`Self::resolve_and_admit`] preserves
+    /// them even when `wanted.len() > index_entries` (review 562 #3611).
+    async fn find_missing_with_remotes(
+        &self,
+        wanted: &[Digest],
+        confirm: bool,
+    ) -> Result<(Vec<Digest>, HashMap<Sha, Remote>), Status> {
+        let mut recovered_remotes: HashMap<Sha, Remote> = HashMap::new();
+        let known = |index: &mut Bounded<Sha, Entry>,
+                     recovered: &mut HashMap<Sha, Remote>,
+                     digest: &Digest| {
+            if digest.intrinsic() {
+                return true;
+            }
+            let Some(entry) = index.get(&digest.sha) else {
+                return false;
+            };
+            if entry.size != digest.size {
+                return false;
+            }
+            if let Some(remote) = &entry.remote {
+                recovered.entry(digest.sha).or_insert_with(|| remote.clone());
+            }
+            match confirm {
+                false => entry.anywhere(),
+                true => entry.local.is_some() || entry.remote.is_some(),
+            }
         };
-        if !wanted.iter().all(|digest| known(&mut self.index.lock().unwrap(), digest)) {
+        if !wanted
+            .iter()
+            .all(|digest| known(&mut self.index.lock().unwrap(), &mut recovered_remotes, digest))
+        {
             self.indexed().await;
         }
         let unknown: Vec<usize> = {
             let mut index = self.index.lock().unwrap();
-            (0..wanted.len()).filter(|at| !known(&mut index, &wanted[*at])).collect()
+            (0..wanted.len())
+                .filter(|at| !known(&mut index, &mut recovered_remotes, &wanted[*at]))
+                .collect()
         };
         let located = self.locate(unknown.iter().map(|at| wanted[*at].sha).collect()).await;
         let mut missing: Vec<usize> = Vec::new();
@@ -1942,17 +2065,22 @@ impl Cas {
                 let digest = Digest { sha: *sha, size: wanted[ats[0]].size };
                 reading.push(async move {
                     let read = remote::read(self, &digest, &remote).await;
-                    matches!(read, Ok(Some(_))).then_some(digest.sha)
+                    matches!(read, Ok(Some(_))).then_some((digest.sha, remote))
                 });
             }
-            let read: HashSet<Sha> = futures::stream::iter(reading)
+            let read_map: HashMap<Sha, Remote> = futures::stream::iter(reading)
                 .buffer_unordered(HINTS_AT_ONCE)
                 .filter_map(|read| async move { read })
                 .collect()
                 .await;
+            for (sha, remote) in &read_map {
+                recovered_remotes.insert(*sha, remote.clone());
+            }
             let held_alone: Vec<(Sha, Vec<Arc<str>>)> = checks
                 .iter()
-                .filter(|(sha, (_, holders, _))| !read.contains(*sha) && !holders.is_empty())
+                .filter(|(sha, (_, holders, _))| {
+                    !read_map.contains_key(*sha) && !holders.is_empty()
+                })
                 .map(|(sha, (_, holders, _))| (*sha, holders.clone()))
                 .collect();
             let confirmed = match held_alone.is_empty() {
@@ -1960,7 +2088,7 @@ impl Cas {
                 false => self.confirm_held(&held_alone).await,
             };
             for (sha, (_, _, ats)) in checks {
-                if !read.contains(&sha) && !confirmed.contains(&sha) {
+                if !read_map.contains_key(&sha) && !confirmed.contains(&sha) {
                     missing.extend(ats);
                 }
             }
@@ -1971,41 +2099,53 @@ impl Cas {
             let mut refresh_err = self.refresher.refresh_manifests().await.err();
             {
                 let mut index = self.index.lock().unwrap();
-                missing.retain(|digest| !known(&mut index, digest));
+                missing.retain(|digest| !known(&mut index, &mut recovered_remotes, digest));
             }
             // Match `get()`: discover packs uploaded after `flush_ms` before their host writes a
             // periodic index manifest when a peer is unreachable or crashed (board 16031).
             if !missing.is_empty() && refresh_err.is_none() {
                 refresh_err = self.refresher.refresh_packs().await.err();
                 let mut index = self.index.lock().unwrap();
-                missing.retain(|digest| !known(&mut index, digest));
+                missing.retain(|digest| !known(&mut index, &mut recovered_remotes, digest));
             }
-            // If the bounded digest index has evicted entries, check live local pack tables first
-            // and then run a targeted on-demand bucket scan for only the remaining digests so
-            // evicted coordinates remain discoverable even when `missing.len() > index_entries`
-            // (boards 15954, 15979).
+            // If the bounded digest index has evicted entries, scan durable local pack tables in
+            // ONE batched pass off the worker thread, then run a bounded targeted bucket scan for
+            // only the remaining digests so evicted coordinates remain discoverable even when
+            // `missing.len() > index_entries` (boards 15954, 15979, review 562 #3605/#3610/#3611).
             if !missing.is_empty() && self.index_has_evictions() {
-                missing.retain(|digest| {
-                    let Some((pack, stored, own, remote_key)) =
-                        self.store.lookup_local(&digest.sha, &self.settings)
-                    else {
-                        return true;
-                    };
-                    if stored.raw_len != digest.size {
-                        return true;
-                    }
-                    self.place(digest.sha, stored.raw_len, pack, stored, own);
-                    if let Some(key) = remote_key {
-                        self.learn_remote(digest.sha, Remote { key, stored });
-                    }
-                    false
+                let missed: HashSet<Sha> = missing.iter().map(|d| d.sha).collect();
+                let hits = local_cell::upload::blocking(|| {
+                    self.store.lookup_local_batch(&missed, &self.settings)
                 });
+                if !hits.is_empty() {
+                    missing.retain(|digest| {
+                        let Some(&(pack, stored, own, ref remote_key)) = hits.get(&digest.sha)
+                        else {
+                            return true;
+                        };
+                        if stored.raw_len != digest.size {
+                            return true;
+                        }
+                        self.place(digest.sha, stored.raw_len, pack, stored, own);
+                        if let Some(key) = remote_key {
+                            let remote = Remote { key: Arc::clone(key), stored };
+                            if !self.is_retired(&digest.sha, &remote) {
+                                self.learn_remote(digest.sha, remote.clone());
+                                recovered_remotes.insert(digest.sha, remote);
+                            }
+                        }
+                        false
+                    });
+                }
             }
             if !missing.is_empty() && refresh_err.is_none() && self.index_has_evictions() {
                 let still_wanted: HashSet<Sha> = missing.iter().map(|d| d.sha).collect();
-                let (recovered, err) = remote::lookup_evicted(self, &still_wanted).await;
+                let empty_exclude = HashSet::new();
+                let (recovered, err) =
+                    remote::lookup_evicted(self, &still_wanted, &empty_exclude).await;
                 for (sha, remote) in &recovered {
                     self.learn_remote(*sha, remote.clone());
+                    recovered_remotes.insert(*sha, remote.clone());
                 }
                 missing.retain(|digest| {
                     !recovered
@@ -2022,7 +2162,7 @@ impl Cas {
                 return Err(Status::unavailable(format!("the bucket: {why}")));
             }
         }
-        Ok(missing)
+        Ok((missing, recovered_remotes))
     }
 
     /// Of `held`, blobs and the peers said to hold them, those one of them says it holds now, as
@@ -2046,7 +2186,10 @@ impl Cas {
             }
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
                 match peer::locate(self, &holder, guard.peer_gen(), chunk).await {
-                    Ok(answers) => {
+                    Ok((answers, verified_inc)) => {
+                        if verified_inc.is_some() {
+                            guard.mark_site_verified(verified_inc);
+                        }
                         // Answers of blobs asked alone (`peer::locate`).
                         for (sha, location) in answers {
                             let holds = location.data.is_some()
@@ -2072,15 +2215,17 @@ impl Cas {
     }
 
     /// Resolves `outputs` and registers the resulting [`ActionResult`] in [`Uploads`] atomically
-    /// under `index` -> `progress` lock order so any subsequent [`Cas::retire`] directly strips
-    /// matching output locations without replay logs or overflow (board 15996, review 554
-    /// #3575/#3578). FAILED_PRECONDITION if an output is found nowhere.
+    /// under `index` -> `retired` -> `progress` lock order so any subsequent [`Cas::retire`]
+    /// directly strips matching output locations without replay logs or overflow, while preserving
+    /// coordinates recovered directly during `find_missing_with_remotes` even when
+    /// `outputs.len() > index_entries` (board 15996, review 554 #3575/#3578, review 562
+    /// #3607/#3611). FAILED_PRECONDITION if an output is found nowhere.
     async fn resolve_and_admit(
         &self,
         outputs: &[Digest],
         result: Vec<u8>,
     ) -> Result<(upload::PublishAdmission<'_>, Arc<ActionResult>), Status> {
-        let missing = self.find_missing(outputs, true).await?;
+        let (missing, recovered) = self.find_missing_with_remotes(outputs, true).await?;
         if let Some(first) = missing.first() {
             return Err(Status::failed_precondition(format!(
                 "{} of its outputs found nowhere, {} among them: put them first",
@@ -2090,37 +2235,56 @@ impl Cas {
         }
         let unplaced: Vec<Output> = outputs
             .iter()
-            .map(|digest| Output { sha: digest.sha, size: digest.size, at: None })
+            .map(|digest| {
+                let at = recovered
+                    .get(&digest.sha)
+                    .filter(|remote| remote.stored.raw_len == digest.size)
+                    .map(|remote| (Arc::clone(&remote.key), remote.stored));
+                Output { sha: digest.sha, size: digest.size, at }
+            })
             .collect();
         let index = self.index.lock().unwrap();
-        let resolved = Self::outputs_known_in(&index, &unplaced);
+        let retired = self.retired.lock().unwrap();
+        let resolved = Self::outputs_known_in(&index, &retired, &unplaced);
         let kept = Arc::new(ActionResult { result, outputs: resolved });
-        // Hold `index` across `admit_resolved` (strict `index` -> `progress` lock order) so no
-        // retirement can slip between reading `index` and indexing the admission in `Uploads`.
+        // Hold `index` and `retired` across `admit_resolved` (strict
+        // `index` -> `retired` -> `progress` lock order) so no retirement can slip between reading
+        // `index`/`retired` and indexing the admission in `Uploads`.
         let admission = self.uploads.admit_resolved(Arc::clone(&kept));
+        drop(retired);
         drop(index);
         Ok((admission, kept))
     }
 
     /// `outputs`, each with where in the bucket it is, as the bucket says: where this host's index
     /// says now, of the output's length (review 509 finding 3225); or, the index saying nowhere,
-    /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221).
+    /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221,
+    /// review 562 #3607).
     fn outputs_known(&self, outputs: &[Output]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
-        Self::outputs_known_in(&index, outputs)
+        let retired = self.retired.lock().unwrap();
+        Self::outputs_known_in(&index, &retired, outputs)
     }
 
-    fn outputs_known_in(index: &Bounded<Sha, Entry>, outputs: &[Output]) -> Vec<Output> {
+    fn outputs_known_in(
+        index: &Bounded<Sha, Entry>,
+        retired: &Bounded<(Sha, Remote), ()>,
+        outputs: &[Output],
+    ) -> Vec<Output> {
         let at = |output: &Output| {
             let entry = index.peek(&output.sha);
             let remote = entry.and_then(|entry| entry.remote.as_ref());
-            if let Some(remote) = remote.filter(|remote| remote.stored.raw_len == output.size) {
+            if let Some(remote) = remote
+                .filter(|remote| remote.stored.raw_len == output.size)
+                .filter(|remote| retired.peek(&(output.sha, (*remote).clone())).is_none())
+            {
                 return Some((Arc::clone(&remote.key), remote.stored));
             }
             let (key, stored) = output.at.as_ref()?;
             let said = Remote { key: Arc::clone(key), stored: *stored };
-            let retired = entry.is_some_and(|entry| entry.retired.as_ref() == Some(&said));
-            (stored.raw_len == output.size && !retired).then_some((said.key, said.stored))
+            let is_retired = entry.is_some_and(|entry| entry.retired.as_ref() == Some(&said))
+                || retired.peek(&(output.sha, said.clone())).is_some();
+            (stored.raw_len == output.size && !is_retired).then_some((said.key, said.stored))
         };
         outputs
             .iter()
