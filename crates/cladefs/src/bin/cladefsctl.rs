@@ -25,7 +25,7 @@
 //! cladefsctl drop TENANT/CELL
 //! cladefsctl resize TENANT/CELL CAPACITY
 //! cladefsctl public TENANT/CELL
-//! cladefsctl stat TENANT/CELL
+//! cladefsctl stat [--json] TENANT/CELL
 //! cladefsctl stats [--json] [--wait SECONDS] [--leave-out histograms|guests|vms]...
 //! cladefsctl cells [--json]
 //! cladefsctl counters [--json]
@@ -501,7 +501,7 @@ mod cli {
          cladefsctl delete TENANT/CELL | cladefsctl drop TENANT/CELL | \
          cladefsctl resize TENANT/CELL CAPACITY | \
          cladefsctl public TENANT/CELL | \
-         cladefsctl stat TENANT/CELL | \
+         cladefsctl stat [--json] TENANT/CELL | \
          cladefsctl stats [--json] [--wait SECONDS] [--leave-out histograms|guests|vms]... | \
          cladefsctl cells [--json] | cladefsctl counters [--json] | \
          cladefsctl disks [--json] | \
@@ -646,8 +646,10 @@ mod cli {
         Public {
             target: cladefs::CellId,
         },
+        /// cladefs: what a cell is and holds, as JSON if `json` (`cells --json`'s `stat`).
         Stat {
             target: cladefs::CellId,
+            json: bool,
         },
         /// cladefs: the stats of the daemon, its VM processes and their guests, as JSON if `json`
         /// (TASK-111.4), the VM processes' answers waited for `wait` at most, the daemon's default
@@ -1127,7 +1129,8 @@ mod cli {
                     Self::Resize { target: target(cell)?, capacity: capacity(size)? }
                 }
                 ["public", cell] => Self::Public { target: target(cell)? },
-                ["stat", cell] => Self::Stat { target: target(cell)? },
+                ["stat", cell] => Self::Stat { target: target(cell)?, json: false },
+                ["stat", "--json", cell] => Self::Stat { target: target(cell)?, json: true },
                 ["stats", ref rest @ ..] => stats(rest)?,
                 ["cells"] => Self::Cells { json: false },
                 ["cells", "--json"] => Self::Cells { json: true },
@@ -1470,10 +1473,14 @@ mod cli {
                     let request = MakePublicRequest { tenant: cell.tenant, cell: cell.id };
                     call!(format!("making cell {cell} public"), make_public, request);
                 }
-                Self::Stat { target } => {
+                Self::Stat { target, json } => {
                     let cell = target;
                     let request = StatCellRequest { tenant: cell.tenant, cell: cell.id };
                     let stat = call!(format!("asking what cell {cell} holds"), stat_cell, request);
+                    if json {
+                        print_value(&stat_json(&stat), true)?;
+                        return Ok(());
+                    }
                     let cell = cladefs::CellId { tenant: stat.tenant, id: stat.cell };
                     let whose = |own, inherited| cladefs::Whose { own, inherited };
                     print!(
