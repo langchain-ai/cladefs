@@ -335,6 +335,381 @@ needs!(fast_wal_reclaims_needs_tombstones, wal_rolled_tombstones, Profile::FAST_
 // write that stages many commits before one waits, which `write_round` needs to make).
 needs!(fast_wal_degraded_writers_needs_contiguous_batches, wal_contiguous, FAST_ZOMBIES);
 // `wal_sweep_tombstones` (SweepDeletesFence) is `fast_wal::tests::sweeps_need_tombstones`'s in
-// local_cell::sim: its case needs a retried create in flight across a whole take and its sweep, which
-// no seed of 5,000 of `fast_wal_zombies()` reached. A held append, a BUGGIFY's, may reach it here.
-needs!(fast_wal_sweeps_needs_tombstones, wal_sweep_tombstones, FAST_ZOMBIES);
+// local_cell::sim: its case tests per-cell `sweep_superseded`, so run it on per-cell v1 WAL.
+const FAST_ZOMBIES_PER_CELL: Profile = Profile { fast_wal_per_cell: true, ..FAST_ZOMBIES };
+needs!(fast_wal_sweeps_needs_tombstones, wal_sweep_tombstones, FAST_ZOMBIES_PER_CELL);
+
+/// Opens `cell` on the current simulated host while the cold bucket is reachable, THEN pauses
+/// `cold_faults` so all `writes` commits stay strictly in-flight in the fast WAL (never uploaded
+/// to the cold bucket), and finally restores `cold_faults` to `Odds::NONE`.
+async fn write_while_cold_paused(
+    cell: u64,
+    round: u64,
+    writes: u64,
+    cold_faults: Arc<Seeded>,
+    told: Arc<crate::Told>,
+) {
+    let guest = crate::guest().await;
+    guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+    let first = guest.next_sequence().await.unwrap();
+    cold_faults.set(Odds {
+        fail_before: 1.0,
+        fail_after: 0.0,
+        out_of_reach: 0.0,
+        out_for: Duration::ZERO,
+    });
+    for sequence in first..first + writes {
+        let block = crate::block_of(round, sequence);
+        let extent = cladefs::ExtentId { cell, sequence };
+        guest.write(extent, 0, &block).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        told.uploaded.lock().unwrap().insert(sequence, block);
+    }
+    guest.close();
+    cold_faults.set(Odds::NONE);
+}
+
+/// Review 624 `#3946`: exercises a live in-flight `storage v4 -> v5` ratchet upgrade across
+/// multiple hosts with unuploaded v4 per-cell fast WAL commits, host crash + cross-zone takeover
+/// recovery onto v5 host-shared streams, and subsequent v5 shared commits surviving another crash.
+#[madsim::test]
+async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
+    use bucket_cell::layout::CellId;
+    use formats::{Gates, Ratchet};
+
+    // Start a cold bucket ratcheted at storage v4 (per-cell v1 fast WAL).
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let seeded = Arc::new(Seeded::new(objects.clone(), madsim::rand::random(), Odds::NONE));
+    madsim::task::spawn(seeded.clone().schedule(Duration::from_micros(200)));
+    let backend = bucket_cell::faults::SeededBackend(seeded.clone());
+    let ratchet = Arc::new(
+        Ratchet::from_gates(Gates {
+            storage: 4,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        })
+        .unwrap(),
+    );
+    let cold_inner = bucket_cell::object_bucket::ObjectBucket::new(Arc::new(backend), "")
+        .with_ratchet(ratchet.clone());
+    let bucket = Arc::new(cold_inner.unrouted());
+    let v4_gates = Gates { storage: 4, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::gates::spread(v4_gates, &*bucket).await.unwrap();
+
+    let fast = crate::fast_buckets();
+    for f in &fast.faults {
+        f.set(Odds::NONE);
+    }
+    let (nodes, _roots) = crate::hosts_keeping(3, &bucket, crate::Kept::NONE, Some(fast.clone()));
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let manager = crate::manager();
+    let told = Arc::new(crate::Told::default());
+    let handle = madsim::runtime::Handle::current();
+
+    // Create and write on host 2 (even -> inline 4 KiB commits in fast WAL) while storage == 4:
+    // MUST use per-cell v1 WAL (`shared == None`).
+    let cell = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
+    let cid = CellId { tenant: 0, id: cell };
+    let node1 = handle.get_node(nodes[1].id()).unwrap();
+    node1.spawn(write_while_cold_paused(cell, 0, 4, seeded.clone(), told.clone())).await.unwrap();
+    let head_v4 = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    assert!(
+        head_v4
+            .fast_wal
+            .as_ref()
+            .and_then(|fw| fw.active.as_ref())
+            .and_then(|a| a.shared)
+            .is_none(),
+        "storage=4 must keep cell on per-cell v1 fast WAL"
+    );
+
+    // Ratchet the live bucket from storage v4 -> v5 while v4 commits are in flight, then kill
+    // host 2 and lose its disk before host 1 takes over!
+    let next_gates = Gates { storage: 5, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::gates::ratchet(&*bucket, Some(5), None).await.unwrap();
+    ratchet.advance(next_gates).unwrap();
+    host_fs::lose(nodes[1].id());
+    node_local::kill(nodes[1].id()).await;
+
+    // Host 1 takes over: MUST recover all v4 per-cell commits AND activate on a v5 shared stream!
+    manager
+        .spawn(async move { crate::try_take(1, cell, crate::token_of(1)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let head_v5 = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    assert!(
+        head_v5
+            .fast_wal
+            .as_ref()
+            .and_then(|fw| fw.active.as_ref())
+            .and_then(|a| a.shared)
+            .is_some(),
+        "post-ratchet takeover at storage=5 must activate on host-shared v5 fast WAL"
+    );
+
+    // Restart host 2 (even -> inline 4 KiB commits) to take over on v5, write more commits under
+    // v5 shared fast WAL with cold bucket paused, kill host 2, take over on host 3, and verify
+    // EVERY v4 + v5 commit reads back intact!
+    crate::restart_host(nodes[1].id()).await;
+    manager
+        .spawn(async move { crate::try_take(2, cell, crate::token_of(2)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let node1_v5 = handle.get_node(nodes[1].id()).unwrap();
+    node1_v5
+        .spawn(write_while_cold_paused(cell, 1, 4, seeded.clone(), told.clone()))
+        .await
+        .unwrap();
+    host_fs::lose(nodes[1].id());
+    node_local::kill(nodes[1].id()).await;
+
+    manager
+        .spawn(async move { crate::try_take(3, cell, crate::token_of(3)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let node2 = handle.get_node(nodes[2].id()).unwrap();
+    let expected = told.uploaded.lock().unwrap().clone();
+    let lost = node2
+        .spawn(crate::lost_in(cell, cell, expected, std::collections::BTreeMap::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lost.is_empty(), "v4->v5 live upgrade lost durable blocks: {lost:?}");
+}
+
+struct ResetRulesOnDrop;
+impl Drop for ResetRulesOnDrop {
+    fn drop(&mut self) {
+        bucket_cell::set_rules(bucket_cell::Rules::ALL);
+    }
+}
+
+/// Board 16171: turning off `wal_shared_reclaim_all_cells` lets a rolled shared segment be
+/// reclaimed as soon as cell A acks, wiping cell B's unacknowledged commits and losing data on
+/// host crash + takeover.
+#[madsim::test]
+async fn shared_fast_wal_reclaim_needs_all_cells_acked() {
+    let _reset = ResetRulesOnDrop;
+    bucket_cell::set_rules(bucket_cell::Rules {
+        wal_shared_reclaim_all_cells: false,
+        ..bucket_cell::Rules::ALL
+    });
+    // Use clean fault-free stores (no random BUGGIFY fast-bucket hiccups urging cell B's cold
+    // uploader prematurely) so the test deterministically isolates `wal_shared_reclaim_all_cells`.
+    let cold_objs = Arc::new(object_store::memory::InMemory::new());
+    let cold_seeded = Arc::new(Seeded::new(cold_objs, madsim::rand::random(), Odds::NONE));
+    madsim::task::spawn(cold_seeded.clone().schedule(Duration::from_micros(200)));
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(bucket_cell::faults::SeededBackend(cold_seeded)),
+            "",
+        )
+        .unrouted(),
+    );
+    let fast = crate::fast_buckets();
+    for f in &fast.faults {
+        f.set(Odds::NONE);
+    }
+    let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let manager = crate::manager();
+    let handle = madsim::runtime::Handle::current();
+
+    // Use host 2 (even -> 4 KiB commits stay inline in fast WAL even when cold bucket is paused).
+    let cell_a = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
+    let cell_b = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
+    let told_a = Arc::new(crate::Told::default());
+    let told_b = Arc::new(crate::Told::default());
+
+    let node1 = handle.get_node(nodes[1].id()).unwrap();
+    let tb = told_b.clone();
+    let ta = told_a.clone();
+    // Write 2 commits on cell B and 4 commits on cell A without closing `gb` (so cell B's cold
+    // uploader stays idle until its periodic interval), putting BOTH cells into seg 0 and rolling
+    // seg 0 (`FAST_APPENDS = 3`) onto seg 1.
+    let keep_guests = node1
+        .spawn(async move {
+            let ga = crate::guest().await;
+            ga.open_cell(cladefs::CellId { tenant: 0, id: cell_a }).await.unwrap();
+            let gb = crate::guest().await;
+            gb.open_cell(cladefs::CellId { tenant: 0, id: cell_b }).await.unwrap();
+            // Let any initial reopen-driven stream rotation & reactivation settle before writing
+            // so both cells start cleanly on the same active stream with idle cold uploaders.
+            madsim::time::sleep(Duration::from_millis(50)).await;
+            let first_a = ga.next_sequence().await.unwrap();
+            let first_b = gb.next_sequence().await.unwrap();
+            for sequence in first_b..first_b + 2 {
+                let block = crate::block_of(0, sequence);
+                gb.write(cladefs::ExtentId { cell: cell_b, sequence }, 0, &block).await.unwrap();
+                gb.commit(cladefs::Commit::Uploaded).await.unwrap();
+                tb.uploaded.lock().unwrap().insert(sequence, block);
+            }
+            for sequence in first_a..first_a + 4 {
+                let block = crate::block_of(0, sequence);
+                ga.write(cladefs::ExtentId { cell: cell_a, sequence }, 0, &block).await.unwrap();
+                ga.commit(cladefs::Commit::Uploaded).await.unwrap();
+                ta.uploaded.lock().unwrap().insert(sequence, block);
+            }
+            // Keep BOTH `ga` and `gb` open across `sync_cell(cell_a)` so `sync_cell` flushes the
+            // already-open cell A in place instead of reopening it and rotating the shared stream.
+            (ga, gb)
+        })
+        .await
+        .unwrap();
+    // Sync ONLY cell A to cold -> with `wal_shared_reclaim_all_cells = false`, seg 0 is reclaimed
+    // immediately after cell A acks while cell B's commits are still only in seg 0!
+    manager
+        .spawn(async move {
+            let mut two = crate::connect(2).await;
+            two.sync_cell(cladefs::cladefsd::control::proto::SyncCellRequest {
+                tenant: 0,
+                cell: cell_a,
+            })
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    madsim::time::sleep(Duration::from_millis(25)).await;
+
+    // Kill host 2 (losing disk) before cell B's periodic cold upload runs, then take over cell B
+    // on host 1: MUST observe lost blocks (proving `wal_shared_reclaim_all_cells` is needed)!
+    host_fs::lose(nodes[1].id());
+    node_local::kill(nodes[1].id()).await;
+    drop(keep_guests);
+    manager
+        .spawn(async move { crate::try_take(1, cell_b, crate::token_of(1)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let node0 = handle.get_node(nodes[0].id()).unwrap();
+    let expected_b = told_b.uploaded.lock().unwrap().clone();
+    let lost = node0
+        .spawn(crate::lost_in(cell_b, cell_b, expected_b, std::collections::BTreeMap::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !lost.is_empty(),
+        "turning off wal_shared_reclaim_all_cells must lose cell B's unacked commits when seg 0 reclaims on cell A's ack"
+    );
+}
+
+/// Board 16171: turning off `wal_shared_degrade_on_fence` lets surviving cell B keep appending to
+/// stream 2 after cell A's takeover fences stream 1 without updating cell B's cold head first,
+/// losing cell B's stream-2 commits on crash + takeover.
+#[madsim::test]
+async fn shared_fast_wal_fence_needs_degrade_before_new_stream() {
+    let _reset = ResetRulesOnDrop;
+    bucket_cell::set_rules(bucket_cell::Rules {
+        wal_shared_degrade_on_fence: false,
+        ..bucket_cell::Rules::ALL
+    });
+    let (bucket, faults) = crate::world();
+    let fast = crate::fast_buckets();
+    for f in &fast.faults {
+        f.set(Odds::NONE);
+    }
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let manager = crate::manager();
+    let handle = madsim::runtime::Handle::current();
+
+    // Use host 2 (even -> 4 KiB commits stay inline in fast WAL even when cold bucket is paused).
+    let cell_a = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
+    let cell_b = manager.spawn(crate::make_fast_wal_cell(2)).await.unwrap();
+    let told_a = Arc::new(crate::Told::default());
+    let told_b = Arc::new(crate::Told::default());
+
+    let node1 = handle.get_node(nodes[1].id()).unwrap();
+    // Write 1 commit each on cell A and cell B (both stay in seg 0) and keep `gb` open so cell B
+    // stays registered on host 2 when host 1 takes over cell A and fences seg 0!
+    let keep_gb = node1
+        .spawn({
+            let ta = told_a.clone();
+            let tb = told_b.clone();
+            async move {
+                let ga = crate::guest().await;
+                ga.open_cell(cladefs::CellId { tenant: 0, id: cell_a }).await.unwrap();
+                let gb = crate::guest().await;
+                gb.open_cell(cladefs::CellId { tenant: 0, id: cell_b }).await.unwrap();
+                let seq_a = ga.next_sequence().await.unwrap();
+                let blk_a = crate::block_of(0, seq_a);
+                ga.write(cladefs::ExtentId { cell: cell_a, sequence: seq_a }, 0, &blk_a)
+                    .await
+                    .unwrap();
+                ga.commit(cladefs::Commit::Uploaded).await.unwrap();
+                ta.uploaded.lock().unwrap().insert(seq_a, blk_a);
+                let seq_b = gb.next_sequence().await.unwrap();
+                let blk_b = crate::block_of(0, seq_b);
+                gb.write(cladefs::ExtentId { cell: cell_b, sequence: seq_b }, 0, &blk_b)
+                    .await
+                    .unwrap();
+                gb.commit(cladefs::Commit::Uploaded).await.unwrap();
+                tb.uploaded.lock().unwrap().insert(seq_b, blk_b);
+                ga.close();
+                gb
+            }
+        })
+        .await
+        .unwrap();
+
+    // Take over cell A on host 1 -> fences host 2's stream 1!
+    manager
+        .spawn(async move { crate::try_take(1, cell_a, crate::token_of(1)).await })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Pause cold bucket and write 3 more commits on cell B via the open handle `keep_gb`:
+    // with `wal_shared_degrade_on_fence = false`, host 2 rotates to stream 2 and appends cell B's
+    // new commits there while cell B's cold head still points to stream 1!
+    let f_pause = faults.clone();
+    let tb2 = told_b.clone();
+    node1
+        .spawn(async move {
+            let first = keep_gb.next_sequence().await.unwrap();
+            f_pause.set(Odds {
+                fail_before: 1.0,
+                fail_after: 0.0,
+                out_of_reach: 0.0,
+                out_for: Duration::ZERO,
+            });
+            for sequence in first..first + 3 {
+                let block = crate::block_of(1, sequence);
+                let extent = cladefs::ExtentId { cell: cell_b, sequence };
+                keep_gb.write(extent, 0, &block).await.unwrap();
+                keep_gb.commit(cladefs::Commit::Uploaded).await.unwrap();
+                tb2.uploaded.lock().unwrap().insert(sequence, block);
+            }
+            keep_gb
+        })
+        .await
+        .unwrap();
+
+    // Kill host 2 (losing disk) while cold bucket is still paused, then heal cold bucket and take
+    // over cell B on host 1: host 1 reads stream 1 and misses the stream-2 commits, proving
+    // `wal_shared_degrade_on_fence` is needed!
+    host_fs::lose(nodes[1].id());
+    node_local::kill(nodes[1].id()).await;
+    faults.set(Odds::NONE);
+    manager
+        .spawn(async move { crate::try_take(1, cell_b, crate::token_of(2)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let node0 = handle.get_node(nodes[0].id()).unwrap();
+    let expected_b = told_b.uploaded.lock().unwrap().clone();
+    let lost = node0
+        .spawn(crate::lost_in(cell_b, cell_b, expected_b, std::collections::BTreeMap::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !lost.is_empty(),
+        "turning off wal_shared_degrade_on_fence must lose stream-2 commits whose cold head still names stream 1"
+    );
+}

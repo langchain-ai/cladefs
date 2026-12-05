@@ -813,7 +813,109 @@ impl Collector {
                 }
             }
         }
+        // Sweep orphaned host-shared fast WAL streams (`hosts/<incarnation>/wal/<stream>/<seg>`,
+        // board 16165, review 624 #3940): delete any stream that no live cell's cold head names
+        // as active, after verifying no object in the stream changed since listing.
+        if unlisted.is_none() && !halted(refused_in_a_row) {
+            match self.sweep_shared_fast_wal(cold, fast, &mut halted, &mut refused_in_a_row).await {
+                Ok((deleted, deleted_bytes)) => {
+                    report.deleted += deleted;
+                    report.deleted_bytes += deleted_bytes;
+                }
+                Err(err) => {
+                    if matches!(err, Error::Refused(_)) {
+                        refused_in_a_row += 1;
+                    }
+                    failed_count += 1;
+                    let _ = failed.get_or_insert(err);
+                }
+            }
+        }
         Ok(FastSweepOutcome { report, refused_in_a_row, failed_count, failed, unlisted })
+    }
+
+    /// Sweeps orphaned `hosts/<incarnation>/wal/<stream_epoch>/<segment>` objects in `fast` whose
+    /// `(host_incarnation, stream_epoch)` is no longer referenced by any live cell's cold head in
+    /// `cold` (board 16165, review 624 #3940). Lists `hosts/` FIRST, scans all cold heads SECOND
+    /// (failing closed if any cold head cannot be read), and re-HEADs each candidate object THIRD
+    /// to ensure its version and size did not change concurrently before deleting.
+    #[cfg(feature = "full")]
+    async fn sweep_shared_fast_wal<B: Bucket, F: Bucket>(
+        &self,
+        cold: &B,
+        fast: &F,
+        halted: &mut impl FnMut(usize) -> bool,
+        refused_in_a_row: &mut usize,
+    ) -> Result<(usize, u64), Error> {
+        let listed = bucket::list(fast, layout::SHARED_WAL_HOSTS_PREFIX).await?;
+        let mut by_stream: BTreeMap<(u64, u64), Vec<Meta>> = BTreeMap::new();
+        for meta in listed {
+            if let Kind::SharedWal { host_incarnation, stream_epoch, .. } = layout::kind(&meta.key)
+            {
+                by_stream.entry((host_incarnation, stream_epoch)).or_default().push(meta);
+            }
+        }
+        if by_stream.is_empty() {
+            return Ok((0, 0));
+        }
+
+        // Scan every cell in `cold` to collect every `(host_incarnation, stream_epoch)` still
+        // referenced by a live cell's cold head. Any error aborts the shared WAL sweep (fail
+        // closed so partial cold visibility can never delete a live stream).
+        let mut active_streams: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut cold_cells = std::pin::pin!(crate::cell::listed(cold));
+        while let Some(cell) = cold_cells.next().await {
+            if halted(*refused_in_a_row) {
+                return Ok((0, 0));
+            }
+            let cell = cell?;
+            if let Some(head) = crate::head::get(cold, cell).await?
+                && !head.deleted()
+                && let Some(shared) =
+                    head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
+            {
+                active_streams.insert((shared.host_incarnation, shared.stream_epoch));
+            }
+        }
+
+        let mut total_deleted = 0usize;
+        let mut total_bytes = 0u64;
+        for (stream, metas) in by_stream {
+            if halted(*refused_in_a_row) {
+                break;
+            }
+            if active_streams.contains(&stream) {
+                continue;
+            }
+            // Re-HEAD every candidate in this stream after scanning `cold`: if any object's
+            // version or size changed, skip this stream on this pass.
+            let mut unchanged = Vec::with_capacity(metas.len());
+            let mut mutated = false;
+            for meta in metas {
+                match bucket::head(fast, &meta.key).await? {
+                    Some(now) if now.version == meta.version && now.size == meta.size => {
+                        unchanged.push(meta);
+                    }
+                    Some(_) => {
+                        mutated = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if mutated || unchanged.is_empty() {
+                continue;
+            }
+            let (deleted, bytes, within_budget) =
+                self.delete_listed_wal_in(fast, &unchanged).await?;
+            *refused_in_a_row = 0;
+            total_deleted += deleted;
+            total_bytes += bytes;
+            if !within_budget {
+                break;
+            }
+        }
+        Ok((total_deleted, total_bytes))
     }
 
     /// Streams read-only previews of `<cell>wal/` objects in `fast` that
@@ -2620,6 +2722,7 @@ impl Pass {
                 | Kind::Buckets
                 | Kind::Kek { .. }
                 | Kind::Wal { .. }
+                | Kind::SharedWal { .. }
                 | Kind::Unknown => Fate::Stays,
                 Kind::Evidence { .. } => goes(evidence.contains(key)),
             };
@@ -6636,6 +6739,81 @@ mod tests {
                 .unwrap();
             assert_eq!(dry_hold.fast_wal.len(), 1, "hold-only prefix dry run must list fast WAL");
             assert_eq!(dry_hold.fast_wal[0].1.key, hold_wal);
+        });
+    }
+
+    /// Board 16165 / review 624 `#3940`: `sweep_fast_bucket` deletes orphaned
+    /// `hosts/<incarnation>/wal/<stream>/<seg>` objects whose `(incarnation, stream)` is no longer
+    /// named by any live cell's cold head, while keeping segments of any still-referenced stream.
+    #[cfg(feature = "full")]
+    #[test]
+    fn fast_bucket_sweep_deletes_orphaned_shared_wal_streams_and_keeps_live_ones() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast_raw = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let fast = Arc::new(crate::any_bucket::AnyBucket::new(fast_raw.clone()));
+
+            // Live cell pointing at incarnation 2, stream 1.
+            let live_cell = test_cell(161650);
+            crate::lifecycle::create(&*cold, live_cell, 1).await.unwrap();
+            let writer = crate::Writer::open(cold.clone(), live_cell, 10, 1).await.unwrap();
+            writer
+                .activate_fast_wal(Some(layout::FastWal {
+                    fsync: layout::Fsync::FastWal,
+                    active: Some(layout::ActiveWal {
+                        epoch: writer.epoch(),
+                        bucket: "fast://zone0".into(),
+                        shared: Some(layout::SharedWal {
+                            host_incarnation: 2,
+                            stream_epoch: 1,
+                            start_seg: 0,
+                        }),
+                    }),
+                }))
+                .await
+                .unwrap();
+
+            let old_seg0 = layout::shared_wal(1, 1, 0);
+            let old_seg1 = layout::shared_wal(1, 1, 1);
+            let live_seg0 = layout::shared_wal(2, 1, 0);
+            bucket::create(&*fast_raw, &old_seg0, vec![0xAA; 128]).await.unwrap();
+            bucket::create(&*fast_raw, &old_seg1, vec![0xBB; 24]).await.unwrap();
+            bucket::create(&*fast_raw, &live_seg0, vec![0xCC; 256]).await.unwrap();
+
+            // Without `exclusive_fast_buckets`, nothing is deleted.
+            let r0 = Collector::new()
+                .fast_buckets(vec![("fast://zone0".into(), fast.clone())])
+                .collect(&*cold, 1)
+                .await
+                .unwrap();
+            assert_eq!(r0.deleted, 0);
+            assert!(bucket::head(&*fast_raw, &old_seg0).await.unwrap().is_some());
+
+            // With `exclusive_fast_buckets(true)`, incarnation 1's unreferenced shared segments
+            // are deleted while incarnation 2's live segment stays intact.
+            let r1 = Collector::new()
+                .fast_buckets(vec![("fast://zone0".into(), fast.clone())])
+                .exclusive_fast_buckets(true)
+                .collect(&*cold, 2)
+                .await
+                .unwrap();
+            assert!(
+                r1.deleted >= 2,
+                "expected old incarnation shared WAL segments deleted: {r1:?}"
+            );
+            assert!(
+                bucket::head(&*fast_raw, &old_seg0).await.unwrap().is_none(),
+                "orphaned old incarnation seg 0 must be deleted"
+            );
+            assert!(
+                bucket::head(&*fast_raw, &old_seg1).await.unwrap().is_none(),
+                "orphaned old incarnation seg 1 must be deleted"
+            );
+            assert!(
+                bucket::head(&*fast_raw, &live_seg0).await.unwrap().is_some(),
+                "live incarnation seg 0 must be preserved"
+            );
         });
     }
 }

@@ -798,6 +798,17 @@ pub struct Rules {
     /// next batch's durability covers.
     /// TLA+: `specs/fast-wal/mutations/WalSkipsUnacked.cfg`.
     pub wal_contiguous: bool,
+    /// cladefs: a host-shared fast WAL driver reclaims a rolled segment only once EVERY cell that
+    /// appended to it has cold-acknowledged (or moved off the stream): without it, reclaiming after
+    /// one cell acks wipes another cell's unacknowledged commits (board 16171).
+    /// TLA+: `specs/shared-fast-wal/mutations/ReclaimOnSingleCellAck.cfg`.
+    pub wal_shared_reclaim_all_cells: bool,
+    /// cladefs: after a host-shared fast WAL stream is fenced, surviving cells on that host degrade
+    /// to cold upload until their cold heads cover their old-stream commits and re-activate on the
+    /// new stream: without it, a surviving cell appends to the new stream while its cold head still
+    /// names the old stream, losing commits on takeover (board 16171).
+    /// TLA+: `specs/shared-fast-wal/mutations/NoDegradeOnFence.cfg`.
+    pub wal_shared_degrade_on_fence: bool,
 }
 
 impl Rules {
@@ -836,6 +847,8 @@ impl Rules {
         wal_sweep_tombstones: true,
         wal_rolled_tombstones: true,
         wal_contiguous: true,
+        wal_shared_reclaim_all_cells: true,
+        wal_shared_degrade_on_fence: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -878,6 +891,8 @@ impl Rules {
             "wal_sweep_tombstones" => rules.wal_sweep_tombstones = false,
             "wal_rolled_tombstones" => rules.wal_rolled_tombstones = false,
             "wal_contiguous" => rules.wal_contiguous = false,
+            "wal_shared_reclaim_all_cells" => rules.wal_shared_reclaim_all_cells = false,
+            "wal_shared_degrade_on_fence" => rules.wal_shared_degrade_on_fence = false,
             _ => return false,
         }
         true

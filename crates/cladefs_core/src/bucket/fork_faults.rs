@@ -482,7 +482,8 @@ impl World {
                 Kind::Pin { .. } | Kind::Hold { .. } | Kind::Mirror { .. } => true,
                 Kind::Ephemeral { .. }
                 | Kind::EphemeralIndex { .. }
-                | Kind::Decommissioned { .. } => true,
+                | Kind::Decommissioned { .. }
+                | Kind::SharedWal { .. } => true,
                 // cladefs: nor read evidence, which goes with its version (TASK-702.2).
                 Kind::Evidence { parent, .. } => !kept(parent),
                 // A deleted cell's head stays, final, fencing its writers (TASK-407), but with its

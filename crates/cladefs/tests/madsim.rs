@@ -249,7 +249,24 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
     }
     if let Some(fast) = fast {
         // As the host whose token it has: its zone's, its threshold.
-        let (config, large_extent) = fast.config(u8::try_from(token).unwrap());
+        let (mut config, large_extent) = fast.config(u8::try_from(token).unwrap());
+        if fast.shared {
+            let mut incarnation: u64 = madsim::rand::random();
+            if incarnation == 0 {
+                incarnation = 1;
+            }
+            let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(madsim::time::sleep(d)));
+            let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
+                incarnation,
+                config.bucket_url.clone(),
+                config.bucket.clone(),
+                config.max_writer_appends,
+                config.max_segment_bytes,
+                clock,
+            );
+            tokio::spawn(shared_driver.run());
+            config = config.with_shared(shared_hub);
+        }
         daemon.use_fast_wal(config, large_extent);
     }
     if let Err(err) = daemon.boot_embedded(cfg).await {
@@ -401,6 +418,7 @@ const FAST_APPENDS: u32 = 3;
 struct FastBuckets {
     zones: Vec<Arc<bucket_cell::any_bucket::AnyBucket>>,
     faults: Vec<Arc<bucket_cell::faults::Seeded>>,
+    shared: bool,
 }
 
 impl FastBuckets {
@@ -461,8 +479,17 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
 }
 
 /// cladefs: the zones' fast WAL buckets, their requests ordered and failed as the cold bucket's are
-/// ([`world`]).
+/// ([`world`]), with host-shared multi-cell fast WAL hubs enabled on each host (`storage` v5,
+/// Hotbed review 624 `#3946`).
 fn fast_buckets() -> Arc<FastBuckets> {
+    fast_buckets_mode(true)
+}
+
+fn fast_buckets_per_cell() -> Arc<FastBuckets> {
+    fast_buckets_mode(false)
+}
+
+fn fast_buckets_mode(shared: bool) -> Arc<FastBuckets> {
     let (mut zones, mut faults) = (Vec::new(), Vec::new());
     for _ in 0..FAST_ZONES {
         let objects = Arc::new(object_store::memory::InMemory::new());
@@ -476,7 +503,7 @@ fn fast_buckets() -> Arc<FastBuckets> {
         zones.push(Arc::new(bucket_cell::any_bucket::AnyBucket::new(Arc::new(bucket))));
         faults.push(seeded);
     }
-    Arc::new(FastBuckets { zones, faults })
+    Arc::new(FastBuckets { zones, faults, shared })
 }
 
 /// Hosts 1 to `count`, booted, their cell directories under [`ROOTS`]' `hostN`, their cells in
@@ -1273,6 +1300,9 @@ struct Profile {
     /// 14495), each host appending to its zone's fast bucket ([`fast_buckets`]), its guests' syncs
     /// waiting for it.
     fast_wal: bool,
+    /// cladefs: force per-cell v1 fast WAL streams even on `storage >= 5` buckets (used only to
+    /// test v1-specific `wal_sweep_tombstones`).
+    fast_wal_per_cell: bool,
     /// cladefs: whether a host killed may lose its disk, as the seed says, as a host replaced does
     /// (`host_fs::lose`): what was uploaded, or told durable by a fast WAL, survives it.
     lose: bool,
@@ -1306,6 +1336,7 @@ impl Profile {
         collector: false,
         pressure: false,
         fast_wal: false,
+        fast_wal_per_cell: false,
         lose: false,
         zombies: false,
         stale: false,
@@ -1353,6 +1384,7 @@ impl Profile {
             collector: rng.gen_bool(0.5),
             pressure: rng.gen_bool(0.3),
             fast_wal: rng.gen_bool(0.3),
+            fast_wal_per_cell: false,
             lose: rng.gen_bool(0.3),
             zombies: rng.gen_bool(0.3),
             stale: rng.gen_bool(0.3),
@@ -1685,7 +1717,9 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     const WRITES: u64 = 6;
     let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
     let (bucket, faults) = world();
-    let fast = profile.fast_wal.then(fast_buckets);
+    let fast = profile
+        .fast_wal
+        .then(|| if profile.fast_wal_per_cell { fast_buckets_per_cell() } else { fast_buckets() });
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();

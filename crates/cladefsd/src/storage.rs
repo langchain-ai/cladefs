@@ -243,11 +243,27 @@ pub(super) async fn open_fast_wal(
         local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
         clock,
     );
-    tokio::spawn(shared_driver.run());
     let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
         .with_shared(shared_hub);
-    let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(slot.get_or_insert(Some((config, large_extent))).clone())
+    // Install under lock BEFORE spawning so concurrent `open_fast_wal` callers never leak a
+    // losing driver and the winning driver's lifetime is bound to `daemon`'s own runtime
+    // (Hotbed review 624 #3942).
+    let (installed, result) = {
+        let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.clone() {
+            (false, existing)
+        } else {
+            let value = Some((config, large_extent));
+            *slot = Some(value.clone());
+            (true, value)
+        }
+    };
+    if installed {
+        crate::run::Runtime::of(daemon).spawn(shared_driver.run());
+    } else {
+        drop(shared_driver);
+    }
+    Ok(result)
 }
 
 /// Returns `daemon`'s fast WAL configuration, opened at boot from TOML `[fast_wal]` (or injected

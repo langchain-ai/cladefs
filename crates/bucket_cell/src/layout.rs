@@ -308,6 +308,9 @@ pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
     format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
 }
 
+/// cladefs: root prefix of host-shared multi-cell fast WAL streams (`hosts/`, `storage` v5).
+pub const SHARED_WAL_HOSTS_PREFIX: &str = HOSTS;
+
 /// cladefs: prefix of a host's shared multi-cell fast WAL stream (`hosts/<incarnation>/wal/<stream_epoch>/`,
 /// `storage` v5).
 pub fn shared_wal_prefix(host_incarnation: u64, stream_epoch: u64) -> String {
@@ -744,6 +747,15 @@ pub enum Kind {
         epoch: u64,
         segment: u64,
     },
+    /// cladefs: a host-shared multi-cell fast WAL segment in an appendable zonal bucket
+    /// ([`shared_wal`], `storage` v5): managed by shared fast-WAL rollover tombstones and the
+    /// fast-bucket collector sweep once no live cell head names `(host_incarnation, stream_epoch)`
+    /// (board 16165, review 624 #3940).
+    SharedWal {
+        host_incarnation: u64,
+        stream_epoch: u64,
+        segment: u64,
+    },
     Unknown,
 }
 
@@ -771,6 +783,7 @@ impl Kind {
             Self::Decommissioned { .. } => "decommissioned",
             Self::Evidence { .. } => "evidence",
             Self::Wal { .. } => "wal",
+            Self::SharedWal { .. } => "shared-wal",
             Self::Unknown => "unknown",
         }
     }
@@ -801,6 +814,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Identity
         | Kind::Buckets
         | Kind::Kek { .. }
+        | Kind::SharedWal { .. }
         | Kind::Unknown => None,
     }
 }
@@ -826,6 +840,18 @@ pub fn kind(key: &str) -> Kind {
         }
         if let Some((_, incarnation)) = decommissioned_of(key) {
             return Some(Kind::Decommissioned { incarnation });
+        }
+        if let Some(rest) = key.strip_prefix(HOSTS)
+            && let Some((incarnation, rest)) = rest.split_once('/')
+            && let Some(rest) = rest.strip_prefix(WAL)
+            && let Some((stream_epoch, segment)) = rest.split_once('/')
+            && !segment.contains('/')
+        {
+            return Some(Kind::SharedWal {
+                host_incarnation: number(incarnation)?,
+                stream_epoch: number(stream_epoch)?,
+                segment: number(segment)?,
+            });
         }
         if let Some(tenant) =
             (key.strip_prefix(TENANTS)).and_then(|rest| rest.strip_suffix(KEK)?.strip_suffix('/'))
@@ -2397,6 +2423,17 @@ mod tests {
         let wal_key = wal(cell, 2, 7);
         assert!(wal_key.starts_with(&wal_epoch_prefix(cell, 2)));
         assert!(wal_epoch_prefix(cell, 2).starts_with(&wal_prefix(cell)));
+        // cladefs: host-shared multi-cell fast WAL segments under `hosts/` (storage v5).
+        let shared_key = shared_wal(0x55, 3, 9);
+        assert!(shared_key.starts_with(&shared_wal_prefix(0x55, 3)));
+        assert!(shared_key.starts_with(SHARED_WAL_HOSTS_PREFIX));
+        assert_eq!(
+            kind(&shared_key),
+            Kind::SharedWal { host_incarnation: 0x55, stream_epoch: 3, segment: 9 }
+        );
+        assert_eq!(kind(&shared_key).name(), "shared-wal");
+        assert_eq!(owner(&shared_key), None);
+        assert_eq!(kind("hosts/0000000000001/wal/0000000000001/0/extra"), Kind::Unknown);
         assert_eq!(kind(&wal_key), Kind::Wal { cell, epoch: 2, segment: 7 });
         assert_eq!(owner(&wal_key), Some(cell));
         assert_eq!(kind(&format!("{}x", wal_prefix(cell))), Kind::Unknown);

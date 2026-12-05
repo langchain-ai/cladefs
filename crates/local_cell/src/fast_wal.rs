@@ -101,7 +101,8 @@ pub enum Tombstone {
 
 /// Maximum fast WAL segment object size accepted before downloading during recovery (bounds
 /// takeover memory before `GET`, Hotbed review 118).
-const MAX_RECOVERY_WAL_OBJECT_BYTES: u64 = (MAX_RECORD_PAYLOAD as u64) + (HEADER_LEN as u64) + 4096;
+pub(crate) const MAX_RECOVERY_WAL_OBJECT_BYTES: u64 =
+    (MAX_RECORD_PAYLOAD as u64) + (HEADER_LEN as u64) + 4096;
 
 /// Maximum cold own-extent object size accepted before downloading during recovery.
 const MAX_RECOVERY_OWN_EXTENT_BYTES: u64 = (MAX_RECORD_PAYLOAD as u64) + 65_536;
@@ -149,7 +150,7 @@ const FENCE_MAGIC: [u8; 4] = *b"CFWF";
 /// them (50 ms doubling to 5 s on `ObjectBucket`) outlasts any write in progress that S3 refuses a
 /// conflicting one for (409, `Precondition`): one of the writer's own that timed out on the client
 /// while the service still ran it, among them.
-const FENCE_REFUSALS: u32 = 8;
+pub(crate) const FENCE_REFUSALS: u32 = 8;
 
 /// Concurrent cold-bucket PUTs for large extents within one batch.
 const LARGE_PUTS_AT_ONCE: usize = 16;
@@ -1064,25 +1065,45 @@ impl FastWalSink {
         self.changed.notify(usize::MAX);
     }
 
+    /// Whether this sink has been stopped or fatally failed.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap().stopped
+    }
+
     pub(crate) fn mark_durable(&self, epoch: u64) {
         self.durable.fetch_max(epoch, Ordering::AcqRel);
         self.changed.notify(usize::MAX);
     }
 
-    pub(crate) fn set_degraded(&self, degraded: bool) {
+    /// Updates only the atomic `degraded` flag and returns its previous value, without invoking
+    /// `urge_cold` (so callers holding another lock can linearize flag transitions and trigger
+    /// [`Self::urge_cold_now`] after dropping the lock, Hotbed review 624 #3935).
+    pub(crate) fn set_degraded_flag(&self, degraded: bool) -> bool {
         let prev = self.degraded.swap(degraded, Ordering::AcqRel);
         if degraded && !prev {
             log::warn!(
                 "cladefs: fast WAL bucket {} degraded; urging cold regional bucket uploads",
                 self.bucket_url
             );
-            (self.urge_cold)();
         } else if !degraded && prev {
             log::info!("cladefs: fast WAL bucket {} recovered", self.bucket_url);
         }
+        prev
     }
 
-    fn fail(&self, failure: Failure) {
+    /// Requests an urgent cold regional upload for this cell.
+    pub(crate) fn urge_cold_now(&self) {
+        (self.urge_cold)();
+    }
+
+    pub(crate) fn set_degraded(&self, degraded: bool) {
+        let prev = self.set_degraded_flag(degraded);
+        if degraded && !prev {
+            (self.urge_cold)();
+        }
+    }
+
+    pub(crate) fn fail(&self, failure: Failure) {
         {
             let mut state = self.state.lock().unwrap();
             state.failed.get_or_insert(failure);
@@ -1772,7 +1793,9 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             None => layout::wal(cell, old_epoch, seg),
         };
         // Check object existence and size BEFORE downloading so an oversized object cannot
-        // exhaust daemon memory (Hotbed review 118), and charge the download to the host budget.
+        // exhaust daemon memory (Hotbed review 118), bound the download to the observed `meta.size`
+        // via `get_range`, and confirm via a post-read `HEAD` that the object version/size did not
+        // change in flight (Hotbed review 624 #3947).
         let head_meta = bucket::head(&**fast_bucket, &key).await?;
         let (obj_opt, _seg_slot) = match head_meta {
             None => (None, None),
@@ -1786,7 +1809,23 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                     .into());
                 }
                 let slot = writer.budget().hold(Priority::Demand, meta.size).await;
-                (bucket::get(&**fast_bucket, &key).await?, Some(slot))
+                let range = bucket::ByteRange::Bounded(0..meta.size);
+                let bytes = match bucket::get_range(&**fast_bucket, &key, range).await {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => continue,
+                    Err(bucket::Unread::Past(_)) => continue,
+                    Err(bucket::Unread::Refused(refused)) => return Err(refused.into()),
+                };
+                match bucket::head(&**fast_bucket, &key).await? {
+                    Some(after)
+                        if after.version == meta.version
+                            && after.size == meta.size
+                            && bytes.len() as u64 == meta.size =>
+                    {
+                        (Some(bucket::Object { meta: after, bytes }), Some(slot))
+                    }
+                    _ => continue,
+                }
             }
         };
         let (seg_commits, done) = if let Some(shared) = old_active.shared {

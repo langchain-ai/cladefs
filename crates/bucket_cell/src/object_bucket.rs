@@ -286,7 +286,7 @@ impl Upload {
             Kind::Segment { .. } => Self::Segments,
             Kind::Extent { .. } => Self::Extents,
             Kind::Checkpoint { .. } => Self::Checkpoints,
-            Kind::Wal { .. } => Self::Wal,
+            Kind::Wal { .. } | Kind::SharedWal { .. } => Self::Wal,
             _ => Self::Other,
         }
     }

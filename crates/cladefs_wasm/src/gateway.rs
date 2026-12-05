@@ -218,6 +218,7 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::Decommissioned { .. }
         | layout::Kind::ObjectIds { .. }
         | layout::Kind::Wal { .. }
+        | layout::Kind::SharedWal { .. }
         | layout::Kind::Former { .. }
         | layout::Kind::Unknown => (false, false, false, false),
     };
