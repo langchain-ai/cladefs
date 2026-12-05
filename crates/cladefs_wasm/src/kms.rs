@@ -40,17 +40,24 @@ pub trait KmsBridge: BucketSend + BucketSync {
     ) -> BucketFuture<'a, Result<Secret, Error>>;
 }
 
-/// Unwraps every KEK generation stored on `head` via `kms`.
+/// Unwraps KEK generations stored on `head` via `kms` (when `allowed_keks` is `Some`, only unwraps
+/// the KEK generations needed for DEKs up to a shared version's DEK cap; review 522 #3336).
 async fn unwrap_cell_keks(
     kms: &impl KmsBridge,
     cell: CellId,
     head: &Head,
+    allowed_keks: Option<&BTreeSet<u32>>,
 ) -> Result<HashMap<u32, Secret>, Error> {
     if head.shredded {
         return Err(keys::shredded(cell));
     }
     let mut keks = HashMap::with_capacity(head.keks.len());
     for kek in &head.keks {
+        if let Some(allowed) = allowed_keks
+            && !allowed.contains(&kek.generation)
+        {
+            continue;
+        }
         let secret = kms.unwrap_kek(cell, &kek.wrapped).await?;
         keks.insert(kek.generation, secret);
     }
@@ -67,18 +74,55 @@ pub async fn resolve_ring(
     head: &Head,
     writable: bool,
 ) -> Result<Arc<Ring>, Error> {
+    resolve_ring_bounded(bucket, kms, cell, head, writable, None).await
+}
+
+/// Like [`resolve_ring`], optionally capping own-cell DEKs (and their KEK unwraps) to
+/// `<= max_dek_gen` for foreign shared-version reads/forks after a parent KEK rotation (review
+/// 522 #3336).
+pub async fn resolve_ring_bounded(
+    bucket: &impl Bucket,
+    kms: &impl KmsBridge,
+    cell: CellId,
+    head: &Head,
+    writable: bool,
+    max_dek_gen: Option<u32>,
+) -> Result<Arc<Ring>, Error> {
     if head.shredded {
         return Err(keys::shredded(cell));
+    }
+    // Fail closed if a head carries DEKs or inherited DEKs without any KEK (review 522 #3367).
+    if head.keks.is_empty() && (!head.deks.is_empty() || !head.inherited.is_empty()) {
+        return Err(Error::Corrupt(format!(
+            "cell {cell}'s head carries DEKs/inherited DEKs but has no KEKs"
+        )));
     }
     let mut deks: Vec<(CellId, u32, Secret)> = Vec::new();
     let mut encrypted = BTreeSet::new();
     let mut encrypting = None;
 
     if !head.keks.is_empty() {
-        let cell_keks = unwrap_cell_keks(kms, cell, head).await?;
+        let allowed_keks = max_dek_gen.map(|cap| {
+            let mut set = BTreeSet::new();
+            for dek in &head.deks {
+                if dek.generation <= cap {
+                    set.insert(dek.kek);
+                }
+            }
+            for inherited in &head.inherited {
+                set.insert(inherited.dek.kek);
+            }
+            set
+        });
+        let cell_keks = unwrap_cell_keks(kms, cell, head, allowed_keks.as_ref()).await?;
         encrypted.insert(cell.id);
         let mut newest_gen: Option<u32> = None;
         for dek in &head.deks {
+            if let Some(cap) = max_dek_gen
+                && dek.generation > cap
+            {
+                continue;
+            }
             let kek = cell_keks.get(&dek.kek).ok_or_else(|| {
                 Error::Corrupt(format!(
                     "cell {cell}'s DEK generation {} names missing KEK generation {}",
@@ -120,18 +164,32 @@ pub async fn resolve_ring(
         )));
     }
 
-    // If the cell was forked without inherited DEKs populated yet, walk ancestors.
+    // If the cell was forked without inherited DEKs populated yet, walk ancestors (bounded to
+    // MAX_ANCESTOR_DEPTH so malformed deep chains cannot exhaust work; review 522 #3366).
+    const MAX_ANCESTOR_DEPTH: usize = 32;
     if head.deks.is_empty() {
         let mut next_parent = head.origin().map(|origin| origin.parent);
         let mut visited = BTreeSet::from([cell]);
         while let Some(parent) = next_parent {
+            if visited.len() > MAX_ANCESTOR_DEPTH {
+                return Err(Error::Corrupt(format!(
+                    "cell {cell}: ancestor lineage exceeds maximum depth ({MAX_ANCESTOR_DEPTH})"
+                )));
+            }
             if !visited.insert(parent) {
                 return Err(Error::Corrupt(format!("cell {cell}: cycle in ancestor lineage")));
             }
             let Some(parent_head) = head::get(bucket, parent).await? else {
                 return Err(Error::Lost(format!("ancestor cell {parent}")));
             };
-            let parent_keks = unwrap_cell_keks(kms, parent, &parent_head).await?;
+            if parent_head.keks.is_empty()
+                && (!parent_head.deks.is_empty() || !parent_head.inherited.is_empty())
+            {
+                return Err(Error::Corrupt(format!(
+                    "ancestor {parent}'s head carries DEKs/inherited DEKs but has no KEKs"
+                )));
+            }
+            let parent_keks = unwrap_cell_keks(kms, parent, &parent_head, None).await?;
             if !parent_head.keks.is_empty() || !parent_head.deks.is_empty() {
                 encrypted.insert(parent.id);
             }
@@ -187,6 +245,11 @@ pub async fn prepare_taking_keys(
     }
     if head.shredded {
         return Err(keys::shredded(cell));
+    }
+    if head.keks.is_empty() && (!head.deks.is_empty() || !head.inherited.is_empty()) {
+        return Err(Error::Corrupt(format!(
+            "cell {cell}'s head carries DEKs/inherited DEKs but has no KEKs"
+        )));
     }
 
     let (kek_secret, kek_gen, given_kek) = if let Some(existing) = head.keks.last() {

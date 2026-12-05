@@ -13,63 +13,21 @@ export type { BatchRequest, BatchRequestItem, BatchResponseItem } from "../batch
 export type { ActivateResponse, ClaimResponse, HeartbeatResponse } from "../fence-do.ts";
 export type { HeadSummary } from "../gateway.ts";
 
+export type {
+	BlockDevice as UnkernelBlockDevice,
+	DiskSnapshotState,
+} from "../../../../vendor/unkernel/js/core/block.ts";
+export type {
+	DeviceSnapshots as UnkernelDeviceSnapshots,
+	KernelSnapshot as UnkernelKernelSnapshot,
+} from "../../../../vendor/unkernel/js/core/snapshot.ts";
+export type { TtySessionSnapshot as UnkernelTtySessionSnapshot } from "../../../../vendor/unkernel/js/core/tty.ts";
+
 /** `unkernel` kwblk feature flags (`vendor/unkernel/js/core/block.ts`). */
 export const UNKERNEL_BLK_F_RO = 1;
 export const UNKERNEL_BLK_F_FLUSH = 2;
 export const UNKERNEL_BLK_F_DISCARD = 4;
 export const UNKERNEL_BLK_F_WRITE_ZEROES = 8;
-
-/** Snapshot identity & generation recorded per disk (`vendor/unkernel/js/core/block.ts`). */
-export interface DiskSnapshotState {
-	name: string;
-	identity: string;
-	gen: number;
-	stamp?: string;
-}
-
-/**
- * Vendored `unkernel` `BlockDevice` contract (`vendor/unkernel/js/core/block.ts`, review 514
- * #3259, #3286). `CladefsBlockDevice` implements this interface directly so it can be attached to
- * `unkernel`'s `BlockHost` and `Kernel.snapshot()` without an external adapter.
- */
-export interface UnkernelBlockDevice {
-	/** Logical size in bytes (a multiple of 512 / 4096). */
-	readonly size: number;
-	/** `UNKERNEL_BLK_F_FLUSH | UNKERNEL_BLK_F_DISCARD | UNKERNEL_BLK_F_WRITE_ZEROES | UNKERNEL_BLK_F_RO`. */
-	readonly flags?: number;
-	readonly readOnly?: boolean;
-	readonly blockSize?: number;
-	read(off: number, views: Uint8Array[]): Promise<void>;
-	write(off: number, views: Uint8Array[]): Promise<void>;
-	flush?(): Promise<void>;
-	discard?(off: number, len: number): Promise<void>;
-	writeZeroes?(off: number, len: number): Promise<void>;
-	readonly persistent?: boolean;
-	readonly flushSeq?: number;
-	whenFlushed?(after: number): Promise<void>;
-	readonly saving?: Promise<void> | null;
-	snapshotState?(): DiskSnapshotState;
-	snapshotSeal?(): { state: DiskSnapshotState; done: Promise<void> };
-}
-
-/**
- * Vendored `unkernel` `KernelSnapshot` contract (`vendor/unkernel/js/core/snapshot.ts`, review 514
- * #3260), preserving both `memory: Uint8Array` and `input: Uint8Array`.
- */
-export interface UnkernelKernelSnapshot {
-	version: 1;
-	fingerprint: string;
-	cpus?: number;
-	memory64: boolean;
-	memory: Uint8Array;
-	freeBytes?: number;
-	monotonicMs: number;
-	consoleSize: number;
-	input: Uint8Array;
-	disks: DiskSnapshotState[];
-	devices: Record<string, unknown>;
-	ttys?: unknown[];
-}
 
 /** Cell-scoped KMS bridge consumed by `cladefs_wasm`. */
 export interface KmsProxyBridge {
@@ -95,6 +53,8 @@ export interface CellInfo {
 	fenced: boolean;
 	epoch?: string;
 	token?: string;
+	end?: number;
+	swaps?: number;
 	originParent?: string;
 	originAt?: number;
 }

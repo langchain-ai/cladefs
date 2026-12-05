@@ -513,19 +513,23 @@ fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_devic
     });
     block_on(opened.close()).unwrap();
 
-    // 5. Gateway verify_head_kek and validate_head_transition checks (#3249, #3251).
+    // 5. Gateway verify_head_kek and validate_head_transition checks (#3249, #3251, #3336, #3339).
     let raw_head = block_on(bucket.get(&layout::head(dev_cell))).unwrap().bytes;
     let decoded_head = bucket_cell::layout::Head::decode(dev_cell, &raw_head).unwrap();
     let real_kek = &decoded_head.keks[0].wrapped.0;
-    let ok_check = verify_head_kek(dev_cell, &raw_head, real_kek).unwrap();
+    let ok_check = verify_head_kek(dev_cell, &raw_head, real_kek, None).unwrap();
     assert!(ok_check.present && !ok_check.deleted && !ok_check.shredded);
-    let bad_check = verify_head_kek(dev_cell, &raw_head, b"wrong-wrapped-kek").unwrap();
+    let bad_check = verify_head_kek(dev_cell, &raw_head, b"wrong-wrapped-kek", None).unwrap();
     assert!(!bad_check.present);
     // Reject regressed token transition.
+    let formats_bytes = bucket_cell::gates::Gates::current().encode();
     let mut regressed = decoded_head.clone();
     regressed.token = 0;
     let (_, regressed_raw) = regressed.encode_for_storage(4).unwrap();
-    assert!(validate_head_transition(dev_cell, Some(&raw_head), &regressed_raw).is_err());
+    assert!(
+        validate_head_transition(dev_cell, Some(&formats_bytes), Some(&raw_head), &regressed_raw)
+            .is_err()
+    );
 
     // 6. Unaligned create_and_open fails up front without leaving a head behind (#3291).
     let bad_cell = CellId { tenant: 42, id: (1u64 << 48) | 55 };

@@ -16,7 +16,7 @@ use bucket_cell::bucket::{self, Bucket, BucketFuture, Created};
 use bucket_cell::checkpoint;
 use bucket_cell::layout::{self, CellId, Head};
 use bucket_cell::record::Made;
-use bucket_cell::{Error, head, identity, keys, recovery};
+use bucket_cell::{Error, gates, head, identity, keys, recovery};
 use extent_keys::kms::bucket::{self as kms_bucket, KekObject, TenantKek};
 use extent_keys::kms::master::MasterKeys;
 use extent_keys::{Secret, Wrapped};
@@ -325,12 +325,18 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Result of verifying whether a wrapped KEK belongs to `cell`'s authoritative R2 `head` (review
-/// 514 #3249).
+/// 514 #3249, review 522 #3336).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KekHeadCheck {
     pub cell: String,
     pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kek_generation: Option<u32>,
+    /// True when this KEK generation is actually referenced by at least one DEK within
+    /// `max_shared_dek_gen` (or an inherited DEK), preventing foreign shared-version readers from
+    /// unwrapping newer post-share KEK generations (review 522 #3336).
+    pub allowed_for_shared: bool,
     pub deleted: bool,
     pub shredded: bool,
     pub forking: bool,
@@ -340,29 +346,92 @@ pub struct KekHeadCheck {
 }
 
 /// Decodes `head_bytes` for `cell` and checks whether `wrapped` matches a KEK actually stored in
-/// `head.keks` and whether the head is live (unshredded, undeleted).
+/// `head.keks`, whether the head is live, and (for foreign shared-version unwraps) whether the
+/// KEK generation is bounded to `max_shared_dek_gen` (review 514 #3249, review 522 #3336).
 pub fn verify_head_kek(
     cell: CellId,
     head_bytes: &[u8],
     wrapped: &[u8],
+    max_shared_dek_gen: Option<u32>,
 ) -> Result<KekHeadCheck, Error> {
     let head = Head::decode(cell, head_bytes)?;
-    let present = head.keks.iter().any(|k| k.wrapped.0.as_slice() == wrapped);
+    let kek_generation =
+        head.keks.iter().find(|k| k.wrapped.0.as_slice() == wrapped).map(|k| k.generation);
+    let present = kek_generation.is_some();
     let has_shared_versions = head.versions.iter().any(|v| v.shared);
+    let default_tenant = cell.tenant == layout::DEFAULT_TENANT;
+    let allowed_for_shared = match kek_generation {
+        Some(kek_gen) => match max_shared_dek_gen {
+            Some(max_gen) => {
+                head.deks.iter().any(|d| d.kek == kek_gen && d.generation <= max_gen)
+                    || head.inherited.iter().any(|i| i.dek.kek == kek_gen)
+            }
+            None if default_tenant || has_shared_versions => {
+                head.deks.iter().any(|d| d.kek == kek_gen)
+                    || head.inherited.iter().any(|i| i.dek.kek == kek_gen)
+            }
+            None => false,
+        },
+        None => false,
+    };
     Ok(KekHeadCheck {
         cell: cell.to_string(),
         present,
+        kek_generation,
+        allowed_for_shared,
         deleted: head.deleted(),
         shredded: head.shredded,
         forking: head.forking().is_some(),
         promoting: head.promoting.is_some(),
-        default_tenant: cell.tenant == layout::DEFAULT_TENANT,
+        default_tenant,
         has_shared_versions,
     })
 }
 
+/// Live object-key scope extracted from an authenticated checkpoint for exact shared-version
+/// object authorization (review 522 #3334, #3335, #3336).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointScope {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_dek_gen: Option<u32>,
+    pub live_keys: Vec<String>,
+}
+
+/// Decodes a checkpoint object's live extent keys and signing DEK generation so the gateway can
+/// restrict foreign shared-version reads and child-fork parent reads to the exact objects live in
+/// that version (review 522 #3334, #3335, #3336).
+pub fn inspect_checkpoint_scope(checkpoint_bytes: &[u8]) -> Result<CheckpointScope, Error> {
+    let frame = extent_frame::Frame::of(checkpoint_bytes)?;
+    let auth_dek_gen = Some(frame.encryption.keyed().0.generation);
+    let state = checkpoint::decode(checkpoint_bytes)?;
+    let unique: BTreeSet<String> = state.extents.values().map(|loc| loc.key.to_string()).collect();
+    Ok(CheckpointScope {
+        through: state.through,
+        auth_dek_gen,
+        live_keys: unique.into_iter().collect(),
+    })
+}
+
+/// Parent-version metadata returned by [`validate_head_transition`] whenever a head birth or CAS
+/// touches fork lineage (`Made::Forking` or `Made::Forking -> Made::Clone`), so the gateway can
+/// verify parent version/sharing policy and durable clone reference existence server-side (review
+/// 522 #3340).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkOriginCheck {
+    pub parent: String,
+    pub at: u64,
+    pub epoch: u64,
+    pub version_id: String,
+    pub reference_key: String,
+}
+
 /// Validated `Head` transition metadata returned by [`validate_head_transition`] for gateway-side
-/// fencing and KEK registration enforcement (review 514 #3249, #3251).
+/// fencing, storage-ratchet, fork-protocol, and KEK registration enforcement (review 514 #3249,
+/// #3251; review 522 #3339, #3340, #3341).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeadTransition {
@@ -379,18 +448,41 @@ pub struct HeadTransition {
     /// Hex-encoded wrapped KEK bytes newly introduced in `next.keks` (must be registered for this
     /// `cell` via `/v1/kms/wrap` before the gateway accepts the head write).
     pub added_keks: Vec<String>,
+    /// Present when birthing `Made::Forking` or finalizing `Made::Forking -> Made::Clone`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_check: Option<ForkOriginCheck>,
 }
 
 /// Validates a client-submitted `head` creation (`prev_bytes = None`) or conditional CAS update
-/// (`prev_bytes = Some(...)`) server-side so stale or malicious clients cannot roll back
-/// monotonic fields, un-delete/un-shred cells, bypass writer fencing, or smuggle another cell's
-/// wrapped KEK into `head.keks` (review 514 #3249, #3251).
+/// (`prev_bytes = Some(...)`) server-side against the bucket's `formats` storage ratchet, active
+/// fast WAL, committed segment runs, fork lineage protocol, and KEK registration (review 514
+/// #3249, #3251; review 522 #3339, #3340, #3341).
 pub fn validate_head_transition(
     cell: CellId,
+    formats_bytes: Option<&[u8]>,
     prev_bytes: Option<&[u8]>,
     next_bytes: &[u8],
 ) -> Result<HeadTransition, Error> {
+    let ratchet = match formats_bytes {
+        Some(raw) => {
+            let loaded = gates::Gates::decode(raw)?;
+            gates::Ratchet::from_gates(loaded).map_err(|e| Error::Corrupt(e.to_string()))?
+        }
+        None => gates::Ratchet::oldest(),
+    };
+    let storage = ratchet.storage();
+    let expected_format = layout::format_for_storage(storage);
+
     let next = Head::decode(cell, next_bytes)?;
+    // Enforce the bucket's authoritative storage ratchet on the replacement head (review 522 #3339).
+    if next.format > expected_format {
+        return Err(Error::FormatGated {
+            family: "storage",
+            needed: storage.saturating_add(1),
+            gated: storage,
+        });
+    }
+    let _ = next.encode_for_storage(storage)?;
 
     match prev_bytes {
         None => {
@@ -405,6 +497,24 @@ pub fn validate_head_transition(
                     next.end, next.swaps, next.epoch
                 )));
             }
+            // Enforce the native pending-fork protocol: a child may only birth as `Made::Root` or
+            // `Made::Forking`, NEVER directly as `Made::Clone` (review 522 #3340).
+            let fork_check = match &next.made {
+                Made::Root | Made::Own => None,
+                Made::Forking { origin, version } => Some(ForkOriginCheck {
+                    parent: origin.parent.to_string(),
+                    at: origin.at,
+                    epoch: origin.epoch,
+                    version_id: Short(*version).to_string(),
+                    reference_key: layout::reference(origin.parent, origin.at, cell),
+                }),
+                Made::Clone(_) => {
+                    return Err(Error::Corrupt(
+                        "cannot create a finalized Clone head directly; use Made::Forking protocol"
+                            .into(),
+                    ));
+                }
+            };
             let added_keks = next.keks.iter().map(|k| hex_encode(&k.wrapped.0)).collect();
             Ok(HeadTransition {
                 cell: cell.to_string(),
@@ -418,6 +528,7 @@ pub fn validate_head_transition(
                 prev_epoch: "0".into(),
                 next_epoch: next.epoch.to_string(),
                 added_keks,
+                fork_check,
             })
         }
         Some(prev_raw) => {
@@ -440,6 +551,13 @@ pub fn validate_head_transition(
                     next.end, prev.end
                 )));
             }
+            // Preserve every previously committed segment-to-epoch run in `0..prev.end` (review
+            // 522 #3341).
+            if !next.runs.starts_with(&prev.runs) {
+                return Err(Error::Corrupt(
+                    "head update must preserve previously committed segment runs".into(),
+                ));
+            }
             if next.swaps < prev.swaps {
                 return Err(Error::Corrupt(format!(
                     "head swaps regressed ({} < {})",
@@ -453,10 +571,19 @@ pub fn validate_head_transition(
                     "head swap/takeover must strictly increment swaps".into(),
                 ));
             }
-            let is_fork_finalize = matches!(
-                (&prev.made, &next.made),
-                (Made::Forking { origin: a, .. }, Made::Clone(b)) if a == b
-            );
+            let (is_fork_finalize, fork_check) = match (&prev.made, &next.made) {
+                (Made::Forking { origin: a, version }, Made::Clone(b)) if a == b => (
+                    true,
+                    Some(ForkOriginCheck {
+                        parent: a.parent.to_string(),
+                        at: a.at,
+                        epoch: a.epoch,
+                        version_id: Short(*version).to_string(),
+                        reference_key: layout::reference(a.parent, a.at, cell),
+                    }),
+                ),
+                _ => (false, None),
+            };
             let is_fork_abandon = prev.forking().is_some() && next.deleted();
             if next.made != prev.made && !is_fork_finalize && !is_fork_abandon {
                 return Err(Error::Corrupt("head lineage (`made`) cannot be mutated".into()));
@@ -467,6 +594,18 @@ pub fn validate_head_transition(
                 return Err(Error::OtherKind(pk.name()));
             }
             let is_takeover = next.epoch > prev.epoch && !next.deleted();
+            // Refuse browser takeovers or mutations that discard an active Linux fast WAL (review
+            // 522 #3341).
+            if prev.fast_wal.as_ref().is_some_and(|fw| fw.active.is_some()) {
+                let active_cleared =
+                    next.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none();
+                if is_takeover || (!next.deleted() && active_cleared) {
+                    return Err(Error::Read(
+                        "cell has an active Linux fast WAL; replay on Linux before browser takeover"
+                            .into(),
+                    ));
+                }
+            }
             if !is_takeover
                 && !next.deleted()
                 && !is_fork_finalize
@@ -508,6 +647,7 @@ pub fn validate_head_transition(
                 prev_epoch: prev.epoch.to_string(),
                 next_epoch: next.epoch.to_string(),
                 added_keks,
+                fork_check,
             })
         }
     }
@@ -525,9 +665,9 @@ pub struct MaterializedCheckpoint {
 }
 
 /// Server-side gateway helper: ensures the checkpoint for `parent`'s version `version_id` exists
-/// in `bucket` so cross-tenant scoped browser callers can fork shared Linux versions that have not
-/// yet had a checkpoint written, without granting them direct checkpoint write access on the
-/// parent cell (review 514 #3277).
+/// in `bucket` AND authenticates cleanly with `through == Some(ver.at)` so cross-tenant scoped
+/// browser callers can fork shared Linux versions without parent checkpoint write permissions
+/// (review 514 #3277; review 522 #3355, #3366).
 pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
     bucket: Arc<B>,
     master_keys: MasterKeys,
@@ -560,9 +700,28 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
             Short(version_id)
         )));
     }
+    // Never walk untrusted unkeyed ancestry under the privileged master key (review 522 #3366):
+    // a cell with a committed version must already carry its own DEKs and inherited DEKs on head.
+    if parent_head.deks.is_empty() {
+        return Err(Error::Corrupt(format!(
+            "parent cell {parent} has no own DEKs on head for checkpoint materialization"
+        )));
+    }
 
+    let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
+    let ring = resolve_ring(&*bucket, &kms, parent, &parent_head, false).await?;
+
+    // Authenticate any already-present checkpoint instead of trusting HEAD existence (review 522
+    // #3355).
     let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
-    if bucket::head(&*bucket, &ckpt_key).await?.is_some() {
+    if let Some(existing) = bucket::get(&*bucket, &ckpt_key).await? {
+        let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+        if decoded.through != Some(ver.at) {
+            return Err(Error::Corrupt(format!(
+                "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
+                decoded.through, ver.at
+            )));
+        }
         return Ok(MaterializedCheckpoint {
             key: ckpt_key,
             created: false,
@@ -571,8 +730,6 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
         });
     }
 
-    let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
-    let ring = resolve_ring(&*bucket, &kms, parent, &parent_head, false).await?;
     let recovered = recovery::recover_version(&*bucket, parent, ver.at, &ring).await?;
     let Some(encrypting) = ring.encrypting_as(parent.id) else {
         return Err(Error::Kms(format!(

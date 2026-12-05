@@ -10,8 +10,8 @@
 use crate::cache::{MemoryPartCache, PartCache};
 use crate::client::{CladefsCell, KernelSnapshotInfo};
 use crate::gateway::{
-    GatewayBucketKms, classify_key, inspect_head, materialize_shared_checkpoint,
-    validate_head_transition, verify_head_kek,
+    GatewayBucketKms, classify_key, inspect_checkpoint_scope, inspect_head,
+    materialize_shared_checkpoint, validate_head_transition, verify_head_kek,
 };
 use crate::kms::KmsBridge;
 use bucket_cell::bucket::{
@@ -36,6 +36,21 @@ const MAX_JS_SAFE_INT: f64 = 9_007_199_254_740_991.0;
 
 /// Maximum single JS <-> Wasm transfer buffer length (64 MiB; review 514 #3263).
 const MAX_JS_TRANSFER_BYTES: usize = 64 << 20;
+
+/// Copies a JS `Uint8Array` into Rust only AFTER validating its length against
+/// `MAX_JS_TRANSFER_BYTES`, preventing unbounded WASM linear-memory allocation by a caller
+/// (review 522 #3360).
+fn copy_bounded_js_bytes(label: &str, data: &Uint8Array) -> Result<Vec<u8>, JsValue> {
+    let len = data.length() as usize;
+    if len > MAX_JS_TRANSFER_BYTES {
+        return Err(js_err(format!(
+            "{label} ({len} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)"
+        )));
+    }
+    let mut out = vec![0u8; len];
+    data.copy_to(&mut out);
+    Ok(out)
+}
 
 fn parse_js_u64(label: &str, value: f64) -> Result<u64, JsValue> {
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_JS_SAFE_INT {
@@ -571,17 +586,12 @@ impl BrowserCellHandle {
         Ok(Uint8Array::from(buf.as_slice()))
     }
 
-    pub async fn write(&self, offset: f64, data: &[u8]) -> Result<(), JsValue> {
+    pub async fn write(&self, offset: f64, data: &Uint8Array) -> Result<(), JsValue> {
         let off = parse_js_u64("write offset", offset)?;
-        if data.len() > MAX_JS_TRANSFER_BYTES {
-            return Err(js_err(format!(
-                "write length ({} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)",
-                data.len()
-            )));
-        }
+        let bytes = copy_bounded_js_bytes("write length", data)?;
         let _end =
-            off.checked_add(data.len() as u64).ok_or_else(|| js_err("write range overflow"))?;
-        self.cell.write(off, data).await.map_err(js_err)
+            off.checked_add(bytes.len() as u64).ok_or_else(|| js_err("write range overflow"))?;
+        self.cell.write(off, &bytes).await.map_err(js_err)
     }
 
     pub async fn discard(&self, offset: f64, length: f64) -> Result<(), JsValue> {
@@ -648,10 +658,11 @@ impl BrowserCellHandle {
         &self,
         key: &str,
         part_index: f64,
-        stored_bytes: &[u8],
+        stored_bytes: &Uint8Array,
     ) -> Result<(), JsValue> {
         let idx = parse_js_u64("part_index", part_index)?;
-        self.cell.ingest_prefetched_part(key, idx, stored_bytes).await.map_err(js_err)
+        let bytes = copy_bounded_js_bytes("prefetched part", stored_bytes)?;
+        self.cell.ingest_prefetched_part(key, idx, &bytes).await.map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = "prefetchBootOrder")]
@@ -682,16 +693,11 @@ impl BrowserCellHandle {
     pub async fn write_snapshot_chunk(
         &self,
         guest_ram_offset: f64,
-        chunk: &[u8],
+        chunk: &Uint8Array,
     ) -> Result<(), JsValue> {
         let off = parse_js_u64("guest_ram_offset", guest_ram_offset)?;
-        if chunk.len() > MAX_JS_TRANSFER_BYTES {
-            return Err(js_err(format!(
-                "snapshot chunk ({} bytes) exceeds maximum single transfer size ({MAX_JS_TRANSFER_BYTES} bytes)",
-                chunk.len()
-            )));
-        }
-        self.cell.write_snapshot_chunk(off, chunk).await.map_err(js_err)
+        let bytes = copy_bounded_js_bytes("snapshot chunk", chunk)?;
+        self.cell.write_snapshot_chunk(off, &bytes).await.map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = "commitKernelSnapshot")]
@@ -709,16 +715,10 @@ impl BrowserCellHandle {
     pub async fn save_kernel_snapshot(
         &self,
         metadata_json: &str,
-        ram: &[u8],
+        ram: &Uint8Array,
     ) -> Result<String, JsValue> {
-        if ram.len() > MAX_JS_TRANSFER_BYTES {
-            return Err(js_err(format!(
-                "saveKernelSnapshot RAM ({} bytes) exceeds single-call limit ({MAX_JS_TRANSFER_BYTES}); \
-                 use beginKernelSnapshot/writeSnapshotChunk/commitKernelSnapshot",
-                ram.len()
-            )));
-        }
-        let info = self.cell.save_kernel_snapshot(metadata_json, ram).await.map_err(js_err)?;
+        let bytes = copy_bounded_js_bytes("saveKernelSnapshot RAM", ram)?;
+        let info = self.cell.save_kernel_snapshot(metadata_json, &bytes).await.map_err(js_err)?;
         serde_json::to_string(&info).map_err(js_err)
     }
 
@@ -880,6 +880,33 @@ pub fn head_key_js(cell_id: &str) -> Result<String, JsValue> {
     Ok(bucket_cell::layout::head(cell))
 }
 
+/// Returns the authoritative R2 object key for `cell_id`'s version checkpoint at `(at, epoch)`.
+#[wasm_bindgen(js_name = "checkpointKey")]
+pub fn checkpoint_key_js(cell_id: &str, at: f64, epoch: f64) -> Result<String, JsValue> {
+    let cell = parse_cell(cell_id)?;
+    let at_u64 = parse_js_u64("checkpoint at", at)?;
+    let epoch_u64 = parse_js_u64("checkpoint epoch", epoch)?;
+    Ok(bucket_cell::layout::checkpoint(cell, at_u64, epoch_u64))
+}
+
+/// Returns the authoritative R2 object key for the clone reference from `parent_cell` at `at` to
+/// `child_cell`.
+#[wasm_bindgen(js_name = "referenceKey")]
+pub fn reference_key_js(parent_cell: &str, at: f64, child_cell: &str) -> Result<String, JsValue> {
+    let parent = parse_cell(parent_cell)?;
+    let at_u64 = parse_js_u64("reference at", at)?;
+    let child = parse_cell(child_cell)?;
+    Ok(bucket_cell::layout::reference(parent, at_u64, child))
+}
+
+/// Decodes a checkpoint's live extent keys and signing DEK generation for exact shared-version
+/// object and KEK scoping (review 522 #3334, #3335, #3336).
+#[wasm_bindgen(js_name = "inspectCheckpointScope")]
+pub fn inspect_checkpoint_scope_js(checkpoint_bytes: &[u8]) -> Result<String, JsValue> {
+    let scope = inspect_checkpoint_scope(checkpoint_bytes).map_err(js_err)?;
+    serde_json::to_string(&scope).map_err(js_err)
+}
+
 /// Decodes a cell's raw `head` bytes into a JSON [`crate::HeadSummary`].
 #[wasm_bindgen(js_name = "inspectHead")]
 pub fn inspect_head_js(cell_id: &str, bytes: &[u8]) -> Result<String, JsValue> {
@@ -889,29 +916,35 @@ pub fn inspect_head_js(cell_id: &str, bytes: &[u8]) -> Result<String, JsValue> {
 }
 
 /// Verifies whether `wrapped_bytes` belongs to `cell_id`'s live (non-deleted, non-shredded) `head`
-/// (review 514 #3249).
+/// and (when `max_shared_dek_gen` is given) is bounded to DEKs up to that generation (review 514
+/// #3249, review 522 #3336).
 #[wasm_bindgen(js_name = "verifyHeadKek")]
 pub fn verify_head_kek_js(
     cell_id: &str,
     head_bytes: &[u8],
     wrapped_bytes: &[u8],
+    max_shared_dek_gen: Option<u32>,
 ) -> Result<String, JsValue> {
     let cell = parse_cell(cell_id)?;
-    let check = verify_head_kek(cell, head_bytes, wrapped_bytes).map_err(js_err)?;
+    let check =
+        verify_head_kek(cell, head_bytes, wrapped_bytes, max_shared_dek_gen).map_err(js_err)?;
     serde_json::to_string(&check).map_err(js_err)
 }
 
 /// Validates a client-submitted `head` creation (`prev_bytes = None`) or CAS update
-/// (`prev_bytes = Some(...)`) server-side (review 514 #3249, #3251).
+/// (`prev_bytes = Some(...)`) server-side against the bucket's `formats` ratchet (review 514
+/// #3249, #3251; review 522 #3339, #3340, #3341).
 #[wasm_bindgen(js_name = "validateHeadTransition")]
 pub fn validate_head_transition_js(
     cell_id: &str,
+    formats_bytes: Option<Vec<u8>>,
     prev_bytes: Option<Vec<u8>>,
     next_bytes: &[u8],
 ) -> Result<String, JsValue> {
     let cell = parse_cell(cell_id)?;
     let transition =
-        validate_head_transition(cell, prev_bytes.as_deref(), next_bytes).map_err(js_err)?;
+        validate_head_transition(cell, formats_bytes.as_deref(), prev_bytes.as_deref(), next_bytes)
+            .map_err(js_err)?;
     serde_json::to_string(&transition).map_err(js_err)
 }
 
@@ -945,21 +978,27 @@ pub async fn materialize_shared_checkpoint_js(
 }
 
 /// Gateway helper: wraps a 32-byte `Cell KEK` using real `BucketKms` (`CLADEFS_MASTER_KEY`).
+/// Copies directly from JS `Uint8Array` into a [`Zeroizing`] stack buffer and wipes the JS view
+/// immediately so plaintext key material is never left in unzeroized WASM heap memory (review 522
+/// #3361).
 #[wasm_bindgen(js_name = "kmsWrap")]
 pub async fn kms_wrap(
     bucket: BucketBridge,
     master_keys_text: &str,
     tenant_base32: &str,
-    key_bytes: &[u8],
+    key_bytes: &Uint8Array,
 ) -> Result<Uint8Array, JsValue> {
+    if key_bytes.length() as usize != KEY_LEN {
+        return Err(js_err("KEK must be exactly 32 bytes"));
+    }
+    let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+    key_bytes.copy_to(&mut raw[..]);
+    key_bytes.fill(0, 0, key_bytes.length());
+    let secret = Secret::from_bytes(&raw);
     let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
     let master_keys = MasterKeys::parse(master_keys_text, "CLADEFS_MASTER_KEY").map_err(js_err)?;
     let tenant = base32_id::parse(tenant_base32)
         .ok_or_else(|| js_err(format!("invalid base32 tenant id {tenant_base32:?}")))?;
-    let raw = Zeroizing::new(
-        <[u8; KEY_LEN]>::try_from(key_bytes).map_err(|_| js_err("KEK must be exactly 32 bytes"))?,
-    );
-    let secret = Secret::from_bytes(&raw);
     let kms = GatewayBucketKms::new(bucket, master_keys);
     let wrapped = kms.wrap_for_tenant(tenant, &secret).await.map_err(js_err)?;
     Ok(Uint8Array::from(wrapped.0.as_slice()))

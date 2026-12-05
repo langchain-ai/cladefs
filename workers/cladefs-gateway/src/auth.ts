@@ -46,6 +46,11 @@ export interface ScopedTokenClaims {
 	sharedBases?: string[];
 	/** Allow mutating operations (PUT objects, KMS wrap, fencing claims). */
 	write?: boolean;
+	/**
+	 * Explicit grant allowing read-evidence uploads against foreign shared base versions even
+	 * without a writable fork child association (review 522 #3363).
+	 */
+	writeEvidence?: boolean;
 	/** Optional Unix epoch expiration in milliseconds. */
 	expMs?: number;
 }
@@ -57,6 +62,18 @@ export interface AuthContext {
 	readPublicBases: boolean;
 	sharedBases: ReadonlySet<string> | null;
 	write: boolean;
+	writeEvidence: boolean;
+}
+
+export interface ForeignReadScope {
+	/** Exact R2 object keys live in the authorized shared version(s) / fork checkpoint(s). */
+	liveKeys: ReadonlySet<string>;
+	/** Exact (at, epoch) version points authorized for checkpoints and read evidence. */
+	authorizedPoints: ReadonlyArray<{ at: number; epoch: number }>;
+	/** True when caller holds a verified completed fork referencing this parent (survives unshare). */
+	hasAuthorizedFork: boolean;
+	/** Highest signing DEK generation across authorized checkpoints, or null if none materialized. */
+	maxDekGen: number | null;
 }
 
 export interface AuthEnv {
@@ -64,11 +81,20 @@ export interface AuthEnv {
 	CLADEFS_SIGNING_SECRET?: string;
 }
 
-// Cladefs base32_id Crockford-like alphabet (digits + lowercase excluding i, l, o, u), 1..13 chars.
-const BASE32_ID_RE = /^[0-9a-hjkmnp-tv-z]{1,13}$/;
+// Exact cladefs `base32_id` Crockford alphabet (digits + lowercase excluding i, l, o, u), 1..13
+// chars, bounded to `u64::MAX` (`fzzzzzzzzzzzz`; review 522 #3364).
+const BASE32_DIGITS = "0123456789abcdefghjkmnpqrstvwxyz";
+const MAX_U64 = 18446744073709551615n;
 
 export function normalizeShortId(id: string): string | null {
-	if (!BASE32_ID_RE.test(id)) return null;
+	if (id.length === 0 || id.length > 13) return null;
+	let value = 0n;
+	for (let i = 0; i < id.length; i++) {
+		const digit = BASE32_DIGITS.indexOf(id[i]);
+		if (digit < 0) return null;
+		value = value * 32n + BigInt(digit);
+		if (value > MAX_U64) return null;
+	}
 	const stripped = id.replace(/^0+/, "");
 	return stripped.length === 0 ? "0" : stripped;
 }
@@ -188,6 +214,12 @@ function parseAndValidateClaims(
 		write = obj.write;
 	}
 
+	let writeEvidence = false;
+	if (obj.writeEvidence !== undefined) {
+		if (typeof obj.writeEvidence !== "boolean") return null;
+		writeEvidence = obj.writeEvidence;
+	}
+
 	let expMs: number | undefined;
 	if (obj.expMs !== undefined) {
 		if (typeof obj.expMs !== "number" || !Number.isFinite(obj.expMs) || obj.expMs < 0) {
@@ -203,6 +235,7 @@ function parseAndValidateClaims(
 		...(readPublicBases ? { readPublicBases } : {}),
 		...(canonicalSharedBases !== undefined ? { sharedBases: canonicalSharedBases } : {}),
 		...(write ? { write } : {}),
+		...(writeEvidence ? { writeEvidence } : {}),
 		...(expMs !== undefined ? { expMs } : {}),
 	};
 
@@ -213,6 +246,7 @@ function parseAndValidateClaims(
 		readPublicBases,
 		sharedBases,
 		write,
+		writeEvidence,
 	};
 
 	return { canonical, auth };
@@ -290,6 +324,7 @@ export async function authenticate(
 			readPublicBases: true,
 			sharedBases: null,
 			write: true,
+			writeEvidence: true,
 		};
 	}
 
@@ -335,25 +370,35 @@ export function canProbeForeignSharedBase(auth: AuthContext, cellId: string): bo
 
 /**
  * Authorizes a foreign-tenant read of `cellId` (and optionally a specific classified object key)
- * against the cell's authoritative R2 `head` (review 514 #3248).
+ * against the cell's authoritative R2 `head` AND exact checkpoint scope (review 514 #3248; review
+ * 522 #3334, #3335).
  *
- * A foreign cell is readable ONLY if it is live (not deleted, shredded, forking, or promoting)
- * AND either belongs to `DEFAULT_TENANT` or has at least one `shared: true` version — and for
- * segment/extent/checkpoint/evidence keys, the object's segment must be reachable from a shared
- * version (not private data written after the last shared version).
+ * - A foreign cell is readable ONLY if it is live (not deleted, shredded, forking, or promoting)
+ *   AND either the caller holds an authorized completed fork referencing it (`scope.hasAuthorizedFork`,
+ *   which survives parent unshare per doc-7) OR `canProbeForeignSharedBase` holds AND the parent
+ *   is in `DEFAULT_TENANT` or has at least one `shared: true` version.
+ * - For non-default-tenant foreign reads, `segment` and `extent` objects are allowed ONLY when
+ *   their exact key is present in `scope.liveKeys` (decoded from the authorized version/fork
+ *   checkpoint), so overwritten or freed pre-share segments are never exposed.
+ * - `checkpoint` and `evidence` objects are allowed ONLY at exact `(at, epoch)` / `at` points
+ *   present in `scope.authorizedPoints`.
  */
 export function authorizeForeignSharedRead(
 	auth: AuthContext,
 	head: HeadAuthSummary | null,
 	classified?: KeyClassification,
+	objectKey?: string,
+	scope?: ForeignReadScope | null,
 ): boolean {
 	if (auth.admin) return true;
 	if (!head) return false;
-	if (!canProbeForeignSharedBase(auth, head.cell)) return false;
 	if (head.deleted || head.shredded || head.forking || head.promoting) return false;
 
+	const hasAuthorizedFork = scope?.hasAuthorizedFork === true;
 	const sharedVersions = head.versions.filter((v) => v.shared);
-	if (!head.defaultTenant && sharedVersions.length === 0) {
+	const hasPublicAccess =
+		canProbeForeignSharedBase(auth, head.cell) && (head.defaultTenant || sharedVersions.length > 0);
+	if (!hasAuthorizedFork && !hasPublicAccess) {
 		return false;
 	}
 
@@ -368,22 +413,29 @@ export function authorizeForeignSharedRead(
 		return true;
 	}
 
-	if (head.defaultTenant) {
+	if (head.defaultTenant && hasPublicAccess) {
 		return true;
 	}
 
-	const maxSharedAt = sharedVersions.reduce((acc, v) => Math.max(acc, v.at), -1);
+	const points =
+		scope?.authorizedPoints ?? sharedVersions.map((v) => ({ at: v.at, epoch: v.epoch }));
 	if (classified.kind === "evidence") {
+		return classified.segment !== undefined && points.some((p) => p.at === classified.segment);
+	}
+	if (classified.kind === "checkpoint") {
 		return (
-			classified.segment !== undefined && sharedVersions.some((v) => v.at === classified.segment)
+			classified.segment !== undefined &&
+			classified.epoch !== undefined &&
+			points.some((p) => p.at === classified.segment && p.epoch === classified.epoch)
 		);
 	}
-	if (
-		classified.kind === "segment" ||
-		classified.kind === "extent" ||
-		classified.kind === "checkpoint"
-	) {
-		return classified.segment !== undefined && classified.segment <= maxSharedAt;
+	if (classified.kind === "segment" || classified.kind === "extent") {
+		return (
+			objectKey !== undefined &&
+			scope !== undefined &&
+			scope !== null &&
+			scope.liveKeys.has(objectKey)
+		);
 	}
 	return false;
 }
@@ -392,35 +444,58 @@ export function authorizeForeignSharedRead(
  * Authorizes a foreign-tenant write of a `reference` or `evidence` object under a shared parent
  * cell, verifying BOTH that the parent's R2 `head` exposes a shared (or default-tenant) version
  * at the exact requested segment `at` AND that the submitting tenant/child obeys the caller's
- * allowlist (review 514 #3250).
+ * allowlist (review 514 #3250; review 522 #3363).
  */
 export function authorizeForeignSharedWrite(
 	auth: AuthContext,
 	classified: KeyClassification,
 	parentHead: HeadAuthSummary | null,
+	authorizedWritableForkAt?: number | null,
 ): boolean {
 	if (auth.admin) return true;
-	if (!auth.write || !auth.readPublicBases || !auth.tenant) return false;
+	if (!auth.write || !auth.tenant) return false;
 	if (!parentHead || !classified.cell) return false;
-	if (!canProbeForeignSharedBase(auth, parentHead.cell)) return false;
 	if (parentHead.deleted || parentHead.shredded || parentHead.forking || parentHead.promoting) {
 		return false;
 	}
 	if (classified.segment === undefined) return false;
+
+	if (classified.kind === "evidence") {
+		// Submitting tenant in the evidence key must match the authenticated tenant.
+		if (
+			classified.evidenceTenant === undefined ||
+			normalizeShortId(classified.evidenceTenant) !== auth.tenant
+		) {
+			return false;
+		}
+		// Require either a verified writable fork child originating at this exact segment (which
+		// also works after parent unshare) OR an explicit `writeEvidence` grant on a non-empty
+		// cell scope against a currently shared/default version (review 522 #3363).
+		if (authorizedWritableForkAt !== undefined && authorizedWritableForkAt === classified.segment) {
+			return true;
+		}
+		if (
+			!auth.writeEvidence ||
+			!auth.readPublicBases ||
+			!canProbeForeignSharedBase(auth, parentHead.cell)
+		) {
+			return false;
+		}
+		if (auth.cells !== null && auth.cells.size === 0) {
+			return false;
+		}
+		return parentHead.versions.some(
+			(v) => v.at === classified.segment && (parentHead.defaultTenant || v.shared),
+		);
+	}
+
+	if (!auth.readPublicBases || !canProbeForeignSharedBase(auth, parentHead.cell)) return false;
 
 	// Parent must actually have a version at `classified.segment` that is shared (or default tenant).
 	const matchingVersion = parentHead.versions.find(
 		(v) => v.at === classified.segment && (parentHead.defaultTenant || v.shared),
 	);
 	if (!matchingVersion) return false;
-
-	if (classified.kind === "evidence") {
-		// Submitting tenant in the evidence key must match the authenticated tenant.
-		return (
-			classified.evidenceTenant !== undefined &&
-			normalizeShortId(classified.evidenceTenant) === auth.tenant
-		);
-	}
 
 	if (classified.kind === "reference") {
 		if (!classified.referenceChild) return false;

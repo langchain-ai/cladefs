@@ -217,22 +217,38 @@ pub async fn create_fork_head(
     }
 
     let ref_key = layout::reference(origin.parent, origin.at, child);
-    if rules().references {
-        let storage = bucket.storage_for(origin.parent).await?;
-        let format = layout::format_for_storage(storage);
-        let bytes = layout::encode(&layout::Reference::of_format(owner, format));
-        bucket::create(bucket, &ref_key, bytes).await?;
-    }
+    let mut ref_written = false;
+    let ref_err: Option<Error> = if rules().references {
+        match bucket.storage_for(origin.parent).await {
+            Ok(storage) => {
+                let format = layout::format_for_storage(storage);
+                let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+                match bucket::create(bucket, &ref_key, bytes).await {
+                    Ok(_) => {
+                        ref_written = true;
+                        None
+                    }
+                    Err(err) => Some(err.into()),
+                }
+            }
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
 
     // Re-read parent head AFTER the reference is durable to linearize with concurrent
-    // drop_versions / unshare / delete / shred.
-    let parent_after = head::get(bucket, origin.parent).await;
-    let refused = match parent_after {
-        Ok(parent) => check_parent(parent.as_ref()).err(),
-        Err(err) => Some(err),
+    // drop_versions / unshare / delete / shred (or abandon cleanly if reference creation itself
+    // failed so `child` is never left stranded in `Made::Forking`; review 522 #3343).
+    let refused = match ref_err {
+        Some(err) => Some(err),
+        None => match head::get(bucket, origin.parent).await {
+            Ok(parent) => check_parent(parent.as_ref()).err(),
+            Err(err) => Some(err),
+        },
     };
     if let Some(err) = refused {
-        // Abandon the Forking head and best-effort retire the reference we wrote.
+        // Abandon the Forking head and best-effort retire the reference if written.
         let _ = change(bucket, child, Start::Found(left), |found| match found {
             Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
                 Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },
@@ -241,7 +257,7 @@ pub async fn create_fork_head(
             _ => Ok(Step::Stop(())),
         })
         .await;
-        if rules().references {
+        if ref_written && rules().references {
             // Best-effort cleanup of the abandoned fork's reference; GC reaps any remnant.
             let _ = retire_one(bucket, &ref_key).await;
         }

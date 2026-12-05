@@ -179,6 +179,17 @@ export class CladefsMemoryCell {
 		return this.#device.readSnapshotRam(info, guestRamOffset, length);
 	}
 
+	/** Streams guest RAM from a loaded `KernelSnapshot` in bounded chunks (review 522 #3359). */
+	async readSnapshotRamChunks(
+		info: KernelSnapshotInfo,
+		guestRamOffset: number,
+		length: number,
+		onChunk: (offset: number, chunk: Uint8Array) => void | Promise<void>,
+		chunkBytes?: number,
+	): Promise<void> {
+		return this.#device.readSnapshotRamChunks(info, guestRamOffset, length, onChunk, chunkBytes);
+	}
+
 	async makeVersion(keepLast?: number): Promise<VersionInfo> {
 		return this.#device.makeVersion(keepLast);
 	}

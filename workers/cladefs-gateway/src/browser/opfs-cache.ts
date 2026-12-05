@@ -318,18 +318,17 @@ export class OpfsPartCache implements PartCacheBridge {
 			for await (const [name, handleUnknown] of this.#dir.entries()) {
 				if (!name.endsWith(".part")) continue;
 				const handle = handleUnknown as OpfsFileHandle | undefined;
-				let size = fromManifest.get(name)?.bytes;
-				if (size === undefined || size === 0) {
-					try {
-						const fh = handle?.getFile
-							? handle
-							: await this.#dir.getFileHandle(name, { create: false });
-						const file = await fh.getFile();
-						size =
-							typeof file.size === "number" ? file.size : (await file.arrayBuffer()).byteLength;
-					} catch {
-						continue;
-					}
+				// Always read actual on-disk size instead of trusting potentially stale nonzero
+				// manifest sizes after a crash or cross-tab rewrite (review 522 #3356).
+				let size: number;
+				try {
+					const fh = handle?.getFile
+						? handle
+						: await this.#dir.getFileHandle(name, { create: false });
+					const file = await fh.getFile();
+					size = typeof file.size === "number" ? file.size : (await file.arrayBuffer()).byteLength;
+				} catch {
+					continue;
 				}
 				const prev = fromManifest.get(name);
 				const lastAccess = prev ? prev.lastAccess : ++this.#tick;
@@ -420,6 +419,10 @@ export class OpfsPartCache implements PartCacheBridge {
 		if (!payload) {
 			this.misses++;
 			await this.#withLock(async () => {
+				// Reconcile authoritative manifest & disk entries under lock before removing the
+				// corrupt entry so we never overwrite another tab's committed entries (review 522
+				// #3356).
+				await this.#reconcileBeforeWrite();
 				await this.#evictName(name);
 				await this.#persistIndex();
 			});
@@ -455,20 +458,56 @@ export class OpfsPartCache implements PartCacheBridge {
 		});
 	}
 
-	/** Merge any entries written by another tab into our index before updating & persisting. */
+	/** Reconcile authoritative manifest and disk membership/sizes under lock (review 522 #3356). */
 	async #reconcileBeforeWrite(): Promise<void> {
 		const latest = await this.#readManifestIntoMap();
+		if (typeof this.#dir.entries === "function") {
+			const nextIndex = new Map<string, IndexEntry>();
+			let total = 0;
+			for await (const [name, handleUnknown] of this.#dir.entries()) {
+				if (!name.endsWith(".part")) continue;
+				const handle = handleUnknown as OpfsFileHandle | undefined;
+				let size: number;
+				try {
+					const fh = handle?.getFile
+						? handle
+						: await this.#dir.getFileHandle(name, { create: false });
+					const file = await fh.getFile();
+					size = typeof file.size === "number" ? file.size : (await file.arrayBuffer()).byteLength;
+				} catch {
+					continue;
+				}
+				const fromManifest = latest.get(name);
+				const fromLocal = this.#index.get(name);
+				const lastAccess =
+					Math.max(fromManifest?.lastAccess ?? 0, fromLocal?.lastAccess ?? 0) || ++this.#tick;
+				this.#tick = Math.max(this.#tick, lastAccess);
+				nextIndex.set(name, { name, bytes: size, lastAccess });
+				total += size;
+			}
+			this.#index.clear();
+			for (const [k, v] of nextIndex) {
+				this.#index.set(k, v);
+			}
+			this.#totalBytes = total;
+			return;
+		}
+		// Fallback when directory iteration is unavailable: replace membership from the latest
+		// persisted manifest while preserving newer local access ticks.
+		const nextIndex = new Map<string, IndexEntry>();
+		let total = 0;
 		for (const [name, entry] of latest) {
 			const existing = this.#index.get(name);
-			if (!existing) {
-				this.#index.set(name, entry);
-				this.#totalBytes += entry.bytes;
-				this.#tick = Math.max(this.#tick, entry.lastAccess);
-			} else if (entry.lastAccess > existing.lastAccess) {
-				existing.lastAccess = entry.lastAccess;
-				this.#tick = Math.max(this.#tick, entry.lastAccess);
-			}
+			const lastAccess = Math.max(entry.lastAccess, existing?.lastAccess ?? 0);
+			this.#tick = Math.max(this.#tick, lastAccess);
+			nextIndex.set(name, { name, bytes: entry.bytes, lastAccess });
+			total += entry.bytes;
 		}
+		this.#index.clear();
+		for (const [k, v] of nextIndex) {
+			this.#index.set(k, v);
+		}
+		this.#totalBytes = total;
 	}
 
 	async #evictName(name: string): Promise<void> {

@@ -26,6 +26,10 @@ export interface GatewayClientOptions {
 	fetchImpl?: FetchLike;
 	/** Optional clock override in ms (defaults to `Date.now`). */
 	nowMs?: () => number;
+	/** Optional per-claim secret bound to an active writer handle (review 522 #3338). */
+	claimSecret?: string;
+	/** Optional child fork cell ID forwarded via `X-Cladefs-Fork-Cell` (review 522 #3335). */
+	forkCell?: string;
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -71,18 +75,43 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 	readonly #token?: string;
 	readonly #fetch: FetchLike;
 	readonly #nowMs: () => number;
+	readonly #claimSecret?: string;
+	readonly #forkCell?: string;
 
 	constructor(options: GatewayClientOptions) {
 		this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
 		this.#token = options.token;
 		this.#fetch = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
 		this.#nowMs = options.nowMs ?? Date.now;
+		this.#claimSecret = options.claimSecret;
+		this.#forkCell = options.forkCell;
+	}
+
+	/**
+	 * Returns a lightweight scoped view of this client attaching `X-Cladefs-Claim-Secret` and/or
+	 * `X-Cladefs-Fork-Cell` without mutating any shared client instance (review 522 #3335, #3338).
+	 */
+	withScope(scope: { claimSecret?: string; forkCell?: string }): GatewayBucketClient {
+		return new GatewayBucketClient({
+			baseUrl: this.#baseUrl,
+			token: this.#token,
+			fetchImpl: this.#fetch,
+			nowMs: this.#nowMs,
+			claimSecret: scope.claimSecret ?? this.#claimSecret,
+			forkCell: scope.forkCell ?? this.#forkCell,
+		});
 	}
 
 	#headers(extra?: Record<string, string>): Headers {
 		const h = new Headers(extra);
 		if (this.#token) {
 			h.set("authorization", `Bearer ${this.#token}`);
+		}
+		if (this.#claimSecret) {
+			h.set("x-cladefs-claim-secret", this.#claimSecret);
+		}
+		if (this.#forkCell) {
+			h.set("x-cladefs-fork-cell", this.#forkCell);
 		}
 		return h;
 	}
@@ -214,6 +243,11 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 			headers,
 			body: bytes,
 		});
+		// Explicit coordinator fencing refusal is terminal (`Denied` -> non-retryable refusal) so
+		// `bucket::update` surfaces fencing immediately instead of looping (review 522 #3358).
+		if (resp.headers.get("x-cladefs-fenced") === "1") {
+			throw makeCodedError("Denied", (await resp.text()) || "fenced by coordinator");
+		}
 		if (resp.status === 409 && mode === "create") return null;
 		if (resp.status === 412 && mode === "update") return null;
 		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());
@@ -323,7 +357,7 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 		cellId: string,
 		holder: string,
 		token: string,
-		options?: { softTtlMs?: number },
+		options?: { softTtlMs?: number; claimSecret?: string },
 	): Promise<ActivateResponse> {
 		const [tenant, cell] = cellId.split("/");
 		const resp = await this.#fetch(
@@ -334,6 +368,7 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 				body: JSON.stringify({
 					holder,
 					token,
+					claimSecret: options?.claimSecret ?? this.#claimSecret,
 					softTtlMs: options?.softTtlMs,
 				}),
 			},
@@ -359,28 +394,38 @@ export class GatewayBucketClient implements BucketBridge, KmsProxyBridge {
 		return (await resp.json()) as { key: string; created: boolean; at: number; epoch: number };
 	}
 
-	async heartbeatCell(cellId: string, holder: string, token: string): Promise<HeartbeatResponse> {
+	async heartbeatCell(
+		cellId: string,
+		holder: string,
+		token: string,
+		claimSecret?: string,
+	): Promise<HeartbeatResponse> {
 		const [tenant, cell] = cellId.split("/");
 		const resp = await this.#fetch(
 			this.#url(`/v1/cells/${encodeURIComponent(tenant)}/${encodeURIComponent(cell)}/heartbeat`),
 			{
 				method: "POST",
 				headers: this.#headers({ "content-type": "application/json" }),
-				body: JSON.stringify({ holder, token }),
+				body: JSON.stringify({ holder, token, claimSecret: claimSecret ?? this.#claimSecret }),
 			},
 		);
 		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());
 		return (await resp.json()) as HeartbeatResponse;
 	}
 
-	async releaseCell(cellId: string, holder: string, token: string): Promise<boolean> {
+	async releaseCell(
+		cellId: string,
+		holder: string,
+		token: string,
+		claimSecret?: string,
+	): Promise<boolean> {
 		const [tenant, cell] = cellId.split("/");
 		const resp = await this.#fetch(
 			this.#url(`/v1/cells/${encodeURIComponent(tenant)}/${encodeURIComponent(cell)}/release`),
 			{
 				method: "POST",
 				headers: this.#headers({ "content-type": "application/json" }),
-				body: JSON.stringify({ holder, token }),
+				body: JSON.stringify({ holder, token, claimSecret: claimSecret ?? this.#claimSecret }),
 			},
 		);
 		if (!resp.ok) throw mapHttpError(resp.status, await resp.text());

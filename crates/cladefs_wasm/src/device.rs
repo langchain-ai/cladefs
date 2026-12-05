@@ -105,10 +105,26 @@ impl MadeVersion {
     }
 }
 
+struct PreparedSeal {
+    batch_extents: Vec<(ExtentId, Vec<u8>)>,
+    batch_free_count: usize,
+    data_len: u64,
+    own_uploads: Vec<(String, Bytes)>,
+    seg_key: String,
+    seg_bytes: Bytes,
+    footer: Footer,
+    next_chain: Chain,
+    commit_epoch: u64,
+    version_cut: Option<NewVersion>,
+}
+
 struct WriterState {
     held: Held,
     chain: Chain,
     next_commit_epoch: u64,
+    /// Exact framed bytes of an in-flight seal kept across pre-CAS upload retries so retries
+    /// upload byte-identical ciphertext and match `Created::Exists` cleanly (review 522 #3349).
+    in_flight_seal: Option<PreparedSeal>,
 }
 
 struct EvidenceRecorder {
@@ -240,7 +256,12 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                 pending_frees: Vec::new(),
                 evidence,
             }),
-            writer: futures::lock::Mutex::new(Some(WriterState { held, chain, next_commit_epoch })),
+            writer: futures::lock::Mutex::new(Some(WriterState {
+                held,
+                chain,
+                next_commit_epoch,
+                in_flight_seal: None,
+            })),
         }
     }
 
@@ -276,27 +297,55 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         self.mutable.lock().unwrap_or_else(|e| e.into_inner()).state.clone()
     }
 
-    /// Loads and validates `Tail` for `key`, caching the immutable raw tail bytes in `self.cache`.
-    async fn load_tail(&self, key: &str) -> Result<Tail, Error> {
+    /// Verifies that an authenticated `Tail`'s footer identity matches the storage `key` so a
+    /// swapped cache entry from another segment/extent under the same cell DEK is rejected
+    /// (review 522 #3344).
+    fn verify_tail_identity(key: &str, tail: &Tail) -> Result<(), Error> {
+        match layout::kind(key) {
+            layout::Kind::Segment { segment, epoch, .. } => {
+                let footer = layout::decode_segment_footer(tail.footer())?;
+                if footer.segment != segment || footer.epoch != epoch {
+                    return Err(Error::Corrupt(format!(
+                        "{key}: authenticated segment footer (seg {}, epoch {}) does not match key",
+                        footer.segment, footer.epoch
+                    )));
+                }
+                Ok(())
+            }
+            layout::Kind::Extent { cell, sequence, .. } => {
+                let ext = layout::decode_own_extent_footer(tail.footer())?;
+                if ext != ExtentId::new(cell.id, sequence) {
+                    return Err(Error::Corrupt(format!(
+                        "{key}: authenticated own-extent footer {ext:?} does not match key"
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens `Parts` for `key` under the owning cell's DEK ring, verifying table & footer MACs AND
+    /// matching the authenticated footer identity against `key` on both cache hits and misses
+    /// (review 522 #3344).
+    async fn open_parts(&self, key: &str) -> Result<Parts, Error> {
+        let owner = layout::owner(key)
+            .ok_or_else(|| Error::Corrupt(format!("{key}: key has no owning cell")))?;
+        let view = self.ring.of(owner.id);
         if let Some(cached) = self.cache.get_tail(key).await
             && let Ok(tail) = Tail::of(key, cached)
+            && let Ok(parts) = tail.open(&view)
+            && Self::verify_tail_identity(key, &tail).is_ok()
         {
-            return Ok(tail);
+            return Ok(parts);
         }
         let Some(tail) = object::tail(&*self.bucket, key).await? else {
             return Err(Error::Lost(key.to_owned()));
         };
-        self.cache.put_tail(key, tail.bytes.clone()).await;
-        Ok(tail)
-    }
-
-    /// Opens `Parts` for `key` under the owning cell's DEK ring, verifying table & footer MACs.
-    async fn open_parts(&self, key: &str) -> Result<Parts, Error> {
-        let owner = layout::owner(key)
-            .ok_or_else(|| Error::Corrupt(format!("{key}: key has no owning cell")))?;
-        let tail = self.load_tail(key).await?;
-        let view = self.ring.of(owner.id);
-        tail.open(&view)
+        let parts = tail.open(&view)?;
+        Self::verify_tail_identity(key, &tail)?;
+        self.cache.put_tail(key, tail.bytes).await;
+        Ok(parts)
     }
 
     /// Reads an unpacked 1 MiB part `(key, part_index)`.
@@ -632,147 +681,194 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let writer =
             writer_guard.as_mut().ok_or_else(|| Error::Read("cell has no active writer".into()))?;
 
-        // Promote open_extents into sealed_pending so they become write-once immediately while
-        // remaining readable and recoverable until head::swap succeeds (review 514 #3257, #3267).
-        let (batch_extents, frees, batch_free_count) = {
-            let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-            let open = std::mem::take(&mut st.open_extents);
-            for (id, bytes) in open {
-                st.sealed_pending.insert(id, bytes);
+        // If a previous seal attempt failed before `head::swap`, finish uploading that exact
+        // prepared ciphertext first so retries never regenerate fresh random salts and collide
+        // with their own earlier partial upload (review 522 #3349).
+        let reuse_prepared = writer.in_flight_seal.as_ref().is_some_and(|prep| {
+            prep.footer.contents.root.as_deref() == root
+                && prep.footer.contents.capacity == capacity
+                && prep.version_cut == version_cut
+        });
+
+        let prepared = if reuse_prepared {
+            writer.in_flight_seal.take().unwrap()
+        } else {
+            if writer.in_flight_seal.is_some() {
+                return Err(Error::Read(
+                    "previous upload attempt failed; retry the same flush or reopen the cell"
+                        .into(),
+                ));
             }
-            let extents: Vec<(ExtentId, Vec<u8>)> =
-                st.sealed_pending.iter().map(|(&id, b)| (id, b.clone())).collect();
-            let frees = st.pending_frees.clone();
-            let free_count = frees.len();
-            (extents, frees, free_count)
+            // Promote open_extents into sealed_pending so they become write-once immediately while
+            // remaining readable and recoverable until head::swap succeeds (review 514 #3257, #3267).
+            let (batch_extents, frees, batch_free_count) = {
+                let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
+                let open = std::mem::take(&mut st.open_extents);
+                for (id, bytes) in open {
+                    st.sealed_pending.insert(id, bytes);
+                }
+                let extents: Vec<(ExtentId, Vec<u8>)> =
+                    st.sealed_pending.iter().map(|(&id, b)| (id, b.clone())).collect();
+                let frees = st.pending_frees.clone();
+                let free_count = frees.len();
+                (extents, frees, free_count)
+            };
+
+            if batch_extents.is_empty()
+                && frees.is_empty()
+                && root.is_none()
+                && capacity.is_none()
+                && version_cut.is_none()
+            {
+                return Ok(None);
+            }
+
+            let encrypting = self.ring.try_encrypting()?;
+            let format = layout::format_for_storage(self.storage_version);
+            let epoch = writer.held.head.epoch;
+            let seg_num = writer.chain.next_segment();
+
+            let mut data = Vec::new();
+            let mut packed_extents: Vec<(ExtentId, u64, u64)> = Vec::new();
+            let mut own_meta: Vec<(u64, u64)> = Vec::new();
+            let mut own_uploads: Vec<(String, Bytes)> = Vec::new();
+            let mut max_seq = writer.chain.next_sequence();
+
+            for (extent, bytes) in &batch_extents {
+                if extent.cell == self.cell.id {
+                    max_seq = max_seq.max(extent.sequence.saturating_add(1));
+                }
+                if extent.cell == self.cell.id && bytes.len() >= OWN_EXTENT_THRESHOLD {
+                    let own_key = layout::extent(self.cell, epoch, seg_num, *extent);
+                    let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
+                    own_meta.push((extent.sequence, bytes.len() as u64));
+                    own_uploads.push((own_key, Bytes::from(framed)));
+                } else {
+                    let offset = data.len() as u64;
+                    let len = bytes.len() as u64;
+                    data.extend_from_slice(bytes);
+                    packed_extents.push((*extent, offset, len));
+                }
+            }
+
+            let commit_epoch = writer.next_commit_epoch;
+            let commit_tag = writer.chain.tag(commit_epoch);
+            let contents = Contents {
+                commits: vec![commit_tag],
+                extents: packed_extents,
+                own: own_meta,
+                frees,
+                root: root.map(|r| r.to_vec()),
+                next_sequence: max_seq,
+                capacity,
+                continued: None,
+                versions: version_cut.into_iter().collect(),
+            };
+
+            let mut next_chain = writer.chain;
+            let footer = next_chain.try_close(contents)?;
+            let footer_bytes = layout::encode_segment_footer_as(&footer, format);
+            let seg_bytes =
+                Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
+            let seg_key = layout::segment(self.cell, footer.segment, epoch);
+            let data_len = data.len() as u64;
+
+            PreparedSeal {
+                batch_extents,
+                batch_free_count,
+                data_len,
+                own_uploads,
+                seg_key,
+                seg_bytes,
+                footer,
+                next_chain,
+                commit_epoch,
+                version_cut,
+            }
         };
 
-        if batch_extents.is_empty()
-            && frees.is_empty()
-            && root.is_none()
-            && capacity.is_none()
-            && version_cut.is_none()
-        {
-            return Ok(None);
-        }
-
-        let encrypting = self.ring.try_encrypting()?;
-        let format = layout::format_for_storage(self.storage_version);
         let epoch = writer.held.head.epoch;
-        let seg_num = writer.chain.next_segment();
-
-        let mut data = Vec::new();
-        let mut packed_extents: Vec<(ExtentId, u64, u64)> = Vec::new();
-        let mut own_meta: Vec<(u64, u64)> = Vec::new();
-        let mut own_uploads: Vec<(String, Bytes)> = Vec::new();
-        let mut max_seq = writer.chain.next_sequence();
-
-        for (extent, bytes) in &batch_extents {
-            if extent.cell == self.cell.id {
-                max_seq = max_seq.max(extent.sequence.saturating_add(1));
-            }
-            if extent.cell == self.cell.id && bytes.len() >= OWN_EXTENT_THRESHOLD {
-                let own_key = layout::extent(self.cell, epoch, seg_num, *extent);
-                let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
-                own_meta.push((extent.sequence, bytes.len() as u64));
-                own_uploads.push((own_key, Bytes::from(framed)));
-            } else {
-                let offset = data.len() as u64;
-                let len = bytes.len() as u64;
-                data.extend_from_slice(bytes);
-                packed_extents.push((*extent, offset, len));
-            }
-        }
-
-        let commit_epoch = writer.next_commit_epoch;
-        let commit_tag = writer.chain.tag(commit_epoch);
-        let contents = Contents {
-            commits: vec![commit_tag],
-            extents: packed_extents,
-            own: own_meta,
-            frees,
-            root: root.map(|r| r.to_vec()),
-            next_sequence: max_seq,
-            capacity,
-            continued: None,
-            versions: version_cut.into_iter().collect(),
-        };
-
-        let mut next_chain = writer.chain;
-        let footer = next_chain.try_close(contents)?;
-        let footer_bytes = layout::encode_segment_footer_as(&footer, format);
-        let seg_bytes =
-            Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
-        let seg_key = layout::segment(self.cell, footer.segment, epoch);
 
         // Upload own extents first (required by cladefs recovery invariant: segment footer may
         // only reference own-extent objects that already exist in the bucket). Refuse any
-        // immutable key collision whose bytes differ (review 514 #3256).
-        for (own_key, own_bytes) in own_uploads {
-            match bucket::create(&*self.bucket, &own_key, own_bytes.to_vec()).await? {
-                Created::Created(_) => {}
-                Created::Exists(existing) if existing.bytes == own_bytes.as_ref() => {}
-                Created::Exists(_) => {
-                    return Err(Error::Corrupt(format!(
-                        "immutable own-extent collision at {own_key}"
-                    )));
+        // immutable key collision whose bytes differ (review 514 #3256), and keep `prepared`
+        // intact in `writer.in_flight_seal` on pre-CAS error so retries upload identical bytes
+        // (review 522 #3349).
+        for (own_key, own_bytes) in &prepared.own_uploads {
+            match bucket::create(&*self.bucket, own_key, own_bytes.to_vec()).await {
+                Ok(Created::Created(_)) => {}
+                Ok(Created::Exists(existing)) if existing.bytes == own_bytes.as_ref() => {}
+                Ok(Created::Exists(_)) => {
+                    let err_msg = format!("immutable own-extent collision at {own_key}");
+                    writer.in_flight_seal = Some(prepared);
+                    return Err(Error::Corrupt(err_msg));
+                }
+                Err(err) => {
+                    writer.in_flight_seal = Some(prepared);
+                    return Err(err.into());
                 }
             }
         }
-        match bucket::create(&*self.bucket, &seg_key, seg_bytes.to_vec()).await? {
-            Created::Created(_) => {}
-            Created::Exists(existing) if existing.bytes == seg_bytes.as_ref() => {}
-            Created::Exists(_) => {
-                return Err(Error::Corrupt(format!("immutable segment collision at {seg_key}")));
+        match bucket::create(&*self.bucket, &prepared.seg_key, prepared.seg_bytes.to_vec()).await {
+            Ok(Created::Created(_)) => {}
+            Ok(Created::Exists(existing)) if existing.bytes == prepared.seg_bytes.as_ref() => {}
+            Ok(Created::Exists(_)) => {
+                let key = prepared.seg_key.clone();
+                writer.in_flight_seal = Some(prepared);
+                return Err(Error::Corrupt(format!("immutable segment collision at {key}")));
+            }
+            Err(err) => {
+                writer.in_flight_seal = Some(prepared);
+                return Err(err.into());
             }
         }
 
-        let mut next_head = writer.held.head.clone().holding(epoch, footer.segment + 1);
-        if let Some(cut) = version_cut.as_ref() {
-            next_head = next_head.naming([(footer.segment, cut)]);
+        let mut next_head = writer.held.head.clone().holding(epoch, prepared.footer.segment + 1);
+        if let Some(cut) = prepared.version_cut.as_ref() {
+            next_head = next_head.naming([(prepared.footer.segment, cut)]);
         }
 
         match head::swap(&*self.bucket, self.cell, &writer.held, next_head).await {
             Ok(new_held) => {
                 writer.held = new_held;
-                writer.chain = next_chain;
+                writer.chain = prepared.next_chain;
                 const MAX_LOCAL_COMMIT_EPOCH: u64 = (1u64 << TAG_SHIFT) - 1;
-                writer.next_commit_epoch = commit_epoch
+                writer.next_commit_epoch = prepared
+                    .commit_epoch
                     .checked_add(1)
                     .filter(|&e| e <= MAX_LOCAL_COMMIT_EPOCH)
                     .unwrap_or(1);
-                let data_len = data.len() as u64;
                 let state_snapshot = {
                     let mut st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
-                    for (id, _) in &batch_extents {
+                    for (id, _) in &prepared.batch_extents {
                         st.sealed_pending.remove(id);
                     }
-                    let drain = batch_free_count.min(st.pending_frees.len());
+                    let drain = prepared.batch_free_count.min(st.pending_frees.len());
                     st.pending_frees.drain(..drain);
-                    st.state.apply(&footer, data_len);
+                    st.state.apply(&prepared.footer, prepared.data_len);
                     st.state.clone()
                 };
                 // Warm local cache with the newly uploaded segment's authenticated tail and sealed
                 // stored parts so immediate read-after-write hits L1 while still authenticating
                 // every part via `part.unpack` (review 514 #3258).
-                if let Ok(frame) = extent_frame::Frame::of(&seg_bytes) {
+                if let Ok(frame) = extent_frame::Frame::of(&prepared.seg_bytes) {
                     let tail_range = frame.tail();
                     if let Some(tail_slice) =
-                        seg_bytes.get(tail_range.start as usize..tail_range.end as usize)
+                        prepared.seg_bytes.get(tail_range.start as usize..tail_range.end as usize)
                     {
                         let tail_vec = tail_slice.to_vec();
-                        self.cache.put_tail(&seg_key, tail_vec.clone()).await;
-                        if let Ok(tail) = Tail::of(&seg_key, tail_vec)
+                        self.cache.put_tail(&prepared.seg_key, tail_vec.clone()).await;
+                        if let Ok(tail) = Tail::of(&prepared.seg_key, tail_vec)
                             && let Ok(parts) = tail.open(&self.ring.of(self.cell.id))
                         {
                             for idx in 0..parts.frame.parts() {
                                 if let Ok(part) = parts.part(idx) {
                                     let r = part.stored.range();
                                     if let Some(stored_slice) =
-                                        seg_bytes.get(r.start as usize..r.end as usize)
+                                        prepared.seg_bytes.get(r.start as usize..r.end as usize)
                                     {
                                         self.cache
-                                            .put_part(&seg_key, idx, stored_slice.to_vec())
+                                            .put_part(&prepared.seg_key, idx, stored_slice.to_vec())
                                             .await;
                                     }
                                 }
@@ -780,7 +876,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                         }
                     }
                 }
-                Ok(Some((footer, state_snapshot)))
+                Ok(Some((prepared.footer, state_snapshot)))
             }
             Err(Error::Fenced) => {
                 self.fenced.store(true, Ordering::Release);
@@ -942,6 +1038,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
         let parts = self.open_parts(&loc.key).await.map_err(|e| anyhow!("{e}"))?;
         let abs_start = loc.offset.checked_add(offset).context("object offset overflow")?;
         let abs_end = abs_start.checked_add(dst.len() as u64).context("object end overflow")?;
+        if abs_end > parts.frame.data_len {
+            bail!(
+                "extent {extent:?} range {abs_start}..{abs_end} exceeds authenticated object data_len {}",
+                parts.frame.data_len
+            );
+        }
         let part_range = parts.frame.parts_of(abs_start..abs_end);
 
         let mut dst_pos = 0usize;

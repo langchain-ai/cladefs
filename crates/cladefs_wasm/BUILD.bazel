@@ -103,9 +103,11 @@ cladefs_rust_binary(
     aliases = aliases(normal = True, normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = [
+        "//crates/block_device",
         "//crates/bucket_cell:bucket_cell_testing",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
+        "//crates/storage_device",
         ":cladefs_wasm_full",
     ] + all_crate_deps(normal = True, normal_dev = True),
 )

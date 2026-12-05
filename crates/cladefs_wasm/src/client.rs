@@ -8,7 +8,9 @@
 use crate::cache::PartCache;
 use crate::device::{BLOCK_SIZE, BucketExtentDevice, MadeVersion, PrefetchPlan, PrefetchStats};
 use crate::gateway::HeadSummary;
-use crate::kms::{KmsBridge, prepare_fork_keys, prepare_taking_keys, resolve_ring};
+use crate::kms::{
+    KmsBridge, prepare_fork_keys, prepare_taking_keys, resolve_ring, resolve_ring_bounded,
+};
 use anyhow::{Context as _, Error as AnyError, anyhow, bail, ensure};
 use base32_id::Short;
 use block_device::{BlockDevice, Options};
@@ -23,6 +25,7 @@ use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
 use extent_keys::Secret;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use storage_device::{Device as _, DeviceHolder};
 
@@ -64,6 +67,10 @@ pub struct CellInfo {
     pub origin_parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swaps: Option<u64>,
 }
 
 /// Decoded header of an `unkernel` `KernelSnapshot` stored inside a `Kind::Memory` cell.
@@ -135,6 +142,9 @@ fn encode_kernel_snapshot_header(meta: &[u8], ram_len: u64) -> [u8; BLOCK_SIZE a
 
 struct StagedSnapshot {
     info: KernelSnapshotInfo,
+    /// Next required contiguous guest RAM byte offset; must reach `info.ram_len` before commit
+    /// (review 522 #3346).
+    next_offset: u64,
     dirty_since_stage: usize,
 }
 
@@ -144,11 +154,12 @@ pub struct CladefsCell<B: Bucket + 'static, C: PartCache + 'static> {
     device: Arc<BucketExtentDevice<B, C>>,
     blocks: Arc<BlockDevice>,
     kind: Kind,
-    /// Serializes publishing mutations (`flush`, `make_version`, `close`, and `KernelSnapshot`
-    /// save/stage/commit/abort) so two saves or a save and a flush never publish a mixed image
-    /// (review 514 #3261).
+    /// Serializes all mutations, snapshot operations, and `close` so ordinary I/O cannot
+    /// interleave with a snapshot save or land after `close`'s final flush (review 522 #3347,
+    /// #3354).
     op_lock: futures::lock::Mutex<()>,
     staged_snapshot: Mutex<Option<StagedSnapshot>>,
+    closed: AtomicBool,
 }
 
 impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
@@ -357,6 +368,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             kind: resolved_kind,
             op_lock: futures::lock::Mutex::new(()),
             staged_snapshot: Mutex::new(None),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -389,30 +401,70 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         if head_val.promoting.is_some() {
             bail!("cell {cell} is mid-promotion and cannot be opened yet");
         }
+        // Refuse latest read-only open when an active Linux fast WAL may hold unuploaded durable
+        // commits (pinned committed versions remain readable; review 522 #3365).
+        if version_id.is_none()
+            && let Some(fw) = &head_val.fast_wal
+            && let Some(active_wal) = &fw.active
+        {
+            bail!(
+                "cell {cell} has an active Linux fast WAL (epoch {}, bucket {}); \
+                 open a pinned committed version or replay on Linux before reading latest",
+                active_wal.epoch,
+                active_wal.bucket
+            );
+        }
         let resolved_kind = head_val.kind.unwrap_or(Kind::Disk);
-        let ring = resolve_ring(&*bucket, kms, cell, &head_val, false)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
 
-        let (state, evidence_origin) = match version_id {
+        let (ring, state, evidence_origin) = match version_id {
             Some(vid) => {
                 let Some(ver) = head_val.version(vid).copied() else {
                     return Err(anyhow!(Error::Lost(format!("version {} not found", Short(vid)))));
                 };
-                let recovered = recovery::recover_version(&*bucket, cell, ver.at, &ring)
+                // Peek the version checkpoint's signing DEK generation before unwrapping KEKs so
+                // foreign shared-version readers never request newer post-share KEKs after a
+                // parent KEK rotation (review 522 #3336).
+                let ckpt_key = layout::checkpoint(cell, ver.at, ver.epoch);
+                let existing_ckpt =
+                    bucket::get(&*bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
+                let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
+                    extent_frame::Frame::of(&obj.bytes)
+                        .ok()
+                        .map(|f| f.encryption.keyed().0.generation)
+                });
+                let ring = resolve_ring_bounded(&*bucket, kms, cell, &head_val, false, max_dek_gen)
                     .await
                     .map_err(|e| anyhow!("{e}"))?;
+                let state = if let Some(obj) = existing_ckpt {
+                    let decoded = checkpoint::decode_under(&obj.bytes, &ring.of(cell.id))
+                        .map_err(|e| anyhow!("{e}"))?;
+                    ensure!(
+                        decoded.through == Some(ver.at),
+                        "version checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
+                        decoded.through,
+                        ver.at
+                    );
+                    decoded
+                } else {
+                    recovery::recover_version(&*bucket, cell, ver.at, &ring)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?
+                        .state
+                };
                 let origin = Origin { parent: cell, at: ver.at, epoch: ver.epoch };
-                (recovered.state, Some((origin, evidence_tenant.unwrap_or(cell.tenant))))
+                (ring, state, Some((origin, evidence_tenant.unwrap_or(cell.tenant))))
             }
             None => {
+                let ring = resolve_ring(&*bucket, kms, cell, &head_val, false)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
                 let origin = head_val.origin();
                 let recovered =
                     recovery::recover_from(&*bucket, cell, origin, Some(head_val), &ring)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
                 let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
-                (recovered.state, ev)
+                (ring, recovered.state, ev)
             }
         };
 
@@ -433,6 +485,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             kind: resolved_kind,
             op_lock: futures::lock::Mutex::new(()),
             staged_snapshot: Mutex::new(None),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -472,16 +525,29 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         }
         let kind =
             parent_head.kind.ok_or_else(|| anyhow!("parent cell {parent} has no kind yet"))?;
-        let parent_ring = resolve_ring(&**bucket, kms, parent, &parent_head, false)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-
-        // Ensure the parent's checkpoint at `ver.at` exists so recovery of `child` never needs to
-        // list `parent`'s checkpoints or segments. Cross-tenant scoped browser callers without
-        // parent checkpoint write permission should call the gateway's
-        // `/v1/cells/:tenant/:cell/checkpoint` endpoint first (review 514 #3277).
+        // Read any existing checkpoint first so we can cap KEK unwraps to the version's signing
+        // DEK generation (review 522 #3336) AND authenticate `through == Some(ver.at)` instead of
+        // trusting HEAD presence alone (review 522 #3355).
         let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
-        if bucket::head(&**bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?.is_none() {
+        let existing_ckpt = bucket::get(&**bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
+        let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
+            extent_frame::Frame::of(&obj.bytes).ok().map(|f| f.encryption.keyed().0.generation)
+        });
+        let parent_ring =
+            resolve_ring_bounded(&**bucket, kms, parent, &parent_head, false, max_dek_gen)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+
+        if let Some(existing) = existing_ckpt {
+            let decoded = checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
+                .map_err(|e| anyhow!("{e}"))?;
+            ensure!(
+                decoded.through == Some(ver.at),
+                "existing parent checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
+                decoded.through,
+                ver.at
+            );
+        } else {
             let recovered = recovery::recover_version(&**bucket, parent, ver.at, &parent_ring)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -514,7 +580,13 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let (keks, deks, inherited) =
             prepare_fork_keys(kms, child, &parent_ring).await.map_err(|e| anyhow!("{e}"))?;
         let origin = Origin { parent, at: ver.at, epoch: ver.epoch };
-        let owner = bucket.random_u64().max(1);
+        // Deterministic operation owner derived from (parent, at, version_id, child) so retrying
+        // an interrupted fork resumes `Made::Forking` cleanly instead of hitting `Error::IdTaken`
+        // (review 522 #3343).
+        let mut owner_mix = parent.tenant ^ parent.id.rotate_left(17) ^ ver.at.rotate_left(31);
+        owner_mix ^= version_id.rotate_left(7) ^ child.tenant.rotate_left(23) ^ child.id;
+        owner_mix = owner_mix.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let owner = (owner_mix ^ (owner_mix >> 32)).max(1);
         let created_head = lifecycle::create_fork_head(
             &**bucket, origin, version_id, child, owner, kind, keks, deks, inherited,
         )
@@ -562,32 +634,53 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             token: head.as_ref().map(|h| h.token.to_string()),
             origin_parent: origin.map(|o| o.parent.to_string()),
             origin_at: origin.map(|o| o.at),
+            end: head.as_ref().map(|h| h.end),
+            swaps: head.as_ref().map(|h| h.swaps),
         })
+    }
+
+    fn ensure_not_closed_or_staging(&self, op: &str) -> Result<(), AnyError> {
+        ensure!(!self.closed.load(Ordering::Acquire), "cell is closed");
+        ensure!(
+            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "cannot {op} while a chunked kernel snapshot save is in progress"
+        );
+        Ok(())
     }
 
     /// Reads bytes starting at `offset` into `buf` (zero-filling any bytes past `size`).
     pub async fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("read")?;
         self.blocks.read_async(offset, buf).await
     }
 
     /// Writes `data` at `offset` (buffered in `BlockDevice` until [`Self::flush`]).
     pub async fn write(&self, offset: u64, data: &[u8]) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("write")?;
         self.blocks.write_async(offset, data).await
     }
 
     /// Discards `len` bytes at `offset` (whole blocks become sparse holes).
     pub async fn discard(&self, offset: u64, len: u64) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("discard")?;
         self.blocks.discard_async(offset, len).await
     }
 
     /// Zeroes `len` bytes at `offset`, punching whole blocks as sparse holes and zeroing partial
     /// edge blocks (`unkernel` `writeZeroes` semantics).
     pub async fn write_zeroes(&self, offset: u64, len: u64) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("write_zeroes")?;
         self.blocks.write_zeroes_async(offset, len).await
     }
 
     /// Resizes the block device to `size` bytes.
     pub async fn resize(&self, size: u64) -> Result<(), AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("resize")?;
         self.blocks.resize_async(size).await
     }
 
@@ -595,10 +688,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     /// bucket, and conditionally swaps `head`.
     pub async fn flush(&self) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
-        ensure!(
-            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
-            "cannot flush while a chunked kernel snapshot save is in progress"
-        );
+        self.ensure_not_closed_or_staging("flush")?;
         self.blocks.flush_async().await
     }
 
@@ -606,10 +696,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     /// checkpoint so forks open in O(1).
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<VersionInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
-        ensure!(
-            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
-            "cannot cut a version while a chunked kernel snapshot save is in progress"
-        );
+        self.ensure_not_closed_or_staging("make_version")?;
         self.blocks.flush_async().await?;
         self.device.make_version(keep_last).await.map_err(|e| anyhow!("{e}"))
     }
@@ -724,7 +811,11 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 self.blocks.write_async(dev_pos, &chunk[run_start..cursor]).await?;
                 *dirty_since_stage = dirty_since_stage.saturating_add(run_len);
                 if *dirty_since_stage >= SNAPSHOT_STAGE_BYTES {
+                    // Stage dirty pages into extents AND flush those provisional extents to the
+                    // bucket WITHOUT changing `state.root`, releasing RAM immediately so multi-GiB
+                    // snapshots stay bounded in O(SNAPSHOT_STAGE_BYTES) memory (review 522 #3345).
                     self.blocks.stage_async().await?;
+                    self.device.flush().await?;
                     *dirty_since_stage = 0;
                 }
             }
@@ -783,14 +874,15 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         ram_len: u64,
     ) -> Result<KernelSnapshotInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
-        ensure!(
-            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
-            "a chunked kernel snapshot save is already in progress"
-        );
+        self.ensure_not_closed_or_staging("begin_kernel_snapshot")?;
         match self.stage_snapshot_header_and_meta(metadata_json, ram_len).await {
             Ok((info, dirty)) => {
                 *self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(StagedSnapshot { info: info.clone(), dirty_since_stage: dirty });
+                    Some(StagedSnapshot {
+                        info: info.clone(),
+                        next_offset: 0,
+                        dirty_since_stage: dirty,
+                    });
                 Ok(info)
             }
             Err(err) => {
@@ -800,21 +892,36 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         }
     }
 
-    /// Writes one chunk of guest RAM into an in-progress chunked `KernelSnapshot` started by
-    /// [`Self::begin_kernel_snapshot`], staging extents periodically without publishing a root.
+    /// Writes one contiguous chunk of guest RAM into an in-progress chunked `KernelSnapshot`
+    /// started by [`Self::begin_kernel_snapshot`], enforcing contiguous coverage (`guest_ram_offset
+    /// == next_offset`; review 522 #3346) and flushing provisional data extents every 16 MiB
+    /// without publishing a root (review 522 #3345).
     pub async fn write_snapshot_chunk(
         &self,
         guest_ram_offset: u64,
         chunk: &[u8],
     ) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
-        let (ram_offset, ram_len, mut dirty) = {
+        ensure!(!self.closed.load(Ordering::Acquire), "cell is closed");
+        let (ram_offset, ram_len, expected_offset, mut dirty) = {
             let st = self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = st.as_ref() else {
                 bail!("no chunked kernel snapshot save is in progress");
             };
-            (active.info.ram_offset, active.info.ram_len, active.dirty_since_stage)
+            (
+                active.info.ram_offset,
+                active.info.ram_len,
+                active.next_offset,
+                active.dirty_since_stage,
+            )
         };
+        if guest_ram_offset != expected_offset {
+            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let _ = self.blocks.abort_staged_async().await;
+            bail!(
+                "non-contiguous snapshot chunk at {guest_ram_offset} (expected {expected_offset})"
+            );
+        }
         let end = guest_ram_offset
             .checked_add(chunk.len() as u64)
             .context("snapshot chunk offset overflow")?;
@@ -833,20 +940,31 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         if let Some(active) =
             self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
+            active.next_offset = end;
             active.dirty_since_stage = dirty;
         }
         Ok(())
     }
 
-    /// Atomically publishes an in-progress chunked `KernelSnapshot` via a single root flush.
+    /// Atomically publishes an in-progress chunked `KernelSnapshot` via a single root flush,
+    /// requiring that the entire declared `ram_len` was supplied (review 522 #3346).
     pub async fn commit_kernel_snapshot(&self) -> Result<KernelSnapshotInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
+        ensure!(!self.closed.load(Ordering::Acquire), "cell is closed");
         let active = self
             .staged_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| anyhow!("no chunked kernel snapshot save is in progress"))?;
+        if active.next_offset != active.info.ram_len {
+            let _ = self.blocks.abort_staged_async().await;
+            bail!(
+                "incomplete kernel snapshot RAM ({} of {} bytes written)",
+                active.next_offset,
+                active.info.ram_len
+            );
+        }
         if let Err(err) = self.blocks.flush_async().await {
             let _ = self.blocks.abort_staged_async().await;
             return Err(err);
@@ -871,10 +989,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         ram: &[u8],
     ) -> Result<KernelSnapshotInfo, AnyError> {
         let _guard = self.op_lock.lock().await;
-        ensure!(
-            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
-            "a chunked kernel snapshot save is already in progress"
-        );
+        self.ensure_not_closed_or_staging("save_kernel_snapshot")?;
         let result: Result<KernelSnapshotInfo, AnyError> = async {
             let (info, mut dirty) =
                 self.stage_snapshot_header_and_meta(metadata_json, ram.len() as u64).await?;
@@ -891,8 +1006,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
 
     /// Loads and validates an `unkernel` `KernelSnapshot`'s header, JSON metadata, and full
     /// committed RAM extent from a `Kind::Memory` cell (verifying magic, version, metadata CRC32C,
-    /// and that `ram_offset + ram_len <= committed_size`; review 514 #3262).
+    /// and that `ram_offset + ram_len <= committed_size`; review 514 #3262, review 522 #3347).
     pub async fn load_kernel_snapshot(&self) -> Result<KernelSnapshotLoad, AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("load_kernel_snapshot")?;
         ensure!(
             self.kind == Kind::Memory,
             "load_kernel_snapshot requires a Kind::Memory cell (got {})",
@@ -942,6 +1059,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         guest_ram_offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, AnyError> {
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_closed_or_staging("read_snapshot_ram")?;
         let end =
             guest_ram_offset.checked_add(buf.len() as u64).context("snapshot RAM read overflow")?;
         ensure!(
@@ -962,16 +1081,22 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         Ok(n)
     }
 
-    /// Flushes and closes the cell cleanly.
+    /// Flushes and closes the cell cleanly, latching `closed = true` once durable close succeeds
+    /// (review 522 #3354).
     pub async fn close(&self) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
             let _ = self.blocks.abort_staged_async().await;
         }
         if !self.is_read_only() && !self.is_fenced() {
             self.blocks.flush_async().await?;
         }
-        self.blocks.close_async().await
+        self.blocks.close_async().await?;
+        self.closed.store(true, Ordering::Release);
+        Ok(())
     }
 }
 

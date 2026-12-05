@@ -16,6 +16,8 @@ export interface PendingClaim {
 	token: string;
 	softTtlMs: number;
 	reservedAtMs: number;
+	/** Per-claim secret authenticating head writes/activations for this reservation (review 522 #3338). */
+	claimSecret: string;
 }
 
 export interface FenceState {
@@ -25,6 +27,11 @@ export interface FenceState {
 	activeHolder: string | null;
 	/** Currently active (head-confirmed) writer's decimal u64 fencing token, if any. */
 	activeToken: string | null;
+	/** Active browser writer's secret credential (null if taken over externally by Linux). */
+	activeClaimSecret?: string | null;
+	/** Last cleanly released (holder, token) pair so R2 reconciliation never reactivates it (review 522 #3342). */
+	releasedHolder?: string | null;
+	releasedToken?: string | null;
 	/** Last heartbeat timestamp (Unix ms). */
 	lastHeartbeatMs: number;
 	/** Soft liveness window in ms for clean handoff / tab-close detection. */
@@ -51,6 +58,8 @@ export interface ClaimRequest {
 export interface ClaimResponse {
 	holder: string;
 	token: string;
+	/** Opaque per-claim credential bound to this writer handle (review 522 #3338). */
+	claimSecret: string;
 	previousHolder: string | null;
 	previousToken: string | null;
 	displaced: boolean;
@@ -60,6 +69,9 @@ export interface ClaimResponse {
 export interface ActivateRequest {
 	holder: string;
 	token: string;
+	claimSecret?: string;
+	isAdmin?: boolean;
+	internalFromHeadPut?: boolean;
 	softTtlMs?: number;
 	observedHeadToken?: string;
 	observedHeadHolder?: string;
@@ -78,6 +90,8 @@ export interface ActivateResponse {
 export interface HeartbeatRequest {
 	holder: string;
 	token: string;
+	claimSecret?: string;
+	isAdmin?: boolean;
 	/** Latest `head.token` observed in R2, if probed by the gateway. */
 	observedHeadToken?: string;
 	observedHeadHolder?: string;
@@ -94,6 +108,8 @@ export interface HeartbeatResponse {
 export interface ReleaseRequest {
 	holder: string;
 	token: string;
+	claimSecret?: string;
+	isAdmin?: boolean;
 }
 
 export interface CheckWriteRequest {
@@ -102,9 +118,32 @@ export interface CheckWriteRequest {
 	isCreate: boolean;
 	isTakeover: boolean;
 	isForkFinalize: boolean;
+	claimSecret?: string | null;
+	isAdmin?: boolean;
 	addedKeks?: string[];
 	observedHeadToken?: string;
 	observedHeadHolder?: string;
+}
+
+function generateClaimSecret(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	let hex = "";
+	for (let i = 0; i < bytes.length; i++) {
+		hex += bytes[i].toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+function constantTimeEqualStr(a: string | null | undefined, b: string | null | undefined): boolean {
+	if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || a.length !== b.length) {
+		return false;
+	}
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) {
+		diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	}
+	return diff === 0;
 }
 
 function parseU64Decimal(raw: unknown, fallback: bigint | null = null): bigint | null {
@@ -147,6 +186,9 @@ export class CellFenceCoordinator extends DurableObject {
 		const stored = await this.ctx.storage.get<FenceState>(STATE_KEY);
 		if (stored) {
 			if (stored.pending === undefined) stored.pending = null;
+			if (stored.activeClaimSecret === undefined) stored.activeClaimSecret = null;
+			if (stored.releasedHolder === undefined) stored.releasedHolder = null;
+			if (stored.releasedToken === undefined) stored.releasedToken = null;
 			if (!Array.isArray(stored.registeredKeks)) stored.registeredKeks = [];
 			return stored;
 		}
@@ -154,6 +196,9 @@ export class CellFenceCoordinator extends DurableObject {
 			nextToken: "0",
 			activeHolder: null,
 			activeToken: null,
+			activeClaimSecret: null,
+			releasedHolder: null,
+			releasedToken: null,
 			lastHeartbeatMs: 0,
 			softTtlMs: DEFAULT_SOFT_TTL_MS,
 			pending: null,
@@ -192,6 +237,16 @@ export class CellFenceCoordinator extends DurableObject {
 			changed = true;
 		}
 
+		// Do not reactivate a holder/token pair that already cleanly released its lease while
+		// its historical holder remains recorded on the R2 head (review 522 #3342).
+		if (
+			observedHolder !== null &&
+			state.releasedHolder === observedHolder &&
+			state.releasedToken === observedToken.toString()
+		) {
+			return changed;
+		}
+
 		// Strictly newer token in R2 supersedes our active writer.
 		if (
 			observedToken > 0n &&
@@ -199,8 +254,17 @@ export class CellFenceCoordinator extends DurableObject {
 			observedHolder !== null &&
 			observedHolder !== "0"
 		) {
+			const matchedPending =
+				state.pending &&
+				state.pending.holder === observedHolder &&
+				state.pending.token === observedToken.toString()
+					? state.pending
+					: null;
 			state.activeHolder = observedHolder;
 			state.activeToken = observedToken.toString();
+			state.activeClaimSecret = matchedPending ? matchedPending.claimSecret : null;
+			state.releasedHolder = null;
+			state.releasedToken = null;
 			state.lastHeartbeatMs = now;
 			if (state.pending && BigInt(state.pending.token) <= observedToken) {
 				state.pending = null;
@@ -220,6 +284,9 @@ export class CellFenceCoordinator extends DurableObject {
 			observedHolder !== state.activeHolder
 		) {
 			state.activeHolder = observedHolder;
+			state.activeClaimSecret = null;
+			state.releasedHolder = null;
+			state.releasedToken = null;
 			state.lastHeartbeatMs = now;
 			changed = true;
 		}
@@ -235,7 +302,19 @@ export class CellFenceCoordinator extends DurableObject {
 			const state = await this.#load();
 			const active = state.activeHolder !== null && now - state.lastHeartbeatMs < state.softTtlMs;
 			return json({
-				...state,
+				nextToken: state.nextToken,
+				activeHolder: state.activeHolder,
+				activeToken: state.activeToken,
+				lastHeartbeatMs: state.lastHeartbeatMs,
+				softTtlMs: state.softTtlMs,
+				pending: state.pending
+					? {
+							holder: state.pending.holder,
+							token: state.pending.token,
+							softTtlMs: state.pending.softTtlMs,
+							reservedAtMs: state.pending.reservedAtMs,
+						}
+					: null,
 				active,
 				expiresAtMs: state.lastHeartbeatMs + state.softTtlMs,
 			});
@@ -283,33 +362,86 @@ export class CellFenceCoordinator extends DurableObject {
 				}
 			}
 
-			// Enforce active writer fencing server-side on head mutations (review 514 #3251).
-			if (!body.isCreate && !body.isForkFinalize && state.activeToken !== null) {
-				const activeToken = parseU64Decimal(state.activeToken, 0n) ?? 0n;
-				if (nextToken < activeToken) {
-					return json(
-						{
-							error: "fenced: head write token is older than active writer",
-							currentHolder: state.activeHolder,
-							currentToken: state.activeToken,
-						},
-						409,
-					);
-				}
-				if (
-					nextToken === activeToken &&
-					state.activeHolder !== null &&
-					nextHolder !== 0n &&
-					nextHolder.toString() !== state.activeHolder
-				) {
-					return json(
-						{
-							error: "fenced: head write holder does not match active writer at token",
-							currentHolder: state.activeHolder,
-							currentToken: state.activeToken,
-						},
-						409,
-					);
+			// Enforce active writer fencing AND per-claim credential binding on head mutations
+			// (review 514 #3251; review 522 #3338).
+			if (!body.isCreate && !body.isForkFinalize) {
+				const isAdmin = body.isAdmin === true;
+				if (body.isTakeover) {
+					if (!isAdmin) {
+						const pendingMatches =
+							state.pending !== null &&
+							state.pending !== undefined &&
+							state.pending.holder === nextHolder.toString() &&
+							state.pending.token === nextToken.toString() &&
+							constantTimeEqualStr(body.claimSecret, state.pending.claimSecret);
+						if (!pendingMatches) {
+							return json(
+								{
+									error: "fenced: head takeover requires a matching writer claim credential",
+									currentHolder: state.activeHolder,
+									currentToken: state.activeToken,
+								},
+								409,
+							);
+						}
+					} else if (state.activeToken !== null) {
+						const activeToken = parseU64Decimal(state.activeToken, 0n) ?? 0n;
+						if (nextToken < activeToken) {
+							return json(
+								{
+									error: "fenced: head write token is older than active writer",
+									currentHolder: state.activeHolder,
+									currentToken: state.activeToken,
+								},
+								409,
+							);
+						}
+					}
+				} else {
+					// Same-epoch swap (flush, version, share): must match the active writer and
+					// its claim secret (unless admin).
+					if (state.activeToken === null || state.activeHolder === null) {
+						if (!isAdmin) {
+							return json(
+								{
+									error: "fenced: no active writer claim for head swap",
+									currentHolder: state.activeHolder,
+									currentToken: state.activeToken,
+								},
+								409,
+							);
+						}
+					} else {
+						const activeToken = parseU64Decimal(state.activeToken, 0n) ?? 0n;
+						if (
+							nextToken !== activeToken ||
+							(nextHolder !== 0n && nextHolder.toString() !== state.activeHolder)
+						) {
+							return json(
+								{
+									error: "fenced: head write does not match active writer",
+									currentHolder: state.activeHolder,
+									currentToken: state.activeToken,
+								},
+								409,
+							);
+						}
+						if (
+							!isAdmin &&
+							state.activeClaimSecret !== null &&
+							state.activeClaimSecret !== undefined &&
+							!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
+						) {
+							return json(
+								{
+									error: "fenced: head write missing or invalid active writer claim credential",
+									currentHolder: state.activeHolder,
+									currentToken: state.activeToken,
+								},
+								409,
+							);
+						}
+					}
 				}
 			}
 
@@ -327,7 +459,12 @@ export class CellFenceCoordinator extends DurableObject {
 			const softTtlMs = clampSoftTtl(body.softTtlMs);
 
 			const state = await this.#load();
-			this.#reconcileObserved(state, body.observedHeadToken, body.observedHeadHolder, now);
+			const reconciled = this.#reconcileObserved(
+				state,
+				body.observedHeadToken,
+				body.observedHeadHolder,
+				now,
+			);
 
 			const prevActive =
 				state.activeHolder !== null &&
@@ -335,6 +472,9 @@ export class CellFenceCoordinator extends DurableObject {
 				now - state.lastHeartbeatMs < state.softTtlMs;
 
 			if (prevActive && !force) {
+				if (reconciled) {
+					await this.#save(state);
+				}
 				return json(
 					{
 						error: "cell currently held by active writer",
@@ -353,24 +493,27 @@ export class CellFenceCoordinator extends DurableObject {
 				return json({ error: "fencing token space exhausted (u64::MAX)" }, 409);
 			}
 			const minted = base + 1n;
+			const claimSecret = generateClaimSecret();
 
 			const previousHolder = state.activeHolder;
 			const previousToken = state.activeToken;
 
 			// Record provisional reservation WITHOUT displacing activeHolder until R2 head takeover
-			// succeeds and /activate is called (review 514 #3278).
+			// succeeds and /activate is called (review 514 #3278; review 522 #3338).
 			state.nextToken = minted.toString();
 			state.pending = {
 				holder: holder.toString(),
 				token: minted.toString(),
 				softTtlMs,
 				reservedAtMs: now,
+				claimSecret,
 			};
 			await this.#save(state);
 
 			const resp: ClaimResponse = {
 				holder: holder.toString(),
 				token: minted.toString(),
+				claimSecret,
 				previousHolder,
 				previousToken,
 				displaced: false,
@@ -388,10 +531,62 @@ export class CellFenceCoordinator extends DurableObject {
 			}
 
 			const state = await this.#load();
-			this.#reconcileObserved(state, body.observedHeadToken, body.observedHeadHolder, now);
+			const reconciled = this.#reconcileObserved(
+				state,
+				body.observedHeadToken,
+				body.observedHeadHolder,
+				now,
+			);
+
+			// Require authoritative R2 `head` to confirm the exact (holder, token) being activated
+			// so a delayed activation can NEVER displace a Linux or newer browser takeover (review
+			// 522 #3337).
+			if (
+				body.observedHeadHolder !== holder.toString() ||
+				body.observedHeadToken !== token.toString()
+			) {
+				if (reconciled) {
+					await this.#save(state);
+				}
+				return json(
+					{
+						error: "R2 head does not confirm requested (holder, token) for activation",
+						observedHeadHolder: body.observedHeadHolder ?? null,
+						observedHeadToken: body.observedHeadToken ?? null,
+						currentHolder: state.activeHolder,
+						currentToken: state.activeToken,
+					},
+					409,
+				);
+			}
+
+			const pendingMatch =
+				state.pending &&
+				state.pending.holder === holder.toString() &&
+				state.pending.token === token.toString()
+					? state.pending
+					: null;
+			const isAdminOrInternal = body.isAdmin === true || body.internalFromHeadPut === true;
+			if (!isAdminOrInternal) {
+				if (pendingMatch && !constantTimeEqualStr(body.claimSecret, pendingMatch.claimSecret)) {
+					return json({ error: "invalid claimSecret for activation" }, 403);
+				}
+				if (
+					!pendingMatch &&
+					state.activeHolder === holder.toString() &&
+					state.activeToken === token.toString() &&
+					state.activeClaimSecret &&
+					!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
+				) {
+					return json({ error: "invalid claimSecret for active writer" }, 403);
+				}
+			}
 
 			const curActiveToken = parseU64Decimal(state.activeToken, null);
 			if (curActiveToken !== null && token < curActiveToken) {
+				if (reconciled) {
+					await this.#save(state);
+				}
 				return json(
 					{
 						error: "activation token superseded by newer writer",
@@ -413,14 +608,22 @@ export class CellFenceCoordinator extends DurableObject {
 			const softTtlMs =
 				body.softTtlMs !== undefined
 					? clampSoftTtl(body.softTtlMs)
-					: state.pending &&
-						  state.pending.holder === holder.toString() &&
-						  state.pending.token === token.toString()
-						? state.pending.softTtlMs
+					: pendingMatch
+						? pendingMatch.softTtlMs
 						: state.softTtlMs;
 
 			state.activeHolder = holder.toString();
 			state.activeToken = token.toString();
+			if (pendingMatch) {
+				state.activeClaimSecret = pendingMatch.claimSecret;
+			} else if (previousHolder !== holder.toString() || previousToken !== token.toString()) {
+				state.activeClaimSecret =
+					typeof body.claimSecret === "string" && body.claimSecret.length > 0
+						? body.claimSecret
+						: null;
+			}
+			state.releasedHolder = null;
+			state.releasedToken = null;
 			state.lastHeartbeatMs = now;
 			state.softTtlMs = softTtlMs;
 			if (state.pending && BigInt(state.pending.token) <= token) {
@@ -460,10 +663,14 @@ export class CellFenceCoordinator extends DurableObject {
 				state.pending.holder === holder.toString() &&
 				state.pending.token === token.toString() &&
 				body.observedHeadHolder === holder.toString() &&
-				body.observedHeadToken === token.toString()
+				body.observedHeadToken === token.toString() &&
+				(body.isAdmin === true || constantTimeEqualStr(body.claimSecret, state.pending.claimSecret))
 			) {
 				state.activeHolder = holder.toString();
 				state.activeToken = token.toString();
+				state.activeClaimSecret = state.pending.claimSecret;
+				state.releasedHolder = null;
+				state.releasedToken = null;
 				state.softTtlMs = state.pending.softTtlMs;
 				state.lastHeartbeatMs = now;
 				state.pending = null;
@@ -471,7 +678,11 @@ export class CellFenceCoordinator extends DurableObject {
 			}
 
 			const matches =
-				state.activeHolder === holder.toString() && state.activeToken === token.toString();
+				state.activeHolder === holder.toString() &&
+				state.activeToken === token.toString() &&
+				(body.isAdmin === true ||
+					!state.activeClaimSecret ||
+					constantTimeEqualStr(body.claimSecret, state.activeClaimSecret));
 			if (!matches) {
 				const resp: HeartbeatResponse = {
 					alive: false,
@@ -505,8 +716,18 @@ export class CellFenceCoordinator extends DurableObject {
 			const state = await this.#load();
 			let released = false;
 			if (state.activeHolder === holder.toString() && state.activeToken === token.toString()) {
+				if (
+					body.isAdmin !== true &&
+					state.activeClaimSecret &&
+					!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
+				) {
+					return json({ error: "invalid claimSecret for release" }, 403);
+				}
 				state.activeHolder = null;
 				state.activeToken = null;
+				state.activeClaimSecret = null;
+				state.releasedHolder = holder.toString();
+				state.releasedToken = token.toString();
 				state.lastHeartbeatMs = 0;
 				released = true;
 			}
@@ -515,6 +736,12 @@ export class CellFenceCoordinator extends DurableObject {
 				state.pending.holder === holder.toString() &&
 				state.pending.token === token.toString()
 			) {
+				if (
+					body.isAdmin !== true &&
+					!constantTimeEqualStr(body.claimSecret, state.pending.claimSecret)
+				) {
+					return json({ error: "invalid claimSecret for pending release" }, 403);
+				}
 				state.pending = null;
 				released = true;
 			}

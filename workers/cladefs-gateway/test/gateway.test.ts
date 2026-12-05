@@ -4,6 +4,11 @@
 
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
+import type { BlockDevice as VendoredBlockDevice } from "../../../vendor/unkernel/js/core/block.ts";
+import {
+	snapshotDiskMismatch,
+	type KernelSnapshot as VendoredKernelSnapshot,
+} from "../../../vendor/unkernel/js/core/snapshot.ts";
 import {
 	CladefsBlockDevice,
 	CladefsMemoryCell,
@@ -13,6 +18,7 @@ import {
 	OpfsPartCache,
 	UNKERNEL_BLK_F_DISCARD,
 	UNKERNEL_BLK_F_FLUSH,
+	UNKERNEL_BLK_F_RO,
 	UNKERNEL_BLK_F_WRITE_ZEROES,
 	ensureWasmSync,
 	type OpfsDirectoryHandle,
@@ -21,7 +27,7 @@ import {
 	type UnkernelKernelSnapshot,
 } from "../src/browser/index.ts";
 import { createR2Bridge, mintScopedToken } from "../src/index.ts";
-import { currentFormatsBytes, openCell } from "../src/wasm-loader.ts";
+import { currentFormatsBytes, headKey, openCell } from "../src/wasm-loader.ts";
 
 const ADMIN_TOKEN = "test-gateway-admin-token";
 const SIGNING_SECRET = "test-gateway-signing-secret";
@@ -369,12 +375,18 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with unkernel contract, OPF
 		await flushDone;
 		expect(base.flushSeq).toBeGreaterThan(beforeSeq);
 
-		// Verify snapshotState / snapshotSeal contract (#3286).
+		// Verify snapshotState / snapshotSeal matches vendored unkernel snapshotDiskMismatch (#3286, #3350).
 		const snapState = base.snapshotState();
 		expect(snapState.identity).toBe(`cladefs:${baseCell}`);
 		const sealed = base.snapshotSeal();
 		await sealed.done;
-		expect(base.snapshotState().gen).toBeGreaterThan(sealed.state.gen);
+		// Unchanged disk MUST immediately match sealed state (zero premature increment #3350).
+		const vendoredBase: VendoredBlockDevice = base;
+		expect(snapshotDiskMismatch([sealed.state], [vendoredBase])).toBeNull();
+		// A subsequent write advances generation so snapshotDiskMismatch rejects the mutated disk.
+		await base.writeBytes(4096 * 4, new Uint8Array(4096).fill(0x43));
+		expect(snapshotDiskMismatch([sealed.state], [vendoredBase])).not.toBeNull();
+		await base.flush();
 
 		const ver = await base.makeVersion();
 		expect(typeof ver.rawId).toBe("string"); // #3289 exact decimal string
@@ -396,7 +408,7 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with unkernel contract, OPF
 
 		// 2. Open the shared base strictly read-only with a tenant-scoped token (cell-allowlisted to b/2).
 		const tenantBToken = await mintScopedToken(
-			{ tenant: "b", cells: [forkCell], write: true, readPublicBases: true },
+			{ tenant: "b", cells: [forkCell], write: true, writeEvidence: true, readPublicBases: true },
 			SIGNING_SECRET,
 		);
 		const tenantBClient = makeClient(tenantBToken);
@@ -426,7 +438,7 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with unkernel contract, OPF
 		});
 		expect(deniedEv.status).toBe(403);
 
-		// Scatter/gather multi-view read on read-only base (#3259).
+		// Scatter/gather multi-view read on read-only base (#3259, #3350, #3351).
 		const ro = await CladefsBlockDevice.openReadOnly({
 			gateway: tenantBClient,
 			cellId: baseCell,
@@ -434,6 +446,10 @@ describe("CladefsBlockDevice (Kind::Disk) end-to-end with unkernel contract, OPF
 			evidenceTenant: "b",
 		});
 		expect(ro.readOnly).toBe(true);
+		expect(ro.persistent).toBe(false);
+		expect(ro.flags).toBe(UNKERNEL_BLK_F_RO);
+		await expect(ro.flush()).resolves.toBeUndefined();
+		expect(ro.snapshotState().identity).toBe(`cladefs:${baseCell}@${ver.id}`);
 		const v0 = new Uint8Array(4096);
 		const v1 = new Uint8Array(8192);
 		const v2 = new Uint8Array(4096);
@@ -718,5 +734,215 @@ describe("CladefsMemoryCell (Kind::Memory) typed unkernel KernelSnapshot & fenci
 			new Uint8Array(4096).fill(0xbb),
 		);
 		await restored.close();
+	});
+});
+
+describe("Review 522 security, durability, fencing & unkernel regressions (#3334-#3364)", () => {
+	it("restricts foreign shared reads to checkpoint liveKeys (#3334) and keeps completed forks readable after parent unshare (#3335)", async () => {
+		const admin = makeClient();
+		const parentCell = "p/1";
+		const forkCell = "q/1";
+
+		const parent = await CladefsBlockDevice.create({
+			gateway: admin,
+			cellId: parentCell,
+			size: 256 * 1024,
+			heartbeatIntervalMs: 0,
+		});
+		// Segment 1: write sensitive pre-share data, flush so it lands in an immutable R2 segment.
+		await parent.writeBytes(0, new Uint8Array(8192).fill(0xde));
+		await parent.flush();
+
+		const segsBefore = await env.BUCKET.list({
+			prefix: "tenants/000000000000p/cells/0000000000001/segments/",
+		});
+		expect(segsBefore.objects.length).toBeGreaterThanOrEqual(1);
+		const overwrittenSegKey = segsBefore.objects[0].key;
+
+		// Segment 2: completely overwrite offset 0..8192 so segment 1 has ZERO live blocks in v1.
+		await parent.writeBytes(0, new Uint8Array(8192).fill(0xaa));
+		await parent.flush();
+
+		const v1 = await parent.makeVersion();
+		await parent.shareVersion(v1.id, true);
+		await parent.close();
+
+		const tenantQToken = await mintScopedToken(
+			{ tenant: "q", cells: [forkCell], write: true, readPublicBases: true },
+			SIGNING_SECRET,
+		);
+		const tenantQClient = makeClient(tenantQToken);
+
+		// #3334: Foreign shared-version reader MUST be denied the overwritten pre-share segment!
+		const deniedOldSeg = await SELF.fetch(`${BASE_URL}/v1/objects/${overwrittenSegKey}`, {
+			headers: { authorization: `Bearer ${tenantQToken}` },
+		});
+		expect(deniedOldSeg.status).toBe(403);
+
+		// Fork v1 into q/1 while v1 is shared.
+		await CladefsBlockDevice.forkVersion({
+			gateway: tenantQClient,
+			parentCellId: parentCell,
+			versionId: v1.id,
+			childCellId: forkCell,
+		});
+
+		// Owner unshares v1 completely!
+		const parentReopen = await CladefsBlockDevice.open({
+			gateway: admin,
+			cellId: parentCell,
+			heartbeatIntervalMs: 0,
+		});
+		await parentReopen.shareVersion(v1.id, false);
+		await parentReopen.close();
+
+		// Direct foreign read of unshared parent is now denied.
+		const deniedParentHead = await SELF.fetch(`${BASE_URL}/v1/cells/p/1/head`, {
+			headers: { authorization: `Bearer ${tenantQToken}` },
+		});
+		expect(deniedParentHead.status).toBe(403);
+
+		// #3335: A cold browser token scoped ONLY to its own completed fork (readPublicBases: false)
+		// MUST still open and read inherited blocks after parent unshare!
+		const ownForkOnlyToken = await mintScopedToken(
+			{ tenant: "q", cells: [forkCell], write: true, readPublicBases: false },
+			SIGNING_SECRET,
+		);
+		const coldFork = await CladefsBlockDevice.open({
+			gateway: makeClient(ownForkOnlyToken),
+			cellId: forkCell,
+			heartbeatIntervalMs: 0,
+		});
+		expect(await coldFork.readBytes(0, 8192)).toEqual(new Uint8Array(8192).fill(0xaa));
+		await coldFork.close();
+	});
+
+	it("enforces claim release (#3342), R2-confirmed activation (#3337), and claimSecret on head writes (#3338, #3358)", async () => {
+		const cellId = "r/1";
+		const token = await mintScopedToken(
+			{ tenant: "r", cells: [cellId], write: true },
+			SIGNING_SECRET,
+		);
+		const client = makeClient(token);
+
+		const writer1 = await CladefsBlockDevice.create({
+			gateway: client,
+			cellId,
+			size: 64 * 1024,
+			holder: "111",
+			heartbeatIntervalMs: 0,
+		});
+		await writer1.writeBytes(0, new Uint8Array(4096).fill(0x55));
+		await writer1.flush();
+		await writer1.close();
+
+		// #3342: After clean close, a different holder claiming with force=false MUST succeed!
+		const writer2 = await CladefsBlockDevice.open({
+			gateway: client,
+			cellId,
+			holder: "222",
+			forceClaim: false,
+			heartbeatIntervalMs: 0,
+		});
+		expect(writer2.holder).toBe("222");
+
+		// #3337: Delayed /activate for writer1's old (holder, token) MUST be rejected with 409!
+		const delayedAct = await SELF.fetch(`${BASE_URL}/v1/cells/r/1/activate`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ holder: "111", token: writer1.token }),
+		});
+		expect(delayedAct.status).toBe(409);
+
+		// #3338 & #3358: Raw PUT .../head without matching X-Cladefs-Claim-Secret is rejected with
+		// 412 + x-cladefs-fenced: 1!
+		const hKey = headKey(cellId);
+		const curHeadObj = await env.BUCKET.get(hKey);
+		expect(curHeadObj).not.toBeNull();
+		const rawHeadBytes = new Uint8Array(await curHeadObj!.arrayBuffer());
+		const unauthHeadPut = await SELF.fetch(`${BASE_URL}/v1/objects/${hKey}`, {
+			method: "PUT",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"if-match": curHeadObj!.etag,
+				"content-type": "application/octet-stream",
+			},
+			body: rawHeadBytes,
+		});
+		expect(unauthHeadPut.status).toBe(412);
+		expect(unauthHeadPut.headers.get("x-cladefs-fenced")).toBe("1");
+
+		await writer2.close();
+	});
+
+	it("rejects incomplete chunked snapshots (#3346), out-of-range reads pre-alloc (#3359), u64-overflowing IDs (#3364), empty-cells evidence (#3363), and matches vendored KernelSnapshot types (#3352)", async () => {
+		// #3364: u64 overflow in 13-char base32 tenant/cell IDs rejected on mint.
+		await expect(mintScopedToken({ tenant: "g000000000000" }, SIGNING_SECRET)).rejects.toThrow();
+		await expect(mintScopedToken({ tenant: "zzzzzzzzzzzzz" }, SIGNING_SECRET)).rejects.toThrow();
+		await expect(
+			mintScopedToken({ tenant: "fzzzzzzzzzzzz" }, SIGNING_SECRET),
+		).resolves.toBeTruthy();
+
+		// #3363: Token with empty cells allowlist cannot write foreign evidence without explicit grant.
+		const emptyCellsToken = await mintScopedToken(
+			{ tenant: "t", cells: [], write: true, readPublicBases: true },
+			SIGNING_SECRET,
+		);
+		const evDenied = await SELF.fetch(
+			`${BASE_URL}/v1/objects/tenants/000000000000a/cells/0000000000001/reads/0000000000001/000000000000t/0000000000001`,
+			{
+				method: "PUT",
+				headers: {
+					authorization: `Bearer ${emptyCellsToken}`,
+					"if-none-match": "*",
+				},
+				body: new Uint8Array([1, 2, 3]),
+			},
+		);
+		expect(evDenied.status).toBe(403);
+
+		// #3346, #3352, #3359: Incomplete chunked snapshot refused; out-of-bounds read refused;
+		// vendored KernelSnapshot type assignability verified with zero casts.
+		const admin = makeClient();
+		const mem = await CladefsMemoryCell.create({
+			gateway: admin,
+			cellId: "m/9",
+			size: 128 * 1024,
+			operationId: "create-m9-op-1",
+			heartbeatIntervalMs: 0,
+		});
+		await mem.device.beginKernelSnapshot(JSON.stringify({ v: 1 }), 16 * 1024);
+		await mem.device.writeSnapshotChunk(0, new Uint8Array(4096));
+		await expect(mem.device.commitKernelSnapshot()).rejects.toThrow(/incomplete/i);
+		await mem.device.abortKernelSnapshot();
+
+		// #3359: RangeError before allocating absurd length.
+		await expect(mem.device.readBytes(0, 1024 * 1024 * 1024)).rejects.toThrow(RangeError);
+
+		// #3352: Exact vendored KernelSnapshot assignability with typed `devices` & `ttys` (no casts).
+		const vendoredSnap: VendoredKernelSnapshot = {
+			version: 1,
+			fingerprint: "unkernel-wasm64-typed",
+			cpus: 1,
+			memory64: true,
+			memory: new Uint8Array(16 * 1024),
+			monotonicMs: 100,
+			consoleSize: 0,
+			input: new Uint8Array([1, 2, 3]),
+			disks: [],
+			devices: { network: { mac: [2, 0, 0, 0, 0, 1] } },
+			ttys: [],
+		};
+		await mem.saveUnkernelSnapshot(vendoredSnap);
+		const loaded = await mem.loadUnkernelSnapshot();
+		const roundTripped: VendoredKernelSnapshot = loaded.snapshot;
+		expect(roundTripped.devices.network?.mac).toEqual([2, 0, 0, 0, 0, 1]);
+		await expect(mem.readSnapshotRam(loaded.info, 0, loaded.info.ramLen + 4096)).rejects.toThrow(
+			RangeError,
+		);
+		await mem.close();
 	});
 });

@@ -11,6 +11,7 @@ import {
 	parseListPrefixCell,
 	type AuthContext,
 	type AuthEnv,
+	type ForeignReadScope,
 	type HeadAuthSummary,
 	type KeyClassification,
 } from "./auth.ts";
@@ -23,13 +24,16 @@ import {
 import { createR2Bridge, putOptions, toMeta } from "./r2-bridge.ts";
 import {
 	canonicalCellId,
+	checkpointKey,
 	classifyKey,
 	ensureWasmSync,
 	headKey,
+	inspectCheckpointScope,
 	inspectHead,
 	kmsUnwrap,
 	kmsWrap,
 	materializeSharedCheckpoint,
+	referenceKey,
 	validateHeadTransition,
 	verifyHeadKek,
 } from "./wasm-loader.ts";
@@ -59,12 +63,28 @@ export interface HeadSummary extends HeadAuthSummary {
 interface KekHeadCheck {
 	cell: string;
 	present: boolean;
+	kekGeneration?: number;
+	allowedForShared: boolean;
 	deleted: boolean;
 	shredded: boolean;
 	forking: boolean;
 	promoting: boolean;
 	defaultTenant: boolean;
 	hasSharedVersions: boolean;
+}
+
+interface CheckpointScope {
+	through?: number;
+	authDekGen?: number;
+	liveKeys: string[];
+}
+
+interface ForkOriginCheck {
+	parent: string;
+	at: number;
+	epoch: number;
+	versionId: string;
+	referenceKey: string;
 }
 
 interface HeadTransition {
@@ -79,6 +99,7 @@ interface HeadTransition {
 	prevEpoch: string;
 	nextEpoch: string;
 	addedKeks: string[];
+	forkCheck?: ForkOriginCheck;
 }
 
 // Keep authenticated immutable objects credential-isolated so shared intermediaries never serve
@@ -86,10 +107,12 @@ interface HeadTransition {
 const IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable";
 const MUTABLE_CACHE_CONTROL = "no-store";
 
-// Bounded body limits to prevent Worker isolate memory exhaustion (review 514 #3280).
+// Bounded body limits to prevent Worker isolate memory exhaustion (review 514 #3280; review 522 #3357).
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const MAX_HEAD_BYTES = 1024 * 1024;
 const MAX_OBJECT_UPLOAD_BYTES = 128 * 1024 * 1024;
+const MAX_UNKNOWN_LENGTH_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_FORK_LINEAGE_DEPTH = 8;
 
 function baseHeaders(env: GatewayEnv, extra?: Record<string, string>): Headers {
 	const h = new Headers(extra);
@@ -98,11 +121,11 @@ function baseHeaders(env: GatewayEnv, extra?: Record<string, string>): Headers {
 	h.set("access-control-allow-methods", "GET, HEAD, PUT, POST, DELETE, OPTIONS");
 	h.set(
 		"access-control-allow-headers",
-		"authorization, content-type, range, if-match, if-none-match",
+		"authorization, content-type, range, if-match, if-none-match, x-cladefs-claim-secret, x-cladefs-fork-cell",
 	);
 	h.set(
 		"access-control-expose-headers",
-		"etag, content-length, content-range, x-cladefs-modified-ms, x-cladefs-immutable, x-cladefs-batch-fetches, x-cladefs-batch-coalesced",
+		"etag, content-length, content-range, x-cladefs-modified-ms, x-cladefs-immutable, x-cladefs-batch-fetches, x-cladefs-batch-coalesced, x-cladefs-fenced",
 	);
 	h.set("vary", "Authorization");
 	return h;
@@ -286,16 +309,152 @@ async function readHeadSummaryByCanonicalCell(
 }
 
 /**
- * Authorizes an object key access asynchronously, verifying foreign shared-base access against
- * the target cell's authoritative R2 `head` so private foreign cells are NEVER exposed (review
- * 514 #3248, #3250).
+ * Verifies whether `forkCellHeader` names a live, caller-authorized completed fork cell whose
+ * durable lineage (with verified R2 `refs/<at>/<child>` objects) reaches `targetCell`, returning
+ * the exact `(at, epoch)` point on `targetCell` (review 522 #3335, #3363).
+ */
+async function resolveForkLineagePoint(
+	env: GatewayEnv,
+	auth: AuthContext,
+	targetCell: string,
+	forkCellHeader: string | null | undefined,
+	access: "read" | "write",
+	headCache?: Map<string, HeadSummary | null>,
+): Promise<{ at: number; epoch: number } | null> {
+	if (!forkCellHeader) return null;
+	const canonicalFork = canonicalizeCell(forkCellHeader.trim());
+	if (!canonicalFork || canonicalFork === targetCell) return null;
+	const [forkTenant] = canonicalFork.split("/");
+	if (!authorizeOwnCell(auth, forkTenant, canonicalFork, access)) {
+		return null;
+	}
+
+	let cur = canonicalFork;
+	const visited = new Set<string>([cur]);
+	for (let depth = 0; depth < MAX_FORK_LINEAGE_DEPTH; depth++) {
+		const info = await readHeadSummaryByCanonicalCell(env.BUCKET, cur, headCache);
+		const h = info?.head;
+		if (!h || h.deleted || h.shredded || h.forking || h.promoting) return null;
+		if (!h.originParent || h.originAt === undefined || h.originEpoch === undefined) {
+			return null;
+		}
+		// Every hop must have a durable clone reference in R2 keeping parent data alive.
+		ensureWasmSync();
+		const refKey = referenceKey(h.originParent, h.originAt, cur);
+		const refMeta = await env.BUCKET.head(refKey);
+		if (!refMeta) return null;
+
+		if (h.originParent === targetCell) {
+			return { at: h.originAt, epoch: h.originEpoch };
+		}
+		if (access === "write") {
+			// Evidence writes only target the child's direct parent origin.
+			return null;
+		}
+		if (visited.has(h.originParent)) return null;
+		visited.add(h.originParent);
+		cur = h.originParent;
+	}
+	return null;
+}
+
+/**
+ * Resolves the exact live object keys, authorized `(at, epoch)` points, and signing DEK cap for
+ * foreign reads of `targetCell` from its shared version checkpoints and/or the caller's verified
+ * completed fork child (review 522 #3334, #3335, #3336).
+ */
+async function resolveForeignReadScope(
+	env: GatewayEnv,
+	auth: AuthContext,
+	targetCell: string,
+	targetHead: HeadSummary,
+	forkCellHeader: string | null | undefined,
+	headCache?: Map<string, HeadSummary | null>,
+	scopeCache?: Map<string, ForeignReadScope>,
+): Promise<ForeignReadScope> {
+	const cacheKey = `${targetCell}|${forkCellHeader ?? ""}`;
+	const cached = scopeCache?.get(cacheKey);
+	if (cached) return cached;
+
+	const forkPoint = await resolveForkLineagePoint(
+		env,
+		auth,
+		targetCell,
+		forkCellHeader,
+		"read",
+		headCache,
+	);
+	const hasAuthorizedFork = forkPoint !== null;
+	const canPublic = canProbeForeignSharedBase(auth, targetCell);
+
+	const pointMap = new Map<string, { at: number; epoch: number }>();
+	if (forkPoint) {
+		pointMap.set(`${forkPoint.at}:${forkPoint.epoch}`, forkPoint);
+	}
+	if (canPublic) {
+		for (const v of targetHead.versions) {
+			if (targetHead.defaultTenant || v.shared) {
+				pointMap.set(`${v.at}:${v.epoch}`, { at: v.at, epoch: v.epoch });
+			}
+		}
+	}
+
+	const authorizedPoints = [...pointMap.values()];
+	const liveKeys = new Set<string>();
+	let maxDekGen: number | null = null;
+
+	// Decode the exact checkpoints for each authorized version/fork point to enumerate live extent
+	// keys and cap foreign KEK unwraps to signing DEK generations (review 522 #3334, #3336).
+	if (authorizedPoints.length > 0 && (!targetHead.defaultTenant || !canPublic)) {
+		ensureWasmSync();
+		for (const p of authorizedPoints) {
+			const cKey = checkpointKey(targetCell, p.at, p.epoch);
+			const obj = await env.BUCKET.get(cKey);
+			if (!obj) continue;
+			try {
+				const bytes = new Uint8Array(await obj.arrayBuffer());
+				const parsed = JSON.parse(inspectCheckpointScope(bytes)) as CheckpointScope;
+				if (parsed.through !== undefined && parsed.through !== p.at) {
+					continue;
+				}
+				for (const k of parsed.liveKeys) {
+					liveKeys.add(k);
+				}
+				if (parsed.authDekGen !== undefined) {
+					maxDekGen =
+						maxDekGen === null ? parsed.authDekGen : Math.max(maxDekGen, parsed.authDekGen);
+				}
+			} catch {
+				// Ignore corrupt checkpoints so they never broaden liveKeys or maxDekGen.
+			}
+		}
+	}
+
+	const scope: ForeignReadScope = {
+		liveKeys,
+		authorizedPoints,
+		hasAuthorizedFork,
+		maxDekGen,
+	};
+	scopeCache?.set(cacheKey, scope);
+	return scope;
+}
+
+/**
+ * Authorizes an object key access asynchronously, verifying foreign shared-base and completed-fork
+ * access against authoritative R2 `head` + checkpoint live keys so private foreign cells and
+ * overwritten pre-share segments are NEVER exposed (review 514 #3248, #3250; review 522 #3334,
+ * #3335, #3363).
  */
 async function authorizeObjectAsync(
 	env: GatewayEnv,
 	auth: AuthContext,
 	classified: KeyClassification,
+	objectKey: string,
 	access: "read" | "write" | "delete",
+	forkCellHeader?: string | null,
 	headCache?: Map<string, HeadSummary | null>,
+	scopeCache?: Map<string, ForeignReadScope>,
 ): Promise<boolean> {
 	if (access === "delete") {
 		return auth.admin && classified.browserReadable;
@@ -309,11 +468,21 @@ async function authorizeObjectAsync(
 		if (authorizeOwnCell(auth, classified.tenant, classified.cell, "read")) {
 			return true;
 		}
-		if (!canProbeForeignSharedBase(auth, classified.cell)) {
+		if (!forkCellHeader && !canProbeForeignSharedBase(auth, classified.cell)) {
 			return false;
 		}
 		const headInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
-		return authorizeForeignSharedRead(auth, headInfo?.head ?? null, classified);
+		if (!headInfo) return false;
+		const scope = await resolveForeignReadScope(
+			env,
+			auth,
+			classified.cell,
+			headInfo.head,
+			forkCellHeader,
+			headCache,
+			scopeCache,
+		);
+		return authorizeForeignSharedRead(auth, headInfo.head, classified, objectKey, scope);
 	}
 
 	// Write access.
@@ -322,16 +491,34 @@ async function authorizeObjectAsync(
 	if (authorizeOwnCell(auth, classified.tenant, classified.cell, "write")) {
 		return true;
 	}
-	// Scoped foreign shared-base writes: ONLY evidence and fork references against a verified
-	// shared (or default-tenant) parent version at the exact segment `at` (review 514 #3250).
-	if (
-		(classified.kind === "evidence" || classified.kind === "reference") &&
-		auth.write &&
-		auth.readPublicBases &&
-		canProbeForeignSharedBase(auth, classified.cell)
-	) {
+	// Scoped foreign shared-base writes: ONLY evidence (tied to a writable fork child or explicit
+	// writeEvidence grant) and fork references against a verified shared/default parent version at
+	// the exact segment `at` (review 514 #3250; review 522 #3363).
+	if ((classified.kind === "evidence" || classified.kind === "reference") && auth.write) {
+		if (
+			classified.kind === "reference" &&
+			(!auth.readPublicBases || !canProbeForeignSharedBase(auth, classified.cell))
+		) {
+			return false;
+		}
 		const parentHead = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
-		return authorizeForeignSharedWrite(auth, classified, parentHead?.head ?? null);
+		const writableFork =
+			classified.kind === "evidence"
+				? await resolveForkLineagePoint(
+						env,
+						auth,
+						classified.cell,
+						forkCellHeader,
+						"write",
+						headCache,
+					)
+				: null;
+		return authorizeForeignSharedWrite(
+			auth,
+			classified,
+			parentHead?.head ?? null,
+			writableFork?.at ?? null,
+		);
 	}
 	return false;
 }
@@ -339,6 +526,7 @@ async function authorizeObjectAsync(
 async function handleHeadPut(
 	request: Request,
 	env: GatewayEnv,
+	auth: AuthContext,
 	key: string,
 	classified: KeyClassification,
 ): Promise<Response> {
@@ -383,9 +571,9 @@ async function handleHeadPut(
 	}
 	const nextBytes = bodyRes.bytes;
 
-	// Read authoritative current R2 head to validate monotonic transition and fencing (review 514
-	// #3249, #3251).
-	const prevObj = await env.BUCKET.get(key);
+	// Read authoritative current R2 head AND bucket `formats` ratchet (review 514 #3249, #3251;
+	// review 522 #3339, #3340, #3341).
+	const [prevObj, formatsObj] = await Promise.all([env.BUCKET.get(key), env.BUCKET.get("formats")]);
 	if (mode === "create" && prevObj !== null) {
 		return jsonResponse(env, { error: "already exists" }, 409);
 	}
@@ -398,12 +586,13 @@ async function handleHeadPut(
 		}
 	}
 	const prevBytes = prevObj ? new Uint8Array(await prevObj.arrayBuffer()) : undefined;
+	const formatsBytes = formatsObj ? new Uint8Array(await formatsObj.arrayBuffer()) : undefined;
 
 	ensureWasmSync();
 	let transition: HeadTransition;
 	try {
 		transition = JSON.parse(
-			validateHeadTransition(canonicalCell, prevBytes, nextBytes),
+			validateHeadTransition(canonicalCell, formatsBytes, prevBytes, nextBytes),
 		) as HeadTransition;
 	} catch (err: unknown) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -413,8 +602,53 @@ async function handleHeadPut(
 		return jsonResponse(env, { error: message }, status);
 	}
 
-	// Enforce KEK registration and active writer fencing via the canonical cell's DO (review 514
-	// #3249, #3251, #3268).
+	// Enforce native fork protocol server-side on `Made::Forking` birth and `Forking -> Clone`
+	// finalization (parent existence, exact shared/default version, caller authorization, and
+	// durable clone reference in R2; review 522 #3340).
+	if (transition.forkCheck) {
+		const fc = transition.forkCheck;
+		const parentInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, fc.parent);
+		const parentHead = parentInfo?.head;
+		if (
+			!parentHead ||
+			parentHead.deleted ||
+			parentHead.shredded ||
+			parentHead.forking ||
+			parentHead.promoting
+		) {
+			return jsonResponse(env, { error: "fork parent head is missing or unavailable" }, 403);
+		}
+		const matchedVer = parentHead.versions.find(
+			(v) => v.id === fc.versionId && v.at === fc.at && v.epoch === fc.epoch,
+		);
+		if (!matchedVer) {
+			return jsonResponse(env, { error: "fork parent version does not match head" }, 403);
+		}
+		const [parentTenant] = fc.parent.split("/");
+		const isOwnParent = authorizeOwnCell(auth, parentTenant, fc.parent, "read");
+		if (!isOwnParent) {
+			if (
+				!canProbeForeignSharedBase(auth, fc.parent) ||
+				(!parentHead.defaultTenant && !matchedVer.shared)
+			) {
+				return jsonResponse(env, { error: "forbidden fork of unshared parent version" }, 403);
+			}
+		}
+		if (transition.isForkFinalize) {
+			const refMeta = await env.BUCKET.head(fc.referenceKey);
+			if (!refMeta) {
+				return jsonResponse(
+					env,
+					{ error: "cannot finalize fork before durable parent reference exists" },
+					409,
+				);
+			}
+		}
+	}
+
+	// Enforce KEK registration, active writer fencing, and per-claim secret binding via the
+	// canonical cell's DO (review 514 #3249, #3251, #3268; review 522 #3338).
+	const claimSecret = request.headers.get("x-cladefs-claim-secret");
 	const stub = env.CELL_FENCE.get(env.CELL_FENCE.idFromName(canonicalCell));
 	const checkResp = await stub.fetch("https://fence.internal/check-write", {
 		method: "POST",
@@ -425,6 +659,8 @@ async function handleHeadPut(
 			isCreate: transition.isCreate,
 			isTakeover: transition.isTakeover,
 			isForkFinalize: transition.isForkFinalize,
+			claimSecret,
+			isAdmin: auth.admin,
 			addedKeks: transition.addedKeks,
 			observedHeadToken: transition.isCreate ? undefined : transition.prevToken,
 			observedHeadHolder: transition.isCreate ? undefined : transition.prevHolder,
@@ -432,12 +668,20 @@ async function handleHeadPut(
 	});
 	if (!checkResp.ok) {
 		const text = await checkResp.text();
+		// Map fencing rejections on CAS updates (`mode === "update"`) to 412 Precondition Failed
+		// with `x-cladefs-fenced: 1` so `bucket::update` surfaces terminal `Precondition` ->
+		// `Error::Fenced` instead of retrying `AlreadyExists` forever (review 522 #3358).
+		const respStatus = mode === "update" && checkResp.status === 409 ? 412 : checkResp.status;
+		const extra: Record<string, string> = {
+			"content-type": "application/json",
+			"cache-control": MUTABLE_CACHE_CONTROL,
+		};
+		if (checkResp.status === 409) {
+			extra["x-cladefs-fenced"] = "1";
+		}
 		return new Response(text, {
-			status: checkResp.status,
-			headers: baseHeaders(env, {
-				"content-type": "application/json",
-				"cache-control": MUTABLE_CACHE_CONTROL,
-			}),
+			status: respStatus,
+			headers: baseHeaders(env, extra),
 		});
 	}
 
@@ -452,7 +696,7 @@ async function handleHeadPut(
 	}
 
 	// If this CAS established a new active writer epoch in R2, promote the DO active holder
-	// immediately so displaced tabs see fencing right away (review 514 #3278).
+	// immediately so displaced tabs see fencing right away (review 514 #3278; review 522 #3337).
 	if (transition.isTakeover && transition.nextHolder !== "0") {
 		await stub.fetch("https://fence.internal/activate", {
 			method: "POST",
@@ -460,6 +704,8 @@ async function handleHeadPut(
 			body: JSON.stringify({
 				holder: transition.nextHolder,
 				token: transition.nextToken,
+				claimSecret: claimSecret ?? undefined,
+				internalFromHeadPut: true,
 				observedHeadToken: transition.nextToken,
 				observedHeadHolder: transition.nextHolder,
 			}),
@@ -491,9 +737,10 @@ async function handleObject(
 	key: string,
 ): Promise<Response> {
 	const classified = classify(key);
+	const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 
 	if (request.method === "GET" || request.method === "HEAD") {
-		if (!(await authorizeObjectAsync(env, auth, classified, "read"))) {
+		if (!(await authorizeObjectAsync(env, auth, classified, key, "read", forkCellHeader))) {
 			return jsonResponse(env, { error: "forbidden", kind: classified.kind }, 403);
 		}
 		const cacheControl = classified.immutable ? IMMUTABLE_CACHE_CONTROL : MUTABLE_CACHE_CONTROL;
@@ -589,11 +836,11 @@ async function handleObject(
 	}
 
 	if (request.method === "PUT") {
-		if (!(await authorizeObjectAsync(env, auth, classified, "write"))) {
+		if (!(await authorizeObjectAsync(env, auth, classified, key, "write", forkCellHeader))) {
 			return jsonResponse(env, { error: "forbidden", kind: classified.kind }, 403);
 		}
 		if (classified.kind === "head") {
-			return handleHeadPut(request, env, key, classified);
+			return handleHeadPut(request, env, auth, key, classified);
 		}
 
 		const ifNoneMatch = request.headers.get("if-none-match");
@@ -614,8 +861,9 @@ async function handleObject(
 			return jsonResponse(env, { error: "immutable object requires create-only write" }, 400);
 		}
 
-		// Stream non-head PUT body directly to R2 when Content-Length is known, otherwise read with
-		// a hard size bound (review 514 #3280).
+		// Stream non-head PUT body directly to R2 when Content-Length is known. Unknown-length
+		// uploads are capped to MAX_UNKNOWN_LENGTH_UPLOAD_BYTES (4 MiB) so chunked uploads can
+		// never blow the Worker isolate's 128 MiB memory budget (review 514 #3280; review 522 #3357).
 		const clHeader = request.headers.get("content-length");
 		let bodyToPut: ReadableStream | Uint8Array;
 		if (clHeader !== null && request.body) {
@@ -632,9 +880,14 @@ async function handleObject(
 			}
 			bodyToPut = request.body;
 		} else {
-			const bodyRes = await readBoundedBytes(request, MAX_OBJECT_UPLOAD_BYTES);
+			const bodyRes = await readBoundedBytes(request, MAX_UNKNOWN_LENGTH_UPLOAD_BYTES);
 			if (!bodyRes.ok) {
-				return jsonResponse(env, { error: bodyRes.error }, bodyRes.status);
+				const status = bodyRes.status === 413 ? 411 : bodyRes.status;
+				const error =
+					status === 411
+						? `Content-Length header is required for uploads exceeding ${MAX_UNKNOWN_LENGTH_UPLOAD_BYTES} bytes`
+						: bodyRes.error;
+				return jsonResponse(env, { error }, status);
 			}
 			bodyToPut = bodyRes.bytes;
 		}
@@ -667,7 +920,7 @@ async function handleObject(
 	}
 
 	if (request.method === "DELETE") {
-		if (!(await authorizeObjectAsync(env, auth, classified, "delete"))) {
+		if (!(await authorizeObjectAsync(env, auth, classified, key, "delete", forkCellHeader))) {
 			return jsonResponse(env, { error: "forbidden" }, 403);
 		}
 		await env.BUCKET.delete(key);
@@ -680,7 +933,9 @@ async function handleObject(
 async function handleList(request: Request, env: GatewayEnv, auth: AuthContext): Promise<Response> {
 	const url = new URL(request.url);
 	const prefix = url.searchParams.get("prefix") ?? "";
+	const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 	const headCache = new Map<string, HeadSummary | null>();
+	const scopeCache = new Map<string, ForeignReadScope>();
 	let foreignScoped = false;
 
 	if (!auth.admin) {
@@ -689,7 +944,7 @@ async function handleList(request: Request, env: GatewayEnv, auth: AuthContext):
 			return jsonResponse(env, { error: "forbidden prefix" }, 403);
 		}
 		if (!authorizeOwnCell(auth, parsed.tenant, parsed.cellId, "read")) {
-			if (!canProbeForeignSharedBase(auth, parsed.cellId)) {
+			if (!forkCellHeader && !canProbeForeignSharedBase(auth, parsed.cellId)) {
 				return jsonResponse(env, { error: "forbidden prefix" }, 403);
 			}
 			const canonical = canonicalizeCell(parsed.cellId);
@@ -697,7 +952,19 @@ async function handleList(request: Request, env: GatewayEnv, auth: AuthContext):
 				return jsonResponse(env, { error: "forbidden prefix" }, 403);
 			}
 			const headInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, canonical, headCache);
-			if (!authorizeForeignSharedRead(auth, headInfo?.head ?? null)) {
+			if (!headInfo) {
+				return jsonResponse(env, { error: "forbidden prefix" }, 403);
+			}
+			const scope = await resolveForeignReadScope(
+				env,
+				auth,
+				canonical,
+				headInfo.head,
+				forkCellHeader,
+				headCache,
+				scopeCache,
+			);
+			if (!authorizeForeignSharedRead(auth, headInfo.head, undefined, undefined, scope)) {
 				return jsonResponse(env, { error: "forbidden prefix" }, 403);
 			}
 			// Foreign shared-base readers must never list private fork references.
@@ -718,7 +985,18 @@ async function handleList(request: Request, env: GatewayEnv, auth: AuthContext):
 		const allowed = [];
 		for (const obj of rawObjects) {
 			const c = classify(obj.key);
-			if (await authorizeObjectAsync(env, auth, c, "read", headCache)) {
+			if (
+				await authorizeObjectAsync(
+					env,
+					auth,
+					c,
+					obj.key,
+					"read",
+					forkCellHeader,
+					headCache,
+					scopeCache,
+				)
+			) {
 				allowed.push(toMeta(obj));
 			}
 		}
@@ -762,10 +1040,21 @@ async function handleBatchRoute(
 	if (!parsed.ok) {
 		return jsonResponse(env, { error: parsed.error }, parsed.status);
 	}
+	const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 	const headCache = new Map<string, HeadSummary | null>();
+	const scopeCache = new Map<string, ForeignReadScope>();
 	try {
 		const result = await executeBatch(env.BUCKET, parsed.value, classify, (key, classified) =>
-			authorizeObjectAsync(env, auth, classified, "read", headCache),
+			authorizeObjectAsync(
+				env,
+				auth,
+				classified,
+				key,
+				"read",
+				forkCellHeader,
+				headCache,
+				scopeCache,
+			),
 		);
 		const payload = encodeBatchResponse(result.items);
 		const headers = baseHeaders(env, {
@@ -853,10 +1142,12 @@ async function handleKms(
 		}
 	}
 
-	// op === "unwrap": verify cell authorization AND verify wrapped KEK actually belongs to this
-	// cell's live, unshredded R2 head (review 514 #3248, #3249).
+	// op === "unwrap": verify cell authorization, live/unshredded R2 head presence, AND for
+	// foreign callers cap KEK unwraps to the exact DEK generations signing the authorized shared
+	// version / completed fork checkpoint (review 514 #3248, #3249; review 522 #3335, #3336).
+	const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 	const isOwnOrAdmin = authorizeOwnCell(auth, tenant, canonicalCell, "read");
-	if (!isOwnOrAdmin && !canProbeForeignSharedBase(auth, canonicalCell)) {
+	if (!isOwnOrAdmin && !forkCellHeader && !canProbeForeignSharedBase(auth, canonicalCell)) {
 		return jsonResponse(env, { error: "forbidden cell KMS unwrap" }, 403);
 	}
 	if (typeof body.wrappedB64 !== "string") {
@@ -873,9 +1164,47 @@ async function handleKms(
 		return jsonResponse(env, { error: "cell head not found" }, 404);
 	}
 	const headBytes = new Uint8Array(await headObj.arrayBuffer());
+
+	let maxSharedDekGen: number | undefined;
+	let foreignScope: ForeignReadScope | null = null;
+	if (!isOwnOrAdmin) {
+		let headSummary: HeadSummary;
+		try {
+			headSummary = JSON.parse(inspectHead(canonicalCell, headBytes)) as HeadSummary;
+		} catch (err: unknown) {
+			const message = err instanceof Error ? err.message : String(err);
+			return jsonResponse(env, { error: message }, 400);
+		}
+		foreignScope = await resolveForeignReadScope(
+			env,
+			auth,
+			canonicalCell,
+			headSummary,
+			forkCellHeader,
+		);
+		if (!authorizeForeignSharedRead(auth, headSummary, undefined, undefined, foreignScope)) {
+			return jsonResponse(env, { error: "foreign cell has no authorized shared versions" }, 403);
+		}
+		const canPublic = canProbeForeignSharedBase(auth, canonicalCell);
+		if (!headSummary.defaultTenant || !canPublic) {
+			if (foreignScope.maxDekGen === null) {
+				return jsonResponse(
+					env,
+					{
+						error: "shared version checkpoint must be materialized before foreign KMS unwrap",
+					},
+					403,
+				);
+			}
+			maxSharedDekGen = foreignScope.maxDekGen;
+		}
+	}
+
 	let check: KekHeadCheck;
 	try {
-		check = JSON.parse(verifyHeadKek(canonicalCell, headBytes, wrapped)) as KekHeadCheck;
+		check = JSON.parse(
+			verifyHeadKek(canonicalCell, headBytes, wrapped, maxSharedDekGen),
+		) as KekHeadCheck;
 	} catch (err: unknown) {
 		const message = err instanceof Error ? err.message : String(err);
 		return jsonResponse(env, { error: message }, 400);
@@ -890,8 +1219,12 @@ async function handleKms(
 	if (!check.present) {
 		return jsonResponse(env, { error: "wrapped KEK is not present on target cell head" }, 403);
 	}
-	if (!isOwnOrAdmin && !check.defaultTenant && !check.hasSharedVersions) {
-		return jsonResponse(env, { error: "foreign cell has no shared versions" }, 403);
+	if (!isOwnOrAdmin && !check.allowedForShared) {
+		return jsonResponse(
+			env,
+			{ error: "wrapped KEK is outside authorized shared version scope" },
+			403,
+		);
 	}
 
 	try {
@@ -925,14 +1258,24 @@ async function handleCellAction(
 	const [canonicalTenant] = canonicalCell.split("/");
 
 	if (action === "head" && request.method === "GET") {
+		const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 		const isOwn = authorizeOwnCell(auth, canonicalTenant, canonicalCell, "read");
-		if (!isOwn && !canProbeForeignSharedBase(auth, canonicalCell)) {
+		if (!isOwn && !forkCellHeader && !canProbeForeignSharedBase(auth, canonicalCell)) {
 			return jsonResponse(env, { error: "forbidden" }, 403);
 		}
 		const summary = await readHeadSummaryByCanonicalCell(env.BUCKET, canonicalCell);
 		if (!summary) return jsonResponse(env, { error: "not found" }, 404);
-		if (!isOwn && !authorizeForeignSharedRead(auth, summary.head)) {
-			return jsonResponse(env, { error: "forbidden" }, 403);
+		if (!isOwn) {
+			const scope = await resolveForeignReadScope(
+				env,
+				auth,
+				canonicalCell,
+				summary.head,
+				forkCellHeader,
+			);
+			if (!authorizeForeignSharedRead(auth, summary.head, undefined, undefined, scope)) {
+				return jsonResponse(env, { error: "forbidden" }, 403);
+			}
 		}
 		return jsonResponse(env, summary, 200);
 	}
@@ -1000,8 +1343,14 @@ async function handleCellAction(
 	const observedHeadHolder = headInfo?.head.holder;
 
 	const stub = env.CELL_FENCE.get(env.CELL_FENCE.idFromName(canonicalCell));
+	const claimSecret =
+		typeof parsed.value.claimSecret === "string"
+			? parsed.value.claimSecret
+			: (request.headers.get("x-cladefs-claim-secret") ?? undefined);
 	const forwarded = {
 		...parsed.value,
+		claimSecret,
+		isAdmin: auth.admin,
 		observedHeadToken,
 		observedHeadHolder,
 	};

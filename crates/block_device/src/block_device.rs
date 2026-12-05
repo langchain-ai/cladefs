@@ -1742,6 +1742,7 @@ impl BlockDevice {
                     if !failed.is_empty() {
                         self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
                     }
+                    // Best-effort flush of staged-extent frees; unreferenced extents stay reclaimable by GC.
                     let _ = device.flush().await;
                 }
             }
@@ -1935,10 +1936,17 @@ impl BlockDevice {
                 inner.flush_stats.apply_ns += t_apply.elapsed_ns();
             }
         }
-        // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
-        // refresh when dying extents reached the free threshold and no fetched pointers are held,
-        // so stale window mappings are unmapped before freeing those extents (board 15081,
-        // review 306 finding 1786).
+        // Reclaim superseded dying-list metadata extents (never mapped in DAX window) and dying
+        // data extents AFTER the committed page tree / journal has been installed in memory so
+        // cancellation during reclamation can never leave the in-memory tree behind the durable
+        // root (review 306 #1787, review 522 #3348).
+        if self.window.is_some() && !inner.dying_lists.is_empty() {
+            let lists_to_free = std::mem::take(&mut inner.dying_lists);
+            let t_free = crate::Timer::start();
+            inner.dying_lists = free(&**self.device, &lists_to_free).await;
+            inner.flush_stats.free_ns += t_free.elapsed_ns();
+        }
+        self.maybe_free_dying_async(inner).await;
         Ok(true)
     }
 
@@ -2178,27 +2186,16 @@ impl BlockDevice {
             }
         }
         inner.list = list.map(|(extent, _)| extent);
+        // Install dying list metadata synchronously with zero `.await` points after `written`
+        // succeeds so the caller immediately installs the committed page tree before yielding to
+        // reclamation (review 522 #3348).
         if self.window.is_none() {
-            {
-                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                reclaim.list_present = inner.list.is_some();
-                // Extend rather than overwrite so any concurrent async free that finished or
-                // cancelled while `commit_root` ran keeps its returned extents intact.
-                reclaim.dying.extend(next_dying);
-            }
-            self.maybe_free_dying_async(inner).await;
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.list_present = inner.list.is_some();
+            reclaim.dying.extend(next_dying);
         } else {
-            // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
-            // both the previous list and any prior failed list frees as soon as the replacement
-            // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` and
-            // rebuilding `reclaim.dying` directly from `carried` + `plan_dead` in O(D + L) time
-            // (review 306 #1787, review 308 #1803, review 310 #1812).
-            let lists_to_free: Vec<ExtentId> = carried_lists.into_iter().chain(named).collect();
-            if !lists_to_free.is_empty() {
-                let t_free = crate::Timer::start();
-                inner.dying_lists = free(device, &lists_to_free).await;
-                inner.flush_stats.free_ns += t_free.elapsed_ns();
-            }
+            inner.dying_lists.extend(carried_lists);
+            inner.dying_lists.extend(named);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.list_present = inner.list.is_some();
             reclaim.dying.extend(carried);
