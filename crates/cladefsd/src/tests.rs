@@ -8423,8 +8423,13 @@ fn tenants_sockets_are_of_their_mode_from_the_first() {
     fail::remove("cladefsd::bound");
     assert_eq!(granted, Ok(socket));
     assert_eq!(modes.try_iter().collect::<Vec<_>>(), [0o660]);
-    // Where it was bound went.
-    assert_eq!(std::fs::read_dir(&sockets).unwrap().count(), 1);
+    // Where it was bound went: the socket is there, and its lock, which pins it (board 15892).
+    let mut names: Vec<_> = std::fs::read_dir(&sockets)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".1.sock.lock", "1.sock"]);
 }
 
 /// TASK-159: a socket bound where one is already, as a running daemon's, fails with `EEXIST`, and
