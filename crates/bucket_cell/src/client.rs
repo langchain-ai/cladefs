@@ -80,14 +80,27 @@ impl HttpConnector for Connector {
     }
 }
 
+/// Strips a known AWS partition domain suffix from an ASCII-lowercased, trailing-dot-stripped
+/// hostname, returning the labels before the partition suffix (review 633 #3997, review 635).
+fn strip_aws_partition_suffix(host: &str) -> Option<&str> {
+    const AWS_SUFFIXES: &[&str] = &[
+        ".amazonaws.com",
+        ".amazonaws.com.cn",
+        ".api.aws",
+        ".c2s.ic.gov",
+        ".sc2s.sgov.gov",
+        ".cloud.adc-e.uk",
+        ".csp.hci.ic.gov",
+    ];
+    AWS_SUFFIXES.iter().find_map(|suffix| host.strip_suffix(suffix))
+}
+
 /// Whether `host` (already ASCII-lowercased, with any trailing DNS root dot stripped) is an AWS
-/// STS endpoint (`sts.amazonaws.com`, `sts.<region>.amazonaws.com[.cn]`,
-/// `sts-fips.<region>.amazonaws.com[.cn]`, or their dualstack variants) rather than a bucket's
-/// `*.s3...` virtual-hosted endpoint (review 633 #3997).
+/// STS endpoint (`sts.amazonaws.com`, `sts.<region>.amazonaws.com[.cn]`, `sts.<region>.api.aws`,
+/// `sts-fips.<region>.*`, or their dualstack variants) rather than a bucket's `*.s3...`
+/// virtual-hosted endpoint (review 633 #3997, review 635).
 fn is_aws_sts_host(host: &str) -> bool {
-    let Some(prefix) =
-        host.strip_suffix(".amazonaws.com").or_else(|| host.strip_suffix(".amazonaws.com.cn"))
-    else {
+    let Some(prefix) = strip_aws_partition_suffix(host) else {
         return false;
     };
     let mut labels = prefix.split('.');
@@ -156,7 +169,7 @@ fn host_names_bucket(bucket: &str, url: &reqwest::Url) -> bool {
     let Some(rest) = host.get(bucket.len()..) else {
         return false;
     };
-    let is_aws = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    let is_aws = strip_aws_partition_suffix(host).is_some();
     if rest.is_empty() {
         return !is_aws;
     }
@@ -1258,9 +1271,16 @@ mod tests {
                 &reqwest::Method::DELETE,
                 &gce_imds_fqdn
             ));
-            // Review 633 #3997: regional STS POST must never match a dotted bucket named
-            // `sts.us-east-1`, while its virtual-hosted S3 delete POST must match.
+            // Review 633 #3997 & review 635: regional STS POSTs (both `.amazonaws.com` and
+            // `.api.aws`) must never match a dotted bucket named `sts.us-east-1`, while its
+            // virtual-hosted S3 delete POST must match.
             assert!(!is_tracked_bucket_delete("sts.us-east-1", &reqwest::Method::POST, &sts_post));
+            let sts_api_aws = reqwest::Url::parse("https://sts.us-east-1.api.aws/").unwrap();
+            assert!(!is_tracked_bucket_delete(
+                "sts.us-east-1",
+                &reqwest::Method::POST,
+                &sts_api_aws
+            ));
             let sts_bucket_s3_post = reqwest::Url::parse(
                 "https://sts.us-east-1.s3.us-east-1.amazonaws.com/?delete",
             )
