@@ -223,6 +223,20 @@ mod host {
         optional_setting("CLADEFS_PGBENCH_FAST_WAL_MS")
     }
 
+    /// Optional upload bandwidth cap in MB/s (`1_000_000` bytes/s) on the Fast WAL `wal/` prefix
+    /// (e.g. `100` for S3 Express One Zone single-stream throughput). Unset = unlimited.
+    fn fast_wal_mbps() -> anyhow::Result<Option<u64>> {
+        optional_setting("CLADEFS_PGBENCH_FAST_WAL_MBPS")
+    }
+
+    /// Optional bucket `storage` ratchet version to pre-seed into the Fast WAL cold bucket's
+    /// `formats` object (e.g. `3` for BlockDevice v2 vs `4` for v3 delta journal A/B runs).
+    fn fast_wal_storage_version() -> anyhow::Result<Option<u32>> {
+        optional_setting("CLADEFS_PGBENCH_STORAGE_VERSION")?
+            .map(|v| u32::try_from(v).context("CLADEFS_PGBENCH_STORAGE_VERSION fits in u32"))
+            .transpose()
+    }
+
     /// In-process HTTP/1.1 S3 server hosting the `wal/` prefix for `CLADEFS_PGBENCH_FAST_WAL_MS`
     /// runs, kept alive until the daemon exits.
     struct FastWalServer {
@@ -232,9 +246,10 @@ mod host {
     }
 
     impl FastWalServer {
-        fn start(wal_ms: u64) -> anyhow::Result<Self> {
+        fn start(wal_ms: u64, wal_mbps: Option<u64>) -> anyhow::Result<Self> {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let bps = wal_mbps.filter(|&m| m > 0).map(|m| m.saturating_mul(1_000_000));
             let thread = std::thread::Builder::new()
                 .name("pgbench-fast-wal-s3".into())
                 .spawn(move || {
@@ -244,7 +259,7 @@ mod host {
                         .expect("pgbench fast-wal tokio runtime");
                     rt.block_on(async move {
                         let server = bucket_cell::s3_server::S3Server::start(None);
-                        server.set_prefix_latency("wal/", Duration::from_millis(wal_ms));
+                        server.set_prefix_network("wal/", Duration::from_millis(wal_ms), bps);
                         let _ = ready_tx.send(server);
                         let _ = stop_rx.await;
                     });
@@ -773,6 +788,8 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let metrics = crate::measure::metrics_address()?;
             let metrics_at = metrics.to_string();
             let fast_wal_wal_ms = fast_wal_ms()?;
+            let fast_wal_wal_mbps = fast_wal_mbps()?;
+            let fast_wal_storage = fast_wal_storage_version()?;
             let fast_wal_server = if let Some(wal_ms) = fast_wal_wal_ms {
                 anyhow::ensure!(
                     matches!(self.storage, Storage::Ext4DaxDisk | Storage::XfsDaxDisk)
@@ -782,7 +799,15 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     "CLADEFS_PGBENCH_FAST_WAL_MS only supports single-VM non-cold Database::Made \
                      Ext4DaxDisk/XfsDaxDisk cases"
                 );
-                Some(FastWalServer::start(wal_ms)?)
+                if let Some(storage) = fast_wal_storage {
+                    let cold_dir = dir.join("cladefsd.bucket");
+                    std::fs::create_dir_all(&cold_dir)?;
+                    std::fs::write(
+                        cold_dir.join("formats"),
+                        format!("cladefs format 1\nstorage {storage}\nfxfs 66\n"),
+                    )?;
+                }
+                Some(FastWalServer::start(wal_ms, fast_wal_wal_mbps)?)
             } else {
                 None
             };
@@ -885,10 +910,13 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let appends_after_base = if let Some(ref s) = fast_wal_server {
                 check_fast_wal_closed(&socket, base, "after base")?;
                 let reqs = s.server.requests();
+                let bytes = s.server.request_bytes();
                 let appends = reqs.get("append").copied().unwrap_or(0);
                 eprintln!(
-                    "fast-wal server after base: wal_ms={} connections={} requests={reqs:?}",
+                    "fast-wal server after base: wal_ms={} wal_mbps={:?} storage={:?} connections={} requests={reqs:?} bytes={bytes:?}",
                     fast_wal_wal_ms.unwrap_or(0),
+                    fast_wal_wal_mbps,
+                    fast_wal_storage,
                     s.server.connections(),
                 );
                 appends
@@ -955,10 +983,15 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 // final uploads and stats flush while the server is still listening.
                 daemon.stop_and_wait("fast-wal daemon drained")?;
                 let reqs = s.server.requests();
+                let bytes = s.server.request_bytes();
                 let final_appends = reqs.get("append").copied().unwrap_or(0);
+                let append_bytes = bytes.get("append").copied().unwrap_or(0);
+                let avg_append_bytes = append_bytes.checked_div(final_appends).unwrap_or(0);
                 eprintln!(
-                    "fast-wal server final: wal_ms={} connections={} requests={reqs:?}",
+                    "fast-wal server final: wal_ms={} wal_mbps={:?} storage={:?} connections={} requests={reqs:?} bytes={bytes:?} avg_append_bytes={avg_append_bytes}",
                     fast_wal_wal_ms.unwrap_or(0),
+                    fast_wal_wal_mbps,
+                    fast_wal_storage,
                     s.server.connections(),
                 );
                 anyhow::ensure!(
