@@ -210,14 +210,56 @@ pub(crate) struct Disk {
     blocks: Arc<BlockDevice>,
     embedded: Arc<EmbeddedCell>,
     size: u64,
-    /// What its image may hold in memory since its last commit, in whole blocks' bytes: each
-    /// block a write or discard changed in part or whole, counted once each time
-    /// ([`FLUSH_EVERY`]).
-    unflushed: AtomicU64,
+    /// What changed of its image since it opened, and what of that its commits took.
+    changes: Changes,
     /// Whether it is closed: each request holds it to read as it runs ([`Disk::admit`]), its
     /// closing to write, so that a closing waits for the requests under way and commits what they
     /// wrote, and every request after finds it closed (`EIO`).
     closed: RwLock<bool>,
+}
+
+/// What changed of an image since it opened, counted only up: its changes (writes, discards), and
+/// the bytes of the blocks they changed in part or whole, which the image may hold in memory
+/// until a commit takes them ([`FLUSH_EVERY`]); and, of each, what had been counted when the
+/// latest commit to succeed began, all of which it took. A commit retires only what it saw
+/// counted, at most once whatever the commits at once, and a change counted after it began is
+/// left to the next (review 628 #3978).
+#[derive(Default)]
+struct Changes {
+    made: AtomicU64,
+    bytes: AtomicU64,
+    committed_made: AtomicU64,
+    committed_bytes: AtomicU64,
+}
+
+impl Changes {
+    /// Counts a change of `bytes` of blocks, once it is the image's.
+    fn add(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.made.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// What is counted, as a commit begins.
+    fn taken(&self) -> (u64, u64) {
+        (self.made.load(Ordering::Acquire), self.bytes.load(Ordering::Acquire))
+    }
+
+    /// Retires what a commit that succeeded took.
+    fn committed(&self, (made, bytes): (u64, u64)) {
+        self.committed_made.fetch_max(made, Ordering::AcqRel);
+        self.committed_bytes.fetch_max(bytes, Ordering::AcqRel);
+    }
+
+    /// Whether a change no commit took was made, a discard of whole blocks among them.
+    fn dirty(&self) -> bool {
+        self.made.load(Ordering::Acquire) > self.committed_made.load(Ordering::Acquire)
+    }
+
+    /// The bytes of blocks changed that no commit took.
+    fn unflushed(&self) -> u64 {
+        let committed = self.committed_bytes.load(Ordering::Acquire);
+        self.bytes.load(Ordering::Acquire).saturating_sub(committed)
+    }
 }
 
 impl Disk {
@@ -235,16 +277,33 @@ impl Disk {
         }
     }
 
-    /// Closes it: once the requests under way are done, commits what was written, closed if that
-    /// succeeded, or `anyway`. Blocks.
-    fn shut(&self, anyway: bool) -> Result<(), Errno> {
+    /// Closes it: once the requests under way are done, commits what was written; closed if that
+    /// succeeded, or, if not, if `anyway` says so then. Blocks.
+    fn shut(&self, anyway: impl FnOnce(&Self) -> bool) -> Result<(), Errno> {
         let mut closed = self.closed.write().unwrap_or_else(PoisonError::into_inner);
         if *closed {
             return Ok(());
         }
         let committed = commit(self);
-        *closed = committed.is_ok() || anyway;
+        *closed = committed.is_ok() || anyway(self);
         committed
+    }
+
+    /// Whether nothing of it can be committed any more, whatever is tried: its cell halted, or its
+    /// block device failed committing a root, which only its next opening resolves (review 628
+    /// #3976).
+    fn lost(&self) -> bool {
+        self.embedded.open_cell().halted().is_some() || self.blocks.is_failed()
+    }
+
+    /// Makes room for a change, before it is made: commits first once what no commit took has
+    /// reached [`FLUSH_EVERY`], failing the change if that fails, so that a commit failing again
+    /// and again (a disk full) never lets the image hold more (review 628 #3981).
+    fn room(&self) -> Result<(), Errno> {
+        match self.changes.unflushed() < FLUSH_EVERY {
+            true => Ok(()),
+            false => commit(self),
+        }
     }
 
     /// The bytes of the blocks `len` bytes at `offset` touch.
@@ -378,6 +437,10 @@ fn mount(_: &Arc<Daemon>, mountpoint: &Path) -> Result<(), Errno> {
 /// it open still. How many images failed to commit.
 pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     daemon.fuse.stopped.store(true, Ordering::Release);
+    // Detached first, in a task of its own, which the drain's bound cutting this short doesn't
+    // stop, so that no mount is left over its path past the daemon (review 628 #3980); its files
+    // open still serve their requests, failing, until their images are closed below.
+    let unmounting = unmount(daemon);
     let taking = Arc::clone(daemon);
     // Each slot waits for an opening or closing of its image under way, each image for its
     // requests.
@@ -389,7 +452,7 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
         let disks = slots
             .into_iter()
             .filter_map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).disk.take());
-        Ok(disks.map(|disk| (disk.shut(true), disk)).collect::<Vec<_>>())
+        Ok(disks.map(|disk| (disk.shut(|_| true), disk)).collect::<Vec<_>>())
     })
     .await;
     let shut = match shut {
@@ -412,16 +475,29 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
             failed += 1;
         }
     }
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    {
-        let session = daemon.fuse.session.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Err(err) = unmounting.await {
+        log::error!("cladefsd: draining: unmounting its disk files: {err}");
+    }
+    failed
+}
+
+/// Unmounts `daemon`'s FUSE mount, if it has one, in a task of its own on the daemon's runtime.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn unmount(daemon: &Arc<Daemon>) -> tokio::task::JoinHandle<()> {
+    let session = daemon.fuse.session.lock().unwrap_or_else(PoisonError::into_inner).take();
+    daemon.spawn(async move {
         if let Some(session) = session
             && let Err(errno) = cells::blocking(move || Ok(session.unmount())).await
         {
             log::error!("cladefsd: draining: unmounting its disk files: {errno}");
         }
-    }
-    failed
+    })
+}
+
+/// No mount to unmount outside Linux.
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+fn unmount(daemon: &Arc<Daemon>) -> tokio::task::JoinHandle<()> {
+    daemon.spawn(async {})
 }
 
 /// How many images files of `daemon`'s mount have open: what a drain past its bound left.
@@ -689,17 +765,16 @@ pub(crate) fn release(daemon: &Arc<Daemon>, fh: u64) {
     // A commit that fails keeps the image open, what it holds unwritten with it, for the next file
     // opening it or the drain to commit; `close(2)` said so already (`flush`). A halted cell's
     // commits all fail, for good: let go of, nothing of it could be kept.
-    let halted = disk.embedded.open_cell().halted();
-    if let Err(errno) = disk.shut(halted.is_some()) {
+    // A halted cell's commits, or a failed device's, all fail, for good: let go of, what its
+    // next opening finds committed all there is (review 628 #3976).
+    if let Err(errno) = disk.shut(Disk::lost) {
         log::error!("cladefsd: closing {cell}'s disk file: committing it: {errno}");
-        if halted.is_none() {
-            return;
+        if disk.lost() {
+            slot.disk = None;
         }
-    }
-    slot.disk = None;
-    if halted.is_some() {
         return;
     }
+    slot.disk = None;
     if let Err(errno) = wait_for(daemon, &disk, daemon.fuse.fsync()) {
         log::error!("cladefsd: closing {cell}'s disk file: its commit's level: {errno}");
     }
@@ -717,9 +792,9 @@ pub(crate) fn flush(daemon: &Arc<Daemon>, fh: u64) -> Result<(), Errno> {
     }
     let disk = disk(daemon, fh, Access::Write)?;
     let _admitted = disk.admit()?;
-    match disk.unflushed.load(Ordering::Acquire) {
-        0 => Ok(()),
-        _ => commit(&disk),
+    match disk.changes.dirty() {
+        false => Ok(()),
+        true => commit(&disk),
     }
 }
 
@@ -791,7 +866,7 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         blocks,
         embedded,
         size,
-        unflushed: AtomicU64::new(0),
+        changes: Changes::default(),
         closed: RwLock::new(false),
     }))
 }
@@ -844,7 +919,12 @@ pub(crate) fn read(daemon: &Daemon, fh: u64, offset: u64, len: u32) -> Result<Ve
         // Past what was ever written, within its size: zeros, as a hole reads.
         buf[read..].fill(0);
     }
-    Ok(buf)
+    // Its cell halted as it read, as it waited for the image's lock: what it read, which may be
+    // in memory alone, is not handed out (review 628 #3979).
+    match disk.embedded.open_cell().halted() {
+        Some(errno) => Err(errno),
+        None => Ok(buf),
+    }
 }
 
 /// The bytes past `offset` within `disk`'s image: `ENOSPC` if `len` of them aren't there.
@@ -868,24 +948,21 @@ pub(crate) fn write(
     let _admitted = disk.admit()?;
     let len = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
     within(&disk, offset, u64::from(len))?;
+    disk.room()?;
     disk.blocks
         .write(offset, data)
         .map_err(|err| failed(&disk, format_args!("writing {len} bytes at {offset}"), &err))?;
-    written(&disk, disk.blocks_of(offset, u64::from(len)))?;
+    written(&disk, disk.blocks_of(offset, u64::from(len)));
     if synced {
         sync(daemon, &disk, daemon.fuse.fsync())?;
     }
     Ok(len)
 }
 
-/// Counts `bytes` of blocks changed of `disk`'s image, committing what changed every
-/// [`FLUSH_EVERY`].
-fn written(disk: &Disk, bytes: u64) -> Result<(), Errno> {
-    let unflushed = disk.unflushed.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
-    if unflushed < FLUSH_EVERY {
-        return Ok(());
-    }
-    commit(disk)
+/// Counts `bytes` of blocks changed of `disk`'s image: the next change makes room for itself
+/// ([`Disk::room`]), so that a commit failing never fails a change already made.
+fn written(disk: &Disk, bytes: u64) {
+    disk.changes.add(bytes);
 }
 
 /// `FALLOC_FL_KEEP_SIZE`, `FALLOC_FL_PUNCH_HOLE`, `FALLOC_FL_ZERO_RANGE`: Linux's.
@@ -917,6 +994,7 @@ pub(crate) fn fallocate(
             if offset >= end {
                 return Ok(());
             }
+            disk.room()?;
             let zeroing = disk.blocks.write_zeroes_async(offset, end - offset);
             futures::executor::block_on(zeroing).map_err(|err| {
                 failed(&disk, format_args!("discarding {len} bytes at {offset}"), &err)
@@ -924,7 +1002,8 @@ pub(crate) fn fallocate(
             // Its whole blocks holes, which hold nothing; its blocks in part, written zeros.
             let block = disk.blocks.block_size();
             let parts = u64::from(offset % block != 0) + u64::from(end % block != 0);
-            written(&disk, parts * block)
+            written(&disk, parts * block);
+            Ok(())
         }
         _ => Err(Errno::ENOTSUP),
     }
@@ -937,22 +1016,13 @@ pub(crate) fn fsync(daemon: &Arc<Daemon>, fh: u64) -> Result<(), Errno> {
     sync(daemon, &disk, daemon.fuse.fsync())
 }
 
-/// Commits what was written to `disk`'s image, ordered: what it counted unwritten no more once
-/// that succeeded. Blocks.
+/// Commits what was written to `disk`'s image, ordered: what was counted as it began retired once
+/// that succeeded ([`Changes`]). Blocks.
 fn commit(disk: &Disk) -> Result<(), Errno> {
-    let counted = disk.unflushed.load(Ordering::Acquire);
+    let taken = disk.changes.taken();
     fail::fail_point!("cladefsd::fuse_commit", |_| Err(Errno::EIO));
     disk.blocks.flush().map_err(|err| failed(disk, format_args!("committing"), &err))?;
-    // What writes meanwhile counted stays counted; commits at once uncount what each counted.
-    let mut unflushed = disk.unflushed.load(Ordering::Acquire);
-    while let Err(now) = disk.unflushed.compare_exchange_weak(
-        unflushed,
-        unflushed.saturating_sub(counted),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        unflushed = now;
-    }
+    disk.changes.committed(taken);
     Ok(())
 }
 

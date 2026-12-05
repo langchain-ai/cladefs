@@ -289,3 +289,35 @@ fn failed_commits_keep_writes_and_halted_cells_serve_nothing() {
     release(&daemon, fh);
     assert!(daemon.fuse.slot(other).lock().unwrap().disk.is_none(), "a halted cell is let go of");
 }
+
+/// A discard of whole blocks alone, which holds nothing in memory, is still a change `close(2)`
+/// commits, whoever keeps the image open after (review 628 #3977); and a commit retires what it
+/// took alone, so that a change made after one began is left for the next.
+#[test]
+fn a_discard_of_whole_blocks_is_committed_at_close() {
+    let dir = tempfile::tempdir().unwrap();
+    shared_bucket(dir.path());
+    let daemon = daemon(dir.path());
+    let cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let volume = file(&daemon, cell, VOLUME);
+    let writing = open(&daemon, ROOT_CALLER, volume, Access::Write).unwrap();
+    let reading = open(&daemon, ROOT_CALLER, volume, Access::Read).unwrap();
+    assert_eq!(write(&daemon, writing, 0, &pattern(3, 65_536), false).unwrap(), 65_536);
+    fsync(&daemon, writing).unwrap();
+    let disk = disk(&daemon, writing, Access::Write).unwrap();
+    assert!(!disk.changes.dirty());
+
+    fallocate(&daemon, writing, 0, 65_536, PUNCH_HOLE | KEEP_SIZE).unwrap();
+    assert!(disk.changes.dirty(), "a discard of whole blocks is a change");
+    assert_eq!(disk.changes.unflushed(), 0, "which holds nothing in memory");
+    let taken = disk.changes.taken();
+    assert_eq!(write(&daemon, writing, 1 << 20, b"after", false).unwrap(), 5);
+    disk.changes.committed(taken);
+    assert!(disk.changes.dirty(), "the write after the commit began is left for the next");
+    flush(&daemon, writing).unwrap();
+    assert!(!disk.changes.dirty(), "close committed the discard and the write");
+    assert_eq!(read(&daemon, reading, 0, 4096).unwrap(), vec![0; 4096]);
+    drop(disk);
+    release(&daemon, writing);
+    release(&daemon, reading);
+}
