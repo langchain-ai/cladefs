@@ -140,7 +140,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
     let mut serving = daemon.serving.subscribe();
     let mut now = *serving.borrow_and_update();
     report_health(&daemon, &reporter, now).await;
-    let reporting = Arc::clone(&daemon);
+    let reporting = Arc::downgrade(&daemon);
     tokio::spawn(async move {
         // cladefs: its panic aborts the daemon, as a service thread's does (board 8501): the
         // health service would say what it last said for ever, the drain waiting for it.
@@ -156,6 +156,12 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
                 return;
             }
             now = *serving.borrow_and_update();
+            // Weak ref breaks the self-referential cycle with `daemon.serving` so dropping an
+            // embedded daemon + routes releases the daemon and lets this task exit (review 503
+            // #3190).
+            let Some(reporting) = reporting.upgrade() else {
+                return;
+            };
             report_health(&reporting, &reporter, now).await;
         }
     });
@@ -177,6 +183,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
 
 /// cladefs: the CAS's service (board 15894), its calls counted, traced and drained as the API's
 /// are, its messages as large as the API's answers in both ways: a batch of blobs is put whole.
+#[cfg(not(madsim))]
 fn cas_service(
     daemon: &Arc<Daemon>,
     cas: &Arc<crate::cas::Cas>,
@@ -204,14 +211,22 @@ pub(super) async fn serve_control_on(
     };
     let mut serving = daemon.serving.subscribe();
     daemon.reported.send_replace(*serving.borrow_and_update());
-    let reporting = Arc::clone(&daemon);
+    let reporting = Arc::downgrade(&daemon);
     tokio::spawn(async move {
         while serving.changed().await.is_ok() {
+            let Some(reporting) = reporting.upgrade() else {
+                return;
+            };
             reporting.reported.send_replace(*serving.borrow_and_update());
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let cas = crate::cas::on(&daemon).map(|cas| cas_service(&daemon, cas));
+    let cas = crate::cas::on(&daemon).map(|cas| {
+        let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        Served::new(Drained::new(&daemon, service))
+    });
     tonic::transport::Server::builder()
         .add_service(Served::new(Drained::new(
             &daemon,
@@ -2744,6 +2759,27 @@ mod tests {
             status.message().contains("bucket 1"),
             "error message must name bucket 1, got: {:?}",
             status.message()
+        );
+    }
+
+    /// Board 15907 / review 503 #3187 & #3190: dropping an embedded `Daemon` (and its control
+    /// `routes`) inside an async Tokio runtime releases the daemon (no health-reporter strong
+    /// cycle) and does not panic even when the daemon's consolidated runtime and the host's
+    /// bucket runtime have both been initialized.
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_embedded_daemon_with_initialized_runtimes_releases_and_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new();
+        let _ = daemon.runtime();
+        let _ = daemon.host().local().bucket_runtime().unwrap();
+        let control_routes = routes(Arc::clone(&daemon), dir.path().join("tenants")).await;
+        let weak = Arc::downgrade(&daemon);
+        drop(control_routes);
+        drop(daemon);
+        assert!(
+            weak.upgrade().is_none(),
+            "control health reporter must not retain a strong Arc<Daemon> after routes drop"
         );
     }
 }
