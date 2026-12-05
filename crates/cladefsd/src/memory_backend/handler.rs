@@ -1892,9 +1892,69 @@ pub(crate) struct LiveBackendHandle {
     arena: Arc<cladefs_core::pages::Arena>,
 }
 
+/// Shared two-phase ownership slot between `LiveBackendHandle::pause_for_swap_within` and
+/// `Vm::handle_swap` (review 550 #3556). Strictly linearizes timeout/cancellation against handoff
+/// so `handle_swap` never parks without a coordinator that will either resume or abort it.
+enum SwapSlotState {
+    /// Coordinator is waiting for `handle_swap` to hand over its `EmbeddedCell`.
+    Pending(Option<tokio::sync::oneshot::Sender<Arc<EmbeddedCell>>>),
+    /// Coordinator timed out or was cancelled BEFORE `handle_swap` committed to parking;
+    /// `handle_swap` keeps/restores its live handle and never waits on `reopen`.
+    Cancelled,
+    /// `handle_swap` sent its `EmbeddedCell` on the oneshot and is now parked on `reopen`.
+    /// Coordinator MUST send a `ReopenCell` (returning the original `embedded` if abandoning).
+    HandedOver,
+}
+
 struct SwapRequest {
-    released: tokio::sync::oneshot::Sender<Arc<EmbeddedCell>>,
+    slot: Arc<Mutex<SwapSlotState>>,
     reopen: tokio::sync::oneshot::Receiver<ReopenCell>,
+}
+
+/// Ensures that even if `pause_for_swap_within` is cancelled, timed out, or dropped mid-await,
+/// `slot` is atomically marked `Cancelled` (if still pending) or any concurrently handed-over
+/// `EmbeddedCell` is returned immediately on `reopen` so the live VM never disconnects (review 550
+/// #3556).
+struct SwapWaitGuard {
+    slot: Arc<Mutex<SwapSlotState>>,
+    released_rx: Option<tokio::sync::oneshot::Receiver<Arc<EmbeddedCell>>>,
+    reopen_tx: Option<tokio::sync::oneshot::Sender<ReopenCell>>,
+    completed: bool,
+}
+
+impl SwapWaitGuard {
+    fn abandon(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let handed_over = {
+            let mut state = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut *state {
+                SwapSlotState::Pending(tx) => {
+                    tx.take();
+                    *state = SwapSlotState::Cancelled;
+                    false
+                }
+                SwapSlotState::Cancelled => false,
+                SwapSlotState::HandedOver => true,
+            }
+        };
+        if handed_over
+            && let Some(mut rx) = self.released_rx.take()
+            && let Ok(embedded) = rx.try_recv()
+            && let Some(reopen) = self.reopen_tx.take()
+        {
+            let (ack_tx, _ack_rx) = tokio::sync::oneshot::channel();
+            let _ = reopen.send(ReopenCell { embedded: Ok(embedded), ack: ack_tx });
+        }
+    }
+}
+
+impl Drop for SwapWaitGuard {
+    fn drop(&mut self) {
+        self.abandon();
+    }
 }
 
 struct ReopenCell {
@@ -1917,7 +1977,7 @@ pub(crate) struct PausedBackend {
 impl LiveBackendHandle {
     /// Asks the live `ServeMemory` handler to hand over its `EmbeddedCell` and park until
     /// [`PausedBackend::resume`] or [`PausedBackend::abort`] is called, bounded by
-    /// [`SWAP_PAUSE_TIMEOUT`] and caller cancellation (review 541 #3502, #3503).
+    /// [`SWAP_PAUSE_TIMEOUT`] and caller cancellation (review 541 #3502, #3503, review 550 #3556).
     ///
     /// Returns `Ok(None)` if the handler exited before accepting the swap, `Err(Errno::EBUSY)` if
     /// the handler did not acknowledge before the deadline, or `Err(Errno::ECONNABORTED)` if the
@@ -1932,21 +1992,40 @@ impl LiveBackendHandle {
     ) -> Result<Option<PausedBackend>, Errno> {
         let (released_tx, released_rx) = tokio::sync::oneshot::channel();
         let (reopen_tx, reopen_rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(SwapRequest { released: released_tx, reopen: reopen_rx }).is_err() {
+        let slot = Arc::new(Mutex::new(SwapSlotState::Pending(Some(released_tx))));
+        if self.tx.send(SwapRequest { slot: Arc::clone(&slot), reopen: reopen_rx }).is_err() {
             return Ok(None);
         }
+        let mut guard = SwapWaitGuard {
+            slot,
+            released_rx: Some(released_rx),
+            reopen_tx: Some(reopen_tx),
+            completed: false,
+        };
         self.bell.ring();
-        let waited =
-            cladefs_core::caller::until_gone(tokio::time::timeout(wait, released_rx)).await;
+        let rx = guard.released_rx.as_mut().expect("just set");
+        let waited = cladefs_core::caller::until_gone(tokio::time::timeout(wait, rx)).await;
         match waited {
-            None => Err(Errno::ECONNABORTED),
-            Some(Err(_elapsed)) => Err(Errno::EBUSY),
-            Some(Ok(Err(_closed))) => Ok(None),
-            Some(Ok(Ok(embedded))) => Ok(Some(PausedBackend {
-                arena: Arc::clone(&self.arena),
-                embedded: Some(embedded),
-                reopen: Some(reopen_tx),
-            })),
+            None => {
+                guard.abandon();
+                Err(Errno::ECONNABORTED)
+            }
+            Some(Err(_elapsed)) => {
+                guard.abandon();
+                Err(Errno::EBUSY)
+            }
+            Some(Ok(Err(_closed))) => {
+                guard.completed = true;
+                Ok(None)
+            }
+            Some(Ok(Ok(embedded))) => {
+                guard.completed = true;
+                Ok(Some(PausedBackend {
+                    arena: Arc::clone(&self.arena),
+                    embedded: Some(embedded),
+                    reopen: guard.reopen_tx.take(),
+                }))
+            }
         }
     }
 }
@@ -5698,9 +5777,12 @@ impl Vm {
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
     fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
         bucket_cell::buggify::probe("mem_handle_swap");
-        if req.released.is_closed() {
+        if matches!(
+            *req.slot.lock().unwrap_or_else(PoisonError::into_inner),
+            SwapSlotState::Cancelled
+        ) {
             // Caller timed out or cancelled before we started draining; skip swap cleanly
-            // (review 541 #3503).
+            // (review 541 #3503, review 550 #3556).
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -5710,7 +5792,10 @@ impl Vm {
             // finding 2330).
             return Ok(());
         }
-        if req.released.is_closed() {
+        if matches!(
+            *req.slot.lock().unwrap_or_else(PoisonError::into_inner),
+            SwapSlotState::Cancelled
+        ) {
             return Ok(());
         }
         // Hold placement-aware cache identity for this cell BEFORE closing `self.memory` so an
@@ -5725,9 +5810,25 @@ impl Vm {
             self.memory.take().expect("memory cell attached");
         drop(blocks);
         drop(cell);
-        if let Err(embedded) = req.released.send(embedded) {
-            // Caller timed out/cancelled right before `send`: restore our live handle and keep the
-            // VM running without parking (review 541 #3503).
+        let handed = {
+            let mut state = req.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut *state {
+                SwapSlotState::Pending(tx) => match tx.take() {
+                    Some(tx) => match tx.send(embedded) {
+                        Ok(()) => {
+                            *state = SwapSlotState::HandedOver;
+                            Ok(())
+                        }
+                        Err(embedded) => Err(embedded),
+                    },
+                    None => Err(embedded),
+                },
+                SwapSlotState::Cancelled | SwapSlotState::HandedOver => Err(embedded),
+            }
+        };
+        if let Err(embedded) = handed {
+            // Caller timed out/cancelled before we committed to parking: restore our live handle
+            // and keep the VM running without parking (review 541 #3503, review 550 #3556).
             let cell = embedded.open_cell().clone();
             let blocks = open_blocks(&embedded)?;
             self.memory = Some(MemoryHandle { blocks, cell, embedded });

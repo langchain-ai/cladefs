@@ -217,7 +217,7 @@ pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status>
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform {
     use super::*;
-    use libmachine::{CellId, ExtentCell, ExtentStore, LinuxBoot, MachineConfig};
+    use libmachine::{CellId, ExtentCache, ExtentCell, ExtentStore, LinuxBoot, MachineConfig};
 
     /// What a spec makes on macOS: the libmachine config and Linux boot descriptor.
     #[derive(Debug, Clone)]
@@ -242,9 +242,10 @@ mod platform {
             )));
         }
         let mem = config.mem_size as u64;
-        if mem == 0 || !mem.is_multiple_of(PAGE) {
+        if mem == 0 || !mem.is_multiple_of(PAGE) || mem > MachineConfig::MAX_RAM {
             return Err(invalid(format!(
-                "snapshot memory_bytes {mem}: must be a non-zero multiple of {PAGE}"
+                "snapshot memory_bytes {mem}: must be a non-zero multiple of {PAGE} and at most {}",
+                MachineConfig::MAX_RAM
             )));
         }
         if !config.disks.is_empty() {
@@ -282,16 +283,51 @@ mod platform {
                 store.tag, ROOT_TAG
             )));
         }
+        // Cold boot only authorizes managed `disk=true` root devices with `Writeback` sync
+        // durability; reject snapshot-selected overrides that weaken sync durability or switch
+        // device mode (review 550 #3561).
+        if !store.disk {
+            return Err(invalid(
+                "snapshot root extent store must be a managed disk device (disk=true)",
+            ));
+        }
+        if store.cache != ExtentCache::Writeback {
+            return Err(invalid(format!(
+                "snapshot root extent store cache {:?}: machined requires Writeback",
+                store.cache
+            )));
+        }
         let root_dax_window_bytes = match store.dax_window_size {
-            None => 0,
-            Some(w) if w > 0 && w <= MAX_ROOT_DAX_WINDOW && w.is_multiple_of(DAX_ALIGN) => w,
+            Some(w)
+                if w > 0
+                    && w <= MAX_ROOT_DAX_WINDOW
+                    && w.is_multiple_of(DAX_ALIGN)
+                    && w.checked_next_power_of_two()
+                        .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
+            {
+                w
+            }
+            None => {
+                return Err(invalid(
+                    "snapshot managed root disk extent store must specify a DAX window",
+                ));
+            }
             Some(w) => {
                 return Err(invalid(format!(
                     "snapshot root DAX window {w}: must be a non-zero multiple of {DAX_ALIGN} and \
-                     at most {MAX_ROOT_DAX_WINDOW}"
+                     at most {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} bytes",
+                    ExtentStore::MAX_DAX_WINDOW_SIZE
                 )));
             }
         };
+        if let Some(priv_max) = store.dax_private_max_bytes
+            && (priv_max == 0 || !priv_max.is_multiple_of(PAGE) || priv_max > root_dax_window_bytes)
+        {
+            return Err(invalid(format!(
+                "snapshot root dax_private_max_bytes {priv_max}: must be a non-zero multiple of \
+                 {PAGE} and at most {root_dax_window_bytes}"
+            )));
+        }
         let Some(root) = restore_root else {
             return Err(invalid(
                 "RestoreMachine must specify root when restoring a snapshot with a root extent \
@@ -683,5 +719,58 @@ mod tests {
         assert_eq!(bound_root, Some(valid_root));
         assert_eq!(dax, 64 << 20);
         assert_eq!(cfg.extent_stores[0].cell, ExtentCell::Existing(CellId { tenant: 1, id: 7 }));
+
+        // review 550 #3567: rejects snapshot RAM above HVF's architectural limit before opening
+        // the memory backend.
+        let mut oversized = MachineConfig {
+            vcpus: 1,
+            mem_size: (MachineConfig::MAX_RAM + PAGE) as usize,
+            extent_stores: vec![base_store()],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut oversized, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // review 550 #3561: rejects non-disk root store, Unsafe cache mode, and missing DAX window.
+        let mut non_disk = base_store();
+        non_disk.disk = false;
+        let mut cfg_non_disk = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            extent_stores: vec![non_disk],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg_non_disk, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let mut unsafe_cache = base_store();
+        unsafe_cache.cache = libmachine::ExtentCache::Unsafe;
+        let mut cfg_unsafe = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            extent_stores: vec![unsafe_cache],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg_unsafe, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let mut no_dax = base_store();
+        no_dax.dax_window_size = None;
+        let mut cfg_no_dax = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            extent_stores: vec![no_dax],
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            validate_restored_config(&mut cfg_no_dax, Some(&valid_root)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

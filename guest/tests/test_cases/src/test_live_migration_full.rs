@@ -744,6 +744,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     }
 
     impl Test for TestLiveMigrationEphemeralMultiHop {
+        fn linux_only(&self) -> Option<&'static str> {
+            Some(crate::LINUX_ONLY_TAP)
+        }
+
         fn should_run(&self) -> ShouldRun {
             cladefs_guest_should_run()
         }

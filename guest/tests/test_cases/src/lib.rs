@@ -69,6 +69,10 @@ pub enum ShouldRun {
 /// images are: what the case measures or checks (TASK-350.1).
 pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's local disks are";
 
+/// Linux TAP networking (`ip tuntap`) for Firecracker guest packet delivery verification across
+/// live migration hops (review 550 #3566).
+pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap) for live migration verification";
+
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
     ($($(#[doc = $doc:literal])+ $tag:ident = $name:literal,)+) => {
@@ -601,6 +605,7 @@ mod tests {
                 ("dax-disk-cold-fork", "measures Linux KVM UFFD + XFS DAX cold-fork latency"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
+                ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
             ]
         );

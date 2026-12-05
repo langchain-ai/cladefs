@@ -328,8 +328,21 @@ impl BackendMemory {
     /// Persists the memory, the microVM paused, its devices held: its private pages (and any
     /// previously file-backed pages discarded by the balloon) sent, and the RAM mapped anew as
     /// the backend lists it, until it answers what it made, as Firecracker answers
-    /// `/snapshot/create` of a `Mappings` backend.
-    pub(crate) fn persist(&mut self) -> Result<Value, String> {
+    /// `/snapshot/create` of a `Mappings` backend (quiescence verified via `quiesced`; review 550
+    /// #3553).
+    pub(crate) fn persist(
+        &mut self,
+        quiesced: &libmachine::QuiescedRam<'_>,
+    ) -> Result<Value, String> {
+        if !quiesced.matches(&self.ram) {
+            return Err(
+                "Backend::persist called with a QuiescedRam token for a different Machine".into()
+            );
+        }
+        self.persist_inner()
+    }
+
+    fn persist_inner(&mut self) -> Result<Value, String> {
         if self.is_lost() {
             return Err("the memory backend went".into());
         }
@@ -1055,7 +1068,7 @@ mod tests {
             persisted_tx.send(serde_json::json!({ "error": "simulated version failure" })).unwrap();
         });
 
-        let err = mem.persist().unwrap_err();
+        let err = mem.persist_inner().unwrap_err();
         assert!(err.contains("simulated version failure"), "unexpected error: {err}");
         peer.join().unwrap();
         assert!(!mem.is_lost(), "connection stayed alive after daemon error reply");

@@ -428,21 +428,35 @@ impl Extents {
         self.iter().map(|(extent, entry)| (extent, entry.len()))
     }
 
-    /// All live extents owned by this cell whose sequence number is `>= since` (review 541 #3504).
-    /// Queries the persistent bucket layer with an O(log N + K) range scan and checks the local
-    /// own layer, so orphan recovery finds every staged extent regardless of sequence span.
+    /// All live extents owned by this cell whose sequence number is `>= since` (review 541 #3504,
+    /// review 550 #3554). Queries the persistent bucket layer with an O(log N + K) range scan and
+    /// checks the local own layer, strictly filtering both layers by `extent.cell == self.cell.id`
+    /// because `ExtentId` orders by `(sequence, cell)`.
     pub fn live_since(&self, since: u64) -> Vec<ExtentId> {
         let cell = self.cell.id;
         let mut out: Vec<ExtentId> =
             self.own.keys().copied().filter(|e| e.cell == cell && e.sequence >= since).collect();
-        let lo = ExtentId::new(cell, since);
-        let hi = ExtentId::new(cell, u64::MAX);
-        for (extent, _) in self.bucket.range(lo..=hi) {
-            if !self.hidden.contains(extent) && !self.own.contains_key(extent) {
+        for (extent, _) in self.bucket.range(ExtentId::new(cell, since)..) {
+            if extent.cell == cell
+                && !self.hidden.contains(extent)
+                && !self.own.contains_key(extent)
+            {
                 out.push(*extent);
             }
         }
+        out.sort_unstable();
         out
+    }
+
+    /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
+    /// `sequence >= since`, for paginated wire enumeration (review 550 #3555).
+    pub fn live_since_page(&self, since: u64, limit: usize) -> Vec<u64> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut seqs: Vec<u64> = self.live_since(since).into_iter().map(|e| e.sequence).collect();
+        seqs.truncate(limit);
+        seqs
     }
 
     /// The entries of the bucket's layer it holds there still.
@@ -687,5 +701,51 @@ mod tests {
         assert_eq!(more_than(counted), Own { entries: 458, runs: whole });
         drop(extents);
         assert_eq!(own_held(), counted);
+    }
+
+    /// review 550 #3554: `ExtentId` orders by `(sequence, cell)`, so `live_since` must filter the
+    /// persistent bucket range by `extent.cell == self.cell.id` and never return inherited extents
+    /// belonging to parent cells (with either lower or higher cell IDs).
+    #[test]
+    fn live_since_excludes_inherited_bucket_and_own_extents() {
+        let own_cell = bucket_cell::layout::CellId { tenant: 0, id: 10 };
+        let lower_parent = 5u64;
+        let higher_parent = 20u64;
+        let mut base = bucket_cell::recovery::Extents::new();
+        // Own bucket extents: below, at, and above `since = 100`.
+        base.insert(ExtentId::new(own_cell.id, 99), at(1));
+        base.insert(ExtentId::new(own_cell.id, 100), at(2));
+        base.insert(ExtentId::new(own_cell.id, 105), at(3));
+        base.insert(ExtentId::new(own_cell.id, 110), at(4)); // will be removed (hidden)
+        base.insert(ExtentId::new(own_cell.id, 115), at(5)); // will be overridden in `own`
+        // Inherited parent extents at and above `since = 100` with cell IDs both below and above
+        // `own_cell.id`.
+        base.insert(ExtentId::new(lower_parent, 100), at(6));
+        base.insert(ExtentId::new(lower_parent, 101), at(7));
+        base.insert(ExtentId::new(lower_parent, 200), at(8));
+        base.insert(ExtentId::new(higher_parent, 100), at(9));
+        base.insert(ExtentId::new(higher_parent, 101), at(10));
+        base.insert(ExtentId::new(higher_parent, 200), at(11));
+
+        let layer = bucket_cell::State::of(own_cell, base.clone());
+        let mut extents = Extents::over(base, Some(Arc::new(layer)), own_cell);
+        extents.remove(&ExtentId::new(own_cell.id, 110));
+        extents.insert(ExtentId::new(own_cell.id, 115), pieces(1));
+        extents.insert(ExtentId::new(own_cell.id, 120), pieces(1));
+        // Also an inherited entry materialized in `own` must be excluded.
+        extents.insert(ExtentId::new(lower_parent, 125), pieces(1));
+
+        let live = extents.live_since(100);
+        assert_eq!(
+            live,
+            vec![
+                ExtentId::new(own_cell.id, 100),
+                ExtentId::new(own_cell.id, 105),
+                ExtentId::new(own_cell.id, 115),
+                ExtentId::new(own_cell.id, 120),
+            ]
+        );
+        assert_eq!(extents.live_since_page(100, 2), vec![100, 105]);
+        assert_eq!(extents.live_since_page(106, 2), vec![115, 120]);
     }
 }

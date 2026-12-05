@@ -477,6 +477,18 @@ pub struct OpenedBody {
     pub version: u64,
 }
 
+/// Inline body of [`LIVE_SINCE`]: paginated enumeration of live own extent sequence numbers at
+/// or past `since` (review 550 #3555).
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct LiveSinceBody {
+    pub since: u64,
+    pub limit: u32,
+    pub reserved: u32,
+}
+
 /// Inline body of a reply to [`INFO`].
 #[repr(C)]
 #[derive(
@@ -643,7 +655,10 @@ const _: () = {
 /// Version 36: [`GUEST_STREAM`] carries [`GuestStreamBody::dax_window_size`] so `F_DAX` +
 /// `F_DISK` (macOS HVF) validates persisted image size and computes uninitialized disk capacity
 /// authoritatively during the stream handshake before guest config space is read (board 15963).
-pub const VERSION: u64 = 36;
+/// Version 37: [`LIVE_SINCE`] enumerates live own extent sequence numbers at or past `since` in
+/// bounded pages of at most [`MAX_LIVE_SINCE`] entries so `DaemonDevice` (`MemoryCell`) performs
+/// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
+pub const VERSION: u64 = 37;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -813,6 +828,12 @@ pub const RESIZED_ACK: u32 = 37;
 /// descriptor when `units > 0`, and no descriptor when `units == 0`) or a negative Linux errno
 /// (empty body, no descriptor). Nothing replies.
 pub const DISK_DIRTY_ACK: u32 = 38;
+/// Paginated enumeration of live own extent sequence numbers at or past [`LiveSinceBody::since`]
+/// (review 550 #3555): reply payload holds up to [`LiveSinceBody::limit`] (`1..=MAX_LIVE_SINCE`)
+/// sorted little-endian `u64` sequence numbers.
+pub const LIVE_SINCE: u32 = 39;
+/// Maximum number of sequence numbers returned in a single [`LIVE_SINCE`] reply (32 KiB payload).
+pub const MAX_LIVE_SINCE: u32 = 4096;
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
 /// cladefs: a [`GUEST_STREAM`]'s window — either the pmem device it names (`F_PMEM_WINDOW`) or the

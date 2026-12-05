@@ -1164,10 +1164,18 @@ impl OpenCell {
         })
     }
 
-    /// All live extents of this cell with sequence number `>= since` (review 541 #3504).
+    /// All live extents of this cell with sequence number `>= since` (review 541 #3504, review 550
+    /// #3554).
     pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>> {
         self.halt.check()?;
         self.local.live_extents_since(since).map_err(errno)
+    }
+
+    /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
+    /// `sequence >= since` (review 550 #3555).
+    pub fn live_extents_since_page(&self, since: u64, limit: usize) -> Result<Vec<u64>> {
+        self.halt.check()?;
+        self.local.live_extents_since_page(since, limit).map_err(errno)
     }
 
     /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),

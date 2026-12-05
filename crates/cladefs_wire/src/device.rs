@@ -132,6 +132,14 @@ impl Device for DaemonDevice {
         Ok(self.client.info_async().await.map_err(Error::new)?.sequence_floor)
     }
 
+    fn supports_exact_orphan_scan(&self) -> bool {
+        true
+    }
+
+    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
+        Ok(Some(self.client.live_extents_since_async(since).await.map_err(Error::new)?))
+    }
+
     async fn free(&self, extent: ExtentId) -> Result<(), Error> {
         self.client.free_async(extent).await.map_err(Error::new)
     }

@@ -95,6 +95,9 @@ pub(crate) struct StartContext {
     pub(crate) allow_ungoverned_cgroup: bool,
     #[cfg(target_os = "linux")]
     pub(crate) uid_pool: std::sync::Arc<jail::UidPool>,
+    /// Signalled (`true`) when `DeleteMachine { force: true }` aborts an in-flight `STARTING`
+    /// helper before it finishes booting (review 550 #3563).
+    pub(crate) cancel: tokio::sync::watch::Receiver<bool>,
 }
 
 #[cfg(target_os = "linux")]

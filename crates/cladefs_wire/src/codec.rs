@@ -63,6 +63,9 @@ pub enum Request<'a> {
     Root,
     /// [`INFO`].
     Info,
+    /// [`LIVE_SINCE`]: up to `limit` (`1..=MAX_LIVE_SINCE`) sorted live own extent sequence
+    /// numbers `>= since` (review 550 #3555).
+    LiveSince { since: u64, limit: u32 },
     /// [`WINDOW`]: of `size` bytes, [`MAX_WINDOW`] at most; cladefs: whose VM process copies on
     /// write if `copying` ([`WINDOW_COPYING`]). Its VM process
     /// keeps `budget` runs of pages installed at most, 0 if it doesn't say (TASK-111.5).
@@ -229,7 +232,7 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         GUEST_STREAM => {
             GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK | GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE
         }
-        FREE | UNMAP | ROOT | INFO | RESIZED | TRANSFER => 0,
+        FREE | UNMAP | ROOT | INFO | LIVE_SINCE | RESIZED | TRANSFER => 0,
         _ => return Err(Errno::EINVAL),
     })
 }
@@ -261,6 +264,7 @@ impl<'a> Request<'a> {
             Request::Commit { .. } => COMMIT,
             Request::Root => ROOT,
             Request::Info => INFO,
+            Request::LiveSince { .. } => LIVE_SINCE,
             Request::Window { .. } => WINDOW,
             Request::Fault(_) => FAULT,
             Request::Version { .. } | Request::DropVersion { .. } => FORK,
@@ -429,6 +433,11 @@ impl<'a> Request<'a> {
                 Encoded::empty(COMMIT, flags).carrying(root.unwrap_or_default())
             }
             Request::Root | Request::Info => Encoded::empty(self.kind(), 0),
+            Request::LiveSince { since, limit } => Encoded::with_body(
+                LIVE_SINCE,
+                0,
+                &LiveSinceBody { since: *since, limit: *limit, reserved: 0 },
+            ),
             Request::Mappings { quiescent, release } => Encoded::empty(
                 MAPPINGS,
                 flag(*quiescent, MAPPINGS_QUIESCENT) | flag(*release, MAPPINGS_RELEASE),
@@ -662,6 +671,14 @@ impl<'a> Request<'a> {
                     _ => Request::Info,
                 }
             }
+            LIVE_SINCE => {
+                nothing()?;
+                let body: LiveSinceBody = header.decode_body()?;
+                if body.reserved != 0 || body.limit == 0 || body.limit > MAX_LIVE_SINCE {
+                    return Err(Errno::EINVAL);
+                }
+                Request::LiveSince { since: body.since, limit: body.limit }
+            }
             MAPPINGS => {
                 nothing()?;
                 header.decode_empty()?;
@@ -785,6 +802,10 @@ pub fn stream_bytes(header: &Header) -> u64 {
         // cladefs: its reply's root, as a READ's reply, counted as it is admitted: uncounted, queued
         // replies of roots passed every tenant's bytes in flight (the Codex review of board 8465).
         ROOT => header.len.saturating_add(cladefs_core::protocol::MAX_ROOT as u64),
+        LIVE_SINCE => header.len.saturating_add(
+            u64::from(header.read_body::<LiveSinceBody>().limit.min(MAX_LIVE_SINCE))
+                .saturating_mul(8),
+        ),
         _ => header.len,
     }
 }
@@ -1855,6 +1876,7 @@ mod tests {
             Request::Commit { commit, root: one.then_some(&fields.data[..]) },
             Request::Root,
             Request::Info,
+            Request::LiveSince { since: a, limit: MAX_LIVE_SINCE },
             Request::Window { size: a % (MAX_WINDOW + 1), copying: fields.copying, budget: c },
             Request::Window { size: MAX_WINDOW, copying: true, budget: d },
             Request::Fault(Fault { offset: a, probe: false }),
@@ -2024,7 +2046,7 @@ mod tests {
     }
 
     /// Every kind of request.
-    const KINDS: [u32; 17] = [
+    const KINDS: [u32; 18] = [
         OPEN,
         READ,
         WRITE,
@@ -2034,6 +2056,7 @@ mod tests {
         COMMIT,
         ROOT,
         INFO,
+        LIVE_SINCE,
         WINDOW,
         FAULT,
         FORK,
@@ -3223,7 +3246,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (36, 0xe807_c3ab_5eae_d26a);
+        const WIRE: (u64, u64) = (37, 0xc478_dc18_fca6_5255);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),
@@ -3363,6 +3386,7 @@ mod tests {
             STAGE_COUNTS_EVERY.as_nanos() as u64,
             STALL.as_nanos() as u64,
             MOST_PATH,
+            u64::from(MAX_LIVE_SINCE),
         ];
         hashed(&bounds.iter().flat_map(|bound| bound.to_le_bytes()).collect::<Vec<_>>());
         hash

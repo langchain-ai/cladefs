@@ -800,6 +800,33 @@ impl CellClient {
         Ok(self.client.request(&Request::Root).await?.payload)
     }
 
+    /// All live extents owned by this cell with sequence number `>= since`, fetched in bounded
+    /// pages via [`crate::wire::LIVE_SINCE`] (review 550 #3555).
+    pub async fn live_extents_since_async(&self, since: u64) -> Result<Vec<ExtentId>> {
+        let cell = self.cell;
+        let mut out = Vec::new();
+        let mut cursor = since;
+        loop {
+            let reply = self
+                .client
+                .request(&Request::LiveSince { since: cursor, limit: crate::wire::MAX_LIVE_SINCE })
+                .await?;
+            let page =
+                decode_live_since_page(&reply.payload, cursor, crate::wire::MAX_LIVE_SINCE)?;
+            let page_len = page.len();
+            let last = page.last().copied();
+            out.extend(page.into_iter().map(|sequence| ExtentId::new(cell, sequence)));
+            if page_len < crate::wire::MAX_LIVE_SINCE as usize {
+                break;
+            }
+            let Some(next) = last.and_then(|s| s.checked_add(1)) else {
+                break;
+            };
+            cursor = next;
+        }
+        Ok(out)
+    }
+
     /// Snapshots the cell once nothing is open: makes a bucket-backed version for a regular cell,
     /// or quiesces and checkpoints a host-local ephemeral cell at its latest commit (`EBUSY` while
     /// an extent is open or the window holds private pages).
@@ -2854,6 +2881,34 @@ impl Faults for DaemonFaults {
     }
 }
 
+/// Decodes a [`wire::LIVE_SINCE`] reply payload: at most `limit` strictly ascending little-endian
+/// `u64` sequence numbers at or past `since` (review 550 #3555).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_live_since_page(payload: &[u8], since: u64, limit: u32) -> Result<Vec<u64>> {
+    let chunks = payload.chunks_exact(size_of::<u64>());
+    if !chunks.remainder().is_empty() {
+        return Err(Errno::EIO);
+    }
+    let count = chunks.len();
+    if count > limit as usize {
+        return Err(Errno::EIO);
+    }
+    let mut seqs = Vec::with_capacity(count);
+    let mut prev: Option<u64> = None;
+    for chunk in chunks {
+        let Ok(bytes) = <[u8; 8]>::try_from(chunk) else {
+            return Err(Errno::EIO);
+        };
+        let seq = u64::from_le_bytes(bytes);
+        if seq < since || prev.is_some_and(|p| seq <= p) {
+            return Err(Errno::EIO);
+        }
+        prev = Some(seq);
+        seqs.push(seq);
+    }
+    Ok(seqs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3075,5 +3130,20 @@ mod tests {
         faulter.join().unwrap();
         drop(client);
         server.join().unwrap();
+    }
+
+    /// review 550 #3555: `decode_live_since_page` validates alignment, bound, `>= since`, and
+    /// strictly ascending order.
+    #[test]
+    fn decode_live_since_page_validates_untrusted_reply() {
+        let encode =
+            |vals: &[u64]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        assert_eq!(decode_live_since_page(&[], 10, 4), Ok(vec![]));
+        assert_eq!(decode_live_since_page(&encode(&[10, 15, 20]), 10, 4), Ok(vec![10, 15, 20]));
+        assert_eq!(decode_live_since_page(&[1, 2, 3], 0, 4), Err(Errno::EIO));
+        assert_eq!(decode_live_since_page(&encode(&[1, 2, 3]), 0, 2), Err(Errno::EIO));
+        assert_eq!(decode_live_since_page(&encode(&[9, 10]), 10, 4), Err(Errno::EIO));
+        assert_eq!(decode_live_since_page(&encode(&[10, 10]), 10, 4), Err(Errno::EIO));
+        assert_eq!(decode_live_since_page(&encode(&[12, 11]), 10, 4), Err(Errno::EIO));
     }
 }

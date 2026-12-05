@@ -351,6 +351,9 @@ fn make_restore(
     }
 
     let (vcpus, mem_size, balloon) = (config.vcpus, config.mem_size as u64, config.balloon);
+    // When restoring suspended (`!restore.resume`), park virtio devices inside `Machine::restore*`
+    // BEFORE queues activate, BEFORE `vsock::Server::start`, and BEFORE `Started` is reported
+    // (review 541 #3507, review 550 #3560).
     let (machine, backend) = match backend_sock {
         Some(sock) => {
             let wake = interrupt.clone();
@@ -358,11 +361,23 @@ fn make_restore(
                 .map_err(|e| {
                     Status::failed_precondition(format!("connecting memory backend: {e}"))
                 })?;
-            let m = Machine::restore_onto(&snapshot, config, b.ram().clone())
-                .map_err(errors::status)?;
+            let m = if restore.resume {
+                Machine::restore_onto(&snapshot, config, b.ram().clone())
+            } else {
+                Machine::restore_onto_paused(&snapshot, config, b.ram().clone())
+            }
+            .map_err(errors::status)?;
             (m, Some(b))
         }
-        None => (Machine::restore(&snapshot, config).map_err(errors::status)?, None),
+        None => {
+            let m = if restore.resume {
+                Machine::restore(&snapshot, config)
+            } else {
+                Machine::restore_paused(&snapshot, config)
+            }
+            .map_err(errors::status)?;
+            (m, None)
+        }
     };
     let mut machine = machine;
     machine.set_console(Console(events));
@@ -408,11 +423,9 @@ fn run_thread(
     cmd_rx: std_mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) -> event::Kind {
-    // If restored suspended (`resume: false`), park the virtio device thread before entering the
-    // loop so host net/vsock wakeups cannot mutate guest RAM while SUSPENDED (review 541 #3507).
-    if paused {
-        machine.pause_devices();
-    }
+    // When restored suspended (`paused == true`), `make_restore` already parked the virtio device
+    // thread synchronously via `Machine::restore*_paused` before `Started` was emitted (review 550
+    // #3560).
     let mut released = false;
     let how = loop {
         if backend.as_ref().is_some_and(MemoryBackend::is_lost) {

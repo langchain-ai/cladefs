@@ -406,14 +406,16 @@ pub(crate) async fn embed_at(
 
 impl EmbeddedCell {
     /// Releases this embedded cell's open handles and transfers its `CellTable` `Hold` in-place to
-    /// an exclusive daemon hold without ever dropping the hold (review 541 #3502). Waits for
-    /// `flush_behind`, `OpenCell::drop`, and `local_cell::unclaimed_on` so the caller can perform
-    /// cutover operations on `path` with zero window for competing openers.
+    /// an exclusive daemon hold without ever dropping the hold (review 541 #3502, review 550
+    /// #3557). Waits for `flush_behind`, `OpenCell::drop`, and `local_cell::unclaimed_on` so the
+    /// caller can perform cutover operations on `path` with zero window for competing openers. On
+    /// error after taking `Hold`, returns the still-held `Hold` alongside the errno so the caller
+    /// never drops the reservation before recovery.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(crate) async fn release_for_swap(
         self: Arc<Self>,
         path: &std::path::Path,
-    ) -> Result<Hold, Errno> {
+    ) -> Result<Hold, (Errno, Option<Hold>)> {
         let daemon = Arc::clone(&self.daemon);
         self.going.store(true, Ordering::Release);
         let behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -421,9 +423,15 @@ impl EmbeddedCell {
             drop(stop);
             let _ = task.await;
         }
-        let hold =
-            self.hold.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or(Errno::EIO)?;
-        hold.to_daemon()?;
+        let hold = self
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or((Errno::EIO, None))?;
+        if let Err(errno) = hold.to_daemon() {
+            return Err((errno, Some(hold)));
+        }
         // Dropping `self` (without its `hold`, which we now own) lets `EmbeddedCell::drop` close
         // `open_cell` once the last reference goes. If we hold the sole `Arc`, close `open_cell`
         // directly before waiting on the table and local-cell claim.
@@ -440,17 +448,29 @@ impl EmbeddedCell {
             }
             Err(shared) => drop(shared),
         }
-        hold.wait_closed_async(cells::CLOSING_WAIT).await?;
-        cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
-            .await
-            .ok_or(Errno::ECONNABORTED)?
-            .map_err(|err| match err.kind() {
-                std::io::ErrorKind::WouldBlock => Errno::EBUSY,
-                _ => {
-                    log::warn!("cladefsd: waiting for {} to close for swap: {err}", path.display());
-                    Errno::EIO
-                }
-            })?;
+        if let Err(errno) = hold.wait_closed_async(cells::CLOSING_WAIT).await {
+            return Err((errno, Some(hold)));
+        }
+        let unclaimed =
+            cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
+                .await;
+        match unclaimed {
+            None => return Err((Errno::ECONNABORTED, Some(hold))),
+            Some(Err(err)) => {
+                let errno = match err.kind() {
+                    std::io::ErrorKind::WouldBlock => Errno::EBUSY,
+                    _ => {
+                        log::warn!(
+                            "cladefsd: waiting for {} to close for swap: {err}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    }
+                };
+                return Err((errno, Some(hold)));
+            }
+            Some(Ok(())) => {}
+        }
         Ok(hold)
     }
 }
@@ -531,6 +551,9 @@ async fn embed_into(
     ));
     *embedded.behind.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
     assert!(embedded.open_cell.set(open_cell).is_ok(), "an embedded cell opened twice");
+    // Wake any `ForkCell` waiters sleeping on `Entry::Daemon` now that `embedded.open_cell` is
+    // installed and ready to serve them (review 550 #3559).
+    hold.wake_waiters();
     *embedded.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
     Ok(embedded)
 }

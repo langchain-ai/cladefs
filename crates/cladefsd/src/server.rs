@@ -2758,6 +2758,15 @@ impl Connection {
                 Ok(())
             }
             Request::Info => open_cell.info().map(|info| reply.set_body(&Info(info).to_body())),
+            Request::LiveSince { since, limit } => {
+                open_cell.live_extents_since_page(*since, *limit as usize).map(|seqs| {
+                    let mut buf = Vec::with_capacity(seqs.len().saturating_mul(8));
+                    for seq in seqs {
+                        buf.extend_from_slice(&seq.to_le_bytes());
+                    }
+                    *payload = buf;
+                })
+            }
             // No larger than the daemon makes room for, the codec has it (TASK-150.3).
             Request::Window { size, copying, budget } => {
                 let window_size = {

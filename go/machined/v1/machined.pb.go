@@ -2031,8 +2031,8 @@ type RestoreMachineRequest struct {
 	// Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving the restored
 	// guest RAM (mutually exclusive with `memory_path`).
 	MemoryBackendSocket string `protobuf:"bytes,4,opt,name=memory_backend_socket,json=memoryBackendSocket,proto3" json:"memory_backend_socket,omitempty"`
-	// Replacement root cell on this host's cladefsd (if unset, uses the cell recorded in the
-	// snapshot).
+	// Replacement root cell on this host's cladefsd. Required on macOS whenever the snapshot has
+	// a root extent store device; on Linux, if unset, uses the cell recorded in the snapshot.
 	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
 	// Network egress policy for the restored machine. Required when the snapshotted machine had a
 	// network; must be unset otherwise.

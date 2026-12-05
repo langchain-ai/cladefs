@@ -1014,6 +1014,13 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
             _ => Err(Errno::EBUSY),
         }
     }
+
+    /// Wakes tasks waiting on this key (e.g. a concurrent `ForkCell` waiting on an
+    /// `Entry::Daemon` hold after it transitioned in-place to an `Entry::Writer` and installed its
+    /// `OpenCell`; review 550 #3559).
+    pub fn wake_waiters(&self) {
+        self.table.inner.lock().unwrap().wake(&self.key);
+    }
 }
 
 impl<C: ?Sized, S, P> Drop for Hold<C, S, P> {
@@ -2482,5 +2489,50 @@ mod tests {
         drop(cell);
         drop(hold);
         assert!(write(&table, key, &w2).is_ok());
+    }
+
+    /// review 550 #3559: a concurrent `writer_or_hold_async` (e.g. `ForkCell`) waiting on an
+    /// `Entry::Daemon` hold wakes immediately once the hold transitions in-place to `Entry::Writer`,
+    /// installs its `OpenCell`, and calls `wake_waiters`.
+    #[test]
+    fn hold_to_writer_wake_waiters_unblocks_fork_immediately() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let table = Arc::new(Table::new());
+            let key = PathBuf::from("cell");
+            let w1 = connection(false);
+            let (hold, _) = write(&table, &key, &w1).unwrap();
+            let cell1 = Arc::new("open-cell-1");
+            hold.open(&cell1).unwrap();
+            hold.to_daemon().unwrap();
+            table.closed(&key);
+            hold.wait_closed_async(Duration::from_secs(1)).await.unwrap();
+
+            let waiter_table = Arc::clone(&table);
+            let waiter_key = key.clone();
+            let waiter = tokio::spawn(async move {
+                waiter_table.writer_or_hold_async(&waiter_key, Duration::from_secs(30)).await
+            });
+            tokio::task::yield_now().await;
+
+            let w2 = connection(false);
+            let cell2 = Arc::new("open-cell-2");
+            hold.to_writer(Arc::downgrade(&w2)).unwrap();
+            hold.open(&cell2).unwrap();
+            hold.wake_waiters();
+
+            let got = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("writer_or_hold_async must wake immediately after wake_waiters")
+                .unwrap()
+                .unwrap();
+            match got {
+                Holding::Writer(writer) => assert!(Arc::ptr_eq(&writer, &w2)),
+                Holding::Held(_) => panic!("expected Holding::Writer after to_writer"),
+            }
+            drop(cell1);
+            drop(cell2);
+            drop(hold);
+        });
     }
 }

@@ -68,6 +68,9 @@ pub(crate) struct Entry {
     /// Held by each lifecycle call, so that they take turns.
     lifecycle: tokio::sync::Mutex<()>,
     running: Mutex<Option<Arc<Running>>>,
+    /// Installed while [`Machines::boot`] is running `Vm::start` so `DeleteMachine { force: true }`
+    /// can interrupt a stuck `STARTING` helper before it publishes `running` (review 550 #3563).
+    starting_cancel: Mutex<Option<watch::Sender<bool>>>,
     status: watch::Sender<Current>,
     console: Arc<Console>,
     /// Set once it is deleted: streams on it end, and lifecycle calls waiting find it gone.
@@ -313,7 +316,12 @@ impl Machines {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    fn start_context(&self, name: &str, vsock_socket: PathBuf) -> Result<StartContext, Status> {
+    fn start_context(
+        &self,
+        name: &str,
+        vsock_socket: PathBuf,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<StartContext, Status> {
         Ok(StartContext {
             #[cfg(target_os = "linux")]
             name: name.to_owned(),
@@ -335,6 +343,7 @@ impl Machines {
             allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
             #[cfg(target_os = "linux")]
             uid_pool: Arc::clone(&self.uid_pool),
+            cancel,
         })
     }
 
@@ -371,6 +380,7 @@ impl Machines {
             spec,
             lifecycle: tokio::sync::Mutex::new(()),
             running: Mutex::new(None),
+            starting_cancel: Mutex::new(None),
             status: watch::channel(Current::new(MachineState::Created, None)).0,
             console: Console::new(),
             deleted: watch::channel(false).0,
@@ -458,11 +468,21 @@ impl Machines {
     /// Starts `entry` in a helper of its own, its turn held: RUNNING, or STOPPED with a
     /// BOOT_FAILED exit.
     async fn boot(&self, entry: &Arc<Entry>) -> Result<(), Status> {
+        struct ClearStarting<'a>(&'a Mutex<Option<watch::Sender<bool>>>);
+        impl Drop for ClearStarting<'_> {
+            fn drop(&mut self) {
+                lock(self.0).take();
+            }
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *lock(&entry.starting_cancel) = Some(cancel_tx);
+        let _clear_starting = ClearStarting(&entry.starting_cancel);
+
         entry.status.send_replace(Current::new(MachineState::Starting, None));
         let socket =
             self.vsock_dir.join(self.next_socket.fetch_add(1, Ordering::Relaxed).to_string());
         let console = entry.console.writer();
-        let started = match self.start_context(&entry.name, socket) {
+        let started = match self.start_context(&entry.name, socket, cancel_rx) {
             Ok(ctx) => Vm::start(ctx, entry.spec.clone(), console).await,
             Err(status) => Err(status),
         };
@@ -477,6 +497,9 @@ impl Machines {
             }
         };
         let running = Arc::new(Running { vm });
+        // Publish `running` BEFORE `_clear_starting` drops `starting_cancel` so a concurrent
+        // `DeleteMachine { force: true }` cannot miss the STARTING -> RUNNING handoff (review 550
+        // #3563).
         *lock(&entry.running) = Some(running.clone());
         entry.status.send_replace(Current::new(MachineState::Running, None));
         let entry = entry.clone();
@@ -489,12 +512,19 @@ impl Machines {
 
     /// Deletes a machine: one not running, or with `force`, any, stopped first.
     pub(crate) async fn delete(&self, entry: &Arc<Entry>, force: bool) -> Result<(), Status> {
-        // When `force` is set, signal the running VM to stop (with SIGTERM/SIGKILL escalation)
-        // BEFORE awaiting `entry.turn()` so a wedged in-flight RPC (e.g. a stalled SnapshotMachine
-        // waiting on ServeMemory) is unblocked immediately instead of blocking forced deletion
-        // (review 541 #3514).
-        if force && let Some(running) = entry.running() {
-            running.vm.stop();
+        // When `force` is set, signal any STARTING helper AND any running VM BEFORE awaiting
+        // `entry.turn()` so a wedged in-flight RPC (starting helper or stalled SnapshotMachine) is
+        // unblocked immediately instead of blocking forced deletion (review 541 #3514, review 550
+        // #3563). Checking `running` after signaling `starting_cancel` closes the STARTING ->
+        // RUNNING transition window because `boot` publishes `running` before clearing
+        // `starting_cancel`.
+        if force {
+            if let Some(cancel) = lock(&entry.starting_cancel).as_ref() {
+                let _ = cancel.send(true);
+            }
+            if let Some(running) = entry.running() {
+                running.vm.stop();
+            }
         }
         let _turn = entry.turn().await?;
         if let Some(running) = entry.running() {
@@ -664,7 +694,8 @@ impl Machines {
             vsock_listen_ports: req.vsock_listen_ports,
             resume: req.resume,
         };
-        let ctx = self.start_context(&req.name, socket)?;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let ctx = self.start_context(&req.name, socket, cancel_rx)?;
         let (vm, mut spec) = Vm::restore(ctx, restore_spec, console.writer()).await?;
         spec.labels = req.labels;
 
@@ -676,6 +707,7 @@ impl Machines {
             spec,
             lifecycle: tokio::sync::Mutex::new(()),
             running: Mutex::new(Some(running.clone())),
+            starting_cancel: Mutex::new(None),
             status: watch::channel(Current::new(initial_state, None)).0,
             console,
             deleted: watch::channel(false).0,
@@ -798,6 +830,7 @@ mod tests {
             spec: proto::MachineSpec::default(),
             lifecycle: tokio::sync::Mutex::new(()),
             running: Mutex::new(None),
+            starting_cancel: Mutex::new(None),
             status: watch::channel(Current::new(MachineState::Created, None)).0,
             console: Console::new(),
             deleted: watch::channel(false).0,
@@ -1002,5 +1035,90 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert_eq!(entry.status.borrow().state, MachineState::Stopped);
         assert!(entry.status.borrow().last_exit.is_none());
+    }
+
+    /// review 550 #3563: `DeleteMachine { force: true }` must interrupt a helper stuck in
+    /// `STARTING` before it ever emits `Started`, escalating to SIGKILL and reaping the helper.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn delete_force_interrupts_starting_helper() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD_ENV: &str = "CLADEFS_MACHINED_DELETE_FORCE_STUCK_START";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use crate::helper::wire;
+            use std::os::fd::FromRawFd as _;
+            // SAFETY: Isolated test child process ignoring SIGTERM so SIGKILL escalation is exercised.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+            // SAFETY: Parent passed Unix socket on fd 0.
+            let std_sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
+            std_sock.set_nonblocking(true).unwrap();
+            let (mut from, _to) = tokio::net::UnixStream::from_std(std_sock).unwrap().into_split();
+            let _start = wire::read::<_, wire::Start>(&mut from).await.unwrap().unwrap();
+            // Intentionally never emit `Started`.
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let dir = tempfile::Builder::new().prefix("machined-start-").tempdir_in("/tmp").unwrap();
+        let vsock_dir = dir.path().join("vsock");
+        std::fs::create_dir_all(&vsock_dir).unwrap();
+        let exe = std::env::current_exe().expect("current test executable");
+        let wrapper = dir.path().join("stuck-start-helper.sh");
+        let script = format!(
+            "#!/bin/sh\nexport {CHILD_ENV}=1\nexec {:?} --exact \
+             machines::tests::delete_force_interrupts_starting_helper --nocapture\n",
+            exe
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut machines = test_machines(dir.path());
+        machines.helper = wrapper;
+        let machines = Arc::new(machines);
+        let entry = machines
+            .insert(
+                "starting-vm",
+                proto::MachineSpec {
+                    boot: Some(proto::Boot { kernel: "Image".into(), ..Default::default() }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let start_machines = Arc::clone(&machines);
+        let start_entry = Arc::clone(&entry);
+        let start_task = tokio::spawn(async move { start_machines.start(&start_entry).await });
+
+        // Wait until `boot` has entered `MachineState::Starting` and installed `starting_cancel`.
+        let mut status_rx = entry.status.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            status_rx.wait_for(|s| s.state == MachineState::Starting),
+        )
+        .await
+        .expect("machine never reached STARTING")
+        .unwrap();
+        // Give the helper a moment to spawn and read `Start`.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let started_delete = tokio::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(8), machines.delete(&entry, true))
+            .await
+            .expect("DeleteMachine{force} hung on STARTING helper")
+            .expect("delete with force should succeed");
+        let start_err = tokio::time::timeout(std::time::Duration::from_secs(5), start_task)
+            .await
+            .expect("start task did not finish after forced delete")
+            .unwrap()
+            .expect_err("start task must fail when interrupted by forced delete");
+        assert_eq!(start_err.code(), tonic::Code::Cancelled);
+        assert!(
+            started_delete.elapsed() < std::time::Duration::from_secs(5),
+            "forced delete of STARTING helper took {:?}",
+            started_delete.elapsed()
+        );
+        assert!(machines.list().is_empty());
     }
 }

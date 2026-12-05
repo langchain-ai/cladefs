@@ -552,8 +552,9 @@ impl Vmm {
         //   file so a hole or I/O refusal never overwrites an existing state file (review 370 #2191).
         let made = match (&create.memory, backend) {
             (MemoryTo::Backend, Some(backend)) => {
-                self.machine
-                    .snapshot_quiesced(&create.snapshot, &options, || backend.persist().map(Some))
+                self.machine.snapshot_quiesced(&create.snapshot, &options, |quiesced| {
+                    backend.persist(quiesced).map(Some)
+                })
             }
             (MemoryTo::File(_), None) => {
                 self.machine.snapshot_with(&create.snapshot, &options).map(|()| None)

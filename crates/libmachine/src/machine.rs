@@ -86,6 +86,9 @@ pub struct MachineConfig {
 impl MachineConfig {
     /// The most vCPUs a machine can have. The host's Hypervisor.framework may allow fewer.
     pub const MAX_VCPUS: u32 = 254;
+    /// The most guest RAM the arm64 board layout holds below the 64-bit PCI MMIO window
+    /// (review 550 #3567).
+    pub const MAX_RAM: u64 = crate::arch::aarch64::layout::MAX_RAM;
     /// The default [`serial_capture_limit`](MachineConfig::serial_capture_limit): 1 MiB.
     pub const DEFAULT_SERIAL_CAPTURE_LIMIT: usize = 1 << 20;
 
@@ -587,7 +590,8 @@ pub struct QuiescedRam<'a> {
 }
 
 impl<'a> QuiescedRam<'a> {
-    pub(crate) fn matches(&self, ram: &std::sync::Arc<crate::GuestRam>) -> bool {
+    /// Returns whether this quiesce token was issued for the given [`GuestRam`] allocation.
+    pub fn matches(&self, ram: &std::sync::Arc<crate::GuestRam>) -> bool {
         self.ram.is_some_and(|r| std::sync::Arc::ptr_eq(r, ram))
     }
 }
@@ -1230,7 +1234,14 @@ impl Machine {
     /// entropy before running anything ([`agent`](crate::agent)); the guest's virtual counter
     /// goes on from where it was, so no time passes for it while it was in the file.
     pub fn restore(snapshot: &crate::Snapshot, config: MachineConfig) -> Result<Self> {
-        Self::restore_with(snapshot, config, None)
+        Self::restore_with(snapshot, config, None, false)
+    }
+
+    /// Like [`Machine::restore`], parking the virtio device thread BEFORE restoring queues so a
+    /// machine restored suspended (`resume: false`) never mutates guest RAM or runs device workers
+    /// until resumed (review 550 #3560).
+    pub fn restore_paused(snapshot: &crate::Snapshot, config: MachineConfig) -> Result<Self> {
+        Self::restore_with(snapshot, config, None, true)
     }
 
     /// [`restore`](Machine::restore), its RAM `ram`, which holds the snapshot's RAM already and
@@ -1246,7 +1257,18 @@ impl Machine {
         config: MachineConfig,
         ram: Arc<crate::GuestRam>,
     ) -> Result<Self> {
-        Self::restore_with(snapshot, config, Some(ram))
+        Self::restore_with(snapshot, config, Some(ram), false)
+    }
+
+    /// Like [`Machine::restore_onto`], parking the virtio device thread BEFORE restoring queues so
+    /// a machine restored suspended (`resume: false`) never mutates guest RAM or runs device
+    /// workers until resumed (review 550 #3560).
+    pub fn restore_onto_paused(
+        snapshot: &crate::Snapshot,
+        config: MachineConfig,
+        ram: Arc<crate::GuestRam>,
+    ) -> Result<Self> {
+        Self::restore_with(snapshot, config, Some(ram), true)
     }
 
     /// [`restore`](Machine::restore), onto `ram` if given ([`restore_onto`](Machine::restore_onto)).
@@ -1254,6 +1276,7 @@ impl Machine {
         snapshot: &crate::Snapshot,
         config: MachineConfig,
         ram: Option<Arc<crate::GuestRam>>,
+        start_paused: bool,
     ) -> Result<Self> {
         use crate::arch::aarch64::layout;
         use crate::devices::virtio::vsock::{GUEST_CID, VsockDevice};
@@ -1342,6 +1365,11 @@ impl Machine {
             })
             .collect();
         live.vcpus.on_each(jobs)?;
+        // Park the device thread BEFORE restoring queues when restoring suspended so no restored
+        // virtio worker can run or touch guest RAM before the caller resumes (review 550 #3560).
+        if start_paused {
+            pci.pause();
+        }
         // The devices last, so that their interrupts land on the restored GIC.
         pci.restore(&mut d, &*live.vm)?;
         d.end()?;

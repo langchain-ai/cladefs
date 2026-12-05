@@ -625,7 +625,14 @@ impl BlockDevice {
         inner.pages =
             Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?;
         let orphan_extents: Vec<ExtentId> = match device.live_extents_since(root.minted).await? {
-            Some(live) => live,
+            Some(live) => {
+                ensure!(
+                    live.iter().all(|e| e.cell == cell && e.sequence >= root.minted),
+                    "live_extents_since returned an extent outside cell {cell} or below minted {}",
+                    root.minted
+                );
+                live
+            }
             None => {
                 orphans(root.minted, next).map(|sequence| ExtentId::new(cell, sequence)).collect()
             }

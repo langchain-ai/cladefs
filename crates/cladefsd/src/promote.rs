@@ -766,10 +766,8 @@ pub async fn promote_on(
     path: PathBuf,
     requested_token: u64,
 ) -> Result<PromoteResult, Status> {
-    let work = bucket_cell::trace::Parent::current().around(promote_inner(
-        Arc::clone(daemon),
-        path,
-        requested_token,
+    let work = bucket_cell::trace::Parent::current().around(cladefs_core::caller::inherit(
+        promote_inner(Arc::clone(daemon), path, requested_token),
     ));
     daemon
         .spawn(work)
@@ -1439,68 +1437,38 @@ async fn promote_live_memory_inner(
 
     // Briefly pause the live `ServeMemory` handler so it hands over its `EmbeddedCell` (keeping
     // its `CellTable` `Hold` continuously owned across cutover and reopen so no competing opener
-    // can acquire the cell during either handoff; review 541 #3502, #3503).
+    // can acquire the cell during either handoff; review 541 #3502, #3503, review 550 #3558).
+    // Caller cancellation is honored while acquiring the swap; once the handoff is accepted, run
+    // cutover and reopen/resume to completion under `finish_to_end` so the parked VM is never left
+    // interrupted by a late caller disconnect.
     let mut paused = live.pause_for_swap().await.map_err(control_errno)?;
-    let hold_res = if let Some(ref mut p) = paused {
-        match p.take_embedded() {
-            Some(embedded) => embedded.release_for_swap(&path).await,
-            None => crate::cells::hold_cell_alone(&daemon, &path).await,
-        }
-    } else {
-        crate::cells::hold_cell_alone(&daemon, &path).await
-    };
-    let (cutover, crossed_barrier, hold) = match hold_res {
-        Ok(hold) => {
-            let (out, crossed) =
-                finish_cutover(&daemon, &path, &meta, &bucket, &runtime, token, promoted, staged)
-                    .await;
-            (out, crossed, Some(hold))
-        }
-        Err(errno) => (Err(control_errno(errno)), false, None),
-    };
+    cladefs_core::caller::finish_to_end(async move {
+        let hold_res = if let Some(ref mut p) = paused {
+            match p.take_embedded() {
+                Some(embedded) => embedded.release_for_swap(&path).await,
+                None => crate::cells::hold_cell_alone(&daemon, &path)
+                    .await
+                    .map_err(|errno| (errno, None)),
+            }
+        } else {
+            crate::cells::hold_cell_alone(&daemon, &path).await.map_err(|errno| (errno, None))
+        };
+        let (cutover, crossed_barrier, hold) = match hold_res {
+            Ok(hold) => {
+                let (out, crossed) = finish_cutover(
+                    &daemon, &path, &meta, &bucket, &runtime, token, promoted, staged,
+                )
+                .await;
+                (out, crossed, Some(hold))
+            }
+            // Retain `hold` (if acquired) on close timeout/error so recovery reopens under the
+            // continuous reservation without exposing a handoff gap (review 550 #3557).
+            Err((errno, hold)) => (Err(control_errno(errno)), false, hold),
+        };
 
-    match cutover {
-        Ok(result) => {
-            if let Some(paused) = paused {
-                let reopened = match hold {
-                    Some(hold) => {
-                        crate::embedded::embed_with_hold(
-                            &daemon,
-                            &path,
-                            hold,
-                            paused.arena().clone(),
-                        )
-                        .await
-                    }
-                    None => crate::embedded::embed_at(&daemon, &path, paused.arena().clone()).await,
-                };
-                match reopened {
-                    Ok(embedded) => {
-                        if let Err(err) = paused.resume(embedded).await {
-                            return Err(saying(
-                                Errno::EIO,
-                                format!("reattaching promoted memory cell {}: {err}", meta.cell),
-                            ));
-                        }
-                    }
-                    Err(errno) => {
-                        let msg = format!("reopening promoted memory cell {}: {errno}", meta.cell);
-                        paused.abort(msg.clone());
-                        return Err(saying(errno, msg));
-                    }
-                }
-            } else {
-                drop(hold);
-            }
-            if meta.origin.is_some() {
-                retire_if_noted(&daemon, meta.cell).await?;
-            }
-            spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
-            Ok(result)
-        }
-        Err(status) => {
-            if let Some(paused) = paused {
-                if !crossed_barrier {
+        match cutover {
+            Ok(result) => {
+                if let Some(paused) = paused {
                     let reopened = match hold {
                         Some(hold) => {
                             crate::embedded::embed_with_hold(
@@ -1518,32 +1486,105 @@ async fn promote_live_memory_inner(
                     match reopened {
                         Ok(embedded) => {
                             if let Err(err) = paused.resume(embedded).await {
-                                log::error!(
-                                    "cladefsd: resuming memory cell {} after aborted promotion: {err}",
-                                    meta.cell
-                                );
+                                return Err(saying(
+                                    Errno::EIO,
+                                    format!("reattaching promoted memory cell {}: {err}", meta.cell),
+                                ));
                             }
                         }
                         Err(errno) => {
-                            paused.abort(format!(
-                                "reopening ephemeral memory cell {} after aborted promotion: {errno}",
-                                meta.cell
-                            ));
+                            let msg =
+                                format!("reopening promoted memory cell {}: {errno}", meta.cell);
+                            paused.abort(msg.clone());
+                            return Err(saying(errno, msg));
                         }
                     }
                 } else {
                     drop(hold);
-                    paused.abort(format!(
-                        "promotion of memory cell {} failed after commit barrier: {status}",
-                        meta.cell
-                    ));
                 }
-            } else {
-                drop(hold);
+                if meta.origin.is_some() {
+                    retire_if_noted(&daemon, meta.cell).await?;
+                }
+                spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
+                Ok(result)
             }
-            Err(status)
+            Err(status) => {
+                if let Some(paused) = paused {
+                    if !crossed_barrier {
+                        let reopened = match hold {
+                            Some(hold) => {
+                                // Wait for any still-closing handle under our retained `Hold`
+                                // before transferring back to `Entry::Writer` (review 550 #3557).
+                                match hold.wait_closed_async(crate::cells::CLOSING_WAIT).await {
+                                    Ok(()) => match local_cell::unclaimed_on(
+                                        daemon.host.local(),
+                                        &path,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            crate::embedded::embed_with_hold(
+                                                &daemon,
+                                                &path,
+                                                hold,
+                                                paused.arena().clone(),
+                                            )
+                                            .await
+                                        }
+                                        Err(err) => {
+                                            drop(hold);
+                                            log::warn!(
+                                                "cladefsd: waiting for {} to unclaim during swap \
+                                                 recovery: {err}",
+                                                path.display()
+                                            );
+                                            Err(Errno::EBUSY)
+                                        }
+                                    },
+                                    Err(errno) => {
+                                        drop(hold);
+                                        Err(errno)
+                                    }
+                                }
+                            }
+                            None => {
+                                crate::embedded::embed_at(&daemon, &path, paused.arena().clone())
+                                    .await
+                            }
+                        };
+                        match reopened {
+                            Ok(embedded) => {
+                                if let Err(err) = paused.resume(embedded).await {
+                                    log::error!(
+                                        "cladefsd: resuming memory cell {} after aborted \
+                                         promotion: {err}",
+                                        meta.cell
+                                    );
+                                }
+                            }
+                            Err(errno) => {
+                                paused.abort(format!(
+                                    "reopening ephemeral memory cell {} after aborted promotion: \
+                                     {errno}",
+                                    meta.cell
+                                ));
+                            }
+                        }
+                    } else {
+                        drop(hold);
+                        paused.abort(format!(
+                            "promotion of memory cell {} failed after commit barrier: {status}",
+                            meta.cell
+                        ));
+                    }
+                } else {
+                    drop(hold);
+                }
+                Err(status)
+            }
         }
-    }
+    })
+    .await
 }
 
 /// Reads the cell ID stored at `path` (failing on missing, unreadable, or corrupt metadata rather

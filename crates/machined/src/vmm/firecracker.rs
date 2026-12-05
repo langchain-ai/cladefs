@@ -776,6 +776,9 @@ impl Vm {
         spec: proto::MachineSpec,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
+        if *ctx.cancel.borrow() {
+            return Err(Status::cancelled("machine start aborted by forced delete"));
+        }
         let plan = checks::plan(&ctx.images, &spec)?;
         let cpu_fingerprint = host_cpu_fingerprint()?;
         let root_cell = plan.root;

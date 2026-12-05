@@ -6139,9 +6139,16 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
-    /// All live extents of this cell with sequence number `>= since` (review 541 #3504).
+    /// All live extents of this cell with sequence number `>= since` (review 541 #3504, review 550
+    /// #3554).
     pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>, Error> {
         Ok(self.state()?.extents.live_since(since))
+    }
+
+    /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
+    /// `sequence >= since` (review 550 #3555).
+    pub fn live_extents_since_page(&self, since: u64, limit: usize) -> Result<Vec<u64>, Error> {
+        Ok(self.state()?.extents.live_since_page(since, limit))
     }
 
     /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494

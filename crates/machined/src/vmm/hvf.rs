@@ -76,7 +76,8 @@ impl Vm {
             cladefs_socket: ctx.cladefs_socket.to_string_lossy().into_owned(),
             restore: None,
         };
-        let (vm, _restored) = Self::spawn(&ctx.helper, start, ctx.vsock_socket, console).await?;
+        let (vm, _restored) =
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel).await?;
         Ok(vm)
     }
 
@@ -102,7 +103,8 @@ impl Vm {
                 resume: restore.resume,
             }),
         };
-        let (vm, restored) = Self::spawn(&ctx.helper, start, ctx.vsock_socket, console).await?;
+        let (vm, restored) =
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel).await?;
         let Some(spec) = restored else {
             vm.stop();
             let _ = vm.wait().await;
@@ -116,8 +118,10 @@ impl Vm {
         start: wire::Start,
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
+        cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
-        Self::spawn_with_grace(helper, start, vsock_socket, console, STOP_GRACE, KILL_GRACE).await
+        Self::spawn_with_grace(helper, start, vsock_socket, console, cancel, STOP_GRACE, KILL_GRACE)
+            .await
     }
 
     async fn spawn_with_grace(
@@ -125,9 +129,13 @@ impl Vm {
         start: wire::Start,
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
+        mut cancel: watch::Receiver<bool>,
         stop_grace: Duration,
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
+        if *cancel.borrow() {
+            return Err(Status::cancelled("machine start aborted by forced delete"));
+        }
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
         // Prepare and register the parent end of the socket pair BEFORE spawning the helper so no
@@ -161,13 +169,28 @@ impl Vm {
             let mut to = shared.to.lock().await;
             wire::write(to.as_mut().expect("just made"), &start).await
         };
-        if let Err(e) = sent.await {
-            // Reap the spawned helper before returning an error so restore reservations cannot
-            // release while the child process is still alive (review 437 #2766).
-            shared.to.lock().await.take();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(Status::internal(format!("starting the helper: {e}")));
+        let sent_res = tokio::select! {
+            biased;
+            res = sent => Some(res),
+            _ = cancel.wait_for(|&c| c) => None,
+        };
+        match sent_res {
+            None => {
+                shared.stop_requested.store(true, Ordering::Release);
+                shared.to.lock().await.take();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(Status::cancelled("machine start aborted by forced delete"));
+            }
+            Some(Err(e)) => {
+                // Reap the spawned helper before returning an error so restore reservations cannot
+                // release while the child process is still alive (review 437 #2766).
+                shared.to.lock().await.take();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(Status::internal(format!("starting the helper: {e}")));
+            }
+            Some(Ok(())) => {}
         }
         let (started_tx, started) = oneshot::channel();
         let (ended_tx, ended) = watch::channel(None);
@@ -224,9 +247,29 @@ impl Vm {
             };
             ended_tx.send_replace(Some(how));
         });
-        let started = match started.await {
-            Ok(Ok(started)) => started,
-            Ok(Err(status)) => {
+        let started_res = tokio::select! {
+            biased;
+            res = started => Some(res),
+            _ = cancel.wait_for(|&c| c) => None,
+        };
+        let started = match started_res {
+            None => {
+                // Forced deletion interrupted startup (review 550 #3563): close stdin, escalate
+                // SIGTERM -> SIGKILL, and reap the helper before returning so no orphan lives past
+                // DeleteMachine.
+                shared.stop_requested.store(true, Ordering::Release);
+                shared.to.lock().await.take();
+                let _ = shared.signal_tx.send(libc::SIGTERM);
+                let mut ended = ended.clone();
+                if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_err()
+                {
+                    let _ = shared.signal_tx.send(libc::SIGKILL);
+                    let _ = ended.wait_for(Option::is_some).await;
+                }
+                return Err(Status::cancelled("machine start aborted by forced delete"));
+            }
+            Some(Ok(Ok(started))) => started,
+            Some(Ok(Err(status))) => {
                 // Close our write half so the helper cannot block on stdin, and wait until the
                 // reader task finishes reaping `child.wait()` before returning `Err(status)` so
                 // `Machines::restore` never releases its reservation while the helper is still
@@ -240,7 +283,7 @@ impl Vm {
                 }
                 return Err(status);
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 let mut ended = ended.clone();
                 if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
@@ -528,11 +571,13 @@ mod tests {
             cladefs_socket: dir.path().join("cladefs").to_string_lossy().into_owned(),
             restore: None,
         };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let (vm, _) = Vm::spawn_with_grace(
             &wrapper,
             start,
             dir.path().join("vsock"),
             std::io::sink(),
+            cancel_rx,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
