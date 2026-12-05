@@ -128,8 +128,10 @@ jobs:
           # The script prints make's output, then the image's path, last.
           img="$(CLADEFS_GUEST_KERNEL_WORK="$work" scripts/build-guest-kernel.sh "${{ matrix.karch }}" | tail -n 1)"
           ls -lh "$img"
-          vmlinux="$(find "$work" -maxdepth 2 -name vmlinux | head -n 1)"
-          readelf -S "$vmlinux" | grep -q '\.BTF'
+          # No reader here quits at its first match (grep -q, head): under pipefail its writer, killed
+          # by SIGPIPE (141), failed the step once readelf's output outgrew the pipe's buffer.
+          vmlinux="$(find "$work" -maxdepth 2 -name vmlinux -print -quit)"
+          readelf -S "$vmlinux" | grep '\.BTF' > /dev/null
           cp "$img" "release-out/${{ matrix.asset }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -165,7 +167,7 @@ jobs:
           cargo build --release -p machined --bins
           mkdir -p release-out
           for bin in machined machined-vm; do
-            codesign -d --entitlements - "target/release/$bin" | grep -q com.apple.security.hypervisor
+            codesign -d --entitlements - "target/release/$bin" | grep com.apple.security.hypervisor > /dev/null
             cp "target/release/$bin" "release-out/$bin-darwin-arm64"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
