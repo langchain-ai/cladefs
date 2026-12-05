@@ -219,7 +219,7 @@ pub fn starting() {
 /// cladefs: whether `node` is down still, as this kill left it: not if another's [`restart`], or
 /// madsim's own, started it again as its tasks drained, an incarnation of no kill of this one's,
 /// which it leaves as it is, resetting nothing of it, whether it runs or another kill took it down
-/// again (counted by [`STARTS`], not by whether it is down: review 636 #4003). What a kill goes on to do to a host down
+/// again (counted by [`STARTS`], and whether it is down: review 636 #4003, review 640 #4031). What a kill goes on to do to a host down
 /// (`host_fs::lose`, its disk replaced) waits for `true`: done to the incarnation started meanwhile,
 /// it took that one's disk from under it as it ran, and its generation bumped crashed its disk at
 /// its next call (board 16186, seed 63: a running daemon's cell directories on a disk made anew,
@@ -231,7 +231,9 @@ pub async fn kill(node: madsim::task::NodeId) -> bool {
     let before = starts(key);
     handle.kill(node);
     madsim::time::sleep(DRAINED).await;
-    if starts(key) != before {
+    // Started since, whether up or taken down again; or started by madsim's own restart, its
+    // `init` not yet run to count it (review 640 #4031).
+    if starts(key) != before || !handle.is_exit(node) {
         return false;
     }
     reset(key);
