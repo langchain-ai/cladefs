@@ -88,10 +88,15 @@ const CIRCUIT_DISABLED: Duration = Duration::from_secs(60);
 struct CircuitState {
     member_id: u64,
     epoch: u64,
-    /// Ring generation at which this peer echoed a matching site on `CasLocate` (review 517
-    /// #3317, review 556 #3584). Tied to `peer_gen` so a late reply from an older generation can
-    /// never restore site verification cleared by a subsequent `SetPeers` / `prune`.
-    verified_site_gen: Option<u64>,
+    /// Monotonic counter incremented on every `prune` so an earlier-admitted guard can never
+    /// restore site verification cleared by `prune`, without bumping `epoch` or stranding an
+    /// active half-open probe (board 15986).
+    verify_epoch: u64,
+    /// `(peer_gen, transport_incarnation)` at which this peer echoed a matching site on
+    /// `CasLocate` (review 517 #3317, review 556 #3584, board 15986). Bound to both ring
+    /// generation and live transport incarnation so reconnects or `SetPeers` updates always force
+    /// fresh site verification before transmitting payloads.
+    verified_site_incarnation: Option<(u64, u64)>,
     failures: u32,
     open_until: Option<Instant>,
     probing: bool,
@@ -115,7 +120,8 @@ struct CircuitGuard {
     member_id: u64,
     peer_gen: u64,
     state_epoch: u64,
-    verified_site: bool,
+    verify_epoch: u64,
+    verified_site_incarnation: Option<u64>,
     probing: bool,
     settled: bool,
 }
@@ -125,12 +131,15 @@ impl CircuitGuard {
         self.peer_gen
     }
 
-    fn is_site_verified(&self) -> bool {
-        self.verified_site
+    fn is_site_verified(&self, current_incarnation: Option<u64>) -> bool {
+        current_incarnation.is_some() && self.verified_site_incarnation == current_incarnation
     }
 
-    fn mark_site_verified(&mut self) {
-        self.verified_site = true;
+    fn mark_site_verified(&mut self, incarnation: Option<u64>) {
+        self.verified_site_incarnation = incarnation;
+        let Some(inc) = incarnation else {
+            return;
+        };
         let mut inner = self.circuits.lock().unwrap();
         if self.peer_gen < inner.installed_peer_gen {
             return;
@@ -138,15 +147,17 @@ impl CircuitGuard {
         if let Some(state) = inner.states.get_mut(&self.address)
             && state.member_id == self.member_id
             && state.epoch == self.state_epoch
+            && state.verify_epoch == self.verify_epoch
         {
-            state.verified_site_gen = Some(self.peer_gen);
+            state.verified_site_incarnation = Some((self.peer_gen, inc));
         }
     }
 
     fn succeeded(mut self) {
         self.settled = true;
         let mut inner = self.circuits.lock().unwrap();
-        let allow_site = self.verified_site && self.peer_gen >= inner.installed_peer_gen;
+        let allow_site =
+            self.verified_site_incarnation.filter(|_| self.peer_gen >= inner.installed_peer_gen);
         let Some(state) = inner.states.get(&self.address) else {
             return;
         };
@@ -165,8 +176,10 @@ impl CircuitGuard {
         state.failures = 0;
         state.open_until = None;
         state.probing = false;
-        if allow_site {
-            state.verified_site_gen = Some(self.peer_gen);
+        if let Some(inc) = allow_site
+            && state.verify_epoch == self.verify_epoch
+        {
+            state.verified_site_incarnation = Some((self.peer_gen, inc));
         }
     }
 
@@ -202,8 +215,8 @@ impl CircuitGuard {
         state.epoch = new_epoch;
         state.probing = false;
         // Clear cached site verification on any failure so a restarted/replaced daemon at the same
-        // address is re-verified before receiving payloads (review 526 finding 3384).
-        state.verified_site_gen = None;
+        // address is re-verified before receiving payloads (review 526 finding 3384, board 15986).
+        state.verified_site_incarnation = None;
         match err {
             peer::CallError::Removed => unreachable!("handled above"),
             peer::CallError::Foreign(why) => {
@@ -270,7 +283,13 @@ struct PeerCircuits {
 }
 
 impl PeerCircuits {
-    fn acquire_at(&self, address: &str, peer_gen: u64, now: Instant) -> Option<CircuitGuard> {
+    fn acquire_at(
+        &self,
+        address: &str,
+        peer_gen: u64,
+        incarnation: Option<u64>,
+        now: Instant,
+    ) -> Option<CircuitGuard> {
         let mut inner = self.inner.lock().unwrap();
         if peer_gen < inner.installed_peer_gen {
             return None;
@@ -286,7 +305,9 @@ impl PeerCircuits {
         if state.foreign {
             return None;
         }
-        let verified_site = state.verified_site_gen == Some(peer_gen);
+        let verified_site_incarnation =
+            incarnation.filter(|inc| state.verified_site_incarnation == Some((peer_gen, *inc)));
+        let verify_epoch = state.verify_epoch;
         let (probing, member_id, state_epoch) = match state.open_until {
             Some(until) if now < until => return None,
             Some(_) if state.probing => return None,
@@ -302,7 +323,8 @@ impl PeerCircuits {
             member_id,
             peer_gen,
             state_epoch,
-            verified_site,
+            verify_epoch,
+            verified_site_incarnation,
             probing,
             settled: false,
         })
@@ -315,11 +337,12 @@ impl PeerCircuits {
         }
         inner.states.retain(|address, _| active.contains(address));
         // Retained members keep their `member_id` and `epoch` so an active half-open probe is
-        // never stranded (review 526 #3382), while clearing `verified_site_gen` forces
-        // re-verification if an address was reassigned across topology updates (review 526 #3384,
-        // review 556 #3584).
+        // never stranded (review 526 #3382), while clearing `verified_site_incarnation` and
+        // bumping `verify_epoch` prevents any earlier-admitted guard from restoring stale site
+        // verification (review 526 #3384, review 556 #3584, board 15986).
         for state in inner.states.values_mut() {
-            state.verified_site_gen = None;
+            state.verify_epoch = state.verify_epoch.saturating_add(1);
+            state.verified_site_incarnation = None;
         }
     }
 }
@@ -557,11 +580,16 @@ pub(crate) struct Bounded<K, V> {
     weight: u64,
     most: u64,
     weigh: fn(&V) -> u64,
+    evictions: u64,
 }
 
 impl<K: Ord + Clone, V> Bounded<K, V> {
     fn new(most: u64, weigh: fn(&V) -> u64) -> Self {
-        Self { map: bucket_cell::lru::LruMap::new(), weight: 0, most, weigh }
+        Self { map: bucket_cell::lru::LruMap::new(), weight: 0, most, weigh, evictions: 0 }
+    }
+
+    fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     fn get(&mut self, key: &K) -> Option<&V> {
@@ -602,6 +630,7 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         while self.weight > most {
             let Some((_, value)) = self.map.pop_oldest() else { break };
             self.weight = self.weight.saturating_sub((self.weigh)(&value));
+            self.evictions = self.evictions.saturating_add(1);
         }
     }
 }
@@ -875,7 +904,8 @@ impl Cas {
         if !member {
             return None;
         }
-        let guard = self.circuits.acquire_at(address, peer_gen, Instant::now());
+        let incarnation = self.mesh.transport_incarnation(address, peer_gen);
+        let guard = self.circuits.acquire_at(address, peer_gen, incarnation, Instant::now());
         if guard.is_none() {
             bucket_cell::buggify::probe("cas_peer_fast_fail");
             self.counts.peer_fast_fails.fetch_add(1, Ordering::Relaxed);
@@ -884,19 +914,36 @@ impl Cas {
     }
 
     /// On a site-scoped daemon (`[peers].site` non-empty), confirms via a zero-payload
-    /// `CasLocate(&[])` that `address` echoes the same site before transferring inline blob bytes
-    /// or action results (review 517 finding 3317). Cached per peer once verified.
+    /// `CasLocate(&[])` that `address` echoes the same site on the CURRENT live transport
+    /// incarnation before transferring inline blob bytes or action results (review 517 finding
+    /// 3317, board 15986).
     async fn ensure_peer_site(
         &self,
         address: &str,
         guard: &mut CircuitGuard,
     ) -> Result<(), peer::CallError> {
-        if guard.is_site_verified() || self.mesh.site().is_empty() {
+        if self.mesh.site().is_empty() {
+            return Ok(());
+        }
+        let before_inc = self.mesh.transport_incarnation(address, guard.peer_gen());
+        if guard.is_site_verified(before_inc) {
             return Ok(());
         }
         peer::locate(self, address, guard.peer_gen(), &[]).await?;
-        guard.mark_site_verified();
+        let after_inc = self.mesh.transport_incarnation(address, guard.peer_gen());
+        if before_inc.is_none() || after_inc != before_inc {
+            return Err(peer::CallError::Transient(
+                "peer transport incarnation rotated during site check".to_owned(),
+            ));
+        }
+        guard.mark_site_verified(after_inc);
         Ok(())
+    }
+
+    /// Whether the bounded in-memory digest index has evicted at least one entry (boards 15954,
+    /// 15979). When false, incremental `Refresher` scans cover the entire bucket index.
+    fn index_has_evictions(&self) -> bool {
+        self.index.lock().unwrap().evictions() > 0
     }
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
     /// bucket at its key. Nothing if the pack was given back meanwhile.
@@ -1131,7 +1178,19 @@ impl Cas {
             return None;
         }
         let local = self.index.lock().unwrap().get(&digest.sha).and_then(|entry| entry.local);
-        let local = local?;
+        let local = match local {
+            Some(local) => local,
+            None if self.index_has_evictions() => {
+                let (pack, stored, own, remote_key) =
+                    self.store.lookup_local(&digest.sha, &self.settings)?;
+                self.place(digest.sha, stored.raw_len, pack, stored, own);
+                if let Some(key) = remote_key {
+                    self.learn_remote(digest.sha, Remote { key, stored });
+                }
+                Local { pack, stored, own }
+            }
+            None => return None,
+        };
         if local.stored.raw_len != digest.size {
             return None;
         }
@@ -1518,6 +1577,33 @@ impl Cas {
                 let reads = self.authoritative_reads(wanted, &found, &unavailable);
                 self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
             }
+            // If the bounded digest index has evicted entries, previously-read manifests/packs
+            // skipped by incremental refresh may hold unresolved digests: run a targeted, bounded
+            // on-demand scan for ONLY the still-missing digests (boards 15954, 15979).
+            if discovery_err.is_none()
+                && needs_discovery(&found, &unavailable)
+                && self.index_has_evictions()
+            {
+                let still_wanted: HashSet<Sha> = (0..wanted.len())
+                    .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                    .map(|at| wanted[at].sha)
+                    .collect();
+                let (recovered, err) = remote::lookup_evicted(self, &still_wanted).await;
+                if let Some(err) = err {
+                    discovery_err.get_or_insert(err);
+                }
+                for (sha, remote) in &recovered {
+                    self.learn_remote(*sha, remote.clone());
+                }
+                let reads: Vec<(usize, Remote)> = (0..wanted.len())
+                    .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                    .filter_map(|at| {
+                        let remote = recovered.get(&wanted[at].sha)?;
+                        (remote.stored.raw_len == wanted[at].size).then(|| (at, remote.clone()))
+                    })
+                    .collect();
+                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+            }
         }
         found
             .into_iter()
@@ -1709,7 +1795,8 @@ impl Cas {
             for chunk in shas.chunks(MOST_PEER_DIGESTS) {
                 match peer::locate(self, &owner, guard.peer_gen(), chunk).await {
                     Ok(found) => {
-                        guard.mark_site_verified();
+                        let inc = self.mesh.transport_incarnation(&owner, guard.peer_gen());
+                        guard.mark_site_verified(inc);
                         answers.extend(found);
                     }
                     Err(err) => {
@@ -1892,6 +1979,42 @@ impl Cas {
                 refresh_err = self.refresher.refresh_packs().await.err();
                 let mut index = self.index.lock().unwrap();
                 missing.retain(|digest| !known(&mut index, digest));
+            }
+            // If the bounded digest index has evicted entries, check live local pack tables first
+            // and then run a targeted on-demand bucket scan for only the remaining digests so
+            // evicted coordinates remain discoverable even when `missing.len() > index_entries`
+            // (boards 15954, 15979).
+            if !missing.is_empty() && self.index_has_evictions() {
+                missing.retain(|digest| {
+                    let Some((pack, stored, own, remote_key)) =
+                        self.store.lookup_local(&digest.sha, &self.settings)
+                    else {
+                        return true;
+                    };
+                    if stored.raw_len != digest.size {
+                        return true;
+                    }
+                    self.place(digest.sha, stored.raw_len, pack, stored, own);
+                    if let Some(key) = remote_key {
+                        self.learn_remote(digest.sha, Remote { key, stored });
+                    }
+                    false
+                });
+            }
+            if !missing.is_empty() && refresh_err.is_none() && self.index_has_evictions() {
+                let still_wanted: HashSet<Sha> = missing.iter().map(|d| d.sha).collect();
+                let (recovered, err) = remote::lookup_evicted(self, &still_wanted).await;
+                for (sha, remote) in &recovered {
+                    self.learn_remote(*sha, remote.clone());
+                }
+                missing.retain(|digest| {
+                    !recovered
+                        .get(&digest.sha)
+                        .is_some_and(|remote| remote.stored.raw_len == digest.size)
+                });
+                if !missing.is_empty() && err.is_some() {
+                    refresh_err = err;
+                }
             }
             if !missing.is_empty()
                 && let Some(why) = refresh_err

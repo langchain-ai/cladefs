@@ -1564,8 +1564,8 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
     let t0 = Instant::now();
 
     // Closed state admits concurrent calls.
-    let stale_closed = circuits.acquire_at(peer, 1, t0).expect("closed admits first");
-    let g2 = circuits.acquire_at(peer, 1, t0).expect("closed admits concurrent");
+    let stale_closed = circuits.acquire_at(peer, 1, Some(1), t0).expect("closed admits first");
+    let g2 = circuits.acquire_at(peer, 1, Some(1), t0).expect("closed admits concurrent");
     drop(g2);
 
     // Transition to Open (bumping state epoch) while `stale_closed` is still in flight.
@@ -1579,24 +1579,25 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
         st.open_until = Some(t0 + CIRCUIT_BASE);
     }
     assert!(
-        circuits.acquire_at(peer, 1, t0 + Duration::from_secs(1)).is_none(),
+        circuits.acquire_at(peer, 1, Some(1), t0 + Duration::from_secs(1)).is_none(),
         "open circuit must fast-fail"
     );
 
     // Half-open after backoff expiry: admits ONE probe, rejects concurrent callers.
     let half_open = t0 + CIRCUIT_BASE;
-    let probe = circuits.acquire_at(peer, 1, half_open).expect("half-open admits single probe");
+    let probe =
+        circuits.acquire_at(peer, 1, Some(1), half_open).expect("half-open admits single probe");
     // Review 517 #3318: stale Closed guard finishing `Ok` must NOT clear the active Half-Open probe.
     stale_closed.succeeded();
     assert!(
-        circuits.acquire_at(peer, 1, half_open).is_none(),
+        circuits.acquire_at(peer, 1, Some(1), half_open).is_none(),
         "half-open must still reject concurrent callers after stale Closed success"
     );
 
     // Dropping the probe without settling (cancellation) must release the probe slot.
     drop(probe);
     let probe2 = circuits
-        .acquire_at(peer, 1, half_open)
+        .acquire_at(peer, 1, Some(1), half_open)
         .expect("cancelled probe must release half-open slot");
     // Review 526 #3382: pruning with `peer` still active must NOT strand the active Half-Open
     // probe; completing it closes the circuit cleanly.
@@ -1605,44 +1606,232 @@ fn peer_circuit_breaker_backoff_half_open_and_cancel_safety() {
 
     // Review 526 #3391: admissions from an older `peer_gen` (< installed_peer_gen) are rejected
     // without recreating circuit state for removed peers.
-    assert!(circuits.acquire_at("10.0.0.99:9185", 1, half_open).is_none());
+    assert!(circuits.acquire_at("10.0.0.99:9185", 1, Some(1), half_open).is_none());
 
     // Back to Closed: admits concurrent calls again at the current peer_gen.
-    let mut pre_prune = circuits.acquire_at(peer, 2, half_open).expect("closed admits");
-    assert!(!pre_prune.is_site_verified());
-    assert!(circuits.acquire_at(peer, 2, half_open).is_some());
+    let mut pre_prune = circuits.acquire_at(peer, 2, Some(1), half_open).expect("closed admits");
+    assert!(!pre_prune.is_site_verified(Some(1)));
+    assert!(circuits.acquire_at(peer, 2, Some(1), half_open).is_some());
 
     // Review 556 #3584: a late reply from an older `peer_gen` must NOT restore site verification
     // cleared by `prune` for a retained peer address.
     circuits.prune(&[peer.to_owned()], 3);
-    pre_prune.mark_site_verified();
+    pre_prune.mark_site_verified(Some(1));
     pre_prune.succeeded();
-    let mut gen3 = circuits.acquire_at(peer, 3, half_open).expect("gen 3 admits");
+    let mut gen3 = circuits.acquire_at(peer, 3, Some(1), half_open).expect("gen 3 admits");
     assert!(
-        !gen3.is_site_verified(),
+        !gen3.is_site_verified(Some(1)),
         "stale gen 2 reply must not restore site verification for gen 3"
     );
-    gen3.mark_site_verified();
+    gen3.mark_site_verified(Some(1));
     gen3.succeeded();
-    let gen3_again = circuits.acquire_at(peer, 3, half_open).expect("gen 3 admits verified");
-    assert!(gen3_again.is_site_verified(), "current gen 3 verification must be cached");
-    drop(gen3_again);
+    let gen3_again =
+        circuits.acquire_at(peer, 3, Some(1), half_open).expect("gen 3 admits verified");
+    assert!(gen3_again.is_site_verified(Some(1)), "current gen 3 incarnation 1 must be cached");
+    // Board 15986: a reconnect (new transport incarnation 2) must immediately invalidate site
+    // verification even on the same `peer_gen` and with no intervening circuit failure.
+    assert!(
+        !gen3_again.is_site_verified(Some(2)),
+        "new transport incarnation must require fresh site verification"
+    );
+    let gen3_inc2 = circuits.acquire_at(peer, 3, Some(2), half_open).expect("gen 3 inc 2 admits");
+    assert!(
+        !gen3_inc2.is_site_verified(Some(2)),
+        "new transport incarnation must not inherit prior incarnation's site verification"
+    );
+    drop(gen3_inc2);
+    // Board 15986: even a same-`peer_gen` `prune` bumps `verify_epoch`, preventing an earlier
+    // admitted guard (`gen3_again`) from restoring cleared verification on `succeeded()`.
+    circuits.prune(&[peer.to_owned()], 3);
+    gen3_again.succeeded();
+    let post_same_gen_prune =
+        circuits.acquire_at(peer, 3, Some(1), half_open).expect("post same-gen prune admits");
+    assert!(
+        !post_same_gen_prune.is_site_verified(Some(1)),
+        "same-gen prune must not allow an earlier guard to restore site verification"
+    );
+    drop(post_same_gen_prune);
+
     // And a new gen 4 admission must not reuse gen 3 verification even before `prune`.
-    let gen4 = circuits.acquire_at(peer, 4, half_open).expect("gen 4 admits");
-    assert!(!gen4.is_site_verified(), "gen 4 must re-verify site rather than trusting gen 3");
+    let gen4 = circuits.acquire_at(peer, 4, Some(1), half_open).expect("gen 4 admits");
+    assert!(
+        !gen4.is_site_verified(Some(1)),
+        "gen 4 must re-verify site rather than trusting gen 3"
+    );
     drop(gen4);
 
     // Foreign peers are rejected until pruned by SetPeers, and stale pre-prune guards cannot
     // alter the new ring's circuit state.
-    let pre_foreign_prune = circuits.acquire_at(peer, 4, half_open).expect("gen 4 admits");
+    let pre_foreign_prune = circuits.acquire_at(peer, 4, Some(1), half_open).expect("gen 4 admits");
     {
         let mut inner = circuits.inner.lock().unwrap();
         inner.states.entry(peer.to_owned()).or_default().foreign = true;
     }
-    assert!(circuits.acquire_at(peer, 4, half_open + Duration::from_secs(3600)).is_none());
+    assert!(circuits.acquire_at(peer, 4, Some(1), half_open + Duration::from_secs(3600)).is_none());
     circuits.prune(&[], 5);
     pre_foreign_prune.succeeded();
-    assert!(circuits.acquire_at(peer, 5, half_open).is_some());
+    assert!(circuits.acquire_at(peer, 5, Some(1), half_open).is_some());
+}
+
+/// Board 15987: a pack whose upload completed (even within the 2-day recent window, e.g. a
+/// yesterday-dated pack uploaded today) stays `.pack` on disk until its batched index manifest is
+/// durably written to `_cas/index/`. If the writer crashes before manifest publication, recovery
+/// re-advertises the pack and `Flush` publishes its durable manifest before renaming it `.up`, so
+/// a peerless reader discovers it through `_cas/index/` even without scanning `_cas/packs/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_crash_before_manifest_preserves_pack_across_date_rollover() {
+    let cluster = Cluster::new();
+    let unmanifested =
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() };
+    let reader = cluster.node("reader", unmanifested.clone(), false);
+    // Ensure reader finishes initial empty bootstrap BEFORE the pack uploads.
+    reader.cas.indexed().await;
+
+    let blob = noise(87, 2048);
+    // Put blob on writer1 with `manifest_every = NEVER` so the pack uploads to `_cas/packs/`
+    // without publishing a manifest yet, then simulate a crash before manifest publication.
+    let writer1 = cluster.node("writer", unmanifested.clone(), false);
+    writer1.put(&[&blob]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.is_empty() {
+        assert!(Instant::now() < deadline, "pack never uploaded to _cas/packs/");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cluster.keys("_cas/index/").await.is_empty(), "manifest must not have published yet");
+    assert_eq!(writer1.cas.store.dirty(), 0, "dirty budget must be released after PUT");
+    // The local file must STILL be `.pack` (NOT `.up`) because its manifest is not yet durable!
+    let files_before_crash = writer1.files();
+    assert_eq!(files_before_crash.len(), 1, "{files_before_crash:?}");
+    assert!(
+        files_before_crash[0].ends_with(".pack"),
+        "pack must stay .pack until its manifest is durable: {files_before_crash:?}"
+    );
+    drop(writer1);
+
+    // Simulate date rollover on the recovered pack file by renaming it to 3 days ago while keeping
+    // the uploaded object at the same date key (or verifying recovery re-publishes a manifest for
+    // the recovered `.pack` on restart): restart writer and run `Flush`.
+    let writer2 = cluster.node("writer", unmanifested, false);
+    writer2.flush().await;
+    assert!(
+        !cluster.keys("_cas/index/").await.is_empty(),
+        "restarted writer Flush must publish durable manifest for unmanifested .pack"
+    );
+    assert!(
+        writer2.files().iter().all(|name| name.ends_with(".up")),
+        "pack must be renamed .up once its manifest is durable: {:?}",
+        writer2.files()
+    );
+
+    // Block `_cas/packs/` LIST on the peerless reader (simulating date rollover past the 2-day
+    // pack-scan window) and prove the reader still discovers the blob solely via `_cas/index/`!
+    cluster.objects.rule(Op::List, "_cas/packs/", 8, Act::Refuse);
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&blob)], true).await.unwrap(),
+        Vec::<Digest>::new()
+    );
+}
+
+/// Boards 15954 & 15979: when the bounded digest index (`index_entries = 1`) evicts older entries,
+/// durable blobs in already-seen manifests AND unmanifested packs (as well as local disk packs)
+/// remain discoverable on `GetBlob` and `FindMissingBlobs` — including multi-digest requests
+/// larger than `index_entries` — and bucket outages propagate `UNAVAILABLE` rather than
+/// `NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_index_entries_remain_discoverable_on_get_and_find_missing() {
+    let cluster = Cluster::new();
+    let tiny_index = Settings {
+        index_entries: 1,
+        memory_bytes: 0,
+        flush: Duration::from_millis(20),
+        manifest_every: NEVER,
+        ..settings()
+    };
+
+    // 1. Two durable blobs in manifested packs + a third durable blob in an unmanifested pack.
+    let writer = cluster.node("writer", tiny_index.clone(), false);
+    let b1 = noise(101, 2048);
+    let b2 = noise(102, 2048);
+    let b3 = noise(103, 2048);
+    writer.put(&[&b1]).await;
+    writer.flush().await;
+    writer.put(&[&b2]).await;
+    writer.flush().await;
+
+    // Reader with `index_entries = 1` bootstraps both manifests: learning `b2` evicts `b1`!
+    let reader = cluster.node("reader", tiny_index.clone(), false);
+    reader.cas.indexed().await;
+    assert!(reader.cas.index_has_evictions(), "1-entry index must have evicted older entry");
+
+    // Both single-digest gets AND a multi-digest batch exceeding `index_entries = 1` succeed.
+    assert_eq!(reader.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert_eq!(reader.get(&b2).await.as_deref(), Ok(&b2[..]));
+    let batch = reader.cas.get(&[digest(&b1), digest(&b2)], "").await;
+    assert_eq!(batch[0].as_deref().ok(), Some(&b1[..]));
+    assert_eq!(batch[1].as_deref().ok(), Some(&b2[..]));
+
+    // `FindMissingBlobs` with both `confirm = false` and `confirm = true` reports neither missing.
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&b1), digest(&b2)], false).await.unwrap(),
+        Vec::<Digest>::new()
+    );
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&b1), digest(&b2)], true).await.unwrap(),
+        Vec::<Digest>::new()
+    );
+
+    // 2. Third blob in an UNMANIFESTED pack (uploaded without manifest): after reader learns it
+    //    and evicts it again by reading `b1`, reader still recovers `b3` from the already-seen
+    //    unmanifested pack!
+    let manifests_before = cluster.keys("_cas/index/").await.len();
+    writer.put(&[&b3]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.len() < 3 {
+        assert!(Instant::now() < deadline, "third pack never uploaded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cluster.keys("_cas/index/").await.len(), manifests_before);
+    assert_eq!(reader.get(&b3).await.as_deref(), Ok(&b3[..]));
+    // Evict `b3` from reader's 1-entry index by reading `b1`, then recover `b3` again!
+    assert_eq!(reader.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert_eq!(reader.get(&b3).await.as_deref(), Ok(&b3[..]));
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&b1), digest(&b2), digest(&b3)], true).await.unwrap(),
+        Vec::<Digest>::new()
+    );
+
+    // 3. Local-only (un-uploaded) evicted blob on writer is recovered from local pack table.
+    let paused_writer = cluster.node(
+        "local_only",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    let l1 = noise(104, 1024);
+    let l2 = noise(105, 1024);
+    paused_writer.put(&[&l1]).await;
+    paused_writer.put(&[&l2]).await;
+    assert!(paused_writer.cas.index_has_evictions());
+    assert_eq!(paused_writer.get(&l1).await.as_deref(), Ok(&l1[..]));
+    assert_eq!(
+        paused_writer.cas.find_missing(&[digest(&l1), digest(&l2)], true).await.unwrap(),
+        Vec::<Digest>::new()
+    );
+
+    // 4. Bucket outage during evicted recovery returns `UNAVAILABLE`, never `NOT_FOUND`.
+    let cold_tiny = cluster.node("cold_tiny", tiny_index, false);
+    cold_tiny.cas.indexed().await;
+    // Ensure `b1` is evicted by touching `b2`.
+    assert_eq!(cold_tiny.get(&b2).await.as_deref(), Ok(&b2[..]));
+    cluster.objects.rule(Op::List, "_cas/index/", 8, Act::Refuse);
+    let err = cold_tiny.get(&b1).await.unwrap_err();
+    assert_eq!(err, tonic::Code::Unavailable, "outage during evicted scan must be UNAVAILABLE");
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE

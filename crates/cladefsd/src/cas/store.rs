@@ -86,9 +86,12 @@ pub(crate) struct Pack {
     dir: PathBuf,
     /// What its file is called, changed as it is renamed or removed, under this lock alone.
     named: Mutex<Named>,
-    /// Whether it is in the bucket: so as its upload answers, its file renamed so after
-    /// ([`Store::uploaded`]).
+    /// Whether it is in the bucket: so as its upload answers ([`Store::in_bucket`]).
     in_bucket: AtomicBool,
+    /// Whether a durable bucket index manifest lists this pack: only once manifested is its file
+    /// renamed `.pack -> .up` and eligible for cache eviction so a crash before manifest
+    /// publication re-publishes it on recovery (board 15987).
+    manifested: AtomicBool,
     entries: Mutex<Vec<(Sha, Stored)>>,
     /// Its file's length.
     size: AtomicU64,
@@ -344,6 +347,7 @@ impl Store {
             dir: self.dir.clone(),
             named: Mutex::new(Named { state, removed: false }),
             in_bucket: AtomicBool::new(state == State::Uploaded),
+            manifested: AtomicBool::new(state == State::Uploaded),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
@@ -493,6 +497,7 @@ impl Store {
             dir: self.dir.clone(),
             named: Mutex::new(Named { state: State::Open, removed: false }),
             in_bucket: AtomicBool::new(false),
+            manifested: AtomicBool::new(false),
             entries: Mutex::default(),
             size: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
@@ -613,17 +618,28 @@ impl Store {
         self.remove(vec![Arc::clone(pack)]);
     }
 
-    /// `pack` is in the bucket: what it was admitted for given back, kept as a cache, given back
-    /// first, whatever becomes of its file's renaming (review 501 finding 3169); then renamed so.
-    /// A renaming that fails is tried again ([`Store::rename_uploaded`]): the file named so is
-    /// uploaded again, as the same object, if the daemon starts again first.
-    pub(crate) fn uploaded(&self, pack: &Arc<Pack>) -> io::Result<()> {
+    /// `pack` is in the bucket (`PUT` succeeded): release its dirty-admission budget immediately
+    /// while keeping the `.pack` file non-evictable on disk until [`Store::manifested`] confirms
+    /// a durable index manifest lists it (board 15987).
+    pub(crate) fn in_bucket(&self, pack: &Arc<Pack>) {
         if pack.in_bucket.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut packs = self.packs.lock().unwrap();
+        packs.dirty = packs.dirty.saturating_sub(pack.admitted());
+    }
+
+    /// A durable bucket index manifest now lists `pack`: release its dirty budget if not already
+    /// released, mark it evictable as a cache (oldest first, whatever becomes of renaming; review
+    /// 501 finding 3169), and rename `.pack` -> `.up`. A renaming that fails is retried by
+    /// [`Store::rename_uploaded`] (board 15987).
+    pub(crate) fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
+        self.in_bucket(pack);
+        if pack.manifested.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         {
             let mut packs = self.packs.lock().unwrap();
-            packs.dirty = packs.dirty.saturating_sub(pack.admitted());
             if packs.by_id.contains_key(&pack.id) {
                 packs.evictable.push_back(pack.id);
             }
@@ -631,6 +647,30 @@ impl Store {
         pack.rename(State::Uploaded).inspect_err(|_| {
             self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
         })
+    }
+
+    /// Scans live local packs' in-memory tables for `sha` when the bounded digest index has
+    /// evicted its entry (boards 15954, 15979). Prefers `Kind::Own` packs over `Kind::Cache`.
+    pub(crate) fn lookup_local(
+        &self,
+        sha: &Sha,
+        settings: &Settings,
+    ) -> Option<(PackId, Stored, bool, Option<Arc<str>>)> {
+        let packs: Vec<Arc<Pack>> = self.packs.lock().unwrap().by_id.values().cloned().collect();
+        let mut cached: Option<(PackId, Stored, bool, Option<Arc<str>>)> = None;
+        for pack in packs {
+            let found =
+                pack.entries.lock().unwrap().iter().find(|(s, _)| s == sha).map(|(_, st)| *st);
+            if let Some(stored) = found {
+                let own = pack.kind == Kind::Own;
+                let hit = (pack.id, stored, own, pack.uploaded_key(settings));
+                if own {
+                    return Some(hit);
+                }
+                cached.get_or_insert(hit);
+            }
+        }
+        cached
     }
 
     /// Renames again the files of packs uploaded whose renaming failed: whether any is left. One

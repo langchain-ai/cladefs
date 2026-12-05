@@ -24,7 +24,7 @@ use proto::peer_client::PeerClient;
 use proto::peer_server::PeerServer;
 use proto::{GetPartRequest, GetPartResponse};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::transport::{Channel, Endpoint};
@@ -1794,6 +1794,178 @@ fn link(
 /// Shared handle to a pooled peer HTTP/2 channel.
 pub(super) type PeerChannel = Arc<Channel>;
 
+/// Single-incarnation pooled HTTP/2 channel for CAS peer RPCs (board 15986): under
+/// `#[cfg(not(madsim))]`, its connector dials at most ONE TCP connection (coalescing concurrent
+/// first-use callers through a `tokio::sync::OnceCell`) and refuses any subsequent reconnect with
+/// `ConnectionAborted`, binding site verification strictly to the live transport incarnation
+/// carrying payloads.
+pub(super) struct CasChannel {
+    #[cfg(not(madsim))]
+    address: String,
+    #[cfg(not(madsim))]
+    runtime: tokio::runtime::Handle,
+    #[cfg(not(madsim))]
+    connect: tokio::sync::OnceCell<Channel>,
+    #[cfg(not(madsim))]
+    dialed: Arc<AtomicBool>,
+    #[cfg(madsim)]
+    channel: Channel,
+    incarnation: u64,
+    dead: Arc<AtomicBool>,
+    /// Incremented by [`Self::clear_site_verification`] so an in-flight `CasLocate` started
+    /// before a topology prune cannot stamp stale verification onto the channel.
+    verify_epoch: AtomicU64,
+    /// `peer_gen + 1` once `CasLocate` confirmed a matching peer site on this exact transport
+    /// incarnation, or `0` when unverified / cleared by a topology change.
+    verified_site_gen: AtomicU64,
+}
+
+impl CasChannel {
+    /// Returns a gRPC client bound to this single transport incarnation. Under
+    /// `#[cfg(not(madsim))]`, establishes the single TCP + mTLS + HTTP/2 connection once via
+    /// `connect_with_connector` on `bucket_runtime`, coalescing concurrent callers so they share
+    /// that connection and refusing any later reconnect attempt.
+    pub(super) async fn client(&self, daemon: &Daemon) -> Result<Client, String> {
+        if self.is_dead() {
+            return Err("peer transport incarnation ended".to_owned());
+        }
+        #[cfg(madsim)]
+        {
+            let _ = daemon;
+            Ok(client(&self.channel))
+        }
+        #[cfg(not(madsim))]
+        {
+            let channel = self
+                .connect
+                .get_or_try_init(|| async {
+                    if self.is_dead() {
+                        return Err("peer transport incarnation ended".to_owned());
+                    }
+                    let endpoint = endpoint_on(daemon, &self.address)?
+                        .connect_timeout(CONNECT)
+                        .http2_keep_alive_interval(KEEPALIVE)
+                        .keep_alive_timeout(CONNECT)
+                        .keep_alive_while_idle(true)
+                        .tcp_nodelay(true)
+                        .initial_connection_window_size(Some(PEER_H2_CONN_WINDOW))
+                        .initial_stream_window_size(Some(PEER_H2_STREAM_WINDOW));
+                    let dialed = Arc::clone(&self.dialed);
+                    let dead_flag = Arc::clone(&self.dead);
+                    let addr = self.address.clone();
+                    let connector = tower::service_fn(move |_: tonic::transport::Uri| {
+                        let dialed = Arc::clone(&dialed);
+                        let dead_flag = Arc::clone(&dead_flag);
+                        let addr = addr.clone();
+                        async move {
+                            if dialed.swap(true, Ordering::AcqRel) {
+                                dead_flag.store(true, Ordering::Release);
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionAborted,
+                                    "peer transport incarnation ended",
+                                ));
+                            }
+                            match tokio::net::TcpStream::connect(&addr).await {
+                                Ok(stream) => {
+                                    if let Err(err) = stream.set_nodelay(true) {
+                                        dead_flag.store(true, Ordering::Release);
+                                        return Err(err);
+                                    }
+                                    Ok(hyper_util::rt::TokioIo::new(stream))
+                                }
+                                Err(err) => {
+                                    dead_flag.store(true, Ordering::Release);
+                                    Err(err)
+                                }
+                            }
+                        }
+                    });
+                    // Run the handshake on `bucket_runtime` so the HTTP/2 driver lives there and
+                    // outlives any caller task.
+                    let joined = self
+                        .runtime
+                        .spawn(async move { endpoint.connect_with_connector(connector).await })
+                        .await;
+                    match joined {
+                        Ok(Ok(channel)) => Ok(channel),
+                        Ok(Err(err)) => {
+                            self.mark_dead();
+                            Err(err.to_string())
+                        }
+                        Err(err) => {
+                            self.mark_dead();
+                            Err(err.to_string())
+                        }
+                    }
+                })
+                .await?;
+            if self.is_dead() {
+                return Err("peer transport incarnation ended".to_owned());
+            }
+            Ok(client(channel))
+        }
+    }
+
+    pub(super) fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+
+    pub(super) fn verify_epoch(&self) -> u64 {
+        self.verify_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_site_verified(&self, peer_gen: u64) -> bool {
+        !self.is_dead()
+            && self.verified_site_gen.load(Ordering::Acquire) == peer_gen.saturating_add(1)
+    }
+
+    pub(super) fn mark_site_verified(&self, peer_gen: u64, expected_epoch: u64) {
+        if !self.is_dead() && self.verify_epoch.load(Ordering::Acquire) == expected_epoch {
+            self.verified_site_gen.store(peer_gen.saturating_add(1), Ordering::Release);
+            // Re-check epoch in case `clear_site_verification` ran concurrently with the store.
+            if self.verify_epoch.load(Ordering::Acquire) != expected_epoch {
+                self.verified_site_gen.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    pub(super) fn clear_site_verification(&self) {
+        self.verify_epoch.fetch_add(1, Ordering::AcqRel);
+        self.verified_site_gen.store(0, Ordering::Release);
+    }
+}
+
+/// cladefs: returns the pooled single-incarnation CAS channel to `address` from
+/// `daemon.peer_channels`, replacing any dead incarnation with a fresh unverified one (board
+/// 15986).
+pub(super) fn cas_channel_on(daemon: &Daemon, address: &str) -> Result<Arc<CasChannel>, String> {
+    let channels = match daemon.peer_channels.get() {
+        Some(channels) => channels,
+        None => {
+            let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
+                .map_err(|err| err.to_string())?;
+            daemon.peer_channels.get_or_init(|| Channels::new(runtime))
+        }
+    };
+    channels.cas_of(daemon, address)
+}
+
+/// Evicts the cached CAS channel for `address` if it still matches `incarnation` (marking it dead
+/// so no further payloads can be sent over it; board 15986).
+pub(super) fn evict_cas_channel_on(daemon: &Daemon, address: &str, incarnation: u64) {
+    if let Some(channels) = daemon.peer_channels.get() {
+        channels.evict_cas(address, incarnation);
+    }
+}
+
 /// cladefs: a pooled client and channel handle for the peer at `address` on `daemon` (board 11713,
 /// board 11659): callers keeping the handle keep the shared HTTP/2 connection pinned in `daemon`'s
 /// pool while active.
@@ -1849,6 +2021,54 @@ fn channel(
     Ok(endpoint.connect_lazy())
 }
 
+/// Builds a single-incarnation CAS peer channel (board 15986): under `#[cfg(not(madsim))]`,
+/// validates address + credentials up front and defers the one-shot `connect_with_connector` dial
+/// to [`CasChannel::client`] so concurrent first callers coalesce onto a single TCP + mTLS
+/// connection and subsequent reconnects are refused.
+fn cas_channel(
+    daemon: &Daemon,
+    runtime: &tokio::runtime::Handle,
+    address: &str,
+    incarnation: u64,
+) -> Result<CasChannel, String> {
+    check_address(address)?;
+    // Validate URI + TLS credentials eagerly just like `channel()`.
+    let endpoint = endpoint_on(daemon, address)?;
+    let dead = Arc::new(AtomicBool::new(false));
+    #[cfg(not(madsim))]
+    {
+        let _ = endpoint;
+        Ok(CasChannel {
+            address: address.to_owned(),
+            runtime: runtime.clone(),
+            connect: tokio::sync::OnceCell::new(),
+            dialed: Arc::new(AtomicBool::new(false)),
+            incarnation,
+            dead,
+            verify_epoch: AtomicU64::new(0),
+            verified_site_gen: AtomicU64::new(0),
+        })
+    }
+    #[cfg(madsim)]
+    {
+        let _entered = runtime.enter();
+        let channel = endpoint
+            .connect_timeout(CONNECT)
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_timeout(CONNECT)
+            .keep_alive_while_idle(true)
+            .tcp_nodelay(true)
+            .connect_lazy();
+        Ok(CasChannel {
+            channel,
+            incarnation,
+            dead,
+            verify_epoch: AtomicU64::new(0),
+            verified_site_gen: AtomicU64::new(0),
+        })
+    }
+}
+
 /// cladefs: a client of a peer on `channel`, its messages [`MESSAGE_MOST`] at most.
 fn client(channel: &Channel) -> Client {
     let client = made(channel.clone());
@@ -1879,17 +2099,67 @@ fn made(channel: Channel) -> Client {
 pub(super) struct Channels {
     runtime: tokio::runtime::Handle,
     open: Mutex<HashMap<String, Arc<Channel>>>,
+    cas_open: Mutex<HashMap<String, Arc<CasChannel>>>,
+    next_cas_incarnation: AtomicU64,
 }
 
 impl Channels {
     fn new(runtime: tokio::runtime::Handle) -> Self {
-        Self { runtime, open: Mutex::default() }
+        Self {
+            runtime,
+            open: Mutex::default(),
+            cas_open: Mutex::default(),
+            next_cas_incarnation: AtomicU64::new(1),
+        }
     }
 
-    /// Drops unheld channels whose addresses are no longer in `peers`.
+    /// Drops unheld channels whose addresses are no longer in `peers`, and invalidates cached site
+    /// verification on retained single-incarnation CAS channels (board 15986).
     fn prune(&self, peers: &[String]) {
-        let mut open = self.open.lock().unwrap();
-        open.retain(|at, channel| Arc::strong_count(channel) > 1 || peers.contains(at));
+        {
+            let mut open = self.open.lock().unwrap();
+            open.retain(|at, channel| Arc::strong_count(channel) > 1 || peers.contains(at));
+        }
+        let mut cas_open = self.cas_open.lock().unwrap();
+        cas_open.retain(|at, channel| {
+            !channel.is_dead() && (Arc::strong_count(channel) > 1 || peers.contains(at))
+        });
+        for channel in cas_open.values() {
+            channel.clear_site_verification();
+        }
+    }
+
+    /// Returns the active single-incarnation CAS channel for `address`, replacing any dead one
+    /// with a fresh unverified incarnation (board 15986).
+    fn cas_of(&self, daemon: &Daemon, address: &str) -> Result<Arc<CasChannel>, String> {
+        let peers = cladefs_core::bucket::peers_on(&daemon.host)
+            .map(|peers| peers.addresses())
+            .unwrap_or_default();
+        let mut cas_open = self.cas_open.lock().unwrap();
+        cas_open.retain(|at, channel| {
+            !channel.is_dead()
+                && (at == address || Arc::strong_count(channel) > 1 || peers.contains(at))
+        });
+        if let Some(channel) = cas_open.get(address)
+            && !channel.is_dead()
+        {
+            return Ok(Arc::clone(channel));
+        }
+        let incarnation = self.next_cas_incarnation.fetch_add(1, Ordering::Relaxed);
+        let channel = Arc::new(cas_channel(daemon, &self.runtime, address, incarnation)?);
+        cas_open.insert(address.to_owned(), Arc::clone(&channel));
+        Ok(channel)
+    }
+
+    /// Marks `incarnation` dead and removes it from the CAS pool if still current (board 15986).
+    fn evict_cas(&self, address: &str, incarnation: u64) {
+        let mut cas_open = self.cas_open.lock().unwrap();
+        if let Some(channel) = cas_open.get(address)
+            && channel.incarnation() == incarnation
+        {
+            channel.mark_dead();
+            cas_open.remove(address);
+        }
     }
 
     /// The pooled channel to the peer at `address`, made if there is none.

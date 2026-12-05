@@ -934,9 +934,9 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     let dev_null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
     let dev_null_for_claim =
         std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
-    let dev_null_ino = Some(42);
+    let dev_null_ino = Ok(42);
     let chardev_claim =
-        OwnerClaim::acquire_with_inode(dev_null_for_claim, Path::new("/dev/null"), dev_null_ino)
+        OwnerClaim::acquire_with_inode(dev_null_for_claim, Path::new("/dev/null"), Some(42))
             .unwrap();
     assert_eq!(token_alive_on(&dev_null, dev_null_ino, chardev_claim.id), Ok(true));
     let chardev_id = chardev_claim.id;
@@ -944,9 +944,8 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     assert_eq!(token_alive_on(&dev_null, dev_null_ino, chardev_id), Ok(false));
 
     // Verify a non-`devtmpfs` file (such as a container's private `tmpfs` `/dev/ublk-control`
-    // alias) cannot establish shared `devtmpfs` identity, so `OwnerClaim::acquire_on` marks
-    // `shared_ino: None` and `token_alive_on` refuses with `EXDEV` without deleting the device
-    // (review 560 #3600).
+    // alias) fails shared-inode verification with `EXDEV` BEFORE claiming an owner token so no
+    // unverified claim can be cached or allocated (review 560 #3600, boards 16044, 16045).
     let dir = tempfile::tempdir().unwrap();
     let ctrl_path = dir.path().join("ublk-control");
     let ctrl_file = std::fs::OpenOptions::new()
@@ -956,22 +955,38 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
         .write(true)
         .open(&ctrl_path)
         .unwrap();
-    assert_eq!(shared_devtmpfs_inode(&ctrl_file, CONTROL_DEVTMPFS_PATH), None);
-    let unverified_claim = OwnerClaim::acquire_on(&ctrl_path, CONTROL_DEVTMPFS_PATH).unwrap();
-    assert_eq!(unverified_claim.id.shared_ino, None);
-    assert_eq!(token_alive_on(&ctrl_file, None, unverified_claim.id), Err(Errno::EXDEV));
-    assert_eq!(token_alive_on(&ctrl_file, Some(100), unverified_claim.id), Err(Errno::EXDEV));
-    drop(unverified_claim);
+    assert_eq!(shared_devtmpfs_inode(&ctrl_file, CONTROL_DEVTMPFS_PATH), Err(Errno::EXDEV));
+    assert_eq!(OwnerClaim::acquire_on(&ctrl_path, CONTROL_DEVTMPFS_PATH).err(), Some(Errno::EXDEV));
 
-    // Simulate two daemons that both verified the exact same `devtmpfs` inode (`Some(100)`) and
+    // Even if an unverified `(None, token)` owner identity were ever present in `Leftovers`, local
+    // leftover cleanup must NEVER delete a recycled device ID on token collision (board 16044).
+    let unverified_id = OwnerId { shared_ino: None, token: 77 };
+    assert_eq!(token_alive_on(&ctrl_file, Err(Errno::EXDEV), unverified_id), Err(Errno::EXDEV));
+    assert_eq!(token_alive_on(&ctrl_file, Ok(100), unverified_id), Err(Errno::EXDEV));
+    assert_eq!(token_alive_on(&ctrl_file, Err(Errno::EMFILE), unverified_id), Err(Errno::EMFILE));
+    let leftover_kernel = Scripted::default();
+    leftover_kernel.hold_with_state(12, owner_flags(unverified_id), sys::DEV_STATE_LIVE);
+    leftover_kernel.leftovers.insert(12);
+    assert_eq!(
+        sweep_on(&leftover_kernel, Some(unverified_id), std::process::id(), |owner| {
+            owner_alive_on(&ctrl_file, Err(Errno::EXDEV), owner)
+        }),
+        Err(Errno::EXDEV)
+    );
+    assert!(
+        leftover_kernel.device(12).is_ok(),
+        "local leftover cleanup must not delete a device when owner identity is unverified"
+    );
+
+    // Simulate two daemons that both verified the exact same `devtmpfs` inode (`Ok(100)`) and
     // verify OFD owner locks coexist independently with BSD `flock(LOCK_EX)` (`exclusive`).
     let open_ctrl = || std::fs::OpenOptions::new().read(true).write(true).open(&ctrl_path).unwrap();
-    let shared_ino = Some(100);
-    let claim_old = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
+    let shared_ino = Ok(100);
+    let claim_old = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, Some(100)).unwrap();
     let old_id = claim_old.id;
     assert_eq!(token_alive_on(&ctrl_file, shared_ino, old_id), Ok(true));
 
-    let claim_new = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
+    let claim_new = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, Some(100)).unwrap();
     let new_id = claim_new.id;
     assert_ne!(old_id.token, new_id.token);
     assert_eq!(token_alive_on(&ctrl_file, shared_ino, new_id), Ok(true));
@@ -981,9 +996,10 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     assert_eq!(token_alive_on(&ctrl_file, shared_ino, old_id), Ok(true));
     assert_eq!(token_alive_on(&ctrl_file, shared_ino, new_id), Ok(true));
 
-    // Mismatched exact `st_ino` (e.g. unlinked and recreated node on `devtmpfs`) or unverified
-    // sweeper (`None`) must NEVER classify a live owner as dead (`Ok(false)`): it returns `EXDEV`
-    // and preserves the device while failing the sweep (review 560 #3600).
+    // Mismatched exact `st_ino` (e.g. unlinked and recreated node on `devtmpfs`), unverified
+    // sweeper (`Err(EXDEV)`), or transient `/proc` error (`Err(EMFILE)`) must NEVER classify a
+    // live owner as dead (`Ok(false)`): propagate the error and preserve the device (review 560
+    // #3600, boards 16044, 16045).
     let alias_path = dir.path().join("ublk-control-alias");
     let alias_file = std::fs::OpenOptions::new()
         .create(true)
@@ -992,21 +1008,25 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
         .write(true)
         .open(&alias_path)
         .unwrap();
-    for bad_sweeper_ino in [None, Some(101)] {
-        assert_eq!(token_alive_on(&alias_file, bad_sweeper_ino, new_id), Err(Errno::EXDEV));
+    for (bad_sweeper_ino, expected_err) in [
+        (Err(Errno::EXDEV), Errno::EXDEV),
+        (Err(Errno::EMFILE), Errno::EMFILE),
+        (Ok(101), Errno::EXDEV),
+    ] {
+        assert_eq!(token_alive_on(&alias_file, bad_sweeper_ino, new_id), Err(expected_err));
         let alias_kernel = Scripted::default();
         alias_kernel.hold_with_state(10, owner_flags(new_id), sys::DEV_STATE_DEAD);
         let alias_sweeper = OwnerClaim::acquire_with_inode(
             std::fs::OpenOptions::new().read(true).write(true).open(&alias_path).unwrap(),
             &alias_path,
-            bad_sweeper_ino,
+            bad_sweeper_ino.ok(),
         )
         .unwrap();
         assert_eq!(
             sweep_on(&alias_kernel, Some(alias_sweeper.id), std::process::id(), |owner| {
                 owner_alive_on(&alias_file, bad_sweeper_ino, owner)
             }),
-            Err(Errno::EXDEV)
+            Err(expected_err)
         );
         assert!(
             alias_kernel.device(10).is_ok(),
@@ -1029,8 +1049,7 @@ fn owner_claim_detects_dead_daemon_despite_pid_reuse() {
     kernel.hold_with_state(3, owner_flags(new_id), sys::DEV_STATE_LIVE);
 
     // Sweeping from a brand-new daemon (different token, same live PID) deletes ONLY device 1.
-    let claim_sweeper =
-        OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, shared_ino).unwrap();
+    let claim_sweeper = OwnerClaim::acquire_with_inode(open_ctrl(), &ctrl_path, Some(100)).unwrap();
     assert_eq!(
         sweep_on(&kernel, Some(claim_sweeper.id), std::process::id(), |owner| {
             owner_alive_on(&ctrl_file, shared_ino, owner)

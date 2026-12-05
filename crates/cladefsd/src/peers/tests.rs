@@ -1635,3 +1635,230 @@ fn drain_lingering_shutdown_tracks_activity_and_honors_force_close() {
         assert_eq!(daemon.peer_transport.count(), 0);
     });
 }
+
+/// Board 15986: a single-incarnation `CasChannel` must NEVER silently reconnect to a replacement
+/// daemon listening on the same `SocketAddr` after the original TCP + mTLS connection closes.
+/// Even with no `SetPeers` update and no intervening failed RPC, the next payload-bearing call on
+/// the original `CasChannel` must fail before delivering any bytes to the replacement daemon, and
+/// a fresh incarnation must start unverified so `CasLocate` detects the replacement's site.
+#[cfg(not(madsim))]
+#[test]
+fn cas_channel_one_shot_forbids_silent_reconnect_to_replacement_daemon() {
+    struct FakeCasPeer {
+        site: String,
+        locates: Arc<AtomicUsize>,
+        announces: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl proto::peer_server::Peer for FakeCasPeer {
+        async fn cas_read(
+            &self,
+            _: Request<proto::CasReadRequest>,
+        ) -> Result<Response<proto::CasReadResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn cas_locate(
+            &self,
+            _: Request<proto::CasLocateRequest>,
+        ) -> Result<Response<proto::CasLocateResponse>, Status> {
+            self.locates.fetch_add(1, Ordering::AcqRel);
+            Ok(Response::new(proto::CasLocateResponse {
+                locations: Vec::new(),
+                site: self.site.clone(),
+            }))
+        }
+
+        async fn cas_announce(
+            &self,
+            _: Request<proto::CasAnnounceRequest>,
+        ) -> Result<Response<proto::CasAnnounceResponse>, Status> {
+            self.announces.fetch_add(1, Ordering::AcqRel);
+            Ok(Response::new(proto::CasAnnounceResponse {}))
+        }
+
+        async fn cas_get_action(
+            &self,
+            _: Request<proto::CasGetActionRequest>,
+        ) -> Result<Response<proto::CasGetActionResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn cas_put_action(
+            &self,
+            _: Request<proto::CasPutActionRequest>,
+        ) -> Result<Response<proto::CasPutActionResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_prepare(
+            &self,
+            _: Request<proto::MigratePrepareRequest>,
+        ) -> Result<Response<proto::MigratePrepareResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_file(
+            &self,
+            _: Request<proto::MigrateFileRequest>,
+        ) -> Result<Response<proto::MigrateFileResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_hand_over(
+            &self,
+            _: Request<proto::MigrateHandOverRequest>,
+        ) -> Result<Response<proto::MigrateHandOverResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_abort(
+            &self,
+            _: Request<proto::MigrateAbortRequest>,
+        ) -> Result<Response<proto::MigrateAbortResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_renew(
+            &self,
+            _: Request<proto::MigrateRenewRequest>,
+        ) -> Result<Response<proto::MigrateRenewResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn migrate_release(
+            &self,
+            _: Request<proto::MigrateReleaseRequest>,
+        ) -> Result<Response<proto::MigrateReleaseResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_part(
+            &self,
+            _: Request<GetPartRequest>,
+        ) -> Result<Response<GetPartResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let daemon = Daemon::new();
+        let _ = daemon.peer_channels.set(super::Channels::new(rt.handle().clone()));
+        let credentials = super::credentials_on(&daemon).expect("test mTLS credentials");
+
+        let spawn_peer = |listener: std::net::TcpListener, site: &str| {
+            let locates = Arc::new(AtomicUsize::new(0));
+            let announces = Arc::new(AtomicUsize::new(0));
+            let svc = FakeCasPeer {
+                site: site.to_owned(),
+                locates: Arc::clone(&locates),
+                announces: Arc::clone(&announces),
+            };
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server_tls = credentials.server.clone();
+            listener.set_nonblocking(true).unwrap();
+            let handle = tokio::spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let incoming = tonic::transport::server::TcpIncoming::from(listener);
+                tonic::transport::Server::builder()
+                    .tls_config(server_tls)
+                    .unwrap()
+                    .add_service(PeerServer::new(svc))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            (locates, announces, stop_tx, handle)
+        };
+
+        // 1. Boot scoped peer A ("site-a") on an ephemeral loopback port.
+        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock_addr = listener_a.local_addr().unwrap();
+        let address = sock_addr.to_string();
+        let (locates_a, _announces_a, stop_a, handle_a) = spawn_peer(listener_a, "site-a");
+
+        // 2. Establish CasChannel incarnation 1 and verify site via CasLocate on real mTLS TCP,
+        //    also exercising concurrent first-use coalescing onto the single connection.
+        let ch1 = super::cas_channel_on(&daemon, &address).unwrap();
+        let inc1 = ch1.incarnation();
+        let epoch1 = ch1.verify_epoch();
+        let (c1, c2) = tokio::join!(ch1.client(&daemon), ch1.client(&daemon));
+        let mut c1 = c1.expect("first CasChannel client must connect over mTLS");
+        let mut c2 = c2.expect("concurrent CasChannel client must coalesce onto same connection");
+        let (r1, r2) = tokio::join!(
+            c1.cas_locate(proto::CasLocateRequest::default()),
+            c2.cas_locate(proto::CasLocateRequest::default()),
+        );
+        assert_eq!(r1.unwrap().into_inner().site, "site-a");
+        assert_eq!(r2.unwrap().into_inner().site, "site-a");
+        assert_eq!(locates_a.load(Ordering::Acquire), 2);
+        ch1.mark_site_verified(1, epoch1);
+        assert!(ch1.is_site_verified(1));
+
+        // 3. Shut down server A and immediately bind legacy unscoped replacement server B ("") on
+        //    the exact same SocketAddr with the same mTLS credentials — no SetPeers, no failed RPC.
+        let _ = stop_a.send(());
+        tokio::time::timeout(Duration::from_secs(5), handle_a)
+            .await
+            .expect("server A did not shut down")
+            .unwrap();
+        let listener_b = std::net::TcpListener::bind(sock_addr).unwrap();
+        let (locates_b, announces_b, stop_b, handle_b) = spawn_peer(listener_b, "");
+
+        // 4. Send an inline payload CasAnnounce on the original CasChannel incarnation 1. It MUST
+        //    fail rather than silently reconnecting to server B, and server B MUST see zero calls.
+        let payload_req = proto::CasAnnounceRequest {
+            asker: None,
+            locations: vec![proto::CasLocation {
+                digest: vec![0xAB; 32],
+                size: 4,
+                peers: Vec::new(),
+                pack: None,
+                data: b"priv".to_vec(),
+                has_data: true,
+            }],
+        };
+        let mut c_after = ch1.client(&daemon).await.expect("cached channel handle before drop");
+        let err = c_after
+            .cas_announce(payload_req.clone())
+            .await
+            .expect_err("CasChannel must refuse silent reconnect to replacement daemon");
+        assert_eq!(
+            announces_b.load(Ordering::Acquire),
+            0,
+            "replacement daemon B must NEVER receive payload from old CasChannel (err={err})"
+        );
+        // A second attempt on ch1 must also fail and mark ch1 dead (even if the first failure
+        // observed EOF on the closed H2 stream before hyper invoked the one-shot connector).
+        let _ = c_after.cas_announce(payload_req).await;
+        assert_eq!(
+            announces_b.load(Ordering::Acquire),
+            0,
+            "replacement daemon B must STILL receive zero payloads on repeated ch1 calls"
+        );
+        assert!(
+            ch1.is_dead() || ch1.client(&daemon).await.is_err(),
+            "old CasChannel must be dead after attempting reconnect"
+        );
+
+        // 5. Evicting incarnation 1 yields a fresh unverified incarnation 2 whose CasLocate
+        //    reaches server B and reveals its mismatched legacy site ("").
+        super::evict_cas_channel_on(&daemon, &address, inc1);
+        assert!(ch1.is_dead());
+        assert!(!ch1.is_site_verified(1));
+        let ch2 = super::cas_channel_on(&daemon, &address).unwrap();
+        assert!(ch2.incarnation() > inc1);
+        assert!(!ch2.is_site_verified(1), "fresh incarnation must start unverified");
+        let mut c_fresh = ch2.client(&daemon).await.expect("fresh incarnation connects to B");
+        let loc_b = c_fresh.cas_locate(proto::CasLocateRequest::default()).await.unwrap();
+        assert_eq!(loc_b.into_inner().site, "");
+        assert_eq!(locates_b.load(Ordering::Acquire), 1);
+
+        let _ = stop_b.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle_b).await;
+    });
+}

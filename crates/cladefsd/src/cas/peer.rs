@@ -176,6 +176,13 @@ pub(crate) trait Mesh: Send + Sync {
     /// finding 3318).
     fn mark_foreign(&self, _generation: u64, _address: &str, _why: &str) {}
 
+    /// Current transport incarnation ID for `address` at `peer_gen`, if an active peer. Each
+    /// distinct TCP/mTLS connection has a unique monotonic incarnation so a reconnect invalidates
+    /// cached site verification (board 15986).
+    fn transport_incarnation(&self, _address: &str, _peer_gen: u64) -> Option<u64> {
+        Some(0)
+    }
+
     async fn read(
         &self,
         address: &str,
@@ -217,15 +224,15 @@ pub(crate) trait Mesh: Send + Sync {
 pub(crate) struct DaemonMesh(pub Weak<Daemon>);
 
 impl DaemonMesh {
-    /// A client of the peer at `address`, and its channel, verified to still belong to
-    /// `expected_gen` both before and after acquiring the pooled channel so a concurrent
+    /// Returns `(daemon, channel)` for `address` at `expected_gen`, verifying membership both
+    /// before and after acquiring the pooled single-incarnation CAS channel so a concurrent
     /// `SetPeers` remove-and-readd cannot substitute a replacement channel before site
-    /// verification (board 15983, review 556 #3583).
-    fn client_at(
+    /// verification (board 15983, review 556 #3583, board 15986).
+    fn channel_at(
         &self,
         address: &str,
         expected_gen: u64,
-    ) -> Result<(crate::peers::Client, crate::peers::PeerChannel), CallError> {
+    ) -> Result<(Arc<Daemon>, Arc<crate::peers::CasChannel>), CallError> {
         let daemon = self
             .0
             .upgrade()
@@ -240,11 +247,62 @@ impl DaemonMesh {
         if !active_at_gen() {
             return Err(CallError::Removed);
         }
-        let client = crate::peers::client_on(&daemon, address).map_err(CallError::Transient)?;
+        let channel =
+            crate::peers::cas_channel_on(&daemon, address).map_err(CallError::Transient)?;
         if !active_at_gen() {
             return Err(CallError::Removed);
         }
-        Ok(client)
+        Ok((daemon, channel))
+    }
+
+    async fn connect_client(
+        daemon: &Daemon,
+        address: &str,
+        deadline: Duration,
+        channel: &crate::peers::CasChannel,
+    ) -> Result<crate::peers::Client, CallError> {
+        match tokio::time::timeout(deadline, channel.client(daemon)).await {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(err)) => {
+                crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
+                Err(CallError::Transient(err))
+            }
+            Err(_) => {
+                crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
+                Err(CallError::Transient(format!("no connection within {deadline:?}")))
+            }
+        }
+    }
+
+    fn require_verified_on(
+        daemon: &Daemon,
+        address: &str,
+        peer_gen: u64,
+        channel: &crate::peers::CasChannel,
+    ) -> Result<(), CallError> {
+        if !crate::peers::site_on(daemon).is_empty() && !channel.is_site_verified(peer_gen) {
+            if channel.is_dead() {
+                crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
+            }
+            return Err(CallError::Transient(
+                "peer site not verified on current transport incarnation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish_call<T>(
+        daemon: &Daemon,
+        address: &str,
+        channel: &crate::peers::CasChannel,
+        res: Result<T, CallError>,
+    ) -> Result<T, CallError> {
+        if let Err(err) = &res
+            && (channel.is_dead() || matches!(err, CallError::Transient(_) | CallError::Foreign(_)))
+        {
+            crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
+        }
+        res
     }
 }
 
@@ -321,14 +379,22 @@ impl Mesh for DaemonMesh {
         }
     }
 
+    fn transport_incarnation(&self, address: &str, peer_gen: u64) -> Option<u64> {
+        let (_, channel) = self.channel_at(address, peer_gen).ok()?;
+        Some(channel.incarnation())
+    }
+
     async fn read(
         &self,
         address: &str,
         peer_gen: u64,
         request: proto::CasReadRequest,
     ) -> Result<proto::CasReadResponse, CallError> {
-        let (mut client, _channel) = self.client_at(address, peer_gen)?;
-        answered(READ_DEADLINE, client.cas_read(request)).await
+        let (daemon, channel) = self.channel_at(address, peer_gen)?;
+        Self::require_verified_on(&daemon, address, peer_gen, &channel)?;
+        let mut client = Self::connect_client(&daemon, address, READ_DEADLINE, &channel).await?;
+        let res = answered(READ_DEADLINE, client.cas_read(request)).await;
+        Self::finish_call(&daemon, address, &channel, res)
     }
 
     async fn locate(
@@ -337,8 +403,26 @@ impl Mesh for DaemonMesh {
         peer_gen: u64,
         request: proto::CasLocateRequest,
     ) -> Result<proto::CasLocateResponse, CallError> {
-        let (mut client, _channel) = self.client_at(address, peer_gen)?;
-        answered(METADATA_DEADLINE, client.cas_locate(request)).await
+        let (daemon, channel) = self.channel_at(address, peer_gen)?;
+        let verify_epoch = channel.verify_epoch();
+        let expected_site = crate::peers::site_on(&daemon).to_owned();
+        let mut client =
+            Self::connect_client(&daemon, address, METADATA_DEADLINE, &channel).await?;
+        let res = answered(METADATA_DEADLINE, client.cas_locate(request)).await;
+        match &res {
+            Ok(resp) if expected_site.is_empty() || resp.site == expected_site => {
+                if let Some(peers) = cladefs_core::bucket::peers_on(&daemon.host)
+                    && peers.active_snapshot().1 == peer_gen
+                {
+                    channel.mark_site_verified(peer_gen, verify_epoch);
+                }
+            }
+            Ok(_) => {
+                crate::peers::evict_cas_channel_on(&daemon, address, channel.incarnation());
+            }
+            Err(_) => {}
+        }
+        Self::finish_call(&daemon, address, &channel, res)
     }
 
     async fn announce(
@@ -347,8 +431,14 @@ impl Mesh for DaemonMesh {
         peer_gen: u64,
         request: proto::CasAnnounceRequest,
     ) -> Result<(), CallError> {
-        let (mut client, _channel) = self.client_at(address, peer_gen)?;
-        answered(ANNOUNCE_DEADLINE, client.cas_announce(request)).await.map(drop)
+        let (daemon, channel) = self.channel_at(address, peer_gen)?;
+        if request.locations.iter().any(|loc| loc.has_data) {
+            Self::require_verified_on(&daemon, address, peer_gen, &channel)?;
+        }
+        let mut client =
+            Self::connect_client(&daemon, address, ANNOUNCE_DEADLINE, &channel).await?;
+        let res = answered(ANNOUNCE_DEADLINE, client.cas_announce(request)).await.map(drop);
+        Self::finish_call(&daemon, address, &channel, res)
     }
 
     async fn get_action(
@@ -357,8 +447,12 @@ impl Mesh for DaemonMesh {
         peer_gen: u64,
         request: proto::CasGetActionRequest,
     ) -> Result<proto::CasGetActionResponse, CallError> {
-        let (mut client, _channel) = self.client_at(address, peer_gen)?;
-        answered(METADATA_DEADLINE, client.cas_get_action(request)).await
+        let (daemon, channel) = self.channel_at(address, peer_gen)?;
+        Self::require_verified_on(&daemon, address, peer_gen, &channel)?;
+        let mut client =
+            Self::connect_client(&daemon, address, METADATA_DEADLINE, &channel).await?;
+        let res = answered(METADATA_DEADLINE, client.cas_get_action(request)).await;
+        Self::finish_call(&daemon, address, &channel, res)
     }
 
     async fn put_action(
@@ -367,8 +461,12 @@ impl Mesh for DaemonMesh {
         peer_gen: u64,
         request: proto::CasPutActionRequest,
     ) -> Result<(), CallError> {
-        let (mut client, _channel) = self.client_at(address, peer_gen)?;
-        answered(METADATA_DEADLINE, client.cas_put_action(request)).await.map(drop)
+        let (daemon, channel) = self.channel_at(address, peer_gen)?;
+        Self::require_verified_on(&daemon, address, peer_gen, &channel)?;
+        let mut client =
+            Self::connect_client(&daemon, address, METADATA_DEADLINE, &channel).await?;
+        let res = answered(METADATA_DEADLINE, client.cas_put_action(request)).await.map(drop);
+        Self::finish_call(&daemon, address, &channel, res)
     }
 }
 

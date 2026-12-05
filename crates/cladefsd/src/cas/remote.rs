@@ -22,11 +22,11 @@ use super::format::{self, ActionResult, Listed, Sha, Table};
 use super::{Cas, Digest, Remote};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, PutMode};
 use futures::StreamExt as _;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tonic::Status;
 
 /// How long a read of the bucket a caller waits for takes at most.
@@ -144,11 +144,14 @@ enum NextWork {
 pub(crate) struct Refresher {
     state: Mutex<RefreshState>,
     kick: Notify,
+    /// Serializes bounded on-demand coordinate recovery scans after index eviction so concurrent
+    /// miss storms cannot launch unbounded parallel full-bucket scans (boards 15954, 15979).
+    evicted_gate: Semaphore,
 }
 
 impl Refresher {
     pub(crate) fn new() -> Self {
-        Self { state: Mutex::default(), kick: Notify::new() }
+        Self { state: Mutex::default(), kick: Notify::new(), evicted_gate: Semaphore::new(1) }
     }
 
     /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +
@@ -342,8 +345,15 @@ async fn read_table(cas: &Cas, key: &str, size: u64) -> Result<Table, Unread> {
         return Err(Unread::Corrupt(format!("{key}: {size} bytes, short of a pack's trailer")));
     }
     let suffix = |len: u64| async move {
-        let read = cas.bucket.get_range(key, ByteRange::Suffix(len)).await;
-        read.map_err(|err| Unread::Unavailable(format!("reading the end of {key}: {err}")))
+        match tokio::time::timeout(DEADLINE, cas.bucket.get_range(key, ByteRange::Suffix(len)))
+            .await
+        {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => Err(Unread::Unavailable(format!("reading the end of {key}: {err}"))),
+            Err(_) => Err(Unread::Unavailable(format!(
+                "reading the end of {key}: no answer within {DEADLINE:?}"
+            ))),
+        }
     };
     let corrupt = |err: format::Corrupt| Unread::Corrupt(format!("{key}: {err}"));
     let first = suffix(size.min(FIRST_SUFFIX)).await?;
@@ -622,6 +632,185 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
             }
         }
     }
+}
+
+/// Bounded, targeted on-demand coordinate recovery for digests that may have been evicted from the
+/// bounded in-memory digest index (boards 15954, 15979).
+///
+/// Unlike incremental `read_manifests`/`read_unlisted_packs`, this scans previously-seen bucket
+/// manifests (newest first) and then unlisted pack suffix tables (newest first), stopping as soon
+/// as every requested digest is found and returning only coordinates for `wanted` so unrelated
+/// entries can never evict requested digests even when `wanted.len() > index_entries`.
+pub(crate) async fn lookup_evicted(
+    cas: &Cas,
+    wanted: &HashSet<Sha>,
+) -> (HashMap<Sha, Remote>, Option<String>) {
+    let mut found: HashMap<Sha, Remote> = HashMap::new();
+    if wanted.is_empty() {
+        return (found, None);
+    }
+    let _permit = match tokio::time::timeout(REFRESH_WAIT, cas.refresher.evicted_gate.acquire())
+        .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return (found, Some("CAS evicted lookup gate closed".to_owned())),
+        Err(_) => {
+            return (
+                found,
+                Some(format!("recovering evicted coordinates timed out after {REFRESH_WAIT:?}")),
+            );
+        }
+    };
+    // Re-check the in-memory index after acquiring the gate in case an overlapping scan just
+    // warmed some or all of `wanted`.
+    {
+        let index = cas.index.lock().unwrap();
+        for &sha in wanted {
+            if let Some(remote) = index.peek(&sha).and_then(|entry| entry.remote.clone()) {
+                found.insert(sha, remote);
+            }
+        }
+    }
+    if found.len() == wanted.len() {
+        return (found, None);
+    }
+
+    let is_retired = |sha: &Sha, remote: &Remote| -> bool {
+        cas.index.lock().unwrap().peek(sha).is_some_and(|e| e.retired.as_ref() == Some(remote))
+    };
+
+    let mut first_err: Option<String> = None;
+    let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
+
+    // Phase 1: stream all manifests newest-first in bounded batches of `MANIFEST_READS_AT_ONCE`.
+    let manifests_prefix = cas.settings.manifests();
+    match tokio::time::timeout(DEADLINE, bucket_cell::bucket::list(&*cas.bucket, &manifests_prefix))
+        .await
+    {
+        Ok(Ok(listed)) => {
+            let mut keys: Vec<String> = listed
+                .into_iter()
+                .map(|meta| meta.key)
+                .filter(|key| key.ends_with(".idx"))
+                .collect();
+            keys.sort_unstable_by(|a, b| b.cmp(a));
+            for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
+                if found.len() == wanted.len() {
+                    break;
+                }
+                let mut reads = futures::stream::iter(batch.iter().cloned())
+                    .map(|key| async move {
+                        let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
+                        (key, res)
+                    })
+                    .buffer_unordered(MANIFEST_READS_AT_ONCE);
+                while let Some((key, res)) = reads.next().await {
+                    match res {
+                        Ok(Some(bytes)) => {
+                            match format::decode_manifest(&bytes, &cas.settings.packs()) {
+                                Ok(entries) => {
+                                    for Listed { key: pack_key, table } in entries {
+                                        seen_packs.insert(Arc::clone(&pack_key));
+                                        for (sha, stored) in table.entries {
+                                            if wanted.contains(&sha) && !found.contains_key(&sha) {
+                                                let remote =
+                                                    Remote { key: Arc::clone(&pack_key), stored };
+                                                if !is_retired(&sha, &remote) {
+                                                    found.insert(sha, remote);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                    log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(Unread::Corrupt(err)) => {
+                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                            log::error!("cladefsd: CAS: {err}: skipped");
+                        }
+                        Err(Unread::Unavailable(err)) => {
+                            first_err.get_or_insert(err);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            first_err.get_or_insert_with(|| format!("listing {manifests_prefix}: {err}"));
+        }
+        Err(_) => {
+            first_err.get_or_insert_with(|| {
+                format!("listing {manifests_prefix}: no answer within {DEADLINE:?}")
+            });
+        }
+    }
+
+    if found.len() == wanted.len() {
+        return (found, None);
+    }
+
+    // Phase 2: stream pack suffix tables not covered by any manifest, newest-first in bounded
+    // batches of `READS_AT_ONCE`.
+    let packs_root = cas.settings.packs();
+    match tokio::time::timeout(DEADLINE, bucket_cell::bucket::list(&*cas.bucket, &packs_root)).await
+    {
+        Ok(Ok(listed)) => {
+            let mut unlisted: Vec<(Arc<str>, u64)> = listed
+                .into_iter()
+                .filter(|meta| format::is_pack_key(&meta.key, &packs_root))
+                .filter(|meta| !seen_packs.contains(meta.key.as_str()))
+                .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+                .collect();
+            unlisted.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for batch in unlisted.chunks(READS_AT_ONCE) {
+                if found.len() == wanted.len() {
+                    break;
+                }
+                let mut reads = futures::stream::iter(batch.iter().cloned())
+                    .map(|(key, size)| async move {
+                        let table = read_table(cas, &key, size).await;
+                        (key, table)
+                    })
+                    .buffer_unordered(READS_AT_ONCE);
+                while let Some((key, table)) = reads.next().await {
+                    match table {
+                        Ok(table) => {
+                            for (sha, stored) in table.entries {
+                                if wanted.contains(&sha) && !found.contains_key(&sha) {
+                                    let remote = Remote { key: Arc::clone(&key), stored };
+                                    if !is_retired(&sha, &remote) {
+                                        found.insert(sha, remote);
+                                    }
+                                }
+                            }
+                        }
+                        Err(Unread::Corrupt(err)) => {
+                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                            log::error!("cladefsd: CAS: {err}: skipped");
+                        }
+                        Err(Unread::Unavailable(err)) => {
+                            first_err.get_or_insert(err);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            first_err.get_or_insert_with(|| format!("listing {packs_root}: {err}"));
+        }
+        Err(_) => {
+            first_err.get_or_insert_with(|| {
+                format!("listing {packs_root}: no answer within {DEADLINE:?}")
+            });
+        }
+    }
+
+    (found, first_err)
 }
 
 /// Writes an index manifest of `listed`.

@@ -213,32 +213,46 @@ fn parse_devtmpfs_control_path(
 
 /// Returns the exact untruncated `st_ino` (`1..=INODE_MASK`) of `file` iff `file` is a live
 /// character device at `expected_rel_path` on Linux's global singleton `devtmpfs` superblock.
-/// Returns `None` for private `tmpfs` device-node aliases, unlinked nodes, huge inode numbers, or
-/// environments where `/proc/self` cannot establish the shared identity (review 560 #3600).
-fn shared_devtmpfs_inode(file: &File, expected_rel_path: &str) -> Option<u32> {
-    let meta = file.metadata().ok()?;
+/// Propagates transient `/proc/self` or `fstat` I/O errors (such as `EMFILE`) so callers retry
+/// instead of caching an unverified owner identity, and returns `Err(EXDEV)` for private `tmpfs`
+/// device-node aliases, unlinked nodes, or out-of-range inode numbers (review 560 #3600, boards
+/// 16044, 16045).
+fn shared_devtmpfs_inode(file: &File, expected_rel_path: &str) -> Result<u32, Errno> {
+    let meta = file.metadata().map_err(|err| errno_of(&err))?;
     if !meta.file_type().is_char_device() {
-        return None;
+        return Err(Errno::EXDEV);
     }
-    let ino = u32::try_from(meta.ino()).ok()?;
+    let Ok(ino) = u32::try_from(meta.ino()) else {
+        return Err(Errno::EXDEV);
+    };
     if ino == 0 || ino > INODE_MASK {
-        return None;
+        return Err(Errno::EXDEV);
     }
     let fd = file.as_raw_fd();
     // The real host's `/proc/self` pseudo-filesystem, outside the simulation.
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let fd_link = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
-    let fd_link = fd_link.to_str()?;
-    parse_devtmpfs_control_path(&fdinfo, &mountinfo, fd_link, expected_rel_path).then_some(ino)
+    let fdinfo =
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).map_err(|err| errno_of(&err))?;
+    // The real host's `/proc/self/mountinfo` pseudo-filesystem, outside the simulation.
+    let mountinfo =
+        std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| errno_of(&err))?;
+    // The real host's `/proc/self/fd` pseudo-filesystem, outside the simulation.
+    let fd_link =
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|err| errno_of(&err))?;
+    let Some(fd_link) = fd_link.to_str() else {
+        return Err(Errno::EXDEV);
+    };
+    if !parse_devtmpfs_control_path(&fdinfo, &mountinfo, fd_link, expected_rel_path) {
+        return Err(Errno::EXDEV);
+    }
+    Ok(ino)
 }
 
 /// The gone daemon identity that added a device whose kernel info is `info`, if it is orphaned:
-/// - Other servers' devices, this daemon's own devices (`own` / `own_pid`), and devices whose
-///   owner is still alive according to `is_alive` are not orphans.
+/// - Other servers' devices, this daemon's own verified devices (`own` / `own_pid`), and devices
+///   whose owner is still alive according to `is_alive` are not orphans.
 /// - Transient or unverified-inode liveness probe errors (`EMFILE`, `EXDEV`) propagate as `Err` so
 ///   the sweep neither deletes a live device nor falsely marks the host swept (board 15966, review
-///   560 #3600).
+///   560 #3600, boards 16044, 16045).
 /// - If a cladefs-tagged device's owner is already gone while the kernel still reports
 ///   `UBLK_S_DEV_LIVE` (delayed `ublk_nosrv_work` exit transition), preserve the device and return
 ///   `Err(EAGAIN)` so `mounted::sweep` clears its cached success and retries on the next mount
@@ -253,7 +267,9 @@ fn orphaned(
         return Ok(None);
     };
     match owner {
-        Owner::Token(id) if id.token != 0 && Some(id) == own => return Ok(None),
+        Owner::Token(id) if id.shared_ino.is_some() && id.token != 0 && Some(id) == own => {
+            return Ok(None);
+        }
         Owner::LegacyPid(pid) if pid != 0 && pid == own_pid => return Ok(None),
         _ => {}
     }
@@ -311,8 +327,17 @@ impl OwnerClaim {
                     errno_of(&err)
                 }
             })?;
-        let shared_ino = shared_devtmpfs_inode(&file, expected_devtmpfs_path);
-        Self::acquire_with_inode(file, path, shared_ino)
+        // Require a verified singleton `devtmpfs` inode before claiming an owner token so
+        // transient `/proc` failures (e.g. `EMFILE`) leave the owner unclaimed for retry and
+        // private control-node aliases cannot allocate unverified tokens (boards 16044, 16045).
+        let shared_ino =
+            shared_devtmpfs_inode(&file, expected_devtmpfs_path).inspect_err(|err| {
+                log::warn!(
+                    "cladefsd: verifying shared devtmpfs identity of {}: {err}",
+                    path.display()
+                );
+            })?;
+        Self::acquire_with_inode(file, path, Some(shared_ino))
     }
 
     fn acquire_with_inode(file: File, path: &Path, shared_ino: Option<u32>) -> Result<Self, Errno> {
@@ -336,16 +361,17 @@ impl OwnerClaim {
 }
 
 /// Probes whether the daemon owning `owner` still holds its `F_OFD_SETLK` write lock on `file`
-/// (in production, `/dev/ublk-control`). Refuses with `EXDEV` unless both the owner and sweeper
-/// verified the exact same `st_ino` on Linux's global singleton `devtmpfs` superblock, preventing
-/// separately instantiated control-device aliases from misclassifying a live owner as unlocked
-/// (review 560 #3600).
+/// (in production, `/dev/ublk-control`). Propagates any transient verification error (e.g. `EMFILE`)
+/// from `control_shared_ino`, and refuses with `EXDEV` unless both the owner and sweeper verified
+/// the exact same `st_ino` on Linux's global singleton `devtmpfs` superblock (review 560 #3600,
+/// boards 16044, 16045).
 fn token_alive_on(
     file: &File,
-    control_shared_ino: Option<u32>,
+    control_shared_ino: Result<u32, Errno>,
     owner: OwnerId,
 ) -> Result<bool, Errno> {
-    let (Some(ctrl_ino), Some(owner_ino)) = (control_shared_ino, owner.shared_ino) else {
+    let ctrl_ino = control_shared_ino?;
+    let Some(owner_ino) = owner.shared_ino else {
         return Err(Errno::EXDEV);
     };
     if ctrl_ino == 0 || ctrl_ino != owner_ino {
@@ -366,7 +392,7 @@ fn token_alive_on(
 /// Liveness check for any cladefs ublk [`Owner`] against the open `/dev/ublk-control` inode.
 fn owner_alive_on(
     file: &File,
-    control_shared_ino: Option<u32>,
+    control_shared_ino: Result<u32, Errno>,
     owner: Owner,
 ) -> Result<bool, Errno> {
     match owner {
@@ -1353,7 +1379,7 @@ mod control {
 /// The host's ublk control device, open: the host's [`Kernel`].
 struct Control {
     file: File,
-    shared_ino: Option<u32>,
+    shared_ino: Result<u32, Errno>,
     leftovers: Arc<Leftovers>,
     owner: Option<OwnerId>,
 }
@@ -2307,6 +2333,13 @@ fn sweep_on_with<K: Kernel>(
     for id in kernel.leftovers().ids() {
         match inspect(kernel, id) {
             Ok(info) if own.is_some() && owner_of(info.ublksrv_flags) == own.map(Owner::Token) => {
+                // Only remove local leftovers when our owner identity is backed by a verified
+                // shared control inode; two unverified `(None, token)` owners could collide on a
+                // recycled device ID (board 16044).
+                if own.is_none_or(|o| o.shared_ino.is_none()) {
+                    failed.get_or_insert(Errno::EXDEV);
+                    continue;
+                }
                 match remove(kernel, id) {
                     Ok(()) => {
                         kernel.leftovers().remove(id);

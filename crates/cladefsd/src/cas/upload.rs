@@ -96,6 +96,13 @@ struct Flushing {
     results: Lost,
 }
 
+/// An uploaded pack whose durable index manifest has not yet been published in the bucket
+/// (board 15987): its local `.pack` file stays non-evictable until `write_manifests` succeeds.
+struct PendingManifest {
+    listed: Listed,
+    pack: Arc<Pack>,
+}
+
 /// What was handed to the uploader, and how far it got.
 #[derive(Default)]
 struct Progress {
@@ -109,7 +116,7 @@ struct Progress {
     /// Blobs given dropped as damaged that no flush returned yet: said by the next to return,
     /// whenever it began, as no flush may have been waiting as they were (review 527 finding 3393).
     unreported: Lost,
-    listed: Vec<Listed>,
+    listed: Vec<PendingManifest>,
     manifests_asked: u64,
     /// Monotonic counter incremented on every [`Uploads::retire`], used to detect concurrent
     /// retirements between reading a queued action's outputs and claiming it for write (board
@@ -614,8 +621,12 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
             }
             () = cas.uploads.kicked.notified() => {
                 check_actions(&cas, true).await;
-                let asked = cas.uploads.progress.lock().unwrap().manifests_asked;
-                if asked > *cas.uploads.manifests.borrow() && !write_manifests(&cas).await {
+                let needs_manifest = {
+                    let progress = cas.uploads.progress.lock().unwrap();
+                    progress.manifests_asked > *cas.uploads.manifests.borrow()
+                        || manifest_pressure(&cas, &progress.listed)
+                };
+                if needs_manifest && !write_manifests(&cas).await {
                     manifest_due = Instant::now().checked_add(ACTIONS_EVERY);
                 }
             }
@@ -735,6 +746,9 @@ struct Uploaded {
     /// The pack uploaded: another made of its blobs if it couldn't be as it was; none if none of
     /// its blobs was whole.
     pack: Option<Arc<Pack>>,
+    /// Whether an immediate manifest was already published for this pack inside `upload` (for
+    /// old-dated packs outside the recent-day window; board 15987).
+    manifested: bool,
     /// How many of its blobs were dropped, damaged on the host's disk, and why.
     lost: Option<(u64, String)>,
 }
@@ -764,6 +778,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                         // manifest BEFORE marking the pack `.up` on disk so a restart before the
                         // manifest lands re-advertises it on recovery (review 517 #3322, review
                         // 526 #3386).
+                        let mut manifested = false;
                         if !super::remote::is_recent_day(&cas, pack.date()) {
                             let listed =
                                 [Listed { key: Arc::from(key.as_str()), table: pack.table() }];
@@ -776,8 +791,9 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                                 continue;
                             }
                             cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
+                            manifested = true;
                         }
-                        return Uploaded { seq, pack: Some(pack), lost };
+                        return Uploaded { seq, pack: Some(pack), manifested, lost };
                     }
                     Put::Taken => {
                         log::error!(
@@ -820,7 +836,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                 bucket_cell::buggify::probe("cas_pack_repacked");
                 pack = again;
             }
-            Ok(None) => return Uploaded { seq, pack: None, lost },
+            Ok(None) => return Uploaded { seq, pack: None, manifested: false, lost },
             Err(err) => {
                 let failures = failed(format!("making its blobs another pack: {err}"), &key);
                 cas.bucket.pause(failures).await;
@@ -829,16 +845,43 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
     }
 }
 
-/// A pack is in the bucket, as `done` says, if any is left of it: noted so, on the host's disk and
-/// in the index; its blobs' owners told where they are; listed for the next manifest.
+/// Whether pending unmanifested packs occupy enough local disk space or count to flush a batched
+/// manifest early (keeping unmanifested `.pack` files bounded without explicit `Flush`; board
+/// 15987).
+fn manifest_pressure(cas: &Cas, listed: &[PendingManifest]) -> bool {
+    if listed.is_empty() {
+        return false;
+    }
+    if listed.len() as u64 >= format::MAX_MANIFEST_PACKS {
+        return true;
+    }
+    let threshold = cas.settings.disk_bytes / 4;
+    if threshold == 0 {
+        return false;
+    }
+    let bytes: u64 = listed.iter().fold(0u64, |acc, item| acc.saturating_add(item.pack.size()));
+    bytes >= threshold
+}
+
+/// A pack is in the bucket, as `done` says, if any is left of it: noted so in memory/index and
+/// its blobs' owners told where they are. If its manifest was already written inline, rename its
+/// `.pack` file to `.up` and allow eviction now; otherwise keep `.pack` non-evictable on disk
+/// until `write_manifests` durably publishes its batched manifest so a crash before manifest
+/// publication re-publishes it on recovery (board 15987).
 fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
-    let Uploaded { seq, pack, lost } = done;
+    let Uploaded { seq, pack, manifested, lost } = done;
+    let mut should_evict = false;
     if let Some(pack) = pack {
         let key: Arc<str> = pack.key(&cas.settings).into();
-        if let Err(err) = local_cell::upload::blocking(|| cas.store.uploaded(&pack)) {
-            log::warn!(
-                "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
-            );
+        if manifested {
+            if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+                log::warn!(
+                    "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
+                );
+            }
+            should_evict = true;
+        } else {
+            cas.store.in_bucket(&pack);
         }
         let table = pack.table();
         bucket_cell::buggify::probe("cas_pack_uploaded");
@@ -854,14 +897,25 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
             }
             cas.confirm_remote(*sha, remote);
         }
-        cas.uploads.progress.lock().unwrap().listed.push(Listed { key, table });
+        if !manifested {
+            let kick = {
+                let mut progress = cas.uploads.progress.lock().unwrap();
+                progress.listed.push(PendingManifest { listed: Listed { key, table }, pack });
+                manifest_pressure(cas, &progress.listed)
+            };
+            if kick {
+                cas.uploads.kicked.notify_one();
+            }
+        }
         if !told.is_empty() {
             let telling = Arc::clone(cas);
             cas.spawn(async move { telling.announce(told).await });
         }
     }
     cas.uploads.pack_done(seq, lost.as_ref().map(|(count, why)| (*count, why.as_str())));
-    cas.evict_soon(cas.settings.disk_bytes);
+    if should_evict {
+        cas.evict_soon(cas.settings.disk_bytes);
+    }
 }
 
 /// Looks at the action results waiting: each whose outputs are all in the bucket, as the bucket
@@ -983,9 +1037,10 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
     }
 }
 
-/// Writes the index manifests of the packs uploaded since the last, if any, then notes every
-/// manifest asked for before written: whether it did. Those listed are put back to try again if
-/// the bucket fails, the manifests asked for with them (review 501 finding 3150).
+/// Writes the index manifests of the packs uploaded since the last, if any, then marks each
+/// pack in each durable manifest chunk `.up` and evictable on disk (board 15987), and notes every
+/// manifest asked for before written. Those listed are put back to try again if the bucket fails,
+/// the manifests asked for with them (review 501 finding 3150).
 async fn write_manifests(cas: &Arc<Cas>) -> bool {
     let (asked, listed) = {
         let mut progress = cas.uploads.progress.lock().unwrap();
@@ -996,7 +1051,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
         while let Some(next) = left.peek() {
-            let more = next.table.entries.len() as u64;
+            let more = next.listed.table.entries.len() as u64;
             if !chunk.is_empty()
                 && (chunk.len() as u64 >= format::MAX_MANIFEST_PACKS
                     || entries.saturating_add(more) > format::MAX_MANIFEST_ENTRIES)
@@ -1006,7 +1061,14 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             entries = entries.saturating_add(more);
             chunk.extend(left.next());
         }
-        if let Err(err) = super::remote::write_manifest(cas, &chunk).await {
+        let manifest_entries: Vec<Listed> = chunk
+            .iter()
+            .map(|item| Listed {
+                key: Arc::clone(&item.listed.key),
+                table: item.listed.table.clone(),
+            })
+            .collect();
+        if let Err(err) = super::remote::write_manifest(cas, &manifest_entries).await {
             log::warn!("cladefsd: CAS: writing an index manifest: {err}: tried again");
             let mut progress = cas.uploads.progress.lock().unwrap();
             let later = std::mem::take(&mut progress.listed);
@@ -1015,6 +1077,16 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             progress.listed.extend(later);
             return false;
         }
+        for item in &chunk {
+            let pack = Arc::clone(&item.pack);
+            let key = Arc::clone(&item.listed.key);
+            if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+                log::warn!(
+                    "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
+                );
+            }
+        }
+        cas.evict_soon(cas.settings.disk_bytes);
         bucket_cell::buggify::probe("cas_manifest_written");
         cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
     }
