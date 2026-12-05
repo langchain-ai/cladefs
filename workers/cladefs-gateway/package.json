@@ -1,0 +1,31 @@
+{
+	"name": "cladefs-gateway-worker",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./browser": "./src/browser/index.ts"
+	},
+	"scripts": {
+		"dev": "cf dev",
+		"build": "cf build",
+		"check": "cf workers types && vp check",
+		"format": "vp fmt",
+		"test": "vp test",
+		"typecheck": "cf workers types && vp check --no-fmt --no-lint"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "^2.0.0-rc.0",
+		"@cloudflare/vitest-plugin": "^1.8.3",
+		"cf": "^1.0.0-rc.4",
+		"miniflare": "5.20261123.0-beta",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+		"vite-plus": "1.4.0",
+		"vitest": "5.0.5"
+	},
+	"engines": {
+		"node": "^22.23.0 || ^24.22.0 || ^26.12.0"
+	},
+	"packageManager": "pnpm@10.34.0"
+}
