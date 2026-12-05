@@ -3253,18 +3253,19 @@ pub(super) mod target {
             opened => Some(opened.map_err(failed)?),
         };
         let size = file.as_ref().map_or(Ok(0), |file| file.size()).map_err(failed)?;
-        // Sent again shorter than before, from its start: made anew, as no file shrinks in place.
+        // Staged longer than it is now: made anew, as no file shrinks in place. Only a send's first
+        // piece finds it so, as no piece of a send writes past `len` but one failing as it cuts a
+        // direct write's last block back to `len` (`direct::write_at`), which fails the send, to
+        // be sent again whole: shrunk since it was staged, or that cut failed. The first piece is
+        // at the file's first data, not at 0 when it starts with a hole (a WAL's), and what lies
+        // before that piece a hole the send's holes say (board 16186, seed 156: a refusal here
+        // of every send after a failed cut left a migration retried forever).
         let (file, size) = match size > len {
             false => (file, size),
-            true if offset == 0 => {
+            true => {
                 drop(file);
                 staging.remove(&path).map_err(failed)?;
                 (None, 0)
-            }
-            true => {
-                return Err(Status::invalid_argument(format!(
-                    "{path:?}: {len} bytes long, {size} staged, sent at {offset}"
-                )));
             }
         };
         let grows = len.saturating_sub(size);
