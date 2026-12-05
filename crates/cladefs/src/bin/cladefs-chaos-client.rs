@@ -2410,18 +2410,29 @@ mod linux_main {
 
         let ps = page_size();
         let ram_bytes = (256 * 1024u64).max(4 * ps).next_multiple_of(ps);
-        let cur_cap = stat.capacity.max(ps).next_multiple_of(ps);
+        // `StatCell.capacity` on an initialized `Kind::Disk` cell is its CoW-padded storage quota
+        // (`disk_cell_capacity`, ~9x + 320 MiB; boards 15833, 15947), not its logical BlockDevice
+        // size. Compute the target logical disk size and window from `expected_min_size` /
+        // `req_new_size` clamped to `MAX_FDISK_CAPACITY` so repeated calls never feed the 9x
+        // padded quota back into `ResizeCell`.
+        let logical_base = expected_min_size
+            .max(DEFAULT_FDISK_CAPACITY)
+            .min(MAX_FDISK_CAPACITY)
+            .next_multiple_of(ps);
         let target_size = if verify_only {
-            cur_cap
-        } else if req_new_size > cur_cap {
+            logical_base
+        } else if req_new_size > logical_base {
             req_new_size.min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
-        } else if cur_cap < MAX_FDISK_CAPACITY {
-            (cur_cap + (64 * 1024u64).max(ps)).min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
+        } else if logical_base < MAX_FDISK_CAPACITY {
+            (logical_base + (64 * 1024u64).max(ps)).min(MAX_FDISK_CAPACITY).next_multiple_of(ps)
         } else {
-            cur_cap
+            logical_base
         };
-        let window_bytes =
-            target_size.max(cur_cap).max(DEFAULT_FDISK_CAPACITY).next_multiple_of(ps);
+        let window_bytes = target_size
+            .max(logical_base)
+            .max(DEFAULT_FDISK_CAPACITY)
+            .min(MAX_FDISK_CAPACITY)
+            .next_multiple_of(ps);
 
         // Create temporary ephemeral memory cell to host the ServeMemory pmem window.
         let mem_resp = match tokio::time::timeout(

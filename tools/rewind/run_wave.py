@@ -382,6 +382,8 @@ def build_tier9_command(
         cmd.extend(["--rootfs", str(Path(args.rootfs).expanduser())])
     if args.colocate_driver:
         cmd.append("--colocate-driver")
+        if "--no-fast-s3" not in (args.extra_arg or []):
+            cmd.append("--fast-s3")
     if args.fail_on_timeout:
         cmd.append("--fail-on-timeout")
     if args.wall_timeout_s is not None:

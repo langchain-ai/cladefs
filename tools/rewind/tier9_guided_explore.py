@@ -249,7 +249,21 @@ async def run_explore(args: argparse.Namespace) -> int:
     fast_s3_faults = fast_s3 and not args.no_s3_faults
     fast_driver = is_fast_suite if args.fast_driver is None else args.fast_driver
     run_audit = is_fast_suite if args.audit is None else args.audit
-    budget_ms = args.budget_ms if args.budget_ms is not None else (4000 if fast_driver else 3000)
+    budget_ms = (
+        args.budget_ms
+        if args.budget_ms is not None
+        else (1200 if args.suite == "cas_chaos" else (4000 if fast_driver else 3000))
+    )
+    warm_ms = (
+        args.warm_ms
+        if args.warm_ms is not None
+        else (600 if args.suite == "cas_chaos" else 2500)
+    )
+    workers = (
+        args.workers
+        if args.workers is not None
+        else (3 if args.suite == "cas_chaos" else 6)
+    )
 
     bucket_mem_mib = args.bucket_mem_mib if args.bucket_mem_mib is not None else (128 if fast_s3 else 512)
     default_bucket_disk = (256 if args.suite == "cas_chaos" else 192) if fast_s3 else 512
@@ -262,11 +276,11 @@ async def run_explore(args: argparse.Namespace) -> int:
     cluster_name = f"cladefs-explore-{args.suite}"
     print(
         f"=== Starting Tier 9 {args.mode} exploration: {cluster_name} "
-        f"(bin={rewind_bin.parent.name}/{rewind_bin.name}, rootfs={rootfs.name}, ops={args.ops}, warm_ms={args.warm_ms}, "
+        f"(bin={rewind_bin.parent.name}/{rewind_bin.name}, rootfs={rootfs.name}, ops={args.ops}, warm_ms={warm_ms}, "
         f"max_virtual_ms={args.max_virtual_ms}, branches={args.branches}, budget={args.time_budget_s}s, "
         f"jobs={args.jobs}, nemesis={not args.no_nemesis}, buggify={not args.no_buggify}, "
         f"disk_faults={args.disk_faults}, fast_s3={fast_s3}, s3_faults={fast_s3_faults}, "
-        f"fast_driver={fast_driver}, colocate_driver={args.colocate_driver}, workers={args.workers}, "
+        f"fast_driver={fast_driver}, colocate_driver={args.colocate_driver}, workers={workers}, "
         f"budget_ms={budget_ms}, mem_mib=host:{args.host_mem_mib}/bucket:{bucket_mem_mib}/driver:{driver_mem_mib}, "
         f"disk_mib=host:{args.host_disk_mib}/bucket:{bucket_disk_mib}, "
         f"audit={run_audit}, edge_buckets={args.edge_buckets}, sancov_nodes={args.sancov_nodes}) ==="
@@ -400,7 +414,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         }
         if fast_driver:
             driver_env["FAST_DRIVER"] = "1"
-            driver_env["CHAOS_WORKERS"] = str(args.workers)
+            driver_env["CHAOS_WORKERS"] = str(workers)
             driver_env["CHAOS_BUDGET_MS"] = str(budget_ms)
         elif args.budget_ms is not None:
             driver_env["CHAOS_BUDGET_MS"] = str(budget_ms)
@@ -447,7 +461,7 @@ async def run_explore(args: argparse.Namespace) -> int:
             branches=args.branches,
             time_budget_ms=args.time_budget_s * 1000 if args.time_budget_s else None,
             sample_ms=args.sample_ms,
-            warm_ms=args.warm_ms,
+            warm_ms=warm_ms,
             seed=args.seed,
             jobs=args.jobs,
             nemesis=not args.no_nemesis,
@@ -592,7 +606,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Run cladefs-cluster-audit invariant verification after workload completes",
     )
-    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--workers", type=int, default=None)
     p.add_argument("--budget-ms", type=int, default=None)
     p.add_argument("--audit-drain-ms", type=int, default=3000)
     p.add_argument("--rewind-bin", default=None)
@@ -640,7 +654,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ops", type=int, default=36)
     p.add_argument("--branches", type=int, default=500)
     p.add_argument("--time-budget-s", type=int, default=90)
-    p.add_argument("--warm-ms", type=int, default=2500)
+    p.add_argument("--warm-ms", type=int, default=None)
     p.add_argument("--max-virtual-ms", type=int, default=20_000)
     p.add_argument("--sample-ms", type=int, default=50)
     p.add_argument("--seed", type=int, default=1)
