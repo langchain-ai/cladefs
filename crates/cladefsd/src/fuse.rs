@@ -96,6 +96,11 @@ pub(crate) const META: &str = "cell.json";
 /// in memory unwritten between, at most, of each cell open.
 pub(crate) const FLUSH_EVERY: u64 = 32 << 20;
 
+/// How many bytes all of the mount's images hold in memory unwritten, together, before a change
+/// commits the images holding most first ([`Disk::room`], review 634 #4000): the daemon's memory
+/// is every tenant's, and each image's own bound alone grows with the images open.
+pub(crate) const DIRTY_MOST: u64 = 8 * FLUSH_EVERY;
+
 /// The inode of the root.
 pub(crate) const ROOT: u64 = 1;
 
@@ -224,17 +229,26 @@ pub(crate) struct Disk {
 /// latest commit to succeed began, all of which it took. A commit retires only what it saw
 /// counted, at most once whatever the commits at once, and a change counted after it began is
 /// left to the next (review 628 #3978).
-#[derive(Default)]
 struct Changes {
     made: AtomicU64,
     bytes: AtomicU64,
     committed_made: AtomicU64,
     committed_bytes: AtomicU64,
+    /// What all of the mount's images hold unwritten ([`State::dirty`]), which this one's count
+    /// is part of.
+    mount: Arc<AtomicU64>,
 }
 
 impl Changes {
-    /// Counts a change of `bytes` of blocks, once it is the image's.
+    fn new(mount: Arc<AtomicU64>) -> Self {
+        let zero = || AtomicU64::new(0);
+        Self { made: zero(), bytes: zero(), committed_made: zero(), committed_bytes: zero(), mount }
+    }
+
+    /// Counts a change of `bytes` of blocks, before it is made, so that one failing partway, its
+    /// first blocks changed, is counted all the same (review 634 #4001).
     fn add(&self, bytes: u64) {
+        self.mount.fetch_add(bytes, Ordering::AcqRel);
         self.bytes.fetch_add(bytes, Ordering::AcqRel);
         self.made.fetch_add(1, Ordering::AcqRel);
     }
@@ -247,7 +261,8 @@ impl Changes {
     /// Retires what a commit that succeeded took.
     fn committed(&self, (made, bytes): (u64, u64)) {
         self.committed_made.fetch_max(made, Ordering::AcqRel);
-        self.committed_bytes.fetch_max(bytes, Ordering::AcqRel);
+        let before = self.committed_bytes.fetch_max(bytes, Ordering::AcqRel);
+        self.mount.fetch_sub(bytes.saturating_sub(before), Ordering::AcqRel);
     }
 
     /// Whether a change no commit took was made, a discard of whole blocks among them.
@@ -259,6 +274,13 @@ impl Changes {
     fn unflushed(&self) -> u64 {
         let committed = self.committed_bytes.load(Ordering::Acquire);
         self.bytes.load(Ordering::Acquire).saturating_sub(committed)
+    }
+}
+
+impl Drop for Changes {
+    /// What its image held unwritten goes with it, uncounted of the mount's.
+    fn drop(&mut self) {
+        self.mount.fetch_sub(self.unflushed(), Ordering::AcqRel);
     }
 }
 
@@ -298,12 +320,31 @@ impl Disk {
 
     /// Makes room for a change, before it is made: commits first once what no commit took has
     /// reached [`FLUSH_EVERY`], failing the change if that fails, so that a commit failing again
-    /// and again (a disk full) never lets the image hold more (review 628 #3981).
-    fn room(&self) -> Result<(), Errno> {
-        match self.changes.unflushed() < FLUSH_EVERY {
-            true => Ok(()),
-            false => commit(self),
+    /// and again (a disk full) never lets the image hold more (review 628 #3981); and, once all of
+    /// the mount's images hold [`DIRTY_MOST`], commits those holding most first, until they hold
+    /// less (review 634 #4000). Another image's commit failing fails no change of this one's: that
+    /// image holds no more than its own bound.
+    fn room(&self, state: &State) -> Result<(), Errno> {
+        if self.changes.unflushed() >= FLUSH_EVERY {
+            commit(self)?;
         }
+        let mut images = state.images();
+        images.sort_by_key(|image| std::cmp::Reverse(image.changes.unflushed()));
+        for image in images {
+            if state.dirty.load(Ordering::Acquire) < DIRTY_MOST || image.changes.unflushed() == 0 {
+                break;
+            }
+            let committed = commit(&image);
+            if std::ptr::eq(Arc::as_ptr(&image), self) {
+                committed?;
+            } else if let Err(errno) = committed {
+                log::warn!(
+                    "cladefsd: committing {}'s disk file for room: {errno}",
+                    image.embedded.id()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The bytes of the blocks `len` bytes at `offset` touch.
@@ -339,6 +380,11 @@ pub(crate) struct State {
     mounted: OnceLock<(FuseSync, std::time::SystemTime)>,
     /// Whether the daemon's drain stopped it: every request but a release fails from then on.
     stopped: AtomicBool,
+    /// What all of its images hold in memory unwritten ([`DIRTY_MOST`]).
+    dirty: Arc<AtomicU64>,
+    /// Its images open, to commit those holding most: a lock of its own, held for nothing else,
+    /// so that a change committing another image takes no lock a closing holds.
+    open: Mutex<Vec<std::sync::Weak<Disk>>>,
     /// The kernel's mount, while there is one.
     #[cfg(all(target_os = "linux", not(madsim)))]
     session: Mutex<Option<kernel::Session>>,
@@ -374,6 +420,13 @@ impl State {
 
     fn take_handle(&self, fh: u64) -> Option<Handle> {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner).open.remove(&fh)
+    }
+
+    /// Its images open.
+    fn images(&self) -> Vec<Arc<Disk>> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|image| image.strong_count() > 0);
+        open.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     fn live(&self) -> Result<(), Errno> {
@@ -649,21 +702,31 @@ fn disk_cells(daemon: &Daemon, tenant: u64) -> Result<BTreeSet<CellId>, Errno> {
     for root in roots(daemon)? {
         let dir = root.join(base32_id::Padded(tenant).to_string());
         for id in listed(&dir, base32_id::parse_padded)? {
-            if kind_is_disk(&dir.join(base32_id::Padded(id).to_string()))? {
-                cells.insert(CellId { tenant, id });
+            let cell = CellId { tenant, id };
+            if is_disk_at(&dir.join(base32_id::Padded(id).to_string()), cell)? {
+                cells.insert(cell);
             }
         }
     }
     Ok(cells)
 }
 
-/// Whether the cell directory at `path` keeps a disk cell, not a version of one: what its
-/// description says (`ENOENT` if it has none, a cell not yet made or being removed).
-fn kind_is_disk(path: &Path) -> Result<bool, Errno> {
-    let described =
-        local_cell::host_kind(path).and_then(|kind| Ok((kind, local_cell::host_version(path)?)));
+/// Whether the cell directory at `path` keeps the disk cell `cell`, not a version of one, nor
+/// another cell, as one misplaced under another tenant's directory is (review 634 #3999): what
+/// its description says (none if it has none, a cell not yet made or being removed).
+fn is_disk_at(path: &Path, cell: CellId) -> Result<bool, Errno> {
+    let described = local_cell::host_kind(path)
+        .and_then(|kind| Ok((kind, local_cell::host_version(path)?, local_cell::host_cell(path)?)));
     match described {
-        Ok((kind, version)) => Ok(kind == Some(local_cell::Kind::Disk) && version.is_none()),
+        Ok((kind, version, described)) => {
+            if described != cell {
+                log::error!(
+                    "cladefsd: {} names cell {described}, not {cell}: not shown",
+                    path.display()
+                );
+            }
+            Ok(kind == Some(local_cell::Kind::Disk) && version.is_none() && described == cell)
+        }
         Err(err) if is_not_found(&err) => Ok(false),
         Err(err) => {
             log::warn!("cladefsd: reading {}'s description: {err:#}", path.display());
@@ -687,7 +750,7 @@ fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
 
 /// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.
 fn is_disk(daemon: &Daemon, cell: CellId) -> Result<(), Errno> {
-    match kind_is_disk(&cell_dir(daemon, cell)?)? {
+    match is_disk_at(&cell_dir(daemon, cell)?, cell)? {
         true => Ok(()),
         false => Err(Errno::ENOENT),
     }
@@ -845,6 +908,12 @@ fn open_volume(daemon: &Arc<Daemon>, cell: CellId, access: Access) -> Result<u64
 fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
     // Its image's size its own while it is open here (see the module docs).
     let embedded = daemon.block_on(daemon.open_embedded_image(cell))?;
+    // The cell its directory keeps, not another misplaced there, its writer now (review 634
+    // #3999).
+    if embedded.id() != cell {
+        log::error!("cladefsd: {cell}'s directory keeps cell {}: refused", embedded.id());
+        return Err(Errno::EACCES);
+    }
     let device = embedded.device().map_err(|err| {
         log::error!("cladefsd: opening {cell} as a device: {err:#}");
         Errno::EIO
@@ -862,13 +931,15 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         log::warn!("cladefsd: {cell}'s image of {size} bytes is no whole number of {}", how.unit);
         return Err(Errno::EINVAL);
     }
-    Ok(Arc::new(Disk {
+    let disk = Arc::new(Disk {
         blocks,
         embedded,
         size,
-        changes: Changes::default(),
+        changes: Changes::new(Arc::clone(&daemon.fuse.dirty)),
         closed: RwLock::new(false),
-    }))
+    });
+    daemon.fuse.open.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&disk));
+    Ok(disk)
 }
 
 /// The image open as `fh`, if it may do `access`: `EBADF` if it may not.
@@ -948,21 +1019,15 @@ pub(crate) fn write(
     let _admitted = disk.admit()?;
     let len = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
     within(&disk, offset, u64::from(len))?;
-    disk.room()?;
+    disk.room(&daemon.fuse)?;
+    disk.changes.add(disk.blocks_of(offset, u64::from(len)));
     disk.blocks
         .write(offset, data)
         .map_err(|err| failed(&disk, format_args!("writing {len} bytes at {offset}"), &err))?;
-    written(&disk, disk.blocks_of(offset, u64::from(len)));
     if synced {
         sync(daemon, &disk, daemon.fuse.fsync())?;
     }
     Ok(len)
-}
-
-/// Counts `bytes` of blocks changed of `disk`'s image: the next change makes room for itself
-/// ([`Disk::room`]), so that a commit failing never fails a change already made.
-fn written(disk: &Disk, bytes: u64) {
-    disk.changes.add(bytes);
 }
 
 /// `FALLOC_FL_KEEP_SIZE`, `FALLOC_FL_PUNCH_HOLE`, `FALLOC_FL_ZERO_RANGE`: Linux's.
@@ -994,16 +1059,15 @@ pub(crate) fn fallocate(
             if offset >= end {
                 return Ok(());
             }
-            disk.room()?;
-            let zeroing = disk.blocks.write_zeroes_async(offset, end - offset);
-            futures::executor::block_on(zeroing).map_err(|err| {
-                failed(&disk, format_args!("discarding {len} bytes at {offset}"), &err)
-            })?;
+            disk.room(&daemon.fuse)?;
             // Its whole blocks holes, which hold nothing; its blocks in part, written zeros.
             let block = disk.blocks.block_size();
             let parts = u64::from(offset % block != 0) + u64::from(end % block != 0);
-            written(&disk, parts * block);
-            Ok(())
+            disk.changes.add(parts * block);
+            let zeroing = disk.blocks.write_zeroes_async(offset, end - offset);
+            futures::executor::block_on(zeroing).map_err(|err| {
+                failed(&disk, format_args!("discarding {len} bytes at {offset}"), &err)
+            })
         }
         _ => Err(Errno::ENOTSUP),
     }

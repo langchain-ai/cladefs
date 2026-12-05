@@ -170,6 +170,17 @@ fn a_tenants_files_are_its_grants_user_alone() {
 
     let ungranted_name = base32_id::Short(ungranted.id).to_string();
     assert_eq!(look(&daemon, tenant, nine, &ungranted_name), Err(Errno::EACCES));
+
+    // A cell's directory misplaced under another tenant's is shown to no one there, as its
+    // description names the tenant it is (review 634 #3999).
+    let misplaced = new_cell(&daemon, 9, crate::embedded::Kind::Disk);
+    let from = super::cell_dir(&daemon, misplaced).unwrap();
+    let cells_root = from.parent().unwrap().parent().unwrap();
+    let to = cells_root.join(base32_id::Padded(7).to_string()).join(from.file_name().unwrap());
+    std::fs::rename(&from, &to).unwrap();
+    let misplaced_name = base32_id::Short(misplaced.id).to_string();
+    assert_eq!(names(&daemon, tenant, seven).unwrap(), [".", "..", disk_name.as_str()]);
+    assert_eq!(look(&daemon, tenant, seven, &misplaced_name), Err(Errno::ENOENT));
 }
 
 /// The image of the cell directory at `path`, read by a host of its own, nothing of the daemon's
