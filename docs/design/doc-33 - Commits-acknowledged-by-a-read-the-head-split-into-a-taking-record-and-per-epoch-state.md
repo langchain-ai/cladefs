@@ -323,25 +323,56 @@ they already list.
 
 ## The spec
 
-specs/bucket (Bucket.tla) is rewritten for the rule, in place, under 10 min a model:
+specs/bucket (Bucket.tla) is rewritten in place (board 16161): `head` is the taking record
+(`epoch`, `holder`, `token`, `opened`, `runs`, the closed runs per segment, their length being
+`closed_end`), `states` the per-epoch states landed (`[e, n, end, runs, ckpt, vers, dropped]`), each
+state's PUT in flight until it lands (`sinflight`), whenever, though its writer has gone. A take is
+`Claim` (CAS), `Freeze` (one read: F's newest state, then F's segments walked), `RecoverRead`,
+`OpenState` and `OpenCas`; a first take of a cell never opened opens in its claim. An
+acknowledgement is `AckGet` (the prefix fixed, the record read) then `AckApply`. Drops and
+checkpoints are states (`WriteState`, `StateLand`, `StateCount`); a drop is told done once its state
+counts. Readers go by `ViewFor` (record, opened epoch's newest state, the walk); the collector and
+forks act on states only when `TrustedFor`. New invariant `DropsStay` (a drop told done stays
+dropped); `VersionsStay` now exempts versions whose drop was asked; `NamedEpochsStay` is over the
+record's runs.
 
-- the record and states as above; `Ack` = a GET after the segment's PUT; `Take` = CAS, LIST,
-  state, open CAS;
-- the LIST modelled as linearizable over landed objects; writes that land late (in flight past a
-  take) kept, as `Upload` is now;
-- invariants: `NoAckedLost`, `KeysWrittenOnce`, `NothingNeededGone`, and a new `RecordsCurrent`
-  (every counted state is its epoch's while the record names it);
-- new rules each with a `Reaches*.cfg` and a failing `No*.cfg`: `ackReread` (acknowledge without
-  the GET: NoAckedLost), `prefixBeforeGet` (a segment joining the prefix after the GET was sent:
-  NoAckedLost), `openCas` (take without `opened`: the counterexample above), `collectorReread`
-  (NothingNeededGone), `collectorSkipsTakes` (a pass trusting F's newest state mid-take:
-  NothingNeededGone), `contiguousPrefix` (a take naming a segment past a gap), `statesInOrder`
-  (states built from a stale base: VersionsStay), `droppedNamed` (a taker bringing back a version
-  dropped while its segment waited: VersionsStay);
-- the collector's pass fencing split from its deletes, with a `NoPassFencing` mutation (board 16169);
-- specs/fast-wal: activation by a state counted by a GET in place of the head CAS;
-  specs/shared-fast-wal: the cells' cold heads become records and states, re-activation after a
-  stream fence a state per cell.
+Rules, each with a failing mutation and a reachability model (`mutations/Reaches*`, over a `seen`
+set of the cases each guards):
+
+| Rule | Mutation, its violation | Reachability |
+|---|---|---|
+| `headSwap` (now: a write counts only by a GET after it) | NoHeadSwap, NoAckedLost | ReachesAckRefused |
+| `prefixBeforeGet` | NoPrefixBeforeGet, NoAckedLost | ReachesLandedAfterGet |
+| `openCas` | NoOpenCas: **finds no violation** (below) | ReachesOpenRefused |
+| `statesTrusted` | NoStatesTrusted, NothingNeededGone | ReachesMidTakeSkipped, ReachesLateState |
+| `collectorReread` | NoCollectorReread, NothingNeededGone | ReachesRereadChanged |
+| `contiguousPrefix` | NoContiguousPrefix, NothingNeededGone | ReachesPastEndWalked |
+| `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
+
+States built one at a time on the one before (doc-33's "serialised") hold by construction: a
+session has one state in flight (`sput`); that is the code's lock, not a protocol rule.
+
+**`openCas` may not be needed.** With readers taking the cell's epoch from the newest state landed
+(no open CAS: the take opens once its first state lands and a GET finds the claim its own),
+NoOpenCas finds no violation in its model (3 takes, a pass, checkpoints); a larger one
+(NoOpenCasVersions: versions, drops, a crash) is being checked. The counterexample above needs a reader to trust a
+state of an epoch the record has moved past, which `statesTrusted` already forbids: a state is
+trusted only when the record's epoch is the newest state's, so a crashed taker's late state, of a
+lower epoch than the claim, is never trusted, and a taker going on from it carries only what was
+acknowledged. If it holds, the open CAS, and with it the second write of the record per take (and
+its ~1 s GCS spacing), can go. Not decided: the user's.
+
+specs/fast-wal (FastWal.tla): the cold head becomes `rec` (`epoch`, `opened`, `closed`) and
+`states` (each epoch's active WAL); cold segments land whenever (`coldIF`); a cold acknowledgement
+is a GET; a take is `Take` (claim), `Freeze`, fence, `RecoverAndFlush`, `Activate` (state, open
+CAS). `keepOldWalInHead` (the claim leaves `opened` at F) and `activateAfterFlush` (open only after
+the replay) keep their mutations, recast; new rule `frozenEnd` (NoFrozenEnd: HistoryIsPrefix, a
+replayed commit held twice; ReachesLateCold).
+
+specs/shared-fast-wal (SharedFastWal.tla): new rule `reactivateAfterCover`
+(NoReactivateAfterCover: DurableSurvives; ReachesReactivated). Its takeover is still one atomic
+step (review 624 #3945: phases, stale-owner appends, same-host reopen, NoSharedFenceBeforeRecover),
+next.
 
 ## Order of work
 

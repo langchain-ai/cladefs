@@ -21,6 +21,11 @@
 (*   epoch without updating their cold head (`NoSharedDegradeOnFence`).    *)
 (* - sharedFenceBeforeRecover: a taker fences the active shared segment    *)
 (*   (`CFWX`) before recovering commits for its cell.                      *)
+(* - reactivateAfterCover (doc-33, review 625): a cell degraded by a fence *)
+(*   is activated on its host's new stream (its state naming it, counted   *)
+(*   by its GET) only once every commit it has is acknowledged cold: a     *)
+(*   state switching the stream earlier sends its taker to the new stream  *)
+(*   alone, the old one's commits lost (NoReactivateAfterCover).           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -35,7 +40,8 @@ CONSTANTS
 AllRules == {
     "sharedReclaimAllCells",
     "sharedDegradeOnFence",
-    "sharedFenceBeforeRecover"
+    "sharedFenceBeforeRecover",
+    "reactivateAfterCover"
 }
 
 ASSUME Rules \subseteq AllRules
@@ -76,9 +82,10 @@ VARIABLES
     cellStream,     \* [c \in Cells |-> stream epoch on current owner (0 = degraded/cold-only)]
     cellNext,       \* [c \in Cells |-> next commit id 0..MaxCommits]
     multiBatched,   \* BOOLEAN: whether a multi-cell batch landed (for Reaches*)
-    reclaimedMulti  \* BOOLEAN: whether a rolled multi-cell segment was reclaimed (for Reaches*)
+    reclaimedMulti, \* BOOLEAN: whether a rolled multi-cell segment was reclaimed (for Reaches*)
+    reactivated     \* BOOLEAN: whether a cell degraded by a fence was activated again (Reaches*)
 
-vars == <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+vars == <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
 
 RECURSIVE AllSharedCommits(_, _, _, _)
 AllSharedCommits(h, st, seg, c) ==
@@ -112,6 +119,7 @@ Init ==
     /\ cellNext = [c \in Cells |-> 0]
     /\ multiBatched = FALSE
     /\ reclaimedMulti = FALSE
+    /\ reactivated = FALSE
 
 \* Cell c commits locally into memory on its owning host.
 LocalCommit(c) ==
@@ -121,7 +129,7 @@ LocalCommit(c) ==
     /\ LET id == cellNext[c] + 1 IN
        /\ cellNext' = [cellNext EXCEPT ![c] = id]
        /\ cellLog' = [cellLog EXCEPT ![c] = Append(@, id)]
-    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellAcked, cellStream, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellAcked, cellStream, multiBatched, reclaimedMulti, reactivated>>
 
 \* Host h multiplexes unacked commits from a non-empty subset S of cells it owns into ONE shared
 \* append on `sharedObj[h][hostStream[h]][hostSeg[h]]`.
@@ -146,7 +154,7 @@ SharedAppend(h) ==
                 IF head[c].owner = h /\ cellStream[c] = st THEN
                     IF R("sharedDegradeOnFence") THEN 0 ELSE st + 1
                 ELSE cellStream[c]]
-           /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti>>
+           /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated>>
        ELSE
            \E S \in ((SUBSET ready) \ {{}}) :
                LET entries == [c \in S |->
@@ -159,7 +167,7 @@ SharedAppend(h) ==
                /\ cellAcked' = [c \in Cells |->
                     IF c \in S THEN cellAcked[c] \cup Range(entries[c]) ELSE cellAcked[c]]
                /\ multiBatched' = (multiBatched \/ Cardinality(S) >= 2)
-               /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, reclaimedMulti>>
+               /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, reclaimedMulti, reactivated>>
 
 \* Host h rolls its active shared segment `seg -> seg + 1`.
 SharedRoll(h) ==
@@ -174,7 +182,7 @@ SharedRoll(h) ==
     /\ ~IsFenced(obj)
     /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = Append(@, [kind |-> "rolled", entries |-> <<>>])]
     /\ hostSeg' = [hostSeg EXCEPT ![h] = seg + 1]
-    /\ UNCHANGED <<head, hostStream, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<head, hostStream, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
 
 \* Cold regional uploader acknowledges cell c's commits into `head[c].up`.
 ColdAck(c) ==
@@ -183,7 +191,7 @@ ColdAck(c) ==
     /\ Len(head[c].up) < Len(cellLog[c])
     /\ head' = [head EXCEPT ![c].up = cellLog[c]]
     /\ cellAcked' = [cellAcked EXCEPT ![c] = cellAcked[c] \cup Range(cellLog[c])]
-    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
 
 \* Host h reclaims a rolled shared segment `seg` by overwriting with `rolled_tombstone` (`CFTT`).
 \* Under `sharedReclaimAllCells`, EVERY cell with commits in `obj` must have `head[c].up` cover
@@ -204,13 +212,13 @@ ReclaimSharedRolled(h, seg) ==
     /\ canReclaim
     /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = <<[kind |-> "rolled_tombstone", entries |-> <<>>]>>]
     /\ reclaimedMulti' = (reclaimedMulti \/ Cardinality(cellsInSeg) >= 2)
-    /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched>>
+    /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reactivated>>
 
 \* Compute host h crashes (loses volatile memory for all cells it owned).
 CrashHost(h) ==
     /\ hostAlive[h]
     /\ hostAlive' = [hostAlive EXCEPT ![h] = FALSE]
-    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
 
 \* Taker `t` independently takes over cell `c` from `oldH`, fences `oldH`'s active shared stream
 \* at its tip (`CFWX`), replays ONLY `c`'s commits past `head[c].up`, flushes to `head[c].up`, and
@@ -234,10 +242,24 @@ TakeoverCell(c, t) ==
     /\ head' = [head EXCEPT ![c] = [owner |-> t, up |-> newLog, activeHost |-> t, activeStream |-> hostStream[t]]]
     /\ cellLog' = [cellLog EXCEPT ![c] = newLog]
     /\ cellStream' = [cellStream EXCEPT ![c] = hostStream[t]]
-    /\ UNCHANGED <<hostStream, hostSeg, hostAlive, cellAcked, cellNext, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<hostStream, hostSeg, hostAlive, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated>>
+
+\* Cell c, degraded to cold upload by a fence of its host's stream, is activated on the host's
+\* current stream: its state naming the stream, counted by its GET (doc-33). By
+\* reactivateAfterCover, only once every commit it has is acknowledged cold.
+ReactivateCell(c) ==
+    LET h == head[c].owner IN
+    /\ hostAlive[h]
+    /\ cellStream[c] = 0
+    /\ head[c].activeHost = h
+    /\ ~R("reactivateAfterCover") \/ Range(cellLog[c]) \subseteq Range(head[c].up)
+    /\ head' = [head EXCEPT ![c].activeStream = hostStream[h]]
+    /\ cellStream' = [cellStream EXCEPT ![c] = hostStream[h]]
+    /\ reactivated' = TRUE
+    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti>>
 
 Next ==
-    \/ \E c \in Cells : LocalCommit(c) \/ ColdAck(c)
+    \/ \E c \in Cells : LocalCommit(c) \/ ColdAck(c) \/ ReactivateCell(c)
     \/ \E h \in Hosts : SharedAppend(h) \/ SharedRoll(h) \/ CrashHost(h)
     \/ \E h \in Hosts, seg \in Segs : ReclaimSharedRolled(h, seg)
     \/ \E c \in Cells, t \in Hosts : TakeoverCell(c, t)
@@ -254,5 +276,8 @@ HistoryIsPrefix ==
 
 \* Reachability negation used by mutations/ReachesSharedBatchAndReclaim.cfg.
 NoMultiCellBatchReclaimed == ~(multiBatched /\ reclaimedMulti)
+
+\* Reachability negation used by mutations/ReachesReactivated.cfg.
+NoReactivated == ~reactivated
 
 =============================================================================
